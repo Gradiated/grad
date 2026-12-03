@@ -40,7 +40,12 @@ import { KeysResource, MediaResource, ModelsResource, UsageResource } from "./re
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
 import { IntegrationsResource } from "./resources/integrations.js";
 import { SourcesResource } from "./resources/sources.js";
+import { checkRouter, type ContractCheck } from "./contracts.js";
+import { checkDecision, DecisionModel, type DecisionOptions } from "./decisions.js";
+import { deploy, type DeployOptions, type Deployment } from "./deploy.js";
+import { DeployedModel, type DeployedModelOptions } from "./deployed.js";
 import { Router, type RouterOptions } from "./routing.js";
+import { decisionQuestions, jsonSchemaOf } from "./schemas.js";
 import { SamplingClient, TrainersResource, type OpenSamplerParams } from "./resources/trainers.js";
 
 export interface GradOptions {
@@ -550,18 +555,64 @@ export class Grad {
   }
 
   /**
-   * A router published on Gradiated Cloud (`org/name` or `org/name/version`). `fallback` is the model
-   * `select()` returns when the router cannot answer in `timeoutMs` (default 300) or fails. Makes no
-   * network call.
+   * A router deployed on Gradiated Cloud (`name`, `name@version`, or `org/name[/version]`).
+   * `candidates` (optional: an `as const` array or `z.enum([...])` of model IDs) types `pick.model`
+   * and is checked against the deployed router's. `fallback` is what `select()` returns when the
+   * router can't answer in `timeoutMs` (default 300), fails or doesn't match your candidates
+   * (default: the trained fallback). Makes no network call.
    *
    * ```ts
-   * const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5" });
+   * const router = grad.router("support-router", { candidates: ["openai/gpt-5-mini", "openai/gpt-5.5"] as const, fallback: "openai/gpt-5.5" });
    * const pick = await router.select(messages);
    * await openai.chat.completions.create({ model: pick.model, messages });
    * ```
    */
-  router(name: string, options: RouterOptions): Router {
-    return new Router(this.#core, name, options);
+  router<const M extends string = string>(name: string, options: RouterOptions<M> = {}): Router<M> {
+    return new Router<M>(this.#core, name, options);
+  }
+
+  /**
+   * A decision model deployed on Gradiated Cloud (`name`, `name@version`), typed by your schema: a
+   * Zod or Standard Schema object whose fields are its questions (`z.boolean()` yes/no, `z.enum`
+   * choice, a bounded `z.number().int()` score; `.describe()` is the question). Makes no network
+   * call; the first `decide` checks your schema against the deployed version.
+   *
+   * ```ts
+   * const Triage = z.object({ escalate: z.boolean().describe("Does this ticket need a human right now?") });
+   * const triage = grad.decision("support-triage", { schema: Triage });
+   * const r = await triage.decide(ticket); // r.escalate: boolean
+   * ```
+   */
+  decision<S>(name: string, options: DecisionOptions<S>): DecisionModel<S> {
+    return new DecisionModel<S>(this.#core, name, options);
+  }
+
+  /** Any deployed model, untyped: its `kind()`, `contract()` and `versions()`. */
+  model(name: string, options: DeployedModelOptions = {}): DeployedModel {
+    return new DeployedModel(this.#core, name, options);
+  }
+
+  /** Compare your typing (a decision schema, or router candidates) with a deployed version, as `grad check` does. */
+  async check(typing: unknown, name: string): Promise<ContractCheck> {
+    const contract = await this.model(name).contract();
+    if (contract.kind === "decision") return checkDecision(decisionQuestions(await jsonSchemaOf(typing)), contract);
+    if (contract.kind === "router") return checkRouter(typing === undefined ? undefined : this.router(name, { candidates: typing as readonly string[] }).candidates, contract);
+    throw new TypeError(`${name} is a ${contract.kind} model, which has no typing to check.`);
+  }
+
+  /**
+   * Deploy an artifact on Gradiated Cloud, as `grad deploy` does: publish it as a version of
+   * `model` (idempotent), wait for serving to test it (`wait`, default true) and promote it
+   * (`promote`, default true). `ref` is an artifact (`name@version`, `name@latest`, an Artifact),
+   * a run (id, name or Run: its artifact) or an artifact name.
+   *
+   * ```ts
+   * const dep = await grad.deploy(run, { model: "support-triage" });
+   * dep.model, dep.version, dep.status; // "support-triage", "2026-12-03-1", "serving"
+   * ```
+   */
+  deploy(ref: Parameters<typeof deploy>[1], options: DeployOptions = {}): Promise<Deployment> {
+    return deploy(this.#core, ref, options);
   }
 
   /** Identifies the authenticated workspace, auth kind, deployment mode, and capabilities (`GET /v1/whoami`). */

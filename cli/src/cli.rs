@@ -271,6 +271,19 @@ then makes it the production version, and prints how to call it.
 Gradiated Cloud only: a self-hosted server trains models but doesn't serve them.")]
     Deploy(DeployArgs),
 
+    /// Gradiated Cloud: check your decision schema or router candidates against a deployed version (for CI)
+    #[command(after_help = "\
+Examples:
+  grad check support-triage --schema triage.schema.json      # the production version
+  grad check support-triage@v3 --schema - < triage.schema.json
+  grad check support-router --candidates openai/gpt-5-mini,openai/gpt-5.5 --json
+
+The schema is your decision type as JSON Schema: Pydantic Triage.model_json_schema(),
+Zod z.toJSONSchema(Triage), schemars schema_for!(Triage). Exits 5 when it differs
+structurally from what the deployed version was trained on (a question, type, option
+or level count); wording differences are warnings. See docs/MODEL_CONTRACTS.md.")]
+    Check(CheckArgs),
+
     /// Get, view, update TTL/metadata or promote active checkpoints
     #[command(alias = "checkpoint")]
     Checkpoints {
@@ -436,6 +449,21 @@ pub struct DeployArgs {
     /// Seconds to wait for serving to load and test the version
     #[arg(long, value_name = "SECS", default_value_t = 900)]
     pub timeout: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// The deployed model: NAME (production), NAME@VERSION, or ORG/NAME[/VERSION]
+    #[arg(value_name = "MODEL")]
+    pub model: String,
+
+    /// Your decision schema (or a router's candidates enum) as JSON Schema; - reads stdin
+    #[arg(long, value_name = "FILE")]
+    pub schema: Option<String>,
+
+    /// A router's candidates, comma-separated
+    #[arg(long, value_name = "A,B")]
+    pub candidates: Option<String>,
 }
 
 #[derive(Args, Debug)]

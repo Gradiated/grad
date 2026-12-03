@@ -142,17 +142,25 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
     print(fb.result().loss)
 ```
 
-## Routing with a published router
+## Use your model in production
 
-A router trained with `RouterRecipe` and published on Gradiated Cloud tells you which model to call; you call it with your own client, keys and billing:
+Deploy a trained decision model or router on Gradiated Cloud, then call it with a handle typed by your own types ([docs/production/python.md](https://github.com/Gradiated/grad/blob/main/docs/production/python.md)):
 
 ```python
-router = client.router("acme/support-router", fallback="openai/gpt-5.5")  # no network call
-pick = router.select(messages)                 # 300 ms default timeout
-resp = openai.chat.completions.create(model=pick.model, messages=messages)
+dep = client.deploy(run, model="support-triage")              # waits for serving, promotes; dep.status == "serving"
+
+class Triage(BaseModel):                                       # pydantic: each field is a question
+    escalate: bool = Field(description="Does this ticket need a human right now?")
+    category: Literal["billing", "technical", "account"] = Field(description="Which team should handle it?")
+
+r = client.decision("support-triage", schema=Triage).decide(ticket)
+r.escalate, r.category, r.answers.category.confidence, r.id    # raises typed errors; default= opts into a fallback
+
+router = client.router("support-router", candidates=Literal["openai/gpt-5-mini", "openai/gpt-5.5"])
+pick = router.select(messages)                                 # fails open to the fallback; 300 ms default timeout
 ```
 
-`select(messages, candidates=None, timeout=None, strict=False)` returns `RouterSelection(model, confidence, probabilities, decision_id, router_version, fallback)`. `candidates` restricts one call to some of the trained candidates (for example while a provider is down). Without `candidates`, the trained candidates come from the router's metadata, which loads in the background under its own 5-second budget, never inside `select`'s timeout. It is refreshed every 5 minutes while the cached copy keeps serving, and re-read after the router rejects a request. Until the first load finishes, `select` falls back. Requests then name the exact version whose candidates are offered (`org/name/<version>`). **Pass `candidates` to the handle for a single round trip per call and no metadata reads.** It never raises on a router failure (timeout, busy, unknown candidate, a server that isn't Cloud): it returns the fallback with `fallback` set and logs a warning, unless you ask for strict mode. Probabilities are each candidate's calibrated success probability, independent of each other (not a distribution). To join decisions to the traces your observability tool records, put the decision ID and router version in your LLM call's metadata; it's optional. Routers are served on Gradiated Cloud only; self-hosted, load the bundle with `RouterPolicy` and the reference loader in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md#router_bundle).
+`decide` sends the deployed version's trained wording and checks your schema against its contract first (`grad.ContractMismatch`); `grad.check(Triage, "support-triage")` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only; self-hosted, load the bundle with the reference loaders in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md).
 
 ## Configuration
 

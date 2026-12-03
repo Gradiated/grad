@@ -1,0 +1,498 @@
+//! Decision models served on Gradiated Cloud, typed by your own serde + schemars type.
+//!
+//! ```no_run
+//! # async fn run() -> grad::Result<()> {
+//! #[derive(serde::Deserialize, schemars::JsonSchema)]
+//! struct Triage {
+//!     /// Does this ticket need a human right now?
+//!     escalate: bool,
+//!     /// How urgent is it?
+//!     #[schemars(range(min = 1, max = 5))]
+//!     urgency: u8,
+//! }
+//! let client = grad::Client::new();
+//! let triage = client.decision::<Triage>("support-triage")?;
+//! let r = triage.decide(&serde_json::json!({"subject": "Refund"}), grad::DecideOptions::default()).await?;
+//! if r.value.as_ref().is_some_and(|t| t.escalate) { /* page a human */ }
+//! # Ok(()) }
+//! ```
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
+
+use crate::contracts::{model_error, Contract, ContractCheck, ContractQuestion, ModelErrorKind};
+use crate::deployed::{run_many, DeployedModel, Usage, DEFAULT_CONCURRENCY};
+use crate::error::{Error, Result};
+use crate::schemas::{local_fingerprint, LocalQuestion};
+
+/// One question's answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// `value` is `probability >= 0.5`.
+    YesNo { value: bool, probability: f64 },
+    /// `value` is the most likely option, `confidence` its probability.
+    Choice {
+        value: String,
+        confidence: f64,
+        probabilities: BTreeMap<String, f64>,
+    },
+    /// `value` is the most likely level (your levels' value), `expected` the probability-weighted
+    /// mean level when levels are numbers.
+    Score {
+        value: Value,
+        expected: Option<f64>,
+        confidence: f64,
+        probabilities: BTreeMap<String, f64>,
+    },
+}
+
+/// One decision. `value` is your type built from the answers (`None` when `only` left out a
+/// required field); `values` holds each asked field's answer as JSON.
+#[derive(Debug, Clone)]
+pub struct DecisionResult<T> {
+    pub value: Option<T>,
+    pub values: Map<String, Value>,
+    pub answers: BTreeMap<String, Answer>,
+    /// The gateway's generation ID: log it beside your own outcome.
+    pub id: Option<String>,
+    /// The version that answered.
+    pub version: Option<String>,
+    pub model: String,
+    pub usage: Usage,
+    /// True when `default` answered because the call failed.
+    pub fallback: bool,
+}
+
+/// Options for one [`DecisionModel::decide`].
+#[derive(Debug, Clone)]
+pub struct DecideOptions<T> {
+    /// Ask only these fields.
+    pub only: Option<Vec<String>>,
+    /// Returned (with `fallback: true` and a warning) when the call fails; without it failures
+    /// are [`Error::Model`].
+    pub default: Option<T>,
+    /// Bounds the whole call (default the handle's, 30 s).
+    pub timeout: Option<Duration>,
+}
+
+impl<T> Default for DecideOptions<T> {
+    fn default() -> Self {
+        DecideOptions {
+            only: None,
+            default: None,
+            timeout: None,
+        }
+    }
+}
+
+/// A decision model deployed on Gradiated Cloud, typed by `T`. Create it with
+/// [`crate::Client::decision`].
+#[derive(Debug, Clone)]
+pub struct DecisionModel<T> {
+    pub base: DeployedModel,
+    pub questions: Vec<LocalQuestion>,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
+    pub(crate) fn new(base: DeployedModel, questions: Vec<LocalQuestion>) -> Self {
+        DecisionModel {
+            base,
+            questions,
+            _t: PhantomData,
+        }
+    }
+
+    /// Answer `T`'s questions about `state`: text, a JSON object or an array such as chat messages.
+    pub async fn decide(
+        &self,
+        state: &Value,
+        options: DecideOptions<T>,
+    ) -> Result<DecisionResult<T>> {
+        let asked = self.asked(options.only.as_deref())?;
+        if state.is_null() {
+            return Err(model_error(
+                ModelErrorKind::InvalidInput,
+                "invalid_state",
+                "decide needs a state: text, a JSON object or an array".into(),
+                None,
+            ));
+        }
+        let result = self
+            .base
+            .with_timeout(options.timeout, self.decide_once(state, &asked))
+            .await;
+        match (result, options.default) {
+            (Err(err @ Error::Model(_)), Some(default)) => {
+                log::warn!(
+                    "decision model {} failed ({}); using default",
+                    self.base.reference,
+                    err
+                );
+                let values = match serde_json::to_value(&default) {
+                    Ok(Value::Object(m)) => m
+                        .into_iter()
+                        .filter(|(k, _)| asked.iter().any(|q| &q.name == k))
+                        .collect(),
+                    _ => Map::new(),
+                };
+                Ok(DecisionResult {
+                    value: Some(default),
+                    values,
+                    answers: BTreeMap::new(),
+                    id: None,
+                    version: None,
+                    model: self.base.reference.model.clone(),
+                    usage: Usage::default(),
+                    fallback: true,
+                })
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// `decide` for each state, `concurrency` at a time; results in input order.
+    pub async fn decide_many(
+        &self,
+        states: &[Value],
+        options: DecideOptions<T>,
+        concurrency: Option<usize>,
+    ) -> Result<Vec<DecisionResult<T>>> {
+        run_many(
+            states.to_vec(),
+            concurrency.unwrap_or(DEFAULT_CONCURRENCY),
+            |s| {
+                let options = options.clone();
+                async move { self.decide(&s, options).await }
+            },
+        )
+        .await
+    }
+
+    /// Compare `T` with the deployed version's contract (what `grad check` runs).
+    pub async fn check(&self) -> Result<ContractCheck> {
+        Ok(check_decision(
+            &self.questions,
+            &self.base.contract(false).await?,
+        ))
+    }
+
+    fn asked(&self, only: Option<&[String]>) -> Result<Vec<LocalQuestion>> {
+        let Some(only) = only else {
+            return Ok(self.questions.clone());
+        };
+        let mut out = Vec::new();
+        for name in only {
+            match self.questions.iter().find(|q| &q.name == name) {
+                Some(q) if !out.iter().any(|o: &LocalQuestion| &o.name == name) => {
+                    out.push(q.clone())
+                }
+                _ => {
+                    return Err(model_error(
+                        ModelErrorKind::InvalidInput,
+                        "invalid_only",
+                        format!(
+                            "only must name distinct fields of the schema; got {:?}",
+                            only
+                        ),
+                        None,
+                    ))
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(model_error(
+                ModelErrorKind::InvalidInput,
+                "invalid_only",
+                "only must name at least one field".into(),
+                None,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn invalid(&self, what: String) -> Error {
+        model_error(
+            ModelErrorKind::Unavailable,
+            "invalid_answer",
+            format!("{} answered invalidly: {}", self.base.reference, what),
+            None,
+        )
+    }
+
+    async fn decide_once(
+        &self,
+        state: &Value,
+        asked: &[LocalQuestion],
+    ) -> Result<DecisionResult<T>> {
+        let contract = self
+            .base
+            .checked_contract(|c| check_decision(&self.questions, c))
+            .await?;
+        let mut questions = Map::new();
+        for q in asked {
+            let trained = contract
+                .question(&q.name)
+                .expect("the check found every question");
+            let wording = if trained.defined {
+                let mut w = json!({"type": trained.kind});
+                if !trained.instructions.is_null() {
+                    w["instructions"] = trained.instructions.clone();
+                }
+                if !trained.criteria.is_null() {
+                    w["criteria"] = trained.criteria.clone();
+                }
+                w
+            } else {
+                log::warn!(
+                    "{}: the trained wording of '{}' is unavailable; sending your schema's",
+                    self.base.reference,
+                    q.name
+                );
+                q.to_json()
+            };
+            questions.insert(q.name.clone(), wording);
+        }
+        let (data, id) = self
+            .base
+            .post(
+                "/v1/systemone",
+                json!({"model": contract.served_as, "state": state, "questions": questions}),
+            )
+            .await?;
+        let answers = data
+            .get("answers")
+            .and_then(Value::as_object)
+            .ok_or_else(|| self.invalid("the answers are missing".into()))?;
+        let mut result = DecisionResult {
+            value: None,
+            values: Map::new(),
+            answers: BTreeMap::new(),
+            id,
+            version: Some(contract.version.clone()),
+            model: contract.model.clone(),
+            usage: data
+                .get("usage")
+                .cloned()
+                .and_then(|u| serde_json::from_value(u).ok())
+                .unwrap_or_default(),
+            fallback: false,
+        };
+        for q in asked {
+            let answer = self.answer(
+                q,
+                contract.question(&q.name).expect("checked"),
+                answers.get(&q.name),
+            )?;
+            let value = match &answer {
+                Answer::YesNo { value, .. } => json!(value),
+                Answer::Choice { value, .. } => json!(value),
+                Answer::Score { value, .. } => value.clone(),
+            };
+            result.values.insert(q.name.clone(), value);
+            result.answers.insert(q.name.clone(), answer);
+        }
+        result.value = serde_json::from_value(Value::Object(result.values.clone())).ok();
+        Ok(result)
+    }
+
+    fn answer(
+        &self,
+        local: &LocalQuestion,
+        trained: &ContractQuestion,
+        raw: Option<&Value>,
+    ) -> Result<Answer> {
+        let bad = |what: &str| self.invalid(format!("{}'s {} is invalid", local.name, what));
+        let raw = raw
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some(trained.kind.as_str()))
+            .ok_or_else(|| bad("answer type"))?;
+        let prob = |v: Option<&Value>| {
+            v.and_then(Value::as_f64)
+                .filter(|p| (0.0..=1.0).contains(p))
+        };
+        if trained.kind == "noul" {
+            let p = prob(raw.get("noul")).ok_or_else(|| bad("probability"))?;
+            return Ok(Answer::YesNo {
+                value: p >= 0.5,
+                probability: p,
+            });
+        }
+        let confidence = prob(raw.get("confidence")).ok_or_else(|| bad("probabilities"))?;
+        let probs = raw
+            .get("probabilities")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| bad("probabilities"))?;
+        let mut probabilities = BTreeMap::new();
+        for (k, v) in probs {
+            let p = prob(Some(v))
+                .filter(|_| trained.options.contains(k))
+                .ok_or_else(|| bad("probabilities"))?;
+            probabilities.insert(k.clone(), p);
+        }
+        if trained.kind == "choice" {
+            let choice = raw
+                .get("choice")
+                .and_then(Value::as_str)
+                .filter(|c| {
+                    trained.options.iter().any(|o| o == c) && local.options.iter().any(|o| o == c)
+                })
+                .ok_or_else(|| bad("choice"))?;
+            return Ok(Answer::Choice {
+                value: choice.into(),
+                confidence,
+                probabilities,
+            });
+        }
+        let mut levels: Vec<(usize, f64)> = probabilities
+            .iter()
+            .filter_map(|(k, p)| k.parse().ok().map(|i| (i, *p)))
+            .collect();
+        levels.sort_by_key(|(i, _)| *i);
+        if levels.iter().any(|(i, _)| *i >= local.values.len()) {
+            return Err(bad("levels"));
+        }
+        let best = levels
+            .iter()
+            .fold(levels[0], |best, l| if l.1 > best.1 { *l } else { best });
+        let numeric = local.values.iter().all(Value::is_number);
+        let total: f64 = levels.iter().map(|(_, p)| p).sum();
+        let expected = (numeric && total > 0.0).then(|| {
+            levels
+                .iter()
+                .map(|(i, p)| p * local.values[*i].as_f64().unwrap_or(0.0))
+                .sum::<f64>()
+                / total
+        });
+        let by_value = levels
+            .iter()
+            .map(|(i, p)| (value_key(&local.values[*i]), *p))
+            .collect();
+        Ok(Answer::Score {
+            value: local.values[best.0].clone(),
+            expected,
+            confidence,
+            probabilities: by_value,
+        })
+    }
+}
+
+fn value_key(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string())
+}
+
+/// Your questions compared with a decision contract: structural differences are errors, harmless
+/// ones (wording, order, questions you don't ask) warnings.
+pub fn check_decision(local: &[LocalQuestion], contract: &Contract) -> ContractCheck {
+    let mut errors = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut warn = |w: String| {
+        if !warnings.contains(&w) {
+            warnings.push(w)
+        }
+    };
+    let names: Vec<&str> = contract.questions.iter().map(|q| q.name.as_str()).collect();
+    for q in local {
+        let Some(trained) = contract.question(&q.name) else {
+            errors.push(format!(
+                "{}: not a question the deployed model was trained on (trained: {})",
+                q.name,
+                names.join(", ")
+            ));
+            continue;
+        };
+        if trained.kind != q.kind {
+            let kind = if trained.kind == "noul" {
+                "yes_no"
+            } else {
+                trained.kind.as_str()
+            };
+            errors.push(format!(
+                "{}: trained as {}, your schema makes it {}",
+                q.name, kind, q.shape
+            ));
+            continue;
+        }
+        if q.kind == "choice" {
+            let extra: Vec<&String> = q
+                .options
+                .iter()
+                .filter(|o| !trained.options.contains(o))
+                .collect();
+            let missing: Vec<&String> = trained
+                .options
+                .iter()
+                .filter(|o| !q.options.contains(o))
+                .collect();
+            errors.extend(extra.iter().map(|o| {
+                format!(
+                    "{}: '{}' is not an option the deployed model was trained on",
+                    q.name, o
+                )
+            }));
+            errors.extend(missing.iter().map(|o| {
+                format!(
+                    "{}: the deployed model can answer '{}', which your schema doesn't allow",
+                    q.name, o
+                )
+            }));
+            if extra.is_empty() && missing.is_empty() && q.options != trained.options {
+                warn(format!(
+                    "{}: options are in another order than training (harmless)",
+                    q.name
+                ));
+            }
+            if trained.defined && wording_differs(q, trained) {
+                warn(format!(
+                    "{}: the wording differs from training; the trained wording is sent",
+                    q.name
+                ));
+            }
+        } else if q.kind == "score" && q.options.len() != trained.options.len() {
+            errors.push(format!(
+                "{}: trained with {} levels, your schema has {}",
+                q.name,
+                trained.options.len(),
+                q.options.len()
+            ));
+        } else if trained.defined && wording_differs(q, trained) {
+            warn(format!(
+                "{}: the wording differs from training; the trained wording is sent",
+                q.name
+            ));
+        }
+    }
+    for name in names {
+        if !local.iter().any(|q| q.name == name) {
+            warn(format!(
+                "{}: trained, but not in your schema (never asked)",
+                name
+            ));
+        }
+    }
+    ContractCheck {
+        contract: contract.clone(),
+        local_fingerprint: local_fingerprint(local),
+        errors,
+        warnings,
+    }
+}
+
+fn wording_differs(local: &LocalQuestion, trained: &ContractQuestion) -> bool {
+    if Value::String(local.instructions.clone()) != trained.instructions {
+        return true;
+    }
+    if local.kind == "choice" {
+        return trained.options.iter().any(|o| {
+            local.criteria.get(o).unwrap_or(&Value::Null)
+                != trained.criteria.get(o).unwrap_or(&Value::Null)
+        });
+    }
+    local.criteria != trained.criteria
+}

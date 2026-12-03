@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -39,12 +40,13 @@ func (e *RouterError) Error() string { return e.Message }
 // Unwrap returns the underlying cause.
 func (e *RouterError) Unwrap() error { return e.Cause }
 
-// RouterOptions configures a Router handle.
+// RouterOptions configures a router handle.
 type RouterOptions struct {
-	// Fallback is the model Select returns when the router cannot answer. Required, so that
-	// failing open needs no network call.
+	// Fallback is the model Select returns when the router cannot answer (default: the router's
+	// trained fallback once its metadata has loaded, else the first candidate).
 	Fallback string
-	// Candidates to offer (default: the router's trained candidates, read once from the API).
+	// Candidates to offer (default: M's Values() when M has that method, else the router's trained
+	// candidates). Checked against the deployed router's.
 	Candidates []string
 	// Timeout bounds each Select (default DefaultRouterTimeout).
 	Timeout time.Duration
@@ -58,7 +60,8 @@ type SelectOptions struct {
 	Candidates []string
 	// Timeout bounds the whole call (default the router's).
 	Timeout time.Duration
-	// Strict returns a *RouterError instead of falling back.
+	// Strict returns an error (a *RouterError, or a *DeployedModelError for a contract mismatch)
+	// instead of falling back.
 	Strict bool
 	// Fallback is the model to return on a failure for this call (default the router's, or the
 	// first of Candidates when they leave it out).
@@ -66,30 +69,37 @@ type SelectOptions struct {
 }
 
 // RouterSelection is the model to call for one prompt. Probabilities are each offered candidate's
-// calibrated success probability: independent estimates, not a distribution. DecisionID (the
-// gateway's generation ID) and RouterVersion can tag your LLM call's metadata to join decisions to
-// traces. On a fallback, Fallback is true and the other fields are empty.
-type RouterSelection struct {
-	Model         string
+// calibrated success probability: independent estimates, not a distribution. ID (the gateway's
+// generation ID) and Version can tag your LLM call's metadata to join decisions to traces. On a
+// fallback, Fallback is true and the other fields are empty.
+type RouterSelection[M ~string] struct {
+	Model         M
 	Confidence    *float64
 	Probabilities map[string]float64
+	ID            string
+	Version       string
+	// DecisionID is ID; RouterVersion is org/name/version of the router that answered.
 	DecisionID    string
 	RouterVersion string
 	Fallback      bool
 }
 
-// RouterInfo is a published router's production version: its candidates and trained fallback.
+// RouterInfo is a deployed router version: its candidates, trained fallback and fingerprint.
 type RouterInfo struct {
 	Name          string
 	VersionID     string
 	VersionName   string
 	Candidates    []string
 	FallbackModel string
+	Fingerprint   string
+	Contract      *Contract
 }
 
-// Router is a router published on Gradiated Cloud. Create it with Client.Router.
-type Router struct {
+// RouterHandle is a router deployed on Gradiated Cloud, typed by its candidate type M. Create it
+// with Router (typed) or Client.Router (string).
+type RouterHandle[M ~string] struct {
 	Name       string
+	Ref        ModelRef
 	Fallback   string
 	Candidates []string
 	Timeout    time.Duration
@@ -109,20 +119,22 @@ type infoLoad struct {
 	err  error
 }
 
-// Router returns a handle for a router published on Gradiated Cloud ("org/name" or
-// "org/name/version"). It makes no network call; it panics only on a missing name or fallback,
-// which are programming errors.
+// Router returns a handle for a router deployed on Gradiated Cloud ("name", "name@version", or
+// "org/name[/version]") whose picks are of type M, a string type of model IDs. Give M a
+// `Values() []M` method listing its constants (or pass opts.Candidates) to restrict and check the
+// candidates. It makes no network call and panics only on a malformed name.
 //
-//	router := client.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5"})
-//	pick, _ := router.Select(ctx, messages, nil) // never fails unless Strict
-//	// call pick.Model with your own LLM client
-func (c *Client) Router(name string, opts RouterOptions) *Router {
-	name, fallback := strings.TrimSpace(name), strings.TrimSpace(opts.Fallback)
-	if name == "" {
-		panic("grad: router name is required, e.g. \"acme/support-router\"")
-	}
-	if fallback == "" {
-		panic("grad: RouterOptions.Fallback is required: the model Select returns when the router cannot answer")
+//	type Model string
+//	const (Mini Model = "openai/gpt-5-mini"; Full Model = "openai/gpt-5.5")
+//	func (Model) Values() []Model { return []Model{Mini, Full} }
+//
+//	router := grad.Router[Model](client, "support-router", grad.RouterOptions{Fallback: string(Full)})
+//	pick, _ := router.Select(ctx, messages, nil) // pick.Model is a Model; never fails unless Strict
+func Router[M ~string](c *Client, name string, opts RouterOptions) *RouterHandle[M] {
+	name = strings.TrimSpace(name)
+	ref, err := ParseModelRef(name)
+	if err != nil {
+		panic(err.Error())
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -132,13 +144,25 @@ func (c *Client) Router(name string, opts RouterOptions) *Router {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Router{Name: name, Fallback: fallback, Candidates: append([]string(nil), opts.Candidates...), Timeout: timeout, c: c, logger: logger}
+	candidates := append([]string(nil), opts.Candidates...)
+	if len(candidates) == 0 {
+		for _, v := range valuesOf(reflect.TypeOf(*new(M))) {
+			candidates = append(candidates, fmt.Sprint(v))
+		}
+	}
+	return &RouterHandle[M]{Name: name, Ref: ref, Fallback: strings.TrimSpace(opts.Fallback), Candidates: candidates, Timeout: timeout, c: c, logger: logger}
+}
+
+// Router returns an untyped (string) router handle; see the generic Router.
+func (c *Client) Router(name string, opts RouterOptions) *RouterHandle[string] {
+	return Router[string](c, name, opts)
 }
 
 // Select returns the model to call for messages (exactly as you will send them to the LLM). On any
-// router failure it returns the fallback with Fallback set and logs a warning; with Strict it
-// returns a *RouterError instead. Invalid arguments are always an error.
-func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *SelectOptions) (*RouterSelection, error) {
+// router failure, or when the candidates don't match the deployed router's, it returns the
+// fallback with Fallback set and logs a warning; with Strict it returns the error instead.
+// Invalid arguments are always an error.
+func (r *RouterHandle[M]) Select(ctx context.Context, messages []map[string]any, opts *SelectOptions) (*RouterSelection[M], error) {
 	if opts == nil {
 		opts = &SelectOptions{}
 	}
@@ -150,6 +174,16 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 			return nil, err
 		}
 	}
+	if len(r.Candidates) > 0 {
+		for _, c := range opts.Candidates {
+			if !contains(r.Candidates, c) {
+				return nil, &GradError{Code: "invalid_argument", Message: fmt.Sprintf("grad: candidate %q isn't among the router's candidates %v", c, r.Candidates)}
+			}
+		}
+	}
+	if r.Fallback != "" && len(r.Candidates) > 0 && !contains(r.Candidates, r.Fallback) {
+		return nil, &GradError{Code: "invalid_argument", Message: "grad: RouterOptions.Fallback must be one of the router's candidates"}
+	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = r.Timeout
@@ -157,32 +191,57 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fallback, err := callFallback(opts.Fallback, r.Fallback, opts.Candidates)
-	if err != nil {
-		return nil, err
+	fallback := ""
+	if opts.Fallback != "" || r.Fallback != "" {
+		var err error
+		if fallback, err = callFallback(opts.Fallback, r.Fallback, opts.Candidates); err != nil {
+			return nil, err
+		}
 	}
-	sel, err := r.selectOnce(ctx, messages, opts.Candidates)
+	sel, usedInfo, err := r.selectOnce(ctx, messages, opts.Candidates)
 	if err == nil {
 		return sel, nil
 	}
-	if len(opts.Candidates) == 0 && len(r.Candidates) == 0 && staleMetadata(err) {
+	if usedInfo && staleMetadata(err) {
 		// A promoted version can change the candidates: the next call re-reads them.
 		r.mu.Lock()
 		r.info = nil
 		r.mu.Unlock()
 	}
+	var mismatch *DeployedModelError
+	if opts.Strict && errors.As(err, &mismatch) && errors.Is(err, ErrContractMismatch) {
+		return nil, err
+	}
 	reason := routerReason(ctx, err)
 	if opts.Strict {
 		return nil, &RouterError{Message: fmt.Sprintf("grad: router %s failed: %s", r.Name, reason), Cause: err}
 	}
+	if fallback == "" {
+		fallback = r.trainedFallback(firstNonEmpty(opts.Candidates, r.Candidates))
+	}
+	if fallback == "" {
+		return nil, &RouterError{Message: fmt.Sprintf("grad: router %s failed (%s) before its trained fallback was known: set RouterOptions.Fallback to fail open", r.Name, reason), Cause: err}
+	}
 	r.logger.Warn("grad: router failed; using fallback", "router", r.Name, "reason", reason, "fallback", fallback)
-	return &RouterSelection{Model: fallback, Probabilities: map[string]float64{}, Fallback: true}, nil
+	return &RouterSelection[M]{Model: M(fallback), Probabilities: map[string]float64{}, Fallback: true}, nil
 }
 
-// Info returns the production version's candidates and trained fallback (cached for RouterInfoTTL
+// SelectAmong is Select restricted to candidates, type-checked as M.
+func (r *RouterHandle[M]) SelectAmong(ctx context.Context, messages []map[string]any, candidates []M, opts *SelectOptions) (*RouterSelection[M], error) {
+	o := SelectOptions{}
+	if opts != nil {
+		o = *opts
+	}
+	o.Candidates = make([]string, len(candidates))
+	for i, c := range candidates {
+		o.Candidates[i] = string(c)
+	}
+	return r.Select(ctx, messages, &o)
+}
+
+// Info returns the deployed version's candidates and trained fallback (cached for RouterInfoTTL
 // and dropped after the router rejects a request; refresh re-reads).
-// It logs a warning when the trained fallback differs from this handle's Fallback.
-func (r *Router) Info(ctx context.Context, refresh bool) (*RouterInfo, error) {
+func (r *RouterHandle[M]) Info(ctx context.Context, refresh bool) (*RouterInfo, error) {
 	r.mu.Lock()
 	if refresh {
 		r.info = nil
@@ -202,9 +261,20 @@ func (r *Router) Info(ctx context.Context, refresh bool) (*RouterInfo, error) {
 	}
 }
 
-// refresh starts a background metadata load under its own budget unless the cached copy is fresh
-// or a load is already running; it returns the running load, or nil when the cache is fresh.
-func (r *Router) refresh() *infoLoad {
+// Check compares the handle's candidates with the deployed router's (what `grad check` runs).
+func (r *RouterHandle[M]) Check(ctx context.Context) (*ContractCheck, error) {
+	info, err := r.Info(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	var local []string
+	if len(r.Candidates) > 0 {
+		local = r.Candidates
+	}
+	return checkRouterCandidates(local, info.Contract, r.Fallback), nil
+}
+
+func (r *RouterHandle[M]) refresh() *infoLoad {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.info != nil && time.Since(r.infoAt) < RouterInfoTTL {
@@ -231,9 +301,7 @@ func (r *Router) refresh() *infoLoad {
 	return load
 }
 
-// currentInfo is the cached metadata (stale too, while a refresh runs), or else the running load,
-// waited for only until the caller's own deadline; the load goes on for later calls.
-func (r *Router) currentInfo(ctx context.Context) (*RouterInfo, error) {
+func (r *RouterHandle[M]) currentInfo(ctx context.Context) (*RouterInfo, error) {
 	load := r.refresh()
 	r.mu.Lock()
 	cached := r.info
@@ -249,26 +317,58 @@ func (r *Router) currentInfo(ctx context.Context) (*RouterInfo, error) {
 	}
 }
 
-// pinned is org/name/version: the version whose candidates are offered (a production alias moves).
-func (r *Router) pinned(info *RouterInfo) string {
-	if len(strings.Split(r.Name, "/")) == 2 && info.VersionName != "" {
-		return r.Name + "/" + info.VersionName
+// direct is the model to send without reading metadata, when the name gives the organization.
+func (r *RouterHandle[M]) direct() string {
+	if r.Ref.Org == "" {
+		return ""
 	}
-	return r.Name
+	model := r.Ref.Org + "/" + r.Ref.Model
+	if r.Ref.Version != "" {
+		model += "/" + r.Ref.Version
+	}
+	return model
 }
 
-func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perCall []string) (*RouterSelection, error) {
-	offered := perCall
-	if len(offered) == 0 {
-		offered = r.Candidates
+func (r *RouterHandle[M]) trainedFallback(offered []string) string {
+	r.mu.Lock()
+	info := r.info
+	r.mu.Unlock()
+	if info == nil || info.FallbackModel == "" {
+		if len(offered) > 0 {
+			return offered[0]
+		}
+		return ""
 	}
-	model := r.Name
-	if len(offered) == 0 {
+	fb, _ := callFallback("", info.FallbackModel, offered)
+	return fb
+}
+
+func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]any, perCall []string) (*RouterSelection[M], bool, error) {
+	offered := firstNonEmpty(perCall, r.Candidates)
+	model := r.direct()
+	usedInfo := false
+	if len(offered) == 0 || model == "" {
+		usedInfo = true
 		info, err := r.currentInfo(ctx)
 		if err != nil {
-			return nil, err
+			return nil, usedInfo, err
 		}
-		offered, model = info.Candidates, r.pinned(info)
+		if len(offered) == 0 {
+			offered = info.Candidates
+		}
+		model = info.Contract.ServedAs
+	} else if len(r.Candidates) > 0 {
+		r.refresh() // Load the contract in the background, to check the candidates.
+	}
+	if len(r.Candidates) > 0 {
+		r.mu.Lock()
+		info := r.info
+		r.mu.Unlock()
+		if info != nil {
+			if err := checkRouterCandidates(r.Candidates, info.Contract, r.Fallback).mismatch(); err != nil {
+				return nil, usedInfo, err
+			}
+		}
 	}
 	body := map[string]any{
 		"model":     model,
@@ -285,13 +385,13 @@ func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perC
 	if err != nil {
 		var notFound *NotFoundError
 		if errors.As(err, &notFound) {
-			return nil, &RouterError{Message: "HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only)", Cause: err}
+			return nil, usedInfo, &RouterError{Message: "HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only)", Cause: err}
 		}
-		return nil, err
+		return nil, usedInfo, err
 	}
 	raw, ok := out.Answers[routerQuestion]
 	if !ok {
-		return nil, &RouterError{Message: "the router's answer is missing"}
+		return nil, usedInfo, &RouterError{Message: "the router's answer is missing"}
 	}
 	var answer struct {
 		Choice        *string            `json:"choice"`
@@ -299,55 +399,52 @@ func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perC
 		Probabilities map[string]float64 `json:"probabilities"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil || answer.Choice == nil || answer.Probabilities == nil {
-		return nil, &RouterError{Message: "the router's answer is invalid", Cause: err}
+		return nil, usedInfo, &RouterError{Message: "the router's answer is invalid", Cause: err}
 	}
 	if !contains(offered, *answer.Choice) {
-		return nil, &RouterError{Message: fmt.Sprintf("the router chose %q, which was not offered", *answer.Choice)}
+		return nil, usedInfo, &RouterError{Message: fmt.Sprintf("the router chose %q, which was not offered", *answer.Choice)}
 	}
 	if !isProbability(answer.Confidence) {
-		return nil, &RouterError{Message: "the router's confidence is invalid"}
+		return nil, usedInfo, &RouterError{Message: "the router's confidence is invalid"}
 	}
 	for _, p := range answer.Probabilities {
 		if !isProbability(&p) {
-			return nil, &RouterError{Message: "the router's probabilities are invalid"}
+			return nil, usedInfo, &RouterError{Message: "the router's probabilities are invalid"}
 		}
 	}
-	return &RouterSelection{
-		Model:         *answer.Choice,
+	version := ""
+	if parts := strings.Split(out.Model, "/"); len(parts) == 3 {
+		version = parts[2]
+	}
+	return &RouterSelection[M]{
+		Model:         M(*answer.Choice),
 		Confidence:    answer.Confidence,
 		Probabilities: answer.Probabilities,
+		ID:            decisionID,
+		Version:       version,
 		DecisionID:    decisionID,
 		RouterVersion: out.Model,
-	}, nil
+	}, usedInfo, nil
 }
 
-func (r *Router) fetchInfo(ctx context.Context) (*RouterInfo, error) {
-	parts := strings.Split(r.Name, "/")
-	if (len(parts) != 2 && len(parts) != 3) || contains(parts, "") {
-		return nil, &RouterError{Message: fmt.Sprintf("router name %q must be \"org/name\" or \"org/name/version\"", r.Name)}
+func (r *RouterHandle[M]) fetchInfo(ctx context.Context) (*RouterInfo, error) {
+	get := func(ctx context.Context, path string, out any) error {
+		return r.do(ctx, generated.RequestSpec{Method: "GET", Path: path}, out)
 	}
-	var whoami struct {
-		WorkspaceID    string `json:"workspace_id"`
-		DeploymentMode string `json:"deployment_mode"`
-	}
-	if err := r.do(ctx, generated.RequestSpec{Method: "GET", Path: "/v1/whoami"}, &whoami); err != nil {
+	id, err := r.c.identity(ctx, get)
+	if err != nil {
 		return nil, err
 	}
-	if whoami.DeploymentMode == "self-hosted" {
-		return nil, &RouterError{Message: "routers are served on Gradiated Cloud only"}
+	if r.Ref.Org != "" && r.Ref.Org != id.org {
+		return nil, &RouterError{Message: fmt.Sprintf("router %s belongs to another organization than this API key (%s)", r.Name, id.org)}
 	}
-	if whoami.WorkspaceID == "" {
-		return nil, &RouterError{Message: "could not resolve the workspace for this API key"}
-	}
-	base := "/api/v1/workspaces/" + url.PathEscape(whoami.WorkspaceID) + "/tasks/" + url.PathEscape(parts[1])
-	reference := ""
-	if len(parts) == 3 {
-		reference = parts[2]
-	} else {
+	base := "/api/v1/workspaces/" + url.PathEscape(id.workspaceID) + "/tasks/" + url.PathEscape(r.Ref.Model)
+	reference := r.Ref.Version
+	if reference == "" {
 		var task struct {
 			ProductionVersionID *string `json:"production_version_id"`
 		}
-		if err := r.do(ctx, generated.RequestSpec{Method: "GET", Path: base}, &task); err != nil {
+		if err := get(ctx, base, &task); err != nil {
 			return nil, err
 		}
 		if task.ProductionVersionID == nil || *task.ProductionVersionID == "" {
@@ -355,36 +452,39 @@ func (r *Router) fetchInfo(ctx context.Context) (*RouterInfo, error) {
 		}
 		reference = *task.ProductionVersionID
 	}
-	var version struct {
-		ID      string `json:"id"`
-		Name    string `json:"name"`
-		Adapter struct {
-			Format        string   `json:"format"`
-			Candidates    []string `json:"candidates"`
-			FallbackModel string   `json:"fallback_model"`
-		} `json:"adapter"`
-	}
-	if err := r.do(ctx, generated.RequestSpec{Method: "GET", Path: base + "/versions/" + url.PathEscape(reference)}, &version); err != nil {
+	var raw json.RawMessage
+	if err := get(ctx, base+"/versions/"+url.PathEscape(reference), &raw); err != nil {
 		return nil, err
 	}
-	if version.Adapter.Format != "router_bundle" {
+	decoded, err := decodeOrdered(raw)
+	if err != nil {
+		return nil, &RouterError{Message: "invalid router metadata", Cause: err}
+	}
+	version := asOmap(decoded)
+	if asString(asOmap(version.get("adapter")).get("format")) != "router_bundle" && asString(asOmap(version.get("contract")).get("kind")) != "router" {
 		return nil, &RouterError{Message: fmt.Sprintf("%s is not a router", r.Name)}
 	}
-	if len(version.Adapter.Candidates) == 0 {
-		return nil, &RouterError{Message: fmt.Sprintf("router %s lists no candidates", r.Name)}
+	contract, err := contractFromVersion(r.Ref.Model, id.org, version, nil)
+	if err != nil {
+		return nil, &RouterError{Message: err.Error(), Cause: err}
 	}
-	if err := checkCandidates(version.Adapter.Candidates); err != nil {
+	if err := checkCandidates(contract.Candidates); err != nil {
 		return nil, err
 	}
-	info := &RouterInfo{Name: r.Name, VersionID: version.ID, VersionName: version.Name, Candidates: version.Adapter.Candidates, FallbackModel: version.Adapter.FallbackModel}
-	if info.FallbackModel != r.Fallback {
+	info := &RouterInfo{Name: r.Name, VersionID: contract.VersionID, VersionName: contract.Version, Candidates: contract.Candidates, FallbackModel: contract.Fallback, Fingerprint: contract.Fingerprint, Contract: contract}
+	if r.Fallback != "" && info.FallbackModel != r.Fallback {
 		r.logger.Warn("grad: router was trained with another fallback", "router", r.Name, "trained", info.FallbackModel, "fallback", r.Fallback)
+	}
+	if len(r.Candidates) > 0 {
+		for _, w := range checkRouterCandidates(r.Candidates, contract, r.Fallback).Warnings {
+			r.logger.Warn("grad: "+w, "router", r.Name)
+		}
 	}
 	return info, nil
 }
 
 // do sends one request without retries: a router answer is only useful before the LLM call it precedes.
-func (r *Router) do(ctx context.Context, spec generated.RequestSpec, out any, opts ...generated.RequestOption) error {
+func (r *RouterHandle[M]) do(ctx context.Context, spec generated.RequestSpec, out any, opts ...generated.RequestOption) error {
 	api, err := r.c.api()
 	if err != nil {
 		return err
@@ -394,6 +494,20 @@ func (r *Router) do(ctx context.Context, spec generated.RequestSpec, out any, op
 		opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 	}
 	return api.T.DoJSON(ctx, spec, out, opts...)
+}
+
+// CheckRouter compares candidates with a deployed router's contract, as `grad check` does.
+func CheckRouter(ctx context.Context, c *Client, name string, candidates []string) (*ContractCheck, error) {
+	return Router[string](c, name, RouterOptions{Candidates: candidates, Timeout: DefaultModelTimeout}).Check(ctx)
+}
+
+func firstNonEmpty(lists ...[]string) []string {
+	for _, l := range lists {
+		if len(l) > 0 {
+			return l
+		}
+	}
+	return nil
 }
 
 // callFallback is a fallback this call allows: an explicit one, else the router's, else the
@@ -449,23 +563,18 @@ func routerReason(ctx context.Context, err error) string {
 	if routerErr, ok := err.(*RouterError); ok {
 		return routerErr.Message
 	}
+	var dme *DeployedModelError
+	if errors.As(err, &dme) {
+		return dme.Message
+	}
 	var timeout *TimeoutError
 	if errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "timed out"
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		var gateway struct {
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		detail := apiErr.Detail
-		if json.Unmarshal(apiErr.Body, &gateway) == nil && gateway.Error.Message != "" {
-			detail = gateway.Error.Message
-		}
-		if detail != "" {
-			return fmt.Sprintf("HTTP %d: %s", apiErr.Status, detail)
+		if apiErr.Detail != "" {
+			return fmt.Sprintf("HTTP %d: %s", apiErr.Status, apiErr.Detail)
 		}
 		return fmt.Sprintf("HTTP %d", apiErr.Status)
 	}

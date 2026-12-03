@@ -1,9 +1,11 @@
 """Trained routers served on Gradiated Cloud: ask which model to call, then call it yourself.
 
-``client.router(name, fallback=...)`` returns a :class:`Router`. :meth:`Router.select` sends the
-chat ``messages`` to the router (a SystemOne ``choice`` question whose options are the candidate
-models) and returns the model to call. It fails open: on a timeout or any error it returns the
-``fallback`` model with ``fallback=True`` and logs a warning, unless ``strict=True``.
+``client.router(name, candidates=Models)`` returns a :class:`Router`. :meth:`Router.select` sends
+the chat ``messages`` to the router (a SystemOne ``choice`` question whose options are the candidate
+models) and returns the model to call. ``candidates`` is optional: a ``Literal`` or ``Enum`` of model
+IDs types ``pick.model`` and is checked against the deployed router's candidates. It fails open: on
+a timeout, any error or a candidate mismatch it returns the fallback with ``fallback=True`` and
+logs a warning, unless ``strict=True``.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ import math
 import threading
 import time
 from collections.abc import Mapping, Sequence
+import enum
+import typing
 from dataclasses import dataclass, field
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -23,11 +27,13 @@ from urllib.parse import quote
 import httpx
 
 from ._errors import GradError
+from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
+from .deployed import ModelRef, cloud_identity
 
 if TYPE_CHECKING:
     from .client import Grad
 
-__all__ = ["DEFAULT_ROUTER_TIMEOUT", "Router", "RouterError", "RouterInfo", "RouterSelection"]
+__all__ = ["DEFAULT_ROUTER_TIMEOUT", "Router", "RouterError", "RouterInfo", "RouterSelection", "check_router"]
 
 log = logging.getLogger("grad.router")
 T = TypeVar("T")
@@ -92,12 +98,25 @@ class RouterSelection:
     and the other fields are empty.
     """
 
-    model: str
+    model: Any
+    """The model to call: a ``str``, or your ``Enum``'s member when ``candidates`` is an Enum."""
     confidence: float | None = None
     probabilities: dict[str, float] = field(default_factory=dict)
     decision_id: str | None = None
     router_version: str | None = None
     fallback: bool = False
+
+    @property
+    def id(self) -> str | None:
+        """The decision ID (the gateway's generation ID); same as ``decision_id``."""
+        return self.decision_id
+
+    @property
+    def version(self) -> str | None:
+        """The router version that answered (its name)."""
+        if not self.router_version:
+            return None
+        return self.router_version.rsplit("/", 1)[-1] if self.router_version.count("/") == 2 else None
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,9 @@ class RouterInfo:
     version_name: str
     candidates: tuple[str, ...]
     fallback_model: str
+    fingerprint: str = ""
+    """The deployed version's contract fingerprint (docs/MODEL_CONTRACTS.md)."""
+    contract: Contract | None = field(default=None, compare=False, repr=False)
 
 
 class Router:
@@ -119,18 +141,22 @@ class Router:
         client: Grad,
         name: str,
         *,
-        fallback: str,
-        candidates: Sequence[str] | None = None,
+        candidates: Any = None,
+        fallback: Any = None,
         timeout: float = DEFAULT_ROUTER_TIMEOUT,
     ) -> None:
         if not isinstance(name, str) or not name.strip():
-            raise ValueError("router name is required, e.g. 'acme/support-router'.")
-        if not isinstance(fallback, str) or not fallback.strip():
-            raise ValueError("fallback is required: the model select() returns when the router cannot answer.")
+            raise ValueError("router name is required, e.g. 'support-router' or 'support-router@v3'.")
+        self.ref = ModelRef.parse(name)
+        if fallback is not None and not (isinstance(fallback, (str, enum.Enum)) and _model_id(fallback).strip()):
+            raise ValueError("fallback must be a model name.")
         self._client = client
         self.name = name.strip()
-        self.fallback = fallback.strip()
-        self.candidates: tuple[str, ...] | None = _candidate_list(candidates) if candidates is not None else None
+        self._enum: type[enum.Enum] | None = candidates if isinstance(candidates, type) and issubclass(candidates, enum.Enum) else None
+        self.candidates: tuple[str, ...] | None = _native_candidates(candidates) if candidates is not None else None
+        self.fallback: str | None = _model_id(fallback).strip() if fallback is not None else None
+        if self.fallback is not None and self.candidates is not None and self.fallback not in self.candidates:
+            raise ValueError("fallback must be one of the router's candidates.")
         self.timeout = _positive(timeout, "timeout")
         self._info: RouterInfo | None = None
         self._info_at = 0.0
@@ -138,7 +164,7 @@ class Router:
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
-        return f"Router(name={self.name!r}, fallback={self.fallback!r})"
+        return f"Router(name={self.name!r}, fallback={self.fallback!r})" if self.fallback else f"Router(name={self.name!r})"
 
     def select(
         self,
@@ -163,28 +189,49 @@ class Router:
         router's out, as in a provider outage) the first of ``candidates``.
         """
         state = _messages(messages)
-        offered = _candidate_list(candidates) if candidates is not None else None
-        fallback = _call_fallback(fallback, self.fallback, offered)
+        offered = self._subset(candidates) if candidates is not None else None
+        explicit = _model_id(fallback) if fallback is not None else None
+        chosen = _call_fallback(explicit, self.fallback, offered) if (explicit is not None or self.fallback is not None) else None
         deadline = time.monotonic() + _positive(timeout if timeout is not None else self.timeout, "timeout")
-        from_info = offered is None and not self.candidates
+        model = self._direct_model()
+        used_info = False
         try:
-            model = self.name
             if offered is None:
                 offered = self.candidates
-            if offered is None:
+            if offered is None or model is None:
+                used_info = True
                 info = self._current_info(deadline)
-                offered = info.candidates
+                if offered is None:
+                    offered = info.candidates
                 model = self._pinned(info)
-            return _bounded(lambda: self._select(state, offered, model, deadline), deadline)
+            elif self.candidates is not None:
+                self._refresh()  # Load the contract in the background, to check the candidates.
+            self._check_cached()
+            pick = _bounded(lambda: self._select(state, offered, model, deadline), deadline)
+            return pick if self._enum is None else RouterSelection(**{**pick.__dict__, "model": self._enum(pick.model)})
         except Exception as exc:  # noqa: BLE001 - every router failure falls back
-            if from_info and getattr(exc, "status", None) in _STALE_METADATA:
+            if used_info and getattr(exc, "status", None) in _STALE_METADATA:
                 with self._lock:
                     self._info = None  # The next call re-reads the production version's candidates.
+            if strict and isinstance(exc, ContractMismatch):
+                raise
             reason = _reason(exc)
             if strict:
                 raise RouterError(f"Router {self.name} failed: {reason}") from exc
-            log.warning("router %s failed (%s); using fallback %s", self.name, reason, fallback)
-            return RouterSelection(model=fallback, fallback=True)
+            if chosen is None:
+                chosen = self._trained_fallback(offered)
+            if chosen is None:
+                raise RouterError(
+                    f"Router {self.name} failed ({reason}) before its trained fallback was known: pass fallback= to fail open."
+                ) from exc
+            log.warning("router %s failed (%s); using fallback %s", self.name, reason, chosen)
+            return RouterSelection(model=self._enum(chosen) if self._enum is not None else chosen, fallback=True)
+
+    def check(self, *, timeout: float | None = None) -> ContractCheck:
+        """Compare this handle's ``candidates`` with the deployed router's (what ``grad check`` runs)."""
+        info = self.info(timeout=timeout)
+        assert info.contract is not None
+        return check_router(self.candidates, info.contract, fallback=self.fallback)
 
     def info(self, *, refresh: bool = False, timeout: float | None = None) -> RouterInfo:
         """The production version's candidates and trained fallback (cached for 5 minutes, and dropped
@@ -205,7 +252,39 @@ class Router:
 
     def _pinned(self, info: RouterInfo) -> str:
         """``org/name/version``: the version whose candidates are offered (a production alias moves)."""
-        return f"{self.name}/{info.version_name}" if len(self.name.split("/")) == 2 and info.version_name else self.name
+        return info.contract.served_as if info.contract is not None else self.name
+
+    def _direct_model(self) -> str | None:
+        """The model to send without reading metadata: ``org/name`` (production) or
+        ``org/name/version``, when the name gives the organization."""
+        if self.ref.org is None:
+            return None
+        base = f"{self.ref.org}/{self.ref.model}"
+        return f"{base}/{self.ref.version}" if self.ref.version else base
+
+    def _subset(self, candidates: Any) -> tuple[str, ...]:
+        names = _candidate_list([_model_id(c) for c in _iterable(candidates)])
+        if self.candidates is not None:
+            unknown = [n for n in names if n not in self.candidates]
+            if unknown:
+                raise ValueError(f"candidates {unknown} aren't among the router's candidates {list(self.candidates)}.")
+        return names
+
+    def _check_cached(self) -> None:
+        """Raise ContractMismatch when typed candidates don't fit the loaded contract."""
+        if self.candidates is None:
+            return
+        with self._lock:
+            info = self._info
+        if info is not None and info.contract is not None:
+            check_router(self.candidates, info.contract, fallback=self.fallback).raise_for_mismatch()
+
+    def _trained_fallback(self, offered: Sequence[str] | None) -> str | None:
+        with self._lock:
+            info = self._info
+        if info is None or not info.fallback_model:
+            return offered[0] if offered else None
+        return _call_fallback(None, info.fallback_model, offered)
 
     def _refresh(self) -> Future[RouterInfo] | None:
         """Start a background metadata load unless the cached copy is fresh or one is in flight."""
@@ -262,39 +341,43 @@ class Router:
         )
 
     def _fetch_info(self, deadline: float) -> RouterInfo:
-        parts = self.name.split("/")
-        if len(parts) not in (2, 3) or not all(parts):
-            raise RouterError(f"router name {self.name!r} must be 'org/name' or 'org/name/version'")
-        whoami = _json(_ok(self._send("GET", "/v1/whoami", deadline)))
-        whoami = whoami if isinstance(whoami, dict) else {}
-        if whoami.get("deployment_mode") == "self-hosted":
-            raise RouterError("routers are served on Gradiated Cloud only")
-        workspace = whoami.get("workspace_id")
-        if not isinstance(workspace, str) or not workspace:
-            raise RouterError("could not resolve the workspace for this API key")
-        base = f"/api/v1/workspaces/{quote(workspace, safe='')}/tasks/{quote(parts[1], safe='')}"
-        reference = parts[2] if len(parts) == 3 else None
+        def get(path: str, until: float) -> dict[str, Any]:
+            data = _json(_ok(self._send("GET", path, until)))
+            return data if isinstance(data, dict) else {}
+
+        identity = cloud_identity(self._client, deadline, get)
+        if self.ref.org is not None and self.ref.org != identity.org:
+            raise RouterError(f"router {self.name} belongs to another organization than this API key ({identity.org})")
+        base = f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/tasks/{quote(self.ref.model, safe='')}"
+        reference = self.ref.version
         if reference is None:
             task = _json(_ok(self._send("GET", base, deadline)))
             reference = task.get("production_version_id") if isinstance(task, dict) else None
             if not isinstance(reference, str) or not reference:
                 raise RouterError(f"router {self.name} has no production version")
         version = _json(_ok(self._send("GET", f"{base}/versions/{quote(reference, safe='')}", deadline)))
-        adapter = version.get("adapter") if isinstance(version, dict) else None
-        if not isinstance(adapter, dict) or adapter.get("format") != "router_bundle":
+        contract = contract_from_version(model=self.ref.model, org=identity.org, version=version if isinstance(version, dict) else {})
+        if contract.kind != "router":
             raise RouterError(f"{self.name} is not a router")
+        _candidate_list(contract.candidates)
         info = RouterInfo(
             name=self.name,
-            version_id=str(version.get("id", "")),
-            version_name=str(version.get("name", "")),
-            candidates=_candidate_list(adapter.get("candidates")),
-            fallback_model=str(adapter.get("fallback_model", "")),
+            version_id=contract.version_id,
+            version_name=contract.version,
+            candidates=contract.candidates,
+            fallback_model=contract.fallback or "",
+            fingerprint=contract.fingerprint,
+            contract=contract,
         )
-        if info.fallback_model != self.fallback:
+        if self.fallback is not None and info.fallback_model != self.fallback:
             log.warning(
                 "router %s was trained with fallback %s; this handle falls back to %s",
                 self.name, info.fallback_model, self.fallback,
             )
+        if self.candidates is not None:
+            check = check_router(self.candidates, contract, fallback=self.fallback)
+            for warning in check.warnings:
+                log.warning("router %s: %s", self.name, warning)
         with self._lock:
             self._info, self._info_at = info, time.monotonic()
         return info
@@ -318,13 +401,50 @@ class Router:
         )
 
 
-def _call_fallback(explicit: str | None, default: str, offered: Sequence[str] | None) -> str:
+def check_router(local: Sequence[str] | None, contract: Contract, *, fallback: str | None = None) -> ContractCheck:
+    """Your candidates compared with the deployed router's: a candidate it can't choose is an error;
+    trained candidates you leave out are a warning (they're never offered)."""
+    from .contracts import fingerprint, structure
+
+    trained = list(contract.candidates)
+    mine = list(local) if local is not None else trained
+    errors = [f"{c!r} is not a candidate the deployed router was trained on (trained: {', '.join(trained)})" for c in mine if c not in trained]
+    warnings = [f"{c!r} is a trained candidate your candidates leave out (never offered)" for c in trained if c not in mine]
+    if fallback is not None and contract.fallback and fallback != contract.fallback:
+        warnings.append(f"the router was trained with fallback {contract.fallback!r}; this handle falls back to {fallback!r}")
+    local_fp = fingerprint("router", structure("router", candidates=mine, fallback=fallback or contract.fallback))
+    return ContractCheck(contract=contract, local_fingerprint=local_fp, errors=tuple(errors), warnings=tuple(warnings))
+
+
+def _model_id(value: Any) -> str:
+    return str(value.value) if isinstance(value, enum.Enum) else str(value)
+
+
+def _iterable(candidates: Any) -> list[Any]:
+    if isinstance(candidates, (str, bytes)):
+        raise ValueError("candidates must be a list of model names, a Literal or an Enum, not one string.")
+    if isinstance(candidates, type) and issubclass(candidates, enum.Enum):
+        return [m.value for m in candidates]
+    if typing.get_origin(candidates) is typing.Literal:
+        return list(typing.get_args(candidates))
+    if isinstance(candidates, Sequence) or isinstance(candidates, (set, frozenset)):
+        return list(candidates)
+    raise ValueError("candidates must be a Literal or Enum of model IDs, or a list of them.")
+
+
+def _native_candidates(candidates: Any) -> tuple[str, ...]:
+    return _candidate_list([_model_id(c) for c in _iterable(candidates)])
+
+
+def _call_fallback(explicit: str | None, default: str | None, offered: Sequence[str] | None) -> str:
     if explicit is not None:
         if not isinstance(explicit, str) or not explicit.strip():
             raise ValueError("fallback must be a model name.")
         if offered is not None and explicit.strip() not in offered:
             raise ValueError("fallback must be one of this call's candidates.")
         return explicit.strip()
+    if default is None:
+        raise ValueError("no fallback")
     return default if offered is None or default in offered else offered[0]
 
 

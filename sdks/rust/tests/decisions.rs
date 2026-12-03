@@ -1,0 +1,806 @@
+//! `client.decision::<T>()`, contracts and fingerprints, typed routers and `client.deploy()`.
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use grad::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use support::mock::{MockServer, Recorded, Reply};
+
+const WS: &str = "0193a1b2-0000-7000-8000-000000000001";
+const VERSION: &str = "0193a1b2-0000-7000-8000-0000000000bb";
+const GENERATION: &str = "0193a1b2-0000-7000-8000-0000000000ff";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Team {
+    Billing,
+    Technical,
+    Account,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+struct Triage {
+    /// Does this ticket need a human right now?
+    escalate: bool,
+    /// Which team should handle it?
+    category: Team,
+    /// How urgent is it?
+    #[schemars(range(min = 1, max = 5))]
+    urgency: u8,
+}
+
+fn task() -> String {
+    format!("/api/v1/workspaces/{WS}/tasks/support-triage")
+}
+
+fn adapter() -> Value {
+    json!({"format": "decision_bundle", "source": {"kind": "grad", "artifact_id": "support-triage@2026-12-03-1"}, "questions": {
+        "escalate": {"type": "noul", "options": ["true", "false"]},
+        "category": {"type": "choice", "options": ["billing", "technical", "account"]},
+        "urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"]},
+    }})
+}
+
+fn answers(asked: &Value) -> Value {
+    let all = json!({
+        "escalate": {"type": "noul", "noul": 0.93},
+        "category": {"type": "choice", "choice": "billing", "confidence": 0.81, "probabilities": {"billing": 0.81, "technical": 0.1, "account": 0.09}},
+        "urgency": {"type": "score", "score": 2.2, "confidence": 0.5, "legend": {}, "probabilities": {"0": 0.05, "1": 0.15, "2": 0.4, "3": 0.3, "4": 0.1}},
+    });
+    let mut out = serde_json::Map::new();
+    for name in asked.as_object().unwrap().keys() {
+        out.insert(name.clone(), all[name].clone());
+    }
+    Value::Object(out)
+}
+
+fn cloud_with(
+    adapter: Value,
+    systemone: impl Fn(&Recorded) -> Reply + Send + Sync + 'static,
+) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    move |r: &Recorded| {
+        let task = task();
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/whoami") => {
+                Reply::json(200, json!({"workspace_id": WS, "deployment_mode": "cloud"}))
+            }
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "organization_slug": "acme"}),
+            ),
+            ("GET", p) if p == task => {
+                Reply::json(200, json!({"id": "t", "production_version_id": VERSION}))
+            }
+            ("GET", p) if p == format!("{task}/versions/{VERSION}") => Reply::json(
+                200,
+                json!({"id": VERSION, "name": "2026-12-03-1", "adapter": adapter}),
+            ),
+            ("GET", p) if p == format!("{task}/versions/v2") => Reply::json(
+                200,
+                json!({"id": VERSION, "name": "v2", "adapter": adapter}),
+            ),
+            ("GET", p) if p == format!("{task}/versions") => Reply::json(
+                200,
+                json!({"data": [{"id": VERSION, "name": "2026-12-03-1"}]}),
+            ),
+            ("GET", "/v1/artifacts/support-triage%402026-12-03-1") => Reply::json(
+                200,
+                json!({"id": "support-triage@2026-12-03-1", "manifest": {"questions": {
+                    "escalate": {"type": "noul", "options": ["true", "false"], "instructions": "Does this ticket need a human right now?", "criteria": null},
+                    "category": {"type": "choice", "options": ["billing", "technical", "account"], "instructions": "Which team should handle it? (trained)", "criteria": {"billing": "Charges", "technical": null, "account": null}},
+                    "urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["1", "2", "3", "4", "5"]},
+                }}}),
+            ),
+            ("POST", "/v1/systemone") => systemone(r),
+            _ => Reply::problem(404, "route_not_found", "no mock route"),
+        }
+    }
+}
+
+fn answering(r: &Recorded) -> Reply {
+    Reply::json(200, json!({"model": "acme/support-triage/2026-12-03-1", "answers": answers(&r.json()["questions"]), "usage": {"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}}))
+        .with_header("x-gradiated-generation-id", GENERATION)
+}
+
+fn client(srv: &MockServer) -> Client {
+    Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url(&srv.url)
+        .api_key("grad_test_key")
+        .retry_base_delay(Duration::from_millis(5))
+        .build()
+        .unwrap()
+}
+
+fn kind(err: &Error) -> Option<ModelErrorKind> {
+    match err {
+        Error::Model(m) => Some(m.kind),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn decide_sends_the_trained_wording_and_types_the_answers() {
+    let srv = MockServer::start(cloud_with(adapter(), answering));
+    let triage = client(&srv).decision::<Triage>("support-triage").unwrap();
+    let r = triage
+        .decide(&json!({"subject": "Refund"}), DecideOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        r.value,
+        Some(Triage {
+            escalate: true,
+            category: Team::Billing,
+            urgency: 3
+        })
+    );
+    assert_eq!(
+        (
+            r.id.as_deref(),
+            r.version.as_deref(),
+            r.model.as_str(),
+            r.usage.input_tokens
+        ),
+        (
+            Some(GENERATION),
+            Some("2026-12-03-1"),
+            "support-triage",
+            120
+        )
+    );
+    assert_eq!(
+        r.answers["escalate"],
+        Answer::YesNo {
+            value: true,
+            probability: 0.93
+        }
+    );
+    match &r.answers["urgency"] {
+        Answer::Score {
+            value,
+            expected,
+            probabilities,
+            ..
+        } => {
+            assert_eq!(value, &json!(3));
+            assert!((expected.unwrap() - 3.25).abs() < 1e-9);
+            assert_eq!(probabilities["5"], 0.1);
+        }
+        other => panic!("{other:?}"),
+    }
+    let body = srv.last("POST", "/v1/systemone").unwrap().json();
+    assert_eq!(body["model"], "acme/support-triage/2026-12-03-1");
+    assert_eq!(
+        body["questions"]["category"]["instructions"],
+        "Which team should handle it? (trained)"
+    );
+
+    let one = triage
+        .decide(
+            &json!("plain text"),
+            DecideOptions {
+                only: Some(vec!["escalate".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((one.value, one.values.len()), (None, 1));
+    assert_eq!(srv.count("GET", "/v1/whoami"), 1);
+    let bad = triage
+        .decide(
+            &json!("x"),
+            DecideOptions {
+                only: Some(vec!["nope".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&bad), Some(ModelErrorKind::InvalidInput));
+    assert_eq!(
+        kind(
+            &triage
+                .decide(&Value::Null, DecideOptions::default())
+                .await
+                .unwrap_err()
+        ),
+        Some(ModelErrorKind::InvalidInput)
+    );
+    let many = triage
+        .decide_many(
+            &[json!("a"), json!("b"), json!("c")],
+            DecideOptions {
+                only: Some(vec!["escalate".into()]),
+                ..Default::default()
+            },
+            Some(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(many.len(), 3);
+
+    let pinned = client(&srv)
+        .decision::<Triage>("support-triage@v2")
+        .unwrap();
+    assert_eq!(
+        pinned
+            .decide(&json!("x"), DecideOptions::default())
+            .await
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("v2")
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/systemone").unwrap().json()["model"],
+        "acme/support-triage/v2"
+    );
+}
+
+#[tokio::test]
+async fn drift_is_a_contract_mismatch_and_check_reports_warnings() {
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum Drifted {
+        Billing,
+        Technical,
+        Refunds,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct DriftedTriage {
+        /// Team?
+        category: Drifted,
+        /// Urgent?
+        #[schemars(range(min = 1, max = 3))]
+        urgency: u8,
+        /// Angry?
+        sentiment: bool,
+    }
+    let srv = MockServer::start(cloud_with(adapter(), answering));
+    let err = client(&srv)
+        .decision::<DriftedTriage>("support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(ModelErrorKind::ContractMismatch));
+    let text = err.to_string();
+    for want in [
+        "category: 'refunds' is not an option the deployed model was trained on",
+        "category: the deployed model can answer 'account', which your schema doesn't allow",
+        "urgency: trained with 5 levels, your schema has 3",
+        "sentiment: not a question the deployed model was trained on",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    assert_eq!(srv.count("POST", "/v1/systemone"), 0);
+
+    let check = client(&srv)
+        .decision::<Triage>("support-triage")
+        .unwrap()
+        .check()
+        .await
+        .unwrap();
+    assert!(check.ok());
+    assert_eq!(check.local_fingerprint, check.contract.fingerprint);
+    assert!(
+        check.warnings.contains(
+            &"category: the wording differs from training; the trained wording is sent".to_string()
+        ),
+        "{:?}",
+        check.warnings
+    );
+    assert!(check.report().starts_with("✓ support-triage@2026-12-03-1"));
+    assert!(client(&srv)
+        .check_decision::<Triage>("support-triage")
+        .await
+        .unwrap()
+        .ok());
+}
+
+#[tokio::test]
+async fn failures_are_typed_and_retried_and_default_answers() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let srv = MockServer::start(cloud_with(adapter(), move |r| {
+        if c.fetch_add(1, Ordering::SeqCst) < 2 {
+            Reply::json(503, json!({"error": {"message": "busy"}})).with_header("retry-after", "0")
+        } else {
+            answering(r)
+        }
+    }));
+    let triage = client(&srv).decision::<Triage>("support-triage").unwrap();
+    assert!(
+        triage
+            .decide(&json!("x"), DecideOptions::default())
+            .await
+            .unwrap()
+            .value
+            .unwrap()
+            .escalate
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let cases: Vec<(u16, Value, ModelErrorKind, &str)> = vec![
+        (
+            503,
+            json!({"error": {"code": "unavailable", "message": "no capacity"}}),
+            ModelErrorKind::Unavailable,
+            "no capacity",
+        ),
+        (
+            429,
+            json!({"error": {"message": "slow down"}}),
+            ModelErrorKind::RateLimited,
+            "slow down",
+        ),
+        (
+            422,
+            json!({"error": {"code": "invalid_question", "message": "options differ"}}),
+            ModelErrorKind::InvalidInput,
+            "options differ",
+        ),
+        (
+            404,
+            json!({"error": {"message": "model not found"}}),
+            ModelErrorKind::NotFound,
+            "Gradiated Cloud only",
+        ),
+        (
+            200,
+            json!({"answers": {"escalate": {"type": "noul", "noul": 2}}}),
+            ModelErrorKind::Unavailable,
+            "probability",
+        ),
+        (
+            200,
+            json!({}),
+            ModelErrorKind::Unavailable,
+            "answers are missing",
+        ),
+        (
+            200,
+            json!({"answers": {"escalate": {"type": "choice"}}}),
+            ModelErrorKind::Unavailable,
+            "answer type",
+        ),
+    ];
+    for (status, body, want, text) in cases {
+        let srv = MockServer::start(cloud_with(adapter(), move |_| {
+            Reply::json(status, body.clone()).with_header("retry-after", "0")
+        }));
+        let mut triage = client(&srv).decision::<Triage>("support-triage").unwrap();
+        triage.base.max_retries = 1;
+        let only = DecideOptions {
+            only: Some(vec!["escalate".into()]),
+            ..Default::default()
+        };
+        let err = triage.decide(&json!("x"), only.clone()).await.unwrap_err();
+        assert_eq!(kind(&err), Some(want), "{status}: {err}");
+        assert!(err.to_string().contains(text), "{err}");
+        let fallback = Triage {
+            escalate: false,
+            category: Team::Account,
+            urgency: 1,
+        };
+        let r = triage
+            .decide(
+                &json!("x"),
+                DecideOptions {
+                    default: Some(fallback.clone()),
+                    ..only
+                },
+            )
+            .await
+            .unwrap();
+        assert!(r.fallback);
+        assert_eq!(r.value, Some(fallback));
+    }
+
+    let srv = MockServer::start(cloud_with(adapter(), |_| {
+        std::thread::sleep(Duration::from_millis(1500));
+        Reply::json(200, json!({}))
+    }));
+    let triage = client(&srv).decision::<Triage>("support-triage").unwrap();
+    triage.base.contract(false).await.unwrap();
+    let err = triage
+        .decide(
+            &json!("x"),
+            DecideOptions {
+                timeout: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(ModelErrorKind::DeadlineExceeded));
+}
+
+#[tokio::test]
+async fn metadata_errors_are_typed() {
+    let selfhosted = MockServer::start(|r: &Recorded| match r.path() {
+        "/v1/whoami" => Reply::json(
+            200,
+            json!({"workspace_id": WS, "deployment_mode": "self-hosted"}),
+        ),
+        _ => Reply::problem(404, "route_not_found", "no"),
+    });
+    let err = client(&selfhosted)
+        .decision::<Triage>("support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "cloud_only");
+    let router = MockServer::start(cloud_with(
+        json!({"format": "router_bundle", "candidates": ["a", "b"], "fallback_model": "a"}),
+        answering,
+    ));
+    let err = client(&router)
+        .decision::<Triage>("support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "not_a_decision");
+    let srv = MockServer::start(cloud_with(adapter(), answering));
+    let err = client(&srv)
+        .decision::<Triage>("other/support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(ModelErrorKind::NotFound));
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Bad {
+        /// Notes
+        note: String,
+    }
+    assert!(
+        matches!(client(&srv).decision::<Bad>("support-triage"), Err(Error::InvalidInput(m)) if m.contains("'note'"))
+    );
+    assert!(client(&srv).decision::<Triage>("a//b").is_err());
+    let model = client(&srv).model("support-triage").unwrap();
+    assert_eq!(model.kind().await.unwrap(), "decision");
+    assert_eq!(model.versions().await.unwrap()[0].name, "2026-12-03-1");
+    assert!(model.contract(true).await.unwrap().to_json()["decision"].is_object());
+    assert_eq!(
+        ModelRef::parse("acme/support-triage/v3")
+            .unwrap()
+            .to_string(),
+        "acme/support-triage@v3"
+    );
+    assert_eq!(
+        ModelRef::parse("support-triage@live").unwrap().version,
+        None
+    );
+}
+
+#[test]
+fn shared_contract_fixtures() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/contracts");
+    let fps: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("fingerprints.json")).unwrap())
+            .unwrap();
+    for case in fps["cases"].as_array().unwrap() {
+        assert_eq!(
+            canonical_json(&case["structure"]),
+            case["canonical"].as_str().unwrap()
+        );
+        assert_eq!(
+            fingerprint(&case["structure"]),
+            case["fingerprint"].as_str().unwrap()
+        );
+    }
+    let schemas: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("schemas.json")).unwrap()).unwrap();
+    for case in schemas["cases"].as_array().unwrap() {
+        let result = grad::schemas::decision_questions(&case["json_schema"]);
+        if let Some(field) = case.get("error_field") {
+            let err = result.expect_err(case["name"].as_str().unwrap());
+            assert_eq!(err.field.as_deref(), field.as_str(), "{}", case["name"]);
+            continue;
+        }
+        let questions = result.unwrap();
+        let got: Vec<Value> = questions
+            .iter()
+            .map(|q| json!({"name": q.name, "kind": q.shape, "type": q.kind, "options": q.options, "instructions": q.instructions, "criteria": q.criteria, "values": q.values}))
+            .collect();
+        assert_eq!(Value::Array(got), case["questions"], "{}", case["name"]);
+        assert_eq!(
+            grad::schemas::local_fingerprint(&questions),
+            case["fingerprint"].as_str().unwrap()
+        );
+    }
+    let questions = grad::schemas::questions_of::<Triage>().unwrap();
+    assert_eq!(
+        questions
+            .iter()
+            .map(|q| q.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["noul", "choice", "score"]
+    );
+    assert_eq!(questions[2].criteria, json!(["1", "2", "3", "4", "5"]));
+    assert_eq!(questions[0].to_json()["type"], "noul");
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
+enum Model {
+    #[serde(rename = "openai/gpt-5-mini")]
+    Mini,
+    #[serde(rename = "openai/gpt-5.5")]
+    Full,
+}
+
+fn router_cloud(systemone_down: bool) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    cloud_with(
+        json!({"format": "router_bundle", "candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"], "fallback_model": "openai/gpt-5.5"}),
+        move |r| {
+            if systemone_down {
+                return Reply::json(503, json!({"error": {"message": "down"}}));
+            }
+            let offered = r.json()["questions"]["model"]["criteria"].clone();
+            let probs: serde_json::Map<String, Value> = offered
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| (m.as_str().unwrap().to_string(), json!(0.9)))
+                .collect();
+            let choice = offered[0].as_str().unwrap().to_string();
+            Reply::json(
+                200,
+                json!({"model": "acme/support-triage/2026-12-03-1", "answers": {"model": {"type": "choice", "choice": choice, "confidence": 0.9, "probabilities": probs}}}),
+            )
+        },
+    )
+}
+
+#[tokio::test]
+async fn typed_routers_check_their_candidates() {
+    assert_eq!(
+        candidates_of::<Model>(),
+        Some(vec!["openai/gpt-5-mini".into(), "openai/gpt-5.5".into()])
+    );
+    assert_eq!(candidates_of::<String>(), None);
+    let srv = MockServer::start(router_cloud(false));
+    let router = client(&srv)
+        .router::<Model>(
+            "support-triage",
+            RouterOptions::default().timeout(Duration::from_secs(2)),
+        )
+        .unwrap();
+    let pick = router
+        .select(
+            &[json!({"role": "user", "content": "hi"})],
+            SelectOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (pick.model, pick.version.as_deref()),
+        (Model::Mini, Some("2026-12-03-1"))
+    );
+
+    let drifted = client(&srv)
+        .router::<String>(
+            "acme/support-triage",
+            RouterOptions::new("openai/gpt-5.5")
+                .candidates(["openai/gpt-5.5", "anthropic/claude"])
+                .timeout(Duration::from_secs(2)),
+        )
+        .unwrap();
+    drifted.info(false).await.unwrap();
+    let pick = drifted
+        .select(
+            &[json!({"role": "user", "content": "hi"})],
+            SelectOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(pick.fallback);
+    let err = drifted
+        .select(
+            &[json!({"role": "user", "content": "hi"})],
+            SelectOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(ModelErrorKind::ContractMismatch));
+    assert!(!drifted.check().await.unwrap().ok());
+    let bad = SelectOptions {
+        candidates: Some(vec!["x".into()]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        drifted.select(&[json!({"role": "user"})], bad).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(client(&srv)
+        .router::<Model>("x", RouterOptions::new("anthropic/claude"))
+        .is_err());
+
+    let down = MockServer::start(router_cloud(true));
+    let pick = client(&down)
+        .router::<Model>(
+            "support-triage",
+            RouterOptions::default().timeout(Duration::from_secs(2)),
+        )
+        .unwrap()
+        .select(&[json!({"role": "user"})], SelectOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((pick.model, pick.fallback), (Model::Full, true));
+    let dead = MockServer::start(|_: &Recorded| Reply::problem(500, "boom", "boom"));
+    let err = client(&dead)
+        .router::<String>("acme/x", RouterOptions::default())
+        .unwrap()
+        .select(&[json!({"role": "user"})], SelectOptions::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("fallback"), "{err}");
+}
+
+fn deploy_api(
+    cloud: bool,
+    pending: usize,
+    busy: usize,
+    outcome: &'static str,
+    promote: u16,
+) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    let publishes = Arc::new(AtomicUsize::new(0));
+    let promotes = Arc::new(AtomicUsize::new(0));
+    move |r: &Recorded| {
+        let task = task();
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/whoami") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": if cloud { "cloud" } else { "self-hosted" }, "capabilities": {"inference_evals": true}}),
+            ),
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "organization_slug": "acme"}),
+            ),
+            ("GET", "/v1/artifacts/support-triage%40latest")
+            | ("GET", "/v1/artifacts/support-triage%402026-12-03-1") => Reply::json(
+                200,
+                json!({
+                "id": "support-triage@2026-12-03-1", "name": "support-triage", "version": "2026-12-03-1", "format": "decision_bundle", "base_model": "gradiated/linden-1",
+                "run_id": null, "checkpoint_id": null, "size_bytes": 1, "sha256": "x", "manifest": {}, "created_at": "2026-12-03T10:00:00Z", "source": "run"}),
+            ),
+            ("GET", "/v1/runs/support-triage") => {
+                Reply::problem(404, "run_not_found", "Run not found.")
+            }
+            ("POST", p) if p == format!("{task}/versions") => {
+                let n = publishes.fetch_add(1, Ordering::SeqCst);
+                let q = if n < pending { "pending" } else { outcome };
+                Reply::json(
+                    if n == 0 { 201 } else { 200 },
+                    json!({"id": VERSION, "name": "2026-12-03-1", "task": "support-triage", "base_model_id": "gradiated/linden-1", "status": "available", "is_production": false, "created_at": "x", "adapter": {}, "qualification": {"outcome": q}}),
+                )
+            }
+            ("PUT", p) if p == format!("{task}/production") => {
+                if promotes.fetch_add(1, Ordering::SeqCst) < busy {
+                    Reply::problem(503, "qualification_unavailable", "busy")
+                } else if promote != 200 {
+                    Reply::problem(promote, "qualification_failed", "runtime refused it")
+                } else {
+                    Reply::json(
+                        200,
+                        json!({"id": "t", "name": "support-triage", "production_version_id": VERSION}),
+                    )
+                }
+            }
+            _ => Reply::problem(404, "route_not_found", "no mock route"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deploy_publishes_waits_and_promotes() {
+    let fast = || DeployOptions {
+        poll_interval: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let srv = MockServer::start(deploy_api(true, 2, 1, "passed", 200));
+    let dep = client(&srv)
+        .deploy("support-triage@latest", fast())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            dep.model.as_str(),
+            dep.version.as_str(),
+            dep.status.as_str(),
+            dep.kind.as_str()
+        ),
+        ("support-triage", "2026-12-03-1", "serving", "decision")
+    );
+    assert_eq!(
+        (dep.served_as.as_str(), dep.reference.as_str(), dep.created),
+        ("acme/support-triage", "support-triage@2026-12-03-1", false)
+    );
+    assert_eq!(srv.count("POST", &format!("{}/versions", task())), 3);
+
+    let srv = MockServer::start(deploy_api(true, 0, 0, "passed", 200));
+    let dep = client(&srv)
+        .deploy(
+            "support-triage",
+            DeployOptions {
+                promote: false,
+                version: Some("v1".into()),
+                ..fast()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dep.status, "available");
+    assert_eq!(
+        srv.last("POST", &format!("{}/versions", task()))
+            .unwrap()
+            .json()["name"],
+        "v1"
+    );
+
+    let srv = MockServer::start(deploy_api(true, 9, 9, "passed", 200));
+    let dep = client(&srv)
+        .deploy(
+            "support-triage@latest",
+            DeployOptions {
+                wait: false,
+                ..fast()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (dep.status.as_str(), dep.served_as.as_str()),
+        ("pending", "acme/support-triage/2026-12-03-1")
+    );
+    for (pending, busy, outcome, promote, code) in [
+        (0, 0, "rejected", 200, "deploy_rejected"),
+        (0, 0, "passed", 409, "deploy_rejected"),
+        (99, 0, "passed", 200, "deploy_timeout"),
+        (0, 99, "passed", 200, "deploy_timeout"),
+    ] {
+        let srv = MockServer::start(deploy_api(true, pending, busy, outcome, promote));
+        let err = client(&srv)
+            .deploy(
+                "support-triage@latest",
+                DeployOptions {
+                    timeout: Duration::ZERO,
+                    ..fast()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), code, "{err}");
+    }
+    let srv = MockServer::start(deploy_api(false, 0, 0, "passed", 200));
+    assert_eq!(
+        client(&srv)
+            .deploy("support-triage@latest", fast())
+            .await
+            .unwrap_err()
+            .code(),
+        "deploy_unavailable"
+    );
+    assert!(matches!(
+        client(&srv).deploy(" ", fast()).await,
+        Err(Error::InvalidInput(_)) | Err(Error::Model(_))
+    ));
+}

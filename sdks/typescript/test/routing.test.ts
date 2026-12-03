@@ -26,6 +26,7 @@ const answer = (choice = "openai/gpt-5-mini", probs: Record<string, number> = { 
 const cloud = (server: FakeServer): FakeServer =>
   server
     .on("GET", "/v1/whoami", json({ workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud", capabilities: {} }))
+    .on("GET", "/api/v1/credentials/current", json({ workspace_id: WS, organization_slug: "acme" }))
     .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, json({ id: "t", name: "support-router", production_version_id: VERSION }))
     .on(
       "GET",
@@ -34,7 +35,10 @@ const cloud = (server: FakeServer): FakeServer =>
     )
     .on("POST", "/v1/systemone", () => answer());
 
-const FALLBACK = { model: "openai/gpt-5.5", confidence: null, probabilities: {}, decisionId: null, routerVersion: null, fallback: true };
+const FALLBACK = { model: "openai/gpt-5.5", confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null, fallback: true };
+
+/** The router calls alone: a handle with candidates also reads the contract in the background to check them. */
+const routerCalls = (server: FakeServer): Call[] => server.calls.filter((c) => c.url.pathname === "/v1/systemone");
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -48,12 +52,14 @@ describe("grad.router().select", () => {
       model: "openai/gpt-5-mini",
       confidence: 0.91,
       probabilities: { "openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97 },
+      id: GENERATION,
+      version: "2026-12-03-1",
       decisionId: GENERATION,
       routerVersion: "acme/support-router/2026-12-03-1",
       fallback: false,
     });
-    expect(server.calls).toHaveLength(1);
-    const call = server.calls[0] as Call;
+    expect(routerCalls(server)).toHaveLength(1);
+    const call = routerCalls(server)[0] as Call;
     expect(call.method).toBe("POST");
     expect(call.url.pathname).toBe("/v1/systemone");
     expect(call.headers.get("authorization")).toBe("Bearer grad_test_key");
@@ -70,7 +76,7 @@ describe("grad.router().select", () => {
     const messages = [{ role: "user", content: [{ type: "text", text: "hi" }], name: "ann" }];
     const pick = await grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES }).select(messages, { candidates: ["openai/gpt-5.5"] });
     expect(pick.model).toBe("openai/gpt-5.5");
-    const body = JSON.parse(server.calls[0]!.body!);
+    const body = JSON.parse(routerCalls(server)[0]!.body!);
     expect(body.state).toEqual(messages);
     expect(body.questions.model.criteria).toEqual(["openai/gpt-5.5"]);
   });
@@ -85,7 +91,7 @@ describe("grad.router().select", () => {
     expect(paths.filter((p) => p === "/v1/whoami")).toHaveLength(1);
     expect(paths.filter((p) => p === "/v1/systemone")).toHaveLength(2);
     expect(JSON.parse(server.calls.at(-1)!.body!).questions.model.criteria).toEqual(CANDIDATES);
-    expect(await router.info()).toEqual({ name: "acme/support-router", versionId: VERSION, versionName: "2026-12-03-1", candidates: CANDIDATES, fallbackModel: "openai/gpt-5.5" });
+    expect(await router.info()).toEqual({ name: "acme/support-router", versionId: VERSION, versionName: "2026-12-03-1", candidates: CANDIDATES, fallbackModel: "openai/gpt-5.5", fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
   });
 
   it("warns when the trained fallback differs", async () => {
@@ -111,7 +117,7 @@ describe("fail open", () => {
   it("falls back on gateway errors, busy runtimes and unknown candidates without retrying", async () => {
     const busy = new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "busy" } }, 429));
     await check(busy, /HTTP 429: busy/);
-    expect(busy.calls).toHaveLength(3);
+    expect(routerCalls(busy)).toHaveLength(3);
     await check(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "no capacity" } }, 503)), /HTTP 503: no capacity/);
     await check(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "unknown candidate x" } }, 400)), /unknown candidate x/);
   });
@@ -138,7 +144,7 @@ describe("fail open", () => {
 
   it("throws on invalid arguments", async () => {
     const { grad } = makeGrad(cloud(new FakeServer()));
-    expect(() => grad.router("acme/support-router", { fallback: "" })).toThrow(/fallback is required/);
+    expect(() => grad.router("acme/support-router", { fallback: "" })).toThrow(/fallback must be a model name/);
     const router = grad.router("acme/support-router", { fallback: "m" });
     await expect(router.select([])).rejects.toThrow(/non-empty/);
     await expect(router.select(MESSAGES, { candidates: ["a", "a"] })).rejects.toThrow(/distinct/);
@@ -181,6 +187,7 @@ describe("metadata under its own budget", () => {
   const slowCloud = (ms: number) =>
     new FakeServer()
       .on("GET", "/v1/whoami", delayed(ms, () => json({ workspace_id: WS, deployment_mode: "cloud" })))
+      .on("GET", "/api/v1/credentials/current", () => json({ workspace_id: WS, organization_slug: "acme" }))
       .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, delayed(ms, () => json({ production_version_id: VERSION })))
       .on(
         "GET",
@@ -220,8 +227,8 @@ describe("metadata under its own budget", () => {
 
     const direct = cloud(new FakeServer());
     await makeGrad(direct).grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES }).select(MESSAGES);
-    expect(direct.calls.map((c) => c.url.pathname)).toEqual(["/v1/systemone"]);
-    expect(JSON.parse(direct.calls[0]!.body!).model).toBe("acme/support-router");
+    expect(routerCalls(direct)).toHaveLength(1);
+    expect(JSON.parse(routerCalls(direct)[0]!.body!).model).toBe("acme/support-router");
   });
 });
 

@@ -1,0 +1,440 @@
+"""client.decision(name, schema=...).decide(): native schemas, the contract check, trained wording,
+typed answers, retries within a deadline, typed errors, default=, batching and async."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import unittest
+from typing import Any, Callable
+
+import _fakes  # noqa: F401  (puts the SDK on sys.path)
+import httpx
+
+import grad
+from grad import (
+    ChoiceAnswer,
+    ContractMismatch,
+    DeadlineExceeded,
+    DecisionSchemaError,
+    Grad,
+    InvalidInput,
+    ModelNotFound,
+    RateLimited,
+    ScoreAnswer,
+    Unavailable,
+    YesNoAnswer,
+)
+
+try:
+    import pydantic
+except ImportError:  # pragma: no cover - CI installs it
+    pydantic = None  # type: ignore[assignment]
+
+WS = "0193a1b2-0000-7000-8000-000000000001"
+VERSION = "0193a1b2-0000-7000-8000-0000000000bb"
+GENERATION = "0193a1b2-0000-7000-8000-0000000000ff"
+ARTIFACT = "support-triage@2026-12-03-1"
+TICKET = {"subject": "Refund", "body": "I was charged twice."}
+
+TRIAGE: dict[str, Any] = {
+    "title": "Triage",
+    "type": "object",
+    "properties": {
+        "escalate": {"type": "boolean", "description": "Does this ticket need a human right now?"},
+        "category": {"type": "string", "enum": ["billing", "technical", "account"], "description": "Which team should handle it?"},
+        "urgency": {"type": "integer", "minimum": 1, "maximum": 5, "description": "How urgent is it?"},
+    },
+}
+
+# What gradiated #178 stores on the version (type and options) and the manifest's trained wording.
+ADAPTER_QUESTIONS = {
+    "escalate": {"type": "noul", "options": ["true", "false"]},
+    "category": {"type": "choice", "options": ["billing", "technical", "account"]},
+    "urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"]},
+}
+MANIFEST_QUESTIONS = {
+    "escalate": {"type": "noul", "options": ["true", "false"], "instructions": "Does this ticket need a human right now?", "criteria": None},
+    "category": {
+        "type": "choice",
+        "options": ["billing", "technical", "account"],
+        "instructions": "Which team should handle it? (trained)",
+        "criteria": {"billing": "Charges", "technical": None, "account": None},
+    },
+    "urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["1", "2", "3", "4", "5"]},
+}
+ANSWERS = {
+    "escalate": {"type": "noul", "noul": 0.93},
+    "category": {"type": "choice", "choice": "billing", "confidence": 0.81, "probabilities": {"billing": 0.81, "technical": 0.1, "account": 0.09}},
+    "urgency": {
+        "type": "score",
+        "score": 2.2,
+        "confidence": 0.5,
+        "legend": {"0": "1", "1": "2", "2": "3", "3": "4", "4": "5"},
+        "probabilities": {"0": 0.05, "1": 0.15, "2": 0.4, "3": 0.3, "4": 0.1},
+    },
+}
+
+
+class Cloud:
+    def __init__(self, *, adapter: dict[str, Any] | None = None, artifact: int = 200, systemone: Callable[[httpx.Request], httpx.Response] | None = None) -> None:
+        self.adapter = adapter or {"format": "decision_bundle", "source": {"kind": "grad", "artifact_id": ARTIFACT}, "questions": ADAPTER_QUESTIONS}
+        self.artifact = artifact
+        self.systemone = systemone
+        self.production: str | None = VERSION
+        self.seen: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        path = request.url.raw_path.decode()
+        task = f"/api/v1/workspaces/{WS}/tasks/support-triage"
+        if path == "/v1/whoami":
+            return httpx.Response(200, json={"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})
+        if path == "/api/v1/credentials/current":
+            return httpx.Response(200, json={"workspace_id": WS, "organization_slug": "acme"})
+        if path == task:
+            return httpx.Response(200, json={"id": "t", "name": "support-triage", "production_version_id": self.production})
+        if path in (f"{task}/versions/{VERSION}", f"{task}/versions/v2"):
+            name = "v2" if path.endswith("/v2") else "2026-12-03-1"
+            return httpx.Response(200, json={"id": VERSION, "name": name, "base_model_id": "gradiated/linden-1", "adapter": self.adapter})
+        if path == f"{task}/versions":
+            return httpx.Response(200, json={"data": [{"id": VERSION, "name": "2026-12-03-1", "is_production": True, "adapter": self.adapter}]})
+        if path == "/v1/artifacts/support-triage%402026-12-03-1":
+            if self.artifact != 200:
+                return httpx.Response(self.artifact, json={"code": "artifact_not_found", "title": "Not found", "detail": "gone"})
+            return httpx.Response(200, json={"id": ARTIFACT, "name": "support-triage", "version": "2026-12-03-1", "manifest": {"questions": MANIFEST_QUESTIONS}})
+        if path == "/v1/systemone":
+            if self.systemone is not None:
+                return self.systemone(request)
+            asked = json.loads(request.content)["questions"]
+            return httpx.Response(
+                200,
+                json={"model": "acme/support-triage/2026-12-03-1", "answers": {n: ANSWERS[n] for n in asked}, "usage": {"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}},
+                headers={"x-gradiated-generation-id": GENERATION},
+            )
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    def bodies(self) -> list[dict[str, Any]]:
+        return [json.loads(r.content) for r in self.seen if r.url.path == "/v1/systemone"]
+
+
+def client(cloud: Cloud, **kwargs: Any) -> Grad:
+    g = Grad(api_key="grad_test", base_url="https://api.test", _http_transport=httpx.MockTransport(cloud), _env={}, **kwargs)
+    g._transport.clock.sleep = lambda s: None  # type: ignore[method-assign]
+    return g
+
+
+class DecideTests(unittest.TestCase):
+    def test_decide_sends_the_trained_wording_and_returns_typed_answers(self) -> None:
+        cloud = Cloud()
+        triage = client(cloud).decision("support-triage", schema=TRIAGE)
+        with self.assertLogs("grad.models", "WARNING") as logs:
+            r = triage.decide(TICKET)
+        self.assertIn("category: the wording differs from training", logs.output[0])
+
+        body = cloud.bodies()[0]
+        self.assertEqual(body["model"], "acme/support-triage/2026-12-03-1")
+        self.assertEqual(body["state"], TICKET)
+        self.assertEqual(body["questions"]["category"], {"type": "choice", "instructions": "Which team should handle it? (trained)", "criteria": {"billing": "Charges", "technical": None, "account": None}})
+        self.assertEqual(body["questions"]["escalate"], {"type": "noul", "instructions": "Does this ticket need a human right now?"})
+        self.assertEqual(body["questions"]["urgency"]["criteria"], ["1", "2", "3", "4", "5"])
+
+        self.assertEqual((r.escalate, r.category, r.urgency), (True, "billing", 3))
+        self.assertEqual(r.answers.escalate, YesNoAnswer(value=True, probability=0.93))
+        self.assertEqual(r.answers.category, ChoiceAnswer(value="billing", confidence=0.81, probabilities={"billing": 0.81, "technical": 0.1, "account": 0.09}))
+        urgency = r.answers.urgency
+        assert isinstance(urgency, ScoreAnswer)
+        self.assertEqual((urgency.value, urgency.confidence), (3, 0.5))
+        self.assertAlmostEqual(urgency.expected or 0, 3.25)
+        self.assertEqual(urgency.probabilities, {"1": 0.05, "2": 0.15, "3": 0.4, "4": 0.3, "5": 0.1})
+        self.assertEqual((r.id, r.version, r.model, r.fallback), (GENERATION, "2026-12-03-1", "support-triage", False))
+        self.assertEqual((r.usage.input_tokens, r.usage.cached_input_tokens), (120, 64))
+        self.assertEqual(r.data, {"escalate": True, "category": "billing", "urgency": 3})
+        self.assertEqual(sorted(r.answers), ["category", "escalate", "urgency"])
+        with self.assertRaises(AttributeError):
+            _ = r.value
+        with self.assertRaises(AttributeError):
+            _ = r.missing
+        with self.assertRaises(AttributeError):
+            _ = r.answers.missing
+
+    def test_the_contract_is_read_once_and_only_asks_a_subset(self) -> None:
+        cloud = Cloud()
+        triage = client(cloud).decision("support-triage", schema=TRIAGE)
+        triage.decide("plain text")
+        r = triage.decide([{"role": "user", "content": "hi"}], only=["escalate"])
+        self.assertEqual(r.value, True)
+        self.assertEqual(list(cloud.bodies()[1]["questions"]), ["escalate"])
+        paths = [x.url.path for x in cloud.seen]
+        self.assertEqual((paths.count("/v1/whoami"), paths.count("/v1/systemone")), (1, 2))
+        self.assertEqual(triage.decide(TICKET, only="urgency").value, 3)
+        for bad in (["nope"], [], ["escalate", "escalate"]):
+            with self.assertRaises(InvalidInput):
+                triage.decide(TICKET, only=bad)
+        with self.assertRaises(TypeError):
+            triage.decide(b"bytes")
+
+    def test_a_pinned_version(self) -> None:
+        cloud = Cloud()
+        r = client(cloud).decision("support-triage@v2", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(cloud.bodies()[0]["model"], "acme/support-triage/v2")
+        self.assertEqual(r.version, "v2")
+        self.assertNotIn(f"/api/v1/workspaces/{WS}/tasks/support-triage", [x.url.path for x in cloud.seen])
+
+    def test_structural_drift_raises_contract_mismatch(self) -> None:
+        drifted = json.loads(json.dumps(TRIAGE))
+        drifted["properties"]["category"]["enum"] = ["billing", "technical", "refunds"]
+        drifted["properties"]["urgency"]["maximum"] = 3
+        drifted["properties"]["sentiment"] = {"type": "boolean", "description": "Angry?"}
+        cloud = Cloud()
+        with self.assertRaises(ContractMismatch) as caught:
+            client(cloud).decision("support-triage", schema=drifted).decide(TICKET)
+        text = str(caught.exception)
+        self.assertIn("category: 'refunds' is not an option the deployed model was trained on", text)
+        self.assertIn("category: the deployed model can answer 'account', which your schema doesn't allow", text)
+        self.assertIn("urgency: trained with 5 levels, your schema has 3", text)
+        self.assertIn("sentiment: not a question the deployed model was trained on", text)
+        self.assertEqual(cloud.bodies(), [])
+        retyped = {"type": "object", "properties": {"escalate": {"type": "string", "enum": ["yes", "no"], "description": "x"}}}
+        with self.assertRaisesRegex(ContractMismatch, "escalate: trained as yes_no, your schema makes it choice"):
+            client(Cloud()).decision("support-triage", schema=retyped).decide(TICKET)
+
+    def test_check_reports_harmless_differences_as_warnings(self) -> None:
+        reordered = json.loads(json.dumps(TRIAGE))
+        reordered["properties"]["category"]["enum"] = ["account", "billing", "technical"]
+        del reordered["properties"]["urgency"]
+        check = client(Cloud()).decision("support-triage", schema=reordered).check()
+        self.assertTrue(check.ok)
+        self.assertIn("category: options are in another order than training (harmless)", check.warnings)
+        self.assertIn("urgency: trained, but not in your schema (never asked)", check.warnings)
+        self.assertNotEqual(check.local_fingerprint, check.contract.fingerprint)
+        self.assertIn("✓ support-triage@2026-12-03-1", check.report())
+        check = grad.check(TRIAGE, "support-triage", client=client(Cloud()))
+        self.assertTrue(check.ok)
+        self.assertEqual(check.local_fingerprint, check.contract.fingerprint)
+
+    def test_wording_from_the_version_wins_and_a_lost_wording_sends_yours(self) -> None:
+        with_wording = {"format": "decision_bundle", "questions": {k: {**v, "instructions": "v", "criteria": None} for k, v in MANIFEST_QUESTIONS.items() if k == "escalate"}}
+        cloud = Cloud(adapter=with_wording)
+        client(cloud).decision("support-triage", schema={"type": "object", "properties": {"escalate": TRIAGE["properties"]["escalate"]}}).decide(TICKET)
+        self.assertFalse(any("/v1/artifacts" in x.url.path for x in cloud.seen))
+        self.assertEqual(cloud.bodies()[0]["questions"]["escalate"], {"type": "noul", "instructions": "v"})
+
+        cloud = Cloud(artifact=404)
+        with self.assertLogs("grad.models", "WARNING"):
+            client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(cloud.bodies()[0]["questions"]["category"]["instructions"], "Which team should handle it?")
+
+    def test_transient_failures_are_retried(self) -> None:
+        failures = [503, 429]
+
+        def flaky(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(failures.pop(0), json={"error": {"code": "busy", "message": "busy"}})
+
+        cloud = Cloud()
+        cloud.systemone = lambda r: flaky(r) if failures else Cloud()(r)
+        r = client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["escalate"])
+        self.assertTrue(r.escalate)
+        self.assertEqual(len(cloud.bodies()), 3)
+
+        calls = {"n": 0}
+
+        def drop(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ConnectError("refused", request=request)
+            return Cloud()(request)
+
+        cloud = Cloud(systemone=drop)
+        self.assertTrue(client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["escalate"]).escalate)
+
+    def test_failures_raise_typed_errors(self) -> None:
+        cases: list[tuple[Callable[[httpx.Request], httpx.Response], type[Exception], str]] = [
+            (lambda r: httpx.Response(503, json={"error": {"code": "unavailable", "message": "no capacity"}}), Unavailable, "no capacity"),
+            (lambda r: httpx.Response(429, headers={"retry-after": "1"}, json={"error": {"message": "slow down"}}), RateLimited, "slow down"),
+            (lambda r: httpx.Response(422, json={"error": {"code": "invalid_question", "message": "options differ"}}), InvalidInput, "options differ"),
+            (lambda r: httpx.Response(404, json={"error": {"message": "model not found"}}), ModelNotFound, "Gradiated Cloud only"),
+            (lambda r: httpx.Response(200, content=b"<html>"), Unavailable, "invalid JSON"),
+            (lambda r: httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 2}}}), Unavailable, "escalate's probability"),
+            (lambda r: httpx.Response(200, json={"answers": {"escalate": {"type": "choice"}}}), Unavailable, "answer type"),
+            (lambda r: httpx.Response(200, json={}), Unavailable, "answers are missing"),
+        ]
+        for handler, error, text in cases:
+            with self.subTest(error=error.__name__, text=text):
+                cloud = Cloud(systemone=handler)
+                with self.assertRaises(error) as caught:
+                    client(cloud, max_retries=1).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["escalate"])
+                self.assertIn(text, str(caught.exception))
+        bad = [
+            {"type": "choice", "choice": "refunds", "confidence": 0.5, "probabilities": {"billing": 0.5}},
+            {"type": "choice", "choice": "billing", "confidence": 0.5, "probabilities": {"refunds": 0.5}},
+            {"type": "choice", "choice": "billing", "confidence": None, "probabilities": {"billing": 0.5}},
+        ]
+        for answer in bad:
+            cloud = Cloud(systemone=lambda r, a=answer: httpx.Response(200, json={"answers": {"category": a}}))
+            with self.assertRaises(Unavailable):
+                client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["category"])
+
+    def test_a_4xx_drops_the_cached_contract(self) -> None:
+        reject = {"on": True}
+        cloud = Cloud()
+        cloud.systemone = lambda r: httpx.Response(422, json={"error": {"message": "stale"}}) if reject["on"] else Cloud()(r)
+        triage = client(cloud).decision("support-triage", schema=TRIAGE)
+        with self.assertRaises(InvalidInput):
+            triage.decide(TICKET, only=["escalate"])
+        reject["on"] = False
+        triage.decide(TICKET, only=["escalate"])
+        self.assertEqual(sum(x.url.path.endswith(f"/versions/{VERSION}") for x in cloud.seen), 2)
+
+    def test_the_timeout_is_a_hard_deadline(self) -> None:
+        release = threading.Event()
+
+        def slow(request: httpx.Request) -> httpx.Response:
+            release.wait(5)
+            return Cloud()(request)
+
+        triage = client(Cloud(systemone=slow)).decision("support-triage", schema=TRIAGE)
+        triage.contract()
+        started = time.monotonic()
+        with self.assertRaises(DeadlineExceeded):
+            triage.decide(TICKET, timeout=0.2)
+        self.assertLess(time.monotonic() - started, 2.0)
+        release.set()
+        # A Retry-After past the deadline raises instead of sleeping.
+        cloud = Cloud(systemone=lambda r: httpx.Response(503, headers={"retry-after": "30"}, json={"error": {"message": "busy"}}))
+        with self.assertRaises(Unavailable):
+            client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, timeout=5)
+        self.assertEqual(len(cloud.bodies()), 1)
+
+    def test_default_answers_when_the_call_fails(self) -> None:
+        cloud = Cloud(systemone=lambda r: httpx.Response(503, json={"error": {"message": "down"}}))
+        triage = client(cloud, max_retries=0).decision("support-triage", schema=TRIAGE)
+        with self.assertLogs("grad.models", "WARNING"):
+            r = triage.decide(TICKET, default={"escalate": False, "category": "account", "urgency": 1})
+        self.assertTrue(r.fallback)
+        self.assertEqual((r.escalate, r.category, r.urgency, r.id, len(r.answers)), (False, "account", 1, None, 0))
+
+    def test_decide_many_and_async_keep_input_order(self) -> None:
+        def answer(request: httpx.Request) -> httpx.Response:
+            state = json.loads(request.content)["state"]
+            p = 0.9 if state == "yes" else 0.1
+            return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": p}}})
+
+        triage = client(Cloud(systemone=answer)).decision("support-triage", schema=TRIAGE)
+        tickets = ["yes", "no", "yes", "no", "no"]
+        self.assertEqual([r.escalate for r in triage.decide_many(tickets, only=["escalate"], concurrency=2)], [True, False, True, False, False])
+        self.assertEqual(triage.decide_many([]), [])
+        with self.assertRaises(ValueError):
+            triage.decide_many(tickets, concurrency=0)
+        r = asyncio.run(triage.adecide("yes", only=["escalate"]))
+        self.assertTrue(r.escalate)
+        many = asyncio.run(triage.adecide_many(["no", "yes"], only=["escalate"]))
+        self.assertEqual([x.escalate for x in many], [False, True])
+
+    def test_metadata_errors_are_typed(self) -> None:
+        self_hosted = Cloud()
+        base = self_hosted.__call__
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/whoami":
+                return httpx.Response(200, json={"workspace_id": WS, "deployment_mode": "self-hosted"})
+            return base(request)
+
+        with self.assertRaises(ModelNotFound) as caught:
+            Grad(api_key="k", base_url="https://api.test", _http_transport=httpx.MockTransport(handler), _env={}).decision("support-triage", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(caught.exception.code, "cloud_only")
+
+        router = Cloud(adapter={"format": "router_bundle", "candidates": ["a", "b"], "fallback_model": "a"})
+        with self.assertRaises(ModelNotFound) as caught:
+            client(router).decision("support-triage", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(caught.exception.code, "not_a_decision")
+
+        unpromoted = Cloud()
+        unpromoted.production = None
+        with self.assertRaises(ModelNotFound) as caught:
+            client(unpromoted).decision("support-triage", schema=TRIAGE).decide(TICKET)
+        self.assertEqual(caught.exception.code, "no_production_version")
+
+        with self.assertRaises(ModelNotFound):
+            client(Cloud()).decision("other/support-triage", schema=TRIAGE).decide(TICKET)
+
+    def test_names(self) -> None:
+        g = client(Cloud())
+        for name in ("", "a/b/c/d", "a//b", "x@"):
+            with self.assertRaises(ValueError):
+                g.decision(name, schema=TRIAGE)
+        self.assertEqual(g.decision("acme/support-triage/v2", schema=TRIAGE).version, "v2")
+        self.assertIsNone(g.decision("support-triage@live", schema=TRIAGE).version)
+        self.assertEqual(repr(g.decision("support-triage@v2", schema=TRIAGE)), "DecisionModel('support-triage@v2')")
+        with self.assertRaises(DecisionSchemaError):
+            g.decision("support-triage", schema={"type": "object", "properties": {"note": {"type": "string", "description": "x"}}})
+        with self.assertRaises(TypeError):
+            g.decision("support-triage", schema=int)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_model_kind_contract_versions_and_typed(self) -> None:
+        g = client(Cloud())
+        m = g.model("support-triage")
+        self.assertEqual(m.kind, "decision")
+        contract = m.contract()
+        self.assertEqual(contract.to_json()["decision"]["questions"]["urgency"]["options"], ["0", "1", "2", "3", "4"])
+        self.assertEqual(contract.served_as, "acme/support-triage/2026-12-03-1")
+        self.assertEqual([v.name for v in m.versions()], ["2026-12-03-1"])
+        handle = m.typed(TRIAGE)
+        self.assertIsInstance(handle, grad.DecisionModel)
+        with self.assertRaises(TypeError):
+            m.typed()
+        r = client(Cloud(adapter={"format": "router_bundle", "candidates": ["a", "b"], "fallback_model": "a"})).model("support-triage")
+        self.assertIsInstance(r.typed(["a"]), grad.Router)
+        chat = client(Cloud(adapter={"format": "peft_lora"})).model("support-triage")
+        self.assertEqual(chat.kind, "chat")
+        with self.assertRaises(TypeError):
+            chat.typed()
+        with self.assertRaises(TypeError):
+            grad.check(TRIAGE, "support-triage", client=client(Cloud(adapter={"format": "peft_lora"})))
+
+
+@unittest.skipIf(pydantic is None, "pydantic is not installed")
+class PydanticTests(unittest.TestCase):
+    def test_a_pydantic_model_is_the_schema_and_the_result(self) -> None:
+        import enum
+        from typing import Annotated, Literal
+
+        from pydantic import BaseModel, Field
+
+        class Team(str, enum.Enum):
+            billing = "billing"
+            technical = "technical"
+            account = "account"
+
+        class Triage(BaseModel):
+            escalate: bool = Field(description="Does this ticket need a human right now?")
+            category: Annotated[Team, grad.options(billing="Charges")] = Field(description="Which team should handle it? (trained)")
+            urgency: int = Field(ge=1, le=5, description="How urgent is it?")
+
+        cloud = Cloud()
+        r = client(cloud).decision("support-triage", schema=Triage).decide(Triage(escalate=False, category=Team.account, urgency=2))
+        self.assertIsInstance(r.data, Triage)
+        self.assertEqual((r.data.escalate, r.category, r.urgency), (True, "billing", 3))
+        self.assertEqual(cloud.bodies()[0]["state"], {"escalate": False, "category": "account", "urgency": 2})
+
+        class Mood(BaseModel):
+            mood: Annotated[Literal["calm", "annoyed", "furious"], grad.ordinal] = Field(description="Mood?")
+
+        q = grad.schemas.decision_questions(Mood)[0]
+        self.assertEqual((q.type, q.criteria, q.values), ("score", ["calm", "annoyed", "furious"], ("calm", "annoyed", "furious")))
+
+        class Bad(BaseModel):
+            note: str = Field(description="Notes")
+
+        with self.assertRaisesRegex(DecisionSchemaError, "Field 'note'"):
+            client(cloud).decision("support-triage", schema=Bad)
+        with self.assertRaises(TypeError):
+            grad.options(a=3)  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,392 @@
+package grad
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"sort"
+	"strconv"
+	"time"
+)
+
+// DecisionModel is a decision model deployed on Gradiated Cloud, typed by your struct T (see
+// schemas.go for how fields map to questions). Create it with Decision.
+type DecisionModel[T any] struct {
+	*DeployedModel
+	Questions []LocalQuestion
+	Logger    *slog.Logger
+}
+
+// Decision returns a handle for decision model name ("support-triage", "support-triage@v3")
+// typed by T. It reads T's questions (a *DecisionSchemaError names an unsupported field) and makes
+// no network call; the first Decide checks T against the deployed version.
+//
+//	triage, err := grad.Decision[Triage](client, "support-triage")
+//	r, err := triage.Decide(ctx, ticket, nil)
+//	if r.Value.Escalate { route(r.Value.Category) }
+func Decision[T any](c *Client, name string) (*DecisionModel[T], error) {
+	questions, err := DecisionQuestionsOf[T]()
+	if err != nil {
+		return nil, err
+	}
+	base, err := newDeployedModel(c, name, "decision")
+	if err != nil {
+		return nil, err
+	}
+	return &DecisionModel[T]{DeployedModel: base, Questions: questions, Logger: slog.Default()}, nil
+}
+
+// DecideOptions customizes one Decide call.
+type DecideOptions[T any] struct {
+	// Only asks a subset of the fields (their question names).
+	Only []string
+	// Default is returned (Fallback true, a warning logged) when the call fails; without it
+	// failures are returned as *DeployedModelError.
+	Default *T
+	// Timeout bounds the whole call (default the handle's, 30 s).
+	Timeout time.Duration
+}
+
+// YesNoAnswer is a yes/no answer: Value is Probability >= 0.5.
+type YesNoAnswer struct {
+	Value       bool
+	Probability float64
+}
+
+// ChoiceAnswer is a choice: Value is the most likely option, Confidence its probability.
+type ChoiceAnswer struct {
+	Value         string
+	Confidence    float64
+	Probabilities map[string]float64
+}
+
+// ScoreAnswer is a score: Value is the most likely level (your levels' value), Expected the
+// probability-weighted mean when levels are numbers.
+type ScoreAnswer struct {
+	Value         any
+	Expected      *float64
+	Confidence    float64
+	Probabilities map[string]float64
+}
+
+// Answer is one question's answer: exactly one of the pointers is set.
+type Answer struct {
+	Kind   string
+	YesNo  *YesNoAnswer
+	Choice *ChoiceAnswer
+	Score  *ScoreAnswer
+}
+
+// DecisionResult is one decision: Value is your struct with the answers filled in.
+type DecisionResult[T any] struct {
+	Value   T
+	Answers map[string]Answer
+	// ID is the gateway's generation ID: log it beside your own outcome.
+	ID string
+	// Version is the version that answered.
+	Version  string
+	Model    string
+	Usage    ModelUsage
+	Fallback bool
+}
+
+// Decide answers T's questions about x: text, a JSON-serializable object or a list such as chat messages.
+func (d *DecisionModel[T]) Decide(ctx context.Context, x any, opts *DecideOptions[T]) (*DecisionResult[T], error) {
+	if opts == nil {
+		opts = &DecideOptions[T]{}
+	}
+	asked, err := d.asked(opts.Only)
+	if err != nil {
+		return nil, err
+	}
+	if x == nil {
+		return nil, modelError(ErrInvalidInput, "invalid_state", "grad: Decide needs a state: text, a JSON object or a list", nil)
+	}
+	ctx, cancel := d.withTimeout(ctx, opts.Timeout)
+	defer cancel()
+	result, err := d.decide(ctx, x, asked)
+	if err != nil && opts.Default != nil {
+		if _, ok := err.(*DeployedModelError); ok {
+			d.Logger.Warn("grad: decision model failed; using default", "model", d.Ref.String(), "reason", err.Error())
+			return &DecisionResult[T]{Value: *opts.Default, Answers: map[string]Answer{}, Model: d.Ref.Model, Fallback: true}, nil
+		}
+	}
+	return result, err
+}
+
+// DecideMany decides each of xs, opts.Concurrency at a time; results in input order.
+func (d *DecisionModel[T]) DecideMany(ctx context.Context, xs []any, opts *DecideOptions[T], concurrency int) ([]*DecisionResult[T], error) {
+	return runMany(ctx, xs, concurrency, func(ctx context.Context, x any) (*DecisionResult[T], error) { return d.Decide(ctx, x, opts) })
+}
+
+// Check compares T with the deployed version's contract (what `grad check` runs).
+func (d *DecisionModel[T]) Check(ctx context.Context) (*ContractCheck, error) {
+	contract, err := d.Contract(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	return CheckDecision(d.Questions, contract), nil
+}
+
+func (d *DecisionModel[T]) asked(only []string) ([]LocalQuestion, error) {
+	if only == nil {
+		return d.Questions, nil
+	}
+	out := []LocalQuestion{}
+	seen := map[string]bool{}
+	for _, name := range only {
+		var found *LocalQuestion
+		for i := range d.Questions {
+			if d.Questions[i].Name == name {
+				found = &d.Questions[i]
+			}
+		}
+		if found == nil || seen[name] {
+			return nil, modelError(ErrInvalidInput, "invalid_only", fmt.Sprintf("grad: Only must name distinct fields of the schema; got %v", only), nil)
+		}
+		seen[name] = true
+		out = append(out, *found)
+	}
+	if len(out) == 0 {
+		return nil, modelError(ErrInvalidInput, "invalid_only", "grad: Only must name at least one field", nil)
+	}
+	return out, nil
+}
+
+func (d *DecisionModel[T]) decide(ctx context.Context, x any, asked []LocalQuestion) (*DecisionResult[T], error) {
+	contract, err := d.checkedContract(ctx, func(c *Contract) *ContractCheck { return CheckDecision(d.Questions, c) }, func(w string) { d.Logger.Warn("grad: " + w) })
+	if err != nil {
+		return nil, err
+	}
+	questions := map[string]any{}
+	for _, q := range asked {
+		trained := contract.question(q.Name)
+		if !trained.Defined {
+			d.Logger.Warn("grad: the trained wording is unavailable; sending your schema's", "model", d.Ref.String(), "question", q.Name)
+			questions[q.Name] = q.JSON()
+			continue
+		}
+		wording := map[string]any{"type": trained.Type}
+		if trained.Instructions != nil {
+			wording["instructions"] = trained.Instructions
+		}
+		if trained.Criteria != nil {
+			wording["criteria"] = trained.Criteria
+		}
+		questions[q.Name] = wording
+	}
+	var out struct {
+		Answers map[string]json.RawMessage `json:"answers"`
+		Usage   ModelUsage                 `json:"usage"`
+	}
+	id, err := d.post(ctx, "/v1/systemone", map[string]any{"model": contract.ServedAs, "state": x, "questions": questions}, &out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Answers == nil {
+		return nil, d.invalid("the answers are missing")
+	}
+	result := &DecisionResult[T]{Answers: map[string]Answer{}, ID: id, Version: contract.Version, Model: contract.Model, Usage: out.Usage}
+	values := map[string]any{}
+	for _, q := range asked {
+		answer, err := d.answer(q, contract.question(q.Name), out.Answers[q.Name])
+		if err != nil {
+			return nil, err
+		}
+		result.Answers[q.Name] = answer
+		switch {
+		case answer.YesNo != nil:
+			values[q.Name] = answer.YesNo.Value
+		case answer.Choice != nil:
+			values[q.Name] = answer.Choice.Value
+		default:
+			values[q.Name] = answer.Score.Value
+		}
+	}
+	data, _ := json.Marshal(values)
+	if err := json.Unmarshal(data, &result.Value); err != nil {
+		return nil, d.invalid(fmt.Sprintf("the answers don't fit %s: %v", reflect.TypeOf(result.Value), err))
+	}
+	return result, nil
+}
+
+func (d *DecisionModel[T]) invalid(what string) error {
+	return modelError(ErrUnavailable, "invalid_answer", fmt.Sprintf("grad: %s answered invalidly: %s", d.Ref, what), nil)
+}
+
+func (d *DecisionModel[T]) answer(local LocalQuestion, trained *ContractQuestion, raw json.RawMessage) (Answer, error) {
+	var a struct {
+		Type          string             `json:"type"`
+		Noul          *float64           `json:"noul"`
+		Choice        *string            `json:"choice"`
+		Confidence    *float64           `json:"confidence"`
+		Probabilities map[string]float64 `json:"probabilities"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil || a.Type != trained.Type {
+		return Answer{}, d.invalid(local.Name + "'s answer type is invalid")
+	}
+	if trained.Type == "noul" {
+		if !isProbability(a.Noul) {
+			return Answer{}, d.invalid(local.Name + "'s probability is invalid")
+		}
+		return Answer{Kind: "yes_no", YesNo: &YesNoAnswer{Value: *a.Noul >= 0.5, Probability: *a.Noul}}, nil
+	}
+	if !isProbability(a.Confidence) || len(a.Probabilities) == 0 {
+		return Answer{}, d.invalid(local.Name + "'s probabilities are invalid")
+	}
+	for k, p := range a.Probabilities {
+		if !contains(trained.Options, k) || !isProbability(&p) {
+			return Answer{}, d.invalid(local.Name + "'s probabilities are invalid")
+		}
+	}
+	if trained.Type == "choice" {
+		if a.Choice == nil || !contains(trained.Options, *a.Choice) || !contains(local.Options, *a.Choice) {
+			return Answer{}, d.invalid(local.Name + "'s choice is invalid")
+		}
+		return Answer{Kind: "choice", Choice: &ChoiceAnswer{Value: *a.Choice, Confidence: *a.Confidence, Probabilities: a.Probabilities}}, nil
+	}
+	levels := make([]int, 0, len(a.Probabilities))
+	for k := range a.Probabilities {
+		i, _ := strconv.Atoi(k)
+		levels = append(levels, i)
+	}
+	sort.Ints(levels)
+	best, numeric, total, weighted := levels[0], true, 0.0, 0.0
+	probs := map[string]float64{}
+	for _, i := range levels {
+		p := a.Probabilities[strconv.Itoa(i)]
+		if i >= len(local.Values) {
+			return Answer{}, d.invalid(local.Name + "'s levels are invalid")
+		}
+		if p > a.Probabilities[strconv.Itoa(best)] {
+			best = i
+		}
+		probs[fmt.Sprint(local.Values[i])] = p
+		n, ok := local.Values[i].(int)
+		numeric = numeric && ok
+		total += p
+		weighted += p * float64(n)
+	}
+	score := &ScoreAnswer{Value: local.Values[best], Confidence: *a.Confidence, Probabilities: probs}
+	if numeric && total > 0 {
+		expected := weighted / total
+		score.Expected = &expected
+	}
+	return Answer{Kind: "score", Score: score}, nil
+}
+
+// CheckDecision compares your questions with a decision contract: structural differences are
+// Errors, harmless ones (wording, order, questions you don't ask) Warnings.
+func CheckDecision(local []LocalQuestion, contract *Contract) *ContractCheck {
+	check := &ContractCheck{Contract: contract, LocalFingerprint: localFingerprint(local)}
+	names := make([]string, len(contract.Questions))
+	for i, q := range contract.Questions {
+		names[i] = q.Name
+	}
+	warn := func(w string) {
+		if !contains(check.Warnings, w) {
+			check.Warnings = append(check.Warnings, w)
+		}
+	}
+	for _, q := range local {
+		trained := contract.question(q.Name)
+		if trained == nil {
+			check.Errors = append(check.Errors, fmt.Sprintf("%s: not a question the deployed model was trained on (trained: %s)", q.Name, joinComma(names)))
+			continue
+		}
+		if trained.Type != q.Type {
+			kind := trained.Type
+			if kind == "noul" {
+				kind = "yes_no"
+			}
+			check.Errors = append(check.Errors, fmt.Sprintf("%s: trained as %s, your schema makes it %s", q.Name, kind, q.Kind))
+			continue
+		}
+		switch {
+		case q.Type == "choice":
+			extra, missing := 0, 0
+			for _, o := range q.Options {
+				if !contains(trained.Options, o) {
+					extra++
+					check.Errors = append(check.Errors, fmt.Sprintf("%s: '%s' is not an option the deployed model was trained on", q.Name, o))
+				}
+			}
+			for _, o := range trained.Options {
+				if !contains(q.Options, o) {
+					missing++
+					check.Errors = append(check.Errors, fmt.Sprintf("%s: the deployed model can answer '%s', which your schema doesn't allow", q.Name, o))
+				}
+			}
+			if extra == 0 && missing == 0 && !sameStrings(q.Options, trained.Options) {
+				warn(q.Name + ": options are in another order than training (harmless)")
+			}
+			if trained.Defined && wordingDiffers(q, trained) {
+				warn(q.Name + ": the wording differs from training; the trained wording is sent")
+			}
+		case q.Type == "score" && len(q.Options) != len(trained.Options):
+			check.Errors = append(check.Errors, fmt.Sprintf("%s: trained with %d levels, your schema has %d", q.Name, len(trained.Options), len(q.Options)))
+		case trained.Defined && wordingDiffers(q, trained):
+			warn(q.Name + ": the wording differs from training; the trained wording is sent")
+		}
+	}
+	for _, name := range names {
+		found := false
+		for _, q := range local {
+			found = found || q.Name == name
+		}
+		if !found {
+			warn(name + ": trained, but not in your schema (never asked)")
+		}
+	}
+	return check
+}
+
+func wordingDiffers(local LocalQuestion, trained *ContractQuestion) bool {
+	same := func(a, b any) bool { return CanonicalJSON(normalize(a)) == CanonicalJSON(normalize(b)) }
+	if !same(local.Instructions, trained.Instructions) {
+		return true
+	}
+	if local.Type == "choice" {
+		l, _ := normalize(local.Criteria).(map[string]any)
+		t, _ := normalize(trained.Criteria).(map[string]any)
+		for _, o := range trained.Options {
+			if !same(l[o], t[o]) {
+				return true
+			}
+		}
+		return false
+	}
+	return !same(local.Criteria, trained.Criteria)
+}
+
+func normalize(v any) any {
+	data, _ := json.Marshal(plain(v))
+	var out any
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func joinComma(list []string) string {
+	out := ""
+	for i, s := range list {
+		if i > 0 {
+			out += ", "
+		}
+		out += s
+	}
+	return out
+}

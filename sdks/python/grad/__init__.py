@@ -134,6 +134,21 @@ from .media import Audio, Image, MediaItem, audio_part, extract_media, image_par
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
 from .router import RouterPolicy
 from .routing import Router, RouterError, RouterInfo, RouterSelection
+from .checks import check
+from .contracts import Contract, ContractCheck, ContractMismatch
+from .decisions import Answers, ChoiceAnswer, DecisionModel, DecisionResult, ScoreAnswer, YesNoAnswer
+from .deployed import (
+    DeadlineExceeded,
+    DeployedModel,
+    DeployedModelError,
+    InvalidInput,
+    ModelNotFound,
+    RateLimited,
+    Unavailable,
+    Usage,
+)
+from .schemas import DecisionSchemaError, options, ordinal
+from .deploy import Deployment, DeployError, ModelVersion, Qualification
 from .rubrics import GroupScorer, Judge, Rubric, Scorer, StatefulScorer, combine
 from . import sources
 from . import sandboxes
@@ -421,4 +436,29 @@ __all__ = [
     "load_harbor",
     "sandboxes",
     "swebench_to_harbor",
+    "Answers",
+    "ChoiceAnswer",
+    "Contract",
+    "ContractCheck",
+    "ContractMismatch",
+    "DeadlineExceeded",
+    "DecisionModel",
+    "DecisionResult",
+    "DecisionSchemaError",
+    "DeployedModel",
+    "DeployedModelError",
+    "InvalidInput",
+    "ModelNotFound",
+    "RateLimited",
+    "ScoreAnswer",
+    "Unavailable",
+    "Usage",
+    "YesNoAnswer",
+    "check",
+    "options",
+    "ordinal",
+    "Deployment",
+    "DeployError",
+    "ModelVersion",
+    "Qualification",
 ]

@@ -1,0 +1,470 @@
+"""The base every deployed-model handle shares (see docs/MODEL_CONTRACTS.md): name and version
+resolution, the cached contract, retries under a hard deadline, typed errors, batching and async.
+
+Shapes build on it: :class:`grad.DecisionModel` (``client.decision``), :class:`grad.Router`
+(``client.router``). ``client.model(name)`` returns the untyped :class:`DeployedModel` for discovery.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, TypeVar
+from urllib.parse import quote
+
+import httpx
+
+from ._errors import GradAPIError
+from ._transport import RETRY_STATUSES
+from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
+from .deploy import ModelVersion
+
+if TYPE_CHECKING:
+    from .client import Grad
+
+__all__ = [
+    "ContractMismatch",
+    "DeadlineExceeded",
+    "DeployedModel",
+    "DeployedModelError",
+    "InvalidInput",
+    "ModelNotFound",
+    "ModelRef",
+    "RateLimited",
+    "Unavailable",
+    "Usage",
+]
+
+log = logging.getLogger("grad.models")
+T = TypeVar("T")
+R = TypeVar("R")
+
+CONTRACT_TTL = 300.0
+"""Seconds a contract is reused before it is refreshed in the background."""
+
+CONTRACT_LOAD_TIMEOUT = 10.0
+"""Seconds a background contract load may take (a first load also gets the caller's deadline)."""
+
+GENERATION_ID_HEADER = "x-gradiated-generation-id"
+DEFAULT_CONCURRENCY = 8
+
+_EXECUTOR: ThreadPoolExecutor | None = None
+_EXECUTOR_LOCK = threading.Lock()
+
+
+def executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is None:
+            _EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="grad-deployed")
+        return _EXECUTOR
+
+
+def bounded(call: Callable[[], T], deadline: float) -> T:
+    """Run ``call`` with a hard overall deadline. httpx timeouts bound each phase of a request
+    (connect, write, each read), not the whole request, so a slow trickle could outlast them."""
+    future = executor().submit(call)
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except FutureTimeout:
+        future.cancel()
+        raise TimeoutError("timed out") from None
+
+
+# -- errors --------------------------------------------------------------------------------
+
+
+class ModelNotFound(DeployedModelError):
+    """The model or version doesn't exist, isn't this shape, has no production version, or the
+    server isn't Gradiated Cloud (code ``cloud_only``)."""
+
+
+class RateLimited(DeployedModelError):
+    """429 after retries. ``retry_after`` is the server's suggested wait in seconds, if it said."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.retry_after = retry_after
+
+
+class Unavailable(DeployedModelError):
+    """The model couldn't answer: 5xx or connection failures after retries."""
+
+
+class DeadlineExceeded(Unavailable, TimeoutError):
+    """The call's ``timeout`` passed before an answer."""
+
+
+class InvalidInput(DeployedModelError, ValueError):
+    """The request was rejected (400/422), or the arguments are invalid for this model."""
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Input tokens a call used."""
+
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+
+    @classmethod
+    def from_api(cls, raw: Any) -> Usage:
+        raw = raw if isinstance(raw, Mapping) else {}
+
+        def count(key: str) -> int:
+            v = raw.get(key)
+            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+        return cls(count("input_tokens"), count("cached_input_tokens"), count("output_tokens"))
+
+
+def from_api_error(exc: GradAPIError, what: str) -> DeployedModelError:
+    """The typed error for an HTTP failure of a deployed-model call."""
+    kwargs: dict[str, Any] = {"code": exc.code or f"http_{exc.status}", "status": exc.status, "cause": exc, "request_id": exc.request_id}
+    detail = exc.detail or exc.title
+    if exc.status == 404:
+        return ModelNotFound(f"{what} was not found ({detail}). Deployed models are served on Gradiated Cloud only.", **kwargs)
+    if exc.status == 429:
+        return RateLimited(f"{what} is rate limited: {detail}", retry_after=exc.retry_after, **kwargs)
+    if exc.status in (400, 413, 422):
+        return InvalidInput(f"{what} rejected the request: {detail}", **kwargs)
+    if (exc.status or 0) >= 500 or exc.status in (408, 409):
+        return Unavailable(f"{what} is unavailable: {detail}", **kwargs)
+    return DeployedModelError(f"{what} failed: {detail}", **kwargs)
+
+
+# -- names ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelRef:
+    """A parsed model name: ``name``, ``name@version``, ``name@live``, ``org/name``, ``org/name/version``."""
+
+    model: str
+    org: str | None = None
+    version: str | None = None
+    """``None``: the production version."""
+
+    @classmethod
+    def parse(cls, name: str, version: str | None = None) -> ModelRef:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("model name is required, e.g. 'support-triage' or 'support-triage@v3'.")
+        text = name.strip()
+        pinned: str | None = None
+        if "@" in text:
+            text, pinned = text.split("@", 1)
+        parts = text.split("/")
+        if len(parts) == 3 and pinned is None:
+            parts, pinned = parts[:2], parts[2]
+        if len(parts) not in (1, 2) or not all(parts) or (pinned is not None and (not pinned or "/" in pinned)):
+            raise ValueError(f"model name {name!r} must be 'name', 'name@version', 'org/name' or 'org/name/version'.")
+        if pinned == "live":
+            pinned = None
+        if version is not None:
+            if not isinstance(version, str) or not version.strip() or "/" in version:
+                raise ValueError("version must be a version name or id.")
+            if pinned is not None and pinned != version.strip():
+                raise ValueError(f"{name!r} already names version {pinned!r}; drop version={version!r}.")
+            pinned = None if version.strip() == "live" else version.strip()
+        return cls(model=parts[-1], org=parts[0] if len(parts) == 2 else None, version=pinned)
+
+    def __str__(self) -> str:
+        base = f"{self.org}/{self.model}" if self.org else self.model
+        return f"{base}@{self.version}" if self.version else base
+
+
+@dataclass(frozen=True)
+class CloudIdentity:
+    workspace_id: str
+    org: str
+
+
+def cloud_identity(client: Grad, deadline: float, get: Callable[[str, float], Mapping[str, Any]] | None = None) -> CloudIdentity:
+    """The workspace and organization of the client's credential, read once per client. ``get``
+    reads a path (default: with the client's retries)."""
+    cached = getattr(client, "_cloud_identity", None)
+    if isinstance(cached, CloudIdentity):
+        return cached
+    read = get or (lambda path, until: get_json(client, path, until))
+    whoami = read("/v1/whoami", deadline)
+    if whoami.get("deployment_mode") != "cloud":
+        raise ModelNotFound(
+            f"Deployed models are served on Gradiated Cloud only; {client.base_url} is a "
+            f"{whoami.get('deployment_mode') or 'self-hosted'} grad server. Download the artifact and use the reference "
+            "loaders in docs/ARTIFACT_FORMATS.md instead.",
+            code="cloud_only",
+        )
+    credential = read("/api/v1/credentials/current", deadline)
+    workspace = credential.get("workspace_id") or whoami.get("workspace_id")
+    org = credential.get("organization_slug")
+    if not isinstance(workspace, str) or not workspace or not isinstance(org, str) or not org:
+        raise ModelNotFound("Could not resolve the workspace and organization of this API key.", code="cloud_only")
+    identity = CloudIdentity(workspace, org)
+    client._cloud_identity = identity  # type: ignore[attr-defined]
+    return identity
+
+
+def get_json(client: Grad, path: str, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout")
+    data = client._transport.request("GET", path, timeout=remaining)
+    return data if isinstance(data, dict) else {}
+
+
+# -- the handle ----------------------------------------------------------------------------
+
+
+class DeployedModel:
+    """A model deployed on Gradiated Cloud. Creating a handle makes no network call.
+
+    ``client.model(name)`` returns one for discovery (:attr:`kind`, :meth:`contract`,
+    :meth:`versions`, :meth:`typed`); the shape handles (decision, router) extend it.
+    """
+
+    _shape: str | None = None
+    """The shape this handle calls (``None``: any)."""
+
+    def __init__(self, client: Grad, name: str, *, version: str | None = None, timeout: float = 30.0) -> None:
+        self._client = client
+        self.ref = ModelRef.parse(name, version)
+        self.timeout = positive(timeout, "timeout")
+        self._contract: tuple[Contract, float] | None = None
+        self._loading: Future[Contract] | None = None
+        self._checked: str | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        """The model name, e.g. ``support-triage``."""
+        return self.ref.model
+
+    @property
+    def version(self) -> str | None:
+        """The pinned version, or ``None`` for production."""
+        return self.ref.version
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({str(self.ref)!r})"
+
+    def contract(self, *, refresh: bool = False, timeout: float | None = None) -> Contract:
+        """The version's contract (cached for 5 minutes; ``refresh=True`` re-reads it)."""
+        if refresh:
+            self._forget()
+        return self._current_contract(self._deadline(timeout))
+
+    def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
+        """The model's versions, newest first."""
+        deadline = self._deadline(timeout)
+        identity = cloud_identity(self._client, deadline)
+        data = self._get(f"{self._task_path(identity)}/versions", deadline)
+        return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]
+
+    def typed(self, typing: Any = None, **options: Any) -> Any:
+        """The shape's typed handle for this model: ``client.decision(name, typing)`` for a decision
+        model (``typing`` is its schema), ``client.router(name, candidates=typing)`` for a router."""
+        contract = self.contract()
+        name = str(self.ref)
+        if contract.kind == "decision":
+            if typing is None:
+                raise TypeError(f"{name} is a decision model: pass its schema, typed(Schema).")
+            return self._client.decision(name, schema=typing, **options)
+        if contract.kind == "router":
+            return self._client.router(name, candidates=typing, **options)
+        raise TypeError(
+            f"{name} is a {contract.kind} model: call it through the OpenAI or Anthropic SDK with model={contract.served_as!r}."
+        )
+
+    @property
+    def kind(self) -> str:
+        """The deployed version's shape: ``decision``, ``router``, ``chat``, ... (reads the contract)."""
+        return self.contract().kind
+
+    # -- for shapes -------------------------------------------------------------------------
+
+    def _check(self, contract: Contract) -> ContractCheck | None:
+        """Compare the handle's local typing with ``contract`` (shapes override)."""
+        return None
+
+    def _checked_contract(self, deadline: float) -> Contract:
+        """The contract, checked against the local typing once per fingerprint: structural drift
+        raises :class:`ContractMismatch`, wording drift logs a warning once."""
+        contract = self._current_contract(deadline)
+        if self._shape is not None and contract.kind != self._shape:
+            raise ModelNotFound(f"{self.ref} is a {contract.kind} model, not a {self._shape} model.", code=f"not_a_{self._shape}")
+        if self._checked != contract.fingerprint + contract.version_id:
+            check = self._check(contract)
+            if check is not None:
+                check.raise_for_mismatch()
+                for warning in check.warnings:
+                    log.warning("%s@%s: %s", contract.model, contract.version, warning)
+            self._checked = contract.fingerprint + contract.version_id
+        return contract
+
+    def _current_contract(self, deadline: float) -> Contract:
+        with self._lock:
+            cached = self._contract
+            if cached is not None and time.monotonic() - cached[1] < CONTRACT_TTL:
+                return cached[0]
+            pending = self._loading
+            if pending is None or pending.done():
+                budget = max(CONTRACT_LOAD_TIMEOUT, deadline - time.monotonic())
+                pending = executor().submit(self._load, time.monotonic() + budget)
+                self._loading = pending
+        if cached is not None:
+            return cached[0]
+        try:
+            return pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            raise DeadlineExceeded(f"Timed out loading {self.ref}'s contract.", code="timeout") from None
+
+    def _load(self, deadline: float) -> Contract:
+        contract = self._fetch_contract(deadline)
+        with self._lock:
+            self._contract = (contract, time.monotonic())
+        return contract
+
+    def _fetch_contract(self, deadline: float) -> Contract:
+        identity = cloud_identity(self._client, deadline)
+        if self.ref.org is not None and self.ref.org != identity.org:
+            raise ModelNotFound(f"{self.ref} belongs to another organization than this API key ({identity.org}).", code="not_found")
+        base = self._task_path(identity)
+        reference = self.ref.version
+        if reference is None:
+            reference = self._get(base, deadline).get("production_version_id")
+            if not isinstance(reference, str) or not reference:
+                raise ModelNotFound(
+                    f"{self.ref} has no production version: deploy one (client.deploy or `grad deploy`) or pin a version.",
+                    code="no_production_version",
+                )
+        version = self._get(f"{base}/versions/{quote(reference, safe='')}", deadline)
+        definitions = None
+        adapter = version.get("adapter")
+        if (
+            "contract" not in version
+            and isinstance(adapter, Mapping)
+            and adapter.get("format") == "decision_bundle"
+            and isinstance(adapter.get("questions"), Mapping)
+            and not all(isinstance(q, Mapping) and "criteria" in q for q in adapter["questions"].values())
+        ):
+            definitions = self._definitions(adapter, deadline)
+        return contract_from_version(model=self.ref.model, org=identity.org, version=version, definitions=definitions)
+
+    def _definitions(self, adapter: Mapping[str, Any], deadline: float) -> Mapping[str, Any]:
+        """The trained decision wording from the source artifact's manifest (``{}`` if it can't be read)."""
+        source = adapter.get("source")
+        artifact = source.get("artifact_id") if isinstance(source, Mapping) else None
+        if not isinstance(artifact, str) or not artifact:
+            return {}
+        try:
+            manifest = get_json(self._client, f"/v1/artifacts/{quote(artifact, safe='')}", deadline).get("manifest")
+        except GradAPIError as exc:
+            if exc.status in (403, 404):
+                return {}
+            raise
+        questions = manifest.get("questions") if isinstance(manifest, Mapping) else None
+        return questions if isinstance(questions, Mapping) else {}
+
+    def _task_path(self, identity: CloudIdentity) -> str:
+        return f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/tasks/{quote(self.ref.model, safe='')}"
+
+    def _get(self, path: str, deadline: float) -> dict[str, Any]:
+        try:
+            return get_json(self._client, path, deadline)
+        except GradAPIError as exc:
+            raise from_api_error(exc, str(self.ref)) from exc
+
+    def _forget(self) -> None:
+        with self._lock:
+            self._contract = None
+            self._checked = None
+
+    def _deadline(self, timeout: float | None) -> float:
+        return time.monotonic() + positive(timeout if timeout is not None else self.timeout, "timeout")
+
+    def _post(self, path: str, body: Any, deadline: float, *, retries: bool = True) -> tuple[Any, httpx.Headers]:
+        """One inference request (idempotent): transient failures are retried while the deadline
+        allows a backoff; failures raise typed errors. A 4xx drops the cached contract (the version
+        may have changed)."""
+        transport = self._client._transport
+        url = transport.url(path)
+        payload = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
+            headers = transport._headers(
+                accept="application/json", content_type="application/json", extra=None, auth=True, bearer=transport._resolve_bearer_token()
+            )
+
+            def send(headers: dict[str, str] = headers, remaining: float = remaining) -> httpx.Response:
+                resp = transport.http.request("POST", url, headers=headers, content=payload, timeout=httpx.Timeout(remaining))
+                resp.read()
+                return resp
+
+            try:
+                resp = bounded(send, deadline)
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout", cause=exc) from exc
+            except httpx.TransportError as exc:
+                if retries and self._backoff(attempt, None, deadline):
+                    attempt += 1
+                    continue
+                raise Unavailable(f"{self.ref} is unreachable: {transport.connection_error('POST', url, exc)}", code="connection_error", cause=exc) from exc
+            if resp.is_success:
+                try:
+                    return resp.json(), resp.headers
+                except ValueError:
+                    raise Unavailable(f"{self.ref} answered with invalid JSON.", code="invalid_response", status=resp.status_code) from None
+            error = transport._api_error("POST", url, resp, resp.content)
+            if retries and resp.status_code in RETRY_STATUSES and self._backoff(attempt, error.retry_after, deadline):
+                attempt += 1
+                continue
+            if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                self._forget()
+            raise from_api_error(error, str(self.ref)) from error
+
+    def _backoff(self, attempt: int, retry_after: float | None, deadline: float) -> bool:
+        transport = self._client._transport
+        if attempt >= transport.retry.max_retries:
+            return False
+        delay = transport._backoff(attempt, retry_after)
+        if time.monotonic() + delay >= deadline:
+            return False
+        transport.clock.sleep(delay)
+        return True
+
+
+def run_many(call: Callable[[T], R], items: Iterable[T], concurrency: int) -> list[R]:
+    """``call`` over ``items`` with at most ``concurrency`` in flight; results in input order.
+    The first failure (in input order) is raised after every call has finished."""
+    items = list(items)
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ValueError("concurrency must be a positive integer.")
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=min(concurrency, len(items)), thread_name_prefix="grad-many") as pool:
+        futures = [pool.submit(call, item) for item in items]
+    results: list[R] = []
+    for future in futures:
+        results.append(future.result())
+    return results
+
+
+async def run_async(call: Callable[..., R], *args: Any, **kwargs: Any) -> R:
+    return await asyncio.to_thread(call, *args, **kwargs)
+
+
+def positive(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number of seconds.")
+    return float(value)
