@@ -1,7 +1,6 @@
 import { type Contract, type ContractCheck, type ContractQuestion } from "./contracts.js";
 import type { Core } from "./core.js";
-import { DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, record, runMany, Unavailable, type Usage, usageFrom } from "./deployed.js";
-import { DeployedModelError } from "./contracts.js";
+import { DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, ModelNotFound, RateLimited, record, runMany, Unavailable, type Usage, usageFrom } from "./deployed.js";
 import { decisionQuestions, type Infer, jsonSchemaOf, type LocalQuestion, localFingerprint, questionJson } from "./schemas.js";
 
 /** A yes/no answer: `value` is `probability >= 0.5`. */
@@ -96,7 +95,9 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
       const { data, id } = await this.post("/v1/systemone", body, deadline);
       return this.result(record(data), id, contract, asked);
     } catch (error) {
-      if (options.default === undefined || !(error instanceof DeployedModelError)) throw error;
+      // Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
+      const outage = error instanceof ModelNotFound || error instanceof RateLimited || error instanceof Unavailable || error instanceof InvalidInput;
+      if (options.default === undefined || !outage) throw error;
       this.warn(`decision model ${this.ref.model} failed (${error.message}); using default`);
       return this.fallbackResult(options.default, asked);
     }
@@ -209,12 +210,34 @@ export const checkDecision = async (local: LocalQuestion[], contract: Contract):
       if (trained.defined && wordingDiffers(q, trained)) warnings.add(`${q.name}: the wording differs from training; the trained wording is sent`);
     } else if (q.type === "score" && q.options.length !== trained.options.length) {
       errors.push(`${q.name}: trained with ${trained.options.length} levels, your schema has ${q.options.length}`);
+    } else if (q.type === "score" && scaleError(q, trained) !== undefined) {
+      errors.push(scaleError(q, trained)!);
     } else if (trained.defined && wordingDiffers(q, trained)) {
       warnings.add(`${q.name}: the wording differs from training; the trained wording is sent`);
     }
   }
   for (const name of trainedNames) if (!local.some((q) => q.name === name)) warnings.add(`${name}: trained, but not in your schema (never asked)`);
   return { contract, localFingerprint: await localFingerprint(local), errors, warnings: [...warnings], ok: errors.length === 0 };
+};
+
+const NUMBER = /^-?\d+(\.\d+)?$/;
+
+/** A level value compared across languages: numbers by value, everything else as text. */
+const levelKey = (v: unknown): string =>
+  typeof v === "number" ? `n:${v}` : typeof v === "string" && NUMBER.test(v) ? `n:${Number(v)}` : `s:${String(v)}`;
+
+/**
+ * A score whose levels mean other values than your schema's (renumbered, reversed, shifted) maps
+ * every answer to the wrong level: an error, not a wording difference. Trained values come from
+ * `levels` (a schema-trained model), else from undescribed numeric level names.
+ */
+const scaleError = (local: LocalQuestion, trained: ContractQuestion): string | undefined => {
+  let values: unknown[] | undefined;
+  if (trained.levels) values = trained.levels;
+  else if (trained.defined && Array.isArray(trained.criteria) && trained.criteria.every((c) => levelKey(c).startsWith("n:"))) values = trained.criteria;
+  if (values === undefined) return undefined;
+  if (values.map(levelKey).join("\u0000") === local.values.map(levelKey).join("\u0000")) return undefined;
+  return `${local.name}: trained on levels ${JSON.stringify(values)}, your schema's are ${JSON.stringify(local.values)} (a renumbered or reordered scale maps answers to the wrong level)`;
 };
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);

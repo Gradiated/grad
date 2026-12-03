@@ -80,14 +80,15 @@ type cloudIdentity struct {
 	org         string
 }
 
-var identities sync.Map // *Client -> *cloudIdentity
-
 type getter func(ctx context.Context, path string, out any) error
 
 // identity is the workspace and organization of the client's credential, read once per client.
 func (c *Client) identity(ctx context.Context, get getter) (*cloudIdentity, error) {
-	if cached, ok := identities.Load(c); ok {
-		return cached.(*cloudIdentity), nil
+	c.identityMu.Lock()
+	cached := c.identityID
+	c.identityMu.Unlock()
+	if cached != nil {
+		return cached, nil
 	}
 	var whoami struct {
 		WorkspaceID    string `json:"workspace_id"`
@@ -117,7 +118,9 @@ func (c *Client) identity(ctx context.Context, get getter) (*cloudIdentity, erro
 		return nil, modelError(ErrModelNotFound, "cloud_only", "grad: could not resolve the workspace and organization of this API key", nil)
 	}
 	id := &cloudIdentity{workspaceID: credential.WorkspaceID, org: credential.OrganizationSlug}
-	identities.Store(c, id)
+	c.identityMu.Lock()
+	c.identityID = id
+	c.identityMu.Unlock()
 	return id, nil
 }
 
@@ -337,8 +340,13 @@ func (m *DeployedModel) fetchContract(ctx context.Context) (*Contract, error) {
 	version := asOmap(decoded)
 	adapter := asOmap(version.get("adapter"))
 	var definitions *omap
-	if !version.has("contract") && asString(adapter.get("format")) == "decision_bundle" {
-		questions := asOmap(adapter.get("questions"))
+	// Versions published before the wording was kept have type and options only: the trained
+	// wording comes from the source artifact's manifest.
+	questions := asOmap(asOmap(asOmap(version.get("contract")).get("decision")).get("questions"))
+	if len(questions.keys) == 0 && asString(adapter.get("format")) == "decision_bundle" {
+		questions = asOmap(adapter.get("questions"))
+	}
+	if len(questions.keys) > 0 {
 		worded := true
 		for _, k := range questions.keys {
 			worded = worded && asOmap(questions.get(k)).has("criteria")

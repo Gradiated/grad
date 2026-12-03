@@ -13,6 +13,8 @@ under a hard ``timeout`` and raises typed errors; it falls back only to an expli
 
 from __future__ import annotations
 
+import re
+
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar, Union
@@ -21,9 +23,13 @@ from .contracts import Contract, ContractCheck, DecisionContractQuestion
 from .deployed import (
     DEFAULT_CONCURRENCY,
     GENERATION_ID_HEADER,
+    ContractMismatch,
     DeployedModel,
     DeployedModelError,
     InvalidInput,
+    ModelNotFound,
+    RateLimited,
+    Unavailable,
     Usage,
     log,
     run_async,
@@ -152,10 +158,13 @@ class DecisionModel(DeployedModel, Generic[T]):
         """Answer your schema's questions about ``x``: text, a JSON object (a dict, dataclass or
         Pydantic model) or a list such as chat messages.
 
-        ``only`` asks a subset of the fields. ``default`` (an instance of your schema) is returned,
-        with ``fallback=True`` and a logged warning, when the call fails; without it failures raise
-        :class:`grad.ModelNotFound`, :class:`grad.ContractMismatch`, :class:`grad.RateLimited`,
-        :class:`grad.Unavailable` (``DeadlineExceeded`` past ``timeout``) or :class:`grad.InvalidInput`.
+        ``only`` asks a subset of the fields. Failures raise :class:`grad.ModelNotFound`,
+        :class:`grad.ContractMismatch`, :class:`grad.RateLimited`, :class:`grad.Unavailable`
+        (``DeadlineExceeded`` past ``timeout``) or :class:`grad.InvalidInput`. ``default`` (an
+        instance of your schema) is returned instead, with ``fallback=True`` and a logged warning,
+        only when the deployed model can't answer (``ModelNotFound``, ``RateLimited``,
+        ``Unavailable``, or ``InvalidInput`` from the server); ``ContractMismatch`` and invalid
+        arguments always raise, since a fallback would hide a bug.
         """
         state = _state(x)
         asked = self._asked(only)
@@ -165,8 +174,9 @@ class DecisionModel(DeployedModel, Generic[T]):
             questions = {name: self._wording(contract, name) for name in asked}
             data, headers = self._post("/v1/systemone", {"model": contract.served_as, "state": state, "questions": questions}, deadline)
             return self._result(data, headers.get(GENERATION_ID_HEADER), contract, asked)
-        except DeployedModelError as exc:
-            if default is None:
+        except (ModelNotFound, RateLimited, Unavailable, InvalidInput) as exc:
+            # ContractMismatch and argument errors always raise: they're bugs, not outages.
+            if default is None or isinstance(exc, ContractMismatch):
                 raise
             log.warning("decision model %s failed (%s); using default", self.ref, exc)
             return self._fallback(default, asked)
@@ -283,6 +293,8 @@ def check_decision(local: Iterable[LocalQuestion], contract: Contract) -> Contra
                 warnings.append(f"{q.name}: options are in another order than training (harmless)")
         elif q.type == "score" and len(q.options) != len(trained.options):
             errors.append(f"{q.name}: trained with {len(trained.options)} levels, your schema has {len(q.options)}")
+        elif q.type == "score" and (scale := _scale_error(q, trained)) is not None:
+            errors.append(scale)
         elif trained.defined and _wording_differs(q, trained):
             warnings.append(f"{q.name}: the wording differs from training; the trained wording is sent")
         if q.type == "choice" and trained.defined and _wording_differs(q, trained):
@@ -292,6 +304,40 @@ def check_decision(local: Iterable[LocalQuestion], contract: Contract) -> Contra
         if name not in asked:
             warnings.append(f"{name}: trained, but not in your schema (never asked)")
     return ContractCheck(contract=contract, local_fingerprint=local_fingerprint(local), errors=tuple(errors), warnings=tuple(dict.fromkeys(warnings)))
+
+
+_NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _level_key(value: Any) -> Any:
+    """A level value compared across languages: numbers by value, everything else as text."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and _NUMBER.match(value):
+        return float(value)
+    return str(value)
+
+
+def _scale_error(local: LocalQuestion, trained: DecisionContractQuestion) -> str | None:
+    """A score whose levels mean other values than your schema's (renumbered, reversed, shifted)
+    maps every answer to the wrong level: an error, not a wording difference. The trained level
+    values come from ``levels`` (a schema-trained model), else from undescribed numeric level
+    names (criteria such as ``["1", ..., "5"]``)."""
+    trained_values: list[Any] | None = None
+    if trained.levels is not None:
+        trained_values = list(trained.levels)
+    elif trained.defined and isinstance(trained.criteria, list) and all(
+        isinstance(c, (int, float, str)) and not isinstance(c, bool) and _level_key(c).__class__ is float for c in trained.criteria
+    ):
+        trained_values = list(trained.criteria)
+    if trained_values is None:
+        return None
+    if [_level_key(v) for v in trained_values] != [_level_key(v) for v in local.values]:
+        return (
+            f"{local.name}: trained on levels {trained_values}, your schema's are {list(local.values)} "
+            "(a renumbered or reordered scale maps answers to the wrong level)"
+        )
+    return None
 
 
 def _wording_differs(local: LocalQuestion, trained: DecisionContractQuestion) -> bool:

@@ -33,7 +33,7 @@ Repository = "https://github.com/Gradiated/grad"
 Changelog = "https://github.com/Gradiated/grad/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["coverage>=7.6", "mypy>=1.13"]
+dev = ["coverage>=7.6", "mypy>=1.13", "pydantic>=2.7"]
 # losses.CustomLoss for trainers: your loss runs locally in PyTorch.
 torch = ["torch>=2.2"]
 # inspect-ai model provider adapter (grad.integrations.inspect_ai).

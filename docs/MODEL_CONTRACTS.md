@@ -31,7 +31,7 @@ Every handle:
 - sends one SystemOne or OpenAI-compatible request per call, retrying 408, 429, 5xx and connection failures with exponential backoff (the client's `max_retries`, default 2), all under a hard `timeout` for the whole call;
 - raises typed errors: `ModelNotFound` (404, not that shape, no production version), `ContractMismatch`, `RateLimited` (429 after retries), `Unavailable` (5xx, connection failures; `DeadlineExceeded` when the timeout passes) and `InvalidInput` (400/422). All derive from `DeployedModelError` and keep the underlying error as `cause`;
 - has a batched form (`decide_many`) that runs calls concurrently and returns results in input order, and an async form (Python `adecide`, `adecide_many`; TypeScript, Go and Rust are asynchronous already);
-- falls back only where the shape allows and you opt in: `decide(..., default=...)`; a router fails open by default;
+- falls back only where the shape allows and you opt in: `decide(..., default=...)` answers only when the deployed model can't (`ModelNotFound`, `RateLimited`, `Unavailable`, or `InvalidInput` from the server); `ContractMismatch` and argument errors always raise. A router fails open by default, and when it has no fallback yet, its first call waits for the router's metadata (the trained fallback) under its own budget;
 - returns results that carry `id` (the gateway generation ID: log it beside your traces), `version` (the version name that answered), `model` and `usage`.
 
 Deployed models are Gradiated Cloud only. On a self-hosted server every handle raises `ModelNotFound` with code `cloud_only`; download the artifact and use the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
@@ -50,7 +50,7 @@ Deployed models are Gradiated Cloud only. On a self-hosted server every handle r
     "questions": {
       "escalate": {"type": "noul", "options": ["true", "false"], "instructions": "Does this ticket need a human right now?", "criteria": null},
       "category": {"type": "choice", "options": ["billing", "technical", "account"], "instructions": "Which team should handle it?", "criteria": {"billing": "Charges, refunds, invoices", "technical": null, "account": null}},
-      "urgency":  {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["1", "2", "3", "4", "5"]}
+      "urgency":  {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["calm", "2", "3", "4", "urgent"], "levels": [1, 2, 3, 4, 5]}
     }
   }
 }
@@ -58,6 +58,7 @@ Deployed models are Gradiated Cloud only. On a self-hosted server every handle r
 
 - `kind`: the shape. `input`: `state` (text, a JSON object or an array) for `decision`, `messages` (chat messages) for `router` and `chat`.
 - **`decision`**: `questions` in trained order, each with its SystemOne `type`, `options` in trained order (`noul`: `["true", "false"]`; `score`: `"0"`…`"K-1"`), and the trained `instructions` and `criteria` (the wording `decide` sends).
+  - **`levels`** (optional, `score` only): each level's native value in level order, as the schema the model was trained with gives them: `[1, 2, 3, 4, 5]` for a bounded int, `["low", "mid", "high"]` for ordinal strings. Present when the model was trained with `DecisionModelRecipe(schema=...)`. Training labels and `decide` answers map to levels **by value** (label `3` is the level whose value is 3, whatever its description), and the check compares them in order. Without `levels`, a score's values are its level names (`criteria`). `levels` isn't part of the fingerprint.
 - **`router`**: `{"candidates": [...], "fallback": "..."}`, candidates in trained order.
 - **`chat`**: `{"base_model": "..."}`.
 
@@ -75,11 +76,13 @@ The fingerprint is the lowercase hex SHA-256 of the canonical JSON of the shape'
 
 Canonical JSON: object keys sorted by Unicode code point, no whitespace, strings UTF-8 with only `"`, `\` and control characters escaped (`\b \f \n \r \t`, others `\u00XX` lowercase), which is what `JSON.stringify` and Python's `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)` produce. `decision_bundle` v3's `questions` block gives the same value, so the fingerprint of a trained artifact equals its deployed version's. `tests/fixtures/contracts/fingerprints.json` pins examples every SDK checks.
 
+Every SDK converts a decision schema the same way (the rules are in `sdks/python/grad/schemas.py`; `tests/fixtures/contracts/schemas.json` pins them). Field names `answers`, `data`, `fallback`, `id`, `model`, `usage`, `value`, `values` and `version` are reserved for a result's metadata, and a score needs 2 to 255 levels (an unbounded int is rejected naming the field).
+
 ### Checking your typing
 
 On first use, and in `grad check`, the SDK compares your local typing with the contract:
 
-- **Errors** (`ContractMismatch`, with one line per difference): a local question the model wasn't trained on, a different question type, a choice option the model wasn't trained on or can answer but your type doesn't allow, a different score level count; a router candidate the model can't choose. A router fails open on a mismatch (it logs the diff and returns the fallback) unless `strict=True`.
+- **Errors** (`ContractMismatch`, with one line per difference): a local question the model wasn't trained on, a different question type, a choice option the model wasn't trained on or can answer but your type doesn't allow, a different score level count, a score whose levels mean other values than yours (the contract's `levels`, or undescribed numeric level names, compared in order with your type's values: a renumbered `0..4` against a trained `1..5`, or a reversed scale); a router candidate the model can't choose. A router fails open on a mismatch (it logs the diff and returns the fallback) unless `strict=True`.
 - **Warnings** (logged once per version): different wording (question text or option descriptions; `decide` sends the trained wording anyway), trained questions your schema leaves out, the same options in another order, router candidates your type leaves out (they're never offered).
 
 A matching fingerprint means no errors. Pure reorders change the fingerprint but are harmless: the runtime reorders criteria to the trained order.

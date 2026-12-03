@@ -13,7 +13,7 @@
 //! let client = grad::Client::new();
 //! let triage = client.decision::<Triage>("support-triage")?;
 //! let r = triage.decide(&serde_json::json!({"subject": "Refund"}), grad::DecideOptions::default()).await?;
-//! if r.value.as_ref().is_some_and(|t| t.escalate) { /* page a human */ }
+//! if r.data.as_ref().is_some_and(|t| t.escalate) { /* page a human */ }
 //! # Ok(()) }
 //! ```
 
@@ -54,7 +54,7 @@ pub enum Answer {
 /// required field); `values` holds each asked field's answer as JSON.
 #[derive(Debug, Clone)]
 pub struct DecisionResult<T> {
-    pub value: Option<T>,
+    pub data: Option<T>,
     pub values: Map<String, Value>,
     pub answers: BTreeMap<String, Answer>,
     /// The gateway's generation ID: log it beside your own outcome.
@@ -127,7 +127,8 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             .with_timeout(options.timeout, self.decide_once(state, &asked))
             .await;
         match (result, options.default) {
-            (Err(err @ Error::Model(_)), Some(default)) => {
+            // Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
+            (Err(err @ Error::Model(_)), Some(default)) if is_outage(&err) => {
                 log::warn!(
                     "decision model {} failed ({}); using default",
                     self.base.reference,
@@ -141,7 +142,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
                     _ => Map::new(),
                 };
                 Ok(DecisionResult {
-                    value: Some(default),
+                    data: Some(default),
                     values,
                     answers: BTreeMap::new(),
                     id: None,
@@ -269,7 +270,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             .and_then(Value::as_object)
             .ok_or_else(|| self.invalid("the answers are missing".into()))?;
         let mut result = DecisionResult {
-            value: None,
+            data: None,
             values: Map::new(),
             answers: BTreeMap::new(),
             id,
@@ -296,7 +297,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             result.values.insert(q.name.clone(), value);
             result.answers.insert(q.name.clone(), answer);
         }
-        result.value = serde_json::from_value(Value::Object(result.values.clone())).ok();
+        result.data = serde_json::from_value(Value::Object(result.values.clone())).ok();
         Ok(result)
     }
 
@@ -461,6 +462,8 @@ pub fn check_decision(local: &[LocalQuestion], contract: &Contract) -> ContractC
                 trained.options.len(),
                 q.options.len()
             ));
+        } else if let Some(scale) = (q.kind == "score").then(|| scale_error(q, trained)).flatten() {
+            errors.push(scale);
         } else if trained.defined && wording_differs(q, trained) {
             warn(format!(
                 "{}: the wording differs from training; the trained wording is sent",
@@ -482,6 +485,59 @@ pub fn check_decision(local: &[LocalQuestion], contract: &Contract) -> ContractC
         errors,
         warnings,
     }
+}
+
+/// The deployed model couldn't answer: the only failures `default` covers. ContractMismatch and
+/// argument errors (InvalidInput raised locally, status 0) always return.
+fn is_outage(err: &Error) -> bool {
+    match err {
+        Error::Model(m) => match m.kind {
+            ModelErrorKind::NotFound
+            | ModelErrorKind::RateLimited
+            | ModelErrorKind::Unavailable
+            | ModelErrorKind::DeadlineExceeded => true,
+            ModelErrorKind::InvalidInput => m.status != 0,
+            ModelErrorKind::ContractMismatch => false,
+        },
+        _ => false,
+    }
+}
+
+/// A level value compared across languages: numbers by value, everything else as text.
+fn level_key(v: &Value) -> String {
+    let number = |f: f64| format!("n:{}", f);
+    match v {
+        Value::Number(n) => number(n.as_f64().unwrap_or_default()),
+        Value::String(s) if is_number_name(s) => number(s.parse().unwrap_or_default()),
+        Value::String(s) => format!("s:{}", s),
+        other => format!("s:{}", other),
+    }
+}
+
+fn is_number_name(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
+    !int.is_empty() && !frac.is_empty() && int.bytes().all(|b| b.is_ascii_digit()) && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A score whose levels mean other values than your schema's (renumbered, reversed, shifted) maps
+/// every answer to the wrong level. Trained values come from `levels` (a schema-trained model),
+/// else from undescribed numeric level names.
+fn scale_error(local: &LocalQuestion, trained: &ContractQuestion) -> Option<String> {
+    let values: Vec<Value> = match (&trained.levels, &trained.criteria) {
+        (Some(levels), _) => levels.clone(),
+        (None, Value::Array(names)) if trained.defined && names.iter().all(|n| level_key(n).starts_with("n:")) => names.clone(),
+        _ => return None,
+    };
+    let same = values.len() == local.values.len() && values.iter().zip(&local.values).all(|(a, b)| level_key(a) == level_key(b));
+    (!same).then(|| {
+        format!(
+            "{}: trained on levels {}, your schema's are {} (a renumbered or reordered scale maps answers to the wrong level)",
+            local.name,
+            Value::Array(values),
+            Value::Array(local.values.clone())
+        )
+    })
 }
 
 fn wording_differs(local: &LocalQuestion, trained: &ContractQuestion) -> bool {

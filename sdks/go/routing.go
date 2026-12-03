@@ -188,6 +188,11 @@ func (r *RouterHandle[M]) Select(ctx context.Context, messages []map[string]any,
 	if timeout <= 0 {
 		timeout = r.Timeout
 	}
+	if opts.Fallback == "" && r.Fallback == "" {
+		// No fallback known yet: the first metadata load (the trained fallback) gets its own
+		// budget before selecting, so failing open never has nothing to fall back to.
+		r.awaitInfo(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -224,6 +229,26 @@ func (r *RouterHandle[M]) Select(ctx context.Context, messages []map[string]any,
 	}
 	r.logger.Warn("grad: router failed; using fallback", "router", r.Name, "reason", reason, "fallback", fallback)
 	return &RouterSelection[M]{Model: M(fallback), Probabilities: map[string]float64{}, Fallback: true}, nil
+}
+
+// awaitInfo waits up to RouterInfoLoadTimeout for metadata that isn't loaded yet; errors are
+// left to the call.
+func (r *RouterHandle[M]) awaitInfo(ctx context.Context) {
+	r.mu.Lock()
+	loaded := r.info != nil
+	r.mu.Unlock()
+	if loaded {
+		return
+	}
+	if load := r.refresh(); load != nil {
+		timer := time.NewTimer(RouterInfoLoadTimeout)
+		defer timer.Stop()
+		select {
+		case <-load.done:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
 }
 
 // SelectAmong is Select restricted to candidates, type-checked as M.

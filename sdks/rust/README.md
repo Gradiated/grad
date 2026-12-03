@@ -116,7 +116,7 @@ Deploy a trained decision model or router on Gradiated Cloud, then call it with 
 let dep = client.deploy("support-triage@latest", grad::DeployOptions::default()).await?; // dep.status == "serving"
 
 let triage = client.decision::<Triage>("support-triage")?; // Triage: Deserialize + JsonSchema, doc comments are the questions
-let r = triage.decide(&serde_json::json!(ticket), grad::DecideOptions::default()).await?; // r.value, r.answers, r.id
+let r = triage.decide(&serde_json::json!(ticket), grad::DecideOptions::default()).await?; // r.data, r.answers, r.id
 
 let router = client.router::<Model>("support-router", grad::RouterOptions::default())?; // Model: an enum of model IDs
 let pick = router.select(&messages, grad::SelectOptions::default()).await?;              // fails open; 300 ms default timeout

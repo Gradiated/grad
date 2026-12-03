@@ -117,8 +117,14 @@ export class Router<M extends string = string> {
   async select(messages: readonly RouterMessage[], options: RouterSelectOptions<M> = {}): Promise<RouterSelection<M>> {
     const state = messageList(messages);
     const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
-    const deadline = Date.now() + positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
+    const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
+    if (chosen === undefined && this.#info === undefined) {
+      // No fallback known yet: the first metadata load (the trained fallback) gets its own budget
+      // before selecting, so failing open never has nothing to fall back to.
+      await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
+    }
+    const deadline = Date.now() + budget;
     let usedInfo = false;
     let offered: readonly string[] | undefined = perCall ?? this.candidates;
     try {

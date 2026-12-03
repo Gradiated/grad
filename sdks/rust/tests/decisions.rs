@@ -134,7 +134,7 @@ async fn decide_sends_the_trained_wording_and_types_the_answers() {
         .await
         .unwrap();
     assert_eq!(
-        r.value,
+        r.data,
         Some(Triage {
             escalate: true,
             category: Team::Billing,
@@ -192,7 +192,7 @@ async fn decide_sends_the_trained_wording_and_types_the_answers() {
         )
         .await
         .unwrap();
-    assert_eq!((one.value, one.values.len()), (None, 1));
+    assert_eq!((one.data, one.values.len()), (None, 1));
     assert_eq!(srv.count("GET", "/v1/whoami"), 1);
     let bad = triage
         .decide(
@@ -323,7 +323,7 @@ async fn failures_are_typed_and_retried_and_default_answers() {
             .decide(&json!("x"), DecideOptions::default())
             .await
             .unwrap()
-            .value
+            .data
             .unwrap()
             .escalate
     );
@@ -402,7 +402,7 @@ async fn failures_are_typed_and_retried_and_default_answers() {
             .await
             .unwrap();
         assert!(r.fallback);
-        assert_eq!(r.value, Some(fallback));
+        assert_eq!(r.data, Some(fallback));
     }
 
     let srv = MockServer::start(cloud_with(adapter(), |_| {
@@ -533,7 +533,7 @@ fn shared_contract_fixtures() {
     assert_eq!(questions[0].to_json()["type"], "noul");
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 enum Model {
     #[serde(rename = "openai/gpt-5-mini")]
     Mini,
@@ -803,4 +803,105 @@ async fn deploy_publishes_waits_and_promotes() {
         client(&srv).deploy(" ", fast()).await,
         Err(Error::InvalidInput(_)) | Err(Error::Model(_))
     ));
+}
+
+#[tokio::test]
+async fn review_regressions() {
+    // 2: a renumbered or reversed score scale is an error; levels are compared in order.
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Renumbered {
+        /// How urgent is it?
+        #[schemars(range(min = 0, max = 4))]
+        urgency: u8,
+    }
+    let srv = MockServer::start(cloud_with(adapter(), answering));
+    let check = client(&srv).decision::<Renumbered>("support-triage").unwrap().check().await.unwrap();
+    assert!(!check.ok());
+    assert!(check.errors[0].contains(r#"urgency: trained on levels ["1","2","3","4","5"], your schema's are [0,1,2,3,4]"#), "{:?}", check.errors);
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Urgency {
+        /// How urgent is it?
+        #[schemars(range(min = 1, max = 5))]
+        urgency: u8,
+    }
+    let with_levels = |levels: Value| {
+        json!({"format": "decision_bundle", "questions": {"urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["calm", "b", "c", "d", "urgent"], "levels": levels}}})
+    };
+    let reversed = MockServer::start(cloud_with(with_levels(json!([5, 4, 3, 2, 1])), answering));
+    assert!(!client(&reversed).decision::<Urgency>("support-triage").unwrap().check().await.unwrap().ok());
+    let same = MockServer::start(cloud_with(with_levels(json!([1, 2, 3, 4, 5])), answering));
+    let handle = client(&same).decision::<Urgency>("support-triage").unwrap();
+    assert!(handle.check().await.unwrap().ok());
+    assert_eq!(handle.decide(&json!("x"), DecideOptions::default()).await.unwrap().data.unwrap().urgency, 3);
+    let contract = client(&same).model("support-triage").unwrap().contract(false).await.unwrap();
+    assert_eq!(contract.to_json()["decision"]["questions"]["urgency"]["levels"], json!([1, 2, 3, 4, 5]));
+
+    // 3: default never hides a contract mismatch.
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum Drift {
+        Billing,
+        Refunds,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Drifted {
+        /// Team?
+        category: Drift,
+    }
+    let err = client(&srv)
+        .decision::<Drifted>("support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions { default: Some(Drifted { category: Drift::Billing }), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(kind(&err), Some(ModelErrorKind::ContractMismatch));
+
+    // 6 and 8: reserved names, and unbounded ints rejected before building the levels.
+    for name in grad::schemas::RESERVED_NAMES {
+        let err = grad::schemas::decision_questions(&json!({"type": "object", "properties": {name: {"type": "boolean", "description": "x"}}})).unwrap_err();
+        assert_eq!(err.field.as_deref(), Some(name));
+    }
+    let err = grad::schemas::decision_questions(&json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "maximum": 1_000_000_000, "description": "N"}}})).unwrap_err();
+    assert_eq!(err.message, "Field 'n': a score needs 2 to 255 levels, got 1000000001.");
+
+    // 7: no fallback yet: the first select waits for metadata and falls back to the trained one.
+    let slow = MockServer::start(|r: &Recorded| {
+        if r.method == "GET" {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        router_cloud(true)(r)
+    });
+    let pick = client(&slow)
+        .router::<String>("support-triage", RouterOptions::default().timeout(Duration::from_millis(300)))
+        .unwrap()
+        .select(&[json!({"role": "user"})], SelectOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((pick.model.as_str(), pick.fallback), ("openai/gpt-5.5", true));
+
+    // 12: typed per-call candidates.
+    let srv = MockServer::start(router_cloud(false));
+    let router = client(&srv).router::<Model>("support-triage", RouterOptions::default().timeout(Duration::from_secs(2))).unwrap();
+    let pick = router.select_among(&[json!({"role": "user"})], &[Model::Full], SelectOptions::default()).await.unwrap();
+    assert_eq!(pick.model, Model::Full);
+    assert_eq!(srv.last("POST", "/v1/systemone").unwrap().json()["questions"]["model"]["criteria"], json!(["openai/gpt-5.5"]));
+
+    // 10: a contract without wording reads the manifest.
+    let bare = MockServer::start(move |r: &Recorded| {
+        if r.path() == format!("{}/versions/{VERSION}", task()) {
+            let questions = json!({"category": {"type": "choice", "options": ["billing", "technical", "account"]}});
+            return Reply::json(200, json!({"id": VERSION, "name": "2026-12-03-1", "adapter": adapter(), "contract": {"kind": "decision", "decision": {"questions": questions}}}));
+        }
+        cloud_with(adapter(), answering)(r)
+    });
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Category {
+        /// Which team should handle it?
+        category: Team,
+    }
+    client(&bare).decision::<Category>("support-triage").unwrap().decide(&json!("x"), DecideOptions::default()).await.unwrap();
+    assert_eq!(
+        bare.last("POST", "/v1/systemone").unwrap().json()["questions"]["category"]["instructions"],
+        "Which team should handle it? (trained)"
+    );
 }

@@ -428,5 +428,30 @@ class TypedRouterTests(unittest.TestCase):
         self.assertFalse(g.check(["x"], "support-router", client=sdk).ok)
 
 
+class NoFallbackYetTests(unittest.TestCase):
+    """Review finding 7: without a known fallback, the first metadata load gets its own budget."""
+
+    def test_a_cold_start_waits_for_metadata_instead_of_raising(self) -> None:
+        import time
+
+        def slow_metadata(request: httpx.Request) -> httpx.Response:
+            if request.url.path != "/v1/systemone":
+                time.sleep(0.12)
+            return cloud(request)
+
+        grad, _ = client(slow_metadata)
+        pick = grad.router("support-router").select(MESSAGES, timeout=0.3)  # metadata takes ~0.6 s in all
+        self.assertFalse(pick.fallback)
+
+    def test_typed_candidates_fall_back_to_the_trained_fallback(self) -> None:
+        def down(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, json={"error": {"message": "down"}}) if request.url.path == "/v1/systemone" else cloud(request)
+
+        grad, _ = client(down)
+        router = grad.router("acme/support-router", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertEqual(router.select(MESSAGES).model, "openai/gpt-5.5")
+
+
 if __name__ == "__main__":
     unittest.main()
