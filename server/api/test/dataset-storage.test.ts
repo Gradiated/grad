@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
+import { throttled } from "../src/services/dataset-jobs.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
@@ -304,5 +305,47 @@ describe("eval worker segment reads", () => {
     await expect(down.segment(ref).slice(0, 4)).rejects.toBeInstanceOf(
       ServerUnavailable,
     );
+  });
+});
+
+describe("fold throttle", () => {
+  const at = "2026-12-03T00:00:00.000Z";
+  const fold = (kind: "base" | "delta", created_at = at) => ({
+    id: kind,
+    kind,
+    version: 1,
+    bucket_bits: 6,
+    rows: 5_000_000,
+    records: 5_000_000,
+    bytes: 1,
+    files: [],
+    created_at,
+  });
+  const settings = {
+    majorRatio: 0.1,
+    majorRows: 20_000_000,
+    intervalSeconds: 120,
+  };
+
+  it("defers a commit's fold of a dataset with a base that folded within the interval", () => {
+    const soon = new Date(Date.parse(at) + 60_000);
+    const later = new Date(Date.parse(at) + 121_000);
+    expect(
+      throttled({ base: null, delta: fold("delta") }, settings, soon),
+    ).toBe(false);
+    expect(throttled({ base: fold("base"), delta: null }, settings, soon)).toBe(
+      true,
+    );
+    expect(
+      throttled({ base: fold("base"), delta: null }, settings, later),
+    ).toBe(false);
+    // The delta's fold counts too.
+    const recent = fold(
+      "delta",
+      new Date(Date.parse(at) + 100_000).toISOString(),
+    );
+    expect(
+      throttled({ base: fold("base"), delta: recent }, settings, later),
+    ).toBe(true);
   });
 });

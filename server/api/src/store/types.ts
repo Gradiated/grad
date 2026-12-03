@@ -157,6 +157,8 @@ export interface DatasetFold {
   records: number;
   bytes: number;
   files: FoldFile[];
+  /** When the fold committed. */
+  created_at: string;
 }
 
 /** pending until a fold holds it; superseded when a later version was folded first. */

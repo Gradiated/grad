@@ -150,8 +150,9 @@ mode, and writes:
 unique index keeps it to one across replicas). A fold that fails backs off before the next: 1
 minute, doubling, at most an hour. Its worker hands an attempt back when storage refuses a read
 plan's presigned URL (403), so the next attempt gets fresh URLs. A
-dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120), so a
-constantly syncing dataset rewrites its delta at most every two minutes, never per sync. The
+dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit
+within the interval of its last fold leaves the fold to maintenance, so a constantly syncing
+dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed. `datasets.push`
 releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
 (30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for

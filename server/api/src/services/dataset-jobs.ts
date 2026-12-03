@@ -93,6 +93,21 @@ export const foldPlan = (
   };
 };
 
+/** A dataset with a base folds at most every interval (each fold rewrites its delta). */
+export const throttled = (
+  input: Pick<FoldInput, "base" | "delta">,
+  settings: FoldSettings,
+  now: Date,
+): boolean => {
+  if (!input.base) return false;
+  const last = Math.max(
+    Date.parse(input.base.created_at),
+    input.delta ? Date.parse(input.delta.created_at) : 0,
+  );
+
+  return (now.getTime() - last) / 1000 < settings.intervalSeconds;
+};
+
 type CompleteBody = z.infer<typeof CompleteJobRequestSchema>;
 type UploadBody = z.infer<typeof WorkerUploadRequestSchema>;
 
@@ -101,7 +116,11 @@ export interface DatasetJobService {
    * Queues a fold of the dataset's pending versions unless one is queued or
    * running; whether a fold is now queued or running.
    */
-  requestFold(dataset: { id: string; workspace_id: string }): Promise<boolean>;
+  requestFold(
+    dataset: { id: string; workspace_id: string },
+    /** Ignore the interval of a dataset with a base (maintenance already applied it). */
+    force?: boolean,
+  ): Promise<boolean>;
   /** Waits up to `timeoutMs` for `version` to be ready; its state then. */
   waitReady(
     datasetId: string,
@@ -149,7 +168,10 @@ export const createDatasetJobService = (
     return job;
   };
 
-  const requestFold: DatasetJobService["requestFold"] = async (dataset) => {
+  const requestFold: DatasetJobService["requestFold"] = async (
+    dataset,
+    force = false,
+  ) => {
     const current = await store.datasets.getById(
       dataset.workspace_id,
       dataset.id,
@@ -168,7 +190,10 @@ export const createDatasetJobService = (
         return false;
     }
     // Nothing foldable yet (a part still to convert): no job.
-    if (!(await store.datasets.foldInput(dataset.id))) return false;
+    const input = await store.datasets.foldInput(dataset.id);
+    if (!input) return false;
+    // A dataset with a base that folded recently waits for maintenance's next tick.
+    if (!force && throttled(input, foldSettings(), clock.now())) return false;
     try {
       await store.datasetJobs.create({
         workspaceId: dataset.workspace_id,
@@ -305,7 +330,10 @@ export const createDatasetJobService = (
           ? (now.getTime() - Date.parse(d.last_fold_at)) / 1000
           : Number.POSITIVE_INFINITY;
         if (d.base_rows > 0 && sinceFold < settings.intervalSeconds) continue;
-        await requestFold({ id: d.dataset_id, workspace_id: d.workspace_id });
+        await requestFold(
+          { id: d.dataset_id, workspace_id: d.workspace_id },
+          true,
+        );
         requested += 1;
       }
 
