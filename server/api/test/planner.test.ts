@@ -7,6 +7,7 @@ import {
   type PlanRunRequest,
 } from "../src/contracts.js";
 import { ApiError } from "../src/errors.js";
+import { scoreLabelValid } from "../src/score-labels.js";
 import {
   formatUsd,
   planRun,
@@ -490,6 +491,54 @@ describe("planRun", () => {
       "invalid_decision_schema",
       /not one of/,
     );
+
+    // Re-check: a record's own levels are checked like recipe.questions' (malformed, non-score,
+    // or different across records), and non-finite numbers name no level.
+    const withLevels = (levels: unknown, type = "score") =>
+      bare.map((r) => ({
+        ...r,
+        questions: {
+          r:
+            type === "score"
+              ? { type, criteria: ["calm", "mild", "urgent"], levels }
+              : { type, levels },
+        },
+        expected_output: { r: 2 },
+      }));
+    expect(
+      plan({ kind: "decision" }, withLevels([1, 2, 3]) as never).usable_records,
+    ).toBe(40);
+    for (const levels of [[1, 2], [1, 1, 2], "123", [1, null, 3]]) {
+      expectCode(
+        () => plan({ kind: "decision" }, withLevels(levels) as never),
+        "invalid_decision_schema",
+        /Score question 'r': levels must be 3 distinct/,
+      );
+    }
+    expectCode(
+      () => plan({ kind: "decision" }, withLevels([0, 1], "noul") as never),
+      "invalid_decision_schema",
+      /levels apply to score questions only/,
+    );
+    const drifting = withLevels([1, 2, 3]).map((r, i) =>
+      i === 5
+        ? { ...r, questions: { r: { ...r.questions.r, levels: [3, 2, 1] } } }
+        : r,
+    );
+    expectCode(
+      () => plan({ kind: "decision" }, drifting as never),
+      "invalid_decision_schema",
+      /defined differently across records/,
+    );
+    for (const answer of [Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(scoreLabelValid(["NaN", "Infinity", "x"], undefined, answer)).toBe(
+        false,
+      );
+      expect(scoreLabelValid(["a", "b"], ["NaN", "Infinity"], answer)).toBe(
+        false,
+      );
+    }
+    expect(scoreLabelValid(["0", "1", "2\n"], undefined, "2")).toBe(false);
 
     const chat = [
       {

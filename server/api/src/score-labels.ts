@@ -15,7 +15,7 @@ import { invalid } from "./errors.js";
  */
 
 /** A level name that reads as a number: digits with an optional sign and decimals (no "0x10", "1_000", "1e3" or spaces). */
-export const NUMBER_NAME = /^-?\d+(\.\d+)?$/;
+export const NUMBER_NAME = /^-?[0-9]+(?:\.[0-9]+)?$/;
 
 const canonical = (value: unknown): string => {
   if (value === null || typeof value !== "object")
@@ -44,6 +44,7 @@ export const checkLevels = (
   levels: unknown,
   count: number,
   name: string,
+  where: "recipe" | "record" = "recipe",
 ): (string | number)[] => {
   const ok =
     Array.isArray(levels) &&
@@ -54,10 +55,13 @@ export const checkLevels = (
     ) &&
     new Set(levels.map(key)).size === levels.length;
   if (!ok) {
-    throw invalid(
-      "recipe_param_invalid",
-      `recipe.questions: score question '${name}': levels must be ${count} distinct strings or numbers, one per level.`,
-    );
+    const message = `score question '${name}': levels must be ${count} distinct strings or numbers, one per level.`;
+    throw where === "recipe"
+      ? invalid("recipe_param_invalid", `recipe.questions: ${message}`)
+      : invalid(
+          "invalid_decision_schema",
+          `Score question '${name}': levels must be ${count} distinct strings or numbers, one per level.`,
+        );
   }
 
   return levels as (string | number)[];
@@ -69,6 +73,8 @@ export const scoreLabelValid = (
   levels: readonly unknown[] | undefined,
   answer: unknown,
 ): boolean => {
+  // NaN and Infinity name no level (JSON can't carry them; String(NaN) would match a level "NaN").
+  if (typeof answer === "number" && !Number.isFinite(answer)) return false;
   if (levels !== undefined)
     return levels.some((level) => key(level) === key(answer));
   const numericNames = names.some((n) => NUMBER_NAME.test(n));
@@ -84,7 +90,7 @@ export const scoreLabelValid = (
   if (typeof answer === "string") {
     if (names.includes(answer)) return true;
     return (
-      !numericNames && /^\d+$/.test(answer) && Number(answer) < names.length
+      !numericNames && /^[0-9]+$/.test(answer) && Number(answer) < names.length
     );
   }
 

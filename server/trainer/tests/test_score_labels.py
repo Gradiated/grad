@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from grad_trainer.errors import RecipeDataError
-from grad_trainer.score_labels import check_levels, score_index
+from grad_trainer.score_labels import check_levels, is_number_name, score_index
 
 
 class ScoreLabelTests(unittest.TestCase):
@@ -29,6 +29,19 @@ class ScoreLabelTests(unittest.TestCase):
                 score_index(rating, bad, "r")
         words = {"criteria": ["low", {"x": 1}]}
         self.assertEqual([score_index(words, v, "w") for v in (0, 1, "1", "low", '{"x":1}')], [0, 1, 1, 0, 1])
+
+    def test_numbers_are_whole_strings_and_finite(self) -> None:
+        # Re-check: "$" matched before a trailing newline, so "3\n" read as a number.
+        self.assertFalse(is_number_name("3\n"))
+        self.assertTrue(is_number_name("-2.5"))
+        words = {"criteria": ["0", "1", "2\n"]}
+        with self.assertRaises(RecipeDataError):
+            score_index(words, 2, "w")  # "2\n" isn't level "2"; numeric names forbid indexes.
+        for answer in (float("nan"), float("inf")):
+            with self.assertRaises(RecipeDataError):
+                score_index({"criteria": ["nan", "inf", "NaN"]}, answer, "n")
+            with self.assertRaises(RecipeDataError):
+                score_index({"criteria": ["a", "b"], "levels": ["NaN", "Infinity"]}, answer, "n")
 
     def test_levels_are_checked(self) -> None:
         self.assertEqual(check_levels([1, 2, 3], 3, "q"), [1, 2, 3])

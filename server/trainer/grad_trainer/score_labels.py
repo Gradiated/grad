@@ -24,7 +24,7 @@ from .errors import RecipeDataError
 
 #: A level name that reads as a number: digits with an optional sign and decimals (no "0x10",
 #: "1_000", "1e3" or spaces), the same pattern on both sides.
-NUMBER = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
+NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 
 def level_name(level: Any) -> str:
@@ -40,7 +40,7 @@ def number_name(value: float | int) -> str:
 
 
 def is_number_name(text: str) -> bool:
-    return bool(NUMBER.match(text))
+    return NUMBER.fullmatch(text) is not None
 
 
 def _key(value: Any) -> Any:
@@ -67,6 +67,8 @@ def check_levels(levels: Any, count: int, name: str) -> list[Any]:
 
 def score_index(question: dict[str, Any], answer: Any, name: str) -> int:
     """The index of the level ``answer`` names (see the module docstring)."""
+    if isinstance(answer, float) and not math.isfinite(answer):
+        raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not a finite number.")
     levels: Sequence[Any] | None = question.get("levels")
     if levels is not None:
         key = _key(answer)

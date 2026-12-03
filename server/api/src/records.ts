@@ -5,7 +5,7 @@ import {
   type RecipeKind,
 } from "./contracts.js";
 import { invalid } from "./errors.js";
-import { levelName, scoreLabelValid } from "./score-labels.js";
+import { checkLevels, levelName, scoreLabelValid } from "./score-labels.js";
 
 const asMessages = (
   value: string | ChatMessage[] | undefined,
@@ -492,8 +492,23 @@ const parseDecisionQuestions = (
           `Question '${name}' is defined differently across records.`,
         );
       }
-      if (kind === "score" && Array.isArray(raw.levels)) {
-        spec.levels = raw.levels as (string | number)[];
+      if (raw.levels !== undefined && raw.levels !== null) {
+        if (kind !== "score") {
+          throw invalid(
+            "invalid_decision_schema",
+            `Question '${name}': levels apply to score questions only.`,
+          );
+        }
+        spec.levels = checkLevels(raw.levels, options.length, name, "record");
+        if (
+          existing?.levels !== undefined &&
+          sortedJson(existing.levels) !== sortedJson(spec.levels)
+        ) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Question '${name}' is defined differently across records.`,
+          );
+        }
       }
       if (!existing) questions.set(name, spec);
       if (!(name in wording)) {
