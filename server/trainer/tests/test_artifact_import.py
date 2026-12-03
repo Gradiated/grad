@@ -341,6 +341,7 @@ class ArtifactImportTests(TorchCase):
         self.assertEqual(manifest["adapter"], {"kind": "frozen_head"})
         self.assertIsNone(manifest["serving_revision"])
         self.assertEqual(manifest["prompt_format"], "linden@1")
+        self.assertIs(manifest["calibrated"], True)
 
         good = {f"{n}.{k}": torch.zeros(v) for n, o in (("tier", 2), ("ok", 1)) for k, v in decision_head_shapes(width, 8, o).items()}
         for cfg, tensors, message in (
@@ -353,6 +354,9 @@ class ArtifactImportTests(TorchCase):
             (config, {**good, "ok.fc1.weight": torch.zeros(8, width + 1)}, r"ok.fc1.weight is F32 \[8, 33\]"),
             (config, {**good, "tier.alpha": torch.zeros(1, dtype=torch.bfloat16)}, "tier.alpha is BF16"),
             (config, {k: v for k, v in good.items() if k != "ok.alpha"}, r"missing \['ok.alpha'\]"),
+            (config, {**good, "ok.alpha": torch.tensor([float("inf")])}, "ok.alpha has values that are not finite"),
+            (config, {**good, "tier.fc1.bias": torch.full((8,), 2e4)}, "exceed"),
+            ({**config, "questions": {**config["questions"], "ok": {**config["questions"]["ok"], "criteria": {"yes": "Y"}}}}, None, "decision_config.json: .*criteria"),
         ):
             with self.subTest(message):
                 write(cfg, tensors)

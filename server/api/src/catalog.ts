@@ -200,8 +200,10 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   ],
   // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
   // (record, question) prompt, with per-question heads fitted on the cached states (its
-  // LR is unused). The trainer pins the BF16 commit (models.py); 31B in BF16 is 62 GB of
-  // weights, so it needs an 80 GB GPU. Context: linden-1's own request limit.
+  // LR is unused). The trainer pins the BF16 commit (models.py). min_gpu_memory_gb, an
+  // estimate: 62.5 GB of BF16 weights, about 7 GB of activations for a 4,096-token batch
+  // (16,384 tokens peaked at 90.3 GB on a B300), up to about 13 GB for one 8,192-token
+  // prompt, plus the CUDA context: an 80 GB GPU. Context: linden-1's own request limit.
   {
     id: "gradiated/linden-1",
     hf_repo: "gradiated/linden-1",
@@ -213,7 +215,7 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     max_context_tokens: 32_768,
     template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
-    min_gpu_memory_gb: 72,
+    min_gpu_memory_gb: 78,
   },
   encoder(
     "baai/bge-small-en-v1.5",

@@ -306,9 +306,17 @@ impl Transport {
                     .await
                     .map_err(|e| Error::io(path, e))?;
                 let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024);
-                rb = rb
-                    .header(reqwest::header::CONTENT_LENGTH, len.to_string())
-                    .body(reqwest::Body::wrap_stream(stream));
+                // Presigned upload tickets already include a signed `content-length` header.
+                // `RequestBuilder::header` appends rather than replaces, and duplicate
+                // `content-length` headers fail AWS S3 SigV4 verification (SignatureDoesNotMatch).
+                if !req
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                {
+                    rb = rb.header(reqwest::header::CONTENT_LENGTH, len.to_string());
+                }
+                rb = rb.body(reqwest::Body::wrap_stream(stream));
             }
         }
         Ok(rb)

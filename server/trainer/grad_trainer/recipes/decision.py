@@ -42,7 +42,7 @@ from safetensors.torch import save_file
 
 from .. import decision_heads as dh
 from .. import linden_prompt
-from ..artifact_formats import FORMAT_VERSIONS
+from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FORMAT_VERSIONS
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
@@ -67,10 +67,20 @@ PROMPT_FORMAT = "linden@1"
 PROMPT_SHA256 = "f8e71d4fa9d0d25476e4b93b3046f8e4e313ec71917cfa3ca4227139f5ef7e47"
 #: Prompt tokens a question may take when a run doesn't set max_seq_len (longer records are skipped).
 DECISION_MAX_SEQ_LEN = 8192
-#: Feature extraction batches: padded tokens and rows per forward pass (31B BF16 on an 80 GB GPU).
-ENCODE_BATCH_TOKENS = 16384
-ENCODE_BATCH_ROWS = 32
+#: Feature extraction batches: padded tokens and rows per forward pass. linden-1's 62.5 GB of BF16
+#: weights leave about 15 GB of an 80 GB GPU; 16,384 tokens peaked at 90.3 GB on a B300 (about
+#: 1.7 MB of activations per token), so a batch holds 4,096 (about 7 GB). A longer prompt (up to
+#: max_seq_len) runs alone.
+ENCODE_BATCH_TOKENS = 4096
+ENCODE_BATCH_ROWS = 16
 MAX_NAME = 200
+#: Questions one decision model answers (the runtime and publish enforce the same).
+MAX_QUESTIONS = DECISION_MAX_QUESTIONS
+#: The trained questions' wording (instructions and criteria, as compact JSON) travels in
+#: manifest.json, which Gradiated Cloud's runtime reads up to 1 MiB: at most this many bytes.
+MAX_WORDING_BYTES = 256 * 1024
+#: Every head tensor is finite with |x| <= HEAD_MAX_ABS (artifact_formats checks bundles too).
+HEAD_MAX_ABS = DECISION_HEAD_MAX_ABS
 HEAD_FILE = "decision_head.safetensors"
 CONFIG_FILE = "decision_config.json"
 
@@ -117,8 +127,11 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
             raise RecipeDataError(f"Score question '{name}' needs an ordered list of 2 to {linden_prompt.MAX_OPTIONS} levels.")
         options = [str(i) for i in range(len(criteria))]
     elif kind == "noul":
-        if criteria is not None and not isinstance(criteria, dict):
-            raise RecipeDataError(f"Noul question '{name}': criteria must be an object with 'true'/'false' or omitted.")
+        if criteria is not None and (not isinstance(criteria, dict) or not set(criteria) <= {"true", "false"}):
+            raise RecipeDataError(
+                f"Noul question '{name}': criteria must be omitted or an object with only the keys 'true' and 'false'"
+                f" (got {criteria!r})."
+            )
         options = ["true", "false"]
     else:
         raise RecipeDataError(f"Question '{name}' has unknown type '{kind}' (choice, noul or score).")
@@ -157,6 +170,22 @@ def parse_questions(records: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[s
                 reworded.add(name)
     if not questions:
         raise RecipeDataError("DecisionModelRecipe needs records with 'questions'.")
+    if len(questions) > MAX_QUESTIONS:
+        raise RecipeDataError(
+            f"A decision model answers at most {MAX_QUESTIONS} questions; the records define {len(questions)}."
+        )
+    wording = len(
+        json.dumps(
+            {name: {"instructions": q["instructions"], "criteria": q["criteria"]} for name, q in questions.items()},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    )
+    if wording > MAX_WORDING_BYTES:
+        raise RecipeDataError(
+            f"The questions' instructions and criteria take {wording:,} bytes as JSON; a decision model allows "
+            f"{MAX_WORDING_BYTES:,} (they travel with the model and every request). Shorten them."
+        )
     warnings = [
         f"Question '{name}' is worded differently across records; each record is read as written and the bundle keeps the first wording."
         for name in sorted(reworded)
@@ -248,8 +277,14 @@ def build_pairs(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """One item per (record, answered question): its prompt ids, label and session key.
 
-    Counts records with no answer (``unanswered``) and records whose longest question prompt
-    exceeds ``max_seq_len`` (``too_long``), which are skipped."""
+    Every record is rendered with the full trained question set in bundle order (``questions``),
+    as the runtime renders any request: the record's own definition of a question it carries,
+    else the trained one, choice criteria in the trained option order. The prompt text depends
+    on the whole set (read twice or not, the header's stems), so a request asking any subset in
+    any order gets exactly the training prompt. Only answered questions are tokenized and kept.
+
+    Counts records with no answer (``unanswered``) and records whose longest answered question
+    prompt exceeds ``max_seq_len`` (``too_long``), which are skipped."""
     pairs: list[dict[str, Any]] = []
     skipped = {"unanswered": 0, "too_long": 0}
     for index, rec in enumerate(records):
@@ -258,16 +293,17 @@ def build_pairs(
         if not isinstance(expected, dict):
             raise RecipeDataError(f"Record '{rid}': expected_output must map question -> answer.")
         own = rec.get("questions") or {}
-        answers = {
-            name: encode_answer(questions[name], expected.get(name), name) for name in own if name in questions
-        }
+        answers = {name: encode_answer(q, expected.get(name), name) for name, q in questions.items()}
         answers = {k: v for k, v in answers.items() if v is not None}
         if not answers:
             skipped["unanswered"] += 1
             continue
-        asked = {name: reorder(_question(name, own[name], f"Record '{rid}'"), questions[name]["options"]) for name in own}
+        asked = {
+            name: reorder(_question(name, own[name], f"Record '{rid}'") if name in own else q, q["options"])
+            for name, q in questions.items()
+        }
         rendered = renderer.render(record_state(rec, index + offset), asked)
-        ids = {name: encode_ids(renderer.tokenizer, text) for name, (text, _) in rendered.prompts.items()}
+        ids = {name: encode_ids(renderer.tokenizer, rendered.prompts[name][0]) for name in answers}
         if max(len(v) for v in ids.values()) > max_seq_len:
             skipped["too_long"] += 1
             continue
@@ -311,12 +347,18 @@ def encode_pairs(
     device: torch.device,
     batch_tokens: int = ENCODE_BATCH_TOKENS,
     batch_rows: int = ENCODE_BATCH_ROWS,
-) -> None:
+) -> float | None:
     """Set each pair's ``h`` (last-token post-norm state, the model's dtype, on CPU) and ``z``
     (float32 label logits ``[len(rows)]``, soft-capped) from one forward of its ``ids``, which
-    are then dropped. Right-padded, ``use_cache=False``, never the full-vocabulary LM head."""
+    are then dropped. Right-padded, ``use_cache=False``, never the full-vocabulary LM head.
+
+    On a GPU, each batch's activations are released before the next (batch shapes vary, so the
+    allocator's cache would otherwise grow), and the peak reserved memory in GB is returned."""
     decoder = language_model(lm)
     softcap = tc.logit_softcap(lm)
+    cuda = device.type == "cuda"
+    if cuda:
+        torch.cuda.reset_peak_memory_stats(device)
     for batch in encode_batches([len(p["ids"]) for p in pairs], batch_tokens, batch_rows):
         ids, mask = tc.padded_batch([pairs[i]["ids"] for i in batch], pad_id, device)
         hidden = decoder(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
@@ -328,6 +370,10 @@ def encode_pairs(
             pairs[i]["h"] = h_row
             pairs[i]["z"] = z_row
             pairs[i].pop("ids", None)
+        del ids, mask, hidden, last, z
+        if cuda:
+            torch.cuda.empty_cache()
+    return torch.cuda.max_memory_reserved(device) / 1e9 if cuda else None
 
 
 def label_count(questions: dict[str, dict[str, Any]]) -> int:
@@ -402,10 +448,13 @@ class DecisionTask(TorchTask):
             )
 
         torch.manual_seed(spec.seed)
+        # Keyed by position, not name: a question may be called `type`, `train` or `to`, which
+        # ModuleDict refuses or shadows. The bundle names tensors by question (``_named``).
+        self.names = list(self.questions)
         self.heads = torch.nn.ModuleDict(
             {
-                name: dh.ResidualHead(self.hidden_size, dh.outputs_for(q["type"], q["options"]))
-                for name, q in self.questions.items()
+                str(i): dh.ResidualHead(self.hidden_size, dh.outputs_for(q["type"], q["options"]))
+                for i, q in enumerate(self.questions.values())
             }
         ).to(self.device)
         self.init_optimizer(self.heads)  # unused by the fit; keeps checkpoints and resume uniform
@@ -431,7 +480,9 @@ class DecisionTask(TorchTask):
         if self.lm is not None:
             rows = label_rows(self.lm, self.renderer.label_ids, label_count(self.questions), self.device)
             pairs = [*self.train, *self.select_fold, *self.report_fold]
-            encode_pairs(self.lm, pairs, rows, pad_id=int(self.tokenizer.pad_token_id), device=self.device)
+            peak = encode_pairs(self.lm, pairs, rows, pad_id=int(self.tokenizer.pad_token_id), device=self.device)
+            if peak is not None:
+                log.info("decision feature extraction: peak reserved GPU memory %.1f GB", peak)
             self.close()
         return self.planned_prep_tokens()
 
@@ -456,12 +507,31 @@ class DecisionTask(TorchTask):
                     q["type"], dh.outputs_for(q["type"], q["options"]), train, select if len(select) else None,
                     seed=self.spec.seed, device=self.device,
                 )
-                self.heads[name].load_state_dict(fit.head.state_dict())
+                self.head(name).load_state_dict(fit.head.state_dict())
                 self.fits[name] = {
                     "init": fit.init, "lr": fit.lr, "select_loss": fit.select_loss,
                     "zero_shot_select_loss": fit.zero_shot_loss, "epochs": fit.epochs,
                 }
         return {"loss": self._loss(self.train), "grad_norm": 0.0}
+
+    def head(self, name: str) -> dh.ResidualHead:
+        return self.heads[str(self.names.index(name))]  # type: ignore[return-value]
+
+    def _named(self, params: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """``<index>.<tensor>`` parameters as the bundle's ``<question>.<tensor>``, float32, checked
+        finite with |x| <= HEAD_MAX_ABS (a head that diverged fails the run here, not at serving)."""
+        out: dict[str, torch.Tensor] = {}
+        for key, value in params.items():
+            index, _, suffix = key.partition(".")
+            name = self.names[int(index)]
+            tensor = value.detach().float().cpu().contiguous()
+            if not bool(torch.isfinite(tensor).all()) or float(tensor.abs().max()) > HEAD_MAX_ABS:
+                raise RecipeDataError(
+                    f"The head of question '{name}' diverged ({suffix} is not finite or exceeds |{HEAD_MAX_ABS:g}|); "
+                    "check its labels, or retrain with more examples."
+                )
+            out[f"{name}.{suffix}"] = tensor
+        return out
 
     def _logits(self, pairs: Sequence[dict[str, Any]], name: str) -> tuple[torch.Tensor, dh.Fold]:
         q = self.questions[name]
@@ -469,7 +539,7 @@ class DecisionTask(TorchTask):
         outputs = dh.outputs_for(q["type"], q["options"])
         if not len(data):
             return torch.zeros(0, outputs), data
-        return dh.head_logits(self.heads[name], q["type"], data, outputs, self.device), data
+        return dh.head_logits(self.head(name), q["type"], data, outputs, self.device), data
 
     def _loss(self, pairs: Sequence[dict[str, Any]]) -> float:
         """Mean head loss over every (record, question) pair (temperature 1)."""
@@ -595,11 +665,7 @@ class DecisionTask(TorchTask):
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        tensors = (
-            {n: t.detach().float().cpu().contiguous() for n, t in params.items()}
-            if params is not None
-            else {k: v for name, head in self.heads.items() for k, v in dh.head_tensors(name, head).items()}
-        )
+        tensors = self._named(params if params is not None else dict(self.heads.state_dict()))
         save_file(tensors, str(directory / self.head_file), metadata={"format": self.artifact_format})
         # Not sort_keys: a choice question's criteria keep the trained option order.
         config = self.decision_config()
@@ -613,6 +679,8 @@ class DecisionTask(TorchTask):
             **self.base_manifest(self.resolved),
             **{k: config[k] for k in ("base_model_repo", "base_model_revision", "serving_revision", "adapter")},
             **{k: config[k] for k in ("prompt_format", "prompt_sha256", "hidden_size", "max_seq_len", "questions")},
+            # Checkpoints are uncalibrated (temperature 1): publish refuses them.
+            "calibrated": config["calibrated"],
         }
 
 
@@ -643,7 +711,7 @@ def extract_features(
 
     Returns ``questions`` (the trained definitions), ``pairs`` (one per record and answered
     question: ``q``, ``y``, ``record``, ``key``, ``tokens``, ``h`` and ``z``), ``label_ids``,
-    ``skipped`` counts and ``warnings``. ``question_fold(pairs, name)`` turns them into a
+    ``skipped`` counts, ``warnings`` and ``peak_gpu_memory_gb`` (None on a CPU). ``question_fold(pairs, name)`` turns them into a
     ``decision_heads.Fold`` for ``decision_heads.fit_head``."""
     from ..models import resolve_model
 
@@ -658,7 +726,9 @@ def extract_features(
     limit = tc.text_max_len(lm.config, max_seq_len)
     pairs, skipped = build_pairs(records, questions, renderer, limit)
     rows = label_rows(lm, renderer.label_ids, label_count(questions), device)
-    encode_pairs(lm, pairs, rows, pad_id=int(tokenizer.pad_token_id), device=device, batch_tokens=batch_tokens, batch_rows=batch_rows)
+    peak = encode_pairs(
+        lm, pairs, rows, pad_id=int(tokenizer.pad_token_id), device=device, batch_tokens=batch_tokens, batch_rows=batch_rows
+    )
     return {
         "questions": questions,
         "pairs": pairs,
@@ -666,6 +736,7 @@ def extract_features(
         "hidden_size": int(lm.config.get_text_config().hidden_size),
         "skipped": skipped,
         "warnings": warnings,
+        "peak_gpu_memory_gb": peak,
     }
 
 
