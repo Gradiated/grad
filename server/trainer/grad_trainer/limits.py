@@ -65,3 +65,20 @@ def memory_limit(root: Path = CGROUP) -> int | None:
         if text and text != "max" and text.isdigit() and int(text) < 1 << 60:
             return int(text)
     return None
+
+
+def raise_open_files(target: int = 65536) -> int:
+    """Raises this process's soft open-file limit (RLIMIT_NOFILE) towards ``target``, within its
+    hard limit, and returns the soft limit. A safety net: folds open their inputs a few at a
+    time, but a container's default soft limit (often 1,024) is easy to reach."""
+    try:
+        import resource  # noqa: PLC0415
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            return want
+        return soft
+    except (ImportError, OSError, ValueError):
+        return -1

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import http.server
+import os
 import random
 import threading
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -278,6 +280,42 @@ class FoldTest(unittest.TestCase):
         with self.assertRaises(Expired):
             dataset_jobs.run_fold(spec, self.dir / "unsigned", download=picky, upload=self._upload)
 
+    def test_folds_mix_a_merged_delta_with_new_parts(self) -> None:
+        """The partition pass reads a written delta and ingest parts (different writers) together."""
+        rng = random.Random(12)
+        first = _random_records(rng, 300, 120)
+        later = _random_records(rng, 300, 120)  # records, re-sends and score updates
+        rows = lambda rs, at=0: [segments.record_to_row(r, at + i) for i, r in enumerate(rs)]  # noqa: E731
+        self._fold([self._part(first)], "minor", 0)  # a delta, as write_delta writes it
+        self.assertTrue(self.delta)
+        out = self._fold([self._part(later[:150]), self._part(later[150:], sort=True)], "minor", 0)
+        self.assertEqual(out["kind"], "delta")
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later))))
+        # A split over the same delta plus more parts: exact, in 4 buckets.
+        more = _random_records(rng, 200, 120)
+        out = self._fold([self._part(more)], "major", 2)
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later + more))))
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "needs /proc")
+    def test_a_fold_opens_its_parts_a_few_at_a_time(self) -> None:
+        """Open files don't scale with the part count: 120 parts fold under a limit of ~40 more."""
+        import resource
+
+        rng = random.Random(5)
+        batches = [_random_records(rng, 6, 300) for _ in range(120)]
+        parts = [self._part(b) for b in batches]
+        rows = [segments.record_to_row(r, i) for i, r in enumerate(r for b in batches for r in b)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 40, hard))
+        try:
+            with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": "2", "GRAD_DUCKDB_THREADS": "2"}):
+                self._fold(parts[:60], "minor", 0)
+                self._fold(parts[60:], "major", 2)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows)))
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
@@ -286,6 +324,126 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(out["rewritten"], [3])
         self.assertEqual(out["records"], 400)
         self.assertEqual(self._read()[one]["scores"], {"s": 1.0})
+
+
+class PartitionTest(unittest.TestCase):
+    """partition_by_bucket: a fold reads each input once, not once per bucket."""
+
+    def test_each_input_is_read_once_into_its_buckets(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = random.Random(1)
+            inputs = []
+            for k in range(3):
+                path = root / f"in-{k}.parquet"
+                segments.encode_records(_random_records(rng, 400, 300), path)
+                inputs.append(str(path))
+            opened: list[str] = []
+            real = pq.ParquetFile
+
+            def counting(path: Any, *a: Any, **kw: Any) -> Any:
+                opened.append(str(path))
+                return real(path, *a, **kw)
+
+            for workers in (1, 2, 3):
+                opened.clear()
+                with mock.patch.object(pq, "ParquetFile", counting):
+                    out = dataset_sql.partition_by_bucket(inputs, 2, root / f"out-{workers}", workers=workers)
+                self.assertEqual(sorted(opened), sorted(inputs), "one open per input")
+                total = 0
+                for bucket, paths in out.items():
+                    self.assertLessEqual(len(paths), workers)
+                    table = pa.concat_tables([pq.read_table(p) for p in paths])
+                    total += table.num_rows
+                    self.assertTrue(all(segments.bucket_of(h, 2) == bucket for h in table.column("id_hash").to_pylist()))
+                    ranks = table.column("rank").to_pylist()
+                    self.assertEqual(ranks, sorted(ranks), "inputs stay in order within a bucket")
+                self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
+            self.assertEqual(dataset_sql.partition_by_bucket([], 2, root / "none"), {})
+
+    def _inputs(self, root: Path, sizes: list[int]) -> list[str]:
+        rng = random.Random(3)
+        paths = []
+        for k, n in enumerate(sizes):
+            path = root / f"in-{k}.parquet"
+            segments.encode_records(_random_records(rng, n, 300) if n else [], path)
+            paths.append(str(path))
+        return paths
+
+    def test_inputs_are_deleted_once_read_and_empty_ones_make_no_files(self) -> None:
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [200, 0, 200, 200])
+            left: list[list[str]] = []
+            real = pq.ParquetFile
+
+            def opening(path: Any, *a: Any, **kw: Any) -> Any:
+                left.append([p for p in inputs if Path(p).exists()])
+                return real(path, *a, **kw)
+
+            with mock.patch.object(pq, "ParquetFile", opening):
+                out = dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, consume=True)
+            # Each open sees the earlier inputs gone: the disk never holds them all plus copies.
+            self.assertEqual(left, [inputs, inputs[1:], inputs[2:], inputs[3:]])
+            self.assertFalse(any(Path(p).exists() for p in inputs))
+            self.assertEqual(sum(pq.ParquetFile(p).metadata.num_rows for ps in out.values() for p in ps), 600)
+            # A zero-row part alone makes no bucket file.
+            (root / "e").mkdir()
+            self.assertEqual(dataset_sql.partition_by_bucket(self._inputs(root / "e", [0]), 0, root / "none"), {})
+
+    def test_a_stop_is_checked_between_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [50, 50, 50])
+            calls = iter([False, True])
+            with self.assertRaises(InterruptedError):
+                dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, should_stop=lambda: next(calls))
+
+    def test_batches_are_sized_by_bytes(self) -> None:
+        self.assertEqual(dataset_sql._batch_rows(200), 16384)
+        self.assertEqual(dataset_sql._batch_rows(32 << 10), 256)
+        self.assertEqual(dataset_sql._batch_rows(4 << 20), 64)
+        gb = 1 << 30
+        with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": ""}), mock.patch.object(dataset_sql.limits, "cpus", return_value=8.0):
+            with mock.patch.object(dataset_sql.limits, "available_memory", return_value=2 * gb):
+                narrow = dataset_sql.partition_workers(100, 6, 2 << 10)
+                wide = dataset_sql.partition_workers(100, 6, 1 << 20)
+            self.assertGreaterEqual(narrow, wide)
+            self.assertEqual(wide, 1, "1 MB rows: 64-row batches and a row per bucket fill a 2 GB pool's quarter")
+
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
+    def test_wide_rows_partition_in_bounded_memory(self) -> None:
+        """32 KB rows (agent traces): 5,000 of them (160 MB) in one input. At a fixed 16k-row
+        batch the pass decoded the whole input at once, several times over (575 MB here; a 2 GiB
+        fold was killed). Batches of about 8 MB keep it to a row group and a few buffers."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "wide.parquet"
+            records = [{"id": f"w{i}", "prompt": os.urandom(16 << 10).hex()} for i in range(5000)]
+            segments.encode_records(records, path)
+            del records
+            probe = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from grad_trainer import dataset_sql\n"
+                "hwm = lambda: int(next(l for l in open('/proc/self/status') if l.startswith('VmHWM')).split()[1])\n"
+                "before = hwm()\n"
+                "out = dataset_sql.partition_by_bucket([sys.argv[1]], 2, Path(sys.argv[2]), workers=1)\n"
+                "assert len(out) == 4, len(out)\n"
+                "print((hwm() - before) >> 10)\n"
+            )
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
+            done = subprocess.run([sys.executable, "-c", probe, str(path), str(root / "out")], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            grew = int(done.stdout.split()[-1])
+            self.assertLess(grew, 400, f"peak grew {grew} MB partitioning 160 MB of wide rows")
 
 
 class FilterExportTest(FoldTest):
@@ -362,6 +520,30 @@ class FilterExportTest(FoldTest):
                 self.assertNotIn("kind", table.column_names)
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
+
+
+    def test_a_jsonl_exports_close_error_reaches_the_job(self) -> None:
+        """The close writes the last block and the gzip trailer: its error (a full disk) fails
+        the export instead of uploading a truncated file as complete."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "y.jsonl.gz")
+        pipe.write(b"{}\n")
+        with mock.patch.object(pipe._file, "close", side_effect=OSError("No space left on device")):
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
+
+    def test_a_jsonl_exports_compression_error_reaches_the_job(self) -> None:
+        """The gzip thread's error (a full disk) fails the export, and nothing hangs."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "x.jsonl.gz")
+        with mock.patch.object(pipe._file, "write", side_effect=OSError("No space left on device")):
+            for _ in range(10):  # more than the queue holds: the producer never blocks
+                try:
+                    pipe.write(b"{}\n")
+                except OSError:
+                    break
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
 
 
 class _RangeFiles(http.server.BaseHTTPRequestHandler):

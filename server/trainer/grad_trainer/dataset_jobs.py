@@ -22,8 +22,10 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -93,8 +95,10 @@ def run_fold(
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
     # The delta and parts (bounded by the delta cap) come first; a major fold then takes the
-    # base one input bucket at a time: download, write, upload, delete. Disk holds the delta
-    # plus one bucket's input and output, never the whole base.
+    # base one input bucket at a time: download, write, upload, delete. Disk holds the changes
+    # plus one input bucket and its output, never the whole base. A split partitions that
+    # bucket into its children's files, deleting each base file once read: about one copy of
+    # the bucket (plus at most one base file) at a time.
     base_refs = list(spec.get("base") or [])
     delta = _fetch(list(spec.get("delta") or []), inputs, download)
     parts = _fetch(list(spec.get("parts") or []), inputs, download)
@@ -128,14 +132,24 @@ def run_fold(
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
     rewritten: list[int] = []
     try:
+        # One pass puts every change row in its output bucket's file: each input is read once,
+        # and each bucket's merge reads only its own rows (not every input once per bucket).
+        # Each input is deleted once read, so the disk holds about one copy of the changes.
+        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes", consume=True, should_stop=should_stop)
+
+        def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
+            base_at = [[] for _ in range(1 << bits)]
+            base_at[bucket] = base_files
+            own = by_bucket.get(bucket, [])
+            return dataset_sql.Plan(bits=bits, base=base_at, deltas=own, ranked=True)
+
         if mode == "minor":
-            plan = dataset_sql.Plan(bits=bits, base=[[] for _ in range(1 << bits)], deltas=changes)
             delta_rows = 0
             visible = 0
-            for bucket in range(1 << bits):
+            for bucket in sorted(by_bucket):
                 if should_stop():
                     raise InterruptedError("stopped")
-                written = dataset_sql.write_delta(con, plan, bucket, outputs / f"delta-{bucket}.parquet")
+                written = dataset_sql.write_delta(con, plan_of(bucket, []), bucket, outputs / f"delta-{bucket}.parquet")
                 if written:
                     delta_rows += written["rows"]
                     visible += written["records"]
@@ -149,7 +163,7 @@ def run_fold(
             records = base_records + visible + min(delta_rows - visible, hidden)
             kind = "delta"
         else:
-            touched = _touched(con, changes, bits) if bits == bits_in and base_refs else set(range(1 << bits))
+            touched = set(by_bucket) if bits == bits_in and base_refs else set(range(1 << bits))
             records = 0
             by_parent: dict[int, list[int]] = {}
             for bucket in sorted(touched):
@@ -173,15 +187,19 @@ def run_fold(
                     shutil.rmtree(held, ignore_errors=True)
                     held.mkdir(parents=True, exist_ok=True)
                     local = _fetch(after, held, download)
-                base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
-                base_by_bucket[parent] = [f["path"] for f in local]
-                plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)
+                paths = [f["path"] for f in local]
+                if bits > bits_in and paths:
+                    # A split: the parent's base into its children's files, in one pass too.
+                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False, consume=True, should_stop=should_stop)
+                    base_of = split
+                else:
+                    base_of = {parent: paths}
                 for bucket in children:
                     if should_stop():
                         raise InterruptedError("stopped")
                     for f in dataset_sql.write_base(
                         con,
-                        plan,
+                        plan_of(bucket, base_of.get(bucket, [])),
                         bits,
                         lambda b, o: outputs / f"base-{b}-{o}.parquet",
                         buckets=[bucket],
@@ -190,6 +208,8 @@ def run_fold(
                         records += int(f["records"])
                         ship(f, bucket)
                     rewritten.append(bucket)
+                    for changed in by_bucket.get(bucket, []):
+                        Path(changed).unlink(missing_ok=True)
                 shutil.rmtree(held, ignore_errors=True)
             records += _kept_records(spec, touched)
             delta_rows = 0
@@ -210,20 +230,6 @@ def run_fold(
         rows_in=rows_in,
         seconds=time.monotonic() - started,
     )
-
-
-def _touched(con: Any, changes: list[str], bits: int) -> set[int]:
-    """The buckets (at ``bits``) that any delta row or part touches."""
-    if not changes:
-        return set()
-    files = ", ".join(dataset_sql._lit(p) for p in changes)
-    shift = 64 - bits
-    rows = con.execute(
-        f"SELECT DISTINCT (id_hash >> {shift})::BIGINT AS b FROM read_parquet([{files}])"
-        if bits
-        else f"SELECT 0 AS b FROM read_parquet([{files}]) LIMIT 1"
-    ).fetchall()
-    return {int(r[0]) for r in rows}
 
 
 def _kept_records(spec: dict[str, Any], touched: set[int]) -> int:
@@ -479,7 +485,7 @@ def _run_export_once(
         if fmt == "parquet":
             state["writer"] = pq.ParquetWriter(path, _EXPORT_SCHEMA, compression="zstd")
         else:
-            state["out"] = gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
+            state["out"] = _GzipPipe(path)
 
     try:
         plan = _plan(spec["plan"], inputs, download, con if remote else None)
@@ -495,8 +501,7 @@ def _run_export_once(
                 if fmt == "parquet":
                     state["writer"].write_table(pa.Table.from_batches([piece]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                 else:
-                    for row in piece.to_pylist():
-                        state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                    state["out"].write(_jsonl(piece))
                 state["rows"] += piece.num_rows
                 if state["rows"] >= max_rows:
                     close_file()
@@ -505,14 +510,69 @@ def _run_export_once(
                     if fmt == "parquet":
                         state["writer"].write_table(pa.Table.from_batches([rest]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                     else:
-                        for row in rest.to_pylist():
-                            state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                        state["out"].write(_jsonl(rest))
                     state["rows"] += rest.num_rows
         close_file()
     finally:
+        if state["out"] is not None:
+            state["out"].abort()
         con.close()
         shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(payload={"files": files}, rows_in=sum(f["rows"] for f in files), seconds=time.monotonic() - started)
+
+
+def _jsonl(batch: pa.RecordBatch) -> bytes:
+    """A batch's rows as JSON Lines, one record per line as the API returns them."""
+    return "".join(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n" for row in batch.to_pylist()).encode()
+
+
+class _GzipPipe:
+    """A gzip file written on a thread of its own: zlib runs without the GIL, so compressing
+    one batch overlaps serializing the next (gzip at level 6 was half a JSONL export's time).
+    At most a few batches wait in between."""
+
+    def __init__(self, path: Path) -> None:
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        self._error: BaseException | None = None
+        self._file = gzip.open(path, "wb", compresslevel=6)
+        self._thread = threading.Thread(target=self._run, name="export-gzip", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        ended = False
+        try:
+            while (data := self._queue.get()) is not None:
+                self._file.write(data)
+            ended = True
+            # Inside the try: the close flushes the last block and writes the gzip trailer, and
+            # its error (a full disk) must fail the export, not leave a truncated file.
+            self._file.close()
+        except BaseException as exc:  # noqa: BLE001 - raised again on the caller's thread
+            if self._error is None:
+                self._error = exc
+            try:
+                self._file.close()
+            except BaseException:  # noqa: BLE001, S110 - the first error is the one raised
+                pass
+            while not ended:  # drain, so the producer never blocks
+                ended = self._queue.get() is None
+
+    def write(self, data: bytes) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put(data)
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+
+    def abort(self) -> None:
+        """Stops the thread (after an error elsewhere); the file is discarded by the caller."""
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
 
 
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]

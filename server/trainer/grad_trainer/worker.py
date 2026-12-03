@@ -45,7 +45,7 @@ import pyarrow as pa
 from . import artifact_import
 from . import bulk_import
 from . import dataset_jobs
-from . import logs
+from . import limits, logs
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, SourceUnavailableError
@@ -1726,6 +1726,7 @@ def main() -> None:
     # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     logs.install()
+    limits.raise_open_files()
     worker = worker_from_env(os.environ)
     logs.set_worker(worker_id=worker.worker_id)
     _log(
