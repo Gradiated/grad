@@ -22,7 +22,7 @@ import {
   type ReadPlan,
   type SegmentRef,
 } from "../src/segments/read.js";
-import { mergeRows } from "./fixtures/merge-reference.js";
+import { mergeRows, provisionalRows } from "./fixtures/merge-reference.js";
 
 const FIXTURES = new URL(
   "../../trainer/tests/fixtures/segments/",
@@ -234,9 +234,18 @@ describe("dataset segments", () => {
       base: [[segs.add("base", encodeSegment(base), base.length)]],
       delta: [segs.add("delta", encodeSegment(delta), delta.length)],
     };
+    // Before the next major fold, a record re-sent in the delta is read as the delta has it.
+    const provisional = provisionalRows(half, rows.slice(450)).map(
+      visibleRecord,
+    );
+    expect(byId(provisional)).not.toEqual(byId(reference));
     expect(
       byId(await readAll(createPlanReader({ open: segs.open }), plan)),
-    ).toEqual(byId(reference));
+    ).toEqual(byId(provisional));
+    // A major fold (base and delta merged) restores the exact merge.
+    expect(byId(mergeRows([...base, ...delta]).map(visibleRecord))).toEqual(
+      byId(reference),
+    );
   });
 
   it("writes the segment grad_trainer reads (fixtures/segments/ts_segment.parquet)", () => {

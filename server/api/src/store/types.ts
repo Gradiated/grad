@@ -163,13 +163,13 @@ export interface DatasetFold {
 export type VersionState = "pending" | "ready" | "superseded";
 
 /**
- * A pinned version: its parts (every part with version <= `version`, in
- * order) and, once folded, the base and delta readers read.
+ * A pinned version: its state and, once folded, the base and delta readers
+ * read. Ingest parts belong to folds only (FoldInput), never to readers.
  */
 export interface DatasetVersion {
   dataset_id: string;
   version: number;
-  parts: DatasetPart[];
+  /** Exact or approximate once folded (docs/DATASET_STORAGE.md); its parts' tally while pending. */
   record_count: number;
   state: VersionState;
   base: DatasetFold | null;
@@ -276,7 +276,11 @@ export interface DatasetRepository {
     rows: number;
     records: number;
   }): Promise<void>;
-  /** Datasets with a pending version and no active fold job, oldest first. */
+  /** Every ingest part up to `version`, in order (maintenance and tests; readers use folds). */
+  partsOf(datasetId: string, version: number): Promise<DatasetPart[]>;
+  /** When the oldest pending version was committed (null when none): the fold backlog's age. */
+  oldestPending(): Promise<string | null>;
+  /** Datasets with pending versions and no queued or running fold, oldest first. */
   unfolded(limit: number): Promise<
     Array<{
       dataset_id: string;
@@ -2229,6 +2233,10 @@ export interface DatasetJobRepository {
   anyQueued(options?: { running?: boolean }): Promise<boolean>;
   /** A queued or running fold of the dataset, if any. */
   activeFold(datasetId: string): Promise<DatasetJobRecord | null>;
+  /** Failed folds of the dataset since its last successful one, and when the latest failed. */
+  foldFailures(
+    datasetId: string,
+  ): Promise<{ count: number; last: string | null }>;
   update(
     id: string,
     patch: JobPatch & Partial<DatasetJobPayload>,

@@ -84,3 +84,9 @@ ALTER TABLE grad_jobs DROP CONSTRAINT IF EXISTS grad_jobs_kind_check;
 ALTER TABLE grad_jobs ADD CONSTRAINT grad_jobs_kind_check
   CHECK (kind IN ('train', 'import', 'eval', 'trainer', 'dataset')) NOT VALID;
 ALTER TABLE grad_jobs VALIDATE CONSTRAINT grad_jobs_kind_check;
+
+-- At most one queued or running fold per dataset, whichever replica's maintenance or
+-- commit asks for it.
+CREATE UNIQUE INDEX IF NOT EXISTS grad_jobs_one_active_fold
+  ON grad_jobs ((payload->>'dataset_id'))
+  WHERE kind = 'dataset' AND payload->>'op' = 'fold' AND status IN ('queued', 'running');

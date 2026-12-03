@@ -82,3 +82,20 @@ export const mergeRows = (
     .map((e) => mergedRow(e.content as SegmentRow, e.facts))
     .filter(passesScoreFilter);
 };
+
+/**
+ * What readers show for a base plus a delta before the next major fold
+ * (docs/DATASET_STORAGE.md, "Provisional reads"): a delta record is read as the
+ * delta has it, so an id with a record in the delta drops its base rows; every
+ * other id merges exactly.
+ */
+export const provisionalRows = (
+  base: SegmentRow[],
+  delta: SegmentRow[],
+): SegmentRow[] => {
+  const resent = new Set(
+    delta.filter((r) => r.kind === "record").map((r) => r.id),
+  );
+
+  return mergeRows([...base.filter((r) => !resent.has(r.id)), ...delta]);
+};

@@ -188,7 +188,12 @@ export const startFoldWorker = (t: {
       spec.mode === "major" ? [...base, ...changes] : changes,
       { keepAll: true },
     );
-    const visible = mergeRows([...base, ...changes]).length;
+    // As run_fold counts: a major fold exactly, a minor one (which never gets the base)
+    // as the base's records plus the delta's.
+    const visible =
+      spec.mode === "major"
+        ? mergeRows([...base, ...changes]).length
+        : (job.dataset_job.base_records ?? 0) + mergeRows(changes).length;
     const buckets = 2 ** spec.bucket_bits;
     const files: Json[] = [];
     for (let bucket = 0; bucket < buckets; bucket += 1) {

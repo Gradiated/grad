@@ -256,8 +256,8 @@ describe("data model: one queue, artifacts, staged parts, sweeps", () => {
       { body: { records: sftRecords(2) } },
     );
     expect(pushed.status).toBe(200);
-    const version = await t.deps.store.datasets.getVersion(pushed.body.id, 1);
-    const partKey = version!.parts[0]!.key;
+    const parts = await t.deps.store.datasets.partsOf(pushed.body.id, 1);
+    const partKey = parts[0]!.key;
     expect(await t.deps.storage.head(partKey)).not.toBeNull();
 
     const deleted = await t.request("/v1/datasets/ephemeral", {

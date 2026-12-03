@@ -140,12 +140,12 @@ const CHUNK = 2048;
 /**
  * Reads plans' merged records bucket by bucket: holds one bucket's delta
  * heads (ids, scores, expected outputs; never payloads) and a chunk of rows.
+ * It never looks up base rows for the delta's records.
  * Shared by grad-server's pages and the eval worker's full reads.
  */
 export const createPlanReader = (options: { open: OpenSegment }) => {
   const footers = lruOf<FileMetaData>(512);
   const deltas = lruOf<Map<string, DeltaHead>>(16);
-  const befores = lruOf<Map<string, Facts>>(16);
 
   const read = async (
     ref: SegmentRef,
@@ -207,31 +207,6 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
       return heads;
     });
 
-  /** The base facts of the ids the delta replaces (for its content phase). */
-  const baseFacts = (
-    plan: ReadPlan,
-    bucket: number,
-    heads: Map<string, DeltaHead>,
-  ): Promise<Map<string, Facts>> =>
-    befores(`${plan.key}:${bucket}`, async () => {
-      const out = new Map<string, Facts>();
-      if (![...heads.values()].some((h) => h.content)) return out;
-      for (const ref of plan.base[bucket] ?? []) {
-        for await (const { rows } of chunks(ref, [
-          "id",
-          "scores",
-          "expected_output",
-        ])) {
-          for (const row of rows) {
-            if (heads.get(row.id)?.content) {
-              out.set(row.id, applyRow(emptyFacts(), row));
-            }
-          }
-        }
-      }
-      return out;
-    });
-
   /**
    * Merged visible rows of the plan from `from`, each with the cursor just
    * after it. Order: bucket; its base files in order (a row the delta
@@ -275,17 +250,14 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
 
       const ref = plan.delta[bucket];
       if (!ref) continue;
-      const before = await baseFacts(plan, bucket, heads);
       const first = start.phase === 1 ? start.row : 0;
       for await (const { at, rows: chunk } of chunks(ref, ROW_COLUMNS, first)) {
         for (const [i, content] of chunk.entries()) {
-          // An update: overlaid on its base row above, or pending.
+          // An update: overlaid on its base row above, or pending. A record is read as the
+          // delta has it (no base lookup): score names only the base has show again after
+          // the next major fold (docs/DATASET_STORAGE.md, "Provisional reads").
           if (content.kind !== "record") continue;
-          const facts = combineFacts(
-            before.get(content.id) ?? emptyFacts(),
-            applyRow(emptyFacts(), content),
-          );
-          const merged = mergedRow(content, facts);
+          const merged = mergedRow(content, applyRow(emptyFacts(), content));
           if (!passesScoreFilter(merged)) continue;
           yield {
             row: merged,

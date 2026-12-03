@@ -146,7 +146,10 @@ mode, and writes:
   rows. A sustained 1M events/hour into a 1B-row dataset therefore triggers a major fold about
   every 20 hours (measured in the scale report).
 
-**Scheduling.** A commit queues a fold unless one is queued or running for the dataset. A
+**Scheduling.** A commit queues a fold unless one is queued or running for the dataset (a
+unique index keeps it to one across replicas). A fold that fails backs off before the next: 1
+minute, doubling, at most an hour. Its worker hands an attempt back when storage refuses a read
+plan's presigned URL (403), so the next attempt gets fresh URLs. A
 dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120), so a
 constantly syncing dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed. `datasets.push`
@@ -154,9 +157,22 @@ releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_W
 (30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
 small batches, and a large batch returns its version as pending.
 
-**Exactness.** A minor fold counts the version's merged records by overlaying the new delta on
-the base. That is a narrow scan of the base's `id`, `kind` and score columns, and its cost at
-1B rows is in the scale report. A base fold counts exactly from its files.
+**Provisional reads.** A minor fold never reads the base, so it can't merge a re-sent record's
+delta row with that record's base scores. Readers therefore read a delta record exactly as the
+delta has it (its content, and the scores and expected output of the delta's own rows), and they
+never look up base rows. A base record that only score updates touched is still overlaid
+exactly, from the delta's narrow facts. The one inexactness is a record re-sent since the last
+major fold: score names that only its base row has are hidden until the next major fold, which
+merges base and delta exactly and restores them.
+
+Example: a router-labelling job writes `route` scores with `dataset.score()`, and the trace's
+source later re-syncs the same trace with a late span. Until the next major fold, that record
+reads with its new content but without `route`. After the fold, it has both.
+
+**Counts.** A major fold counts exactly from its files. A minor fold counts the base's records
+plus the new delta's visible records: exact for a dataset without a base, and otherwise an upper
+bound (a re-sent record counts twice) until the next major fold. The overcount is at most the
+delta's size.
 
 **Idempotent and fenced.** Outputs are content-addressed uploads. `/complete` lists them, and
 the server commits the fold, the version's `ready` state and its count in one transaction.
@@ -252,7 +268,15 @@ keeps a JSONL path.
   legacy part 1:1 into a Parquet ingest part: same records, same order, deterministic ids for
   id-less records. The fold step then folds the versions. A legacy part whose object is already
   missing (its records were unreadable, a 410) becomes an empty part with a warning, so the
-  rest of its dataset reads.
+  rest of its dataset reads. A malformed line is dropped with a warning, and a part that can't
+  be read at all (corrupt gzip) is logged and retried later without blocking other parts.
+- **Older versions are not kept.** The first fold of a migrated dataset makes its head ready,
+  and the versions before it become `superseded` (409 `dataset_version_superseded`). They were
+  never folded on their own, and v1 doesn't fold versions one at a time. Runs and evals that
+  pinned an older version keep their results, but their inputs can't be re-read. The same is
+  true of any version a coalesced fold skips (`superseded` exists so a reader gets that 409
+  instead of waiting forever). A push whose version a later fold covered returns a
+  `ready_version` that contains its write.
 - **Prod** (a few test datasets) converts on the first maintenance ticks after deploy. This
   agent has no prod access, so the deployer checks the `converted a legacy dataset part` log
   lines.

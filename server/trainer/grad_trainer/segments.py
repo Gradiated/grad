@@ -295,6 +295,15 @@ def passes_score_filter(row: dict[str, Any]) -> bool:
     return True
 
 
+def provisional_rows(base: Iterable[dict[str, Any]], delta: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reference of what readers show for a base plus a delta (tests): a delta record is read as
+    the delta has it, so an id with a record in the delta drops its base rows; every other id
+    merges exactly. A major fold restores the exact merge (``merge_rows`` of everything)."""
+    later = list(delta)
+    resent = {r["id"] for r in later if r.get("kind", "record") == "record"}
+    return merge_rows([*(r for r in base if r["id"] not in resent), *later])
+
+
 def merge_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Reference merge of rows in ingestion order (tests): one row per id with content, in the
     order of each id's latest content, score filters applied, pending ids dropped."""
