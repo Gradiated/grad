@@ -373,14 +373,23 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 	return s, nil
 }
 
-// DecisionModelRecipe trains a decision model for choice, yes/no and score questions.
+// DecisionModelRecipe trains a decision model for choice, yes/no and score questions: one
+// head per question on frozen gradiated/linden-1 (the only backbone; leave Model empty).
 type DecisionModelRecipe struct {
 	Common
+	// MaxSeqLen is the maximum tokens of one question's prompt (default 8192); longer records
+	// are skipped.
+	MaxSeqLen int
 }
 
 // RecipeSpec implements Recipe.
 func (r DecisionModelRecipe) RecipeSpec() (RecipeSpec, error) {
-	return r.spec(generated.RecipeKindDecision)
+	s, err := r.spec(generated.RecipeKindDecision)
+	if err != nil {
+		return s, err
+	}
+	s.MaxSeqLen = optInt(r.MaxSeqLen)
+	return s, nil
 }
 
 // CartridgeRecipe compresses a long context into a trained KV prefix.

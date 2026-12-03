@@ -253,6 +253,24 @@ Examples:
         action: ArtifactsCmd,
     },
 
+    /// Gradiated Cloud: publish an artifact as a served model version, test it on serving, and promote it
+    #[command(after_help = "\
+Examples:
+  grad deploy ticket-triage@latest             # publish as <org>/ticket-triage, wait, promote
+  grad deploy ticket-triage@2026-12-03-1 --model triage --version v2
+  grad deploy run_01J9X --no-promote           # a run's artifact; test it without production traffic
+  grad deploy ticket-triage@latest --no-wait --json
+
+REF is an artifact (NAME@VERSION or NAME@latest, which is also its id), a run (id or
+name: its released artifact), or an artifact name (its latest version). The model is
+named after the artifact unless --model; the version after the artifact's version
+unless --version. Deploying the same artifact again returns its version and tests it
+again. It waits (up to --timeout) until serving has loaded and tested the version,
+then makes it the production version, and prints how to call it.
+
+Gradiated Cloud only: a self-hosted server trains models but doesn't serve them.")]
+    Deploy(DeployArgs),
+
     /// Get, view, update TTL/metadata or promote active checkpoints
     #[command(alias = "checkpoint")]
     Checkpoints {
@@ -392,6 +410,33 @@ Point any agent or eval harness at the printed OPENAI_BASE_URL / ANTHROPIC_BASE_
 (or session-scoped /s/<session_id>/v1/...). Frontier BYOK headers pass through directly
 with 0% markup and are never logged or written to --out.")]
     Proxy(ProxyArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DeployArgs {
+    /// The artifact (NAME@VERSION, NAME@latest), a run id or name, or an artifact name
+    #[arg(value_name = "REF")]
+    pub reference: String,
+
+    /// Model to publish under (default: the artifact's name); served as <org>/<model>
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Version name (default: the artifact's version)
+    #[arg(long, value_name = "NAME")]
+    pub version: Option<String>,
+
+    /// Publish and test the version without making it the production version
+    #[arg(long)]
+    pub no_promote: bool,
+
+    /// Publish (and promote) once, without waiting for serving to test the version
+    #[arg(long)]
+    pub no_wait: bool,
+
+    /// Seconds to wait for serving to load and test the version
+    #[arg(long, value_name = "SECS", default_value_t = 900)]
+    pub timeout: u64,
 }
 
 #[derive(Args, Debug)]

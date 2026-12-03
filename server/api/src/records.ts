@@ -386,6 +386,15 @@ export interface RecipeUsability {
   discoveredModels?: string[];
 }
 
+/** Questions one decision model answers (recipes/decision.py MAX_QUESTIONS; the runtime's limit). */
+export const DECISION_MAX_QUESTIONS = 64;
+/**
+ * Bytes of the questions' wording (instructions and criteria, as JSON) a decision model may
+ * carry: it travels in manifest.json, which Gradiated Cloud's runtime reads up to 1 MiB
+ * (recipes/decision.py MAX_WORDING_BYTES).
+ */
+export const DECISION_MAX_WORDING_BYTES = 256 * 1024;
+
 type DecisionQuestionType = "choice" | "noul" | "score";
 
 interface DecisionQuestionSpec {
@@ -397,6 +406,8 @@ const parseDecisionQuestions = (
   records: readonly DatasetRecord[],
 ): Map<string, DecisionQuestionSpec> => {
   const questions = new Map<string, DecisionQuestionSpec>();
+  // The first wording of each question: what the trained model carries (recipes/decision.py).
+  const wording: Record<string, unknown> = {};
   records.forEach((r, index) => {
     const rawQuestions = r.questions;
     if (!rawQuestions) return;
@@ -437,6 +448,17 @@ const parseDecisionQuestions = (
           );
         }
       } else if (kind === "noul") {
+        if (
+          criteria !== undefined &&
+          criteria !== null &&
+          (!isObject(criteria) ||
+            Object.keys(criteria).some((k) => k !== "true" && k !== "false"))
+        ) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Noul question '${name}': criteria must be omitted or an object with only the keys 'true' and 'false'.`,
+          );
+        }
         options = [];
       } else {
         throw invalid(
@@ -453,8 +475,27 @@ const parseDecisionQuestions = (
         );
       }
       questions.set(name, spec);
+      if (!(name in wording)) {
+        wording[name] = {
+          instructions: raw.instructions ?? null,
+          criteria: criteria ?? null,
+        };
+      }
     }
   });
+  if (questions.size > DECISION_MAX_QUESTIONS) {
+    throw invalid(
+      "invalid_decision_schema",
+      `A decision model answers at most ${DECISION_MAX_QUESTIONS} questions; the records define ${questions.size}.`,
+    );
+  }
+  const wordingBytes = Buffer.byteLength(JSON.stringify(wording), "utf8");
+  if (wordingBytes > DECISION_MAX_WORDING_BYTES) {
+    throw invalid(
+      "invalid_decision_schema",
+      `The questions' instructions and criteria take ${wordingBytes} bytes as JSON; a decision model allows ${DECISION_MAX_WORDING_BYTES} (they travel with the model and every request). Shorten them.`,
+    );
+  }
 
   return questions;
 };

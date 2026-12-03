@@ -354,7 +354,7 @@
     "reduction": "per_example",
     "select": "best",
     "checkpoint_every_steps": 1,
-    "eval_every_steps": 5,
+    "eval_every_steps": 1,
     "optimizer": {
       "kind": "adamw",
       "betas": [
@@ -374,7 +374,9 @@
     },
     "label_eval_id": null,
     "base_artifact": null,
-    "recipe_params": {}
+    "recipe_params": {
+      "max_seq_len": 2048
+    }
   },
   "embedding": {
     "rule_version": "auto@2",

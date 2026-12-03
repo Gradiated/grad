@@ -260,6 +260,7 @@ func TestRecipesSendOnlyUserSetFields(t *testing.T) {
 		{grad.CartridgeRecipe{Context: grad.ContextFromFile(ctxFile)}, `{"kind":"cartridge","context_text":"API docs"}`},
 		{grad.EmbeddingRecipe{Temp: 0.03}, `{"kind":"embedding","temp":0.03}`},
 		{grad.DecisionModelRecipe{Common: grad.Common{Adapter: grad.FrozenHead{}}}, `{"kind":"decision","adapter":{"kind":"frozen_head"}}`},
+		{grad.DecisionModelRecipe{MaxSeqLen: 4096}, `{"kind":"decision","max_seq_len":4096}`},
 		{grad.RawRecipe{Kind: "sft", BatchSize: grad.Int(8)}, `{"kind":"sft","batch_size":8}`},
 		{grad.DistillRecipe{Common: grad.Common{Model: "qwen/qwen3-4b"}, Teacher: "qwen/qwen3-32b"}, `{"kind":"distill","model":"qwen/qwen3-4b","teacher":"qwen/qwen3-32b"}`},
 		{grad.DistillRecipe{Teacher: "big@1", OffPolicy: true}, `{"kind":"distill","teacher":"big@1","rollout":{"kind":"off_policy"},"loss":{"kind":"cross_entropy"}}`},

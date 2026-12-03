@@ -134,6 +134,11 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(split, {"strategy": "by_session", "eval_fraction": 0.15})
         with self.assertRaises(grad.NotAvailableInV0Error):
             DecisionModelRecipe(loss=losses.CrossEntropy())
+        # The model defaults to linden-1 on the server; max_seq_len caps one question's prompt.
+        self.assertEqual(coerce_recipe(DecisionModelRecipe(max_seq_len=4096))[0], {"kind": "decision", "max_seq_len": 4096})
+        for bad in (8, 40000, True, 1.5):
+            with self.assertRaises(ValueError):
+                DecisionModelRecipe(max_seq_len=bad)  # type: ignore[arg-type]
 
     def test_cartridge_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

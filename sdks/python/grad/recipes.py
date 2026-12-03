@@ -361,21 +361,33 @@ class RouterRecipe(Recipe):
 
 @dataclass(kw_only=True)
 class DecisionModelRecipe(Recipe):
-    """Calibrated multi-head decision model (``choice`` / ``noul`` / ``score`` questions).
+    """Calibrated answers to ``choice`` / ``noul`` / ``score`` questions: one head per question
+    on frozen ``gradiated/linden-1``, deployable with ``grad deploy`` and called through
+    SystemOne (``/v1/systemone``).
 
     Attributes:
-        model: ``gradiated/linden-1``, chosen by the recipe.
+        model: ``gradiated/linden-1``, the only backbone (omit it).
         loss: Chosen per question type; overriding it is not available in v0.
         split: ``splits.BySession(0.15)`` by default.
+        max_seq_len: Maximum tokens of one question's prompt (default 8192); longer records
+            are skipped.
     """
 
     kind: ClassVar[str] = "decision"
     loss: Any = None
+    max_seq_len: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.loss is not None:
             raise _unsupported("DecisionModelRecipe", "loss=", "the loss is chosen per question type by the recipe.")
+        if self.max_seq_len is not None and (
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+        ):
+            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
+
+    def _extra_spec(self) -> dict[str, Any]:
+        return {} if self.max_seq_len is None else {"max_seq_len": self.max_seq_len}
 
 
 @dataclass(kw_only=True)

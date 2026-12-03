@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod config;
+pub mod deploy;
 pub mod download;
 pub mod error;
 pub mod events;
@@ -21,6 +22,9 @@ use std::time::Duration;
 
 pub use config::{
     ConfigFile, ConfigInputs, ConfigLock, Profile, ResolvedConfig, Source as ConfigSource,
+};
+pub use deploy::{
+    CloudCredential, Deployments, ModelVersion, Published, Qualification, ServedModel,
 };
 pub use download::{DownloadOptions, DownloadedArtifact, ExtractLimits};
 pub use error::{ApiErrorBody, Error, Result};
