@@ -178,6 +178,9 @@ class DecisionTests(TorchCase):
         config = json.loads((out.artifact_dir / "decision_config.json").read_text())
         self.assertEqual(config["questions"]["effort"]["levels"], [1, 2, 3])
         self.assertEqual(out.manifest["questions"]["effort"]["levels"], [1, 2, 3])
+        # The run report carries them too: the run page's typed snippet gives the field this scale.
+        report = out.eval_report["decision"]["questions"]["effort"]
+        self.assertEqual((report["levels"], report["options"]), ([1, 2, 3], ["Can wait", "Today", "Now"]))
 
     def test_without_held_out_data_heads_are_uncalibrated(self) -> None:
         out = run_recipe("decision", {**CONFIG, "split": {"eval_fraction": 0.0}}, records(12), self.tmpdir())
