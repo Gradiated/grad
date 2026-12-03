@@ -116,6 +116,14 @@ class HeadFit:
     select_loss: float | None
     zero_shot_loss: float | None
     epochs: dict[str, int] = field(default_factory=dict)
+    #: The kept state's epoch (0: the init state before any step, e.g. zero-shot linden-1).
+    best_epoch: int | None = None
+    #: Epochs the kept (init, lr) run trained, and whether early stopping ended it.
+    epochs_run: int = 0
+    early_stopped: bool = False
+    #: Per (init, lr): train and selection loss at each epoch, epoch 0 the init state
+    #: (run report contract v1, docs/RUN_REPORTS.md).
+    curves: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _loss_of(head: ResidualHead, kind: str, fold: Fold, outputs: int) -> float:
@@ -149,8 +157,10 @@ def fit_head(
         with torch.no_grad():
             zero_shot = float(head_loss(kind, base_logits(kind, sel.z, outputs), sel.y))
 
-    best: tuple[float, dict[str, torch.Tensor], str, float] | None = None
+    best: tuple[float, dict[str, torch.Tensor], str, float, int] | None = None
     ran: dict[str, int] = {}
+    curves: list[dict[str, Any]] = []
+    stopped: dict[tuple[str, float], bool] = {}
     for init in inits if sel is not None else ("residual",):
         for lr in lrs if sel is not None else lrs[:1]:
             torch.manual_seed(seed)
@@ -160,10 +170,14 @@ def fit_head(
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
             generator = torch.Generator(device="cpu").manual_seed(seed)
             local_best, stale, done = math.inf, 0, 0
+            points: list[dict[str, Any]] = []
+            curves.append({"init": init, "lr": lr, "epochs": points})
+            stopped[(init, lr)] = False
             if sel is not None:
                 local_best = _loss_of(head, kind, sel, outputs)  # step 0 is a candidate
                 if best is None or local_best < best[0]:
-                    best = (local_best, _cpu_state(head), init, lr)
+                    best = (local_best, _cpu_state(head), init, lr, 0)
+            points.append({"epoch": 0, "train_loss": _loss_of(head, kind, train, outputs), "selection_loss": None if sel is None else local_best})
             for _ in range(epochs):
                 head.train()
                 order = torch.randperm(n, generator=generator).to(device)
@@ -176,27 +190,42 @@ def fit_head(
                     opt.step()
                 sched.step()
                 done += 1
+                train_loss = _loss_of(head, kind, train, outputs)
                 if sel is None:
+                    points.append({"epoch": done, "train_loss": train_loss, "selection_loss": None})
                     continue
                 value = _loss_of(head, kind, sel, outputs)
+                points.append({"epoch": done, "train_loss": train_loss, "selection_loss": value})
                 if value < best[0]:  # type: ignore[index]
-                    best = (value, _cpu_state(head), init, lr)
+                    best = (value, _cpu_state(head), init, lr, done)
                 if value < local_best - 1e-5:
                     local_best, stale = value, 0
                 else:
                     stale += 1
                     if stale >= PATIENCE:
+                        stopped[(init, lr)] = True
                         break
             ran[f"{init}@{lr:g}"] = done
             if sel is None:
-                best = (math.nan, _cpu_state(head), init, lr)
+                best = (math.nan, _cpu_state(head), init, lr, done)
 
     assert best is not None
-    loss, state, init, lr = best
+    loss, state, init, lr, best_epoch = best
     head = ResidualHead(hidden_size, outputs, init)
     head.load_state_dict(state)
     head.alpha.requires_grad_(True)  # the stored head is a plain container; its alpha is data
-    return HeadFit(head.eval(), init, lr, None if math.isnan(loss) else loss, zero_shot, ran)
+    return HeadFit(
+        head.eval(),
+        init,
+        lr,
+        None if math.isnan(loss) else loss,
+        zero_shot,
+        ran,
+        best_epoch=best_epoch,
+        epochs_run=ran.get(f"{init}@{lr:g}", 0),
+        early_stopped=stopped.get((init, lr), False),
+        curves=curves,
+    )
 
 
 def _cpu_state(head: torch.nn.Module) -> dict[str, torch.Tensor]:

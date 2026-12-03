@@ -102,7 +102,12 @@ The decision recipe writes `heads{question}` with these fields:
 - **Labels:** yes/no counts go under `"true"` and `"false"`; a label counts as `"true"` at ≥ 0.5.
 - **Curves:** there is one curve per (init, LR) pair. Epoch 0 is the state before any step; with the residual init, that is zero-shot linden-1. `best_epoch: 0` means the zero-shot state was kept.
 - **Unanswered questions:** a question without training answers has `training: null`.
-- **Calibration:** ten bins on the report fold. Yes/no questions bin P(true) against the label; choice and score questions bin confidence against correctness.
+- **Calibration:** ten bins on the report fold. Yes/no questions bin P(true) against the label; choice and score questions bin confidence against correctness. Empty bins are left out.
+- **Options:** choice keys, `true`/`false` for yes/no, and score levels by name when every level is a distinct string of at most 40 characters; otherwise score levels are `1`..`K` and their wording goes in `option_text`. Labels and the examples' answers use the same names.
+- **Text:** `text` is the question's instructions, and `option_text` holds the option descriptions (at most 2,000 and 500 characters).
+- **Size:** the trainer keeps the section under 60 KiB. If it would be larger, it first drops the curves of runs it didn't keep, then thins the kept curves to 12 points (keeping the first, best and last epochs), then drops calibration and shortens the wording. A warning says when this happened.
+
+The decision recipe's examples are the held-out records, report fold first. Each answer holds every question the record answered. A record's `messages` are what linden-1 read: a chat state as is, anything else as one user message (JSON for structured states), with each message cut to 2,000 characters. The trainer keeps the input of the first 1,500 held-out records.
 
 ## Held-out examples
 
