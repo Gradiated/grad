@@ -14,6 +14,8 @@ import {
   RunEventsPageSchema,
   RUN_STATUSES,
   RunCountsSchema,
+  RunExamplesPageSchema,
+  RunExamplesQuerySchema,
   RunSchema,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
@@ -281,6 +283,35 @@ export const registerRunRoutes = (
     async (c) =>
       c.json(
         await services.runs.metrics(
+          workspaceOf(c, "runs:read"),
+          c.req.valid("param").id,
+          c.req.valid("query"),
+        ),
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/runs/{id}/examples",
+      operationId: "listRunExamples",
+      summary: "Held-out examples with the trained model's predictions",
+      description:
+        "Router and decision runs record up to 500 held-out examples when they complete: each with its labels and the model's predictions (router: every candidate's score and predicted success, the pick and the oracle; decision: gold and predicted answers per question). Filter, search and page them; `available` is false for runs that recorded none.",
+      tags,
+      request: {
+        params: IdParamSchema,
+        query: RunExamplesQuerySchema,
+      },
+      responses: {
+        200: jsonResponse(RunExamplesPageSchema, "Examples."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.runs.examples(
           workspaceOf(c, "runs:read"),
           c.req.valid("param").id,
           c.req.valid("query"),
