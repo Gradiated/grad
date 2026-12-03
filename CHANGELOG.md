@@ -14,6 +14,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   - the records used and skipped.
 
   The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
+- **The run page shows `grad deploy` without the typed SDK snippets.** The snippets call the typed deployed-model handles, which aren't released yet. They're behind `SHOW_SDK_SNIPPETS` in the web UI.
 
 ## [0.2.0-alpha.19] - 2026-12-03
 
