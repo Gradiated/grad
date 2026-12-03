@@ -7275,7 +7275,14 @@ fn deploy_publishes_a_router_and_prints_how_to_select_with_it() {
     let python = v["data"]["call"]["python"].as_str().unwrap();
     assert!(
         python.contains(
-            "client.router(\"acme/support-router\", fallback=\"anthropic/claude-sonnet-5.5\")"
+            "Models = Literal[\"deepseek/deepseek-v4.1-flash\", \"anthropic/claude-sonnet-5.5\"]"
+        ),
+        "{}",
+        python
+    );
+    assert!(
+        python.contains(
+            "client.router(\"acme/support-router\", candidates=Models, fallback=\"anthropic/claude-sonnet-5.5\")"
         ),
         "{}",
         python

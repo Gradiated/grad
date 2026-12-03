@@ -133,9 +133,26 @@ fn call_snippets(base: &str, model_id: &str, artifact: &Artifact) -> (String, St
                 .get("fallback_model")
                 .and_then(Value::as_str)
                 .unwrap_or("FALLBACK_MODEL");
+            // Typed like the deployed-model handles (docs/production/python.md): pick.model is one
+            // of the trained candidates, checked against the deployed router's.
+            let candidates: Vec<String> = artifact
+                .manifest
+                .get("candidates")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(Value::as_str).map(|m| serde_json::to_string(m).unwrap_or_default()).collect())
+                .unwrap_or_default();
+            let (models, typed) = if candidates.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (
+                    "from typing import Literal\n\n".to_string(),
+                    format!("Models = Literal[{}]\n", candidates.join(", ")),
+                )
+            };
             let python = format!(
-                "from grad import Grad\n\nclient = Grad()\nrouter = client.router({}, fallback={})\npick = router.select([{{\"role\": \"user\", \"content\": \"Replace with the conversation to route.\"}}])\nprint(pick.model, pick.confidence)",
+                "{models}from grad import Grad\n\n{typed}client = Grad()\nrouter = client.router({}{}, fallback={})\npick = router.select([{{\"role\": \"user\", \"content\": \"Replace with the conversation to route.\"}}])\nprint(pick.model, pick.confidence)",
                 serde_json::to_string(model_id).unwrap_or_default(),
+                if candidates.is_empty() { "" } else { ", candidates=Models" },
                 serde_json::to_string(fallback).unwrap_or_default()
             );
             (curl, python)

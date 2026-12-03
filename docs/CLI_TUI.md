@@ -128,7 +128,7 @@ When a trainer name matches multiple sessions, `get` and `view` show the newest;
 - `--version NAME`: the version's name (default: the artifact's version).
 - `--no-promote`: publish and test without sending production traffic to it.
 - `--no-wait`: publish (and promote) once; a version serving couldn't test yet reports `status: pending` and exits `0`. Waiting (the default) publishes again while the check is `pending` and promotes again while serving answers `503`, up to `--timeout` seconds (default 900), then exits `1` (`deploy_timeout`).
-- It deploys decision models and routers the same way. For a `decision_bundle`, the snippets ask the trained questions. For a `router_bundle`, they ask the router's `model` question over its trained candidates (what `router.select()` sends) and use the Python SDK's `client.router(MODEL, fallback=...)` with the trained fallback.
+- It deploys decision models and routers the same way. For a `decision_bundle`, the snippets ask the trained questions. For a `router_bundle`, they ask the router's `model` question over its trained candidates (what `router.select()` sends) and use the Python SDK's typed handle, `client.router(MODEL, candidates=Literal[...], fallback=...)`, with the trained candidates and fallback.
 - A version the serving runtime rejects exits `5` (`deploy_rejected`). On a self-hosted server it exits `6` (`deploy_unavailable`): grad trains models there but doesn't serve them; download the artifact and serve it with the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 - `--json` returns `{model, pinned_model, version, created, status, artifact, call: {model, curl, python}}`; `status` is `production`, `available` (tested, not promoted) or `pending`.
 
