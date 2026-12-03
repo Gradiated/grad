@@ -28,7 +28,6 @@ CONFIG = {
     "epochs": 4,
     "lr": 1e-2,
     "warmup": 0.0,
-    "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
     "split": {"eval_fraction": 0.4, "seed": 5},
     "recipe_params": {"max_quality_drop": 0.05, "rubric": "ok"},
 }
@@ -382,7 +381,8 @@ class RouterTrainingTests(TorchCase):
         self.assertGreater(trunc["token_length_max"], 0)
 
         files = {p.name for p in out.artifact_dir.iterdir()}
-        self.assertEqual(files, {"adapter_config.json", "adapter_model.safetensors", "router_config.json", "router_head.safetensors"})
+        # Head-only bundle on the frozen base: no adapter files.
+        self.assertEqual(files, {"router_config.json", "router_head.safetensors"})
         head = load_file(str(out.artifact_dir / "router_head.safetensors"))
         self.assertEqual(tuple(head["weight"].shape), (2, 32))
         self.assertTrue(torch.isfinite(head["weight"]).all())
@@ -396,6 +396,43 @@ class RouterTrainingTests(TorchCase):
         self.assertGreater(config["temperature"], 0)
         self.assertEqual(set(config["temperatures"]), {"cheap/m", "strong/m"})
         self.assertIn("argmax_m", config["rule"])
+        self.assertEqual(config["adapter"], {"kind": "frozen_head"})
+        self.assertIn(report["head_l2"], (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0))
+
+    def test_frozen_states_are_encoded_once_and_the_fit_learns(self) -> None:
+        """Training prompts are metered once (prepare), not once per epoch; the fitted head alone separates the data."""
+        one = run_recipe("router", {**CONFIG, "epochs": 1}, observations(), self.tmpdir())
+        four = run_recipe("router", CONFIG, observations(), self.tmpdir())
+        self.assertGreater(one.tokens_processed, 0)
+        self.assertEqual(four.tokens_processed, one.tokens_processed)
+
+    def test_fit_linear_head_folds_standardization(self) -> None:
+        import torch
+
+        from grad_trainer.recipes.router import HEAD_L2_DEFAULT, fit_linear_head
+
+        torch.manual_seed(0)
+        x = torch.randn(200, 6) * torch.tensor([1.0, 50.0, 0.1, 1.0, 1.0, 1.0]) + 3.0
+        y = torch.stack([(x[:, 1] > 3.0).float(), torch.ones(200)], 1)
+        observed = torch.ones_like(y)
+        observed[:20, 1] = 0.0
+        weight, bias, lam = fit_linear_head(x[:150], y[:150], observed[:150], (x[150:], y[150:], observed[150:]))
+        self.assertEqual((tuple(weight.shape), tuple(bias.shape)), ((2, 6), (2,)))
+        logits = x[150:] @ weight.T + bias
+        accuracy = ((logits[:, 0] > 0).float() == y[150:, 0]).float().mean()
+        self.assertGreater(float(accuracy), 0.9)
+        # Without a selection fold the default strength is used.
+        self.assertEqual(fit_linear_head(x, y, observed, None)[2], HEAD_L2_DEFAULT)
+
+    def test_rejects_other_backbones_before_loading(self) -> None:
+        """Only frozen qwen/qwen3-0.6b (and test/* dev models) are trained; the error comes before any model load."""
+        for config, pattern in (
+            ({**CONFIG, "model": "qwen/qwen3-4b"}, r"frozen qwen/qwen3-0\.6b .*model 'qwen/qwen3-4b'"),
+            ({**CONFIG, "model": "qwen/qwen3-embedding-0.6b"}, r"no other base model"),
+            ({**CONFIG, "adapter": {"kind": "lora", "rank": 4, "alpha": 8}}, r"adapter kind 'lora' is not supported"),
+        ):
+            with self.assertRaisesRegex(RecipeConfigError, pattern):
+                run_recipe("router", config, observations(4), self.tmpdir())
 
     def test_missing_scores_fail_instead_of_guessing(self) -> None:
         unscored = [{"messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}]} for i in range(10)]
@@ -415,7 +452,7 @@ class RouterTrainingTests(TorchCase):
         params = {"rubric": "ok", "pricing": None}
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "adapter": {"kind": "frozen_head"}, "split": {"eval_fraction": 0.0}, "recipe_params": params},
+            {**CONFIG, "epochs": 1, "split": {"eval_fraction": 0.0}, "recipe_params": params},
             records,
             self.tmpdir(),
         )
@@ -444,7 +481,7 @@ class RouterTrainingTests(TorchCase):
             records.append({"messages": prompt + [{"role": "assistant", "content": "y"}], "metadata": {"model": "strong/m"}, "scores": {"ok": 1.0}})
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "max_seq_len": 16, "adapter": {"kind": "frozen_head"}, "recipe_params": {"rubric": "ok"}},
+            {**CONFIG, "epochs": 1, "max_seq_len": 16, "recipe_params": {"rubric": "ok"}},
             records,
             self.tmpdir(),
         )
@@ -465,7 +502,7 @@ class RouterTrainingTests(TorchCase):
         # 160 prompts with eval_fraction=0.5 -> ~40 select + ~40 report (>= 30 each).
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "adapter": {"kind": "frozen_head"}, "split": {"eval_fraction": 0.5, "seed": 5}},
+            {**CONFIG, "epochs": 1, "split": {"eval_fraction": 0.5, "seed": 5}},
             observations(160),
             self.tmpdir(),
         )

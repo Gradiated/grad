@@ -189,7 +189,7 @@ Eight managed recipes ship with calibrated defaults (learning rate, batch size, 
 | --- | --- | --- | --- |
 | [`SFTRecipe`](https://gradiated.com/docs/training/recipes/sft/) | LoRA fine-tune matching target outputs | Chat records (last assistant turn trained) | `qwen/qwen3-8b` |
 | [`DPORecipe`](https://gradiated.com/docs/training/recipes/dpo/) | Preference-aligned LoRA | `prompt` + `chosen` + `rejected` | `qwen/qwen3-8b` |
-| [`RouterRecipe`](https://gradiated.com/docs/training/recipes/router/) | Picks the cheapest model meeting a quality budget | Prompts + scores, or a `Judge` | `qwen/qwen3-0.6b` |
+| [`RouterRecipe`](https://gradiated.com/docs/training/recipes/router/) | Picks the cheapest model meeting a quality budget | Prompts + scores, or a `Judge` | `qwen/qwen3-0.6b` (frozen, head only; fixed) |
 | [`DecisionModelRecipe`](https://gradiated.com/docs/training/recipes/decision-model/) | Calibrated multi-head classifier (`choice`, `noul`, `score`) | State + questions + `expected_output` | `gradiated/linden-1` |
 | [`CartridgeRecipe`](https://gradiated.com/docs/training/recipes/cartridges/) | PrefixKV cartridge replacing a long system prompt | Static `Context` (text or file) | `qwen/qwen3-8b` |
 | [`EmbeddingRecipe`](https://gradiated.com/docs/training/recipes/embeddings/) | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) | `baai/bge-small-en-v1.5` |

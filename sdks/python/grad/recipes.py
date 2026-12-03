@@ -301,7 +301,8 @@ class RouterRecipe(Recipe):
     """Learns which candidate model to call per request, within ``max_quality_drop`` of the best.
 
     Attributes:
-        model: Router backbone, ``"qwen/qwen3-0.6b"`` by default.
+        model: Router backbone: always a linear head on frozen ``"qwen/qwen3-0.6b"`` (adapter
+            ``frozen_head``); the server rejects any other model or adapter.
         models: Candidate models; by default the models scored in your records.
         max_quality_drop: Quality the router may trade for cost (``0.02``).
         rubric: How quality is measured: a score name already on your records

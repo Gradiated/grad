@@ -23,6 +23,7 @@ from ..multimodal import MediaItem, build_mm_inputs, load_processor
 
 class PooledLMTask(TorchTask):
     head_file = "head.safetensors"
+    default_adapter_kind = "lora"
 
     def __init__(self, spec: TrainSpec, workdir: Path) -> None:
         super().__init__(spec, workdir)
@@ -34,7 +35,7 @@ class PooledLMTask(TorchTask):
         self.max_len = tc.model_max_len(self.base, spec)
         self.hidden_size = int(self.base.config.get_text_config().hidden_size)
         self.pad_id = int(self.tokenizer.pad_token_id)
-        self.adapter_kind = spec.adapter.get("kind", "lora")
+        self.adapter_kind = spec.adapter.get("kind", self.default_adapter_kind)
         if self.adapter_kind not in ("lora", "frozen_head"):
             raise RecipeConfigError(f"Adapter kind '{self.adapter_kind}' is not supported for {self.kind}.")
 

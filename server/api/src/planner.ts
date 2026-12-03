@@ -352,6 +352,24 @@ const routerGroups = (
   return [...tokens.values()];
 };
 
+/**
+ * The one backbone the router recipe trains: a linear head on frozen Qwen3-0.6B
+ * (recipes/router.py ROUTER_BASE_MODEL / ROUTER_ADAPTER_KIND). Dev models
+ * (`test/*`) stay allowed for local trials.
+ */
+export const ROUTER_BASE_MODEL = "qwen/qwen3-0.6b";
+export const ROUTER_ADAPTER_KIND = "frozen_head";
+
+const routerBackbone = `a linear head on frozen ${ROUTER_BASE_MODEL} (adapter '${ROUTER_ADAPTER_KIND}')`;
+
+const assertRouterModel = (model: TrainableModel): void => {
+  if (model.id === ROUTER_BASE_MODEL || model.id.startsWith("test/")) return;
+  throw invalid(
+    "recipe_not_supported_for_model",
+    `The router recipe trains ${routerBackbone} and no other base model; got '${model.id}'. Omit recipe.model.`,
+  );
+};
+
 const isV0Recipe = (kind: RecipeKind): boolean =>
   (V0_RECIPE_KINDS as readonly string[]).includes(kind);
 
@@ -402,6 +420,7 @@ const resolveModel = (
         : `No default model is configured for recipe '${kind}'; pass recipe.model.`,
     );
   }
+  if (kind === "router") assertRouterModel(model);
 
   assertRecipeSupported(kind, model, catalog);
 
@@ -423,6 +442,18 @@ const resolveAdapter = (
       );
     }
     adapter = { kind: "encoder_full" };
+  } else if (recipe.kind === "router") {
+    // Router runs are head-only: the model's adapter list (LoRA for its other recipes) doesn't apply.
+    if (
+      recipe.adapter !== undefined &&
+      recipe.adapter.kind !== ROUTER_ADAPTER_KIND
+    ) {
+      throw invalid(
+        "adapter_not_supported",
+        `The router recipe trains ${routerBackbone}; adapter '${recipe.adapter.kind}' is not supported. Omit recipe.adapter.`,
+      );
+    }
+    return { kind: ROUTER_ADAPTER_KIND };
   } else if (recipe.kind === "cartridge") {
     adapter =
       recipe.adapter?.kind === "prefix_kv"
@@ -981,11 +1012,15 @@ export const planRun = (
     Math.min(effectiveTrainItems, remSteps * batchSize);
   const effectiveEpochs =
     effectiveTrainItems > 0 ? processedItems / effectiveTrainItems : 0;
+  // A router's frozen backbone encodes each training prompt once (recipes/router.py
+  // prepare); its head trains on the cached states for every epoch.
   const estimatedTokens = distill
     ? distill.estimatedTokens
-    : estimatedSteps < rawSteps
-      ? Math.round(totalTokens * effectiveEpochs)
-      : totalTokens * recipe.epochs;
+    : recipe.kind === "router"
+      ? totalTokens
+      : estimatedSteps < rawSteps
+        ? Math.round(totalTokens * effectiveEpochs)
+        : totalTokens * recipe.epochs;
   const price = model.price_per_million_tokens_usd;
   const labeling = context.labeling ?? null;
   // What the run bills: every token through the model on a training step, at

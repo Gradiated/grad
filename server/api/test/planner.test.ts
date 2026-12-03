@@ -515,19 +515,36 @@ describe("planRun", () => {
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
 
-    // Larger Qwen3 backbones (4B and 8B) are enabled for router runs with calibrated LRs.
-    const r4b = plan(
-      { kind: "router", model: "qwen/qwen3-4b", batch_size: 128 },
+    // The router trains one configuration: a head on frozen Qwen3-0.6B, encoding each
+    // training prompt once whatever the epochs.
+    expect(router.resolved_config.model).toBe("qwen/qwen3-0.6b");
+    expect(router.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    const threeEpochs = plan(
+      { kind: "router", batch_size: 16, epochs: 3 },
       rows,
     );
-    expect(r4b.resolved_config.model).toBe("qwen/qwen3-4b");
-    expect(r4b.resolved_config.lr).toBeCloseTo(4e-4, 8);
-    const r8b = plan(
-      { kind: "router", model: "qwen/qwen3-8b", batch_size: 128 },
-      rows,
+    expect(threeEpochs.estimated_tokens).toBe(router.estimated_tokens);
+    expect(threeEpochs.estimated_steps).toBe(3 * router.estimated_steps);
+    for (const model of ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"]) {
+      expectCode(
+        () => plan({ kind: "router", model }, rows),
+        "recipe_not_supported_for_model",
+        /frozen qwen\/qwen3-0\.6b .*no other base model/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          { kind: "router", adapter: { kind: "lora", rank: 8, alpha: 16 } },
+          rows,
+        ),
+      "adapter_not_supported",
+      /adapter 'lora' is not supported\. Omit recipe\.adapter/,
     );
-    expect(r8b.resolved_config.model).toBe("qwen/qwen3-8b");
-    expect(r8b.resolved_config.lr).toBeCloseTo(3e-4, 8);
+    expect(
+      plan({ kind: "router", adapter: { kind: "frozen_head" } }, rows)
+        .resolved_config.adapter,
+    ).toEqual({ kind: "frozen_head" });
   });
 
   it("keeps multi-turn conversations intact under by_session for router splits", () => {

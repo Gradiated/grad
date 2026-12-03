@@ -12,12 +12,22 @@ Records without scores are an error: the trainer never invents labels. Replaying
 against other models or judging them needs the inference service, which the trainer
 doesn't have.
 
-The router is a LoRA'd backbone (``qwen/qwen3-0.6b`` by default) with a linear head giving one
-success logit per candidate, trained with masked BCE on the observed scores. The held-out
-split is divided into two folds by group: the *selection* fold picks the best checkpoint,
-fits a temperature and picks the routing threshold; the *report* fold, never used for any
-choice, gives ``pareto_summary`` (quality drop with a 95% bootstrap CI, offload rate, cost
-savings, ECE).
+The router is one fixed configuration: a linear head on frozen ``qwen/qwen3-0.6b`` (adapter
+``frozen_head``) giving one success logit per candidate, trained with masked BCE on the
+observed scores. A spec naming another base model or adapter kind fails before anything
+loads (``test/*`` dev models stay allowed for local trials). The choice was measured on
+public tau2/SWE traces and RouterBench: a LoRA (all linear layers, LR sweep, early stopping,
+also started from the fitted head) recovered no more of the oracle's routing gain, and a frozen
+Qwen3-Embedding-0.6B gained on traces but lost on RouterBench at every data size. Head-only
+bundles serve on one shared stock base model.
+
+Because the backbone is frozen, each prompt is encoded once (``prepare``, metered as training
+tokens) and the head trains on the cached last-token states: a ridge-regularized logistic fit
+on standardized states, the L2 strength chosen on the selection fold, then the run's optimizer
+steps from there. The held-out split is divided into two folds by group: the *selection* fold
+picks the L2 strength and the best checkpoint, fits a temperature and picks the routing
+threshold; the *report* fold, never used for any choice, gives ``pareto_summary`` (quality
+drop with a 95% bootstrap CI, offload rate, cost savings, ECE).
 """
 
 from __future__ import annotations
@@ -42,6 +52,12 @@ from .classifier import PooledLMTask
 from .data import prepare_router_records, prompt_key, prompt_messages, record_id
 
 NEVER = math.inf
+#: The one configuration the router recipe trains (see the module docstring).
+ROUTER_BASE_MODEL = "qwen/qwen3-0.6b"
+ROUTER_ADAPTER_KIND = "frozen_head"
+#: L2 strengths tried for the head fit on standardized states, and the one used without a selection fold.
+HEAD_L2_GRID = (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0)
+HEAD_L2_DEFAULT = 1.0
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
 SMALL_FOLD_WARNING_THRESHOLD = 30
 TRUNCATION_WARNING_THRESHOLD = 0.05
@@ -57,6 +73,71 @@ def _rubric(params: dict[str, Any]) -> str | None:
         "replaying prompts against other models need the inference service; score the dataset "
         "first (dataset.score(judge)) and pass the score name."
     )
+
+
+def check_router_spec(spec: TrainSpec) -> None:
+    """Fail before loading anything when a spec asks for a backbone the router doesn't train."""
+    model = spec.model.strip().lower()
+    if model != ROUTER_BASE_MODEL and not model.startswith("test/"):
+        raise RecipeConfigError(
+            f"The router recipe trains a linear head on frozen {ROUTER_BASE_MODEL} (adapter "
+            f"'{ROUTER_ADAPTER_KIND}') and no other base model; got model '{spec.model}'. Omit model."
+        )
+    kind = spec.adapter.get("kind", ROUTER_ADAPTER_KIND)
+    if kind != ROUTER_ADAPTER_KIND:
+        raise RecipeConfigError(
+            f"The router recipe trains a linear head on frozen {ROUTER_BASE_MODEL} (adapter "
+            f"'{ROUTER_ADAPTER_KIND}'); adapter kind '{kind}' is not supported. Omit adapter."
+        )
+
+
+def fit_linear_head(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    observed: torch.Tensor,
+    select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Masked-BCE logistic fit on standardized features; returns (weight, bias) on raw features.
+
+    The L2 strength is the one with the lowest masked BCE on ``select`` (x, y, observed), or
+    ``HEAD_L2_DEFAULT`` without one.
+    """
+    mean, std = x.mean(0), x.std(0) + 1e-6
+    z = (x - mean) / std
+
+    def masked_bce(logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * mask
+        return per.sum() / mask.sum().clamp(min=1)
+
+    def fit(lam: float) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = torch.zeros(z.shape[1], y.shape[1], device=z.device, requires_grad=True)
+        bias = torch.zeros(y.shape[1], device=z.device, requires_grad=True)
+        opt = torch.optim.LBFGS([weight, bias], lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
+
+        def closure() -> torch.Tensor:
+            opt.zero_grad()
+            loss = masked_bce(z @ weight + bias, y, observed) + 0.5 * lam * (weight * weight).sum()
+            loss.backward()
+            return loss
+
+        with torch.enable_grad():
+            opt.step(closure)
+        return weight.detach(), bias.detach()
+
+    best: tuple[float, torch.Tensor, torch.Tensor, float] | None = None
+    for lam in HEAD_L2_GRID if select is not None else (HEAD_L2_DEFAULT,):
+        weight, bias = fit(lam)
+        score = 0.0
+        if select is not None:
+            sx, sy, smask = select
+            score = float(masked_bce(((sx - mean) / std) @ weight + bias, sy, smask))
+        if best is None or score < best[0]:
+            best = (score, weight, bias, lam)
+    assert best is not None
+    _, weight, bias, lam = best
+    raw_weight = (weight / std[:, None]).T.contiguous()
+    raw_bias = bias - (weight * (mean / std)[:, None]).sum(0)
+    return raw_weight, raw_bias, lam
 
 
 class ModelNames:
@@ -615,6 +696,7 @@ class RouterTask(PooledLMTask):
     metric_name = "eval_loss"
     metric_mode = "min"
     head_file = "router_head.safetensors"
+    default_adapter_kind = ROUTER_ADAPTER_KIND
 
     def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
         params = spec.params
@@ -653,6 +735,11 @@ class RouterTask(PooledLMTask):
         select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
         self.build_backbone(torch.nn.Linear(self.hidden_size, len(candidates)))
+        # A frozen backbone's states never change: encode each prompt once (prepare) and train
+        # the head on the cache. The head is fitted there unless a checkpoint restored it.
+        self.cached = self.adapter_kind == "frozen_head"
+        self.restored = False
+        self.head_l2: float | None = None
         self.calibration: dict[str, Any] = {
             "policy": "utility" if self.costs is not None else "threshold",
             "lambda": None,
@@ -706,10 +793,47 @@ class RouterTask(PooledLMTask):
         return len(self.train)
 
     def item_tokens(self, index: int) -> int:
-        return len(self.train[index]["ids"])
+        return 0 if self.cached else len(self.train[index]["ids"])
+
+    def planned_prep_tokens(self) -> int:
+        return sum(len(it["ids"]) for it in self.train) if self.cached else 0
+
+    def prepare(self) -> int:
+        """Frozen backbone: cache every prompt's pooled state, then fit the head (not on resume).
+
+        Only training prompts are metered, like held-out evals elsewhere.
+        """
+        if not self.cached:
+            return 0
+        for items in (self.train, self.select_fold, self.report_fold):
+            for start in range(0, len(items), 32):
+                part = items[start : start + 32]
+                with torch.no_grad():
+                    states = self.pooled([it["ids"] for it in part], grad=False).cpu()
+                for item, state in zip(part, states):
+                    item["state"] = state
+        if not self.restored and self.train:
+            stack = lambda items: tuple(  # noqa: E731
+                torch.stack([it[k] for it in items]).to(self.device).float() for k in ("state", "target", "observed")
+            )
+            select = stack(self.select_fold) if self.select_fold else None
+            weight, bias, self.head_l2 = fit_linear_head(*stack(self.train), select)
+            with torch.no_grad():
+                self.heads.weight.copy_(weight)
+                self.heads.bias.copy_(bias)
+        return self.planned_prep_tokens()
+
+    def load_weights(self, directory: Path) -> None:
+        super().load_weights(directory)
+        self.restored = True
+
+    def _features(self, items: list[dict[str, Any]], *, grad: bool) -> torch.Tensor:
+        if self.cached and all("state" in it for it in items):
+            return torch.stack([it["state"] for it in items]).to(self.device)
+        return self.pooled([it["ids"] for it in items], grad=grad)
 
     def _batch_loss(self, items: list[dict[str, Any]], n: int, *, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.heads(self.pooled([it["ids"] for it in items], grad=grad))
+        logits = self.heads(self._features(items, grad=grad))
         target = torch.stack([it["target"] for it in items]).to(self.device)
         observed = torch.stack([it["observed"] for it in items]).to(self.device).float()
         per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
@@ -730,7 +854,7 @@ class RouterTask(PooledLMTask):
         with torch.no_grad():
             for start in range(0, len(items), 32):
                 part = items[start : start + 32]
-                out.extend(self.heads(self.pooled([it["ids"] for it in part], grad=False)).cpu().tolist())
+                out.extend(self.heads(self._features(part, grad=False)).cpu().tolist())
         return out
 
     def _fold_loss(self, items: list[dict[str, Any]]) -> float:
@@ -936,6 +1060,7 @@ class RouterTask(PooledLMTask):
             "baselines": baselines,
             "pareto_curve": curve,
             "truncation_stats": trunc_stats,
+            "head_l2": self.head_l2,
             "warnings": warnings,
         }
 
@@ -981,6 +1106,7 @@ class RouterRunner(RecipeRunner):
         return spec.split.strategy
 
     def prepare_records(self, spec: TrainSpec, records: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
+        check_router_spec(spec)
         return prepare_router_records(records, spec.split.strategy)
 
     def build_task(self, spec, train, held_out, workdir, base):  # type: ignore[no-untyped-def]
