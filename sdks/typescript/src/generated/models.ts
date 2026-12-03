@@ -1540,6 +1540,9 @@ export interface RecipeSpec {
   select?: "best" | "last" | undefined;
   checkpointTtlDays?: number | undefined;
   beta?: number | undefined;
+  /** RouterRecipe: the candidate models the router chooses between (default: those scored in your records). */
+  candidates?: Array<string> | undefined;
+  /** RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422). */
   models?: Array<string> | undefined;
   maxQualityDrop?: number | undefined;
   contextText?: string | undefined;

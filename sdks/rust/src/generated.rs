@@ -2050,6 +2050,10 @@ pub struct RecipeSpec {
     pub checkpoint_ttl_days: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beta: Option<f64>,
+    /// RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    /// RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2147,7 +2151,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {

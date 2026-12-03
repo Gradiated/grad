@@ -557,6 +557,43 @@ describe("planRun", () => {
         .resolved_config.adapter,
     ).toEqual({ kind: "frozen_head" });
 
+    // recipe.candidates is the router's candidate list; recipe.models its deprecated alias.
+    const named = plan(
+      { kind: "router", candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"] },
+      rows,
+    );
+    expect(named.resolved_config.recipe_params.models).toEqual([
+      "qwen/qwen3-8b",
+      "qwen/qwen3-14b",
+    ]);
+    expect(
+      plan(
+        {
+          kind: "router",
+          candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+          models: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+        },
+        rows,
+      ).resolved_config.recipe_params.models,
+    ).toEqual(["qwen/qwen3-8b", "qwen/qwen3-14b"]);
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "router",
+            candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+            models: ["qwen/qwen3-8b", "qwen/qwen3-4b"],
+          },
+          rows,
+        ),
+      "recipe_param_invalid",
+      /candidates and recipe.models/,
+    );
+    expectCode(
+      () => plan({ kind: "sft", candidates: ["qwen/qwen3-8b"] }, rows),
+      "recipe_param_unsupported",
+    );
+
     // max_seq_len caps each prompt (left truncation in the trainer) and the token estimate.
     const capped = plan({ kind: "router", max_seq_len: 16 }, rows);
     expect(capped.resolved_config.recipe_params.max_seq_len).toBe(16);

@@ -256,7 +256,15 @@ export const RecipeSpecSchema = z
     select: z.enum(["best", "last"]).default("best"),
     checkpoint_ttl_days: z.number().int().min(1).max(365).default(30),
     beta: z.number().positive().optional(),
-    models: z.array(ModelIdSchema).optional(),
+    candidates: z.array(ModelIdSchema).optional().openapi({
+      description:
+        "RouterRecipe: the candidate models the router chooses between (default: those scored in your records).",
+    }),
+    models: z.array(ModelIdSchema).optional().openapi({
+      description:
+        "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).",
+      deprecated: true,
+    }),
     max_quality_drop: z.number().min(0).max(0.5).optional(),
     context_text: z.string().max(4_000_000).optional(),
     num_tokens: z.number().int().min(16).max(4096).optional(),

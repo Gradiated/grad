@@ -10,6 +10,7 @@ import { invalid } from "./errors.js";
 /** Recipe-specific RecipeSpec fields and the recipes that use them. */
 const RECIPE_FIELDS = {
   beta: ["dpo"],
+  candidates: ["router"],
   models: ["router"],
   max_quality_drop: ["router"],
   rubric: ["router", "reward"],
@@ -64,6 +65,30 @@ export const normalizeGrpoValidator = (
   if (validator === "json_valid") return "json";
 
   return validator;
+};
+
+/**
+ * A request whose router `candidates` (the name SDKs use) are folded into
+ * `models`, the name the planner, labeling and the trainer read. Sending both
+ * with different lists is a 422.
+ */
+export const withRouterCandidates = <T extends { recipe: RecipeSpec }>(
+  request: T,
+): T => {
+  const { candidates, models } = request.recipe;
+  if (candidates === undefined) return request;
+  if (
+    models !== undefined &&
+    JSON.stringify(models) !== JSON.stringify(candidates)
+  ) {
+    throw invalid(
+      "recipe_param_invalid",
+      "recipe.candidates and recipe.models (its deprecated alias) differ; send only candidates.",
+    );
+  }
+  const { candidates: _alias, ...recipe } = request.recipe;
+
+  return { ...request, recipe: { ...recipe, models: candidates } };
 };
 
 /**

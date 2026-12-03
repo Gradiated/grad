@@ -27,7 +27,7 @@ import {
   estimateDurationS,
   requiredGpuMemoryGb,
 } from "./gpu-profile.js";
-import { resolveRecipeParams } from "./recipe-params.js";
+import { resolveRecipeParams, withRouterCandidates } from "./recipe-params.js";
 import {
   assessRecipeUsability,
   GRPO_PROMPT_ONLY_VALIDATORS,
@@ -768,10 +768,11 @@ const cadence = (
 
 /** Resolves every default for a run and estimates its cost. Throws ApiError(422). */
 export const planRun = (
-  request: PlanRunRequest,
+  sent: PlanRunRequest,
   records: readonly DatasetRecord[],
   context: PlanContext,
 ): PlanRunResponse => {
+  const request = withRouterCandidates(sent);
   const { recipe } = request;
   const warnings: string[] = [];
 

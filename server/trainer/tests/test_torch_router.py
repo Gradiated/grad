@@ -404,6 +404,12 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual(config["format_version"], 3)
         self.assertIsNone(config["serving_revision"])  # a test/* dev model
         self.assertRegex(config["render_sha256"], "^[0-9a-f]{64}$")
+        # The contract fingerprint the SDKs check: sorted candidates and the fallback, canonical JSON.
+        import hashlib
+
+        canonical = '{"candidates":["cheap/m","strong/m"],"fallback":"strong/m"}'
+        self.assertEqual(config["fingerprint"], hashlib.sha256(canonical.encode()).hexdigest())
+        self.assertEqual(out.manifest["fingerprint"], config["fingerprint"])
         fit = report["head_fit"]
         self.assertIn(fit["head_lr"], (3e-4, 1e-3))
         self.assertLessEqual(fit["head_best_epoch"], fit["head_epochs_run"])
@@ -429,6 +435,23 @@ class RouterTrainingTests(TorchCase):
             self.assertLessEqual(len(batch) * max(lengths[i] for i in batch), max(router.ENCODE_BATCH_TOKENS, max(lengths)))
         flat = [lengths[i] for b in batches for i in b]
         self.assertEqual(flat, sorted(flat))
+
+    def test_render_sha256_is_pinned_for_the_router_backbone(self) -> None:
+        """The render fingerprint of a default router run (qwen3.5@1, thinking auto); Gradiated
+        Cloud's router runtime pins the same value. A change here is a prompt-format change."""
+        import hashlib
+
+        from grad_trainer.recipes.router import RENDER_PROBE
+        from grad_trainer.templates import render_chat
+
+        digest = hashlib.sha256()
+        for index, messages in enumerate(RENDER_PROBE):
+            rendered = render_chat(
+                list(messages), record_id=f"probe-{index}", train_on="last", thinking="auto",
+                preserve_thinking=False, template_revision="qwen3.5@1", add_generation_prompt=True,
+            )
+            digest.update(rendered.text.encode() + b"\x1e")
+        self.assertEqual(digest.hexdigest(), "20ba118536acd1c13d8c8af07527f6a19e605583943cf48ec7ccf87b4318e184")
 
     def test_masked_bce_ignores_unscored_pairs(self) -> None:
         """Independent per-candidate BCE averaged over scored pairs: an unscored pair adds no loss and no gradient."""

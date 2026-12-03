@@ -2949,11 +2949,14 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitzero"`
-	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
-	ContextText       *string              `json:"context_text,omitempty"`
-	NumTokens         *int                 `json:"num_tokens,omitempty"`
-	Temp              *float64             `json:"temp,omitempty"`
+	// Candidates RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+	Candidates []string `json:"candidates,omitzero"`
+	// Models RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
+	Models         []string `json:"models,omitzero"`
+	MaxQualityDrop *float64 `json:"max_quality_drop,omitempty"`
+	ContextText    *string  `json:"context_text,omitempty"`
+	NumTokens      *int     `json:"num_tokens,omitempty"`
+	Temp           *float64 `json:"temp,omitempty"`
 	// Teacher CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy.
 	Teacher   *string        `json:"teacher,omitempty"`
 	Rollout   *RolloutSpec   `json:"rollout,omitempty"`

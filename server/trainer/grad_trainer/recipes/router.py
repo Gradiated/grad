@@ -1222,6 +1222,15 @@ class RouterTask(PooledLMTask):
             "warnings": warnings,
         }
 
+    def fingerprint(self) -> str:
+        """The router's contract fingerprint (docs/ARTIFACT_FORMATS.md): SHA-256 of the canonical JSON
+        ``{"candidates": sorted, "fallback": ...}``, as the SDKs compute it to check a deployed router."""
+        canonical = json.dumps(
+            {"candidates": sorted(self.candidates), "fallback": self.fallback},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
     def router_config(self) -> dict[str, Any]:
         policy = self.calibration.get("policy", "threshold")
         if policy == "utility":
@@ -1242,6 +1251,7 @@ class RouterTask(PooledLMTask):
             "route_order": self.order,
             "fallback_model": self.fallback,
             "pricing": self.costs,
+            "fingerprint": self.fingerprint(),
             "max_quality_drop": self.max_quality_drop,
             "rule": rule,
             **self.calibration,
@@ -1272,7 +1282,12 @@ class RouterTask(PooledLMTask):
         (directory / "router_config.json").write_text(json.dumps(self.router_config(), indent=2, sort_keys=True))
 
     def manifest(self) -> dict[str, Any]:
-        return {**self.backbone_manifest(), "candidates": self.candidates, "fallback_model": self.fallback}
+        return {
+            **self.backbone_manifest(),
+            "candidates": self.candidates,
+            "fallback_model": self.fallback,
+            "fingerprint": self.fingerprint(),
+        }
 
 
 class RouterRunner(RecipeRunner):

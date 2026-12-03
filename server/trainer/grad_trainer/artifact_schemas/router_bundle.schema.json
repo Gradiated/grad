@@ -59,6 +59,11 @@
       "type": "string",
       "minLength": 1
     },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Version 3: SHA-256 of the canonical JSON {\"candidates\": sorted candidates, \"fallback\": fallback_model} (sorted keys, no whitespace, UTF-8): the router's contract fingerprint the SDKs check."
+    },
     "pricing": {
       "type": [
         "object",
@@ -266,7 +271,8 @@
           "layer",
           "head",
           "serving_revision",
-          "render_sha256"
+          "render_sha256",
+          "fingerprint"
         ]
       }
     }
