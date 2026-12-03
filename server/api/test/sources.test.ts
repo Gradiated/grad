@@ -19,7 +19,7 @@ import {
   WORKSPACE_A,
   type TestApp,
 } from "./fixtures/app.js";
-import { fileSchemaName, postgresUrl } from "./fixtures/postgres.js";
+import { fileSchemaName, postgresUrl, sql } from "./fixtures/postgres.js";
 import {
   createSftRun,
   FakeWorker,
@@ -530,14 +530,39 @@ describe("sources", () => {
       },
     ]);
     expect(scored.status).toBe(200);
-    await worker.complete(second, {
+    const done2 = await worker.complete(second, {
       status: "completed",
       import_summary: { watermark: null },
     });
+    // The sync committed version 2 (a failed completion would read as version 1).
+    expect([done2.status, done2.body.import?.dataset_version]).toEqual([
+      200, 2,
+    ]);
     const page = await t.json<{
       total: number;
       data: Array<Record<string, unknown>>;
     }>("/v1/datasets/support-prod/records?limit=1");
+    if (page.body.data[0]?.scores === undefined) {
+      // A flake seen only on CI: fail with the dataset's fold state, to find its cause.
+      const state = {
+        dataset: await sql(
+          `SELECT version, ready_version FROM grad_datasets WHERE name = 'support-prod'`,
+        ),
+        versions: await sql(
+          `SELECT version, state, created_at FROM grad_dataset_versions ORDER BY version`,
+        ),
+        parts: await sql(
+          `SELECT version, count, rows, key IS NOT NULL AS stored, settled_at FROM grad_dataset_parts ORDER BY id`,
+        ),
+        jobs: await sql(
+          `SELECT id, kind, status, attempt, payload->>'op' AS op, payload->>'dataset_id' AS dataset_id, last_error
+           FROM grad_jobs WHERE kind IN ('dataset', 'import') ORDER BY id`,
+        ),
+      };
+      throw new Error(
+        `stale read after the second sync: ${JSON.stringify(state)}`,
+      );
+    }
     expect(page.body.total).toBe(2);
     expect(page.body.data).toEqual([
       { ...record("t1"), scores: { resolved: 1 } },

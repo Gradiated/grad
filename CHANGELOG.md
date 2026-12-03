@@ -16,6 +16,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   Readers accept versions 1-3; versions 1 and 2 are linear heads.
 
   `fingerprint` is SHA-256 over canonical JSON of the sorted candidates and the fallback; the SDKs check a typed `candidates=` against it. `RouterRecipe` takes `candidates` (the list of candidate models) on the wire; `models` stays as a deprecated alias, and sending both with different lists is a 422. Every router serves on one shared, truncated stock backbone.
+- **Decision runs fill their run page.** The decision recipe writes `eval_report.decision` (run report contract v1, `docs/RUN_REPORTS.md`):
+  - each question's type, options, wording, and examples and label counts per fold;
+  - its train and held-out loss per epoch for every (init, LR) run, with the kept run's best epoch and early stopping;
+  - its report-fold calibration;
+  - the records used and skipped.
+
+  The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
+- **The run page shows `grad deploy` without the typed SDK snippets.** The snippets call the typed deployed-model handles, which aren't released yet. They're behind `SHOW_SDK_SNIPPETS` in the web UI.
 
 ## [0.2.0-alpha.19] - 2026-12-03
 
