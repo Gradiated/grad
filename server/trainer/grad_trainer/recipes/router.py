@@ -43,6 +43,7 @@ import hashlib
 import json
 import logging
 import math
+import random
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -103,6 +104,12 @@ MLP_MAX_EPOCHS = 100
 MLP_PATIENCE = 8
 MLP_FIXED_EPOCHS = 20
 MLP_LAYER_NORM_EPS = 1e-5
+#: Held-out run examples (report_examples): count and size bounds of the run report contract.
+EXAMPLE_LIMIT = 500
+EXAMPLE_MAX_MESSAGES = 24
+EXAMPLE_MAX_CHARS = 4000
+EXAMPLE_MAX_BYTES = 32 * 1024
+EXAMPLES_MAX_BYTES = 4 * 1024 * 1024
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
 SMALL_FOLD_WARNING_THRESHOLD = 30
 TRUNCATION_WARNING_THRESHOLD = 0.05
@@ -178,8 +185,9 @@ class RouterHead:
         train: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         seed: int,
-    ) -> dict[str, float]:  # pragma: no cover - abstract
-        """Fit ``module`` in place on (states, targets, observed); returns stats for the report."""
+    ) -> tuple[dict[str, float], dict[str, Any]]:  # pragma: no cover - abstract
+        """Fit ``module`` in place on (states, targets, observed); returns the loop's stats (floats)
+        and the run report's ``training`` section (``eval_report.router.training``)."""
         raise NotImplementedError
 
     def config(self) -> dict[str, Any]:
@@ -225,14 +233,19 @@ class MLPHead(RouterHead):
         x, y, mask = train
         initial = {k: v.detach().clone() for k, v in module.state_dict().items()}
         best: tuple[float, dict[str, torch.Tensor], float, int, int] | None = None
-        for lr in MLP_LR_GRID if select is not None else (MLP_DEFAULT_LR,):
+        grid = MLP_LR_GRID if select is not None else (MLP_DEFAULT_LR,)
+        max_epochs = MLP_MAX_EPOCHS if select is not None else MLP_FIXED_EPOCHS
+        curves: list[dict[str, Any]] = []
+        for lr in grid:
             module.load_state_dict(initial)
             torch.manual_seed(seed)
             order = torch.Generator().manual_seed(seed)
             opt = torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=MLP_WEIGHT_DECAY)
             run_best: tuple[float, dict[str, torch.Tensor], int] | None = None
             epochs = 0
-            for epoch in range(1, (MLP_MAX_EPOCHS if select is not None else MLP_FIXED_EPOCHS) + 1):
+            curve: list[dict[str, Any]] = []
+            curves.append({"lr": lr, "epochs": curve})
+            for epoch in range(1, max_epochs + 1):
                 epochs = epoch
                 module.train()
                 with torch.enable_grad():
@@ -242,10 +255,12 @@ class MLPHead(RouterHead):
                         masked_bce(module(x[idx]), y[idx], mask[idx]).backward()
                         opt.step()
                 module.eval()
-                if select is None:
-                    continue
                 with torch.no_grad():
-                    score = float(masked_bce(module(select[0]), select[1], select[2]))
+                    train_loss = float(masked_bce(module(x), y, mask))
+                    score = float(masked_bce(module(select[0]), select[1], select[2])) if select is not None else None
+                curve.append({"epoch": epoch, "train_loss": train_loss, "selection_loss": score})
+                if score is None:
+                    continue
                 if run_best is None or score < run_best[0]:
                     run_best = (score, {k: v.detach().clone() for k, v in module.state_dict().items()}, epoch)
                 elif epoch - run_best[2] >= MLP_PATIENCE:
@@ -261,7 +276,17 @@ class MLPHead(RouterHead):
         stats = {"head_lr": lr, "head_best_epoch": float(best_epoch), "head_epochs_run": float(epochs)}
         if select is not None:
             stats["head_selection_bce"] = score
-        return stats
+        training = {
+            "lr_grid": list(grid),
+            "lr": lr,
+            "best_epoch": best_epoch,
+            "epochs_run": epochs,
+            "max_epochs": max_epochs,
+            "patience": MLP_PATIENCE if select is not None else None,
+            "early_stopped": select is not None and epochs < max_epochs,
+            "curves": curves,
+        }
+        return stats, training
 
 
 ROUTER_HEADS: dict[str, RouterHead] = {"mlp": MLPHead()}
@@ -287,16 +312,22 @@ def collect_groups(
     candidates: list[str] | None,
     rubric: str | None,
     names: ModelNames | None = None,
+    skipped: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
-    """Join observations into prompt groups: {key, prompt, scores{model: q}, costs{model: usd}}."""
+    """Join observations into prompt groups: {key, record_id, prompt, scores{model: q}, costs{model: usd}}.
+
+    ``skipped`` (when given) counts the records left out by reason: ``no_prompt``, ``unscored``
+    (no usable score) and ``not_a_candidate`` (scores for other models only)."""
     groups: dict[str, dict[str, Any]] = {}
     unscored = 0
+    skipped = {} if skipped is None else skipped
     names = names or ModelNames(candidates)
     wanted = {m.strip().lower() for m in candidates} if candidates else None
     for index, rec in enumerate(records):
         prompt = prompt_messages(rec)
         if not prompt:
             unscored += 1
+            skipped["no_prompt"] = skipped.get("no_prompt", 0) + 1
             continue
         scores = rec.get("scores") or {}
         metadata = rec.get("metadata") or {}
@@ -317,14 +348,16 @@ def collect_groups(
                 observed[names(model)] = value
         else:
             observed = {names(k): v for k, v in scores.items()}
+        reason = "unscored" if not observed else "not_a_candidate"
         if wanted is not None:
             observed = {m: v for m, v in observed.items() if m.lower() in wanted}
         if not observed:
             unscored += 1
+            skipped[reason] = skipped.get(reason, 0) + 1
             continue
         group = groups.setdefault(
             prompt_key(rec),
-            {"key": prompt_key(rec), "session_ids": set(), "prompt": prompt, "obs": {}, "cost": {}},
+            {"key": prompt_key(rec), "record_id": rec.get("id"), "session_ids": set(), "prompt": prompt, "obs": {}, "cost": {}},
         )
         raw_sid = rec.get("session_id")
         if isinstance(raw_sid, str) and raw_sid:
@@ -345,6 +378,7 @@ def collect_groups(
         out.append(
             {
                 "key": group["key"],
+                "record_id": None if group["record_id"] is None else str(group["record_id"]),
                 "session_id": next(iter(sids)) if len(sids) == 1 else None,
                 "prompt": group["prompt"],
                 "scores": {m: sum(v) / len(v) for m, v in group["obs"].items()},
@@ -708,6 +742,34 @@ def pareto_frontier(
     return frontier
 
 
+def oracle_pick(scores: dict[str, float], order: list[str], fallback: str, costs: dict[str, float] | None) -> str:
+    """The cheapest candidate scoring at least the fallback's (else the best scorer, cheapest on ties);
+    without prices, the first such candidate in ``order`` before the fallback. ``scores`` covers every candidate."""
+    pool = [*order, fallback]
+    order_idx = {m: i for i, m in enumerate(order)}
+    fb_score = scores[fallback]
+    if costs is not None:
+        return min(
+            pool,
+            key=lambda m: (
+                0 if scores[m] >= fb_score - 1e-12 else 1,
+                costs[m] if scores[m] >= fb_score - 1e-12 else -scores[m],
+                -scores[m] if scores[m] >= fb_score - 1e-12 else costs[m],
+                0 if m == fallback else 1,
+                order_idx.get(m, len(order)),
+            ),
+        )
+    return min(
+        pool,
+        key=lambda m: (
+            0 if scores[m] >= fb_score - 1e-12 else 1,
+            (1 if m == fallback else 0) if scores[m] >= fb_score - 1e-12 else -scores[m],
+            order_idx.get(m, len(order)),
+            -scores[m],
+        ),
+    )
+
+
 def evaluate_oracle(
     rows: list[tuple[dict[str, float], dict[str, float]]],
     order: list[str],
@@ -715,36 +777,15 @@ def evaluate_oracle(
     costs: dict[str, float] | None,
 ) -> dict[str, Any]:
     """Per prompt, pick cheapest candidate with score >= scores[fallback] (else highest score, cheapest tie-break)."""
-    pool = [*order, fallback]
-    order_idx = {m: i for i, m in enumerate(order)}
     routed_q = 0.0
     deltas = 0.0
     offloaded = 0
     routed_cost = 0.0
     for _, scores in rows:
         fb_score = scores[fallback]
+        chosen = oracle_pick(scores, order, fallback, costs)
         if costs is not None:
-            chosen = min(
-                pool,
-                key=lambda m: (
-                    0 if scores[m] >= fb_score - 1e-12 else 1,
-                    costs[m] if scores[m] >= fb_score - 1e-12 else -scores[m],
-                    -scores[m] if scores[m] >= fb_score - 1e-12 else costs[m],
-                    0 if m == fallback else 1,
-                    order_idx.get(m, len(order)),
-                ),
-            )
             routed_cost += costs[chosen]
-        else:
-            chosen = min(
-                pool,
-                key=lambda m: (
-                    0 if scores[m] >= fb_score - 1e-12 else 1,
-                    (1 if m == fallback else 0) if scores[m] >= fb_score - 1e-12 else -scores[m],
-                    order_idx.get(m, len(order)),
-                    -scores[m],
-                ),
-            )
         routed_q += scores[chosen]
         deltas += fb_score - scores[chosen]
         offloaded += int(chosen != fallback)
@@ -796,6 +837,45 @@ def fit_candidate_temperatures(
     return global_t, temperatures
 
 
+def calibration_bins(pairs: Sequence[tuple[float, float]], bins: int = 10) -> list[dict[str, Any]]:
+    """Equal-width bins on predicted P(success): count, mean predicted and mean observed score."""
+    out: list[dict[str, Any]] = []
+    for b in range(bins):
+        lo, hi = b / bins, (b + 1) / bins
+        inside = [(p, y) for p, y in pairs if lo <= p < hi or (b == bins - 1 and p == 1.0)]
+        out.append(
+            {
+                "lo": lo,
+                "hi": hi,
+                "count": len(inside),
+                "mean_predicted": sum(p for p, _ in inside) / len(inside) if inside else None,
+                "mean_observed": sum(y for _, y in inside) / len(inside) if inside else None,
+            }
+        )
+    return out
+
+
+def _bounded_messages(messages: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """A prompt for a run example: at most EXAMPLE_MAX_MESSAGES messages (the system message and the
+    last ones) of at most EXAMPLE_MAX_CHARS each (the last user turn keeps its end, others their start)."""
+    truncated = False
+    kept = list(messages)
+    if len(kept) > EXAMPLE_MAX_MESSAGES:
+        system = [m for m in kept[:1] if m.get("role") == "system"]
+        kept = system + kept[-(EXAMPLE_MAX_MESSAGES - len(system)) :]
+        truncated = True
+    last_user = max((i for i, m in enumerate(kept) if m.get("role") == "user"), default=-1)
+    out = []
+    for i, message in enumerate(kept):
+        content = message.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
+        if len(text) > EXAMPLE_MAX_CHARS:
+            text = text[-EXAMPLE_MAX_CHARS:] if i == last_user else text[:EXAMPLE_MAX_CHARS]
+            truncated = True
+        out.append({"role": str(message.get("role", "user")), "content": text})
+    return out, truncated
+
+
 def _percentile(sorted_vals: Sequence[int], q: float) -> float | None:
     if not sorted_vals:
         return None
@@ -837,8 +917,10 @@ class RouterTask(PooledLMTask):
         rubric = _rubric(params)
         given = [str(m).strip() for m in params.get("models") or []] or None
         self.names = ModelNames(given)
-        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names)
-        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names)
+        self.skipped: dict[str, int] = {}
+        self.records_read = len(train) + len(held_out)
+        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names, self.skipped)
+        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names, self.skipped)
         if not train_groups:
             raise RecipeDataError(
                 "RouterRecipe needs recorded per-model scores (scores keyed by model id, or "
@@ -880,6 +962,7 @@ class RouterTask(PooledLMTask):
         # the head on the cache (train_step), unless a checkpoint restored it.
         self.restored = False
         self.head_fit: dict[str, float] | None = None
+        self.head_training: dict[str, Any] | None = None
         self.calibration: dict[str, Any] = {
             "policy": "utility" if self.costs is not None else "threshold",
             "lambda": None,
@@ -927,7 +1010,17 @@ class RouterTask(PooledLMTask):
         ids = raw_ids[-self.max_len :].copy() if raw_len > self.max_len else raw_ids
         target = torch.tensor([group["scores"].get(m, 0.0) for m in self.candidates])
         observed = torch.tensor([m in group["scores"] for m in self.candidates])
-        return {"ids": ids, "tokens": len(ids), "target": target, "observed": observed, "scores": group["scores"]}
+        return {
+            "ids": ids,
+            "tokens": len(ids),
+            "target": target,
+            "observed": observed,
+            "scores": group["scores"],
+            # For run examples (report_examples): the prompt as the dataset gave it.
+            "prompt": group["prompt"],
+            "record_id": group.get("record_id"),
+            "session_id": group.get("session_id"),
+        }
 
     def load_base(self, resolved: Any) -> Any:
         """The text decoder's first ``layer`` layers (see ``tc.load_text_prefix``)."""
@@ -985,7 +1078,7 @@ class RouterTask(PooledLMTask):
         if not self.restored and self.train:
             select = self._stack(self.select_fold) if self.select_fold else None
             started = time.perf_counter()
-            self.head_fit = self.head.fit(self.heads, self._stack(self.train), select, self.spec.seed)
+            self.head_fit, self.head_training = self.head.fit(self.heads, self._stack(self.train), select, self.spec.seed)
             self.head_fit["head_fit_seconds"] = time.perf_counter() - started
             if select is None:
                 self.warnings.append(
@@ -1219,8 +1312,89 @@ class RouterTask(PooledLMTask):
             "pareto_curve": curve,
             "truncation_stats": trunc_stats,
             "head_fit": self.head_fit,
+            "router": self._router_section(report_rows_all, len(report_rows)),
             "warnings": warnings,
         }
+
+    def _router_section(self, report_rows: list[tuple[dict[str, float], dict[str, float]]], complete: int) -> dict[str, Any]:
+        """``eval_report.router`` (run report contract v1): backbone, head, data, training, calibration."""
+        folds = (self.train, self.select_fold, self.report_fold)
+        masked = sum(len(self.candidates) - len(it["scores"]) for items in folds for it in items)
+        return {
+            "version": 1,
+            "backbone": {
+                "model": self.resolved.model_id,
+                "revision": self.resolved.revision,
+                "layer": self.layer,
+                "frozen": True,
+                "max_seq_len": self.max_len,
+            },
+            "head": self.head.config(),
+            "data": {
+                "records": self.records_read,
+                "prompts": {"train": len(self.train), "selection": len(self.select_fold), "report": len(self.report_fold)},
+                "skipped": {reason: self.skipped.get(reason, 0) for reason in ("no_prompt", "unscored", "not_a_candidate")},
+                "masked_pairs": masked,
+                "complete_report_prompts": complete,
+            },
+            "training": self.head_training,
+            "calibration": {
+                "all": calibration_bins([(p[m], s[m]) for p, s in report_rows for m in self.candidates if m in s]),
+                "candidates": {
+                    m: calibration_bins([(p[m], s[m]) for p, s in report_rows if m in s]) for m in self.candidates
+                },
+            },
+        }
+
+    def report_examples(self) -> list[dict[str, Any]]:
+        """Held-out run examples (run report contract v1, at most EXAMPLE_LIMIT, size-bounded): the
+        report fold, then the selection fold, each in an order fixed by the split seed."""
+        temperatures = self.calibration["temperatures"]
+        threshold = self.calibration.get("threshold")
+        lam = self.calibration.get("lambda")
+        utility = self.calibration.get("policy") == "utility" and self.costs is not None
+        examples: list[dict[str, Any]] = []
+        total = 0
+        for fold, items in (("report", self.report_fold), ("selection", self.select_fold)):
+            order = list(range(len(items)))
+            random.Random(self.spec.split.seed).shuffle(order)
+            order = order[: max(0, EXAMPLE_LIMIT - len(examples))]
+            chosen = [items[i] for i in order]
+            for item, (probs, scores) in zip(chosen, self._calibrated_rows(chosen, temperatures)):
+                pick = (
+                    route_utility(probs, self.order, self.fallback, self.costs, lam)
+                    if utility and self.costs is not None
+                    else route(probs, self.order, self.fallback, NEVER if threshold is None else threshold)
+                )
+                complete = all(m in scores for m in self.candidates)
+                messages, truncated = _bounded_messages(item["prompt"])
+                example = {
+                    "id": f"e{len(examples)}",
+                    "record_id": item.get("record_id"),
+                    "session_id": item.get("session_id"),
+                    "fold": fold,
+                    "messages": messages,
+                    "truncated": truncated,
+                    "router": {
+                        "scores": dict(scores),
+                        "probabilities": probs,
+                        "pick": pick,
+                        "oracle": oracle_pick(scores, self.order, self.fallback, self.costs) if complete else None,
+                        "quality_kept": (scores[pick] >= scores[self.fallback]) if pick in scores and self.fallback in scores else None,
+                        "cheaper": (self.costs[pick] < self.costs[self.fallback]) if self.costs is not None else None,
+                    },
+                    "decision": None,
+                }
+                size = len(json.dumps(example, ensure_ascii=False).encode())
+                while size > EXAMPLE_MAX_BYTES and len(example["messages"]) > 1:
+                    example["messages"] = example["messages"][1:]
+                    example["truncated"] = True
+                    size = len(json.dumps(example, ensure_ascii=False).encode())
+                if size > EXAMPLE_MAX_BYTES or total + size > EXAMPLES_MAX_BYTES:
+                    continue
+                total += size
+                examples.append(example)
+        return examples
 
     def fingerprint(self) -> str:
         """The router's contract fingerprint (docs/ARTIFACT_FORMATS.md): SHA-256 of the canonical JSON

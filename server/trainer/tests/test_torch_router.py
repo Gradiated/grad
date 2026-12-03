@@ -414,6 +414,68 @@ class RouterTrainingTests(TorchCase):
         self.assertIn(fit["head_lr"], (3e-4, 1e-3))
         self.assertLessEqual(fit["head_best_epoch"], fit["head_epochs_run"])
 
+    def test_run_report_router_section_and_examples(self) -> None:
+        """eval_report.router and report_examples() as the run report contract v1 defines them."""
+        records = observations(60) + [
+            {"messages": [{"role": "user", "content": "no score"}], "metadata": {"model": "cheap/m"}},
+            {"messages": [], "scores": {"cheap/m": 1.0}},
+        ]
+        records[0] = {**records[0], "id": "rec_first"}
+        from grad_trainer.recipes import get_recipe_runner
+        from grad_trainer.runner_types import Budget
+
+        runner = get_recipe_runner("router")
+        built: list = []
+        build = runner.build_task
+        runner.build_task = lambda *a: built.append(build(*a)) or built[-1]  # type: ignore[method-assign]
+        out = runner.run(CONFIG, records, budget=Budget(None, 1.0), workdir=self.tmpdir())
+        task = built[0]
+        section = out.eval_report["router"]
+        self.assertEqual(section["version"], 1)
+        self.assertEqual((section["backbone"]["layer"], section["backbone"]["frozen"]), (1, True))
+        self.assertEqual(section["head"], {"kind": "mlp", "hidden": 256, "activation": "gelu_erf", "layer_norm_eps": 1e-5})
+        data = section["data"]
+        self.assertEqual(data["records"], 122)
+        self.assertEqual(data["skipped"], {"no_prompt": 1, "unscored": 1, "not_a_candidate": 0})
+        self.assertEqual(sum(data["prompts"].values()), 60)
+        self.assertEqual(data["masked_pairs"], 0)
+        self.assertEqual(data["complete_report_prompts"], out.eval_report["eval_examples"])
+        self.assertEqual(section["training"]["lr"], out.eval_report["head_fit"]["head_lr"])
+        bins = section["calibration"]["all"]
+        self.assertEqual((len(bins), bins[0]["lo"], bins[-1]["hi"]), (10, 0.0, 1.0))
+        self.assertEqual(sum(b["count"] for b in bins), 2 * out.eval_report["eval_examples"])
+        self.assertEqual(set(section["calibration"]["candidates"]), {"cheap/m", "strong/m"})
+        self.assertLess(len(json.dumps(section)), 64 * 1024)
+
+        examples = task.report_examples()
+        self.assertEqual(len(examples), data["prompts"]["report"] + data["prompts"]["selection"])
+        self.assertEqual([e["fold"] for e in examples], sorted((e["fold"] for e in examples), key=lambda f: f != "report"))
+        self.assertEqual(examples, task.report_examples())  # deterministic
+        for e in examples:
+            r = e["router"]
+            self.assertIn(r["pick"], ("cheap/m", "strong/m"))
+            self.assertIn(r["oracle"], ("cheap/m", "strong/m"))
+            self.assertEqual(r["quality_kept"], r["scores"][r["pick"]] >= r["scores"]["strong/m"])
+            self.assertEqual(r["cheaper"], r["pick"] == "cheap/m")
+            self.assertTrue(all(0.0 <= p <= 1.0 for p in r["probabilities"].values()))
+            self.assertIsNone(e["decision"])
+            self.assertEqual(e["messages"][-1]["role"], "user")
+
+    def test_example_messages_are_bounded(self) -> None:
+        from grad_trainer.recipes.router import EXAMPLE_MAX_CHARS, EXAMPLE_MAX_MESSAGES, _bounded_messages
+
+        long = [{"role": "system", "content": "s" * 5000}] + [
+            {"role": "user" if i % 2 else "assistant", "content": f"turn {i} " + "x" * 5000} for i in range(40)
+        ]
+        kept, truncated = _bounded_messages(long)
+        self.assertTrue(truncated)
+        self.assertEqual(len(kept), EXAMPLE_MAX_MESSAGES)
+        self.assertEqual(kept[0]["role"], "system")
+        self.assertTrue(all(len(m["content"]) <= EXAMPLE_MAX_CHARS for m in kept))
+        self.assertTrue(kept[-1]["content"].endswith("x"))  # the last user turn keeps its end
+        self.assertTrue(kept[1]["content"].startswith("turn"))  # others keep their start
+        self.assertEqual(_bounded_messages([{"role": "user", "content": "hi"}]), ([{"role": "user", "content": "hi"}], False))
+
     def test_frozen_states_are_encoded_once_and_the_fit_learns(self) -> None:
         """Training prompts are metered once (prepare), and training is the head fit alone: one step whatever the epochs."""
         rec = Recorder(self.tmpdir())
@@ -491,8 +553,15 @@ class RouterTrainingTests(TorchCase):
         head = MLPHead()
         module = head.build(16, 2)
         train, select = (x[:300], y[:300], observed[:300]), (x[300:], y[300:], observed[300:])
-        stats = head.fit(module, train, select, seed=3)
+        stats, training = head.fit(module, train, select, seed=3)
         self.assertFalse(module.training)
+        # The run report's training section: one curve per learning rate, the kept epoch's loss on it.
+        self.assertEqual([c["lr"] for c in training["curves"]], [3e-4, 1e-3])
+        chosen = next(c for c in training["curves"] if c["lr"] == training["lr"])
+        self.assertEqual(len(chosen["epochs"]), training["epochs_run"])
+        best = chosen["epochs"][training["best_epoch"] - 1]
+        self.assertAlmostEqual(best["selection_loss"], stats["head_selection_bce"], places=6)
+        self.assertEqual(training["early_stopped"], training["epochs_run"] < training["max_epochs"])
         with torch.no_grad():
             kept = float(masked_bce(module(select[0]), select[1], select[2]))
         self.assertAlmostEqual(kept, stats["head_selection_bce"], places=5)
@@ -503,7 +572,10 @@ class RouterTrainingTests(TorchCase):
         a, b = head.build(16, 2), head.build(16, 2)
         b.load_state_dict(a.state_dict())
         self.assertEqual(head.fit(a, train, select, seed=3), head.fit(b, train, select, seed=3))
-        self.assertNotIn("head_selection_bce", head.fit(head.build(16, 2), train, None, seed=3))
+        fixed_stats, fixed = head.fit(head.build(16, 2), train, None, seed=3)
+        self.assertNotIn("head_selection_bce", fixed_stats)
+        self.assertFalse(fixed["early_stopped"])
+        self.assertTrue(all(e["selection_loss"] is None for e in fixed["curves"][0]["epochs"]))
 
     def test_rejects_other_backbones_before_loading(self) -> None:
         """Only frozen qwen/qwen3.5-2b (and test/* dev models) are trained; the error comes before any model load."""
