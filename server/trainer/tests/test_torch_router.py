@@ -68,6 +68,17 @@ class RoutingMathTests(TorchCase):
         self.assertEqual(groups[0]["costs"], {"cheap/m": 0.001, "strong/m": 0.01})
         direct, cands, _ = collect_groups([{"prompt": "p", "scores": {"A/x": 0.5, "B/y": 1.0}}], ["a/x", "b/y"], None)
         self.assertEqual(direct[0]["scores"], {"a/x": 0.5, "b/y": 1.0})
+        # Names keep their case (provider IDs can be case-sensitive); case variants are one model,
+        # spelled as in models= or, without it, as first seen.
+        given, cands, _ = collect_groups([{"prompt": "p", "scores": {"openai/gpt-5.5": 0.5, "Cheap/X": 1.0}}], ["OpenAI/GPT-5.5", "Cheap/X"], None)
+        self.assertEqual((given[0]["scores"], cands), ({"OpenAI/GPT-5.5": 0.5, "Cheap/X": 1.0}, ["OpenAI/GPT-5.5", "Cheap/X"]))
+        seen, cands, _ = collect_groups(
+            [{"prompt": "p", "scores": {"OpenAI/GPT-5.5": 1.0, "cheap/x": 0.0}}, {"prompt": "q", "scores": {"openai/gpt-5.5": 0.0, "cheap/x": 1.0}}],
+            None,
+            None,
+        )
+        self.assertEqual(cands, ["OpenAI/GPT-5.5", "cheap/x"])
+        self.assertEqual(seen[1]["scores"], {"OpenAI/GPT-5.5": 0.0, "cheap/x": 1.0})
         with self.assertRaisesRegex(RecipeConfigError, "rubric"):
             collect_groups([{"prompt": "p", "metadata": {"model": "m"}, "scores": {"a": 1, "b": 0}}], None, None)
         with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]"):

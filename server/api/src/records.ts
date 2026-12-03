@@ -331,15 +331,22 @@ export const routerObservations = (
           .join(", ")}); pass recipe.rubric with the score name to train on`,
       };
     }
-    observed = value === undefined ? [] : [[model.trim().toLowerCase(), value]];
+    observed = value === undefined ? [] : [[model.trim(), value]];
   } else {
     observed = Object.entries(scores)
-      .map(([k, v]): [string, number] => [k.trim().toLowerCase(), v])
+      .map(([k, v]): [string, number] => [k.trim(), v])
       .filter(([k]) => (options.candidates ? true : looksLikeModelId(k)));
   }
   const hadObservedBeforeFilter = observed.length > 0;
   if (options.candidates) {
-    observed = observed.filter(([k]) => options.candidates?.includes(k));
+    // Names keep their case; spellings that differ only in case are the candidate's (recipes/router.py).
+    const canonical = new Map(
+      options.candidates.map((c) => [c.toLowerCase(), c] as const),
+    );
+    observed = observed.flatMap(([k, v]): Array<[string, number]> => {
+      const name = canonical.get(k.toLowerCase());
+      return name === undefined ? [] : [[name, v]];
+    });
   }
 
   const outOfRange = observed.find(([, v]) => v < 0 || v > 1);
@@ -354,7 +361,7 @@ export const routerObservations = (
       models: [],
       reason: hadObservedBeforeFilter
         ? typeof model === "string" && model.trim()
-          ? `metadata.model '${model.trim().toLowerCase()}' is not in recipe.models`
+          ? `metadata.model '${model.trim()}' is not in recipe.models`
           : "record has no scores for any model in recipe.models"
         : options.rubric !== undefined
           ? `record has no '${options.rubric}' score for a candidate model`
@@ -639,7 +646,8 @@ export const assessRecipeUsability = (
   }
 
   let usable = 0;
-  const models = new Set<string>();
+  // Discovered router models by lowercased name: the first spelling seen wins, as in the trainer.
+  const models = new Map<string, string>();
   records.forEach((r, index) => {
     let ok = false;
     let reason = "";
@@ -669,7 +677,10 @@ export const assessRecipeUsability = (
         ? { models: [] }
         : routerObservations(r, routerOptions);
       ok = hasPrompt && (routerOptions.labelled || observed.models.length > 0);
-      if (ok) observed.models.forEach((m) => models.add(m));
+      if (ok)
+        observed.models.forEach((m) => {
+          if (!models.has(m.toLowerCase())) models.set(m.toLowerCase(), m);
+        });
       else reason = observed.reason ?? "record has no prompt";
     } else if (kind === "embedding") {
       const q =
@@ -709,7 +720,9 @@ export const assessRecipeUsability = (
 
   return {
     ...result(usable),
-    ...(kind === "router" ? { discoveredModels: [...models].sort() } : {}),
+    ...(kind === "router"
+      ? { discoveredModels: [...models.values()].sort() }
+      : {}),
   };
 };
 
