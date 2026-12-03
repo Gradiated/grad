@@ -175,6 +175,9 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         msgs = normalize_traces([anthropic])[0]["messages"]
         self.assertEqual(msgs[1]["tool_calls"][0]["function"], {"name": "f", "arguments": {"a": 1}})
         self.assertEqual((msgs[2]["role"], msgs[2]["content"]), ("tool", "res"))
+        # OpenAI's developer role is a system prompt; the record schema and renderer know only system.
+        dev = {"request": {"messages": [{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}]}, "response": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}}
+        self.assertEqual([m["role"] for m in normalize_traces([dev])[0]["messages"]], ["system", "user", "assistant"])
 
     def test_native_records_pass_through(self) -> None:
         rows = [

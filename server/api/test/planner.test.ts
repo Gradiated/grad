@@ -16,6 +16,7 @@ import {
 import { renderMessages } from "../src/render.js";
 import {
   assessRecipeUsability,
+  routerObservations,
   preferenceItems,
   recordConversation,
   recordPromptAndReference,
@@ -1313,6 +1314,21 @@ describe("record helpers", () => {
       assessRecipeUsability("router", [{ query: "q", scores: { "a/b": 1 } }])
         .discoveredModels,
     ).toEqual(["a/b"]);
+  });
+
+  it("keeps router model names' case and treats case variants as one model, like the trainer", () => {
+    const records = [
+      { query: "q1", scores: { "OpenAI/GPT-5.5": 1, "cheap/Mini": 0 } },
+      { query: "q2", scores: { "openai/gpt-5.5": 1, "CHEAP/mini": 1 } },
+    ];
+    expect(assessRecipeUsability("router", records).discoveredModels).toEqual([
+      "OpenAI/GPT-5.5",
+      "cheap/Mini",
+    ]);
+    expect(
+      routerObservations(records[1]!, { candidates: ["OpenAI/GPT-5.5"] })
+        .models,
+    ).toEqual(["OpenAI/GPT-5.5"]);
   });
 });
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 from helpers import QWEN_ID, TorchCase, run_recipe
 
@@ -68,6 +69,17 @@ class RoutingMathTests(TorchCase):
         self.assertEqual(groups[0]["costs"], {"cheap/m": 0.001, "strong/m": 0.01})
         direct, cands, _ = collect_groups([{"prompt": "p", "scores": {"A/x": 0.5, "B/y": 1.0}}], ["a/x", "b/y"], None)
         self.assertEqual(direct[0]["scores"], {"a/x": 0.5, "b/y": 1.0})
+        # Names keep their case (provider IDs can be case-sensitive); case variants are one model,
+        # spelled as in models= or, without it, as first seen.
+        given, cands, _ = collect_groups([{"prompt": "p", "scores": {"openai/gpt-5.5": 0.5, "Cheap/X": 1.0}}], ["OpenAI/GPT-5.5", "Cheap/X"], None)
+        self.assertEqual((given[0]["scores"], cands), ({"OpenAI/GPT-5.5": 0.5, "Cheap/X": 1.0}, ["OpenAI/GPT-5.5", "Cheap/X"]))
+        seen, cands, _ = collect_groups(
+            [{"prompt": "p", "scores": {"OpenAI/GPT-5.5": 1.0, "cheap/x": 0.0}}, {"prompt": "q", "scores": {"openai/gpt-5.5": 0.0, "cheap/x": 1.0}}],
+            None,
+            None,
+        )
+        self.assertEqual(cands, ["OpenAI/GPT-5.5", "cheap/x"])
+        self.assertEqual(seen[1]["scores"], {"OpenAI/GPT-5.5": 0.0, "cheap/x": 1.0})
         with self.assertRaisesRegex(RecipeConfigError, "rubric"):
             collect_groups([{"prompt": "p", "metadata": {"model": "m"}, "scores": {"a": 1, "b": 0}}], None, None)
         with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]"):
@@ -277,6 +289,31 @@ class RoutingMathTests(TorchCase):
         empty_stats = compute_truncation_stats([], max_seq_len=35)
         self.assertIsNone(empty_stats["token_length_p50"])
         self.assertIsNone(empty_stats["token_length_max"])
+
+
+    def test_route_functions_match_the_shared_policy_fixtures(self) -> None:
+        """spec/fixtures/router_policy.json: the recipe's routing agrees with grad.RouterPolicy and Cloud."""
+        from grad_trainer.recipes.router import route, route_utility
+
+        fixtures = Path(__file__).resolve().parents[3] / "spec" / "fixtures" / "router_policy.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8"))["cases"]:
+            cfg = case["config"]
+            if case.get("allowed", cfg["candidates"]) != cfg["candidates"]:
+                continue  # Subsets are a serving-time restriction; the recipe always routes the full set.
+            with self.subTest(case["name"]):
+                temps = cfg.get("temperatures") or {}
+                probs = {
+                    m: 1.0 / (1.0 + math.exp(-z / temps.get(m, cfg["temperature"])))
+                    for m, z in zip(cfg["candidates"], case["logits"])
+                }
+                order, fallback = cfg["route_order"], cfg["fallback_model"]
+                if cfg["policy"] == "utility":
+                    got = route_utility(probs, order, fallback, cfg["pricing"], cfg["lambda"])
+                else:
+                    got = fallback if cfg["threshold"] is None else route(probs, order, fallback, cfg["threshold"])
+                self.assertEqual(got, case["expected"]["choice"])
+                for model, prob in case["expected"]["probabilities"].items():
+                    self.assertAlmostEqual(probs[model], prob, delta=1e-12)
 
 
 class RouterTrainingTests(TorchCase):

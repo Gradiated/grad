@@ -19,6 +19,15 @@ export type RouterEvalRow =
   | { probs: Record<string, number>; scores: Record<string, number> }
   | readonly [Record<string, number>, Record<string, number>];
 
+export interface RouterDecision {
+  /** The candidate the policy selected. */
+  choice: string;
+  /** The chosen candidate's calibrated success probability. */
+  confidence: number;
+  /** Each offered candidate's calibrated success probability; independent, not a distribution. */
+  probabilities: Record<string, number>;
+}
+
 export interface RouterRouteOptions {
   lambda?: number | null | undefined;
   threshold?: number | null | undefined;
@@ -595,26 +604,88 @@ export class RouterPolicy {
       return routeUtility(probs, this.routeOrder, this.fallbackModel, effCosts, lam);
     }
 
+    return this.routeConfigured(probs, this.routeOrder, this.fallbackModel, opts?.costs);
+  }
+
+  private routeConfigured(
+    probs: Record<string, number>,
+    order: readonly string[],
+    fallback: string,
+    costs?: Record<string, number>,
+  ): string {
     if (this.policy === "utility") {
       if (this.lambda === null) {
-        return this.fallbackModel;
+        return fallback;
       }
-      const effCosts = this.effectiveCosts(opts?.costs);
+      const effCosts = this.effectiveCosts(costs);
       if (effCosts === null) {
-        return this.fallbackModel;
+        return fallback;
       }
-      const pool = [...this.routeOrder, this.fallbackModel];
-      const missing = pool.filter((m) => effCosts[m] === undefined);
+      const missing = [...order, fallback].filter((m) => effCosts[m] === undefined);
       if (missing.length > 0) {
         throw new Error(`Missing costs for candidates: ${missing.join(", ")}.`);
       }
-      return routeUtility(probs, this.routeOrder, this.fallbackModel, effCosts, this.lambda);
+      return routeUtility(probs, order, fallback, effCosts, this.lambda);
     }
 
     if (this.threshold === null) {
-      return this.fallbackModel;
+      return fallback;
     }
-    return routeThreshold(probs, this.routeOrder, this.fallbackModel, this.threshold);
+    return routeThreshold(probs, order, fallback, this.threshold);
+  }
+
+  /**
+   * Apply the configured policy to raw head logits, optionally over a subset of candidates.
+   *
+   * `probabilities` holds each allowed candidate's calibrated success probability (independent,
+   * not a distribution) in the order given; `confidence` is the chosen candidate's. With `allowed`
+   * a strict subset, the policy runs over `routeOrder` restricted to it; the fallback stays
+   * `fallbackModel` when allowed, otherwise it is the allowed candidate with the highest probability
+   * (ties: lower price, then candidate order). Matches `grad.RouterPolicy.decide` and Gradiated
+   * Cloud's router runtime (spec/fixtures/router_policy.json).
+   */
+  decide(logits: readonly number[] | Record<string, number>, opts?: { allowed?: readonly string[] }): RouterDecision {
+    const probs = this.probabilities(logits);
+    const names = opts?.allowed !== undefined ? opts.allowed.map(String) : [...this.candidates];
+    if (names.length === 0) {
+      throw new Error("allowed must name at least one candidate.");
+    }
+    if (new Set(names).size !== names.length) {
+      throw new Error("allowed must not repeat a candidate.");
+    }
+    const unknown = names.filter((m) => probs[m] === undefined);
+    if (unknown.length > 0) {
+      throw new Error(`Unknown candidates ${unknown.join(", ")}; this router was trained on ${this.candidates.join(", ")}.`);
+    }
+
+    const offered = new Set(names);
+    let choice: string;
+    if (offered.size === this.candidates.length) {
+      choice = this.route(probs);
+    } else if (names.length === 1) {
+      choice = names[0]!;
+    } else {
+      let fallback = this.fallbackModel;
+      if (!offered.has(fallback)) {
+        const price = this.pricing ?? {};
+        const index = (m: string): number => this.candidates.indexOf(m);
+        fallback = names.reduce((best, m) => {
+          const [pm, pb] = [probs[m]!, probs[best]!];
+          if (pm !== pb) return pm > pb ? m : best;
+          const [cm, cb] = [price[m] ?? 0, price[best] ?? 0];
+          if (cm !== cb) return cm < cb ? m : best;
+          return index(m) < index(best) ? m : best;
+        });
+      }
+      const order = this.routeOrder.filter((m) => offered.has(m) && m !== fallback);
+      choice = this.routeConfigured(probs, order, fallback);
+    }
+
+    const probabilities: Record<string, number> = {};
+    for (const m of names) {
+      probabilities[m] = probs[m]!;
+    }
+    return { choice, confidence: probs[choice]!, probabilities };
   }
 
   evaluate(rows: readonly RouterEvalRow[], opts?: RouterRouteOptions): RouterEvalSummary {

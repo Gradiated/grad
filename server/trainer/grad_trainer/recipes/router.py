@@ -59,13 +59,30 @@ def _rubric(params: dict[str, Any]) -> str | None:
     )
 
 
+class ModelNames:
+    """Candidate model names keep their case (provider IDs can be case-sensitive), while spellings
+    that differ only in case are one model: the canonical spelling is the one in ``models`` when
+    given, else the first one seen. ``server/api/src/records.ts`` matches names the same way."""
+
+    def __init__(self, given: list[str] | None = None) -> None:
+        self.by_key = {m.strip().lower(): m.strip() for m in given or []}
+
+    def __call__(self, name: Any) -> str:
+        text = str(name).strip()
+        return self.by_key.setdefault(text.lower(), text)
+
+
 def collect_groups(
-    records: list[dict[str, Any]], candidates: list[str] | None, rubric: str | None
+    records: list[dict[str, Any]],
+    candidates: list[str] | None,
+    rubric: str | None,
+    names: ModelNames | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
     """Join observations into prompt groups: {key, prompt, scores{model: q}, costs{model: usd}}."""
     groups: dict[str, dict[str, Any]] = {}
     unscored = 0
-    wanted = set(candidates) if candidates else None
+    names = names or ModelNames(candidates)
+    wanted = {m.strip().lower() for m in candidates} if candidates else None
     for index, rec in enumerate(records):
         prompt = prompt_messages(rec)
         if not prompt:
@@ -87,11 +104,11 @@ def collect_groups(
             else:
                 value = None
             if value is not None:
-                observed[str(model).strip().lower()] = value
+                observed[names(model)] = value
         else:
-            observed = {str(k).strip().lower(): v for k, v in scores.items()}
+            observed = {names(k): v for k, v in scores.items()}
         if wanted is not None:
-            observed = {m: v for m, v in observed.items() if m in wanted}
+            observed = {m: v for m, v in observed.items() if m.lower() in wanted}
         if not observed:
             unscored += 1
             continue
@@ -110,7 +127,7 @@ def collect_groups(
             group["obs"].setdefault(m, []).append(float(v))
         cost = (rec.get("metrics") or {}).get("cost_usd")
         if model and isinstance(cost, (int, float)):
-            group["cost"].setdefault(str(model).strip().lower(), []).append(float(cost))
+            group["cost"].setdefault(names(model), []).append(float(cost))
 
     out = []
     for group in groups.values():
@@ -602,9 +619,10 @@ class RouterTask(PooledLMTask):
     def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
         params = spec.params
         rubric = _rubric(params)
-        given = [str(m).strip().lower() for m in params.get("models") or []] or None
-        train_groups, candidates, unscored_train = collect_groups(train, given, rubric)
-        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric)
+        given = [str(m).strip() for m in params.get("models") or []] or None
+        self.names = ModelNames(given)
+        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names)
+        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names)
         if not train_groups:
             raise RecipeDataError(
                 "RouterRecipe needs recorded per-model scores (scores keyed by model id, or "
@@ -647,7 +665,7 @@ class RouterTask(PooledLMTask):
     def _costs(self, pricing: Any, groups: list[dict[str, Any]]) -> dict[str, float] | None:
         costs: dict[str, float] = {}
         if isinstance(pricing, dict):
-            costs = {str(k).strip().lower(): float(v) for k, v in pricing.items()}
+            costs = {self.names(k): float(v) for k, v in pricing.items()}
         for model in self.candidates:
             if model not in costs:
                 seen = [g["costs"][model] for g in groups if model in g["costs"]]
@@ -663,7 +681,7 @@ class RouterTask(PooledLMTask):
 
     def _fallback(self, requested: Any, groups: list[dict[str, Any]]) -> str:
         if requested:
-            name = str(requested).strip().lower()
+            name = self.names(requested)
             if name not in self.candidates:
                 raise RecipeConfigError(f"fallback '{name}' is not one of the candidates {self.candidates}.")
             return name

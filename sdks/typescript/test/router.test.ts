@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { RouterPolicy, type RouterEvalRow, type RouterPolicyConfig } from "../src/index.js";
 
 const utilityConfig = (overrides: Partial<RouterPolicyConfig> = {}): RouterPolicyConfig => ({
@@ -228,5 +230,38 @@ describe("RouterPolicy", () => {
       pricing: null,
     });
     expect(() => noPrice.chooseLambda(rows, { maxQualityDrop: 0.02 })).toThrow(/requires per-candidate pricing/);
+  });
+});
+
+interface PolicyFixtureCase {
+  name: string;
+  config: RouterPolicyConfig;
+  logits: number[];
+  allowed?: string[];
+  expected: { choice: string; confidence: number; probabilities: Record<string, number> };
+}
+
+describe("RouterPolicy shared fixtures (spec/fixtures/router_policy.json)", () => {
+  const fixtures = JSON.parse(
+    readFileSync(fileURLToPath(new URL("../../../spec/fixtures/router_policy.json", import.meta.url)), "utf8"),
+  ) as { cases: PolicyFixtureCase[] };
+
+  for (const c of fixtures.cases) {
+    it(c.name, () => {
+      const got = RouterPolicy.fromConfig(c.config).decide(c.logits, c.allowed ? { allowed: c.allowed } : undefined);
+      expect(got.choice).toBe(c.expected.choice);
+      expect(Object.keys(got.probabilities)).toEqual(Object.keys(c.expected.probabilities));
+      for (const [model, prob] of Object.entries(c.expected.probabilities)) {
+        expect(Math.abs(got.probabilities[model]! - prob)).toBeLessThan(1e-12);
+      }
+      expect(Math.abs(got.confidence - c.expected.confidence)).toBeLessThan(1e-12);
+    });
+  }
+
+  it("rejects unknown, empty and repeated candidates", () => {
+    const policy = RouterPolicy.fromConfig(utilityConfig());
+    expect(() => policy.decide([0, 0, 0], { allowed: ["gpt-x"] })).toThrow(/Unknown candidates gpt-x/);
+    expect(() => policy.decide([0, 0, 0], { allowed: [] })).toThrow(/at least one/);
+    expect(() => policy.decide([0, 0, 0], { allowed: ["strong", "strong"] })).toThrow(/repeat/);
   });
 });
