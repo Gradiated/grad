@@ -166,16 +166,27 @@
     "head": {
       "type": "object",
       "required": [
-        "kind"
+        "type",
+        "hidden",
+        "activation",
+        "norm"
       ],
       "properties": {
-        "kind": {
-          "enum": [
-            "linear"
-          ]
+        "type": {
+          "const": "mlp"
+        },
+        "hidden": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "activation": {
+          "const": "gelu"
+        },
+        "norm": {
+          "const": "layernorm"
         }
       },
-      "description": "The head on the pooled state. linear: router_head.safetensors holds weight [C, hidden_size] and bias [C] on the raw state. Absent: linear."
+      "description": "The head on the pooled state: LayerNorm(hidden_size) -> Linear(hidden_size, hidden) -> GELU -> Linear(hidden, C) (dropout is train-only). router_head.safetensors holds ln.*, fc1.* and fc2.*. Absent: a legacy linear head (weight [C, hidden_size], bias [C])."
     },
     "hidden_size": {
       "type": "integer",

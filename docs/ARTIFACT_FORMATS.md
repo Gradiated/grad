@@ -357,7 +357,7 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperatures[m])`, falling back to `temperature` on legacy bundles). When `policy == "utility"` (default whenever per-candidate `pricing` is present), routes to `argmax_m (p[m] - lambda * pricing[m])` over `route_order + [fallback_model]` (tie-break: cheaper cost, `fallback_model`, then `route_order`; `lambda: null` never offloads). When `policy == "threshold"` (or omitted in legacy bundles), selects the first model in `route_order` with `p >= threshold`, falling back to `fallback_model`.
 
-- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`, applied to the raw feature: the training set's standardization is folded in). The router recipe trains only this head, on frozen `Qwen/Qwen3.5-2B` at a pinned `base_model_revision`, cut after `layer: 12` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. `head` names the head kind (`{"kind": "linear"}`, the only one so far; absent means linear). Another kind would add its own tensors and fields under the same files and `format_version`, and a loader refuses a kind it doesn't know. `layer` and `head` are in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
+- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors`, F32 tensors applied to the raw pooled feature. With `head: {"type": "mlp", "hidden": H, "activation": "gelu", "norm": "layernorm"}` the head is `LayerNorm(hidden_size) -> Linear(hidden_size, H) -> GELU -> Linear(H, C)` with `ln.weight`/`ln.bias` `[hidden_size]`, `fc1.weight` `[H, hidden_size]`, `fc1.bias` `[H]`, `fc2.weight` `[C, H]`, `fc2.bias` `[C]` (LayerNorm eps 1e-5, exact GELU; training dropout isn't applied at inference). Bundles without `head` have a linear head: `weight` `[C, hidden_size]`, `bias` `[C]`. The router recipe trains only this head, on frozen `Qwen/Qwen3.5-2B` at a pinned `base_model_revision`, cut after `layer: 12` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. Its head is the MLP above (`hidden: 256`), trained with AdamW and early stopping on the selection fold. `head.type` names the head; another type would add its own tensors and fields under the same files and `format_version`, and a loader refuses a type it doesn't know. `layer` and `head` are in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
 - **Shared policy cases:** [`spec/fixtures/router_policy.json`](../spec/fixtures/router_policy.json) holds the routing cases `RouterPolicy` (Python and TypeScript), the router recipe and Gradiated Cloud's router runtime all pass. `RouterPolicy.decide(logits, allowed=...)` applies the policy over a subset of candidates: the pool is `route_order` restricted to the subset, and when `fallback_model` is not offered the fallback is the offered candidate with the highest probability (ties: lower price, then candidate order).
 - **Gradiated Cloud:** a published router is called with `client.router(name, fallback=...).select(messages)` in every SDK. The runtime applies this policy server-side.
@@ -365,27 +365,40 @@ Predicts each candidate model's calibrated success probability (`sigmoid((weight
 ```python
 # loader: router_bundle
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file
+
+
+def load_router_head(path, head):
+    """The head as a function of the float32 pooled state: the MLP of `head`, or a legacy linear head."""
+    t = load_file(str(path))
+    if head is None:
+        return lambda h: t["weight"] @ h + t["bias"]
+    if head["type"] != "mlp" or head["activation"] != "gelu" or head["norm"] != "layernorm":
+        raise ValueError(f"router head {head!r} is not supported by this loader")
+
+    def mlp(h):
+        x = F.layer_norm(h, h.shape[-1:], t["ln.weight"], t["ln.bias"], eps=1e-5)
+        x = F.gelu(F.linear(x, t["fc1.weight"], t["fc1.bias"]))  # exact (erf) GELU; dropout is train-only
+        return F.linear(x, t["fc2.weight"], t["fc2.bias"])
+
+    return mlp
 
 
 class Router:
     def __init__(self, bundle_dir, dtype=torch.bfloat16):
         bundle_dir = Path(bundle_dir)
         self.config = json.loads((bundle_dir / "router_config.json").read_text())
-        kind = self.config.get("head", {"kind": "linear"})["kind"]
-        if kind != "linear":
-            raise ValueError(f"router head kind {kind!r} is not supported by this loader")
         self.tokenizer, self.backbone = load_backbone(bundle_dir, self.config, dtype)
-        head = load_file(str(bundle_dir / self.config["head_file"]))
-        self.weight, self.bias = head["weight"].double(), head["bias"].double()
+        self.head_logits = load_router_head(bundle_dir / self.config["head_file"], self.config.get("head"))
 
     def probabilities(self, messages):
         """Calibrated probability of a good answer, per candidate."""
-        h = pooled_state(self.tokenizer, self.backbone, self.config, messages).double()
+        h = pooled_state(self.tokenizer, self.backbone, self.config, messages)
         temps = self.config.get("temperatures") or {}
         default_t = self.config["temperature"]
         scale = torch.tensor([temps.get(m, default_t) for m in self.config["candidates"]], dtype=torch.float64)
-        probs = torch.sigmoid((self.weight @ h + self.bias) / scale)
+        probs = torch.sigmoid(self.head_logits(h).double() / scale)
         return dict(zip(self.config["candidates"], probs.tolist()))
 
     def route(self, messages):

@@ -14,24 +14,27 @@ doesn't have.
 
 The router is one fixed configuration: frozen ``Qwen/Qwen3.5-2B`` (text decoder only, at a
 pinned commit) cut after layer ``ROUTER_LAYER``, read at the prompt's last token (the raw residual
-stream after that layer, no final norm), and a head (``ROUTER_HEAD``, linear) giving a success
-logit per candidate, trained with masked BCE on the observed scores. Head kinds live in
-``ROUTER_HEADS``: each builds its module, fits it on the cached states and is named in
-``router_config.json`` (``head.kind``), so another kind needs no new bundle format. A spec naming another base model or
-adapter kind fails before anything loads (``test/*`` dev models stay allowed for local trials,
-cut at half their depth). Only the first ``ROUTER_LAYER`` layers load and run; on a GPU, the
-Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``), and a run without
-them says so in its warnings. Head-only bundles serve on one shared, truncated stock backbone.
+stream after that layer, no final norm), and an MLP head giving a success logit per candidate:
+``LayerNorm -> Linear(hidden_size, 256) -> GELU -> Dropout(0.15) -> Linear(256, C)``, trained with
+masked BCE on the observed scores. Head types live in ``ROUTER_HEADS`` (``ROUTER_HEAD`` is the
+one trained): each builds its module, fits it on the cached states and is recorded in
+``router_config.json`` as ``head``, so another type needs no new bundle format. A spec naming
+another base model or adapter kind fails before anything loads (``test/*`` dev models stay
+allowed for local trials, cut at half their depth). Only the first ``ROUTER_LAYER`` layers load
+and run; on a GPU, the Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``),
+and a run without them says so in its warnings. Head-only bundles serve on one shared, truncated
+stock backbone.
 
 Because the backbone is frozen, each prompt is encoded once (``prepare``, metered as training
 tokens; prompts longer than ``max_seq_len``, default ``ROUTER_MAX_SEQ_LEN``, keep their last
-tokens). Training is then one step, the head's fit: for the linear head, an exact full-batch
-L-BFGS solve of the ridge-regularized logistic fit on states standardized with the training mean
-and std, the L2 strength chosen on the selection fold. No optimizer steps follow it: gradient
-steps after the fit made held-out loss worse. The held-out split is divided into two folds by group: the *selection* fold picks
-the L2 strength, fits a temperature per candidate and picks the routing threshold (or lambda);
-the *report* fold, never used for any choice, gives ``pareto_summary`` (quality drop with a 95%
-bootstrap CI, offload rate, cost savings, ECE).
+tokens). Training is then one loop step, the head's fit on the cached states: AdamW with weight
+decay for each learning rate of ``MLP_LR_GRID``, early-stopped on the selection fold's masked BCE,
+keeping the best epoch's weights of the best rate. Nothing trains after that: later epochs and
+the loop never replace the kept weights. The held-out split is divided into two folds by group:
+the *selection* fold early-stops and picks the head's learning rate, fits a temperature per
+candidate and picks the routing threshold (or lambda); the *report* fold, never used for any
+choice, gives ``pareto_summary`` (quality drop with a 95% bootstrap CI, offload rate, cost
+savings, ECE).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -72,9 +76,15 @@ ROUTER_MAX_SEQ_LEN = 8192
 #: Encoding batches during prepare: padded tokens and rows per forward pass.
 ENCODE_BATCH_TOKENS = 65536
 ENCODE_BATCH_ROWS = 64
-#: L2 strengths tried for the head fit on standardized states, and the one used without a selection fold.
-HEAD_L2_GRID = (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0)
-HEAD_L2_DEFAULT = 1.0
+#: The MLP head's training (MLPHead): AdamW learning rates tried, weight decay, minibatch,
+#: epoch cap and early-stopping patience on the selection fold; without one, a fixed schedule.
+MLP_LR_GRID = (3e-4, 1e-3)
+MLP_DEFAULT_LR = 1e-3
+MLP_WEIGHT_DECAY = 0.01
+MLP_BATCH = 256
+MLP_MAX_EPOCHS = 100
+MLP_PATIENCE = 8
+MLP_FIXED_EPOCHS = 20
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
 SMALL_FOLD_WARNING_THRESHOLD = 30
 TRUNCATION_WARNING_THRESHOLD = 0.05
@@ -126,61 +136,18 @@ def encode_batches(lengths: Sequence[int]) -> list[list[int]]:
     return batches
 
 
-def fit_linear_head(
-    x: torch.Tensor,
-    y: torch.Tensor,
-    observed: torch.Tensor,
-    select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """Masked-BCE logistic fit on standardized features; returns (weight, bias) on raw features.
-
-    The L2 strength is the one with the lowest masked BCE on ``select`` (x, y, observed), or
-    ``HEAD_L2_DEFAULT`` without one.
-    """
-    mean, std = x.mean(0), x.std(0) + 1e-6
-    z = (x - mean) / std
-
-    def masked_bce(logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * mask
-        return per.sum() / mask.sum().clamp(min=1)
-
-    def fit(lam: float) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = torch.zeros(z.shape[1], y.shape[1], device=z.device, requires_grad=True)
-        bias = torch.zeros(y.shape[1], device=z.device, requires_grad=True)
-        opt = torch.optim.LBFGS([weight, bias], lr=1, max_iter=300, history_size=20, line_search_fn="strong_wolfe")
-
-        def closure() -> torch.Tensor:
-            opt.zero_grad()
-            loss = masked_bce(z @ weight + bias, y, observed) + 0.5 * lam * (weight * weight).sum()
-            loss.backward()
-            return loss
-
-        with torch.enable_grad():
-            opt.step(closure)
-        return weight.detach(), bias.detach()
-
-    best: tuple[float, torch.Tensor, torch.Tensor, float] | None = None
-    for lam in HEAD_L2_GRID if select is not None else (HEAD_L2_DEFAULT,):
-        weight, bias = fit(lam)
-        score = 0.0
-        if select is not None:
-            sx, sy, smask = select
-            score = float(masked_bce(((sx - mean) / std) @ weight + bias, sy, smask))
-        if best is None or score < best[0]:
-            best = (score, weight, bias, lam)
-    assert best is not None
-    _, weight, bias, lam = best
-    raw_weight = (weight / std[:, None]).T.contiguous()
-    raw_bias = bias - (weight * (mean / std)[:, None]).sum(0)
-    return raw_weight, raw_bias, lam
+def masked_bce(logits: torch.Tensor, target: torch.Tensor, observed: torch.Tensor) -> torch.Tensor:
+    """Mean over prompts of each prompt's mean BCE over its observed candidates (the eval loss)."""
+    per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
+    return (per.sum(1) / observed.sum(1).clamp(min=1)).mean()
 
 
 class RouterHead:
-    """A head kind: the module that maps a pooled state to one logit per candidate, and its fit
+    """A head type: the module that maps a pooled state to one logit per candidate, and its fit
     on the cached states. Its tensors go in ``router_head.safetensors`` under the module's
     parameter names; ``router_config.json`` records ``config()`` as ``head``."""
 
-    kind = ""
+    type = ""
 
     def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -190,33 +157,95 @@ class RouterHead:
         module: torch.nn.Module,
         train: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        seed: int,
     ) -> dict[str, float]:  # pragma: no cover - abstract
         """Fit ``module`` in place on (states, targets, observed); returns stats for the report."""
         raise NotImplementedError
 
     def config(self) -> dict[str, Any]:
-        return {"kind": self.kind}
+        return {"type": self.type}
 
 
-class LinearHead(RouterHead):
-    """``weight [C, hidden]`` and ``bias [C]`` on the raw state (standardization folded in)."""
+class MLPModule(torch.nn.Module):
+    """LayerNorm -> Linear(hidden_size, hidden) -> GELU -> Dropout -> Linear(hidden, outputs).
 
-    kind = "linear"
+    Parameters ``ln.*``, ``fc1.*``, ``fc2.*`` are the head file's tensors; the LayerNorm stands
+    in for standardizing the raw residual stream. Dropout is train-only."""
+
+    def __init__(self, hidden_size: int, hidden: int, outputs: int, dropout: float) -> None:
+        super().__init__()
+        self.ln = torch.nn.LayerNorm(hidden_size)
+        self.fc1 = torch.nn.Linear(hidden_size, hidden)
+        self.act = torch.nn.GELU()
+        self.drop = torch.nn.Dropout(dropout)
+        self.fc2 = torch.nn.Linear(hidden, outputs)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.drop(self.act(self.fc1(self.ln(x)))))
+
+
+class MLPHead(RouterHead):
+    """The router's head: AdamW with weight decay over a small LR grid, minibatches of cached
+    states, early stopping on the selection fold's masked BCE. The best epoch's weights are
+    kept; later epochs never replace them. Without a selection fold it trains MLP_FIXED_EPOCHS
+    at MLP_DEFAULT_LR."""
+
+    type = "mlp"
+    hidden = 256
+    dropout = 0.15
 
     def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:
-        return torch.nn.Linear(hidden_size, outputs)
+        return MLPModule(hidden_size, self.hidden, outputs, self.dropout)
 
-    def fit(self, module, train, select):  # type: ignore[no-untyped-def]
-        weight, bias, l2 = fit_linear_head(*train, select)
-        with torch.no_grad():
-            module.weight.copy_(weight)
-            module.bias.copy_(bias)
-        return {"head_l2": l2}
+    def config(self) -> dict[str, Any]:
+        return {"type": self.type, "hidden": self.hidden, "activation": "gelu", "norm": "layernorm"}
+
+    def fit(self, module, train, select, seed):  # type: ignore[no-untyped-def]
+        x, y, mask = train
+        initial = {k: v.detach().clone() for k, v in module.state_dict().items()}
+        best: tuple[float, dict[str, torch.Tensor], float, int, int] | None = None
+        for lr in MLP_LR_GRID if select is not None else (MLP_DEFAULT_LR,):
+            module.load_state_dict(initial)
+            torch.manual_seed(seed)
+            order = torch.Generator().manual_seed(seed)
+            opt = torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=MLP_WEIGHT_DECAY)
+            run_best: tuple[float, dict[str, torch.Tensor], int] | None = None
+            epochs = 0
+            for epoch in range(1, (MLP_MAX_EPOCHS if select is not None else MLP_FIXED_EPOCHS) + 1):
+                epochs = epoch
+                module.train()
+                with torch.enable_grad():
+                    for idx in torch.randperm(len(x), generator=order).split(MLP_BATCH):
+                        idx = idx.to(x.device)
+                        opt.zero_grad()
+                        masked_bce(module(x[idx]), y[idx], mask[idx]).backward()
+                        opt.step()
+                module.eval()
+                if select is None:
+                    continue
+                with torch.no_grad():
+                    score = float(masked_bce(module(select[0]), select[1], select[2]))
+                if run_best is None or score < run_best[0]:
+                    run_best = (score, {k: v.detach().clone() for k, v in module.state_dict().items()}, epoch)
+                elif epoch - run_best[2] >= MLP_PATIENCE:
+                    break
+            if run_best is None:  # no selection fold: the last epoch
+                run_best = (math.nan, {k: v.detach().clone() for k, v in module.state_dict().items()}, epochs)
+            if best is None or run_best[0] < best[0]:
+                best = (run_best[0], run_best[1], lr, run_best[2], epochs)
+        assert best is not None
+        score, weights, lr, best_epoch, epochs = best
+        module.load_state_dict(weights)
+        module.eval()
+        stats = {"head_lr": lr, "head_best_epoch": float(best_epoch), "head_epochs_run": float(epochs)}
+        if select is not None:
+            stats["head_selection_bce"] = score
+        return stats
 
 
-ROUTER_HEADS: dict[str, RouterHead] = {"linear": LinearHead()}
-#: The head the recipe trains (pending confirmation; another kind is one entry in ROUTER_HEADS).
-ROUTER_HEAD = "linear"
+ROUTER_HEADS: dict[str, RouterHead] = {"mlp": MLPHead()}
+#: The head the recipe trains; another type is one entry in ROUTER_HEADS.
+ROUTER_HEAD = "mlp"
 
 
 class ModelNames:
@@ -822,12 +851,12 @@ class RouterTask(PooledLMTask):
         self.lora = None
         self.model = self.base
         self.head = ROUTER_HEADS[ROUTER_HEAD]
-        self.heads = self.head.build(self.hidden_size, len(candidates)).to(self.device)
+        self.heads = self.head.build(self.hidden_size, len(candidates)).to(self.device).eval()
         self.init_optimizer(torch.nn.ModuleDict({"heads": self.heads}))
         # A frozen backbone's states never change: encode each prompt once (prepare) and fit
         # the head on the cache (train_step), unless a checkpoint restored it.
         self.restored = False
-        self.head_l2: float | None = None
+        self.head_fit: dict[str, float] | None = None
         self.calibration: dict[str, Any] = {
             "policy": "utility" if self.costs is not None else "threshold",
             "lambda": None,
@@ -932,11 +961,17 @@ class RouterTask(PooledLMTask):
         """The head fit (see the module docstring); a head restored from a checkpoint is kept."""
         if not self.restored and self.train:
             select = self._stack(self.select_fold) if self.select_fold else None
-            fitted = self.head.fit(self.heads, self._stack(self.train), select)
-            self.head_l2 = fitted.get("head_l2")
+            started = time.perf_counter()
+            self.head_fit = self.head.fit(self.heads, self._stack(self.train), select, self.spec.seed)
+            self.head_fit["head_fit_seconds"] = time.perf_counter() - started
+            if select is None:
+                self.warnings.append(
+                    f"No selection fold: the head trained a fixed {MLP_FIXED_EPOCHS} epochs at lr {MLP_DEFAULT_LR:g}, "
+                    "without early stopping."
+                )
+        self.heads.eval()
         stats = {"loss": self._fold_loss(self.train) if self.train else 0.0, "grad_norm": 0.0}
-        if self.head_l2 is not None:
-            stats["head_l2"] = self.head_l2
+        stats.update(self.head_fit or {})
         return stats
 
     def load_weights(self, directory: Path) -> None:
@@ -1167,7 +1202,7 @@ class RouterTask(PooledLMTask):
             "baselines": baselines,
             "pareto_curve": curve,
             "truncation_stats": trunc_stats,
-            "head_l2": self.head_l2,
+            "head_fit": self.head_fit,
             "warnings": warnings,
         }
 

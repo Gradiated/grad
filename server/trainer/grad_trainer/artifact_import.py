@@ -476,9 +476,13 @@ def check_format(fmt: str, root: Path, base: ResolvedModel, config: dict[str, An
     expected_head = next(f for f in FORMAT_FILES[fmt] if f.endswith("_head.safetensors"))
     if head_file != expected_head:
         raise InvalidArtifact(file, f"head_file must be {expected_head!r}, not {head_file!r}")
-    for tensor, info in safetensors(root, head_file).items():
-        if tensor != "__metadata__" and len(info["shape"]) == 2 and info["shape"][1] != cfg["hidden_size"]:
-            raise InvalidArtifact(head_file, f"{tensor} has width {info['shape'][1]}, expected hidden_size {cfg['hidden_size']}")
+    tensors = {k: v for k, v in safetensors(root, head_file).items() if k != "__metadata__"}
+    if fmt == "router_bundle" and cfg.get("head") is not None:
+        _check_router_head(file, head_file, cfg, tensors)
+    else:
+        for tensor, info in tensors.items():
+            if len(info["shape"]) == 2 and info["shape"][1] != cfg["hidden_size"]:
+                raise InvalidArtifact(head_file, f"{tensor} has width {info['shape'][1]}, expected hidden_size {cfg['hidden_size']}")
     adapter = cfg.get("adapter") or {}
     if adapter.get("kind") == "lora":
         checked = check_lora(root, base, config)
@@ -488,6 +492,22 @@ def check_format(fmt: str, root: Path, base: ResolvedModel, config: dict[str, An
         # Trained routers record these in manifest.json too; serving reads them without opening the bundle.
         return {"adapter": adapter, "candidates": cfg.get("candidates"), "fallback_model": cfg.get("fallback_model")}
     return {"adapter": adapter}
+
+
+def _check_router_head(file: str, head_file: str, cfg: dict[str, Any], tensors: dict[str, Any]) -> None:
+    """A router head of a known type with exactly its tensors (recipes/router.py ROUTER_HEADS)."""
+    head = cfg["head"]
+    if head.get("type") != "mlp":
+        raise InvalidArtifact(file, f"head type {head.get('type')!r} is not supported (mlp)")
+    width, hidden, outputs = cfg["hidden_size"], head.get("hidden"), len(cfg["candidates"])
+    expected = {
+        "ln.weight": [width], "ln.bias": [width],
+        "fc1.weight": [hidden, width], "fc1.bias": [hidden],
+        "fc2.weight": [outputs, hidden], "fc2.bias": [outputs],
+    }
+    got = {name: list(info["shape"]) for name, info in tensors.items()}
+    if got != expected:
+        raise InvalidArtifact(head_file, f"tensors {got} don't match an mlp head of width {width}, hidden {hidden}, {outputs} candidates")
 
 
 # --------------------------------------------------------------------------- run

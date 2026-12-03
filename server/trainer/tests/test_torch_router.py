@@ -384,8 +384,11 @@ class RouterTrainingTests(TorchCase):
         # Head-only bundle on the frozen base: no adapter files.
         self.assertEqual(files, {"router_config.json", "router_head.safetensors"})
         head = load_file(str(out.artifact_dir / "router_head.safetensors"))
-        self.assertEqual(tuple(head["weight"].shape), (2, 32))
-        self.assertTrue(torch.isfinite(head["weight"]).all())
+        self.assertEqual(
+            {k: tuple(v.shape) for k, v in head.items()},
+            {"ln.weight": (32,), "ln.bias": (32,), "fc1.weight": (256, 32), "fc1.bias": (256,), "fc2.weight": (2, 256), "fc2.bias": (2,)},
+        )
+        self.assertTrue(all(torch.isfinite(v).all() for v in head.values()))
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual(config["candidates"], ["cheap/m", "strong/m"])
         self.assertEqual(config["route_order"], ["cheap/m"])
@@ -397,7 +400,10 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual(set(config["temperatures"]), {"cheap/m", "strong/m"})
         self.assertIn("argmax_m", config["rule"])
         self.assertEqual(config["adapter"], {"kind": "frozen_head"})
-        self.assertIn(report["head_l2"], (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0))
+        self.assertEqual(config["head"], {"type": "mlp", "hidden": 256, "activation": "gelu", "norm": "layernorm"})
+        fit = report["head_fit"]
+        self.assertIn(fit["head_lr"], (3e-4, 1e-3))
+        self.assertLessEqual(fit["head_best_epoch"], fit["head_epochs_run"])
 
     def test_frozen_states_are_encoded_once_and_the_fit_learns(self) -> None:
         """Training prompts are metered once (prepare), and training is the head fit alone: one step whatever the epochs."""
@@ -407,7 +413,7 @@ class RouterTrainingTests(TorchCase):
         self.assertGreater(one.tokens_processed, 0)
         self.assertEqual(four.tokens_processed, one.tokens_processed)
         self.assertEqual([m["step"] for m in rec.metrics], [1])
-        self.assertIn(rec.metrics[0]["head_l2"], (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0))
+        self.assertIn(rec.metrics[0]["head_lr"], (3e-4, 1e-3))
 
     def test_encode_batches_group_similar_lengths_within_budget(self) -> None:
         from grad_trainer.recipes import router
@@ -421,23 +427,35 @@ class RouterTrainingTests(TorchCase):
         flat = [lengths[i] for b in batches for i in b]
         self.assertEqual(flat, sorted(flat))
 
-    def test_fit_linear_head_folds_standardization(self) -> None:
+    def test_mlp_head_keeps_its_best_epoch(self) -> None:
+        """Early stopping on the selection fold: the kept weights are the best epoch's, never a later one."""
         import torch
 
-        from grad_trainer.recipes.router import HEAD_L2_DEFAULT, fit_linear_head
+        from grad_trainer.recipes.router import MLP_PATIENCE, MLPHead, masked_bce
 
         torch.manual_seed(0)
-        x = torch.randn(200, 6) * torch.tensor([1.0, 50.0, 0.1, 1.0, 1.0, 1.0]) + 3.0
-        y = torch.stack([(x[:, 1] > 3.0).float(), torch.ones(200)], 1)
+        x = torch.randn(400, 16) * 30 + 5  # an unnormalized residual stream: the LayerNorm handles scale
+        signal = (x[:, 0] > 5).float()
+        y = torch.stack([signal, torch.ones(400)], 1)
+        y[:300, 0] = torch.where(torch.rand(300) < 0.1, 1 - y[:300, 0], y[:300, 0])  # noisy train labels invite overfitting
         observed = torch.ones_like(y)
-        observed[:20, 1] = 0.0
-        weight, bias, lam = fit_linear_head(x[:150], y[:150], observed[:150], (x[150:], y[150:], observed[150:]))
-        self.assertEqual((tuple(weight.shape), tuple(bias.shape)), ((2, 6), (2,)))
-        logits = x[150:] @ weight.T + bias
-        accuracy = ((logits[:, 0] > 0).float() == y[150:, 0]).float().mean()
-        self.assertGreater(float(accuracy), 0.9)
-        # Without a selection fold the default strength is used.
-        self.assertEqual(fit_linear_head(x, y, observed, None)[2], HEAD_L2_DEFAULT)
+        observed[:40, 1] = 0.0
+        head = MLPHead()
+        module = head.build(16, 2)
+        train, select = (x[:300], y[:300], observed[:300]), (x[300:], y[300:], observed[300:])
+        stats = head.fit(module, train, select, seed=3)
+        self.assertFalse(module.training)
+        with torch.no_grad():
+            kept = float(masked_bce(module(select[0]), select[1], select[2]))
+        self.assertAlmostEqual(kept, stats["head_selection_bce"], places=5)
+        self.assertLessEqual(stats["head_epochs_run"] - stats["head_best_epoch"], MLP_PATIENCE)
+        self.assertGreater(float(((module(select[0])[:, 0] > 0).float() == select[1][:, 0]).float().mean()), 0.8)
+        # Deterministic for a seed; the fixed schedule without a selection fold.
+        torch.manual_seed(0)
+        a, b = head.build(16, 2), head.build(16, 2)
+        b.load_state_dict(a.state_dict())
+        self.assertEqual(head.fit(a, train, select, seed=3), head.fit(b, train, select, seed=3))
+        self.assertNotIn("head_selection_bce", head.fit(head.build(16, 2), train, None, seed=3))
 
     def test_rejects_other_backbones_before_loading(self) -> None:
         """Only frozen qwen/qwen3.5-2b (and test/* dev models) are trained; the error comes before any model load."""
@@ -577,11 +595,11 @@ class TruncatedBackboneTests(TorchCase):
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual((config["layer"], config["pooling"], config["hidden_size"]), (2, "last_token", 64))
         self.assertEqual(config["adapter"], {"kind": "frozen_head"})
-        self.assertEqual(config["head"], {"kind": "linear"})
-        self.assertEqual((out.manifest["layer"], out.manifest["head"]), (2, {"kind": "linear"}))
+        self.assertEqual(config["head"]["type"], "mlp")
+        self.assertEqual((out.manifest["layer"], out.manifest["head"]), (2, config["head"]))
         self.assertEqual(config["max_seq_len"], 2048)  # ROUTER_MAX_SEQ_LEN capped at the tiny model's context
         self.assertEqual(config["template_revision"], "qwen3.5@1")
-        self.assertEqual(tuple(load_file(str(out.artifact_dir / "router_head.safetensors"))["weight"].shape), (2, 64))
+        self.assertEqual(tuple(load_file(str(out.artifact_dir / "router_head.safetensors"))["fc1.weight"].shape), (256, 64))
         self.assertFalse(any("flash-linear-attention" in w for w in out.eval_report["warnings"]))
 
     def test_missing_linear_attention_kernels_are_detected_on_gpu_only(self) -> None:
