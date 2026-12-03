@@ -424,7 +424,7 @@ export interface Dataset {
   version: number;
   /** The latest readable version. A new version is pending until the dataset's fold job merges it (seconds for a small dataset, a few minutes for a large or constantly syncing one); reads, runs and evals use ready versions. */
   readyVersion: number;
-  /** Records in the current version after merging: score updates fold into their records, and a full source sync restarts the count. Exact once the version is ready (for a dataset over 4M records, once its delta folds into the base); until then an upper bound. */
+  /** Records in the current version after merging: score updates fold into their records, and a full source sync restarts the count. Exact once the version is ready for a dataset without a base; for a dataset with one, exact at each major fold and otherwise an upper bound (a record re-sent since then counts twice). */
   recordCount: number;
   /** Free-form metadata you set at creation. */
   metadata: Record<string, unknown>;

@@ -51,31 +51,60 @@ export const convertLegacyParts = async (
       );
       continue;
     }
-    const lines = (await gunzip(compressed))
-      .toString("utf8")
-      .split("\n")
-      .filter((line) => line.length > 0);
-    const records = lines.map((line, i) => {
-      const record = JSON.parse(line) as DatasetRecord;
-      if (record.id) return record;
-      const digest = createHash("sha256")
-        .update(`${old.key}:${i}`)
-        .digest("hex");
-      return { ...record, id: `rec_${digest.slice(0, 16)}` };
-    });
-    const part = await writeRecordsPart(
-      storage,
-      (sha) => datasetPartKey(old.workspace_id, old.dataset_id, sha),
-      records,
-    );
-    await store.datasets.convertPart(old.key, part);
+    try {
+      const lines = (await gunzip(compressed))
+        .toString("utf8")
+        .split("\n")
+        .filter((line) => line.length > 0);
+      const records: DatasetRecord[] = [];
+      let malformed = 0;
+      for (const [i, line] of lines.entries()) {
+        let record: DatasetRecord;
+        try {
+          record = JSON.parse(line) as DatasetRecord;
+        } catch {
+          // One bad line loses that record, not the part (or every part after it).
+          malformed += 1;
+          continue;
+        }
+        if (record.id) {
+          records.push(record);
+          continue;
+        }
+        const digest = createHash("sha256")
+          .update(`${old.key}:${i}`)
+          .digest("hex");
+        records.push({ ...record, id: `rec_${digest.slice(0, 16)}` });
+      }
+      if (malformed > 0) {
+        log("warn", "legacy dataset part had malformed lines; skipped them", {
+          dataset_id: old.dataset_id,
+          key: old.key,
+          malformed,
+        });
+      }
+      const part = await writeRecordsPart(
+        storage,
+        (sha) => datasetPartKey(old.workspace_id, old.dataset_id, sha),
+        records,
+      );
+      await store.datasets.convertPart(old.key, part);
+      log("info", "converted a legacy dataset part to Parquet", {
+        dataset_id: old.dataset_id,
+        rows: part.rows,
+      });
+    } catch (error) {
+      // A part that can't convert (corrupt gzip) waits for a later tick; the rest convert.
+      log("error", "legacy dataset part failed to convert", {
+        dataset_id: old.dataset_id,
+        key: old.key,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
     if ((await store.unreferencedKeys([old.key])).includes(old.key)) {
       await storage.delete(old.key).catch(() => undefined);
     }
-    log("info", "converted a legacy dataset part to Parquet", {
-      dataset_id: old.dataset_id,
-      rows: part.rows,
-    });
   }
 
   return legacy.length;

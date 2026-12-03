@@ -129,8 +129,9 @@ def _hash_filter(bits: int, bucket: int) -> str:
     return f"id_hash >= {lo}::UBIGINT{upper}"
 
 
-def _delta_rows(plan: Plan, bucket: int) -> str:
-    where = _hash_filter(plan.bits, bucket)
+def _delta_rows(plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> str:
+    """The delta rows of ``bucket``, or of the narrower hash range ``scope`` (bits, bucket)."""
+    where = _hash_filter(*scope) if scope else _hash_filter(plan.bits, bucket)
     parts = [
         f"SELECT id, id_hash, kind, {', '.join(_CONTENT)}, scores, {rank} AS rank, seq, file_row_number AS frow "
         f"FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
@@ -139,7 +140,7 @@ def _delta_rows(plan: Plan, bucket: int) -> str:
     return " UNION ALL ".join(parts)
 
 
-def _merge_delta_sql(plan: Plan, bucket: int) -> str:
+def _merge_delta_sql(plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> str:
     """The bucket's delta merged by id: content (with its position), folded facts."""
     order = "rank * 1099511627776 + seq"  # rank * 2^40 + seq: ingestion order
     content = ", ".join(f"{c} := {c}" for c in _CONTENT)
@@ -149,14 +150,14 @@ def _merge_delta_sql(plan: Plan, bucket: int) -> str:
       max({order}) AS last_ord,
       list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
       arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
-    FROM ({_delta_rows(plan, bucket)}) GROUP BY id
+    FROM ({_delta_rows(plan, bucket, scope)}) GROUP BY id
     """
 
 
-def _base_rows(files: Sequence[str]) -> str:
+def _base_rows(files: Sequence[str], where: str = "true") -> str:
     cols = ", ".join(MERGED_COLUMNS)
     return " UNION ALL ".join(
-        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM read_parquet({_lit(uri)}, file_row_number = true)"
+        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
         for i, uri in enumerate(files)
     )
 
@@ -182,45 +183,46 @@ def merged_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, w
               {_merged_scores('b.scores', 'd.d_scores')} AS scores, b.metadata, b.score_filter,
               coalesce(d.d_expected, b.expected_output) AS expected_output, b.payload,
               0 AS phase, b.ford AS k1, b.frow AS k2
-            FROM ({_base_rows(files)}) b LEFT JOIN grad_delta d ON d.id = b.id
-            WHERE b.kind = 'record' AND d.c IS NULL"""
+            FROM ({_base_rows(files)}) b
+              LEFT JOIN (SELECT id, c IS NOT NULL AS has_c, d_scores, d_expected FROM grad_delta) d ON d.id = b.id
+            WHERE b.kind = 'record' AND d.has_c IS NOT TRUE"""
         else:
             base_merged = f"""
             SELECT {cols}, 0 AS phase, ford AS k1, frow AS k2
             FROM ({_base_rows(files)}) WHERE kind = 'record'"""
         branches.append(f"SELECT * FROM ({base_merged}) WHERE {pred} AND {PASSES}")
     if has_delta:
-        if files:
-            prior = f"""LEFT JOIN (SELECT id, scores AS b_scores, expected_output AS b_expected
-              FROM ({_base_rows(files)}) WHERE id IN (SELECT id FROM grad_delta WHERE c IS NOT NULL)) b ON b.id = d.id"""
-            earlier_scores, earlier_expected = "b.b_scores", "CASE WHEN b.b_expected = 'null' THEN NULL ELSE b.b_expected END"
-        else:
-            prior, earlier_scores, earlier_expected = "", "NULL", "NULL"
+        # A delta record is read as the delta has it: no base lookup. Score names only the base
+        # has are hidden until the next major fold restores the exact merge (docs: "Provisional
+        # reads").
         delta_merged = f"""
         SELECT d.id, d.id_hash, struct_extract(d.c, 'ts') AS ts,
           struct_extract(d.c, 'session_id') AS session_id, struct_extract(d.c, 'source') AS source,
-          struct_extract(d.c, 'tags') AS tags, {_merged_scores(earlier_scores, 'd.d_scores')} AS scores,
+          struct_extract(d.c, 'tags') AS tags, d.d_scores AS scores,
           struct_extract(d.c, 'metadata') AS metadata, struct_extract(d.c, 'score_filter') AS score_filter,
-          coalesce(d.d_expected, {earlier_expected}, struct_extract(d.c, 'expected_output')) AS expected_output,
+          coalesce(d.d_expected, struct_extract(d.c, 'expected_output')) AS expected_output,
           struct_extract(d.c, 'payload') AS payload, 1 AS phase,
           struct_extract(d.c, 'rank') AS k1, struct_extract(d.c, 'frow') AS k2
-        FROM grad_delta d {prior} WHERE d.c IS NOT NULL"""
+        FROM grad_delta d WHERE d.c IS NOT NULL"""
         branches.append(f"SELECT * FROM ({delta_merged}) WHERE {pred} AND {PASSES}")
     if not branches:
         return f"SELECT {cols}, 0 AS phase, 0 AS k1, 0 AS k2 FROM ({_EMPTY})"
     return " UNION ALL ".join(branches) + " ORDER BY phase, k1, k2"
 
 
-def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> str:
+def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> str:
     """SQL for bucket ``bucket``'s full merged state, as a compaction stores it: one row per id,
     ``kind = 'update'`` for pending ids, records failing their score filter kept (a later score
-    may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_sql``."""
+    may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_sql``. ``scope``
+    (bits, bucket), a part of ``bucket``'s hash range, limits every row read to that range: a
+    split merges each new bucket from its own rows, not the whole parent 64 times."""
     files = plan.base[bucket] if bucket < len(plan.base) else []
     cols = ", ".join(MERGED_COLUMNS)
+    where = _hash_filter(*scope) if scope else "true"
     if not plan.deltas:
-        return f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files) if files else _EMPTY})"
-    con.execute(f"CREATE OR REPLACE TEMP TABLE grad_delta AS {_merge_delta_sql(plan, bucket)}")
-    base = f"SELECT {cols}, kind FROM ({_base_rows(files) if files else _EMPTY})"
+        return f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files, where) if files else _EMPTY})"
+    con.execute(f"CREATE OR REPLACE TEMP TABLE grad_delta AS {_merge_delta_sql(plan, bucket, scope)}")
+    base = f"SELECT {cols}, kind FROM ({_base_rows(files, where) if files else _EMPTY})"
     picked = ", ".join(
         f"CASE WHEN d.c IS NOT NULL THEN struct_extract(d.c, '{c}') ELSE b.{c} END AS {c}"
         for c in _CONTENT
@@ -294,10 +296,10 @@ def write_base(
     written: dict[int, list[dict[str, Any]]] = {}
     for bucket in buckets if buckets is not None else range(1 << bits):
         parent = bucket >> (bits - plan.bits)
-        state = state_bucket_sql(con, plan, parent)
+        state = state_bucket_sql(con, plan, parent, scope=(bits, bucket))
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY ts NULLS FIRST, id_hash) - 1 AS pos"
-            f" FROM ({state}) WHERE {_hash_filter(bits, bucket)}"
+            f" FROM ({state})"
         )
         total = int(con.execute("SELECT count(*) FROM grad_state").fetchone()[0])  # type: ignore[index]
         files: list[dict[str, Any]] = []

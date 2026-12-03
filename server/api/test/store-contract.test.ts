@@ -224,7 +224,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
       expect(same.id).toBe(created?.id);
 
       const v0 = await store.datasets.getVersion(created!.id, 0);
-      expect(v0).toMatchObject({ version: 0, parts: [], record_count: 0 });
+      expect(v0).toMatchObject({ version: 0, record_count: 0 });
       expect(await store.datasets.getVersion(created!.id, 1)).toBeNull();
       expect(await store.datasets.getVersion(created!.id, -1)).toBeNull();
       expect(await store.datasets.getVersion("ds_missing", 0)).toBeNull();
@@ -266,7 +266,9 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         idempotency: { key: "push-1", hash: "h1" },
       });
       const v2 = await store.datasets.getVersion(ds.id, 2);
-      expect(v2?.parts.map((p) => p.key)).toEqual(["p1", "p2", "p3"]);
+      expect(
+        (await store.datasets.partsOf(ds.id, 2)).map((p) => p.key),
+      ).toEqual(["p1", "p2", "p3"]);
       expect(v2?.record_count).toBe(6);
       expect(second.metadata).toEqual({ a: 1, b: 2 });
       expect(await store.datasets.findIdempotentPush(ds.id, "push-1")).toEqual({
@@ -274,9 +276,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         request_hash: "h1",
       });
       expect(await store.datasets.findIdempotentPush(ds.id, "nope")).toBeNull();
-      expect((await store.datasets.getVersion(ds.id, 1))?.parts).toEqual([
-        part("p1", 3),
-      ]);
+      expect(await store.datasets.partsOf(ds.id, 1)).toEqual([part("p1", 3)]);
       await expect(
         store.datasets.appendVersion({ datasetId: "ds_missing", parts: [] }),
       ).rejects.toThrow();
@@ -303,14 +303,11 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
       );
       const latest = await store.datasets.get("ws_a", "ds");
       expect(latest).toMatchObject({ version: 10, record_count: 10 });
-      const v10 = await store.datasets.getVersion(ds.id, 10);
-      expect(new Set(v10?.parts.map((p) => p.key))).toEqual(
-        new Set(Array.from({ length: 10 }, (_, i) => `c${i}`)),
-      );
+      expect(
+        new Set((await store.datasets.partsOf(ds.id, 10)).map((p) => p.key)),
+      ).toEqual(new Set(Array.from({ length: 10 }, (_, i) => `c${i}`)));
       for (let v = 1; v <= 10; v += 1) {
-        expect((await store.datasets.getVersion(ds.id, v))?.parts).toHaveLength(
-          v,
-        );
+        expect(await store.datasets.partsOf(ds.id, v)).toHaveLength(v);
       }
     });
 
@@ -783,7 +780,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         count: 3,
       });
       // Staged parts are invisible until committed.
-      expect((await store.datasets.getVersion(ds.id, 0))?.parts).toEqual([]);
+      expect(await store.datasets.partsOf(ds.id, 0)).toEqual([]);
 
       const { dataset, orphanKeys } = await store.datasets.commitStaged({
         datasetId: ds.id,
@@ -793,7 +790,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
       expect(dataset).toMatchObject({ version: 1, record_count: 3 });
       expect(orphanKeys).toEqual(["a1-0"]);
       expect(
-        (await store.datasets.getVersion(ds.id, 1))?.parts.map((p) => p.key),
+        (await store.datasets.partsOf(ds.id, 1)).map((p) => p.key),
       ).toEqual(["a2-0", "a2-1"]);
       expect(await store.datasets.discardStaged(imp.id)).toEqual([]);
       expect(await stage(3, 0, part("a3-0", 1))).toBe(true);
