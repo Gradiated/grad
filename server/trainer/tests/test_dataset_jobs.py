@@ -210,6 +210,34 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self._read(), expected())
         self.assertEqual(out["records"], len(expected()))
 
+    def test_a_major_fold_holds_one_bucket_on_disk_at_a_time(self) -> None:
+        records = [{"id": f"r{i}", "prompt": "p" * 50} for i in range(400)]
+        self._fold([self._part(records)], "major", 2)
+        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"s": 1.0}} for r in records[::7]]
+        work = self.dir / f"job-{self.n}"  # the next _fold's workdir
+        seen: list[tuple[str, int, int]] = []
+        download, upload = self._download, self._upload
+
+        def held() -> tuple[int, int]:
+            inputs = [d for d in (work / "inputs").glob("base-*")] if (work / "inputs").exists() else []
+            outputs = {p.name.split("-")[1] for p in (work / "outputs").glob("base-*")} if (work / "outputs").exists() else set()
+            return len(inputs), len(outputs)
+
+        def watched_download(url: str, dest: Path) -> None:
+            seen.append(("download", *held()))
+            download(url, dest)
+
+        def watched_upload(path: Path, sha: str, size: int) -> str:
+            seen.append(("upload", *held()))
+            return upload(path, sha, size)
+
+        self._download, self._upload = watched_download, watched_upload  # type: ignore[method-assign]
+        out = self._fold([self._part(late)], "major", 2)
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertTrue(any(kind == "download" for kind, _, _ in seen))
+        # Never two buckets' base inputs, nor two buckets' outputs, on disk at once.
+        self.assertTrue(all(inputs <= 1 and outputs <= 1 for _, inputs, outputs in seen), seen)
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
@@ -390,6 +418,21 @@ class RemoteReadTest(FilterExportTest):
         got, sept_bytes = run({"created_after": "2025-09-01"})
         self.assertEqual(sorted(r["id"] for r in got), sorted(i for i, r in merged.items() if r["timestamp"] >= "2025-09"))
         self.assertLess(sept_bytes, all_bytes * 0.8, "base files outside the range send only their footers")
+
+    def test_a_local_disk_error_is_not_a_remote_failure(self) -> None:
+        self.assertTrue(dataset_jobs._remote_failure(duckdb.HTTPException("HTTP 403")))
+        self.assertTrue(dataset_jobs._remote_failure(duckdb.IOException("IO Error: Could not read https://s3.test/a")))
+        self.assertFalse(dataset_jobs._remote_failure(duckdb.IOException("IO Error: No space left on device: /tmp/duckdb")))
+        plan, _ = self._version()
+        calls = {"n": 0}
+
+        def full(*_a: Any, **_k: Any) -> Any:
+            calls["n"] += 1
+            raise duckdb.IOException("Could not write file \"/work/duckdb-tmp/x\": No space left on device")
+
+        with mock.patch.object(dataset_sql, "iter_merged", full), self.assertRaises(duckdb.IOException):
+            dataset_jobs.run_export({"plan": plan, "format": "jsonl"}, self.dir / "full", download=self._download, upload=self._upload)
+        self.assertEqual(calls["n"], 1, "no retry from downloads")
 
     def test_a_failed_remote_read_falls_back_to_downloads(self) -> None:
         plan, merged = self._version()

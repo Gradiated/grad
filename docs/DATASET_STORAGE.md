@@ -162,6 +162,18 @@ releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_W
 small batches, and a large batch returns its version as pending. A push whose fold is deferred
 (throttled or backing off) returns at once, and a GET never queues a fold.
 
+**Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
+major fold takes the base one input bucket at a time: download it, write the new bucket files,
+upload each as it's written, and delete both. A worker's disk holds the delta plus one bucket's
+input and output, never the whole base.
+
+**Freshness limit.** One fold runs per dataset at a time, so versions committed during a major
+fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
+buckets of about 15.6M rows. At the measured ~30k rows/s per worker (a 2M-row major fold in
+66 s), that is about 9 minutes per bucket and 9–10 hours for all 64 (inferred), every ~20 hours
+at 1M events/hour. Reads stay available throughout, at the last ready version. Fanning a major
+fold out by bucket across workers (future work) would cut this to about one bucket's time.
+
 **Bounded memory.** DuckDB 1.5 spills joins, plain aggregates and narrow sorts, but not an
 aggregate whose state holds payloads (`arg_max` of the content struct) or a sort or window of
 payload-wide rows: measured, a minor fold needed about 15 KB of RAM per delta row, and a 2 GB / 4

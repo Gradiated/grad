@@ -8,7 +8,7 @@ is scanned with filters pushed into it and joined with the delta:
 - base rows whose id has no newer content in the delta keep their content and take the delta's
   later scores / expected output;
 - delta content rows are read as the delta has them (readers never look up base rows; a major
-  fold's state, ``state_bucket_sql``, merges both exactly).
+  fold's state, ``state_bucket_branches``, merges both exactly).
 
 The merge rule (``server/api/src/segments/merge.ts``): per-field last write wins in ingestion
 order: the latest ``record`` row's content, per-name latest scores, the latest non-null
@@ -252,14 +252,6 @@ def _merged_scores(earlier: str, later: str) -> str:
     return f"CASE WHEN {earlier} IS NULL THEN {later} WHEN {later} IS NULL THEN {earlier} ELSE map_concat({earlier}, {later}) END"
 
 
-def merged_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, where: str | None = None, *, ordered: bool = True) -> str:
-    """SQL for bucket ``bucket``'s merged, visible rows matching ``where`` (SQL over the merged
-    columns), in merged order unless ``ordered`` is false. Registers the bucket's merged delta as
-    temp table ``grad_delta``. Big reads use ``merged_bucket_branches`` one at a time instead."""
-    union = " UNION ALL ".join(merged_bucket_branches(con, plan, bucket, where))
-    return union + " ORDER BY phase, k1, k2" if ordered else union
-
-
 def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, where: str | None = None) -> list[str]:
     """SQL for bucket ``bucket``'s merged, visible rows matching ``where`` (SQL over the merged
     columns), in merged order. Registers the bucket's merged delta as temp table ``grad_delta``."""
@@ -303,15 +295,10 @@ def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: i
     return branches
 
 
-def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> str:
-    """``state_bucket_branches`` as one query."""
-    return " UNION ALL ".join(state_bucket_branches(con, plan, bucket, scope))
-
-
 def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> list[str]:
     """SQL for bucket ``bucket``'s full merged state, as a compaction stores it: one row per id,
     ``kind = 'update'`` for pending ids, records failing their score filter kept (a later score
-    may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_sql``.
+    may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_branches``.
 
     Base rows join only narrow delta facts, and delta rows only the narrow base facts of their
     ids: no join holds payloads on both sides. ``scope`` (bits, bucket), a part of ``bucket``'s

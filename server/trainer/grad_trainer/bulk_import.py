@@ -9,8 +9,9 @@ a ``PartWriter``). The parent uploads the parts in file order with contiguous se
 ``processes + 1`` chunks are in flight, so memory stays bounded.
 
 A record without an id is named from the chunk's index (``<job>:<attempt>:<chunk>:<row>``),
-so a retried attempt still writes the same bytes. Each part holds one chunk, so the parts
-differ from the per-row path's, but they hold the same records.
+so its id doesn't depend on how the pool schedules chunks (a new attempt names it anew, as the
+per-row path does). Each part holds one chunk, so the parts differ from the per-row path's, but
+they hold the same records.
 """
 
 from __future__ import annotations

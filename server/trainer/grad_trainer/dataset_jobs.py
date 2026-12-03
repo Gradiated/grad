@@ -74,10 +74,6 @@ def _fetch(refs: list[dict[str, Any]], into: Path, download: Download) -> list[d
     return out
 
 
-def _hash_filter(bits: int, bucket: int) -> str:
-    return dataset_sql._hash_filter(bits, bucket)
-
-
 def run_fold(
     spec: dict[str, Any],
     workdir: Path,
@@ -93,76 +89,30 @@ def run_fold(
     outputs = workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    base = _fetch(list(spec.get("base") or []), inputs, download)
+    # The delta and parts (bounded by the delta cap) come first; a major fold then takes the
+    # base one input bucket at a time: download, write, upload, delete. Disk holds the delta
+    # plus one bucket's input and output, never the whole base.
+    base_refs = list(spec.get("base") or [])
     delta = _fetch(list(spec.get("delta") or []), inputs, download)
     parts = _fetch(list(spec.get("parts") or []), inputs, download)
     bits_in = int(spec.get("input_bucket_bits") or 0)
     bits = int(spec.get("bucket_bits") or 0)
     mode = str(spec["mode"])
     max_rows = int(spec.get("max_file_rows") or 4_000_000)
-    rows_in = sum(int(r.get("rows") or 0) for r in [*base, *delta, *parts])
+    rows_in = sum(int(r.get("rows") or 0) for r in [*base_refs, *delta, *parts])
 
     # Ingestion order: the delta (already merged) first, then the parts in order.
     changes = [d["path"] for d in delta] + [p["path"] for p in parts]
-    base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
-    for f in base:
-        base_by_bucket[int(f["bucket"])].append(f["path"])
+    listed: list[dict[str, Any]] = []
 
-    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
-    files: list[dict[str, Any]] = []
-    rewritten: list[int] = []
-    try:
-        if mode == "minor":
-            plan = dataset_sql.Plan(bits=bits, base=[[] for _ in range(1 << bits)], deltas=changes)
-            delta_rows = 0
-            for bucket in range(1 << bits):
-                if should_stop():
-                    raise InterruptedError("stopped")
-                written = dataset_sql.write_delta(con, plan, bucket, outputs / f"delta-{bucket}.parquet")
-                if written:
-                    files.append(written)
-                    delta_rows += written["rows"]
-            # A minor fold never reads the base, so its count is an upper bound (exact without
-            # a base), exact again at the next major fold: the base's visible records, the
-            # delta's, and as many base rows (hidden by a score filter, or pending) as the
-            # delta has rows that could admit them.
-            visible = sum(int(f["records"]) for f in files)
-            base_records = int(spec.get("base_records") or 0)
-            hidden = max(0, int(spec.get("base_rows") or 0) - base_records)
-            records = base_records + visible + min(delta_rows - visible, hidden)
-            kind = "delta"
-        else:
-            plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)
-            touched = _touched(con, changes, bits) if bits == bits_in and base else set(range(1 << bits))
-            records = 0
-            for bucket in sorted(touched):
-                if should_stop():
-                    raise InterruptedError("stopped")
-                for f in dataset_sql.write_base(
-                    con,
-                    plan,
-                    bits,
-                    lambda b, o: outputs / f"base-{b}-{o}.parquet",
-                    buckets=[bucket],
-                    max_rows=max_rows,
-                ).get(bucket, []):
-                    files.append({**f, "bucket": bucket})
-                rewritten.append(bucket)
-            records = sum(f["records"] for f in files) + _kept_records(spec, touched)
-            delta_rows = 0
-            kind = "base"
-    finally:
-        con.close()
-
-    listed = []
-    for f in files:
+    def ship(f: dict[str, Any], bucket: int) -> None:
         path = Path(f["path"])
         sha = _sha256(path)
         upload_id = upload(path, sha, path.stat().st_size)
         listed.append(
             {
                 "upload_id": upload_id,
-                "bucket": int(f["bucket"]),
+                "bucket": bucket,
                 "ordinal": int(f.get("ordinal", 0)),
                 "rows": int(f["rows"]),
                 "records": int(f["records"]),
@@ -171,6 +121,66 @@ def run_fold(
             }
         )
         path.unlink(missing_ok=True)
+
+    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+    rewritten: list[int] = []
+    try:
+        if mode == "minor":
+            plan = dataset_sql.Plan(bits=bits, base=[[] for _ in range(1 << bits)], deltas=changes)
+            delta_rows = 0
+            visible = 0
+            for bucket in range(1 << bits):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                written = dataset_sql.write_delta(con, plan, bucket, outputs / f"delta-{bucket}.parquet")
+                if written:
+                    delta_rows += written["rows"]
+                    visible += written["records"]
+                    ship(written, bucket)
+            # A minor fold never reads the base, so its count is an upper bound (exact without
+            # a base), exact again at the next major fold: the base's visible records, the
+            # delta's, and as many base rows (hidden by a score filter, or pending) as the
+            # delta has rows that could admit them.
+            base_records = int(spec.get("base_records") or 0)
+            hidden = max(0, int(spec.get("base_rows") or 0) - base_records)
+            records = base_records + visible + min(delta_rows - visible, hidden)
+            kind = "delta"
+        else:
+            touched = _touched(con, changes, bits) if bits == bits_in and base_refs else set(range(1 << bits))
+            records = 0
+            by_parent: dict[int, list[int]] = {}
+            for bucket in sorted(touched):
+                by_parent.setdefault(bucket >> (bits - bits_in), []).append(bucket)
+            for parent, children in sorted(by_parent.items()):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                held = inputs / f"base-{parent}"
+                held.mkdir(parents=True, exist_ok=True)
+                local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
+                base_by_bucket[parent] = [f["path"] for f in local]
+                plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)
+                for bucket in children:
+                    if should_stop():
+                        raise InterruptedError("stopped")
+                    for f in dataset_sql.write_base(
+                        con,
+                        plan,
+                        bits,
+                        lambda b, o: outputs / f"base-{b}-{o}.parquet",
+                        buckets=[bucket],
+                        max_rows=max_rows,
+                    ).get(bucket, []):
+                        records += int(f["records"])
+                        ship(f, bucket)
+                    rewritten.append(bucket)
+                shutil.rmtree(held, ignore_errors=True)
+            records += _kept_records(spec, touched)
+            delta_rows = 0
+            kind = "base"
+    finally:
+        con.close()
+
     shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(
         payload={
@@ -493,11 +503,23 @@ _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
 _EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})
 
 
+def _remote_failure(exc: BaseException) -> bool:
+    """Whether a DuckDB error came from reading over HTTP(S), not from the local disk."""
+    if isinstance(exc, duckdb.HTTPException):
+        return True
+    text = str(exc).lower()
+    return ("http://" in text or "https://" in text or "http " in text) and "no space left" not in text
+
+
 def _remote_then_download(once: Callable[..., FoldResult]) -> Callable[..., FoldResult]:
     def run(spec: dict[str, Any], workdir: Path, **kwargs: Any) -> FoldResult:
         try:
             return once(spec, workdir, **kwargs, remote=True)
         except (duckdb.HTTPException, duckdb.IOException) as exc:
+            # A local disk error (a full spill directory) is not a remote read failing:
+            # downloading would need more disk, not less.
+            if not _remote_failure(exc):
+                raise
             # A URL that expired or a connection that broke mid-scan: start over from downloads
             # (parts already uploaded become orphans the sweep removes).
             log.warning("dataset job: a remote read failed (%s); retrying from downloaded files", exc)
