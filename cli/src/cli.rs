@@ -345,6 +345,7 @@ Examples:
   grad ui --no-open               # print the URL
   grad runs view support-sft      # one run (also datasets, evals, artifacts
                                   # and checkpoints: `grad <resource> view`)
+  grad artifacts view latest      # the newest of any of them
 
 On Gradiated Cloud this opens the console, signed in by your browser's console
 session. On a local or self-hosted server it opens grad's own web UI, signed in
@@ -489,13 +490,16 @@ pub enum DatasetsCmd {
     #[command(after_help = "\
 Examples:
   grad datasets view support-prod
+  grad datasets view latest                  # the newest dataset
   grad dataset view support-prod --no-open   # print the URL
+
+`latest` opens the newest dataset, unless a dataset is actually named `latest`.
 
 On Gradiated Cloud this opens the console page the server links to (its
 `console_url`), signed in by your browser's console session. On a local or
 self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
-        /// Dataset name
+        /// Dataset name, or `latest` for the newest
         name: String,
         #[command(flatten)]
         open: OpenArgs,
@@ -1002,14 +1006,17 @@ Examples:
     #[command(after_help = "\
 Examples:
   grad runs view support-sft
+  grad runs view latest                 # the newest run or interactive trainer
   grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs view run_01J9X --no-open    # print the URL
+
+`latest` is the newest that `grad runs list` shows; a run named `latest` opens by its id.
 
 On Gradiated Cloud this opens the console page the server links to (its
 `console_url`), signed in by your browser's console session. On a local or
 self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
-        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name (a shared name opens the newest)
+        /// Run (`run_...`) or interactive trainer (`trn_...`) id or name (a shared name opens the newest), or `latest` for the newest
         run: String,
         #[command(flatten)]
         open: OpenArgs,
@@ -1128,12 +1135,17 @@ pub enum CheckpointsCmd {
     #[command(after_help = "\
 Examples:
   grad checkpoints view ckpt_3f9c0a1b2c3d4e5f60718293
+  grad checkpoints view support-sft@latest   # that run's newest checkpoint
+  grad checkpoints view latest               # the newest run's newest checkpoint
+
+`latest` looks at the newest managed run only; it fails if that run has no
+checkpoints yet.
 
 On Gradiated Cloud this opens the console page the server links to (its
 `console_url`), signed in by your browser's console session. On a local or
 self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
-        /// Checkpoint id
+        /// Checkpoint id, RUN@latest (a run id or name), or `latest`
         checkpoint: String,
         #[command(flatten)]
         open: OpenArgs,
@@ -1446,13 +1458,16 @@ pub enum EvalsCmd {
     #[command(after_help = "\
 Examples:
   grad evals view sql-baseline
+  grad evals view latest                # the newest eval
   grad eval view eval_01J9X --no-open   # print the URL
+
+`latest` is the newest eval; an eval named `latest` opens by its id.
 
 On Gradiated Cloud this opens the console page the server links to (its
 `console_url`), signed in by your browser's console session. On a local or
 self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
-        /// Eval id or name (the newest eval with that name)
+        /// Eval id or name (the newest eval with that name), or `latest` for the newest
         id: String,
         #[command(flatten)]
         open: OpenArgs,
@@ -1540,7 +1555,7 @@ pub enum LegacyEvalCmd {
     },
     /// Open this eval in the web UI
     View {
-        /// Eval id or name (the newest eval with that name)
+        /// Eval id or name (the newest eval with that name), or `latest` for the newest
         id: String,
         #[command(flatten)]
         open: OpenArgs,
@@ -1660,14 +1675,17 @@ pub enum ArtifactsCmd {
     /// Open this artifact in the web UI
     #[command(after_help = "\
 Examples:
-  grad artifacts view support-sft@latest
+  grad artifacts view support-sft@latest      # that name's newest version
+  grad artifacts view latest                  # the newest artifact
   grad artifact view support-sft@3 --no-open   # print the URL
+
+An artifact named `latest` opens as `latest@VERSION` or `latest@latest`.
 
 On Gradiated Cloud this opens the console page the server links to (its
 `console_url`), signed in by your browser's console session. On a local or
 self-hosted server it opens grad's own web UI, signed in with this profile's key.")]
     View {
-        /// Artifact reference (id, NAME@VERSION or NAME@latest)
+        /// Artifact reference (id, NAME@VERSION or NAME@latest), or `latest` for the newest
         reference: String,
         #[command(flatten)]
         open: OpenArgs,
