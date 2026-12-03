@@ -3,6 +3,7 @@
 pub mod artifacts;
 pub mod auth;
 pub mod data;
+pub mod deploy;
 pub mod doctor;
 pub mod envs;
 pub mod envs_scaffold;

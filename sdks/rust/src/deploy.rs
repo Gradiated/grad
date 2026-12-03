@@ -1,0 +1,153 @@
+//! Gradiated Cloud deployments: publish a grad artifact as a version of a served model, and
+//! promote a version to production. These are the routes the console's Deploy uses; they exist
+//! on Gradiated Cloud only (a self-hosted server has no serving). `grad deploy` drives them.
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
+use crate::transport::Req;
+use crate::util::encode_segment as seg;
+use crate::Client;
+
+/// `GET /api/v1/credentials/current`: the workspace and organization a Cloud credential acts in.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudCredential {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub organization_name: String,
+    /// Prefixes the organization's model names: `<slug>/<model>` serves its production version,
+    /// `<slug>/<model>/<version>` one version.
+    pub organization_slug: String,
+}
+
+/// The serving check a publish ran: `passed` (loaded and tested on serving capacity),
+/// `rejected` (the runtime refused it) or `pending` (no capacity could test it yet).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Qualification {
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A version of a model served on Gradiated Cloud.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelVersion {
+    pub id: String,
+    pub name: String,
+    /// The model (Cloud "task") the version belongs to.
+    pub task: String,
+    pub base_model_id: String,
+    /// `available` or `unavailable`.
+    pub status: String,
+    pub is_production: bool,
+    pub created_at: String,
+    /// What the version serves (format, source artifact, and for decision models the questions).
+    pub adapter: Value,
+    /// Set by a publish: the serving check it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<Qualification>,
+}
+
+/// A model served on Gradiated Cloud, with its production version.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServedModel {
+    pub id: String,
+    pub name: String,
+    pub base_model_id: Option<String>,
+    pub production_version_id: Option<String>,
+}
+
+/// A publish's version, and whether this call created it (`false`: the artifact was already
+/// published, and its version is returned, its serving check run again).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Published {
+    pub version: ModelVersion,
+    pub created: bool,
+}
+
+/// Gradiated Cloud deployments (see the module docs).
+#[derive(Clone, Copy)]
+pub struct Deployments<'a> {
+    pub(crate) c: &'a Client,
+}
+
+impl Deployments<'_> {
+    /// `GET /api/v1/credentials/current`.
+    pub async fn credential(&self) -> Result<CloudCredential> {
+        self.c
+            .t()
+            .json(Req::get("/api/v1/credentials/current"))
+            .await
+    }
+
+    /// `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions`: publish `artifact`
+    /// (`name@version` or `name@latest`) as a version of `model`, creating the model on first
+    /// publish. `version` names the version (default: the artifact's version). Publishing an
+    /// artifact again returns its existing version.
+    pub async fn publish(
+        &self,
+        workspace_id: &str,
+        model: &str,
+        artifact: &str,
+        version: Option<&str>,
+    ) -> Result<Published> {
+        let mut body = json!({ "artifact": artifact });
+        if let Some(name) = version {
+            body["name"] = json!(name);
+        }
+        let path = format!(
+            "/api/v1/workspaces/{}/tasks/{}/versions",
+            seg(workspace_id),
+            seg(model)
+        );
+        let resp = self
+            .c
+            .t()
+            .send(&Req::new(Method::POST, path).json(body))
+            .await?;
+        let created = resp.status().as_u16() == 201;
+        let url = resp.url().to_string();
+        let version = resp
+            .json::<ModelVersion>()
+            .await
+            .map_err(|e| Error::Decode {
+                method: "POST".into(),
+                url,
+                message: e.to_string(),
+            })?;
+        Ok(Published { version, created })
+    }
+
+    /// `PUT /api/v1/workspaces/{workspace}/tasks/{model}/production`: make `version` (its name
+    /// or id) the production version. 409: the serving runtime rejected it; 503: no serving
+    /// capacity could test it yet (try again).
+    pub async fn promote(
+        &self,
+        workspace_id: &str,
+        model: &str,
+        version: &str,
+    ) -> Result<ServedModel> {
+        let path = format!(
+            "/api/v1/workspaces/{}/tasks/{}/production",
+            seg(workspace_id),
+            seg(model)
+        );
+        self.c
+            .t()
+            .json(Req::new(Method::PUT, path).json(json!({ "version_id": version })))
+            .await
+    }
+}
+
+impl Client {
+    /// Gradiated Cloud deployments: publish artifacts as served model versions and promote them.
+    pub fn deployments(&self) -> Deployments<'_> {
+        Deployments { c: self }
+    }
+}
