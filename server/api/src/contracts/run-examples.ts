@@ -25,17 +25,20 @@ export const RouterExampleSchema = z
       description: "Calibrated predicted success probability per candidate.",
     }),
     pick: z.string().openapi({
-      description: "The candidate the router picks at the run's threshold or lambda.",
+      description:
+        "The candidate the router picks at the run's threshold or lambda.",
     }),
     oracle: z.string().nullable().openapi({
       description:
         "The cheapest candidate keeping the fallback's score (null unless every candidate was scored).",
     }),
     quality_kept: z.boolean().nullable().openapi({
-      description: "scores[pick] >= scores[fallback] (null when either is unscored).",
+      description:
+        "scores[pick] >= scores[fallback] (null when either is unscored).",
     }),
     cheaper: z.boolean().nullable().openapi({
-      description: "The pick costs less than the fallback (null without prices).",
+      description:
+        "The pick costs less than the fallback (null without prices).",
     }),
   })
   .openapi("RouterExample");
