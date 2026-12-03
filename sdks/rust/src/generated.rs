@@ -615,6 +615,7 @@ pub struct DatasetRecord {
     pub questions: Option<BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_output: Option<Value>,
+    /// Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scores: Option<BTreeMap<String, f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2285,10 +2286,17 @@ pub struct RecipeSpec {
     pub checkpoint_ttl_days: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beta: Option<f64>,
+    /// RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
+    /// RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_quality_drop: Option<f64>,
+    /// RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_range: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2318,7 +2326,7 @@ pub struct RecipeSpec {
     /// EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_prefix: Option<String>,
-    /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
+    /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_seq_len: Option<i64>,
     /// RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
@@ -2382,7 +2390,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "models", "max_quality_drop", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {

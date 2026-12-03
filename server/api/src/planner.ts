@@ -27,7 +27,7 @@ import {
   estimateDurationS,
   requiredGpuMemoryGb,
 } from "./gpu-profile.js";
-import { resolveRecipeParams } from "./recipe-params.js";
+import { resolveRecipeParams, withRouterCandidates } from "./recipe-params.js";
 import {
   assessRecipeUsability,
   GRPO_PROMPT_ONLY_VALIDATORS,
@@ -342,6 +342,7 @@ const routerGroups = (
       labelled ||
       routerObservations(record, {
         rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
+        scoreRange: recipe.score_range,
         candidates: recipe.models?.map((m) => m.trim()),
       }).models.length > 0;
     const prompt = promptMessages(record);
@@ -351,6 +352,26 @@ const routerGroups = (
   }
 
   return [...tokens.values()];
+};
+
+/**
+ * The one backbone the router recipe trains: frozen Qwen3.5-2B cut after layer
+ * ROUTER_LAYER, read at the last prompt token, with a trained head
+ * (recipes/router.py ROUTER_BASE_MODEL / ROUTER_LAYER / ROUTER_ADAPTER_KIND).
+ * Dev models (`test/*`) stay allowed for local trials.
+ */
+export const ROUTER_BASE_MODEL = "qwen/qwen3.5-2b";
+export const ROUTER_LAYER = 12;
+export const ROUTER_ADAPTER_KIND = "frozen_head";
+
+const routerBackbone = `frozen ${ROUTER_BASE_MODEL} cut after layer ${ROUTER_LAYER}, with a trained head (adapter '${ROUTER_ADAPTER_KIND}')`;
+
+const assertRouterModel = (model: TrainableModel): void => {
+  if (model.id === ROUTER_BASE_MODEL || model.id.startsWith("test/")) return;
+  throw invalid(
+    "recipe_not_supported_for_model",
+    `The router recipe trains ${routerBackbone} and no other base model; got '${model.id}'. Omit recipe.model.`,
+  );
 };
 
 /**
@@ -461,6 +482,7 @@ const resolveModel = (
         : `No default model is configured for recipe '${kind}'; pass recipe.model.`,
     );
   }
+  if (kind === "router") assertRouterModel(model);
 
   if (kind === "decision") assertDecisionModel(model);
 
@@ -484,6 +506,18 @@ const resolveAdapter = (
       );
     }
     adapter = { kind: "encoder_full" };
+  } else if (recipe.kind === "router") {
+    // Router runs are head-only: the model's adapter list (LoRA for its other recipes) doesn't apply.
+    if (
+      recipe.adapter !== undefined &&
+      recipe.adapter.kind !== ROUTER_ADAPTER_KIND
+    ) {
+      throw invalid(
+        "adapter_not_supported",
+        `The router recipe trains ${routerBackbone}; adapter '${recipe.adapter.kind}' is not supported. Omit recipe.adapter.`,
+      );
+    }
+    return { kind: ROUTER_ADAPTER_KIND };
   } else if (recipe.kind === "decision") {
     if (
       recipe.adapter !== undefined &&
@@ -828,10 +862,11 @@ const cadence = (
 
 /** Resolves every default for a run and estimates its cost. Throws ApiError(422). */
 export const planRun = (
-  request: PlanRunRequest,
+  sent: PlanRunRequest,
   records: readonly DatasetRecord[],
   context: PlanContext,
 ): PlanRunResponse => {
+  const request = withRouterCandidates(sent);
   const { recipe } = request;
   const warnings: string[] = [];
 
@@ -904,6 +939,7 @@ export const planRun = (
     recipe.kind === "distill" && recipe.rollout?.kind === "off_policy";
   const sampled = assessRecipeUsability(recipe.kind, records, {
     rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
+    scoreRange: recipe.score_range,
     labelled,
     candidates: recipe.models,
     validator: recipe.validator,
@@ -975,9 +1011,10 @@ export const planRun = (
   const maxSeqLen =
     recipe.kind === "decision" && typeof recipeParams.max_seq_len === "number"
       ? recipeParams.max_seq_len
-      : recipe.kind === "embedding" && recipe.max_seq_len !== undefined
+      : (recipe.kind === "embedding" || recipe.kind === "router") &&
+          typeof resolvedParams.params.max_seq_len === "number"
         ? Math.min(
-            recipe.max_seq_len,
+            resolvedParams.params.max_seq_len,
             model.max_context_tokens,
             TRAINER_MAX_SEQ_LEN,
           )
@@ -1037,7 +1074,26 @@ export const planRun = (
 
   const batchSize =
     recipe.batch_size ?? defaultBatchSize(recipe.kind, trainItems);
-  const { lr, lrSource } = resolveLr(recipe, model, batchSize);
+  const resolvedLr = resolveLr(recipe, model, batchSize);
+  const { lr } = resolvedLr;
+  // A router's head trains on cached states with its own schedule (recipes/router.py
+  // MLPHead): the run's lr, epochs and batch size don't apply, so say so.
+  const lrSource =
+    recipe.kind === "router"
+      ? "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)"
+      : resolvedLr.lrSource;
+  if (recipe.kind === "router") {
+    const ignored = [
+      ...(recipe.lr !== "auto" || recipe.lr_scale !== 1 ? ["lr"] : []),
+      ...(recipe.epochs !== 1 ? ["epochs"] : []),
+      ...(recipe.batch_size !== undefined ? ["batch_size"] : []),
+    ];
+    if (ignored.length > 0) {
+      warnings.push(
+        `The router recipe ignores ${ignored.map((f) => `recipe.${f}`).join(", ")}: it encodes each prompt once and trains its MLP head with its own schedule (AdamW at learning rates 3e-4 and 1e-3, batch 256, early-stopped on held-out prompts). Omit them.`,
+      );
+    }
+  }
 
   // As the trainer's loop: whole batches per epoch (contrastive embedding
   // drops tiny trailing remainder batches < 8 when there is >1 batch).
@@ -1046,10 +1102,12 @@ export const planRun = (
       ? effectiveEmbeddingTrainItems(trainItems, batchSize)
       : trainItems;
   const stepsPerEpoch = Math.max(1, Math.ceil(effectiveTrainItems / batchSize));
-  // A decision model's training is one step, the head fits (recipes/decision.py
-  // fixed_steps), whatever the epochs and batch size.
+  // Router and decision training is one step, the head fits (recipes/router.py and
+  // recipes/decision.py fixed_steps), whatever the epochs and batch size.
   const rawSteps =
-    recipe.kind === "decision" ? 1 : stepsPerEpoch * recipe.epochs;
+    recipe.kind === "router" || recipe.kind === "decision"
+      ? 1
+      : stepsPerEpoch * recipe.epochs;
   const estimatedSteps =
     recipe.kind === "grpo" && recipe.max_steps !== undefined
       ? Math.min(rawSteps, recipe.max_steps)
@@ -1057,6 +1115,7 @@ export const planRun = (
   if (
     estimatedSteps < 100 &&
     recipe.max_steps === undefined &&
+    recipe.kind !== "router" &&
     recipe.kind !== "decision"
   ) {
     warnings.push(
@@ -1085,11 +1144,12 @@ export const planRun = (
     Math.min(effectiveTrainItems, remSteps * batchSize);
   const effectiveEpochs =
     effectiveTrainItems > 0 ? processedItems / effectiveTrainItems : 0;
-  // A decision model's frozen backbone reads each training prompt once
-  // (recipes/decision.py prepare); its heads are fitted on the cached states.
+  // Router and decision backbones are frozen: each training prompt is read once
+  // (recipes/router.py and recipes/decision.py prepare); the heads are fitted on
+  // the cached states.
   const estimatedTokens = distill
     ? distill.estimatedTokens
-    : recipe.kind === "decision"
+    : recipe.kind === "router" || recipe.kind === "decision"
       ? totalTokens
       : estimatedSteps < rawSteps
         ? Math.round(totalTokens * effectiveEpochs)

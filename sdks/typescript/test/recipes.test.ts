@@ -65,6 +65,9 @@ describe("recipes", () => {
     expect(await spec(recipes.dpo())).toEqual({ kind: "dpo" });
     expect(await spec(recipes.router({ models: ["a", "b"], maxQualityDrop: 0.02 }))).toEqual({ kind: "router", models: ["a", "b"], maxQualityDrop: 0.02 });
     expect(await spec(recipes.router())).toEqual({ kind: "router" });
+    expect(await spec(recipes.router({ rubric: "stars", scoreRange: [1, 5] }))).toEqual({ kind: "router", rubric: "stars", scoreRange: [1, 5] });
+    expect(() => recipes.router({ scoreRange: [5, 1] })).toThrow(GradUsageError);
+    expect(() => recipes.router({ models: ["a", "b"], rubric: new Judge({ model: "m/j", name: "ok" }), scoreRange: [1, 5] })).toThrow(/scoreRange/);
     expect(await spec(recipes.decisionModel({ adapter: adapters.frozenHead() }))).toEqual({ kind: "decision", adapter: { kind: "frozen_head" } });
     expect(await spec(recipes.decisionModel({ maxSeqLen: 4096 }))).toEqual({ kind: "decision", maxSeqLen: 4096 });
     expect(await spec(recipes.embedding({ temp: 0.05 }))).toEqual({ kind: "embedding", temp: 0.05 });

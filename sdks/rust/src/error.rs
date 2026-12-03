@@ -197,6 +197,9 @@ pub enum Error {
     InvalidInput(String),
     /// A router call failed (`Router::select` returns it only with `strict`).
     Router(String),
+    /// A deployed-model call failed (decision models, contract checks, deploy): match on
+    /// [`crate::ModelError::kind`].
+    Model(Box<crate::contracts::ModelError>),
     /// Local file-system failure.
     Io {
         path: PathBuf,
@@ -231,6 +234,7 @@ impl Error {
             {
                 422
             }
+            Error::Model(m) => m.status,
             _ => self.api().map(|b| b.status).unwrap_or(0),
         }
     }
@@ -265,6 +269,7 @@ impl Error {
             Error::Config(_) => "config_error".into(),
             Error::InvalidInput(_) => "invalid_input".into(),
             Error::Router(_) => "router_error".into(),
+            Error::Model(m) => m.code.clone(),
             Error::Io { .. } => "io_error".into(),
             _ => "error".into(),
         }
@@ -376,6 +381,7 @@ impl fmt::Display for Error {
             ),
             Error::UnsafeArchive(msg) => write!(f, "refusing to extract artifact bundle: {}", msg),
             Error::Router(msg) => f.write_str(msg),
+            Error::Model(m) => f.write_str(&m.message),
             Error::TrainerOp(op) => {
                 let (code, msg) = op.error.as_ref().map(|e| (e.code.as_str(), e.message.as_str())).unwrap_or(("op_failed", "the op failed"));
                 match op.seq {

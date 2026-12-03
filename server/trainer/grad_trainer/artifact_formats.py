@@ -27,12 +27,13 @@ FORMAT_VERSIONS: dict[str, int] = {
     "merged_safetensors": 2,
     "cartridge": 2,
     "encoder_safetensors": 2,
-    "router_bundle": 2,
+    "router_bundle": 3,
     "decision_bundle": 3,
     "reward_bundle": 2,
     "reference": 2,
 }
-#: Version 3 is decision_bundle only: per-question residual MLP heads on frozen linden-1.
+#: Version 3: router_bundle (an MLP head on a truncated frozen Qwen3.5-2B) and decision_bundle
+#: (per-question residual MLP heads on frozen linden-1).
 READABLE_VERSIONS = (1, 2, 3)
 #: The file each format's ``<format>.schema.json`` validates (for a cartridge, the safetensors header).
 CONFIG_FILES: dict[str, str] = {

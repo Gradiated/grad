@@ -550,6 +550,8 @@ components:
           type: object
           additionalProperties:
             type: number
+          description: Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with
+            recipe.score_range). Booleans are stored as 1 and 0.
         metrics:
           type: object
           additionalProperties:
@@ -2652,16 +2654,31 @@ components:
         beta:
           type: number
           exclusiveMinimum: 0
+        candidates:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+          description: "RouterRecipe: the candidate models the router chooses between (default: those scored in your records)."
         models:
           type: array
           items:
             type: string
             minLength: 1
             maxLength: 160
+          description: "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422)."
+          deprecated: true
         max_quality_drop:
           type: number
           minimum: 0
           maximum: 0.5
+        score_range:
+          type: array
+          items:
+            type: number
+          description: "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it
+            and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]."
         context_text:
           type: string
           maxLength: 4000000
@@ -2717,8 +2734,9 @@ components:
           type: integer
           minimum: 16
           maximum: 32768
-          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).
-            DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped."
+          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe:
+            prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of
+            one question's prompt (default 8192); longer records are skipped."
         rubric:
           anyOf:
             - type: string

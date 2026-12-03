@@ -7337,3 +7337,99 @@ fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
     assert!(r.stderr.contains("Gradiated Cloud only"), "{}", r.stderr);
     assert_eq!(srv.count("GET", "/api/v1/credentials/current"), 0);
 }
+
+/// Gradiated Cloud for `grad check`: a decision model version and a router version.
+fn check_api() -> MockServer {
+    MockServer::start(move |r| {
+        let task = |name: &str| format!("/api/v1/workspaces/{}/tasks/{}", WS, name);
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/whoami") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {"inference_evals": true}}),
+            ),
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "organization_slug": "acme"}),
+            ),
+            ("GET", p) if p == task("triage") || p == task("router") => {
+                Reply::json(200, json!({"id": WS, "production_version_id": "v1"}))
+            }
+            ("GET", p) if p == format!("{}/versions/v1", task("triage")) => Reply::json(
+                200,
+                json!({"id": "v1", "name": "v1", "adapter": {"format": "decision_bundle", "questions": {
+                    "escalate": {"type": "noul", "options": ["true", "false"], "instructions": "Escalate?", "criteria": null},
+                    "category": {"type": "choice", "options": ["billing", "technical"], "instructions": "Team?", "criteria": {"billing": null, "technical": null}},
+                }}}),
+            ),
+            ("GET", p) if p == format!("{}/versions/v1", task("router")) => Reply::json(
+                200,
+                json!({"id": "v1", "name": "v1", "adapter": {"format": "router_bundle", "candidates": ["a/m", "b/m"], "fallback_model": "b/m"}}),
+            ),
+            _ => Reply::problem(404, "not_found", "no route"),
+        }
+    })
+}
+
+#[test]
+fn check_compares_a_schema_or_candidates_with_the_deployed_version() {
+    let srv = check_api();
+    let sb = Sandbox::new("check");
+    let good = sb.dir.join("good.json");
+    std::fs::write(
+        &good,
+        json!({"type": "object", "properties": {
+            "escalate": {"type": "boolean", "description": "Escalate?"},
+            "category": {"type": "string", "enum": ["billing", "technical"], "description": "Team?"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "triage", "--schema", good.to_str().unwrap()],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("✓ triage@v1 (decision"), "{}", r.stdout);
+
+    let bad = sb.dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        json!({"type": "object", "properties": {"category": {"type": "string", "enum": ["billing", "refunds"], "description": "Team?"}}}).to_string(),
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "check",
+            "triage",
+            "--schema",
+            bad.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    expect(&r, 5);
+    let v = r.err_json();
+    assert_eq!(
+        v["error"]["code"], "contract_mismatch",
+        "{} / {}",
+        r.stderr, r.stdout
+    );
+    let errors = v["error"]["details"]["errors"].to_string();
+    assert!(errors.contains("'refunds' is not an option"), "{}", errors);
+
+    let r = run(sb.grad(Some(&srv.url)), &["check", "triage"]);
+    expect(&r, 2);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "router", "--candidates", "a/m,b/m", "--json"],
+    );
+    expect(&r, 0);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["kind"], "router");
+    assert_eq!(v["data"]["fingerprint"], v["data"]["local_fingerprint"]);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "router", "--candidates", "a/m,c/m"],
+    );
+    expect(&r, 5);
+}

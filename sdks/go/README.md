@@ -127,17 +127,25 @@ exported, err := tr.Export(ctx, "my-lora").Result(ctx)
 - **Decoupled sampling & streaming:** use `client.Trainers.OpenSampler(ctx, grad.SamplerParams{...})` for sample-only sessions with adapter hot-swap, and `tr.SampleStream(ctx, ...).Deltas(ctx)` for live SSE token streaming.
 - **Custom gradients:** PyTorch `CustomLoss` is Python-only; in Go, compute gradients locally and pass them as `Coefficients` with `grad.Linear{}`.
 
-## Routing with a published router
+## Use your model in production
 
-A router trained with `RouterRecipe` and published on Gradiated Cloud tells you which model to call; you call it with your own client, keys and billing:
+Deploy a trained decision model or router on Gradiated Cloud, then call it with a handle typed by your own struct ([docs/production/go.md](https://github.com/Gradiated/grad/blob/main/docs/production/go.md)):
 
 ```go
-router := client.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5"}) // no network call
-pick, _ := router.Select(ctx, messages, nil) // 300 ms default timeout; errors only on invalid arguments
-// call pick.Model with your own LLM client
+dep, _ := client.Deploy(ctx, run.ID, &grad.DeployOptions{Model: "support-triage"}) // waits, promotes; dep.Status == "serving"
+
+type Triage struct {
+	Escalate bool   `json:"escalate" jsonschema_description:"Does this ticket need a human right now?"`
+	Category string `json:"category" jsonschema:"enum=billing,enum=technical,enum=account" jsonschema_description:"Which team should handle it?"`
+}
+triage, _ := grad.Decision[Triage](client, "support-triage")
+r, err := triage.Decide(ctx, ticket, nil) // r.Data.Category, r.Answers, r.ID; errors match grad.ErrUnavailable, ...
+
+router := grad.Router[Model](client, "support-router", grad.RouterOptions{}) // Model: a string type with Values()
+pick, _ := router.Select(ctx, messages, nil)                                   // fails open; 300 ms default timeout
 ```
 
-`Select(ctx, messages, &grad.SelectOptions{Candidates, Timeout, Strict})` returns a `*RouterSelection` (`Model`, `Confidence`, `Probabilities`, `DecisionID`, `RouterVersion`, `Fallback`). `Candidates` restricts one call to some of the trained candidates (for example while a provider is down). Without `candidates`, the trained candidates come from the router's metadata, which loads in the background under its own 5-second budget, never inside `select`'s timeout. It is refreshed every 5 minutes while the cached copy keeps serving, and re-read after the router rejects a request. Until the first load finishes, `select` falls back. Requests then name the exact version whose candidates are offered (`org/name/<version>`). **Pass `candidates` to the handle for a single round trip per call and no metadata reads.** Warnings go to `RouterOptions.Logger` (default `slog.Default()`). It never raises on a router failure (timeout, busy, unknown candidate, a server that isn't Cloud): it returns the fallback with `fallback` set and logs a warning, unless you ask for strict mode. Probabilities are each candidate's calibrated success probability, independent of each other (not a distribution). To join decisions to the traces your observability tool records, put the decision ID and router version in your LLM call's metadata; it's optional. Routers are served on Gradiated Cloud only; self-hosted, load the bundle with `RouterPolicy` and the reference loader in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md#router_bundle).
+`Decide` sends the deployed version's trained wording and checks your struct against its contract first (`grad.ErrContractMismatch`); `triage.Check(ctx)` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.
 
 ## Configuration, retries, and errors
 

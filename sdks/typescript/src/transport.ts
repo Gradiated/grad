@@ -245,7 +245,10 @@ export const makeAPIError = (
   } catch {
     // Non-JSON body (proxy HTML, plain text): keep the raw text.
   }
-  const problem = isObject(body) ? body : {};
+  const raw = isObject(body) ? body : {};
+  // Gradiated Cloud's inference gateway answers OpenAI-style {"error": {"code", "message"}}.
+  const nested = isObject(raw.error) && raw.detail === undefined ? raw.error : undefined;
+  const problem = nested ? { ...raw, code: raw.code ?? str(nested.code), detail: str(nested.message) } : raw;
   // Gradiated Cloud doesn't route grad's /v1 API yet: its bare 404 isn't a missing resource.
   const cloudUnavailable = status === 404 && problem.code === undefined && hostOf(ctx.url) === "api.gradiated.com";
   const code = cloudUnavailable ? "cloud_training_unavailable" : (str(problem.code) ?? `http_${status}`);

@@ -1,7 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 pub mod config;
+pub mod contracts;
+pub mod decisions;
 pub mod deploy;
+pub mod deployed;
+pub mod deploying;
 pub mod download;
 pub mod error;
 pub mod events;
@@ -12,6 +16,7 @@ pub mod models;
 pub mod recipes;
 mod resources;
 pub mod routing;
+pub mod schemas;
 pub mod sse;
 pub mod trainer;
 mod transport;
@@ -23,9 +28,16 @@ use std::time::Duration;
 pub use config::{
     ConfigFile, ConfigInputs, ConfigLock, Profile, ResolvedConfig, Source as ConfigSource,
 };
+pub use contracts::{
+    canonical_json, check_router, fingerprint, Contract, ContractCheck, ContractQuestion,
+    ModelError, ModelErrorKind,
+};
+pub use decisions::{check_decision, Answer, DecideOptions, DecisionModel, DecisionResult};
 pub use deploy::{
     CloudCredential, Deployments, ModelVersion, Published, Qualification, ServedModel,
 };
+pub use deployed::{DeployedModel, ModelRef, Usage as ModelUsage, DEFAULT_MODEL_TIMEOUT};
+pub use deploying::{DeployOptions, Deployment};
 pub use download::{DownloadOptions, DownloadedArtifact, ExtractLimits};
 pub use error::{ApiErrorBody, Error, Result};
 pub use events::{
@@ -36,9 +48,11 @@ pub use models::*;
 pub use recipes::GRPORecipe;
 pub use resources::*;
 pub use routing::{
-    Router, RouterInfo, RouterOptions, RouterSelection, SelectOptions, DEFAULT_ROUTER_TIMEOUT,
-    ROUTER_INFO_LOAD_TIMEOUT, ROUTER_INFO_TTL,
+    candidates_of, Candidate, Router, RouterInfo, RouterOptions, RouterSelection, SelectOptions,
+    DEFAULT_ROUTER_TIMEOUT, ROUTER_INFO_LOAD_TIMEOUT, ROUTER_INFO_TTL,
 };
+pub use schemars;
+pub use schemas::{DecisionSchemaError, LocalQuestion};
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{
     audio_part, audio_part_from_file, decode_float32, decode_int32, extract_media, float32_tensor,
@@ -312,11 +326,52 @@ impl Client {
         self.transport.json(req).await
     }
 
-    /// A router published on Gradiated Cloud (`org/name` or `org/name/version`). `options.fallback`
-    /// is the model [`Router::select`] returns when the router cannot answer within
-    /// `options.timeout` (default 300 ms) or fails. Makes no network call.
-    pub fn router(&self, name: &str, options: RouterOptions) -> Router {
+    /// A router deployed on Gradiated Cloud (`name`, `name@version`, or `org/name[/version]`),
+    /// typed by its candidate type `M`: `String`, or a `#[derive(Deserialize, JsonSchema)]` enum
+    /// of model IDs whose variants are the candidates (checked against the deployed router's).
+    /// [`Router::select`] fails open to `options.fallback` (default the trained fallback). Makes
+    /// no network call.
+    ///
+    /// ```no_run
+    /// # async fn run() -> grad::Result<()> {
+    /// let client = grad::Client::new();
+    /// let router = client.router::<String>("support-router", grad::RouterOptions::new("openai/gpt-5.5"))?;
+    /// let pick = router.select(&[serde_json::json!({"role": "user", "content": "hi"})], Default::default()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn router<M: Candidate>(&self, name: &str, options: RouterOptions) -> Result<Router<M>> {
         Router::new(&self.transport, name, options)
+    }
+
+    /// A decision model deployed on Gradiated Cloud (`name`, `name@version`), typed by `T`: a
+    /// serde + schemars type whose fields are its questions (see [`schemas`]). Makes no network
+    /// call; the first `decide` checks `T` against the deployed version.
+    pub fn decision<
+        T: schemars::JsonSchema + serde::de::DeserializeOwned + serde::Serialize + Clone,
+    >(
+        &self,
+        name: &str,
+    ) -> Result<DecisionModel<T>> {
+        let questions = schemas::questions_of::<T>().map_err(|e| Error::InvalidInput(e.message))?;
+        Ok(DecisionModel::new(
+            DeployedModel::new(&self.transport, name, Some("decision"))?,
+            questions,
+        ))
+    }
+
+    /// Any deployed model, untyped: its `kind`, `contract` and `versions`.
+    pub fn model(&self, name: &str) -> Result<DeployedModel> {
+        DeployedModel::new(&self.transport, name, None)
+    }
+
+    /// Compare decision schema `T` with a deployed version, as `grad check` does.
+    pub async fn check_decision<T: schemars::JsonSchema>(
+        &self,
+        name: &str,
+    ) -> Result<ContractCheck> {
+        let questions = schemas::questions_of::<T>().map_err(|e| Error::InvalidInput(e.message))?;
+        let contract = self.model(name)?.contract(false).await?;
+        Ok(check_decision(&questions, &contract))
     }
 
     /// `GET /v1/whoami`: identify the authenticated workspace, auth kind, deployment mode, and capabilities.
