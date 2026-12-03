@@ -33,6 +33,7 @@ pub use recipes::GRPORecipe;
 pub use resources::*;
 pub use routing::{
     Router, RouterInfo, RouterOptions, RouterSelection, SelectOptions, DEFAULT_ROUTER_TIMEOUT,
+    ROUTER_INFO_TTL,
 };
 pub use sse::{SseEvent, SseParser};
 pub use trainer::{

@@ -3,11 +3,13 @@ package grad_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,4 +199,54 @@ func TestRouterRejectsInvalidArguments(t *testing.T) {
 		}
 	}()
 	c.Router("acme/support-router", grad.RouterOptions{})
+}
+
+func TestRouterRefreshesCandidatesAfterARejectedRequest(t *testing.T) {
+	versions := [][]string{routerCandidates, {"openai/gpt-5.5", "anthropic/claude-sonnet-5-5"}}
+	var mu sync.Mutex
+	current, reads := versions[0], 0
+	routes := cloudRoutes()
+	routes["GET /api/v1/workspaces/"+routerWS+"/tasks/support-router/versions/"+routerVersion] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+		mu.Lock()
+		candidates := versions[min(reads, len(versions)-1)]
+		reads++
+		mu.Unlock()
+		jsonValue(200, map[string]any{"id": routerVersion, "name": "v", "adapter": map[string]any{"format": "router_bundle", "candidates": candidates, "fallback_model": "openai/gpt-5.5"}})(w, r, b)
+	}
+	routes["POST /v1/systemone"] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+		var body struct {
+			Questions map[string]struct {
+				Criteria []string `json:"criteria"`
+			} `json:"questions"`
+		}
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		ok := reflect.DeepEqual(body.Questions["model"].Criteria, current)
+		mu.Unlock()
+		if !ok {
+			jsonValue(400, map[string]any{"error": map[string]any{"message": "unknown candidate"}})(w, r, b)
+			return
+		}
+		routerAnswer("openai/gpt-5.5", map[string]float64{"openai/gpt-5.5": 0.9, current[0]: 0.9})(w, r, b)
+	}
+	f := newFake(t, routes)
+	c, _ := f.client()
+	logger, _ := logs()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Logger: logger})
+	ctx := context.Background()
+	if pick, _ := router.Select(ctx, routerMessages, nil); pick.Fallback {
+		t.Fatal("first select fell back")
+	}
+	mu.Lock()
+	current = versions[1]
+	mu.Unlock()
+	if pick, _ := router.Select(ctx, routerMessages, nil); !pick.Fallback {
+		t.Fatal("stale candidates were accepted")
+	}
+	if pick, _ := router.Select(ctx, routerMessages, nil); pick.Fallback {
+		t.Fatal("candidates were not re-read")
+	}
+	if reads != 2 {
+		t.Fatalf("%d metadata reads", reads)
+	}
 }

@@ -4,7 +4,12 @@ import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport
 /** Milliseconds `select` waits for the router before falling back. */
 export const DEFAULT_ROUTER_TIMEOUT_MS = 300;
 
+/** Milliseconds the router's metadata (its production version's candidates) is reused before re-reading. */
+export const ROUTER_INFO_TTL_MS = 300_000;
+
 const QUESTION = "model";
+// A promoted version can change the candidates: these answers drop the cached metadata.
+const STALE_METADATA = new Set([400, 404, 409, 422]);
 const GENERATION_ID_HEADER = "x-gradiated-generation-id";
 
 /** A router call failed; thrown by {@link Router.select} only with `strict: true`. */
@@ -70,6 +75,7 @@ export class Router {
   readonly #core: Core;
   readonly #warn: Logger;
   #info: Promise<RouterInfo> | undefined;
+  #infoAt = 0;
 
   constructor(core: Core, name: string, options: RouterOptions, warn: Logger = (m) => console.warn(m)) {
     if (typeof name !== "string" || name.trim() === "") throw new Error("router name is required, e.g. 'acme/support-router'.");
@@ -92,6 +98,7 @@ export class Router {
     const state = messageList(messages);
     const perCall = options.candidates !== undefined ? candidateList(options.candidates) : undefined;
     const deadline = Date.now() + positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
+    const fromInfo = perCall === undefined && this.candidates === undefined;
     try {
       return await withDeadline(
         (async () => {
@@ -101,6 +108,7 @@ export class Router {
         deadline,
       );
     } catch (error) {
+      if (fromInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       const why = reason(error);
       if (options.strict) throw new RouterError(`Router ${this.name} failed: ${why}`, { cause: error });
       this.#warn(`router ${this.name} failed (${why}); using fallback ${this.fallback}`);
@@ -108,7 +116,7 @@ export class Router {
     }
   }
 
-  /** The production version's candidates and trained fallback (cached; `refresh` re-reads). */
+  /** The production version's candidates and trained fallback (cached for 5 minutes and dropped after the router rejects a request; `refresh` re-reads). */
   async info(options: { refresh?: boolean; timeoutMs?: number } = {}): Promise<RouterInfo> {
     if (options.refresh) this.#info = undefined;
     return this.#loadInfo(Date.now() + (options.timeoutMs ?? 30_000));
@@ -130,6 +138,7 @@ export class Router {
       if (error instanceof NotFoundError) {
         throw new RouterError(
           "HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only).",
+          { cause: error },
         );
       }
       throw error;
@@ -156,6 +165,8 @@ export class Router {
   }
 
   #loadInfo(deadline: number): Promise<RouterInfo> {
+    if (this.#info !== undefined && Date.now() - this.#infoAt >= ROUTER_INFO_TTL_MS) this.#info = undefined;
+    if (this.#info === undefined) this.#infoAt = Date.now();
     this.#info ??= this.#fetchInfo(deadline).catch((error: unknown) => {
       this.#info = undefined;
       throw error;
@@ -241,6 +252,11 @@ const candidateList = (candidates: readonly string[] | undefined): string[] => {
   const names = candidates.map(String);
   if (names.some((n) => n === "") || new Set(names).size !== names.length) throw new Error("candidates must be distinct, non-empty model names.");
   return names;
+};
+
+const statusOf = (error: unknown): number => {
+  const cause = error instanceof RouterError ? error.cause : error;
+  return cause instanceof APIError ? cause.status : 0;
 };
 
 const reason = (error: unknown): string => {

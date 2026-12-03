@@ -289,3 +289,67 @@ async fn invalid_arguments_are_errors() {
         Err(Error::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn a_rejected_request_drops_the_cached_candidates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let promoted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r2, p2) = (reads.clone(), promoted.clone());
+    let srv = MockServer::start(move |r: &Recorded| {
+        let versions = format!("/api/v1/workspaces/{WS}/tasks/support-router/versions/{VERSION}");
+        let new = vec!["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"];
+        if r.path() == versions {
+            let n = r2.fetch_add(1, Ordering::SeqCst);
+            let candidates = if n == 0 {
+                CANDIDATES.to_vec()
+            } else {
+                new.clone()
+            };
+            return Reply::json(
+                200,
+                json!({"id": VERSION, "name": "v", "adapter": {"format": "router_bundle", "candidates": candidates, "fallback_model": "openai/gpt-5.5"}}),
+            );
+        }
+        if r.path() == "/v1/systemone" {
+            let current = if p2.load(Ordering::SeqCst) {
+                new
+            } else {
+                CANDIDATES.to_vec()
+            };
+            if r.json()["questions"]["model"]["criteria"] != json!(current) {
+                return Reply::json(400, json!({"error": {"message": "unknown candidate"}}));
+            }
+            return answer(
+                "openai/gpt-5.5",
+                json!({"openai/gpt-5.5": 0.9, current[0]: 0.9}),
+            );
+        }
+        cloud(r)
+    });
+    let router = client(&srv).router("acme/support-router", RouterOptions::new("openai/gpt-5.5"));
+    assert!(
+        !router
+            .select(&messages(), SelectOptions::default())
+            .await
+            .unwrap()
+            .fallback
+    );
+    promoted.store(true, Ordering::SeqCst);
+    assert!(
+        router
+            .select(&messages(), SelectOptions::default())
+            .await
+            .unwrap()
+            .fallback
+    );
+    assert!(
+        !router
+            .select(&messages(), SelectOptions::default())
+            .await
+            .unwrap()
+            .fallback
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}

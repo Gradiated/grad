@@ -24,6 +24,9 @@ use crate::transport::{Req, Transport};
 /// How long `select` waits for the router before falling back.
 pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// How long a router's metadata (its production version's candidates) is reused.
+pub const ROUTER_INFO_TTL: Duration = Duration::from_secs(300);
+
 const QUESTION: &str = "model";
 const GENERATION_ID_HEADER: &str = "x-gradiated-generation-id";
 
@@ -107,7 +110,7 @@ pub struct Router {
     pub candidates: Option<Vec<String>>,
     pub timeout: Duration,
     transport: Transport,
-    info: Arc<Mutex<Option<RouterInfo>>>,
+    info: Arc<Mutex<Option<(RouterInfo, std::time::Instant)>>>,
 }
 
 impl std::fmt::Debug for Router {
@@ -169,6 +172,13 @@ impl Router {
         match outcome {
             Ok(selection) => Ok(selection),
             Err(err) => {
+                let from_info = options.candidates.is_none() && self.candidates.is_none();
+                let rejected = matches!(err.status(), 400 | 404 | 409 | 422)
+                    || matches!(&err, Error::Router(m) if m.starts_with("HTTP 404"));
+                if from_info && rejected {
+                    // A promoted version can change the candidates: the next call re-reads them.
+                    *self.info.lock().await = None;
+                }
                 let why = reason(&err);
                 if options.strict {
                     return Err(Error::Router(format!(
@@ -194,7 +204,8 @@ impl Router {
         }
     }
 
-    /// The production version's candidates and trained fallback (cached; `refresh` re-reads).
+    /// The production version's candidates and trained fallback (cached for [`ROUTER_INFO_TTL`]
+    /// and dropped after the router rejects a request; `refresh` re-reads).
     /// Logs a warning when the trained fallback differs from this handle's.
     pub async fn info(&self, refresh: bool) -> Result<RouterInfo> {
         self.check()?;
@@ -291,7 +302,10 @@ impl Router {
 
     async fn load_info(&self) -> Result<RouterInfo> {
         let mut cached = self.info.lock().await;
-        if let Some(info) = cached.as_ref() {
+        if let Some((info, _)) = cached
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < ROUTER_INFO_TTL)
+        {
             return Ok(info.clone());
         }
         let parts: Vec<&str> = self.name.split('/').collect();
@@ -381,7 +395,7 @@ impl Router {
                 self.fallback
             );
         }
-        *cached = Some(info.clone());
+        *cached = Some((info.clone(), std::time::Instant::now()));
         Ok(info)
     }
 }

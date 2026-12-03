@@ -17,6 +17,9 @@ import (
 // DefaultRouterTimeout is how long Select waits for the router before falling back.
 const DefaultRouterTimeout = 300 * time.Millisecond
 
+// RouterInfoTTL is how long a router's metadata (its production version's candidates) is reused.
+const RouterInfoTTL = 5 * time.Minute
+
 const (
 	routerQuestion           = "model"
 	routerGenerationIDHeader = "X-Gradiated-Generation-Id"
@@ -89,6 +92,7 @@ type Router struct {
 	logger *slog.Logger
 	mu     sync.Mutex
 	info   *RouterInfo
+	infoAt time.Time
 }
 
 // Router returns a handle for a router published on Gradiated Cloud ("org/name" or
@@ -143,6 +147,12 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 	if err == nil {
 		return sel, nil
 	}
+	if len(opts.Candidates) == 0 && len(r.Candidates) == 0 && staleMetadata(err) {
+		// A promoted version can change the candidates: the next call re-reads them.
+		r.mu.Lock()
+		r.info = nil
+		r.mu.Unlock()
+	}
 	reason := routerReason(ctx, err)
 	if opts.Strict {
 		return nil, &RouterError{Message: fmt.Sprintf("grad: router %s failed: %s", r.Name, reason), Cause: err}
@@ -151,7 +161,8 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 	return &RouterSelection{Model: r.Fallback, Probabilities: map[string]float64{}, Fallback: true}, nil
 }
 
-// Info returns the production version's candidates and trained fallback (cached; refresh re-reads).
+// Info returns the production version's candidates and trained fallback (cached for RouterInfoTTL
+// and dropped after the router rejects a request; refresh re-reads).
 // It logs a warning when the trained fallback differs from this handle's Fallback.
 func (r *Router) Info(ctx context.Context, refresh bool) (*RouterInfo, error) {
 	r.mu.Lock()
@@ -228,7 +239,7 @@ func (r *Router) selectOnce(ctx context.Context, messages []map[string]any, perC
 func (r *Router) loadInfo(ctx context.Context) (*RouterInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.info != nil {
+	if r.info != nil && time.Since(r.infoAt) < RouterInfoTTL {
 		return r.info, nil
 	}
 	parts := strings.Split(r.Name, "/")
@@ -289,7 +300,7 @@ func (r *Router) loadInfo(ctx context.Context) (*RouterInfo, error) {
 	if info.FallbackModel != r.Fallback {
 		r.logger.Warn("grad: router was trained with another fallback", "router", r.Name, "trained", info.FallbackModel, "fallback", r.Fallback)
 	}
-	r.info = info
+	r.info, r.infoAt = info, time.Now()
 	return info, nil
 }
 
@@ -304,6 +315,18 @@ func (r *Router) do(ctx context.Context, spec generated.RequestSpec, out any, op
 		opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 	}
 	return api.T.DoJSON(ctx, spec, out, opts...)
+}
+
+func staleMetadata(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Status {
+	case 400, 404, 409, 422:
+		return true
+	}
+	return false
 }
 
 func checkCandidates(list []string) error {

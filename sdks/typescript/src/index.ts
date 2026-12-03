@@ -20,6 +20,7 @@ export {
 } from "./router.js";
 export {
   DEFAULT_ROUTER_TIMEOUT_MS,
+  ROUTER_INFO_TTL_MS,
   Router,
   RouterError,
   type RouterInfo,

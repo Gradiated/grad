@@ -127,6 +127,41 @@ class SelectTests(unittest.TestCase):
         self.assertIn("trained with fallback openai/gpt-5.5", logs.output[0])
 
 
+class MetadataRefreshTests(unittest.TestCase):
+    def test_a_rejected_request_and_age_refresh_the_candidates(self) -> None:
+        import grad.routing as routing
+
+        versions = iter([["openai/gpt-5-mini", "openai/gpt-5.5"], ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"], ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"]])
+        current: dict[str, list[str]] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith(f"/versions/{VERSION}"):
+                current["candidates"] = next(versions)
+                return httpx.Response(200, json={"id": VERSION, "name": "v", "adapter": {"format": "router_bundle", "candidates": current["candidates"], "fallback_model": "openai/gpt-5.5"}})
+            if request.url.path == "/v1/systemone":
+                sent = json.loads(request.content)["questions"]["model"]["criteria"]
+                if sent != current["candidates"]:
+                    return httpx.Response(400, json={"error": {"message": "unknown candidate"}})
+                return answer("openai/gpt-5.5", {m: 0.9 for m in sent})
+            return cloud(request)
+
+        grad, seen = client(handler)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        self.assertFalse(router.select(MESSAGES).fallback)
+        # A promotion changes the candidates: the next call is rejected and drops the cache ...
+        current["candidates"] = ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"]
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertTrue(router.select(MESSAGES).fallback)
+        # ... and the one after reads the new version's candidates.
+        self.assertFalse(router.select(MESSAGES).fallback)
+        self.assertEqual(json.loads(seen[-1].content)["questions"]["model"]["criteria"], ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"])
+        # Metadata older than INFO_TTL is read again.
+        router._info_at -= routing.INFO_TTL + 1
+        reads = sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen)
+        self.assertFalse(router.select(MESSAGES, strict=True).fallback)
+        self.assertEqual(sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen), reads + 1)
+
+
 class FailOpenTests(unittest.TestCase):
     def check_falls_back(self, handler: Callable[[httpx.Request], httpx.Response], reason: str, **kwargs: Any) -> None:
         grad, _ = client(handler)

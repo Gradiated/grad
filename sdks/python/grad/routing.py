@@ -32,12 +32,25 @@ log = logging.getLogger("grad.router")
 DEFAULT_ROUTER_TIMEOUT = 0.3
 """Seconds ``select`` waits for the router before falling back."""
 
+INFO_TTL = 300.0
+"""Seconds the router's metadata (its production version's candidates) is reused before re-reading."""
+
 QUESTION = "model"
 GENERATION_ID_HEADER = "x-gradiated-generation-id"
 
 
 class RouterError(GradError):
     """A router call failed; raised by :meth:`Router.select` only with ``strict=True``."""
+
+
+class _HTTPStatusError(RouterError):
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# A promoted version can change the candidates: these answers drop the cached metadata.
+_STALE_METADATA = (400, 404, 409, 422)
 
 
 @dataclass(frozen=True)
@@ -92,6 +105,7 @@ class Router:
         self.candidates: tuple[str, ...] | None = _candidate_list(candidates) if candidates is not None else None
         self.timeout = _positive(timeout, "timeout")
         self._info: RouterInfo | None = None
+        self._info_at = 0.0
         self._lock = threading.Lock()
 
     def __repr__(self) -> str:
@@ -116,11 +130,14 @@ class Router:
         state = _messages(messages)
         offered = _candidate_list(candidates) if candidates is not None else None
         deadline = time.monotonic() + _positive(timeout if timeout is not None else self.timeout, "timeout")
+        from_info = offered is None and not self.candidates
         try:
             if offered is None:
                 offered = self.candidates or self._load_info(deadline).candidates
             return self._select(state, offered, deadline)
         except Exception as exc:  # noqa: BLE001 - every router failure falls back
+            if from_info and getattr(exc, "status", None) in _STALE_METADATA:
+                self._info = None  # The next call re-reads the production version's candidates.
             reason = _reason(exc)
             if strict:
                 raise RouterError(f"Router {self.name} failed: {reason}") from exc
@@ -128,7 +145,8 @@ class Router:
             return RouterSelection(model=self.fallback, fallback=True)
 
     def info(self, *, refresh: bool = False, timeout: float | None = None) -> RouterInfo:
-        """The production version's candidates and trained fallback (cached; ``refresh=True`` re-reads).
+        """The production version's candidates and trained fallback (cached for 5 minutes, and dropped
+        after the router rejects a request; ``refresh=True`` re-reads).
 
         Logs a warning when the trained fallback differs from this handle's ``fallback``."""
         if self._info is None or refresh:
@@ -143,9 +161,10 @@ class Router:
         body = {"model": self.name, "state": state, "questions": {QUESTION: {"type": "choice", "criteria": list(offered)}}}
         resp = self._send("POST", "/v1/systemone", deadline, body)
         if resp.status_code == 404:
-            raise RouterError(
+            raise _HTTPStatusError(
                 f"HTTP 404 from {resp.request.url}: the router was not found, or this server is not Gradiated Cloud "
-                "(routers are served on Gradiated Cloud only)."
+                "(routers are served on Gradiated Cloud only).",
+                404,
             )
         _ok(resp)
         data = _json(resp)
@@ -169,7 +188,7 @@ class Router:
 
     def _load_info(self, deadline: float) -> RouterInfo:
         with self._lock:
-            if self._info is not None:
+            if self._info is not None and time.monotonic() - self._info_at < INFO_TTL:
                 return self._info
             parts = self.name.split("/")
             if len(parts) not in (2, 3) or not all(parts):
@@ -204,7 +223,7 @@ class Router:
                     "router %s was trained with fallback %s; this handle falls back to %s",
                     self.name, info.fallback_model, self.fallback,
                 )
-            self._info = info
+            self._info, self._info_at = info, time.monotonic()
             return info
 
     def _send(self, method: str, path: str, deadline: float, body: Any = None) -> httpx.Response:
@@ -265,7 +284,7 @@ def _ok(resp: httpx.Response) -> httpx.Response:
             detail = f": {message}" if isinstance(message, str) else ""
         except Exception:  # noqa: BLE001 - the status is enough
             pass
-        raise RouterError(f"HTTP {resp.status_code} from {resp.request.url}{detail}")
+        raise _HTTPStatusError(f"HTTP {resp.status_code} from {resp.request.url}{detail}", resp.status_code)
     return resp
 
 

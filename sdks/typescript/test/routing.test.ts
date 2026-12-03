@@ -144,3 +144,31 @@ describe("fail open", () => {
     await expect(router.select(MESSAGES, { candidates: ["a", "a"] })).rejects.toThrow(/distinct/);
   });
 });
+
+describe("router metadata refresh", () => {
+  it("drops the cached candidates when the router rejects a request, and re-reads them", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const versions = [CANDIDATES, ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5"]];
+    let current = versions[0]!;
+    let reads = 0;
+    const server = cloud(new FakeServer())
+      .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`, () => {
+        const candidates = versions[Math.min(reads++, versions.length - 1)]!;
+        return json({ id: VERSION, name: "v", adapter: { format: "router_bundle", candidates, fallback_model: "openai/gpt-5.5" } });
+      })
+      .on("POST", "/v1/systemone", (call) => {
+        const sent = JSON.parse(call.body!).questions.model.criteria;
+        return JSON.stringify(sent) === JSON.stringify(current)
+          ? answer("openai/gpt-5.5", Object.fromEntries(sent.map((m: string) => [m, 0.9])))
+          : json({ error: { message: "unknown candidate" } }, 400);
+      });
+    const { grad } = makeGrad(server);
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5" });
+    expect((await router.select(MESSAGES)).fallback).toBe(false);
+    current = versions[1]!;
+    expect((await router.select(MESSAGES)).fallback).toBe(true);
+    expect(warn).toHaveBeenCalled();
+    expect((await router.select(MESSAGES)).fallback).toBe(false);
+    expect(reads).toBe(2);
+  });
+});
