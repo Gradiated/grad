@@ -90,6 +90,22 @@ fn systemone_body(model_id: &str, artifact: &Artifact) -> Value {
     json!({ "model": model_id, "state": {"ticket": "Replace with the state to decide on."}, "questions": questions })
 }
 
+/// A SystemOne request body for a router: one `choice` question named `model` over the trained
+/// candidates, as `router.select()` sends it in every SDK.
+fn router_body(model_id: &str, artifact: &Artifact) -> Value {
+    let candidates = artifact
+        .manifest
+        .get("candidates")
+        .filter(|v| v.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!(["CANDIDATE_A", "CANDIDATE_B"]));
+    json!({
+        "model": model_id,
+        "state": [{"role": "user", "content": "Replace with the conversation to route."}],
+        "questions": {"model": {"type": "choice", "criteria": candidates}},
+    })
+}
+
 /// How to call the deployed model: curl and Python against the Cloud API.
 fn call_snippets(base: &str, model_id: &str, artifact: &Artifact) -> (String, String) {
     let base = base.trim_end_matches('/');
@@ -106,14 +122,41 @@ fn call_snippets(base: &str, model_id: &str, artifact: &Artifact) -> (String, St
             );
             (curl, python)
         }
-        ArtifactFormat::RouterBundle => (
-            format!(
-                "curl {base}/v1/systemone \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"model\": \"{model_id}\", \"state\": [{{\"role\": \"user\", \"content\": \"Hello\"}}], \"questions\": {{\"route\": {{\"type\": \"choice\", \"criteria\": [\"CANDIDATE_A\", \"CANDIDATE_B\"]}}}}}}'"
-            ),
-            format!(
-                "import grad\n\nclient = grad.Client()\nrouter = client.router(\"{model_id}\", fallback=\"CANDIDATE_B\")\nprint(router.select([{{\"role\": \"user\", \"content\": \"Hello\"}}]))"
-            ),
-        ),
+        ArtifactFormat::RouterBundle => {
+            let body = serde_json::to_string_pretty(&router_body(model_id, artifact)).unwrap_or_default();
+            let curl = format!(
+                "curl {base}/v1/systemone \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'",
+                body.replace('\'', "'\\''")
+            );
+            let fallback = artifact
+                .manifest
+                .get("fallback_model")
+                .and_then(Value::as_str)
+                .unwrap_or("FALLBACK_MODEL");
+            // Typed like the deployed-model handles (docs/production/python.md): pick.model is one
+            // of the trained candidates, checked against the deployed router's.
+            let candidates: Vec<String> = artifact
+                .manifest
+                .get("candidates")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(Value::as_str).map(|m| serde_json::to_string(m).unwrap_or_default()).collect())
+                .unwrap_or_default();
+            let (models, typed) = if candidates.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (
+                    "from typing import Literal\n\n".to_string(),
+                    format!("Models = Literal[{}]\n", candidates.join(", ")),
+                )
+            };
+            let python = format!(
+                "{models}from grad import Grad\n\n{typed}client = Grad()\nrouter = client.router({}{}, fallback={})\npick = router.select([{{\"role\": \"user\", \"content\": \"Replace with the conversation to route.\"}}])\nprint(pick.model, pick.confidence)",
+                serde_json::to_string(model_id).unwrap_or_default(),
+                if candidates.is_empty() { "" } else { ", candidates=Models" },
+                serde_json::to_string(fallback).unwrap_or_default()
+            );
+            (curl, python)
+        }
         _ => (
             format!(
                 "curl {base}/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"model\": \"{model_id}\", \"messages\": [{{\"role\": \"user\", \"content\": \"Hello\"}}]}}'"
