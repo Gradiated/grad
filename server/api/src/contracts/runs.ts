@@ -256,8 +256,27 @@ export const RecipeSpecSchema = z
     select: z.enum(["best", "last"]).default("best"),
     checkpoint_ttl_days: z.number().int().min(1).max(365).default(30),
     beta: z.number().positive().optional(),
-    models: z.array(ModelIdSchema).optional(),
+    candidates: z.array(ModelIdSchema).optional().openapi({
+      description:
+        "RouterRecipe: the candidate models the router chooses between (default: those scored in your records).",
+    }),
+    models: z.array(ModelIdSchema).optional().openapi({
+      description:
+        "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).",
+      deprecated: true,
+    }),
     max_quality_drop: z.number().min(0).max(0.5).optional(),
+    score_range: z
+      .array(z.number())
+      .length(2)
+      .refine(([min = 0, max = 0]) => min < max, {
+        message: "score_range must be [min, max] with min < max.",
+      })
+      .optional()
+      .openapi({
+        description:
+          "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].",
+      }),
     context_text: z.string().max(4_000_000).optional(),
     num_tokens: z.number().int().min(16).max(4096).optional(),
     temp: z.number().positive().optional(),
@@ -329,7 +348,7 @@ export const RecipeSpecSchema = z
       }),
     max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
       description:
-        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.",
+        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.",
     }),
     rubric: z
       .union([

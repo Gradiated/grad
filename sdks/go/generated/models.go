@@ -783,9 +783,10 @@ type DatasetRecord struct {
 	State          any                  `json:"state,omitempty"`
 	Questions      map[string]any       `json:"questions,omitempty"`
 	ExpectedOutput any                  `json:"expected_output,omitempty"`
-	Scores         map[string]float64   `json:"scores,omitempty"`
-	Metrics        map[string]float64   `json:"metrics,omitempty"`
-	Metadata       map[string]any       `json:"metadata,omitempty"`
+	// Scores Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.
+	Scores   map[string]float64 `json:"scores,omitempty"`
+	Metrics  map[string]float64 `json:"metrics,omitempty"`
+	Metadata map[string]any     `json:"metadata,omitempty"`
 }
 
 // DatasetRecordRole is an enumeration of allowed values.
@@ -3354,11 +3355,16 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitzero"`
-	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
-	ContextText       *string              `json:"context_text,omitempty"`
-	NumTokens         *int                 `json:"num_tokens,omitempty"`
-	Temp              *float64             `json:"temp,omitempty"`
+	// Candidates RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+	Candidates []string `json:"candidates,omitzero"`
+	// Models RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
+	Models         []string `json:"models,omitzero"`
+	MaxQualityDrop *float64 `json:"max_quality_drop,omitempty"`
+	// ScoreRange RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].
+	ScoreRange  []float64 `json:"score_range,omitzero"`
+	ContextText *string   `json:"context_text,omitempty"`
+	NumTokens   *int      `json:"num_tokens,omitempty"`
+	Temp        *float64  `json:"temp,omitempty"`
 	// Teacher CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy.
 	Teacher   *string        `json:"teacher,omitempty"`
 	Rollout   *RolloutSpec   `json:"rollout,omitempty"`
@@ -3375,7 +3381,7 @@ type RecipeSpec struct {
 	DocPrefix *string `json:"doc_prefix,omitempty"`
 	// Questions DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.
 	Questions map[string]RecipeSpecQuestionsValue `json:"questions,omitempty"`
-	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
+	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
 	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
 	Rubric any `json:"rubric,omitempty"`

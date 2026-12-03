@@ -479,6 +479,7 @@ export interface DatasetRecord {
   state?: unknown | undefined;
   questions?: Record<string, unknown> | undefined;
   expectedOutput?: unknown | undefined;
+  /** Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0. */
   scores?: Record<string, number> | undefined;
   metrics?: Record<string, number> | undefined;
   metadata?: Record<string, unknown> | undefined;
@@ -1652,8 +1653,13 @@ export interface RecipeSpec {
   select?: "best" | "last" | undefined;
   checkpointTtlDays?: number | undefined;
   beta?: number | undefined;
+  /** RouterRecipe: the candidate models the router chooses between (default: those scored in your records). */
+  candidates?: Array<string> | undefined;
+  /** RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422). */
   models?: Array<string> | undefined;
   maxQualityDrop?: number | undefined;
+  /** RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]. */
+  scoreRange?: Array<number> | undefined;
   contextText?: string | undefined;
   numTokens?: number | undefined;
   temp?: number | undefined;
@@ -1679,7 +1685,7 @@ export interface RecipeSpec {
     /** score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back. */
     levels?: Array<string | number> | undefined;
   }> | undefined;
-  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
+  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
   maxSeqLen?: number | undefined;
   /** RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs. */
   rubric?: string | Array<EvalRubricItem> | undefined;

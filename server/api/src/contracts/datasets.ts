@@ -73,7 +73,19 @@ export const DatasetRecordSchema = z
     state: z.unknown().optional(),
     questions: z.record(z.string(), z.unknown()).optional(),
     expected_output: z.unknown().optional(),
-    scores: z.record(z.string(), z.number()).optional(),
+    scores: z
+      .record(
+        z.string(),
+        z.preprocess(
+          (value) => (typeof value === "boolean" ? Number(value) : value),
+          z.number(),
+        ),
+      )
+      .optional()
+      .openapi({
+        description:
+          "Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.",
+      }),
     metrics: z.record(z.string(), z.number()).optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
   })

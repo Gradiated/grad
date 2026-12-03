@@ -5,6 +5,16 @@ Records carry ``state`` (text, JSON or a chat; ``messages`` also works), ``quest
 and ``expected_output`` (``{name: answer}``). Only the state and the questions reach the model,
 so labels can't leak.
 
+A ``score`` question's levels are its ``criteria``; it may give ``score_range: [min, max]``
+instead (its levels are then the ratings ``"min"`` to ``"max"``) or with them (one level per
+rating). A numeric answer is a rating of ``score_range``; without one, the level of that name
+(``3`` is level ``"3"``), else, only when no level name is a number, the level at that index.
+Anything else is rejected rather than guessed (``score_number``; ``server/api/src/records.ts``
+``validateScoreNumber`` applies the same rule). A score trained from a schema
+(``DecisionModelRecipe(schema=...)``) carries ``levels`` instead, each level's native value: a
+label is then the level with that value (``level_index``; ``records.ts`` ``levelIndex``). ``noul`` answers are numbers in [0, 1] or
+booleans.
+
 Each record is rendered exactly as a SystemOne request carrying that record's questions is
 rendered for linden-1 (``linden_prompt.Renderer``, a byte-identical copy of linden-1's own
 ``prompt.py``), each question's criteria first reordered to the trained option order. Each
@@ -34,6 +44,7 @@ import itertools
 import json
 import logging
 import math
+import re
 import string
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -43,7 +54,7 @@ from safetensors.torch import save_file
 
 from .. import decision_heads as dh
 from .. import decision_report as dr
-from .. import linden_prompt, score_labels
+from .. import linden_prompt
 from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FORMAT_VERSIONS
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
@@ -130,9 +141,25 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
             raise RecipeDataError(f"Choice question '{name}' needs 2 to {linden_prompt.MAX_OPTIONS} criteria.")
         options = [str(key) for key in criteria]
     elif kind == "score":
+        scale = _score_range(raw.get("score_range"), name)
+        if scale is not None:
+            ratings = [str(v) for v in range(scale[0], scale[1] + 1)]
+            if criteria is None:
+                criteria = ratings
+            elif not isinstance(criteria, list) or len(criteria) != len(ratings):
+                raise RecipeDataError(
+                    f"Score question '{name}' has score_range [{scale[0]}, {scale[1]}] ({len(ratings)} levels) but "
+                    f"criteria {criteria!r}: give one level per rating, or omit criteria."
+                )
         if not isinstance(criteria, list) or not 2 <= len(criteria) <= linden_prompt.MAX_OPTIONS:
-            raise RecipeDataError(f"Score question '{name}' needs an ordered list of 2 to {linden_prompt.MAX_OPTIONS} levels.")
+            raise RecipeDataError(
+                f"Score question '{name}' needs an ordered list of 2 to {linden_prompt.MAX_OPTIONS} levels, or score_range [min, max]."
+            )
         options = [str(i) for i in range(len(criteria))]
+        if scale is not None:
+            if raw.get("levels") is not None:
+                raise RecipeDataError(f"Score question '{name}': give levels or score_range, not both.")
+            return {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria, "score_range": list(scale)}
     elif kind == "noul":
         if criteria is not None and (not isinstance(criteria, dict) or not set(criteria) <= {"true", "false"}):
             raise RecipeDataError(
@@ -146,7 +173,7 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
     if raw.get("levels") is not None:
         if kind != "score":
             raise RecipeDataError(f"Question '{name}': levels apply to score questions only.")
-        out["levels"] = score_labels.check_levels(raw["levels"], len(options), name)
+        out["levels"] = check_levels(raw["levels"], len(options), name)
     return out
 
 
@@ -189,7 +216,12 @@ def parse_questions(
         for name, value in raw.items():
             q = _question(name, value, f"Record '{record_id(rec, index)}'")
             first = questions.setdefault(name, q)
-            if first["type"] != q["type"] or sorted(first["options"]) != sorted(q["options"]):
+            if (
+                first["type"] != q["type"]
+                or sorted(first["options"]) != sorted(q["options"])
+                or first.get("score_range") != q.get("score_range")
+                or ("levels" in q and [_level_key(v) for v in first.get("levels") or []] != [_level_key(v) for v in q["levels"]])
+            ):
                 raise RecipeDataError(
                     f"Question '{name}' is defined differently across records: {first['type']} {first['options']} "
                     f"vs {q['type']} {q['options']}. A name keeps its type and options."
@@ -221,6 +253,107 @@ def parse_questions(
     return questions, warnings
 
 
+#: A level name that reads as a number: decimal digits, an optional sign, fraction and exponent,
+#: surrounded by optional whitespace. Stricter than both float() ("1_0") and JavaScript's Number()
+#: ("0x1"), so the server (records.ts NUMERIC_NAME) and the trainer agree.
+NUMERIC_NAME = re.compile(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*")
+#: The most levels a score_range may span (as the server allows).
+MAX_SCORE_RANGE_LEVELS = 101
+
+
+def _score_range(raw: Any, name: str) -> tuple[int, int] | None:
+    """A score question's ``score_range`` as (min, max) integers with min < max, or None."""
+    if raw is None:
+        return None
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 2
+    ok = ok and all(isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() for v in raw)
+    if not ok or not raw[0] < raw[1] or raw[1] - raw[0] + 1 > MAX_SCORE_RANGE_LEVELS:
+        raise RecipeDataError(
+            f"Score question '{name}' has score_range {raw!r}; it must be [min, max] integers with min < max "
+            f"(at most {MAX_SCORE_RANGE_LEVELS} levels)."
+        )
+    return int(raw[0]), int(raw[1])
+
+
+def number_name(value: float | int) -> str:
+    """How a number reads as a level name, as JavaScript's String(): 3.0 -> "3"."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
+def is_numeric_name(option: str) -> bool:
+    """Whether a score level is named by a number: then numeric answers name levels, never indexes."""
+    return NUMERIC_NAME.fullmatch(option) is not None
+
+
+def score_levels(question: dict[str, Any]) -> list[str]:
+    """A score question's level names: its criteria as text (an object as sorted JSON)."""
+    return [lvl if isinstance(lvl, str) else json.dumps(lvl, sort_keys=True) for lvl in question["criteria"]]
+
+
+def score_number(question: dict[str, Any], answer: float | int, name: str) -> int:
+    """The level index a number answers for a score question (the rule ``records.ts``
+    ``validateScoreNumber`` applies too): a rating of ``score_range``; else the level of that name;
+    else, only when no level name is a number, the level at that index. Anything else raises."""
+    levels = score_levels(question)
+    scale = question.get("score_range")
+    if scale is not None:
+        if math.isfinite(answer) and float(answer).is_integer() and scale[0] <= answer <= scale[1]:
+            return int(answer) - scale[0]
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' is not an integer in its score_range [{scale[0]}, {scale[1]}]."
+        )
+    if math.isfinite(answer) and number_name(answer) in levels:
+        return levels.index(number_name(answer))
+    if any(is_numeric_name(level) for level in levels):
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' names no level of {levels}. Those levels are numbers, so a "
+            "number is read as a level name, not an index; answer with a level, or set score_range."
+        )
+    if math.isfinite(answer) and float(answer).is_integer() and 0 <= answer < len(levels):
+        return int(answer)
+    raise RecipeDataError(
+        f"Answer {answer!r} for score question '{name}' is neither a level of {levels} nor a level index "
+        f"(0-{len(levels) - 1})."
+    )
+
+
+def _level_key(value: Any) -> tuple[str, Any] | None:
+    """A level value compared by value: a number and a numeric name are equal ("3" is 3), text
+    as written; NaN and infinities are no level (``None``)."""
+    if isinstance(value, bool):
+        return ("b", value)
+    if isinstance(value, (int, float)):
+        return ("n", float(value)) if math.isfinite(value) else None
+    if isinstance(value, str):
+        return ("n", float(value)) if is_numeric_name(value) else ("s", value)
+    return None
+
+
+def check_levels(levels: Any, count: int, name: str) -> list[Any]:
+    """A score question's ``levels`` (``DecisionModelRecipe(schema=...)``): ``count`` distinct
+    strings or finite numbers, each level's native value in level order."""
+    keys = [_level_key(v) for v in levels] if isinstance(levels, list) else []
+    if (
+        not isinstance(levels, list)
+        or len(levels) != count
+        or any(isinstance(v, bool) or not isinstance(v, (str, int, float)) or k is None for v, k in zip(levels, keys))
+        or len(set(keys)) != len(keys)
+    ):
+        raise RecipeDataError(f"Score question '{name}': levels must be {count} distinct strings or numbers, one per level.")
+    return list(levels)
+
+
+def level_index(question: dict[str, Any], answer: Any, name: str) -> int:
+    """With ``levels``, a label is the level with that value (``3`` or ``"3"`` is the level whose
+    value is 3, ``"low"`` the level ``"low"``), whatever the levels' descriptions. Nothing else is
+    guessed: no indexes, no level names (``records.ts`` ``levelIndex`` applies the same rule)."""
+    key = _level_key(answer)
+    for index, level in enumerate(question["levels"]):
+        if key is not None and _level_key(level) == key:
+            return index
+    raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not one of its levels {list(question['levels'])}.")
+
+
 def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | int | None:
     """The training label: an option index (choice, score) or P(true) in [0, 1] (noul)."""
     if answer is None:
@@ -233,10 +366,20 @@ def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | i
             return float(answer)
         raise RecipeDataError(f"Answer for noul question '{name}' must be in [0, 1], got {answer!r}.")
     options = question["options"]
+    number = isinstance(answer, (int, float)) and not isinstance(answer, bool)
     if kind == "score":
-        return score_labels.score_index(question, answer, name)
-    if str(answer) in options:
-        return options.index(str(answer))
+        if question.get("levels") is not None:
+            return level_index(question, answer, name)
+        if isinstance(answer, bool):
+            raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not a level or a rating.")
+        if number:
+            return score_number(question, answer, name)
+        levels = score_levels(question)
+        if isinstance(answer, str) and answer in levels:
+            return levels.index(answer)
+    text = number_name(answer) if number and math.isfinite(answer) else str(answer)
+    if text in options:
+        return options.index(text)
     raise RecipeDataError(f"Answer {answer!r} for question '{name}' is not one of {options}.")
 
 

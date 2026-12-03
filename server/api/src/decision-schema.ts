@@ -2,10 +2,9 @@ import type { DatasetRecord } from "./contracts.js";
 import { invalid } from "./errors.js";
 import {
   checkLevels,
-  levelName,
-  numericNamesShift,
-  scoreLabelValid,
-} from "./score-labels.js";
+  isNumericName,
+  validateDecisionAnswer,
+} from "./records.js";
 
 /**
  * recipe.questions: the decision questions a DecisionModelRecipe trains, from the
@@ -24,6 +23,13 @@ export type DecisionQuestionSpec = {
   /** score: each level's native value, in level order (labels map by value). */
   levels?: (string | number)[];
 };
+
+/** A level as text, as #62's records.ts reads score criteria. */
+const levelName = (level: unknown): string => String(level);
+
+/** Numeric level names that aren't 0..K-1: up to 0.2.0-alpha.19 a numeric answer was the index. */
+const numericNamesShift = (names: readonly string[]): boolean =>
+  names.some(isNumericName) && names.some((n, i) => n !== String(i));
 
 /** The trained shape of a question: its type and options (choice names, noul true/false, score 0..K-1). */
 type Shape = {
@@ -145,17 +151,21 @@ const shapeOf = (q: DecisionQuestionSpec): Shape => {
   };
 };
 
-/** An answer recipes/decision.py encode_answer accepts for this question. */
+/** An answer recipes/decision.py encode_answer accepts for this question (records.ts applies the same rule to per-record questions). */
 const validAnswer = (shape: Shape, answer: unknown): boolean => {
-  if (shape.type === "noul")
-    return (
-      typeof answer === "boolean" ||
-      (typeof answer === "number" && answer >= 0 && answer <= 1)
-    );
-  if (shape.type === "score")
-    return scoreLabelValid(shape.names, shape.levels, answer);
-
-  return shape.options.includes(String(answer));
+  const question =
+    shape.type === "score"
+      ? {
+          type: shape.type,
+          options: shape.names,
+          ...(shape.levels ? { levels: shape.levels } : {}),
+        }
+      : { type: shape.type, options: shape.options };
+  try {
+    return validateDecisionAnswer(question, answer, "");
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -168,7 +178,13 @@ export const numericLevelWarnings = (
 ): string[] => {
   const flagged = new Map<string, string[]>();
   const consider = (name: string, q: unknown) => {
-    if (!isRecord(q) || q.type !== "score" || q.levels !== undefined) return;
+    if (
+      !isRecord(q) ||
+      q.type !== "score" ||
+      q.levels !== undefined ||
+      q.score_range !== undefined
+    )
+      return;
     if (!Array.isArray(q.criteria) || flagged.has(name)) return;
     const names = q.criteria.map(levelName);
     if (numericNamesShift(names)) flagged.set(name, names);

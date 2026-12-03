@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import unittest
 
 from helpers import QWEN_ID, Recorder, TempDirCase, TorchCase, run_recipe
 
@@ -547,3 +548,63 @@ class LindenPromptTests(TempDirCase):
         plain = renderer.render("word " * 40000, questions)
         self.assertNotIn(lp.HEADER, plain.prompts["q"][0])
         self.assertTrue(plain.prompts["q"][0].endswith(lp.ANSWER))
+
+
+class ScoreLevelTests(unittest.TestCase):
+    """Score answers given as numbers: a rating of score_range, else a level name, else (only when
+    no level name is a number) an index. server/api/src/records.ts validateScoreNumber agrees."""
+
+    def test_numbers_name_levels_before_indexes(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.recipes.decision import encode_answer, is_numeric_name, number_name, parse_questions, score_number
+
+        def question(**raw):  # type: ignore[no-untyped-def]
+            return parse_questions([{"questions": {"q": {"type": "score", **raw}}}])[0]["q"]
+
+        stars = question(criteria=["1", "2", "3", "4", "5"])
+        self.assertEqual(stars["options"], ["0", "1", "2", "3", "4"])  # decision_bundle v3: indexes
+        self.assertEqual([encode_answer(stars, a, "q") for a in (3, 3.0, "5")], [2, 2, 4])
+        self.assertEqual(score_number(stars, 4, "q"), 3)
+        for answer in (0, 6, 2.5, True):
+            with self.subTest(answer=answer), self.assertRaises(RecipeDataError):
+                encode_answer(stars, answer, "q")
+        with self.assertRaisesRegex(RecipeDataError, "read as a level name, not an index"):
+            encode_answer(stars, 0, "q")
+        words = question(criteria=["low", "mid", "high"])
+        self.assertEqual((encode_answer(words, 2, "q"), encode_answer(words, "mid", "q")), (2, 1))
+        hex_levels = question(criteria=["0x1", "0x2", "0x3"])
+        self.assertEqual(encode_answer(hex_levels, 1, "q"), 1)  # not numeric names: an index
+        for name, numeric in (("1", True), (" 2.5 ", True), ("-3e2", True), (".5", True), ("0x1", False), ("1_0", False), ("inf", False), ("nan", False), ("", False), ("one", False)):
+            self.assertEqual(is_numeric_name(name), numeric, name)
+        self.assertEqual((number_name(3.0), number_name(2.5)), ("3", "2.5"))
+
+    def test_score_range(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.recipes.decision import bundle_questions, encode_answer, parse_questions
+
+        questions, _ = parse_questions([{"questions": {"q": {"type": "score", "score_range": [1, 10]}}}])
+        ten = questions["q"]
+        # The levels are the ratings: linden-1 is asked them, and the bundle stays decision_bundle v3.
+        self.assertEqual((ten["criteria"][0], ten["criteria"][-1], len(ten["options"]), ten["score_range"]), ("1", "10", 10, [1, 10]))
+        self.assertNotIn("score_range", bundle_questions(questions)["q"])
+        self.assertEqual([encode_answer(ten, a, "q") for a in (1, 7, 10.0, "7")], [0, 6, 9, 6])
+        for answer in (0, 11, 7.5):
+            with self.subTest(answer=answer), self.assertRaisesRegex(RecipeDataError, "score_range"):
+                encode_answer(ten, answer, "q")
+        named = parse_questions([{"questions": {"q": {"type": "score", "criteria": ["bad", "ok", "good"], "score_range": [0, 2]}}}])[0]["q"]
+        self.assertEqual((encode_answer(named, 2, "q"), encode_answer(named, "ok", "q")), (2, 1))
+        for bad in (
+            {"type": "score", "criteria": ["a", "b"], "score_range": [1, 5]},
+            {"type": "score", "score_range": [5, 1]},
+            {"type": "score", "score_range": [1.5, 3]},
+            {"type": "score", "score_range": [0, 1000]},
+        ):
+            with self.subTest(bad), self.assertRaises(RecipeDataError):
+                parse_questions([{"questions": {"q": bad}}])
+        with self.assertRaisesRegex(RecipeDataError, "defined differently"):
+            parse_questions(
+                [
+                    {"questions": {"q": {"type": "score", "score_range": [1, 3]}}},
+                    {"questions": {"q": {"type": "score", "criteria": ["1", "2", "3"]}}},
+                ]
+            )
