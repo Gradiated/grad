@@ -204,7 +204,8 @@ describe("dataset storage (Parquet segments)", () => {
       },
     );
 
-    // The same filter again: the view is kept and its job queued anew.
+    // The same filter again: the view is kept and its job queued anew (later).
+    t.clock.advanceSeconds(1);
     const again = await t.json<{ id: string }>("/v1/datasets/src/filter", {
       body: { name: "picked" },
     });
