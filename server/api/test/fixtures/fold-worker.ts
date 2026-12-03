@@ -193,7 +193,19 @@ export const startFoldWorker = (t: {
     const visible =
       spec.mode === "major"
         ? mergeRows([...base, ...changes]).length
-        : (job.dataset_job.base_records ?? 0) + mergeRows(changes).length;
+        : (() => {
+            // As run_fold bounds it: the base's records, the delta's, and as many of the
+            // base's hidden rows as the delta has other rows.
+            const baseRecords = job.dataset_job.base_records ?? 0;
+            const hidden = Math.max(
+              0,
+              (job.dataset_job.base_rows ?? 0) - baseRecords,
+            );
+            const shown = mergeRows(changes).length;
+            return (
+              baseRecords + shown + Math.min(merged.length - shown, hidden)
+            );
+          })();
     const buckets = 2 ** spec.bucket_bits;
     const files: Json[] = [];
     for (let bucket = 0; bucket < buckets; bucket += 1) {
