@@ -99,6 +99,7 @@ def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, thr
     n = threads or int(os.environ.get("GRAD_DUCKDB_THREADS") or 0)
     if n:
         con.execute(f"SET threads = {int(n)}")
+    con.execute("SET TimeZone = 'UTC'")  # timestamps and date bounds are UTC
     con.execute("SET preserve_insertion_order = true")
     con.execute("SET enable_progress_bar = false")
     return con

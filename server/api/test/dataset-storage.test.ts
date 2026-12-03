@@ -5,7 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
-import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
+import {
+  makeTestApp,
+  TRAINER_KEY,
+  WORKSPACE_A,
+  type TestApp,
+} from "./fixtures/app.js";
+import { startFoldWorker } from "./fixtures/fold-worker.js";
+import { workerPlan } from "../src/services/dataset-plan.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
 
 describe("dataset storage (Parquet segments)", () => {
@@ -159,6 +166,53 @@ describe("dataset storage (Parquet segments)", () => {
     }
   });
 
+  it("reports a failed filter instead of an empty view, and runs it again when asked", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0.2");
+    t = await makeTestApp({ foldWorker: false });
+    // A ready source: fold its push with a worker, then stop the worker.
+    const worker = startFoldWorker({
+      request: t.request,
+      token: TRAINER_KEY,
+      queued: () => t.deps.store.datasetJobs.anyQueued(),
+    });
+    const src = await t.json<{ id: string }>("/v1/datasets/src/records", {
+      body: { records: sftRecords(4) },
+    });
+    await t.services.datasetJobs.waitReady(src.body.id, 1, 10_000);
+    await worker.stop();
+
+    const first = await t.json<{ id: string; version: number }>(
+      "/v1/datasets/src/filter",
+      { body: { name: "picked" } },
+    );
+    expect(first.body.version).toBe(0); // its job is still queued
+    const job = await t.services.datasetJobs.filterOf(first.body.id);
+    expect(job?.status).toBe("queued");
+    await t.deps.store.datasetJobs.update(job!.id, {
+      status: "failed",
+      error: "worker crashed",
+    });
+    const view = await t.deps.store.datasets.getById(
+      WORKSPACE_A,
+      first.body.id,
+    );
+    await expect(t.services.datasets.waitFiltered(view!)).rejects.toMatchObject(
+      {
+        code: "dataset_filter_failed",
+      },
+    );
+
+    // The same filter again: the view is kept and its job queued anew.
+    const again = await t.json<{ id: string }>("/v1/datasets/src/filter", {
+      body: { name: "picked" },
+    });
+    expect(again.body.id).toBe(first.body.id);
+    const rerun = await t.services.datasetJobs.filterOf(first.body.id);
+    expect(rerun?.id).not.toBe(job!.id);
+    expect(rerun?.status).toBe("queued");
+  });
+
   it("filters and samples in a dataset job, into a readable view", async () => {
     const records = Array.from({ length: 40 }, (_, i) => ({
       id: `r${i}`,
@@ -202,12 +256,14 @@ describe("dataset storage (Parquet segments)", () => {
     await t.json("/v1/datasets/out/records", {
       body: { records: sftRecords(5).map((r, i) => ({ ...r, id: `e${i}` })) },
     });
+    let exportId = "";
     for (const format of ["jsonl", "parquet"] as const) {
       const created = await t.json<{ id: string; status: string }>(
         "/v1/datasets/out/exports",
         { body: { format } },
       );
       expect(created.status).toBe(202);
+      exportId = created.body.id;
       let done: {
         status: string;
         files: Array<{ url: string; rows: number }>;
@@ -237,6 +293,13 @@ describe("dataset storage (Parquet segments)", () => {
     }
     const missing = await t.json("/v1/datasets/out/exports/dsj_nope");
     expect(missing.status).toBe(404);
+    // A day before the orphan sweep removes its files, an export reads as expired.
+    t.clock.advanceDays(7);
+    const expired = await t.json(`/v1/datasets/out/exports/${exportId}`);
+    expect([expired.status, expired.body.code]).toEqual([
+      410,
+      "export_expired",
+    ]);
   });
 
   it("refuses to train on a dataset bigger than a trainer copies locally", async () => {
@@ -402,5 +465,56 @@ describe("eval worker segment reads", () => {
     await expect(down.segment(ref).slice(0, 4)).rejects.toBeInstanceOf(
       ServerUnavailable,
     );
+  });
+});
+
+describe("filter read plans", () => {
+  const file = (key: string, min: string | null, max: string | null) => ({
+    bucket: 0,
+    ordinal: 0,
+    key,
+    rows: 10,
+    records: 10,
+    bytes: 100,
+    min_ts: min,
+    max_ts: max,
+  });
+  const version = {
+    dataset_id: "ds_1",
+    version: 3,
+    state: "ready" as const,
+    record_count: 30,
+    base: {
+      id: "f1",
+      kind: "base" as const,
+      version: 2,
+      bucket_bits: 0,
+      rows: 30,
+      records: 30,
+      bytes: 300,
+      files: [
+        file("jan", "2025-01-01T00:00:00.000Z", "2025-01-31T00:00:00.000Z"),
+        file("feb", "2025-02-01T00:00:00.000Z", "2025-02-28T00:00:00.000Z"),
+        file("none", null, null),
+      ],
+    },
+    delta: null,
+  };
+  const storage = {
+    presignDownload: async (key: string) => key,
+  } as unknown as Parameters<typeof workerPlan>[0];
+  const keys = async (range: { after?: number; before?: number }) =>
+    (await workerPlan(storage, version, range)).base.map((f) => f.url);
+
+  it("leaves out base files with no record in a time-bounded filter's range", async () => {
+    expect(await keys({})).toEqual(["jan", "feb", "none"]);
+    expect(await keys({ after: Date.parse("2025-02-01") })).toEqual(["feb"]);
+    expect(await keys({ before: Date.parse("2025-02-01") })).toEqual(["jan"]);
+    expect(
+      await keys({
+        after: Date.parse("2025-01-15"),
+        before: Date.parse("2025-02-02"),
+      }),
+    ).toEqual(["jan", "feb"]);
   });
 });

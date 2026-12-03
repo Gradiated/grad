@@ -473,7 +473,14 @@ export const createDatasetService = (
       const now =
         (await store.datasets.getById(view.workspace_id, view.id)) ?? view;
       const job = await datasetJobs.filterOf(view.id);
-      const finished = !job || !["queued", "running"].includes(job.status);
+      // A failed filter is an error, never an empty view; asking again re-runs it.
+      if (job && (job.status === "failed" || job.status === "cancelled")) {
+        throw conflict(
+          "dataset_filter_failed",
+          `The filter job for view '${now.name}' ${job.status}${job.error ? `: ${job.error}` : ""}. Run the same filter again to retry.`,
+        );
+      }
+      const finished = job !== null && job.status === "completed";
       if (
         (finished && now.ready_version >= now.version) ||
         Date.now() >= deadline
@@ -763,8 +770,36 @@ export const createDatasetService = (
         version: source.version.version,
         filter,
       };
+      const queue = (viewId: string) =>
+        datasetJobs.requestFilter({
+          workspaceId,
+          viewId,
+          source: {
+            dataset_id: source.dataset.id,
+            version: source.version.version,
+          },
+          filter: filter as Record<string, unknown>,
+          sample: filter.sample
+            ? { size: filter.sample.size, seed: filter.sample.seed ?? 0 }
+            : null,
+        });
       if (existing) {
         if (canonicalJson(existing.metadata.view) === canonicalJson(view)) {
+          // The same filter again: a view whose job failed (or never ran) runs it again.
+          const job = await datasetJobs.filterOf(existing.id);
+          if (
+            existing.version === 0 &&
+            (!job || job.status === "failed" || job.status === "cancelled")
+          ) {
+            await queue(existing.id);
+            return {
+              dataset:
+                options?.wait === false
+                  ? existing
+                  : await waitFiltered(existing),
+              created: false,
+            };
+          }
           return { dataset: existing, created: false };
         }
         throw conflict(
@@ -776,26 +811,19 @@ export const createDatasetService = (
       // A dataset job writes the matches (docs/DATASET_STORAGE.md): the view
       // exists at once (version 0) and folds its version 1 when they land.
       compileFilter(filter); // 422 on a malformed condition, before anything exists
-      const dataset = await store.datasets.create({
-        workspaceId,
-        name: target,
-        metadata: { view },
+      // The view and its job commit together: never a view without the job that fills it.
+      const dataset = await store.transaction(async () => {
+        const created = await store.datasets.create({
+          workspaceId,
+          name: target,
+          metadata: { view },
+        });
+        if (created) await queue(created.id);
+        return created;
       });
       // A concurrent identical filter won the race.
       if (!dataset)
         return { dataset: await get(workspaceId, target), created: false };
-      await datasetJobs.requestFilter({
-        workspaceId,
-        viewId: dataset.id,
-        source: {
-          dataset_id: source.dataset.id,
-          version: source.version.version,
-        },
-        filter: filter as Record<string, unknown>,
-        sample: filter.sample
-          ? { size: filter.sample.size, seed: filter.sample.seed ?? 0 }
-          : null,
-      });
 
       return {
         dataset:

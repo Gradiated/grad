@@ -8,7 +8,7 @@ import type {
   WorkerUploadRequestSchema,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
-import { conflict, errorMessage, notFound } from "../errors.js";
+import { ApiError, conflict, errorMessage, notFound } from "../errors.js";
 import { metrics } from "../telemetry/metrics.js";
 import { log } from "../telemetry/log.js";
 import type {
@@ -63,6 +63,24 @@ const isUniqueViolation = (error: unknown): boolean =>
   typeof error === "object" &&
   error !== null &&
   (error as { code?: unknown }).code === "23505";
+
+/** A filter's created_after / created_before as epoch ms (unparseable: open). */
+const timeRange = (
+  filter: Record<string, unknown>,
+): { after?: number; before?: number } => {
+  const ms = (value: unknown) => {
+    if (typeof value !== "string") return undefined;
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? undefined : parsed;
+  };
+  const after = ms(filter.created_after);
+  const before = ms(filter.created_before);
+
+  return {
+    ...(after !== undefined ? { after } : {}),
+    ...(before !== undefined ? { before } : {}),
+  };
+};
 
 export const foldSettings = (): FoldSettings => ({
   majorRatio: Number(process.env.GRAD_DATASET_MAJOR_FOLD_RATIO ?? 0.1),
@@ -252,7 +270,11 @@ export const createDatasetJobService = (
       workspace_id: job.workspace_id,
       dataset_id: job.dataset_id,
       op: job.op,
-      plan: await workerPlan(storage, version),
+      plan: await workerPlan(
+        storage,
+        version,
+        job.op === "filter" ? timeRange(params.filter ?? {}) : {},
+      ),
       ...(job.op === "filter"
         ? {
             filter: params.filter ?? {},
@@ -446,6 +468,22 @@ export const createDatasetJobService = (
     getExport: async (workspaceId, id) => {
       const job = await store.datasetJobs.get(workspaceId, id);
       if (!job || job.op !== "export") throw notFound("export", id);
+      // Its files are job blobs, which the orphan sweep removes after
+      // orphanBlobDays: a day before that, the export reads as expired.
+      const keepDays = Math.max(1, deps.settings.orphanBlobDays - 1);
+      if (
+        job.status === "completed" &&
+        job.finished_at &&
+        clock.now().getTime() - Date.parse(job.finished_at) >
+          keepDays * 86_400_000
+      ) {
+        throw new ApiError(
+          410,
+          "export_expired",
+          "Export expired",
+          `Export '${id}' finished more than ${keepDays} days ago and its files are gone; create a new export.`,
+        );
+      }
       return job;
     },
 
