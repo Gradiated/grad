@@ -62,7 +62,7 @@ r.answers.urgency.expected                   # score: the probability-weighted m
 r.id, r.version                              # log the decision ID beside your own outcome
 ```
 
-- `decide(x, only=["escalate"])` asks a subset (`r.value` is the answer of a one-question call); `decide_many(xs, concurrency=8)` keeps input order; `await triage.adecide(x)` and `adecide_many` don't block the event loop.
+- `decide(x, only=["escalate"])` asks a subset (`r.value` is the answer of a one-question call); `decide_many(xs, concurrency=8)` keeps input order; `await triage.adecide(x)` and `adecide_many` don't block the event loop (`adecide`'s `timeout` counts from the call). A handle runs at most 64 requests at once (`decide_many` raises it to its `concurrency`); more wait for a slot, and the wait doesn't count against their timeout.
 - It always sends the **trained** question wording from the deployed version, so production prompts match training.
 - On first use it checks your schema against the deployed version's contract: a question, type, option or score level count the model wasn't trained on raises `grad.ContractMismatch` with one line per difference; different wording only logs a warning.
 - Failures raise typed errors after retrying 408/429/5xx and connection failures within `timeout` (default 30 s): `grad.ModelNotFound`, `grad.RateLimited`, `grad.Unavailable` (`grad.DeadlineExceeded` past the timeout), `grad.InvalidInput`. Pass `default=Triage(...)` to get that answer (with `r.fallback`) when the deployed model can't answer; `ContractMismatch` and argument errors always raise. Field names `answers`, `data`, `fallback`, `id`, `model`, `usage`, `value`, `values` and `version` are reserved for the result's metadata.

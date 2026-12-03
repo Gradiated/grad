@@ -226,7 +226,12 @@ def _question(name: str, raw: Any, definition: Any) -> DecisionContractQuestion:
     levels = raw.get("levels")
     if levels is None and isinstance(definition, Mapping):
         levels = definition.get("levels")
-    native = tuple(levels) if isinstance(levels, Sequence) and not isinstance(levels, str) and len(levels) == len(options) else None
+    native: tuple[Any, ...] | None = None
+    if levels is not None:
+        if kind != "score" or not isinstance(levels, Sequence) or isinstance(levels, str) or len(levels) != len(options):
+            # A malformed scale can't be checked; dropping it would pass a mismatch silently.
+            raise ContractError(f"The deployed question {name!r} has malformed levels (one per option, score questions only).")
+        native = tuple(levels)
     if not isinstance(wording, Mapping) or "criteria" not in wording:
         return DecisionContractQuestion(name, str(kind), tuple(map(str, options)), defined=False, levels=native)
     return DecisionContractQuestion(

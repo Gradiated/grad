@@ -533,3 +533,60 @@ async fn a_failure_falls_back_to_a_model_the_call_allows() {
         Err(Error::InvalidInput(_))
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_metadata_load_falls_back_at_once_until_the_backoff_passes() {
+    let task = format!("/api/v1/workspaces/{WS}/tasks/support-router");
+    let down = task.clone();
+    let srv = MockServer::start(move |r: &Recorded| {
+        if r.method == "GET" && r.path() == down {
+            return Reply::problem(503, "unavailable", "down");
+        }
+        cloud(r)
+    });
+    let c = client(&srv);
+    let router = c
+        .router::<String>(
+            "support-router",
+            RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert!(
+        router
+            .select(&messages(), SelectOptions::default())
+            .await
+            .unwrap()
+            .fallback
+    );
+    let loads = srv.count("GET", &task);
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        assert!(
+            router
+                .select(&messages(), SelectOptions::default())
+                .await
+                .unwrap()
+                .fallback
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(srv.count("GET", &task), loads);
+    // A cold handle with no fallback doesn't wait for a load per call either.
+    let cold = c
+        .router::<String>("support-router", RouterOptions::default())
+        .unwrap();
+    assert!(cold
+        .select(&messages(), SelectOptions::default())
+        .await
+        .is_err());
+    let started = std::time::Instant::now();
+    assert!(cold
+        .select(&messages(), SelectOptions::default())
+        .await
+        .is_err());
+    assert!(started.elapsed() < Duration::from_millis(100));
+}

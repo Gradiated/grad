@@ -528,5 +528,215 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(r.urgency, 3)
 
 
+
+def _trickle_server(*, stall_headers: bool = False) -> tuple[Any, int, list[int]]:
+    """A local HTTP server that sends one body byte every 50 ms (or never sends headers)."""
+    import socket
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    peak = [0, 0]  # open connections now, at most
+
+    def serve(conn: Any) -> None:
+        peak[0] += 1
+        peak[1] = max(peak)
+        try:
+            conn.recv(65536)
+            if stall_headers:
+                time.sleep(3)
+                return
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n")
+            for _ in range(60):
+                conn.sendall(b" ")
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            peak[0] -= 1
+            conn.close()
+
+    def accept() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return srv, srv.getsockname()[1], peak
+
+
+def _call_threads() -> int:
+    return sum(t.name == "grad-call" for t in threading.enumerate())
+
+
+class RecheckRegressionTests(unittest.TestCase):
+    """Regressions from the #67 re-check (each test names its item)."""
+
+    def _ordinal(self, values: list[str], described: dict[str, str] | None = None) -> dict[str, Any]:
+        mood: dict[str, Any] = {"type": "string", "enum": values, "x-grad-ordinal": True, "description": "How upset?"}
+        if described:
+            mood["x-grad-options"] = described
+        return {"type": "object", "properties": {"mood": mood}}
+
+    def _mood_cloud(self, criteria: list[Any], levels: list[Any] | None = None) -> Cloud:
+        question: dict[str, Any] = {"type": "score", "options": [str(i) for i in range(len(criteria))], "instructions": "How upset?", "criteria": criteria}
+        if levels is not None:
+            question["levels"] = levels
+        return Cloud(adapter={"format": "decision_bundle", "source": {"kind": "grad", "artifact_id": ARTIFACT}, "questions": {"mood": question}})
+
+    def test_1_a_reversed_text_scale_is_an_error(self) -> None:
+        reversed_check = client(self._mood_cloud(["high", "mid", "low"])).decision("support-triage", schema=self._ordinal(["low", "mid", "high"])).check()
+        self.assertFalse(reversed_check.ok)
+        self.assertIn("mood: trained on levels ['high', 'mid', 'low'], your schema's are ['low', 'mid', 'high']", reversed_check.errors[0])
+        # Undescribed ordinal: its values are the level names, so other names are another scale.
+        other = client(self._mood_cloud(["calm", "annoyed", "furious"])).decision("support-triage", schema=self._ordinal(["low", "mid", "high"])).check()
+        self.assertFalse(other.ok)
+        # The same names in the same order pass; so does identical described wording.
+        self.assertTrue(client(self._mood_cloud(["low", "mid", "high"])).decision("support-triage", schema=self._ordinal(["low", "mid", "high"])).check().ok)
+        described = {"low": "Calm", "mid": "Annoyed", "high": "Furious"}
+        self.assertTrue(client(self._mood_cloud(["Calm", "Annoyed", "Furious"])).decision("support-triage", schema=self._ordinal(["low", "mid", "high"], described)).check().ok)
+        # Described levels in another order are reordered.
+        self.assertFalse(client(self._mood_cloud(["Furious", "Annoyed", "Calm"])).decision("support-triage", schema=self._ordinal(["low", "mid", "high"], described)).check().ok)
+
+    def test_1_a_partly_described_numeric_scale_is_checked(self) -> None:
+        schema = {"type": "object", "properties": {"mood": {"type": "integer", "minimum": 0, "maximum": 2, "description": "How upset?"}}}
+        shifted = client(self._mood_cloud(["1 - calm", "2", "3"])).decision("support-triage", schema=schema).check()
+        self.assertFalse(shifted.ok)
+        self.assertIn("mood: trained on levels ['1 - calm', '2', '3'], your schema's are [0, 1, 2]", shifted.errors[0])
+        one_based = {"type": "object", "properties": {"mood": {"type": "integer", "minimum": 1, "maximum": 3, "description": "How upset?"}}}
+        self.assertTrue(client(self._mood_cloud(["1 - calm", "2", "3: furious"])).decision("support-triage", schema=one_based).check().ok)
+        # Descriptions that merely start with a number aren't numbered levels.
+        self.assertTrue(client(self._mood_cloud(["0 issues", "1-2 issues", "3+ issues"])).decision("support-triage", schema=schema).check().ok)
+        self.assertTrue(client(self._mood_cloud([0, 1, 2])).decision("support-triage", schema=schema).check().ok)
+
+    def test_4_malformed_levels_raise_instead_of_being_dropped(self) -> None:
+        for levels in ([1, 2], "123", [1, 2, 3, 4]):
+            with self.subTest(levels=levels), self.assertRaisesRegex(grad.GradError, "malformed levels"):
+                client(self._mood_cloud(["a", "b", "c"], levels)).model("support-triage").contract()  # type: ignore[arg-type]
+
+    def test_2_threads_return_to_baseline_after_deadlines_on_a_trickling_server(self) -> None:
+        from grad.deployed import Slots, timed_request
+
+        for stall in (False, True):
+            with self.subTest(stall_headers=stall):
+                srv, port, _ = _trickle_server(stall_headers=stall)
+                self.addCleanup(srv.close)
+                http = httpx.Client()
+                self.addCleanup(http.close)
+                slots = Slots()
+                baseline = _call_threads()
+                for _ in range(10):
+                    with self.assertRaises((TimeoutError, httpx.TimeoutException)):
+                        timed_request(http, "POST", f"http://127.0.0.1:{port}/", headers={}, content=b"{}", deadline=time.monotonic() + 0.2, slots=slots)
+                until = time.monotonic() + 1.5
+                while _call_threads() > baseline and time.monotonic() < until:
+                    time.sleep(0.02)
+                self.assertEqual(_call_threads(), baseline)
+                self.assertEqual(slots.in_use, 0)
+
+    def test_2_slots_bound_threads_and_queue_time_doesnt_count(self) -> None:
+        import socket
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(64)
+        self.addCleanup(srv.close)
+        open_now = [0, 0]
+        lock = threading.Lock()
+
+        def serve(conn: Any) -> None:
+            with lock:
+                open_now[0] += 1
+                open_now[1] = max(open_now)
+            try:
+                conn.recv(65536)
+                time.sleep(0.3)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            finally:
+                with lock:
+                    open_now[0] -= 1
+                conn.close()
+
+        def accept() -> None:
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        from grad.deployed import Slots, timed_request
+
+        http = httpx.Client(limits=httpx.Limits(max_connections=None, max_keepalive_connections=0))
+        self.addCleanup(http.close)
+        slots = Slots(2)
+        url = f"http://127.0.0.1:{srv.getsockname()[1]}/"
+        results: list[Any] = []
+
+        def one() -> None:
+            # 0.5 s each; six calls through two slots take ~0.9 s, which only fits if waiting doesn't count.
+            results.append(timed_request(http, "POST", url, headers={}, content=b"{}", deadline=time.monotonic() + 0.5, slots=slots)[0].status_code)
+
+        callers = [threading.Thread(target=one) for _ in range(6)]
+        for t in callers:
+            t.start()
+        for t in callers:
+            t.join(5)
+        self.assertEqual(results, [200] * 6)
+        self.assertLessEqual(open_now[1], 2)
+
+    def test_2_a_real_gzip_response_is_decoded(self) -> None:
+        import gzip
+        import http.server
+
+        body = gzip.compress(b'{"ok": true}')
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        from grad.deployed import Slots, timed_request
+
+        with httpx.Client() as http:
+            resp, _ = timed_request(http, "POST", f"http://127.0.0.1:{server.server_port}/", headers={}, content=b"{}", deadline=time.monotonic() + 5, slots=Slots())
+        self.assertEqual(resp.json(), {"ok": True})
+
+    def test_3_adecide_is_a_hard_deadline_from_entry(self) -> None:
+        def slow(request: httpx.Request) -> httpx.Response:
+            time.sleep(1.0)
+            return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 0.9}}})
+
+        triage = client(Cloud(systemone=slow)).decision("support-triage", schema=TRIAGE)
+        triage.contract()
+
+        async def run() -> tuple[float, Any]:
+            started = time.monotonic()
+            with self.assertRaises(DeadlineExceeded):
+                await triage.adecide(TICKET, only=["escalate"], timeout=0.2)
+            elapsed = time.monotonic() - started
+            fallback = await triage.adecide(TICKET, only=["escalate"], timeout=0.2, default={"escalate": True, "category": "billing", "urgency": 1})
+            return elapsed, fallback
+
+        with self.assertLogs("grad.models", "WARNING"):
+            elapsed, fallback = asyncio.run(run())
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(fallback.fallback)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,12 +38,17 @@ pub const ROUTER_INFO_TTL: Duration = Duration::from_secs(300);
 /// How long a background metadata load may take; it never counts against a select's timeout.
 pub const ROUTER_INFO_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// After a failed metadata load, calls fall back at once for this long before another load is tried.
+pub const ROUTER_INFO_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
 type InfoLoad = watch::Receiver<Option<std::result::Result<RouterInfo, String>>>;
 
 #[derive(Default)]
 struct InfoState {
     info: Option<(RouterInfo, Instant)>,
     loading: Option<InfoLoad>,
+    /// The last metadata load's failure, while backing off.
+    failed: Option<(String, Instant)>,
 }
 
 const QUESTION: &str = "model";
@@ -160,7 +165,12 @@ pub struct SelectOptions<M = String> {
 
 impl<M> Default for SelectOptions<M> {
     fn default() -> Self {
-        SelectOptions { candidates: None, timeout: None, strict: false, fallback: None }
+        SelectOptions {
+            candidates: None,
+            timeout: None,
+            strict: false,
+            fallback: None,
+        }
     }
 }
 
@@ -307,8 +317,14 @@ impl<M: Candidate> Router<M> {
         candidates: &[M],
         options: SelectOptions<M>,
     ) -> Result<RouterSelection<M>> {
-        self.select(messages, SelectOptions { candidates: Some(candidates.to_vec()), ..options })
-            .await
+        self.select(
+            messages,
+            SelectOptions {
+                candidates: Some(candidates.to_vec()),
+                ..options
+            },
+        )
+        .await
     }
 
     async fn select_ids(
@@ -422,7 +438,7 @@ impl<M: Candidate> Router<M> {
         if refresh {
             self.info.lock().unwrap().info = None;
         }
-        match self.refresh() {
+        match self.load(true) {
             None => Ok(self.cached().expect("fresh metadata is cached")),
             Some(load) => tokio::time::timeout(
                 ROUTER_INFO_LOAD_TIMEOUT + Duration::from_secs(1),
@@ -456,8 +472,14 @@ impl<M: Candidate> Router<M> {
     }
 
     /// Starts a background metadata load under its own budget unless the cached copy is fresh
-    /// or a load is running; returns the running load, or `None` when the cache is fresh.
+    /// or a load is running; returns the running load, or `None` when the cache is fresh. Within
+    /// [`ROUTER_INFO_FAILURE_BACKOFF`] of a failed load it returns that failure at once instead.
     fn refresh(&self) -> Option<InfoLoad> {
+        self.load(false)
+    }
+
+    /// [`Self::refresh`]; `force` ignores the failure backoff.
+    fn load(&self, force: bool) -> Option<InfoLoad> {
         let mut state = self.info.lock().unwrap();
         if state
             .info
@@ -468,6 +490,12 @@ impl<M: Candidate> Router<M> {
         }
         if let Some(load) = &state.loading {
             return Some(load.clone());
+        }
+        if let Some((why, at)) = &state.failed {
+            if !force && at.elapsed() < ROUTER_INFO_FAILURE_BACKOFF {
+                let (_, failed) = watch::channel(Some(Err(why.clone())));
+                return Some(failed);
+            }
         }
         let (tx, rx) = watch::channel(None);
         state.loading = Some(rx.clone());
@@ -481,8 +509,12 @@ impl<M: Candidate> Router<M> {
                 };
             {
                 let mut state = this.info.lock().unwrap();
-                if let Ok(info) = &result {
-                    state.info = Some((info.clone(), Instant::now()));
+                match &result {
+                    Ok(info) => {
+                        state.info = Some((info.clone(), Instant::now()));
+                        state.failed = None;
+                    }
+                    Err(why) => state.failed = Some((why.clone(), Instant::now())),
                 }
                 state.loading = None;
             }

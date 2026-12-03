@@ -389,12 +389,21 @@ fn contract_question(
     } else {
         definition.filter(|d| d.get("criteria").is_some())
     };
-    let levels = raw
+    let levels = match raw
         .get("levels")
-        .or_else(|| definition.and_then(|d| d.get("levels")))
-        .and_then(Value::as_array)
-        .filter(|l| l.len() == options.len())
-        .cloned();
+        .filter(|l| !l.is_null())
+        .or_else(|| definition.and_then(|d| d.get("levels")).filter(|l| !l.is_null()))
+    {
+        None => None,
+        // A malformed scale can't be checked; dropping it would pass a mismatch silently.
+        Some(Value::Array(l)) if kind == "score" && l.len() == options.len() => Some(l.clone()),
+        Some(_) => {
+            return Err(format!(
+                "the deployed question {:?} has malformed levels (one per option, score questions only)",
+                name
+            ))
+        }
+    };
     Ok(match wording {
         Some(w) => ContractQuestion {
             name: name.into(),

@@ -13,6 +13,8 @@ under a hard ``timeout`` and raises typed errors; it falls back only to an expli
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -24,6 +26,7 @@ from .deployed import (
     DEFAULT_CONCURRENCY,
     GENERATION_ID_HEADER,
     ContractMismatch,
+    DeadlineExceeded,
     DeployedModel,
     DeployedModelError,
     InvalidInput,
@@ -32,6 +35,7 @@ from .deployed import (
     Unavailable,
     Usage,
     log,
+    positive,
     run_async,
     run_many,
 )
@@ -192,11 +196,21 @@ class DecisionModel(DeployedModel, Generic[T]):
     ) -> list[DecisionResult[T]]:
         """``decide`` for each of ``xs``, ``concurrency`` at a time; results in input order. Each call
         has its own ``timeout``; without ``default`` the first failure raises after all finish."""
+        self._slots.at_least(concurrency if isinstance(concurrency, int) else 0)
         return run_many(lambda x: self.decide(x, only=only, default=default, timeout=timeout), xs, concurrency)
 
     async def adecide(self, x: Any, *, only: Sequence[str] | None = None, default: T | None = None, timeout: float | None = None) -> DecisionResult[T]:
-        """``decide`` without blocking the event loop."""
-        return await run_async(self.decide, x, only=only, default=default, timeout=timeout)
+        """``decide`` without blocking the event loop. ``timeout`` is a hard deadline from this call
+        (``DeadlineExceeded``, or ``default`` when given)."""
+        seconds = positive(timeout if timeout is not None else self.timeout, "timeout")
+        asked = self._asked(only)
+        try:
+            return await run_async(self.decide, x, only=only, default=default, timeout=seconds, _within=seconds)
+        except asyncio.TimeoutError:
+            if default is None:
+                raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout") from None
+            log.warning("decision model %s timed out; using default", self.ref)
+            return self._fallback(default, asked)
 
     async def adecide_many(
         self,
@@ -306,37 +320,57 @@ def check_decision(local: Iterable[LocalQuestion], contract: Contract) -> Contra
     return ContractCheck(contract=contract, local_fingerprint=local_fingerprint(local), errors=tuple(errors), warnings=tuple(dict.fromkeys(warnings)))
 
 
-_NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
+_NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_NUMBERED = re.compile(r"(-?[0-9]+(?:\.[0-9]+)?)\s*(?:[-\u2013\u2014:.)]\s+\S.*|\s+\S.*)?", re.DOTALL)
 
 
 def _level_key(value: Any) -> Any:
     """A level value compared across languages: numbers by value, everything else as text."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
-    if isinstance(value, str) and _NUMBER.match(value):
+    if isinstance(value, str) and _NUMBER.fullmatch(value):
         return float(value)
     return str(value)
 
 
+def _level_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
+
+
 def _scale_error(local: LocalQuestion, trained: DecisionContractQuestion) -> str | None:
     """A score whose levels mean other values than your schema's (renumbered, reversed, shifted)
-    maps every answer to the wrong level: an error, not a wording difference. The trained level
-    values come from ``levels`` (a schema-trained model), else from undescribed numeric level
-    names (criteria such as ``["1", ..., "5"]``)."""
-    trained_values: list[Any] | None = None
+    maps every answer to the wrong level: an error, not a wording difference.
+
+    With ``levels`` (a schema-trained model) the trained values are compared with yours. Without
+    them, the trained level names are: identical wording in order is the same scale; numeric
+    names, or names that start with a number ("1 - calm"), must number the levels as your values
+    do; the same names in another order is a reordered scale; and an undescribed string ordinal's
+    values are its level names, so they must match in order."""
+    mismatch = (
+        f"{local.name}: trained on levels {{trained}}, your schema's are {list(local.values)} "
+        "(a renumbered or reordered scale maps answers to the wrong level)"
+    )
     if trained.levels is not None:
-        trained_values = list(trained.levels)
-    elif trained.defined and isinstance(trained.criteria, list) and all(
-        isinstance(c, (int, float, str)) and not isinstance(c, bool) and _level_key(c).__class__ is float for c in trained.criteria
-    ):
-        trained_values = list(trained.criteria)
-    if trained_values is None:
+        if [_level_key(v) for v in trained.levels] != [_level_key(v) for v in local.values]:
+            return mismatch.format(trained=list(trained.levels))
         return None
-    if [_level_key(v) for v in trained_values] != [_level_key(v) for v in local.values]:
-        return (
-            f"{local.name}: trained on levels {trained_values}, your schema's are {list(local.values)} "
-            "(a renumbered or reordered scale maps answers to the wrong level)"
-        )
+    if not trained.defined or not isinstance(trained.criteria, list) or len(trained.criteria) != len(local.values):
+        return None
+    names = [_level_text(c) for c in trained.criteria]
+    local_names = [_level_text(c) for c in local.criteria] if isinstance(local.criteria, list) else None
+    if names == local_names:
+        return None
+    numbered = [m.group(1) if (m := _NUMBERED.fullmatch(n.strip())) else None for n in names]
+    if any(n is not None for n in numbered):
+        for number, value in zip(numbered, local.values):
+            if number is not None and _level_key(number) != _level_key(value):
+                return mismatch.format(trained=names)
+        return None
+    if local_names is not None and sorted(names) == sorted(local_names):
+        return mismatch.format(trained=names)
+    undescribed = local_names is not None and local_names == [_level_text(v) for v in local.values]
+    if undescribed and all(isinstance(v, str) for v in local.values):
+        return mismatch.format(trained=names)
     return None
 
 

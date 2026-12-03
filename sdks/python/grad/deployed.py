@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -68,27 +69,121 @@ def executor() -> ThreadPoolExecutor:
         return _EXECUTOR
 
 
-def bounded(call: Callable[[], T], deadline: float) -> T:
-    """Run ``call`` with a hard overall deadline. httpx timeouts bound each phase of a request
-    (connect, write, each read), not the whole request, so a slow trickle could outlast them.
-    Each call gets its own thread: no shared pool, so concurrent calls never queue against
-    their deadlines."""
+MAX_IN_FLIGHT = 64
+"""Requests one handle runs at once (``decide_many`` raises it to its ``concurrency``); more wait
+for a slot, and that wait doesn't count against their timeout."""
+
+
+class Slots:
+    """Bounds a handle's request threads. A slot is held by the thread doing the request until it
+    really ends, so threads abandoned at a deadline still count until they unwind."""
+
+    def __init__(self, limit: int = MAX_IN_FLIGHT) -> None:
+        self._cond = threading.Condition()
+        self._limit = limit
+        self._used = 0
+
+    def at_least(self, limit: int) -> None:
+        with self._cond:
+            if limit > self._limit:
+                self._limit = limit
+                self._cond.notify_all()
+
+    def acquire(self) -> float:
+        """Take a slot; returns the seconds spent waiting for one."""
+        started = time.monotonic()
+        with self._cond:
+            while self._used >= self._limit:
+                self._cond.wait()
+            self._used += 1
+        return time.monotonic() - started
+
+    def release(self) -> None:
+        with self._cond:
+            self._used -= 1
+            self._cond.notify()
+
+    @property
+    def in_use(self) -> int:
+        with self._cond:
+            return self._used
+
+
+def timed_request(
+    http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots
+) -> tuple[httpx.Response, float]:
+    """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
+    the deadline moved later by the time spent waiting for a slot.
+
+    httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
+    trickling body could outlast them: the request runs on its own thread, the caller stops
+    waiting at the deadline, and the thread reads the body in chunks, stopping at the deadline
+    or when the caller gives up (it also shuts the socket down so a blocked read returns at once).
+    At most one read timeout (the time left when it started) outlives the deadline."""
+    deadline += slots.acquire()
     outcome: dict[str, Any] = {}
+    lock = threading.Lock()
+    state: dict[str, Any] = {"abandoned": False, "response": None}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        slots.release()
+        raise TimeoutError("timed out")
 
     def run() -> None:
         try:
-            outcome["value"] = call()
+            request = http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(remaining))
+            resp = http.send(request, stream=True)
+            try:
+                with lock:
+                    state["response"] = resp
+                if resp.is_stream_consumed:  # Already read (a mock transport).
+                    outcome["value"] = resp
+                    return
+                body = bytearray()
+                for chunk in resp.iter_raw():
+                    body += chunk
+                    if state["abandoned"] or time.monotonic() >= deadline:
+                        raise TimeoutError("timed out")
+                # Raw bytes with the original headers: the copy decodes any content encoding.
+                outcome["value"] = httpx.Response(
+                    resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
+                )
+            finally:
+                resp.close()
         except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
             outcome["error"] = exc
+        finally:
+            slots.release()
 
     worker = threading.Thread(target=run, name="grad-call", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        slots.release()
+        raise
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
+        with lock:
+            state["abandoned"] = True
+            resp = state["response"]
+        if resp is not None:
+            _shutdown(resp)
         raise TimeoutError("timed out")
     if "error" in outcome:
         raise outcome["error"]
-    return outcome["value"]  # type: ignore[no-any-return]
+    return outcome["value"], deadline
+
+
+def _shutdown(resp: httpx.Response) -> None:
+    """Unblock a read in progress on ``resp``'s connection (closing a socket another thread is
+    reading from doesn't wake it; shutting it down does)."""
+    stream = resp.extensions.get("network_stream")
+    sock = stream.get_extra_info("socket") if stream is not None else None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 # -- errors --------------------------------------------------------------------------------
@@ -253,6 +348,7 @@ class DeployedModel:
         self._loading: Future[Contract] | None = None
         self._checked: str | None = None
         self._lock = threading.Lock()
+        self._slots = Slots()
 
     @property
     def name(self) -> str:
@@ -421,13 +517,10 @@ class DeployedModel:
                 accept="application/json", content_type="application/json", extra=None, auth=True, bearer=transport._resolve_bearer_token()
             )
 
-            def send(headers: dict[str, str] = headers, remaining: float = remaining) -> httpx.Response:
-                resp = transport.http.request("POST", url, headers=headers, content=payload, timeout=httpx.Timeout(remaining))
-                resp.read()
-                return resp
-
             try:
-                resp = bounded(send, deadline)
+                resp, deadline = timed_request(
+                    transport.http, "POST", url, headers=headers, content=payload, deadline=deadline, slots=self._slots
+                )
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout", cause=exc) from exc
             except httpx.TransportError as exc:
@@ -475,8 +568,40 @@ def run_many(call: Callable[[T], R], items: Iterable[T], concurrency: int) -> li
     return results
 
 
-async def run_async(call: Callable[..., R], *args: Any, **kwargs: Any) -> R:
-    return await asyncio.to_thread(call, *args, **kwargs)
+async def run_async(call: Callable[..., R], *args: Any, _within: float | None = None, **kwargs: Any) -> R:
+    """``call`` on its own thread (never queued behind a busy default executor), awaited without
+    blocking the event loop. ``_within`` (seconds) is a hard limit from now: past it this raises
+    ``asyncio.TimeoutError`` while the thread finishes on its own deadline."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[R] = loop.create_future()
+
+    def settle(value: Any, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(value)
+
+    def run() -> None:
+        try:
+            value = call(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the awaiting task
+            _notify(loop, settle, None, exc)
+        else:
+            _notify(loop, settle, value, None)
+
+    threading.Thread(target=run, name="grad-async", daemon=True).start()
+    if _within is None:
+        return await future
+    return await asyncio.wait_for(future, _within)
+
+
+def _notify(loop: asyncio.AbstractEventLoop, settle: Callable[[Any, BaseException | None], None], value: Any, error: BaseException | None) -> None:
+    try:
+        loop.call_soon_threadsafe(settle, value, error)
+    except RuntimeError:  # The loop closed while the call ran.
+        pass
 
 
 def positive(value: Any, name: str) -> float:

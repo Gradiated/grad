@@ -24,6 +24,10 @@ const RouterInfoTTL = 5 * time.Minute
 // RouterInfoLoadTimeout bounds a background metadata load; it never counts against a Select's timeout.
 const RouterInfoLoadTimeout = 5 * time.Second
 
+// RouterInfoFailureBackoff is how long after a failed metadata load calls fall back at once
+// instead of loading again.
+const RouterInfoFailureBackoff = 30 * time.Second
+
 const (
 	routerQuestion           = "model"
 	routerGenerationIDHeader = "X-Gradiated-Generation-Id"
@@ -110,6 +114,9 @@ type RouterHandle[M ~string] struct {
 	info    *RouterInfo
 	infoAt  time.Time
 	loading *infoLoad
+	// failed and failedAt: the last metadata load's error, while backing off.
+	failed   error
+	failedAt time.Time
 }
 
 // infoLoad is one background metadata load that every waiting caller shares.
@@ -240,7 +247,7 @@ func (r *RouterHandle[M]) awaitInfo(ctx context.Context) {
 	if loaded {
 		return
 	}
-	if load := r.refresh(); load != nil {
+	if load := r.refresh(false); load != nil {
 		timer := time.NewTimer(RouterInfoLoadTimeout)
 		defer timer.Stop()
 		select {
@@ -272,7 +279,7 @@ func (r *RouterHandle[M]) Info(ctx context.Context, refresh bool) (*RouterInfo, 
 		r.info = nil
 	}
 	r.mu.Unlock()
-	load := r.refresh()
+	load := r.refresh(true)
 	if load == nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -299,7 +306,10 @@ func (r *RouterHandle[M]) Check(ctx context.Context) (*ContractCheck, error) {
 	return checkRouterCandidates(local, info.Contract, r.Fallback), nil
 }
 
-func (r *RouterHandle[M]) refresh() *infoLoad {
+// refresh starts a background metadata load unless the cached copy is fresh or one is in
+// flight. Within RouterInfoFailureBackoff of a failed load it returns that failure at once
+// instead (force ignores the backoff).
+func (r *RouterHandle[M]) refresh(force bool) *infoLoad {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.info != nil && time.Since(r.infoAt) < RouterInfoTTL {
@@ -307,6 +317,11 @@ func (r *RouterHandle[M]) refresh() *infoLoad {
 	}
 	if r.loading != nil {
 		return r.loading
+	}
+	if r.failed != nil && !force && time.Since(r.failedAt) < RouterInfoFailureBackoff {
+		failed := &infoLoad{done: make(chan struct{}), err: r.failed}
+		close(failed.done)
+		return failed
 	}
 	load := &infoLoad{done: make(chan struct{})}
 	r.loading = load
@@ -316,7 +331,9 @@ func (r *RouterHandle[M]) refresh() *infoLoad {
 		info, err := r.fetchInfo(ctx)
 		r.mu.Lock()
 		if err == nil {
-			r.info, r.infoAt = info, time.Now()
+			r.info, r.infoAt, r.failed = info, time.Now(), nil
+		} else {
+			r.failed, r.failedAt = err, time.Now()
 		}
 		load.info, load.err = info, err
 		r.loading = nil
@@ -327,7 +344,7 @@ func (r *RouterHandle[M]) refresh() *infoLoad {
 }
 
 func (r *RouterHandle[M]) currentInfo(ctx context.Context) (*RouterInfo, error) {
-	load := r.refresh()
+	load := r.refresh(false)
 	r.mu.Lock()
 	cached := r.info
 	r.mu.Unlock()
@@ -383,7 +400,7 @@ func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]
 		}
 		model = info.Contract.ServedAs
 	} else if len(r.Candidates) > 0 {
-		r.refresh() // Load the contract in the background, to check the candidates.
+		r.refresh(false) // Load the contract in the background, to check the candidates.
 	}
 	if len(r.Candidates) > 0 {
 		r.mu.Lock()

@@ -462,7 +462,10 @@ pub fn check_decision(local: &[LocalQuestion], contract: &Contract) -> ContractC
                 trained.options.len(),
                 q.options.len()
             ));
-        } else if let Some(scale) = (q.kind == "score").then(|| scale_error(q, trained)).flatten() {
+        } else if let Some(scale) = (q.kind == "score")
+            .then(|| scale_error(q, trained))
+            .flatten()
+        {
             errors.push(scale);
         } else if trained.defined && wording_differs(q, trained) {
             warn(format!(
@@ -517,27 +520,115 @@ fn level_key(v: &Value) -> String {
 fn is_number_name(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
-    !int.is_empty() && !frac.is_empty() && int.bytes().all(|b| b.is_ascii_digit()) && frac.bytes().all(|b| b.is_ascii_digit())
+    !int.is_empty()
+        && !frac.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A score whose levels mean other values than your schema's (renumbered, reversed, shifted) maps
 /// every answer to the wrong level. Trained values come from `levels` (a schema-trained model),
 /// else from undescribed numeric level names.
+fn level_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The number a level name gives its level: "2", "1 - calm", "3: furious", "1. low" (not "1-2 issues").
+fn numbered(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let bytes = name.as_bytes();
+    let mut end = usize::from(bytes.first() == Some(&b'-'));
+    let int_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == int_start {
+        return None;
+    }
+    if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    let (number, rest) = name.split_at(end);
+    if rest.is_empty() {
+        return Some(number);
+    }
+    let after_space = rest.trim_start();
+    if let Some(sep) = after_space
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}' | ':' | '.' | ')'))
+    {
+        let tail = &after_space[sep.len_utf8()..];
+        if tail.starts_with(char::is_whitespace) && !tail.trim_start().is_empty() {
+            return Some(number);
+        }
+    }
+    (after_space.len() < rest.len() && !after_space.is_empty()).then_some(number)
+}
+
+/// A score whose levels mean other values than your schema's (renumbered, reversed, shifted) maps
+/// every answer to the wrong level: an error, not a wording difference.
+///
+/// With `levels` (a schema-trained model) the trained values are compared with yours. Without
+/// them, the trained level names are: identical wording in order is the same scale; numeric names,
+/// or names that start with a number ("1 - calm"), must number the levels as your values do; the
+/// same names in another order is a reordered scale; and an undescribed string ordinal's values
+/// are its level names, so they must match in order.
 fn scale_error(local: &LocalQuestion, trained: &ContractQuestion) -> Option<String> {
-    let values: Vec<Value> = match (&trained.levels, &trained.criteria) {
-        (Some(levels), _) => levels.clone(),
-        (None, Value::Array(names)) if trained.defined && names.iter().all(|n| level_key(n).starts_with("n:")) => names.clone(),
-        _ => return None,
-    };
-    let same = values.len() == local.values.len() && values.iter().zip(&local.values).all(|(a, b)| level_key(a) == level_key(b));
-    (!same).then(|| {
+    let mismatch = |values: Value| {
         format!(
             "{}: trained on levels {}, your schema's are {} (a renumbered or reordered scale maps answers to the wrong level)",
             local.name,
-            Value::Array(values),
+            values,
             Value::Array(local.values.clone())
         )
-    })
+    };
+    if let Some(levels) = &trained.levels {
+        let same = levels.len() == local.values.len()
+            && levels
+                .iter()
+                .zip(&local.values)
+                .all(|(a, b)| level_key(a) == level_key(b));
+        return (!same).then(|| mismatch(Value::Array(levels.clone())));
+    }
+    let Value::Array(criteria) = &trained.criteria else {
+        return None;
+    };
+    if !trained.defined || criteria.len() != local.values.len() {
+        return None;
+    }
+    let names: Vec<String> = criteria.iter().map(level_text).collect();
+    let as_value = || Value::Array(names.iter().cloned().map(Value::String).collect());
+    let local_names: Option<Vec<String>> = local
+        .criteria
+        .as_array()
+        .map(|c| c.iter().map(level_text).collect());
+    if local_names.as_ref() == Some(&names) {
+        return None;
+    }
+    let numbers: Vec<Option<&str>> = names.iter().map(|n| numbered(n)).collect();
+    if numbers.iter().any(Option::is_some) {
+        let same = numbers
+            .iter()
+            .zip(&local.values)
+            .all(|(n, v)| n.is_none_or(|n| level_key(&Value::String(n.into())) == level_key(v)));
+        return (!same).then(|| mismatch(as_value()));
+    }
+    let local_names = local_names?;
+    let (mut a, mut b) = (names.clone(), local_names.clone());
+    a.sort();
+    b.sort();
+    if a == b {
+        return Some(mismatch(as_value()));
+    }
+    let undescribed = local_names == local.values.iter().map(level_text).collect::<Vec<_>>();
+    (undescribed && local.values.iter().all(Value::is_string)).then(|| mismatch(as_value()))
 }
 
 fn wording_differs(local: &LocalQuestion, trained: &ContractQuestion) -> bool {

@@ -41,7 +41,9 @@ const MAX_QUESTIONS: usize = 64;
 const MAX_OPTIONS: usize = 255;
 /// Field names a decision result keeps for its metadata in the SDKs that read answers as
 /// attributes (Python, TypeScript); every SDK rejects them so a schema works in all four.
-pub const RESERVED_NAMES: [&str; 9] = ["answers", "data", "fallback", "id", "model", "usage", "value", "values", "version"];
+pub const RESERVED_NAMES: [&str; 9] = [
+    "answers", "data", "fallback", "id", "model", "usage", "value", "values", "version",
+];
 
 /// A schema field can't be a decision question (`field` names it).
 #[derive(Debug, Clone, PartialEq)]
@@ -302,7 +304,13 @@ fn question(name: &str, prop: &Value, root: &Value) -> Result<LocalQuestion, Dec
                 name, MAX_OPTIONS, count
             )));
         }
-        return score(name, description, (low..=high).collect(), &described, &known);
+        return score(
+            name,
+            description,
+            (low..=high).collect(),
+            &described,
+            &known,
+        );
     }
     let shown = kind.map(str::to_string).unwrap_or_else(|| {
         if schema.get("properties").is_some() {
@@ -365,7 +373,13 @@ fn bound(schema: &Map<String, Value>, inclusive: &str, exclusive: &str, step: i6
     schema
         .get(inclusive)
         .and_then(integer)
-        .or_else(|| schema.get(exclusive).and_then(integer).map(|n| n + step))
+        // Checked: an exclusive bound at i64::MAX/MIN has no integer beyond it (no bound).
+        .or_else(|| {
+            schema
+                .get(exclusive)
+                .and_then(integer)
+                .and_then(|n| n.checked_add(step))
+        })
 }
 
 /// `schema` with `$ref`s, single `allOf` wrappers and nullable `anyOf`/`oneOf` unwrapped; outer keys win.
