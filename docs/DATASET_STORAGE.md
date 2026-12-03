@@ -319,7 +319,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
 | `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | 40% of the container's memory (at most 4 GB), its CPU quota | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). Measured at 800 MB and 2 threads (the Helm import pool's 2 Gi / 2 CPUs): a 2M-row fold peaks at 1.3 GB RSS, and reading a 1M-row base plus a 200k delta runs at 27.6k rows/s. |
 | `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
-| `GRAD_DATASET_PARTITION_THREADS` | the CPU quota, at most 8, within a quarter of free memory | Threads of a fold's partition pass (about 64 MB plus 2 MB per bucket each). |
+| `GRAD_DATASET_PARTITION_THREADS` | the CPU quota, at most 8, within a quarter of free memory | Threads of a fold's partition pass. Each reads ~8 MB batches (sized from the input's row groups) and holds about 100 MB plus 3 MB per bucket: one thread for a 64-bucket fold in a 2 GiB worker. |
 
 ## Consumers
 
