@@ -2201,18 +2201,38 @@ export type DatasetJobStatus =
 
 /** The fields a dataset job keeps in its job's payload. */
 export interface DatasetJobPayload {
+  /** The dataset it writes (a fold's, a filter's view) or reads (an export's). */
   dataset_id: string;
-  op: "fold";
+  op: "fold" | "filter" | "export";
   /** Fold jobs: what the claim decided to fold (set at claim). */
   fold: (FoldInput & { mode: "minor" | "major"; bucket_bits: number }) | null;
+  /** Filter and export jobs: the source version and what to do with it. */
+  params: {
+    source_dataset_id: string;
+    version: number;
+    filter?: Record<string, unknown>;
+    sample?: { size: number; seed: number } | null;
+    format?: "jsonl" | "parquet";
+  } | null;
+  /** Export jobs: the files written (job blobs), once completed. */
+  result: {
+    files: Array<{ key: string; bytes: number; rows: number }>;
+  } | null;
 }
 
 export type DatasetJobRecord = JobFields<DatasetJobStatus> & DatasetJobPayload;
 
 export interface DatasetJobRepository {
   create(
-    input: JobCreate & { datasetId: string; op: DatasetJobPayload["op"] },
+    input: JobCreate & {
+      datasetId: string;
+      op: DatasetJobPayload["op"];
+      params?: DatasetJobPayload["params"];
+    },
   ): Promise<DatasetJobRecord>;
+  get(workspaceId: string, id: string): Promise<DatasetJobRecord | null>;
+  /** The view's filter job (the latest), if any. */
+  filterOf(datasetId: string): Promise<DatasetJobRecord | null>;
   getById(id: string): Promise<DatasetJobRecord | null>;
   /** Whether any dataset job is queued (`running` too: whether any is active). */
   anyQueued(options?: { running?: boolean }): Promise<boolean>;

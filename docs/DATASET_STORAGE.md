@@ -207,6 +207,40 @@ of presigned GETs: the base files per bucket and the delta files. The URLs ask f
 (S3's maximum), but a URL signed with temporary credentials (EKS Pod Identity) dies with them:
 a worker that gets a 403 hands the attempt back, and the next claim fetches a fresh plan.
 
+## Filters, samples and exports
+
+These are dataset jobs too (same kind, ops `filter` and `export`), so the API never scans a
+version.
+
+- **`POST /v1/datasets/{name}/filter`** validates the filter, creates the view dataset (version
+  0, `metadata.view`) and queues a `filter` job. The job runs DuckDB over the source version's
+  plan: filters on merged columns, then an optional deterministic `sample: {size, seed}` (the
+  lowest `md5(seed:id)` of the matches). It writes the matches as the view's ingest parts, which
+  fold like any version. The route waits, bounded by the push wait, for the view to be readable,
+  so SDKs see the view as before. The same filter on the same version returns the same view.
+- **`POST /v1/datasets/{name}/exports`** (`format: jsonl | parquet`, default `jsonl`) queues an
+  `export` job. It writes gzip JSONL files (one record per line, as `GET /records` returns them)
+  or Parquet files (the segment columns without `seq` and `kind`), at most 4M rows each.
+  `GET /v1/datasets/{name}/exports/{id}` returns its status and, once completed, presigned
+  download URLs valid for an hour.
+- **Eval plans** count tasks on a sample of at most 100k records and scale the counts by the
+  version's `record_count`.
+- **Training guard.** The trainer copies a version locally: its stored size, plus the
+  downloaded files at the peak. The run planner refuses a version past
+  `GRAD_TRAIN_MAX_DATASET_GB` of stored size (`422 dataset_too_large_for_training`) and points
+  at a filtered or sampled view.
+
+## Settings
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GRAD_DATASET_PUSH_WAIT_SECONDS` | `30` | How long a push (or a new filter view) waits for its fold before returning the version as pending. |
+| `GRAD_DATASET_READ_WAIT_SECONDS` | `10` | How long a default-version read of a small dataset (no base) waits for a fold already in flight. |
+| `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A dataset with a base folds at most this often. |
+| `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
+| `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
+| `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | DuckDB's | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). |
+
 ## Consumers
 
 - **Trainer** (recipes, `MergedDataset`, Trainer API): reads through `MergedDataset.from_plan`.

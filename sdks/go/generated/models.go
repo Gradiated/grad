@@ -529,6 +529,13 @@ type CreateArtifactImportRequest struct {
 	Name *string `json:"name,omitempty"`
 }
 
+// CreateDatasetExportRequest is generated from the OpenAPI schema.
+type CreateDatasetExportRequest struct {
+	// Version Version to export (default: the latest ready version).
+	Version *int                 `json:"version,omitempty"`
+	Format  *DatasetExportFormat `json:"format,omitempty"`
+}
+
 // CreateDatasetRequest is generated from the OpenAPI schema.
 type CreateDatasetRequest struct {
 	// Name Dataset name: lowercase letters, digits, `.`, `_` and `-`, unique in the workspace.
@@ -709,6 +716,49 @@ type Dataset struct {
 	// ConsoleURL Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
+
+// DatasetExport is generated from the OpenAPI schema.
+type DatasetExport struct {
+	ID      string              `json:"id"`
+	Dataset string              `json:"dataset"`
+	Version int                 `json:"version"`
+	Format  DatasetExportFormat `json:"format"`
+	Status  DatasetExportStatus `json:"status"`
+	// Files Set once completed, in record order.
+	Files      []DatasetExportFilesItem `json:"files"`
+	Error      *string                  `json:"error"`
+	CreatedAt  string                   `json:"created_at"`
+	FinishedAt *string                  `json:"finished_at"`
+}
+
+// DatasetExportFilesItem is generated from the OpenAPI schema.
+type DatasetExportFilesItem struct {
+	// URL Presigned download URL (valid for an hour).
+	URL   string `json:"url"`
+	Bytes int    `json:"bytes"`
+	Rows  int    `json:"rows"`
+}
+
+// DatasetExportFormat jsonl: gzip-compressed JSON Lines, one record per line as `GET /records` returns it. parquet: the grad.dataset/2 columns (docs/DATASET_STORAGE.md) without `seq` and `kind`.
+type DatasetExportFormat string
+
+// Values of DatasetExportFormat.
+const (
+	DatasetExportFormatJsonl   DatasetExportFormat = "jsonl"
+	DatasetExportFormatParquet DatasetExportFormat = "parquet"
+)
+
+// DatasetExportStatus is an enumeration of allowed values.
+type DatasetExportStatus string
+
+// Values of DatasetExportStatus.
+const (
+	DatasetExportStatusQueued    DatasetExportStatus = "queued"
+	DatasetExportStatusRunning   DatasetExportStatus = "running"
+	DatasetExportStatusCompleted DatasetExportStatus = "completed"
+	DatasetExportStatusFailed    DatasetExportStatus = "failed"
+	DatasetExportStatusCancelled DatasetExportStatus = "cancelled"
+)
 
 // DatasetRecord is generated from the OpenAPI schema.
 type DatasetRecord struct {
@@ -1477,10 +1527,18 @@ type FilterDatasetRequest struct {
 	CreatedBefore any `json:"created_before,omitempty"`
 	// IDs Keep only these record ids (what the SDKs send for a filter function they ran locally).
 	IDs []string `json:"ids,omitzero"`
+	// Sample Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones).
+	Sample *FilterDatasetRequestSample `json:"sample,omitempty"`
 	// Version Source version to filter (default: the current version).
 	Version *int `json:"version,omitempty"`
 	// Name Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view.
 	Name *string `json:"name,omitempty"`
+}
+
+// FilterDatasetRequestSample Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones).
+type FilterDatasetRequestSample struct {
+	Size int  `json:"size"`
+	Seed *int `json:"seed,omitempty"`
 }
 
 // ForwardBackwardRequest is generated from the OpenAPI schema.

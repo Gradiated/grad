@@ -1257,12 +1257,24 @@ pub struct FilterDatasetRequest {
     /// Keep only these record ids (what the SDKs send for a filter function they ran locally).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
+    /// Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<FilterDatasetRequestSample>,
     /// Source version to filter (default: the current version).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
     /// Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterDatasetRequestSample {
+    pub size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 /// Generated from the OpenAPI schema `ForwardBackwardResult`.

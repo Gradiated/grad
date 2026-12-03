@@ -417,6 +417,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 created_after: created_after.map(Value::from),
                 created_before: created_before.map(Value::from),
                 ids: (!ids.is_empty()).then_some(ids),
+                sample: None,
                 version,
                 name,
             };

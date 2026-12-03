@@ -192,7 +192,12 @@ describe("POST /v1/datasets/{name}/filter", () => {
       body: { ids: ["nope"] },
     });
     expect(empty.status).toBe(201);
-    expect(empty.body.version).toBe(0);
+    // An empty result is still a ready version (1 pending at creation, then 2).
+    expect(empty.body).toMatchObject({
+      version: 2,
+      ready_version: 2,
+      record_count: 0,
+    });
 
     const bad = await t.json<Json>("/v1/datasets/logs/filter", {
       body: { scores: { s: "high" } },

@@ -711,7 +711,8 @@ export const createDatasetRepository = (
              AND NOT EXISTS (
                SELECT 1 FROM grad_jobs j
                WHERE j.kind = 'dataset' AND j.status IN ('queued', 'running')
-                 AND j.payload->>'op' = 'fold' AND j.payload->>'dataset_id' = v.dataset_id)
+                 AND j.payload->>'op' = 'fold'
+                 AND j.payload->>'dataset_id' = v.dataset_id)
            GROUP BY v.dataset_id, d.workspace_id
            ORDER BY since LIMIT $1`,
           [limit],
@@ -724,7 +725,11 @@ export const createDatasetRepository = (
     partsOf: (datasetId, version) => partsBetween(datasetId, 0, version),
     oldestPending: async () => {
       const [row] = await db.query(
-        "SELECT min(created_at) AS since FROM grad_dataset_versions WHERE state = 'pending'",
+        // A view's empty version 1 waits for its filter job, not a fold.
+        `SELECT min(v.created_at) AS since FROM grad_dataset_versions v
+         WHERE v.state = 'pending' AND EXISTS (
+           SELECT 1 FROM grad_dataset_parts p
+           WHERE p.dataset_id = v.dataset_id AND p.version = v.version)`,
       );
 
       return isoN(row?.since);

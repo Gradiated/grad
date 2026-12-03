@@ -283,6 +283,7 @@ CompleteTrainerJobRequest = TypedDict(
         "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable']]",
         "stop_reason": "NotRequired[Literal['budget', 'insufficient_balance']]",
         "fold": "NotRequired[dict[str, Any]]",
+        "dataset_result": "NotRequired[dict[str, Any]]",
         "import_summary": "NotRequired[dict[str, Any]]",
     },
 )
@@ -330,6 +331,14 @@ CreateArtifactImportRequest = TypedDict(
         "base_model": "str",
         "format": "NotRequired[ImportableArtifactFormat]",
         "name": "NotRequired[str]",
+    },
+)
+
+CreateDatasetExportRequest = TypedDict(
+    "CreateDatasetExportRequest",
+    {
+        "version": "NotRequired[int]",
+        "format": "NotRequired[DatasetExportFormat]",
     },
 )
 
@@ -454,6 +463,23 @@ Dataset = TypedDict(
     },
 )
 
+DatasetExport = TypedDict(
+    "DatasetExport",
+    {
+        "id": "str",
+        "dataset": "str",
+        "version": "int",
+        "format": "DatasetExportFormat",
+        "status": "Literal['queued', 'running', 'completed', 'failed', 'cancelled']",
+        "files": "list[dict[str, Any]]",
+        "error": "str | None",
+        "created_at": "str",
+        "finished_at": "str | None",
+    },
+)
+
+DatasetExportFormat: TypeAlias = "Literal['jsonl', 'parquet']"
+
 DatasetFilter = TypedDict(
     "DatasetFilter",
     {
@@ -462,6 +488,7 @@ DatasetFilter = TypedDict(
         "created_after": "NotRequired[str]",
         "created_before": "NotRequired[str]",
         "ids": "NotRequired[list[str]]",
+        "sample": "NotRequired[dict[str, Any]]",
     },
 )
 
@@ -2949,11 +2976,12 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
-    "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "fold", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
+    "CompleteTrainerJobRequest": frozenset({"attempt", "dataset_result", "error", "error_code", "eval_report", "fold", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
     "CreateArtifactImportRequest": frozenset({"base_model", "format", "name", "source"}),
+    "CreateDatasetExportRequest": frozenset({"format", "version"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
@@ -2965,7 +2993,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
     "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "ready_version", "record_count", "updated_at", "version", "workspace_id"}),
-    "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "scores"}),
+    "DatasetExport": frozenset({"created_at", "dataset", "error", "files", "finished_at", "format", "id", "status", "version"}),
+    "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "sample", "scores"}),
     "DatasetReadPlan": frozenset({"base", "bucket_bits", "deltas", "format", "record_count", "version"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
@@ -3146,6 +3175,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "ArtifactFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference",),
     "ArtifactImportStatus": ("queued", "running", "completed", "failed",),
     "CheckpointFormat": ("peft_lora", "merged_safetensors", "prefix_kv", "cartridge", "encoder_safetensors", "router_bundle", "decision_bundle", "reward_bundle", "reference", "trainer_state",),
+    "DatasetExportFormat": ("jsonl", "parquet",),
     "DeploymentMode": ("cloud", "self-hosted",),
     "EnvironmentFormat": ("harbor", "sandbox",),
     "EvalGateRule": ("significant", "delta",),
@@ -3186,6 +3216,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_api_key": ("POST", "/v1/keys"),
     "create_artifact_import": ("POST", "/v1/artifact-imports"),
     "create_dataset": ("POST", "/v1/datasets"),
+    "create_dataset_export": ("POST", "/v1/datasets/{name}/exports"),
     "create_dataset_import": ("POST", "/v1/datasets/{name}/imports"),
     "create_dataset_source": ("POST", "/v1/datasets/{name}/sources"),
     "create_environment": ("POST", "/v1/environments"),
@@ -3208,6 +3239,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_artifact_import": ("GET", "/v1/artifact-imports/{id}"),
     "get_checkpoint": ("GET", "/v1/checkpoints/{id}"),
     "get_dataset": ("GET", "/v1/datasets/{name}"),
+    "get_dataset_export": ("GET", "/v1/datasets/{name}/exports/{id}"),
     "get_environment": ("GET", "/v1/environments/{id}"),
     "get_eval": ("GET", "/v1/evals/{id}"),
     "get_import": ("GET", "/v1/imports/{id}"),
@@ -3341,6 +3373,10 @@ class GeneratedApiClient:
         """Create an empty dataset."""
         return cast("Dataset", self._t.request("POST", "/v1/datasets", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
+    def create_dataset_export(self, name: str, body: CreateDatasetExportRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> DatasetExport:
+        """Export a dataset version as downloadable files."""
+        return cast("DatasetExport", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/exports", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
     def create_dataset_import(self, name: str, body: CreateImportRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> ImportJob:
         """Import an uploaded file or a Hugging Face dataset into a dataset (async job)."""
         return cast("ImportJob", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/imports", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3428,6 +3464,10 @@ class GeneratedApiClient:
     def get_dataset(self, name: str, *, timeout: float | None = None) -> Dataset:
         """Get a dataset by name."""
         return cast("Dataset", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}", timeout=timeout))
+
+    def get_dataset_export(self, name: str, id: str, *, timeout: float | None = None) -> DatasetExport:
+        """An export's status and, once completed, its files."""
+        return cast("DatasetExport", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}/exports/{quote_path_param(id, 'id')}", timeout=timeout))
 
     def get_environment(self, id: str, *, include_bundle_url: bool | None = None, timeout: float | None = None) -> Environment:
         """Get an environment by id (`env_...`) or `name@version` / `name@latest`."""
