@@ -1,4 +1,4 @@
-import { CODEC } from "../generated/client.js";
+import { CODEC, type ListRunExamplesParams } from "../generated/client.js";
 import type {
   Artifact as ArtifactData,
   Checkpoint as CheckpointData,
@@ -9,6 +9,7 @@ import type {
   Run as RunData,
   RunCounts,
   RunEvent,
+  RunExample,
   RunStatus,
   SplitSpec,
 } from "../generated/models.js";
@@ -342,6 +343,18 @@ export class Run {
     return (await collect(pages(fetchPage, options.signal))).map((c) => new Checkpoint(this.#core, c));
   }
 
+  /**
+   * A finished router or decision run's held-out examples with predictions (at most 500):
+   * `filter` (`disagree`, `cheap`, `strong`, `quality_lost`; `wrong`, `low_confidence`),
+   * `question` and `class` (decision runs), `q` (text search). Empty for runs that recorded none.
+   */
+  async examples(options: ExamplesOptions = {}): Promise<RunExample[]> {
+    const { filter, q, question, class: cls, ...request } = options;
+    const query = { limit: 500, ...(filter ? { filter } : {}), ...(q ? { q } : {}), ...(question ? { question } : {}), ...(cls ? { class: cls } : {}) };
+    const fetchPage = (cursor: string | undefined) => this.#core.api.listRunExamples(this.id, cursor ? { ...query, cursor } : query, request);
+    return collect(pages(fetchPage, request.signal));
+  }
+
   private requireArtifact(action: string): string {
     if (!this.artifactId) {
       throw new GradUsageError(`Run ${this.id} has no artifact to ${action} (status ${this.status}); wait() for it to complete first.`, "no_artifact");
@@ -361,6 +374,8 @@ export class Run {
 }
 
 /** A run that finished `completed`, with its artifact loaded. */
+export type ExamplesOptions = Pick<ListRunExamplesParams, "filter" | "q" | "question" | "class"> & RequestOptions;
+
 export type CompletedRun = Run & { artifact: Artifact; artifactId: string };
 
 export type PendingRun = Pending<Run, CompletedRun, RunWaitOptions>;
@@ -430,6 +445,10 @@ export class RunsResource {
 
   checkpoints(id: string, options?: RequestOptions): Promise<Checkpoint[]> {
     return new Run(this.core, { id } as RunData).checkpoints(options);
+  }
+
+  examples(id: string, options?: ExamplesOptions): Promise<RunExample[]> {
+    return new Run(this.core, { id } as RunData).examples(options);
   }
 
   /** A run's lifecycle events; `for await (const ev of grad.runs.events(id, { follow: true }))`. */

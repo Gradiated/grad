@@ -128,7 +128,6 @@ When a trainer name matches multiple sessions, `get` and `view` show the newest;
 - `--version NAME`: the version's name (default: the artifact's version).
 - `--no-promote`: publish and test without sending production traffic to it.
 - `--no-wait`: publish (and promote) once; a version serving couldn't test yet reports `status: pending` and exits `0`. Waiting (the default) publishes again while the check is `pending` and promotes again while serving answers `503`, up to `--timeout` seconds (default 900), then exits `1` (`deploy_timeout`).
-- It deploys decision models and routers the same way. For a `decision_bundle`, the snippets ask the trained questions. For a `router_bundle`, they ask the router's `model` question over its trained candidates (what `router.select()` sends) and use the Python SDK's `client.router(MODEL, fallback=...)` with the trained fallback.
 - A version the serving runtime rejects exits `5` (`deploy_rejected`). On a self-hosted server it exits `6` (`deploy_unavailable`): grad trains models there but doesn't serve them; download the artifact and serve it with the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 - `--json` returns `{model, pinned_model, version, created, status, artifact, call: {model, curl, python}}`; `status` is `production`, `available` (tested, not promoted) or `pending`.
 
@@ -144,9 +143,23 @@ A decision model is called through SystemOne (`POST /v1/systemone`) with its tra
 | `grad datasets view NAME` | the dataset |
 | `grad evals view EVAL` | the eval (`eval_...` or name) |
 | `grad artifacts view REF` | the artifact (id, `NAME@VERSION` or `NAME@latest`) |
-| `grad checkpoints view CKPT` | the checkpoint on the artifacts page |
+| `grad checkpoints view CKPT` | the checkpoint on the artifacts page (`ckpt_...`, or `RUN@latest` for that run's newest) |
 
 Every group also answers to its singular, so `grad run view support-sft` and `grad runs view support-sft` are the same command (`grad eval view` works too).
+
+Every `view` takes `latest` for the newest one by creation time, from the same workspace its `list` command shows. It asks the server for one item of that list rather than reading all of them:
+
+| Command | Opens |
+| --- | --- |
+| `grad runs view latest` | the newest managed run or interactive trainer `grad runs list` shows (sample-mode trainers are skipped, as `list` hides them without `--samples`) |
+| `grad datasets view latest` | the newest dataset |
+| `grad evals view latest` | the newest eval |
+| `grad artifacts view latest` | the newest artifact of any name (`NAME@latest` is the newest version of one name) |
+| `grad checkpoints view latest` | the newest checkpoint of the newest managed run (`RUN@latest` picks the run) |
+
+When there is nothing to open, `view latest` exits `4` with, for example, `No runs in this workspace yet`; `grad checkpoints view latest` also exits `4` when the newest run has no checkpoints yet. A run's checkpoints are listed by step, so `RUN@latest` and `latest` read that run's checkpoints (a run keeps few) and pick the newest.
+
+`latest` is always the keyword. To open something actually named `latest`, pass its id (`run_...`, `trn_...`, `eval_...`) or, for an artifact, `latest@VERSION`. Datasets have no id form, so a dataset actually named `latest` still opens by name, and `grad datasets view latest` means the newest only when no dataset has that name.
 
 Where it opens depends on the server (`grad whoami` shows its `mode`):
 

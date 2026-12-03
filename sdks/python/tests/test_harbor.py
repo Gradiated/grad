@@ -34,10 +34,12 @@ from grad.sandboxes import DockerProvider, ExecResult
 
 
 def _docker_available() -> bool:
+    """Whether a Docker daemon answers. It runs at import (a skipUnless): a slow or hung
+    daemon (a busy CI runner) reads as unavailable instead of failing the whole module."""
     try:
-        proc = subprocess.run(["docker", "info"], capture_output=True, timeout=5.0, check=False)
+        proc = subprocess.run(["docker", "info"], capture_output=True, timeout=15.0, check=False)
         return proc.returncode == 0
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -492,6 +494,17 @@ workdir = "/workspace"
             payload = json.loads(out_buf.getvalue())
             self.assertTrue(payload["ok"])
             self.assertTrue(any(".git" in w for w in payload["warnings"]))
+
+
+class DockerProbeTests(unittest.TestCase):
+    def test_a_hung_or_missing_docker_reads_as_unavailable(self) -> None:
+        from unittest import mock
+
+        for error in (subprocess.TimeoutExpired(["docker", "info"], 15.0), FileNotFoundError("docker"), PermissionError("docker")):
+            with mock.patch.object(subprocess, "run", side_effect=error):
+                self.assertFalse(_docker_available())
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["docker", "info"], 1)):
+            self.assertFalse(_docker_available())
 
 
 @unittest.skipUnless(_docker_available(), "Docker daemon not available")

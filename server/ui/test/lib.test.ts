@@ -256,9 +256,9 @@ describe("eval reports", () => {
       { label: "Recall@1", value: "50.0%", hint: "base 40.0%" },
       { label: "MRR", value: "0.6", hint: "base 0.5" },
     ]);
-    const router = renderReport("router", report({ fallbackModel: "big", routesAnyTraffic: true, paretoSummary: { targetMaxDrop: 0.02, routedQuality: 0.9, qualityDrop: 0.01, qualityDropCi95: null, offloadRate: 0.4, costSavingsPct: 35, ece: null, threshold: 0.5, temperature: 1 } }));
+    const router = renderReport("router", report({ fallbackModel: "big", routesAnyTraffic: true, paretoSummary: { targetMaxDrop: 0.02, routedQuality: 0.9, qualityDrop: 0.01, qualityDropCi95: null, offloadRate: 0.4, costSavingsPct: 0.35, ece: null, threshold: 0.5, temperature: 1 } }));
     expect(router.headline.map((r) => r.value)).toEqual(["big", "yes"]);
-    expect(router.pareto.map((r) => r.value)).toEqual(["40.0%", "35%", "0.9", "0.01 (target ≤ 0.02)"]);
+    expect(router.pareto.map((r) => r.value)).toEqual(["40.0%", "35.0%", "0.9", "0.01 (target ≤ 0.02)"]);
     const decision = renderReport("decision", report({ heads: { intent: { type: "choice", examples: 4, accuracy: 0.75, ece: null, temperature: 1, macroF1: 0.7 }, missing: null } }));
     expect(decision.heads).toEqual([
       { name: "intent", macroF1: 0.7, accuracy: 0.75 },

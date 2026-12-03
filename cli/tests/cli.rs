@@ -3818,6 +3818,209 @@ fn ui_and_view_open_grad_web_ui_with_a_one_time_key_fragment_and_never_print_the
     assert!(!r.stderr.contains("grad_cli_test"));
 }
 
+/// A self-hosted server for `grad <resource> view latest`. `variant`:
+/// - "full": the newest run beats an older trainer (a newer sample-mode trainer is
+///   skipped, across a trainer page), and every list has a newest item;
+/// - "alt": a non-sample trainer is newer than the newest run, a dataset is
+///   actually named `latest`, and the newest run has no checkpoints;
+/// - "empty": every list is empty.
+fn latest_api(variant: &'static str) -> MockServer {
+    let empty = variant == "empty";
+    let alt = variant == "alt";
+    let page = |data: Value| Reply::json(200, json!({"data": data, "next_cursor": null}));
+    MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({"workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
+                   "deployment_mode": "self-hosted", "capabilities": {"inference_evals": true}}),
+        ),
+        ("GET", "/v1/runs/support-sft") | ("GET", "/v1/runs/latest") => {
+            Reply::problem(404, "run_not_found", "Run not found.")
+        }
+        ("GET", "/v1/runs") if r.query().contains("support-sft") => {
+            page(json!([run_obj("run_2", "support-sft", "completed")]))
+        }
+        ("GET", "/v1/runs") if empty => page(json!([])),
+        ("GET", "/v1/runs") => {
+            let mut run = run_obj("run_9", "newest-run", "running");
+            run["created_at"] = json!("2026-12-02T00:00:00.000Z");
+            page(json!([run]))
+        }
+        ("GET", "/v1/trainers") if empty => page(json!([])),
+        ("GET", "/v1/trainers") if r.query().contains("cursor=t2") => {
+            let mut t = trainer_obj("trn_8", "older-trainer", "ready");
+            t["created_at"] = json!(if alt {
+                "2026-12-02T12:00:00.000Z"
+            } else {
+                "2026-12-01T00:00:00.000Z"
+            });
+            page(json!([t]))
+        }
+        ("GET", "/v1/trainers") => {
+            let mut s = trainer_obj("trn_s", "sampler", "ready");
+            s["mode"] = json!("sample");
+            s["created_at"] = json!("2026-12-03T00:00:00.000Z");
+            Reply::json(200, json!({"data": [s], "next_cursor": "t2"}))
+        }
+        ("GET", "/v1/datasets/latest") if alt => Reply::json(
+            200,
+            json!({"name": "latest", "version": 1, "ready_version": 1, "record_count": 1}),
+        ),
+        ("GET", "/v1/datasets/latest") => {
+            Reply::problem(404, "dataset_not_found", "Dataset 'latest' not found.")
+        }
+        ("GET", "/v1/datasets") if empty => page(json!([])),
+        ("GET", "/v1/datasets") => {
+            page(json!([{"name": "new-ds", "version": 2, "ready_version": 2, "record_count": 9}]))
+        }
+        ("GET", "/v1/evals") if empty => page(json!([])),
+        ("GET", "/v1/evals") => {
+            page(json!([{"id": "eval_9", "name": "sql", "status": "completed", "models": ["a"]}]))
+        }
+        ("GET", "/v1/evals/eval_9") => Reply::json(
+            200,
+            json!({"id": "eval_9", "name": "sql", "status": "completed", "models": ["a"]}),
+        ),
+        ("GET", "/v1/artifacts") if empty => page(json!([])),
+        ("GET", "/v1/artifacts") => {
+            let mut a = artifact_obj();
+            a["id"] = json!("art_9");
+            page(json!([a]))
+        }
+        ("GET", "/v1/runs/run_9/checkpoints") if alt => page(json!([])),
+        ("GET", "/v1/runs/run_9/checkpoints") => page(json!([
+            {"id": "ckpt_a", "run_id": "run_9", "step": 50, "attempt": 1, "created_at": "2026-12-02T01:00:00.000Z"},
+            {"id": "ckpt_b", "run_id": "run_9", "step": 100, "attempt": 1, "created_at": "2026-12-02T02:00:00.000Z"}
+        ])),
+        ("GET", "/v1/runs/run_2/checkpoints") => page(json!([
+            {"id": "ckpt_c", "run_id": "run_2", "step": 10, "attempt": 1, "created_at": "2026-11-26T10:00:10.000Z"}
+        ])),
+        _ => Reply::problem(404, "not_found", "no route"),
+    })
+}
+
+#[test]
+fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
+    let sb = Sandbox::new("view-latest");
+    let url_of = |srv: &MockServer, args: &[&str]| -> String {
+        let mut a = args.to_vec();
+        a.extend(["--no-open", "--json"]);
+        let r = run(sb.grad(Some(&srv.url)), &a);
+        expect(&r, 0);
+        r.json()["data"]["url"].as_str().unwrap().to_string()
+    };
+
+    let srv = latest_api("full");
+    for (args, path) in [
+        // The sample-mode trainer is skipped (as `grad runs list` hides it), and the
+        // next trainer is older than the newest run.
+        (vec!["runs", "view", "latest"], "/runs/run_9"),
+        (vec!["datasets", "view", "latest"], "/datasets/new-ds"),
+        (vec!["eval", "view", "latest"], "/evals/eval_9"),
+        (vec!["artifacts", "view", "latest"], "/artifacts/art_9"),
+        (
+            vec!["checkpoints", "view", "latest"],
+            "/artifacts?checkpoint=ckpt_b",
+        ),
+        (
+            vec!["checkpoint", "view", "support-sft@latest"],
+            "/artifacts?checkpoint=ckpt_c",
+        ),
+    ] {
+        assert_eq!(
+            url_of(&srv, &args),
+            format!("{}{}", srv.url, path),
+            "{:?}",
+            args
+        );
+    }
+    // Each newest-of-a-list lookup asks for one item.
+    for path in ["/v1/runs", "/v1/datasets", "/v1/evals", "/v1/artifacts"] {
+        let reqs: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|q| q.method == "GET" && q.path() == path && !q.query_map().contains_key("q"))
+            .collect();
+        assert!(!reqs.is_empty(), "{} was listed", path);
+        for q in reqs {
+            assert_eq!(
+                q.query_map().get("limit").map(String::as_str),
+                Some("1"),
+                "{}",
+                path
+            );
+        }
+    }
+
+    let srv = latest_api("alt");
+    assert_eq!(
+        url_of(&srv, &["runs", "view", "latest"]),
+        format!("{}/trainers/trn_8", srv.url),
+        "a newer interactive trainer wins"
+    );
+    assert_eq!(
+        url_of(&srv, &["datasets", "view", "latest"]),
+        format!("{}/datasets/latest", srv.url),
+        "a dataset actually named `latest` still opens by name"
+    );
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["checkpoints", "view", "latest", "--no-open", "--json"],
+    );
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "checkpoint_not_found");
+    let msg = r.err_json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        msg.contains("'newest-run' (run_9) has no checkpoints yet"),
+        "{}",
+        msg
+    );
+
+    // Nothing to open: a clear not-found, exit 4.
+    let srv = latest_api("empty");
+    for (group, code, message) in [
+        ("runs", "run_not_found", "No runs in this workspace yet"),
+        (
+            "datasets",
+            "dataset_not_found",
+            "No datasets in this workspace yet",
+        ),
+        ("evals", "eval_not_found", "No evals in this workspace yet"),
+        (
+            "artifacts",
+            "artifact_not_found",
+            "No artifacts in this workspace yet",
+        ),
+        (
+            "checkpoints",
+            "checkpoint_not_found",
+            "No checkpoints in this workspace yet",
+        ),
+    ] {
+        let r = run(
+            sb.grad(Some(&srv.url)),
+            &[group, "view", "latest", "--no-open", "--json"],
+        );
+        expect(&r, 4);
+        assert_eq!(r.err_json()["error"]["code"], code, "{}", group);
+        assert_eq!(r.err_json()["error"]["message"], message, "{}", group);
+        let plain = run(
+            sb.grad(Some(&srv.url)),
+            &[group, "view", "latest", "--no-open"],
+        );
+        expect(&plain, 4);
+        assert!(
+            plain.stderr.contains(message),
+            "{}: {}",
+            group,
+            plain.stderr
+        );
+    }
+}
+
 #[test]
 fn local_up_and_reset_only_ever_write_the_local_profile() {
     // r8 code-quality P1: GRADIATED_PROFILE=staging used to make `grad local up`
@@ -6891,15 +7094,6 @@ fn decision_artifact() -> Value {
            "created_at": "2026-12-03T10:00:42.000Z"})
 }
 
-fn router_artifact() -> Value {
-    json!({"id": "support-router@2026-12-03-1", "name": "support-router", "version": "2026-12-03-1",
-           "format": "router_bundle", "base_model": "qwen/qwen3.5-2b", "recipe_kind": "router",
-           "sha256": "cd".repeat(32), "size_bytes": 4096, "run_id": "run_3",
-           "manifest": {"format_version": 3, "candidates": ["deepseek/deepseek-v4.1-flash", "anthropic/claude-sonnet-5.5"],
-                        "fallback_model": "anthropic/claude-sonnet-5.5"},
-           "created_at": "2026-12-03T10:00:42.000Z"})
-}
-
 fn cloud_version(qualification: &str, production: bool) -> Value {
     json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "task": "ticket-triage",
            "training_run_id": null, "base_model_id": "gradiated/linden-1", "status": "available",
@@ -6939,7 +7133,6 @@ fn deploy_api(
             a["manifest"]["calibrated"] = json!(false);
             Reply::json(200, a)
         }
-        ("GET", "/v1/artifacts/support-router%40latest") => Reply::json(200, router_artifact()),
         ("GET", "/v1/runs/run_1") => {
             let mut run = run_obj("run_1", "ticket-triage", "completed");
             run["artifact_id"] = json!("ticket-triage@2026-12-03-1");
@@ -6949,8 +7142,7 @@ fn deploy_api(
         ("GET", "/v1/runs/ticket-triage") => Reply::problem(404, "run_not_found", "Run not found."),
         ("POST", p)
             if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS) =>
+                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS) =>
         {
             let n = publishes.fetch_add(1, Ordering::SeqCst);
             let q = if n < pending_publishes {
@@ -6960,10 +7152,7 @@ fn deploy_api(
             };
             Reply::json(if n == 0 { 201 } else { 200 }, cloud_version(q, false))
         }
-        ("PUT", p)
-            if p.ends_with("/tasks/ticket-triage/production")
-                || p.ends_with("/tasks/support-router/production") =>
-        {
+        ("PUT", p) if p.ends_with("/tasks/ticket-triage/production") => {
             if promotes.fetch_add(1, Ordering::SeqCst) < busy_promotes {
                 Reply::problem(
                     503,
@@ -7049,37 +7238,6 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
         sent,
         json!({"artifact": "ticket-triage@2026-12-03-1", "name": "v2"})
     );
-}
-
-#[test]
-fn deploy_publishes_a_router_and_prints_how_to_select_with_it() {
-    // A router_bundle deploys the same way; the snippets ask its `model` question over the
-    // trained candidates, as router.select() does, and fall back to the trained fallback.
-    let srv = deploy_api(true, 0, 0, "passed");
-    let sb = Sandbox::new("deploy-router");
-    let r = run(
-        sb.grad(Some(&srv.url)),
-        &["deploy", "support-router", "--json"],
-    );
-    expect(&r, 0);
-    let v: Value = serde_json::from_str(&r.stdout).unwrap();
-    assert_eq!(v["data"]["model"], "acme/support-router");
-    assert_eq!(v["data"]["status"], "production");
-    let curl = v["data"]["call"]["curl"].as_str().unwrap();
-    assert!(curl.contains("/v1/systemone"), "{}", curl);
-    assert!(curl.contains("\"model\": {"), "{}", curl);
-    assert!(curl.contains("deepseek/deepseek-v4.1-flash"), "{}", curl);
-    let python = v["data"]["call"]["python"].as_str().unwrap();
-    assert!(
-        python.contains(
-            "client.router(\"acme/support-router\", fallback=\"anthropic/claude-sonnet-5.5\")"
-        ),
-        "{}",
-        python
-    );
-    assert!(python.contains("from grad import Grad"), "{}", python);
-    let publish = format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS);
-    assert_eq!(srv.count("POST", &publish), 1);
 }
 
 #[test]
