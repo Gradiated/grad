@@ -11,7 +11,7 @@ validated by `grad_trainer/artifact_formats.py` against the JSON Schemas in
 | ----------- | --------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `sft`       | LoRA on a causal LM, assistant-only thinking-aware loss, packed | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
 | `dpo`       | LoRA, sigmoid DPO against the base with the adapter disabled    | PEFT adapter (`peft_lora`)                                                  |
-| `router`    | Per-candidate success head on frozen `qwen/qwen3.5-4b`, layer 16 (fixed) | `router_head.safetensors` + `router_config.json` (`router_bundle`) |
+| `router`    | Per-candidate success head on frozen `qwen/qwen3.5-2b`, layer 12 (fixed) | `router_head.safetensors` + `router_config.json` (`router_bundle`) |
 | `decision`  | LoRA (or frozen) backbone + one head per question               | adapter + `decision_head.safetensors` + `decision_config.json`              |
 | `cartridge` | Input embeddings distilled from the model reading the context   | `cartridge.safetensors`, `gradiated.cartridge/1` (`cartridge`)              |
 | `embedding` | Full encoder fine-tune with in-batch-negative InfoNCE           | transformers + sentence-transformers directory (`encoder_safetensors`)      |
@@ -164,22 +164,7 @@ holds the same numbers for `estimated_duration_s`.
 | Gemma 4 26B-A4B | 55.4 GiB | 68 | 4,600 | 21 s |
 | Gemma 4 31B | 73.5 GiB | not trainable in v0 | 1,350 | 145 s |
 
-**Router (frozen Qwen3.5-4B, first 16 layers, fla-core 0.6.0, bf16).** The recipe encodes prompts
-once, forward only, in length-sorted batches of at most 65,536 padded tokens / 64 rows, then
-fits the head in about a second. Measured 2026-12-03 on one H100 80 GB, after warm-up (fla
-autotunes per batch size and compiles long widths on first use):
-
-| Read | 1k-token prompts | 8k-token prompts | Peak reserved | Batch-1 forward (1k / 8k) |
-| --- | --- | --- | --- | --- |
-| Layer 16 (the router) | 84,000 tokens/s | 81,200 tokens/s | 16.5 GB | 25 ms / 95 ms |
-| Layer 16 without fla-core | 47,500 tokens/s | | 24.3 GB | 56 ms / |
-| All 32 layers | 42,000 tokens/s | 40,900 tokens/s | 19.8 GB | 49 ms / 191 ms |
-
-End to end through `RouterRunner`, 25,000 prompt groups (two candidates; prompt length p50
-1,568, p95 5,974 tokens; 2% left-truncated at 8,192) took 945 s: 44.8M metered training tokens
-plus the held-out folds, peak host RSS 6.0 GB. Peak reserved GPU memory was 13.6 GB (decimal, as torch reports) with
-`expandable_segments:True` (as the image sets; 5,000 groups, 160 s); without it, the varied
-batch shapes fragment the cache up to 83 GB reserved against 13.5 GB allocated.
+**Router (frozen Qwen3.5-2B, first 12 layers).** Measurements for this configuration follow.
 
 The Qwen3.5+ and Gemma 4 rows (p4): peak from in-process probes at batch 128; tokens/s and
 load to first step from runs through the stack (grad-server, Postgres, S3, one worker; batch 32,

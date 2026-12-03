@@ -440,10 +440,10 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual(fit_linear_head(x, y, observed, None)[2], HEAD_L2_DEFAULT)
 
     def test_rejects_other_backbones_before_loading(self) -> None:
-        """Only frozen qwen/qwen3.5-4b (and test/* dev models) are trained; the error comes before any model load."""
+        """Only frozen qwen/qwen3.5-2b (and test/* dev models) are trained; the error comes before any model load."""
         for config, pattern in (
-            ({**CONFIG, "model": "qwen/qwen3-0.6b"}, r"frozen qwen/qwen3\.5-4b cut after layer 16.*model 'qwen/qwen3-0\.6b'"),
-            ({**CONFIG, "model": "qwen/qwen3.5-9b"}, r"no other base model"),
+            ({**CONFIG, "model": "qwen/qwen3-0.6b"}, r"frozen qwen/qwen3\.5-2b cut after layer 12.*model 'qwen/qwen3-0\.6b'"),
+            ({**CONFIG, "model": "qwen/qwen3.5-4b"}, r"no other base model"),
             ({**CONFIG, "adapter": {"kind": "lora", "rank": 4, "alpha": 8}}, r"adapter kind 'lora' is not supported"),
         ):
             with self.assertRaisesRegex(RecipeConfigError, pattern):
@@ -577,6 +577,8 @@ class TruncatedBackboneTests(TorchCase):
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual((config["layer"], config["pooling"], config["hidden_size"]), (2, "last_token", 64))
         self.assertEqual(config["adapter"], {"kind": "frozen_head"})
+        self.assertEqual(config["head"], {"kind": "linear"})
+        self.assertEqual((out.manifest["layer"], out.manifest["head"]), (2, {"kind": "linear"}))
         self.assertEqual(config["max_seq_len"], 2048)  # ROUTER_MAX_SEQ_LEN capped at the tiny model's context
         self.assertEqual(config["template_revision"], "qwen3.5@1")
         self.assertEqual(tuple(load_file(str(out.artifact_dir / "router_head.safetensors"))["weight"].shape), (2, 64))

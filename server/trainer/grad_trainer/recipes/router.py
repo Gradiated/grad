@@ -12,10 +12,12 @@ Records without scores are an error: the trainer never invents labels. Replaying
 against other models or judging them needs the inference service, which the trainer
 doesn't have.
 
-The router is one fixed configuration: frozen ``Qwen/Qwen3.5-4B`` (text decoder only, at a
+The router is one fixed configuration: frozen ``Qwen/Qwen3.5-2B`` (text decoder only, at a
 pinned commit) cut after layer ``ROUTER_LAYER``, read at the prompt's last token (the raw residual
-stream after that layer, no final norm), and one linear head giving a success logit per
-candidate, trained with masked BCE on the observed scores. A spec naming another base model or
+stream after that layer, no final norm), and a head (``ROUTER_HEAD``, linear) giving a success
+logit per candidate, trained with masked BCE on the observed scores. Head kinds live in
+``ROUTER_HEADS``: each builds its module, fits it on the cached states and is named in
+``router_config.json`` (``head.kind``), so another kind needs no new bundle format. A spec naming another base model or
 adapter kind fails before anything loads (``test/*`` dev models stay allowed for local trials,
 cut at half their depth). Only the first ``ROUTER_LAYER`` layers load and run; on a GPU, the
 Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``), and a run without
@@ -23,10 +25,10 @@ them says so in its warnings. Head-only bundles serve on one shared, truncated s
 
 Because the backbone is frozen, each prompt is encoded once (``prepare``, metered as training
 tokens; prompts longer than ``max_seq_len``, default ``ROUTER_MAX_SEQ_LEN``, keep their last
-tokens). Training is then one step: an exact full-batch L-BFGS solve of the ridge-regularized
-logistic fit on states standardized with the training mean and std, the L2 strength chosen on
-the selection fold. No optimizer steps follow it: gradient steps after the fit made held-out
-loss worse. The held-out split is divided into two folds by group: the *selection* fold picks
+tokens). Training is then one step, the head's fit: for the linear head, an exact full-batch
+L-BFGS solve of the ridge-regularized logistic fit on states standardized with the training mean
+and std, the L2 strength chosen on the selection fold. No optimizer steps follow it: gradient
+steps after the fit made held-out loss worse. The held-out split is divided into two folds by group: the *selection* fold picks
 the L2 strength, fits a temperature per candidate and picks the routing threshold (or lambda);
 the *report* fold, never used for any choice, gives ``pareto_summary`` (quality drop with a 95%
 bootstrap CI, offload rate, cost savings, ECE).
@@ -61,10 +63,10 @@ log = logging.getLogger(__name__)
 NEVER = math.inf
 #: The one configuration the router recipe trains (see the module docstring). Gradiated Cloud's
 #: router runtime pins the same backbone, commit and layer.
-ROUTER_BASE_MODEL = "qwen/qwen3.5-4b"
+ROUTER_BASE_MODEL = "qwen/qwen3.5-2b"
 ROUTER_ADAPTER_KIND = "frozen_head"
 #: Decoder layers the backbone runs: the head reads the residual stream after this layer.
-ROUTER_LAYER = 16
+ROUTER_LAYER = 12
 #: Prompt tokens kept (the last ones) when a run doesn't set max_seq_len.
 ROUTER_MAX_SEQ_LEN = 8192
 #: Encoding batches during prepare: padded tokens and rows per forward pass.
@@ -90,7 +92,7 @@ def _rubric(params: dict[str, Any]) -> str | None:
     )
 
 
-ROUTER_BACKBONE = f"frozen {ROUTER_BASE_MODEL} cut after layer {ROUTER_LAYER}, with a linear head (adapter '{ROUTER_ADAPTER_KIND}')"
+ROUTER_BACKBONE = f"frozen {ROUTER_BASE_MODEL} cut after layer {ROUTER_LAYER}, with a trained head (adapter '{ROUTER_ADAPTER_KIND}')"
 
 
 def check_router_spec(spec: TrainSpec) -> None:
@@ -171,6 +173,50 @@ def fit_linear_head(
     raw_weight = (weight / std[:, None]).T.contiguous()
     raw_bias = bias - (weight * (mean / std)[:, None]).sum(0)
     return raw_weight, raw_bias, lam
+
+
+class RouterHead:
+    """A head kind: the module that maps a pooled state to one logit per candidate, and its fit
+    on the cached states. Its tensors go in ``router_head.safetensors`` under the module's
+    parameter names; ``router_config.json`` records ``config()`` as ``head``."""
+
+    kind = ""
+
+    def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def fit(
+        self,
+        module: torch.nn.Module,
+        train: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ) -> dict[str, float]:  # pragma: no cover - abstract
+        """Fit ``module`` in place on (states, targets, observed); returns stats for the report."""
+        raise NotImplementedError
+
+    def config(self) -> dict[str, Any]:
+        return {"kind": self.kind}
+
+
+class LinearHead(RouterHead):
+    """``weight [C, hidden]`` and ``bias [C]`` on the raw state (standardization folded in)."""
+
+    kind = "linear"
+
+    def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:
+        return torch.nn.Linear(hidden_size, outputs)
+
+    def fit(self, module, train, select):  # type: ignore[no-untyped-def]
+        weight, bias, l2 = fit_linear_head(*train, select)
+        with torch.no_grad():
+            module.weight.copy_(weight)
+            module.bias.copy_(bias)
+        return {"head_l2": l2}
+
+
+ROUTER_HEADS: dict[str, RouterHead] = {"linear": LinearHead()}
+#: The head the recipe trains (pending confirmation; another kind is one entry in ROUTER_HEADS).
+ROUTER_HEAD = "linear"
 
 
 class ModelNames:
@@ -775,7 +821,8 @@ class RouterTask(PooledLMTask):
         torch.manual_seed(spec.seed)
         self.lora = None
         self.model = self.base
-        self.heads = torch.nn.Linear(self.hidden_size, len(candidates)).to(self.device)
+        self.head = ROUTER_HEADS[ROUTER_HEAD]
+        self.heads = self.head.build(self.hidden_size, len(candidates)).to(self.device)
         self.init_optimizer(torch.nn.ModuleDict({"heads": self.heads}))
         # A frozen backbone's states never change: encode each prompt once (prepare) and fit
         # the head on the cache (train_step), unless a checkpoint restored it.
@@ -885,10 +932,8 @@ class RouterTask(PooledLMTask):
         """The head fit (see the module docstring); a head restored from a checkpoint is kept."""
         if not self.restored and self.train:
             select = self._stack(self.select_fold) if self.select_fold else None
-            weight, bias, self.head_l2 = fit_linear_head(*self._stack(self.train), select)
-            with torch.no_grad():
-                self.heads.weight.copy_(weight)
-                self.heads.bias.copy_(bias)
+            fitted = self.head.fit(self.heads, self._stack(self.train), select)
+            self.head_l2 = fitted.get("head_l2")
         stats = {"loss": self._fold_loss(self.train) if self.train else 0.0, "grad_norm": 0.0}
         if self.head_l2 is not None:
             stats["head_l2"] = self.head_l2
@@ -1154,7 +1199,7 @@ class RouterTask(PooledLMTask):
         }
 
     def backbone_manifest(self) -> dict[str, Any]:
-        return {**super().backbone_manifest(), "layer": self.layer}
+        return {**super().backbone_manifest(), "layer": self.layer, "head": self.head.config()}
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         self.export_backbone(directory, params)

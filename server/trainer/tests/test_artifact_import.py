@@ -308,14 +308,14 @@ class ArtifactImportTests(TorchCase):
             resolved, config = models.resolve_config("qwen/qwen3-8b")
         fetch.assert_called_once_with("Qwen/Qwen3-8B", "config.json", revision=None, local_files_only=mock.ANY)
         self.assertEqual((resolved.repo, resolved.revision, config["model_type"]), ("Qwen/Qwen3-8B", "e" * 40, "qwen3"))
-        # A base the catalog pins (the router's Qwen3.5-4B) is fetched at that commit.
+        # A base the catalog pins (the router's Qwen3.5-2B) is fetched at that commit.
         with mock.patch.dict("os.environ", {"GRAD_MODEL_PATHS": "{}", "GRAD_MODELS_MIRROR": ""}), mock.patch(
             "huggingface_hub.hf_hub_download", return_value=str(snapshot / "config.json")
         ) as fetch:
-            models.resolve_config("qwen/qwen3.5-4b")
-        pinned = models.BUILTIN_MODELS["qwen/qwen3.5-4b"].revision
-        self.assertEqual(pinned, "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
-        fetch.assert_called_once_with("Qwen/Qwen3.5-4B", "config.json", revision=pinned, local_files_only=mock.ANY)
+            models.resolve_config("qwen/qwen3.5-2b")
+        pinned = models.BUILTIN_MODELS["qwen/qwen3.5-2b"].revision
+        self.assertEqual(pinned, "15852e8c16360a2fea060d615a32b45270f8a8fc")
+        fetch.assert_called_once_with("Qwen/Qwen3.5-2B", "config.json", revision=pinned, local_files_only=mock.ANY)
 
     def test_hf_import_pins_the_commit_and_sends_only_the_workspace_token(self) -> None:
         files = {p.name: p.read_bytes() for p in self.lora.iterdir()}

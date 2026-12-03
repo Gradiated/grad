@@ -221,7 +221,7 @@ describe("planRun", () => {
         scores: { "qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9 },
       })),
     );
-    expect(router.resolved_config.model).toBe("qwen/qwen3.5-4b");
+    expect(router.resolved_config.model).toBe("qwen/qwen3.5-2b");
     expect(router.resolved_config.recipe_params.models).toEqual([
       "qwen/qwen3-32b",
       "qwen/qwen3-8b",
@@ -520,10 +520,10 @@ describe("planRun", () => {
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
 
-    // The router trains one configuration: a head on frozen Qwen3.5-4B cut after layer 16,
+    // The router trains one configuration: a head on frozen Qwen3.5-2B cut after layer 12,
     // encoding each training prompt once whatever the epochs, reading its last 8192 tokens.
     const defaults = plan({ kind: "router", batch_size: 16 }, rows);
-    expect(defaults.resolved_config.model).toBe("qwen/qwen3.5-4b");
+    expect(defaults.resolved_config.model).toBe("qwen/qwen3.5-2b");
     expect(defaults.resolved_config.adapter).toEqual({ kind: "frozen_head" });
     expect(defaults.resolved_config.recipe_params.max_seq_len).toBe(8192);
     const threeEpochs = plan(
@@ -535,12 +535,12 @@ describe("planRun", () => {
     for (const model of [
       "qwen/qwen3-0.6b",
       "qwen/qwen3-4b",
-      "qwen/qwen3.5-9b",
+      "qwen/qwen3.5-4b",
     ]) {
       expectCode(
         () => plan({ kind: "router", model }, rows),
         "recipe_not_supported_for_model",
-        /frozen qwen\/qwen3\.5-4b cut after layer 16.*no other base model/,
+        /frozen qwen\/qwen3\.5-2b cut after layer 12.*no other base model/,
       );
     }
     expectCode(
@@ -823,7 +823,7 @@ describe("planRun", () => {
         continue;
       }
       expect(model.recipes).toEqual(
-        model.id === "qwen/qwen3.5-4b"
+        model.id === "qwen/qwen3.5-2b"
           ? ["distill", "dpo", "grpo", "reward", "router", "sft"]
           : ["distill", "dpo", "grpo", "reward", "sft"],
       );
@@ -833,7 +833,7 @@ describe("planRun", () => {
       const p = plan({ kind: "sft", model: model.id }, records);
       expect(p.resolved_config.template_revision).toBe(model.template_revision);
       expect(p.resolved_config.lr_source).toMatch(/calibrated/);
-      if (model.id !== "qwen/qwen3.5-4b") {
+      if (model.id !== "qwen/qwen3.5-2b") {
         expectCode(
           () => plan({ kind: "router", model: model.id }, records),
           "recipe_not_supported_for_model",

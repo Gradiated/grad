@@ -287,7 +287,7 @@ export const recipes = {
     const fields = build("dpo", options, ["beta", "loss"]);
     return new Recipe("dpo", { ...fields, ...set("beta", fromLoss("dpo", "beta", options.beta, options.loss?.beta)) });
   },
-  /** Learned router across candidate models: frozen qwen/qwen3.5-4b cut after layer 16 with a linear head, the only backbone the server accepts. */
+  /** Learned router across candidate models: frozen qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts. */
   router: (
     options: CommonRecipeOptions & {
       models?: ModelRef[];

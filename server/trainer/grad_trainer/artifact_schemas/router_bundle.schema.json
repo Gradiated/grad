@@ -163,6 +163,20 @@
       "minimum": 1,
       "description": "Decoder layers the backbone runs: the head reads the last token's residual stream after this layer (no final norm). Absent: the whole model, final norm included."
     },
+    "head": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "linear"
+          ]
+        }
+      },
+      "description": "The head on the pooled state. linear: router_head.safetensors holds weight [C, hidden_size] and bias [C] on the raw state. Absent: linear."
+    },
     "hidden_size": {
       "type": "integer",
       "minimum": 1

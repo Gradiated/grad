@@ -353,16 +353,16 @@ const routerGroups = (
 };
 
 /**
- * The one backbone the router recipe trains: frozen Qwen3.5-4B cut after layer
- * ROUTER_LAYER, read at the last prompt token, with a linear head
+ * The one backbone the router recipe trains: frozen Qwen3.5-2B cut after layer
+ * ROUTER_LAYER, read at the last prompt token, with a trained head
  * (recipes/router.py ROUTER_BASE_MODEL / ROUTER_LAYER / ROUTER_ADAPTER_KIND).
  * Dev models (`test/*`) stay allowed for local trials.
  */
-export const ROUTER_BASE_MODEL = "qwen/qwen3.5-4b";
-export const ROUTER_LAYER = 16;
+export const ROUTER_BASE_MODEL = "qwen/qwen3.5-2b";
+export const ROUTER_LAYER = 12;
 export const ROUTER_ADAPTER_KIND = "frozen_head";
 
-const routerBackbone = `frozen ${ROUTER_BASE_MODEL} cut after layer ${ROUTER_LAYER}, with a linear head (adapter '${ROUTER_ADAPTER_KIND}')`;
+const routerBackbone = `frozen ${ROUTER_BASE_MODEL} cut after layer ${ROUTER_LAYER}, with a trained head (adapter '${ROUTER_ADAPTER_KIND}')`;
 
 const assertRouterModel = (model: TrainableModel): void => {
   if (model.id === ROUTER_BASE_MODEL || model.id.startsWith("test/")) return;

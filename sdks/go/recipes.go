@@ -320,7 +320,7 @@ func (r DPORecipe) RecipeSpec() (RecipeSpec, error) {
 }
 
 // RouterRecipe trains a router that picks the cheapest model meeting the quality bar: frozen
-// qwen/qwen3.5-4b cut after layer 16 with a linear head, the only backbone the server accepts.
+// qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts.
 type RouterRecipe struct {
 	Common
 	// Models are the candidate models (default: those found in the records).
