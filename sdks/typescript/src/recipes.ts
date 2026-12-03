@@ -287,7 +287,7 @@ export const recipes = {
     const fields = build("dpo", options, ["beta", "loss"]);
     return new Recipe("dpo", { ...fields, ...set("beta", fromLoss("dpo", "beta", options.beta, options.loss?.beta)) });
   },
-  /** Learned router across candidate models (default backbone qwen/qwen3-0.6b). */
+  /** Learned router across candidate models: frozen qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts. */
   router: (
     options: CommonRecipeOptions & {
       models?: ModelRef[];
@@ -297,9 +297,11 @@ export const recipes = {
       /** USD per request for each candidate. */
       pricing?: Record<string, number>;
       fallback?: ModelRef;
+      /** Prompt tokens the router reads, keeping the last ones (server default 8192). */
+      maxSeqLen?: number;
     } = {},
   ): Recipe => {
-    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback"]);
+    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback", "maxSeqLen"]);
     let rubric: RecipeSpec["rubric"];
     if (typeof options.rubric === "string") rubric = options.rubric;
     else if (options.rubric !== undefined) {
@@ -315,6 +317,7 @@ export const recipes = {
       ...set("rubric", rubric),
       ...set("pricing", options.pricing),
       ...set("fallback", options.fallback === undefined ? undefined : modelId(options.fallback)),
+      ...set("maxSeqLen", options.maxSeqLen),
     });
   },
   /**

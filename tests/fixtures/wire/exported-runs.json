@@ -92,11 +92,7 @@
       "kind": "router",
       "model": "test/tiny-qwen3",
       "adapter": {
-        "kind": "lora",
-        "rank": 32,
-        "alpha": 32,
-        "merge_on_export": false,
-        "train_multimodal_projector": false
+        "kind": "frozen_head"
       },
       "lr": 0.000177,
       "batch_size": 4,
@@ -123,7 +119,7 @@
         "weight_decay": 0.0,
         "grad_clip": 1.0
       },
-      "eval_every": 5,
+      "max_seq_len": 2048,
       "rubric": "ok",
       "pricing": {
         "cheap/m": 0.001,

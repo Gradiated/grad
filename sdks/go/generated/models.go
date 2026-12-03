@@ -3354,11 +3354,14 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitzero"`
-	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
-	ContextText       *string              `json:"context_text,omitempty"`
-	NumTokens         *int                 `json:"num_tokens,omitempty"`
-	Temp              *float64             `json:"temp,omitempty"`
+	// Candidates RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+	Candidates []string `json:"candidates,omitzero"`
+	// Models RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
+	Models         []string `json:"models,omitzero"`
+	MaxQualityDrop *float64 `json:"max_quality_drop,omitempty"`
+	ContextText    *string  `json:"context_text,omitempty"`
+	NumTokens      *int     `json:"num_tokens,omitempty"`
+	Temp           *float64 `json:"temp,omitempty"`
 	// Teacher CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy.
 	Teacher   *string        `json:"teacher,omitempty"`
 	Rollout   *RolloutSpec   `json:"rollout,omitempty"`
@@ -3373,7 +3376,7 @@ type RecipeSpec struct {
 	QueryPrefix *string `json:"query_prefix,omitempty"`
 	// DocPrefix EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
 	DocPrefix *string `json:"doc_prefix,omitempty"`
-	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
+	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
 	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
 	Rubric any `json:"rubric,omitempty"`

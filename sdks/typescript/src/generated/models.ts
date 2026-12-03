@@ -1652,6 +1652,9 @@ export interface RecipeSpec {
   select?: "best" | "last" | undefined;
   checkpointTtlDays?: number | undefined;
   beta?: number | undefined;
+  /** RouterRecipe: the candidate models the router chooses between (default: those scored in your records). */
+  candidates?: Array<string> | undefined;
+  /** RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422). */
   models?: Array<string> | undefined;
   maxQualityDrop?: number | undefined;
   contextText?: string | undefined;
@@ -1671,7 +1674,7 @@ export interface RecipeSpec {
   queryPrefix?: string | undefined;
   /** EmbeddingRecipe: text prepended to every positive and negative document before tokenization. */
   docPrefix?: string | undefined;
-  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
+  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
   maxSeqLen?: number | undefined;
   /** RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs. */
   rubric?: string | Array<EvalRubricItem> | undefined;

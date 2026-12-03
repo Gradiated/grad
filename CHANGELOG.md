@@ -7,6 +7,15 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **The router recipe trains one fixed configuration: frozen `qwen/qwen3.5-2b` cut after layer 12, with an MLP head (breaking).** The backbone is `Qwen/Qwen3.5-2B`'s text decoder at a pinned commit (`15852e8c…`); the trainer's catalog now pins that revision for every recipe on `qwen/qwen3.5-2b`. Only its first 12 layers load and run, and the head reads the last prompt token's residual stream after layer 12, with no final norm. The head is `LayerNorm(2048) → Linear(2048, 256) → GELU → Dropout(0.15) → Linear(256, C)`. A router run naming another base model is `422 recipe_not_supported_for_model` (`qwen/qwen3-0.6b` loses its router default and LR), and any adapter other than `frozen_head` is `422 adapter_not_supported`. Both errors name the supported configuration, and the trainer rejects them too, before loading a model. `test/*` dev models stay allowed (cut at half their depth). Prompts keep their last `max_seq_len` tokens, a new `RouterRecipe` option (default 8192, recorded in `recipe_params`). Each training prompt is encoded once and metered once, in length-sorted batches. Training is then one step, whatever `epochs`, `batch_size` and `lr` are: the head trains on the cached states with AdamW (weight decay 0.01, learning rates 3e-4 and 1e-3, batch 256, seeded), early-stopped on the selection fold's masked BCE (patience 8). It keeps the best epoch's weights of the best rate, and nothing trains after them; `eval_report.head_fit` reports the rate, epochs and time. On a GPU, the Gated DeltaNet layers use flash-linear-attention's kernels (`fla-core`, already in the GPU image); a run without them warns in its `eval_report`. Router bundles are head-only and **`format_version` 3**: `router_config.json` + `router_head.safetensors`, with tensors `norm.*`, `fc1.*` and `fc2.*` (decision_bundle v3's naming). `router_config.json` and `manifest.json` gain the following, mirroring decision_bundle v3:
+  - `layer`;
+  - `head` (`{"kind": "mlp", "hidden": 256, "activation": "gelu_erf", "layer_norm_eps": 1e-5}`);
+  - `serving_revision`, the backbone commit Cloud serves;
+  - `render_sha256`, a SHA-256 of a fixed render probe, so a server can refuse a bundle rendered differently.
+
+  Readers accept versions 1-3; versions 1 and 2 are linear heads.
+
+  `fingerprint` is SHA-256 over canonical JSON of the sorted candidates and the fallback; the SDKs check a typed `candidates=` against it. `RouterRecipe` takes `candidates` (the list of candidate models) on the wire; `models` stays as a deprecated alias, and sending both with different lists is a 422. Every router serves on one shared, truncated stock backbone.
 - **Decision runs fill their run page.** The decision recipe writes `eval_report.decision` (run report contract v1, `docs/RUN_REPORTS.md`):
   - each question's type, options, wording, and examples and label counts per fold;
   - its train and held-out loss per epoch for every (init, LR) run, with the kept run's best epoch and early stopping;

@@ -34,7 +34,8 @@
     "format_version": {
       "enum": [
         1,
-        2
+        2,
+        3
       ]
     },
     "candidates": {
@@ -57,6 +58,11 @@
     "fallback_model": {
       "type": "string",
       "minLength": 1
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Version 3: SHA-256 of the canonical JSON {\"candidates\": sorted candidates, \"fallback\": fallback_model} (sorted keys, no whitespace, UTF-8): the router's contract fingerprint the SDKs check."
     },
     "pricing": {
       "type": [
@@ -158,6 +164,37 @@
     "pooling": {
       "const": "last_token"
     },
+    "layer": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Decoder layers the backbone runs: the head reads the last token's residual stream after this layer (no final norm). Absent: the whole model, final norm included."
+    },
+    "head": {
+      "type": "object",
+      "required": [
+        "kind",
+        "hidden",
+        "activation",
+        "layer_norm_eps"
+      ],
+      "properties": {
+        "kind": {
+          "const": "mlp"
+        },
+        "hidden": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "activation": {
+          "const": "gelu_erf"
+        },
+        "layer_norm_eps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "description": "Version 3: the head on the pooled state, LayerNorm(hidden_size, eps=layer_norm_eps) -> Linear(hidden_size, hidden) -> GELU (erf) -> Linear(hidden, C); training dropout isn't applied at inference. router_head.safetensors holds norm.*, fc1.* and fc2.*."
+    },
     "hidden_size": {
       "type": "integer",
       "minimum": 1
@@ -205,6 +242,39 @@
         "null"
       ],
       "minLength": 1
+    },
+    "serving_revision": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Version 3: the backbone commit Gradiated Cloud serves the head on (null for test/* dev models)."
+    },
+    "render_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Version 3: SHA-256 of the render probe (recipes/router.py RENDER_PROBE) as the run rendered prompts; a server refuses a bundle whose hash isn't its own."
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "format_version": {
+            "const": 3
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "layer",
+          "head",
+          "serving_revision",
+          "render_sha256",
+          "fingerprint"
+        ]
+      }
+    }
+  ]
 }

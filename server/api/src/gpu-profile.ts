@@ -172,7 +172,10 @@ const FALLBACK = PROFILES["qwen/qwen3-8b"] as GpuProfile;
 const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {
   sft: 1,
   dpo: 0.75, // plus a forward pass of the frozen reference
-  router: 0.85, // prompt only, pooled; padded batches
+  // Forward only through 12 of Qwen3.5-2B's 24 layers, each prompt once (held-out ones too),
+  // then the MLP head's fit: 25k groups (44.8M training tokens) took 494 s on an H100, ~7x the
+  // base's SFT rate counting tokenization and the held-out encodes.
+  router: 7,
   decision: 3, // one forward per question prompt, no backward pass (frozen backbone)
   reward: 0.75,
   distill: 0.35, // the student generates before it trains

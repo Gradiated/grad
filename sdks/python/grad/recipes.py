@@ -301,7 +301,8 @@ class RouterRecipe(Recipe):
     """Learns which candidate model to call per request, within ``max_quality_drop`` of the best.
 
     Attributes:
-        model: Router backbone, ``"qwen/qwen3-0.6b"`` by default.
+        model: Router backbone: always frozen ``"qwen/qwen3.5-2b"`` cut after layer 12, with a
+            trained head (adapter ``frozen_head``); the server rejects any other model or adapter.
         models: Candidate models; by default the models scored in your records.
         max_quality_drop: Quality the router may trade for cost (``0.02``).
         rubric: How quality is measured: a score name already on your records
@@ -312,6 +313,7 @@ class RouterRecipe(Recipe):
         pricing: USD per request for each candidate (overrides ``metrics.cost_usd``).
         fallback: The candidate that gets every request the router doesn't offload
             (default: the best-scoring candidate).
+        max_seq_len: Prompt tokens the router reads, keeping the last ones (server default 8192).
     """
 
     kind: ClassVar[str] = "router"
@@ -320,9 +322,14 @@ class RouterRecipe(Recipe):
     max_quality_drop: float | None = None
     pricing: Mapping[str, Any] | None = None
     fallback: Any = None
+    max_seq_len: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.max_seq_len is not None and (
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+        ):
+            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
         if self.rubric is not None and not isinstance(self.rubric, str):
             rubric = coerce_rubric(self.rubric)
             if rubric.local_scorers or rubric.group_scorers or any(isinstance(i, StatefulScorer) for i in rubric.items):
@@ -352,7 +359,7 @@ class RouterRecipe(Recipe):
         out: dict[str, Any] = {}
         if self.models is not None:
             out["models"] = list(self.models)
-        for key in ("max_quality_drop", "rubric", "pricing", "fallback"):
+        for key in ("max_quality_drop", "rubric", "pricing", "fallback", "max_seq_len"):
             value = getattr(self, key)
             if value is not None:
                 out[key] = value
