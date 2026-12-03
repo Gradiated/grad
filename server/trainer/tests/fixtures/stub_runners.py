@@ -51,7 +51,9 @@ class StubRunner:
         step_sleep: float = 0.0,
         status: str = "completed",
         manifest: dict[str, Any] | None = None,
+        examples: list[dict[str, Any]] | None = None,
     ) -> None:
+        self.examples = examples or []
         self.steps = steps
         self.checkpoint_at = checkpoint_at  # "on_stop": checkpoint the step a stop lands on
         if isinstance(checkpoint_at, int):
@@ -130,6 +132,7 @@ class StubRunner:
                 "eval_loss": 0.1,
             },
             tokens_processed=tokens // 2,
+            examples=self.examples,
         )
 
 

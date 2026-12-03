@@ -108,7 +108,7 @@ export const renderReport = (kind: RecipeKind | string, report: EvalReport): Ren
   const pareto: ReportRow[] = ps
     ? [
         { label: "Offload rate", value: pct(ps.offloadRate) },
-        { label: "Cost savings", value: ps.costSavingsPct === null ? "—" : `${num(ps.costSavingsPct, 3)}%` },
+        { label: "Cost savings", value: pct(ps.costSavingsPct) },
         { label: "Routed quality", value: num(ps.routedQuality) },
         { label: "Quality drop", value: `${num(ps.qualityDrop)} (target ≤ ${num(ps.targetMaxDrop)})` },
       ]

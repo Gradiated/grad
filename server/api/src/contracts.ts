@@ -7,6 +7,7 @@ export * from "./contracts/evals.js";
 export * from "./contracts/integrations.js";
 export * from "./contracts/keys.js";
 export * from "./contracts/media.js";
+export * from "./contracts/run-examples.js";
 export * from "./contracts/runs.js";
 export * from "./contracts/sources.js";
 export * from "./contracts/trainer-jobs.js";
