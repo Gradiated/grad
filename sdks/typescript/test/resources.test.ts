@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -689,7 +689,7 @@ describe("Parquet datasets: readiness, samples, downloads", () => {
       { url: "https://s3.test/b", bytes: 3, rows: 1 },
     ];
     const server = new FakeServer()
-      .on("POST", "/v1/datasets/logs/exports", json(queued, 202), json(queued, 202), json({ ...queued, status: "failed", error: "boom" }, 202))
+      .on("POST", "/v1/datasets/logs/exports", json(queued, 202), json(queued, 202), json(queued, 202), json({ ...queued, status: "failed", error: "boom" }, 202))
       .on("GET", "/v1/datasets/logs/exports/dsj_1", json({ ...queued, status: "completed", files }), json({ ...queued, status: "completed", files }));
     const bodies: Record<string, Uint8Array> = {
       "https://s3.test/a": gzipSync('{"id":"a"}\n'),
@@ -700,7 +700,11 @@ describe("Parquet datasets: readiness, samples, downloads", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "grad-dl-"));
     const out = await grad.datasets.download("logs", path.join(dir, "logs.jsonl"));
     expect(readFileSync(out, "utf8")).toBe('{"id":"a"}\n{"id":"b"}\n');
+    await grad.datasets.download("logs", path.join(dir, "pq"), { format: "parquet" });
+    // A second download replaces the parts, never appends to them, and drops stale ones.
+    writeFileSync(path.join(dir, "pq", "part-00007.parquet"), "stale");
     const parts = await grad.datasets.download("logs", path.join(dir, "pq"), { format: "parquet" });
+    expect(existsSync(path.join(parts, "part-00007.parquet"))).toBe(false);
     expect(readFileSync(path.join(parts, "part-00001.parquet"))).toEqual(Buffer.from(bodies["https://s3.test/b"] as Uint8Array));
     await expect(grad.datasets.download("logs", path.join(dir, "x.jsonl"))).rejects.toThrow(/boom/);
     await expect(grad.datasets.download("logs", path.join(dir, "y"), { format: "csv" as "jsonl" })).rejects.toThrow(GradUsageError);

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import http.server
+import os
 import random
+import threading
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
+
+import duckdb
 
 from grad_trainer import dataset_jobs, dataset_sql, segments
 from tests.test_segments import _as_records, _random_records
@@ -83,7 +90,10 @@ class FoldTest(unittest.TestCase):
         base: list[list[str]] = [[] for _ in range(1 << self.bits)]
         for f in self.base:
             base[f["bucket"]].append(f["url"])
-        plan = dataset_sql.Plan(bits=self.bits, base=base, deltas=[f["url"] for f in self.delta])
+        # As a worker's read plan (Plan.from_wire): merged deltas, each with its bucket.
+        plan = dataset_sql.Plan(
+            bits=self.bits, base=base, deltas=[f["url"] for f in self.delta], merged=True, delta_buckets=[f["bucket"] for f in self.delta]
+        )
         con = dataset_sql.connect(threads=2)
         try:
             rows = [r for b in dataset_sql.iter_merged(con, plan) for r in b.to_pylist()]
@@ -179,6 +189,133 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(fetched, [part["url"]])
         self.assertEqual(out["records"], 201)
 
+    def test_a_one_bucket_base_splits_on_a_later_major_fold(self) -> None:
+        rng = random.Random(8)
+        records = _random_records(rng, 900, 400)
+        seen: list[dict[str, Any]] = []
+
+        def expected() -> dict[str, dict[str, Any]]:
+            rows = [segments.record_to_row(r, i) for i, r in enumerate(seen)]
+            return _as_records(segments.merge_rows(rows))
+
+        seen += records[:300]
+        out = self._fold([self._part(records[:300])], "major", 0)  # a first base, one bucket
+        self.assertEqual((out["kind"], out["rewritten"]), ("base", [0]))
+        seen += records[300:450]
+        self._fold([self._part(records[300:450])], "minor", 0)
+        rows = [segments.record_to_row(r, i) for i, r in enumerate(seen)]
+        self.assertEqual(self._read(), _as_records(segments.provisional_rows(rows[:300], rows[300:])))
+        seen += records[450:]
+        out = self._fold([self._part(records[450:])], "major", 2)  # the split
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual({f["bucket"] for f in self.base}, {0, 1, 2, 3})
+        self.assertEqual(self._read(), expected())
+        self.assertEqual(out["records"], len(expected()))
+
+    def test_a_major_fold_holds_one_bucket_on_disk_at_a_time(self) -> None:
+        records = [{"id": f"r{i}", "prompt": "p" * 50} for i in range(400)]
+        self._fold([self._part(records)], "major", 2)
+        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"s": 1.0}} for r in records[::7]]
+        work = self.dir / f"job-{self.n}"  # the next _fold's workdir
+        seen: list[tuple[str, int, int]] = []
+        download, upload = self._download, self._upload
+
+        def held() -> tuple[int, int]:
+            inputs = [d for d in (work / "inputs").glob("base-*")] if (work / "inputs").exists() else []
+            outputs = {p.name.split("-")[1] for p in (work / "outputs").glob("base-*")} if (work / "outputs").exists() else set()
+            return len(inputs), len(outputs)
+
+        def watched_download(url: str, dest: Path) -> None:
+            seen.append(("download", *held()))
+            download(url, dest)
+
+        def watched_upload(path: Path, sha: str, size: int) -> str:
+            seen.append(("upload", *held()))
+            return upload(path, sha, size)
+
+        self._download, self._upload = watched_download, watched_upload  # type: ignore[method-assign]
+        out = self._fold([self._part(late)], "major", 2)
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertTrue(any(kind == "download" for kind, _, _ in seen))
+        # Never two buckets' base inputs, nor two buckets' outputs, on disk at once.
+        self.assertTrue(all(inputs <= 1 and outputs <= 1 for _, inputs, outputs in seen), seen)
+
+    def test_a_major_fold_signs_its_base_again_when_urls_expire(self) -> None:
+        records = [{"id": f"r{i}", "prompt": "p"} for i in range(400)]
+        self._fold([self._part(records)], "major", 2)
+        expired = {f["url"] for f in self.base if f["bucket"] == 2}
+
+        class Expired(Exception):
+            status = 403
+
+        download = self._download
+
+        def picky(url: str, dest: Path) -> None:
+            if url in expired:
+                raise Expired(url)
+            download(url, dest)
+
+        signed = {"n": 0}
+
+        def resign() -> dict[str, Any]:
+            signed["n"] += 1
+            fresh = []
+            for f in self.base:  # the same files under new (copied) names
+                copy = Path(f["url"]).with_name(f"fresh-{Path(f['url']).name}")
+                shutil.copyfile(f["url"], copy)
+                fresh.append({**f, "url": str(copy)})
+            return {"base": fresh, "deltas": []}
+
+        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"s": 1.0}} for r in records[::5]]
+        spec = {"mode": "major", "input_bucket_bits": 2, "bucket_bits": 2, "base": self.base, "delta": [], "parts": [self._part(late)],
+                "max_file_rows": 50, "base_records": 400, "base_rows": 400}  # fmt: skip
+        result = dataset_jobs.run_fold(spec, self.dir / "resigned", download=picky, upload=self._upload, resign=resign)
+        self.assertEqual(signed["n"], 1)
+        self.assertEqual(sorted(result.payload["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual(result.payload["records"], 400)
+        # A plan signed again must list the same files.
+        with self.assertRaises(RuntimeError):
+            dataset_jobs.run_fold(spec, self.dir / "changed", download=picky, upload=self._upload, resign=lambda: {"base": [], "deltas": []})
+        # Without a way to sign again, the 403 stands (the attempt is handed back).
+        with self.assertRaises(Expired):
+            dataset_jobs.run_fold(spec, self.dir / "unsigned", download=picky, upload=self._upload)
+
+    def test_folds_mix_a_merged_delta_with_new_parts(self) -> None:
+        """The partition pass reads a written delta and ingest parts (different writers) together."""
+        rng = random.Random(12)
+        first = _random_records(rng, 300, 120)
+        later = _random_records(rng, 300, 120)  # records, re-sends and score updates
+        rows = lambda rs, at=0: [segments.record_to_row(r, at + i) for i, r in enumerate(rs)]  # noqa: E731
+        self._fold([self._part(first)], "minor", 0)  # a delta, as write_delta writes it
+        self.assertTrue(self.delta)
+        out = self._fold([self._part(later[:150]), self._part(later[150:], sort=True)], "minor", 0)
+        self.assertEqual(out["kind"], "delta")
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later))))
+        # A split over the same delta plus more parts: exact, in 4 buckets.
+        more = _random_records(rng, 200, 120)
+        out = self._fold([self._part(more)], "major", 2)
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later + more))))
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "needs /proc")
+    def test_a_fold_opens_its_parts_a_few_at_a_time(self) -> None:
+        """Open files don't scale with the part count: 120 parts fold under a limit of ~40 more."""
+        import resource
+
+        rng = random.Random(5)
+        batches = [_random_records(rng, 6, 300) for _ in range(120)]
+        parts = [self._part(b) for b in batches]
+        rows = [segments.record_to_row(r, i) for i, r in enumerate(r for b in batches for r in b)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 40, hard))
+        try:
+            with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": "2", "GRAD_DUCKDB_THREADS": "2"}):
+                self._fold(parts[:60], "minor", 0)
+                self._fold(parts[60:], "major", 2)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows)))
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
@@ -189,8 +326,124 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self._read()[one]["scores"], {"s": 1.0})
 
 
-if __name__ == "__main__":
-    unittest.main()
+class PartitionTest(unittest.TestCase):
+    """partition_by_bucket: a fold reads each input once, not once per bucket."""
+
+    def test_each_input_is_read_once_into_its_buckets(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = random.Random(1)
+            inputs = []
+            for k in range(3):
+                path = root / f"in-{k}.parquet"
+                segments.encode_records(_random_records(rng, 400, 300), path)
+                inputs.append(str(path))
+            opened: list[str] = []
+            real = pq.ParquetFile
+
+            def counting(path: Any, *a: Any, **kw: Any) -> Any:
+                opened.append(str(path))
+                return real(path, *a, **kw)
+
+            for workers in (1, 2, 3):
+                opened.clear()
+                with mock.patch.object(pq, "ParquetFile", counting):
+                    out = dataset_sql.partition_by_bucket(inputs, 2, root / f"out-{workers}", workers=workers)
+                self.assertEqual(sorted(opened), sorted(inputs), "one open per input")
+                total = 0
+                for bucket, paths in out.items():
+                    self.assertLessEqual(len(paths), workers)
+                    table = pa.concat_tables([pq.read_table(p) for p in paths])
+                    total += table.num_rows
+                    self.assertTrue(all(segments.bucket_of(h, 2) == bucket for h in table.column("id_hash").to_pylist()))
+                    ranks = table.column("rank").to_pylist()
+                    self.assertEqual(ranks, sorted(ranks), "inputs stay in order within a bucket")
+                self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
+            self.assertEqual(dataset_sql.partition_by_bucket([], 2, root / "none"), {})
+
+    def _inputs(self, root: Path, sizes: list[int]) -> list[str]:
+        rng = random.Random(3)
+        paths = []
+        for k, n in enumerate(sizes):
+            path = root / f"in-{k}.parquet"
+            segments.encode_records(_random_records(rng, n, 300) if n else [], path)
+            paths.append(str(path))
+        return paths
+
+    def test_inputs_are_deleted_once_read_and_empty_ones_make_no_files(self) -> None:
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [200, 0, 200, 200])
+            left: list[list[str]] = []
+            real = pq.ParquetFile
+
+            def opening(path: Any, *a: Any, **kw: Any) -> Any:
+                left.append([p for p in inputs if Path(p).exists()])
+                return real(path, *a, **kw)
+
+            with mock.patch.object(pq, "ParquetFile", opening):
+                out = dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, consume=True)
+            # Each open sees the earlier inputs gone: the disk never holds them all plus copies.
+            self.assertEqual(left, [inputs, inputs[1:], inputs[2:], inputs[3:]])
+            self.assertFalse(any(Path(p).exists() for p in inputs))
+            self.assertEqual(sum(pq.ParquetFile(p).metadata.num_rows for ps in out.values() for p in ps), 600)
+            # A zero-row part alone makes no bucket file.
+            (root / "e").mkdir()
+            self.assertEqual(dataset_sql.partition_by_bucket(self._inputs(root / "e", [0]), 0, root / "none"), {})
+
+    def test_a_stop_is_checked_between_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [50, 50, 50])
+            calls = iter([False, True])
+            with self.assertRaises(InterruptedError):
+                dataset_sql.partition_by_bucket(inputs, 2, root / "out", workers=1, should_stop=lambda: next(calls))
+
+    def test_batches_are_sized_by_bytes(self) -> None:
+        self.assertEqual(dataset_sql._batch_rows(200), 16384)
+        self.assertEqual(dataset_sql._batch_rows(32 << 10), 256)
+        self.assertEqual(dataset_sql._batch_rows(4 << 20), 64)
+        gb = 1 << 30
+        with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": ""}), mock.patch.object(dataset_sql.limits, "cpus", return_value=8.0):
+            with mock.patch.object(dataset_sql.limits, "available_memory", return_value=2 * gb):
+                narrow = dataset_sql.partition_workers(100, 6, 2 << 10)
+                wide = dataset_sql.partition_workers(100, 6, 1 << 20)
+            self.assertGreaterEqual(narrow, wide)
+            self.assertEqual(wide, 1, "1 MB rows: 64-row batches and a row per bucket fill a 2 GB pool's quarter")
+
+    @unittest.skipUnless(Path("/proc/self/status").is_file(), "needs /proc")
+    def test_wide_rows_partition_in_bounded_memory(self) -> None:
+        """32 KB rows (agent traces): 5,000 of them (160 MB) in one input. At a fixed 16k-row
+        batch the pass decoded the whole input at once, several times over (575 MB here; a 2 GiB
+        fold was killed). Batches of about 8 MB keep it to a row group and a few buffers."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "wide.parquet"
+            records = [{"id": f"w{i}", "prompt": os.urandom(16 << 10).hex()} for i in range(5000)]
+            segments.encode_records(records, path)
+            del records
+            probe = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from grad_trainer import dataset_sql\n"
+                "hwm = lambda: int(next(l for l in open('/proc/self/status') if l.startswith('VmHWM')).split()[1])\n"
+                "before = hwm()\n"
+                "out = dataset_sql.partition_by_bucket([sys.argv[1]], 2, Path(sys.argv[2]), workers=1)\n"
+                "assert len(out) == 4, len(out)\n"
+                "print((hwm() - before) >> 10)\n"
+            )
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
+            done = subprocess.run([sys.executable, "-c", probe, str(path), str(root / "out")], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            grew = int(done.stdout.split()[-1])
+            self.assertLess(grew, 400, f"peak grew {grew} MB partitioning 160 MB of wide rows")
 
 
 class FilterExportTest(FoldTest):
@@ -267,3 +520,160 @@ class FilterExportTest(FoldTest):
                 self.assertNotIn("kind", table.column_names)
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
+
+
+    def test_a_jsonl_exports_close_error_reaches_the_job(self) -> None:
+        """The close writes the last block and the gzip trailer: its error (a full disk) fails
+        the export instead of uploading a truncated file as complete."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "y.jsonl.gz")
+        pipe.write(b"{}\n")
+        with mock.patch.object(pipe._file, "close", side_effect=OSError("No space left on device")):
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
+
+    def test_a_jsonl_exports_compression_error_reaches_the_job(self) -> None:
+        """The gzip thread's error (a full disk) fails the export, and nothing hangs."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "x.jsonl.gz")
+        with mock.patch.object(pipe._file, "write", side_effect=OSError("No space left on device")):
+            for _ in range(10):  # more than the queue holds: the producer never blocks
+                try:
+                    pipe.write(b"{}\n")
+                except OSError:
+                    break
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
+
+
+class _RangeFiles(http.server.BaseHTTPRequestHandler):
+    """Serves a directory with Range requests (as S3 does), counting the bytes sent."""
+
+    root: Path
+    sent = 0
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._serve(head=True)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._serve(head=False)
+
+    def _serve(self, head: bool) -> None:
+        path = self.root / self.path.split("?")[0].lstrip("/")
+        if not path.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        size = path.stat().st_size
+        start, end = 0, size - 1
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            a, b = rng[6:].split("-")
+            start, end = (int(a), int(b) if b else size - 1) if a else (size - int(b), size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        if not head:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read(end - start + 1)
+            self.wfile.write(data)
+            type(self).sent += len(data)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class RemoteReadTest(FilterExportTest):
+    """Filter and export jobs read the plan in place over its URLs (DuckDB httpfs)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        handler = type("Files", (_RangeFiles,), {"root": self.store, "sent": 0})
+        self.files = handler
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.http = f"http://127.0.0.1:{self.server.server_address[1]}"
+        con = duckdb.connect()
+        try:
+            con.execute("INSTALL httpfs")
+            con.execute("LOAD httpfs")
+        except duckdb.Error:
+            self.skipTest("DuckDB httpfs is not available here")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def _wire(self) -> dict[str, Any]:
+        wire = super()._wire()
+        url = lambda f: f"{self.http}/{Path(f['url']).name}"  # noqa: E731
+        return {**wire, "base": [{**f, "url": url(f)} for f in wire["base"]], "deltas": [{**d, "url": url(d)} for d in wire["deltas"]]}
+
+    def _download(self, url: str, dest: Path) -> None:
+        if url.startswith("http"):
+            raise AssertionError(f"downloaded {url}: a remote plan reads in place")
+        super()._download(url, dest)
+
+    def test_a_time_filter_reads_only_the_row_groups_it_needs(self) -> None:
+        # Payloads big enough that data, not footers, dominates what is read.
+        rng = random.Random(4)
+        text = lambda: " ".join(rng.choice(["alpha", "beta", "gamma", "delta", "omega"]) + str(rng.randrange(999)) for _ in range(600))  # noqa: E731
+        records = [{"id": f"r{i}", "prompt": text(), "timestamp": f"2025-0{1 + i % 9}-01T00:00:00Z"} for i in range(450)]
+        self._fold([self._part(records)], "major", 0)
+        plan, merged = self._wire(), self._read()
+
+        def run(flt: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+            self.files.sent = 0
+            spec = {"plan": plan, "filter": flt, "max_part_rows": 40}
+            result = dataset_jobs.run_filter(spec, self.dir / f"remote-{self.n}", download=self._download, upload=self._upload)
+            self.n += 1
+            return self._parts_records(result.payload), self.files.sent
+
+        everything, all_bytes = run({})
+        self.assertEqual(len(everything), len(merged))
+        got, sept_bytes = run({"created_after": "2025-09-01"})
+        self.assertEqual(sorted(r["id"] for r in got), sorted(i for i, r in merged.items() if r["timestamp"] >= "2025-09"))
+        self.assertLess(sept_bytes, all_bytes * 0.8, "base files outside the range send only their footers")
+
+    def test_a_local_disk_error_is_not_a_remote_failure(self) -> None:
+        self.assertTrue(dataset_jobs._remote_failure(duckdb.HTTPException("HTTP 403")))
+        self.assertTrue(dataset_jobs._remote_failure(duckdb.IOException("IO Error: Could not read https://s3.test/a")))
+        self.assertFalse(dataset_jobs._remote_failure(duckdb.IOException("IO Error: No space left on device: /tmp/duckdb")))
+        plan, _ = self._version()
+        calls = {"n": 0}
+
+        def full(*_a: Any, **_k: Any) -> Any:
+            calls["n"] += 1
+            raise duckdb.IOException("Could not write file \"/work/duckdb-tmp/x\": No space left on device")
+
+        with mock.patch.object(dataset_sql, "iter_merged", full), self.assertRaises(duckdb.IOException):
+            dataset_jobs.run_export({"plan": plan, "format": "jsonl"}, self.dir / "full", download=self._download, upload=self._upload)
+        self.assertEqual(calls["n"], 1, "no retry from downloads")
+
+    def test_a_failed_remote_read_falls_back_to_downloads(self) -> None:
+        plan, merged = self._version()
+        real = dataset_sql.iter_merged
+        calls = {"n": 0}
+
+        def flaky(con: Any, p: Any, **kw: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise duckdb.HTTPException("HTTP 403 (the presigned URL expired)")
+            return real(con, p, **kw)
+
+        local = {**plan, "base": [{**f, "url": str(self.store / Path(f["url"]).name)} for f in plan["base"]],
+                 "deltas": [{**d, "url": str(self.store / Path(d["url"]).name)} for d in plan["deltas"]]}  # fmt: skip
+        with mock.patch.object(dataset_sql, "iter_merged", flaky), mock.patch.object(dataset_jobs, "_remote_plan", return_value=None):
+            result = dataset_jobs.run_export({"plan": local, "format": "jsonl", "max_file_rows": 1000}, self.dir / "e", download=self._download, upload=self._upload)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sum(f["rows"] for f in result.payload["files"]), len(merged))
+
+
+if __name__ == "__main__":
+    unittest.main()

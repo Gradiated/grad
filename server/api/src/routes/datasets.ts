@@ -32,6 +32,7 @@ import type { Services } from "../services/index.js";
 import { stagingKey } from "../services/uploads.js";
 import {
   defaultErrors,
+  problem,
   IdParamSchema,
   jsonBody,
   jsonResponse,
@@ -333,6 +334,9 @@ export const registerDatasetRoutes = (
       responses: {
         200: jsonResponse(DatasetExportSchema, "The export."),
         ...defaultErrors,
+        410: problem(
+          "export_expired: the export's files are gone (a day before the orphan sweep removes them); create a new export.",
+        ),
       },
     }),
     async (c) => {

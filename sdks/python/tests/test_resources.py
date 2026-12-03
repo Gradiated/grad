@@ -1201,6 +1201,8 @@ class ParquetDatasetTests(unittest.TestCase):
             self.assertEqual(sender.sent[0].json, {"format": "jsonl"})
             gzipped = client.datasets.download("logs", Path(tmp) / "logs.jsonl.gz", version=2)
             self.assertEqual(gz.decompress(gzipped.read_bytes()), b'{"id":"a"}\n{"id":"b"}\n')
+            (Path(tmp) / "pq").mkdir()
+            (Path(tmp) / "pq" / "part-00007.parquet").write_bytes(b"stale")  # an earlier, bigger download's
             many = client.datasets.download("logs", Path(tmp) / "pq", format="parquet")
             self.assertEqual(sorted(p.name for p in many.iterdir()), ["part-00000.parquet", "part-00001.parquet"])
             with self.assertRaises(ValueError):

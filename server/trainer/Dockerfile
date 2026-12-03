@@ -18,6 +18,9 @@ COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
 RUN pip install --no-cache-dir --no-deps .
 USER 10001:10001
+# Dataset jobs read Parquet in place over presigned URLs (DuckDB httpfs, pinned to the
+# duckdb version); without it they download the files instead.
+RUN python -c "import duckdb; duckdb.connect().install_extension('httpfs')"
 CMD ["grad-trainer"]
 
 FROM nvidia/cuda:13.4.3-runtime-ubuntu24.04@sha256:f58bd7a0701fae3a2160f22e1d451b77b349bd9ef83dad76f5529aa413c149a8 AS gpu
@@ -54,4 +57,7 @@ COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
 RUN pip install --no-cache-dir --no-deps .
 USER 10001:10001
+# Dataset jobs read Parquet in place over presigned URLs (DuckDB httpfs, pinned to the
+# duckdb version); without it they download the files instead.
+RUN python -c "import duckdb; duckdb.connect().install_extension('httpfs')"
 CMD ["grad-trainer"]

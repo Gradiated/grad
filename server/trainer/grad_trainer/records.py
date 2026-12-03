@@ -351,7 +351,7 @@ class MergedDataset(Sequence[dict[str, Any]]):
                     schema = batch.schema
                     writer = pq.ParquetWriter(out, schema, compression="zstd")
                 writer.write_batch(batch, row_group_size=_ROW_GROUP)
-                keys.append(batch.select(list(_SPLIT_KEYS)))
+                keys.append(_own_copy(batch.select(list(_SPLIT_KEYS))))
             if writer is None:
                 empty = con.execute(f"SELECT {', '.join(columns)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
                 pq.write_table(empty, out)
@@ -404,3 +404,11 @@ class MergedDataset(Sequence[dict[str, Any]]):
 
 
 _ROW_GROUP = 8192
+
+
+def _own_copy(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """``batch`` in buffers of its own. DuckDB hands its batches over Arrow's C interface, and
+    an imported batch is freed only when every column of it is: a kept selection of columns
+    holds the whole batch (payloads and all). Kept for every batch, that was the whole version
+    in memory during the load (29.6 GB RSS reading 10M records)."""
+    return pa.RecordBatch.from_arrays([pa.concat_arrays([c]) for c in batch.columns], schema=batch.schema)

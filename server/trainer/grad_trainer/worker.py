@@ -43,8 +43,9 @@ import duckdb
 import pyarrow as pa
 
 from . import artifact_import
+from . import bulk_import
 from . import dataset_jobs
-from . import logs
+from . import limits, logs
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, SourceUnavailableError
@@ -1479,7 +1480,11 @@ class TrainerWorker:
         if run is None:
             return self._complete(state, {"status": "failed", "error": f"Unknown dataset job op {op!r}."})
         try:
-            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set)
+            extra: dict[str, Any] = {}
+            if op == "fold":
+                plan = f"/v1/trainer-jobs/{urllib.parse.quote(state.job_id)}/dataset?attempt={state.attempt}"
+                extra["resign"] = lambda: self.client.get_json(plan)
+            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set, **extra)
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except InterruptedError:
@@ -1558,15 +1563,34 @@ class TrainerWorker:
 
         work = job_dir / "work"
         work.mkdir()
+        forced = None if connector in (None, "auto") else str(connector)
+
+        def check_stop() -> None:
+            if state.stop.is_set():
+                raise _StopImport()
+
         try:
-            summary = runner.run(
-                source,
-                None if connector in (None, "auto") else str(connector),
-                emit_batch=emit_batch,
-                workdir=work,
-                source_page=source_page,
-            )
-            parts.close()
+            if runner is connector_import_runner and bulk_import.eligible(source, forced):
+                # A large JSONL upload: parsed on every core, one part per chunk.
+                bulk = bulk_import.run(
+                    Path(source["path"]),
+                    forced,
+                    workdir=work / "bulk",
+                    id_prefix=f"{state.job_id}:{state.attempt}",
+                    upload=upload_part,
+                    check_stop=check_stop,
+                )
+                summary = bulk.summary
+                parts.dropped, parts.reasons = bulk.dropped, bulk.reasons
+            else:
+                summary = runner.run(
+                    source,
+                    forced,
+                    emit_batch=emit_batch,
+                    workdir=work,
+                    source_page=source_page,
+                )
+                parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except _StopImport:
@@ -1702,6 +1726,7 @@ def main() -> None:
     # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     logs.install()
+    limits.raise_open_files()
     worker = worker_from_env(os.environ)
     logs.set_worker(worker_id=worker.worker_id)
     _log(

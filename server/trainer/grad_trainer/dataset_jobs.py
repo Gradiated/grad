@@ -20,18 +20,26 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
+import os
+import queue
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
+import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import dataset_sql, segments
+
+log = logging.getLogger(__name__)
 
 Download = Callable[[str, Path], None]
 Upload = Callable[[Path, str, int], str]  # (path, sha256, size) -> upload_id
@@ -68,10 +76,6 @@ def _fetch(refs: list[dict[str, Any]], into: Path, download: Download) -> list[d
     return out
 
 
-def _hash_filter(bits: int, bucket: int) -> str:
-    return dataset_sql._hash_filter(bits, bucket)
-
-
 def run_fold(
     spec: dict[str, Any],
     workdir: Path,
@@ -80,83 +84,42 @@ def run_fold(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    resign: Callable[[], dict[str, Any]] | None = None,
 ) -> FoldResult:
-    """Runs a fold job and returns the ``fold`` result for ``/complete``."""
+    """Runs a fold job and returns the ``fold`` result for ``/complete``. ``resign`` returns the
+    fold's input plan freshly signed (``GET /v1/trainer-jobs/{id}/dataset``): a major fold that
+    runs longer than the credentials that signed its base URLs asks for new ones."""
     started = time.monotonic()
     inputs = workdir / "inputs"
     outputs = workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    base = _fetch(list(spec.get("base") or []), inputs, download)
+    # The delta and parts (bounded by the delta cap) come first; a major fold then takes the
+    # base one input bucket at a time: download, write, upload, delete. Disk holds the changes
+    # plus one input bucket and its output, never the whole base. A split partitions that
+    # bucket into its children's files, deleting each base file once read: about one copy of
+    # the bucket (plus at most one base file) at a time.
+    base_refs = list(spec.get("base") or [])
     delta = _fetch(list(spec.get("delta") or []), inputs, download)
     parts = _fetch(list(spec.get("parts") or []), inputs, download)
     bits_in = int(spec.get("input_bucket_bits") or 0)
     bits = int(spec.get("bucket_bits") or 0)
     mode = str(spec["mode"])
     max_rows = int(spec.get("max_file_rows") or 4_000_000)
-    rows_in = sum(int(r.get("rows") or 0) for r in [*base, *delta, *parts])
+    rows_in = sum(int(r.get("rows") or 0) for r in [*base_refs, *delta, *parts])
 
     # Ingestion order: the delta (already merged) first, then the parts in order.
     changes = [d["path"] for d in delta] + [p["path"] for p in parts]
-    base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
-    for f in base:
-        base_by_bucket[int(f["bucket"])].append(f["path"])
+    listed: list[dict[str, Any]] = []
 
-    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
-    files: list[dict[str, Any]] = []
-    rewritten: list[int] = []
-    try:
-        if mode == "minor":
-            plan = dataset_sql.Plan(bits=bits, base=[[] for _ in range(1 << bits)], deltas=changes)
-            delta_rows = 0
-            for bucket in range(1 << bits):
-                if should_stop():
-                    raise InterruptedError("stopped")
-                written = dataset_sql.write_delta(con, plan, bucket, outputs / f"delta-{bucket}.parquet")
-                if written:
-                    files.append(written)
-                    delta_rows += written["rows"]
-            # A minor fold never reads the base, so its count is an upper bound (exact without
-            # a base), exact again at the next major fold: the base's visible records, the
-            # delta's, and as many base rows (hidden by a score filter, or pending) as the
-            # delta has rows that could admit them.
-            visible = sum(int(f["records"]) for f in files)
-            base_records = int(spec.get("base_records") or 0)
-            hidden = max(0, int(spec.get("base_rows") or 0) - base_records)
-            records = base_records + visible + min(delta_rows - visible, hidden)
-            kind = "delta"
-        else:
-            plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)
-            touched = _touched(con, changes, bits) if bits == bits_in and base else set(range(1 << bits))
-            records = 0
-            for bucket in sorted(touched):
-                if should_stop():
-                    raise InterruptedError("stopped")
-                for f in dataset_sql.write_base(
-                    con,
-                    plan,
-                    bits,
-                    lambda b, o: outputs / f"base-{b}-{o}.parquet",
-                    buckets=[bucket],
-                    max_rows=max_rows,
-                ).get(bucket, []):
-                    files.append({**f, "bucket": bucket})
-                rewritten.append(bucket)
-            records = sum(f["records"] for f in files) + _kept_records(spec, touched)
-            delta_rows = 0
-            kind = "base"
-    finally:
-        con.close()
-
-    listed = []
-    for f in files:
+    def ship(f: dict[str, Any], bucket: int) -> None:
         path = Path(f["path"])
         sha = _sha256(path)
         upload_id = upload(path, sha, path.stat().st_size)
         listed.append(
             {
                 "upload_id": upload_id,
-                "bucket": int(f["bucket"]),
+                "bucket": bucket,
                 "ordinal": int(f.get("ordinal", 0)),
                 "rows": int(f["rows"]),
                 "records": int(f["records"]),
@@ -165,6 +128,95 @@ def run_fold(
             }
         )
         path.unlink(missing_ok=True)
+
+    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+    rewritten: list[int] = []
+    try:
+        # One pass puts every change row in its output bucket's file: each input is read once,
+        # and each bucket's merge reads only its own rows (not every input once per bucket).
+        # Each input is deleted once read, so the disk holds about one copy of the changes.
+        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes", consume=True, should_stop=should_stop)
+
+        def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
+            base_at = [[] for _ in range(1 << bits)]
+            base_at[bucket] = base_files
+            own = by_bucket.get(bucket, [])
+            return dataset_sql.Plan(bits=bits, base=base_at, deltas=own, ranked=True)
+
+        if mode == "minor":
+            delta_rows = 0
+            visible = 0
+            for bucket in sorted(by_bucket):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                written = dataset_sql.write_delta(con, plan_of(bucket, []), bucket, outputs / f"delta-{bucket}.parquet")
+                if written:
+                    delta_rows += written["rows"]
+                    visible += written["records"]
+                    ship(written, bucket)
+            # A minor fold never reads the base, so its count is an upper bound (exact without
+            # a base), exact again at the next major fold: the base's visible records, the
+            # delta's, and as many base rows (hidden by a score filter, or pending) as the
+            # delta has rows that could admit them.
+            base_records = int(spec.get("base_records") or 0)
+            hidden = max(0, int(spec.get("base_rows") or 0) - base_records)
+            records = base_records + visible + min(delta_rows - visible, hidden)
+            kind = "delta"
+        else:
+            touched = set(by_bucket) if bits == bits_in and base_refs else set(range(1 << bits))
+            records = 0
+            by_parent: dict[int, list[int]] = {}
+            for bucket in sorted(touched):
+                by_parent.setdefault(bucket >> (bits - bits_in), []).append(bucket)
+            for parent, children in sorted(by_parent.items()):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                held = inputs / f"base-{parent}"
+                held.mkdir(parents=True, exist_ok=True)
+                try:
+                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                except Exception as exc:
+                    if resign is None or getattr(exc, "status", None) != 403:
+                        raise
+                    # The base URLs outlived their credentials: sign them again, retry this bucket.
+                    before = sum(1 for r in base_refs if int(r["bucket"]) == parent)
+                    base_refs = list(resign().get("base") or [])
+                    after = [r for r in base_refs if int(r["bucket"]) == parent]
+                    if len(after) != before:
+                        raise RuntimeError(f"bucket {parent} lists {len(after)} base files after signing again, not {before}") from exc
+                    shutil.rmtree(held, ignore_errors=True)
+                    held.mkdir(parents=True, exist_ok=True)
+                    local = _fetch(after, held, download)
+                paths = [f["path"] for f in local]
+                if bits > bits_in and paths:
+                    # A split: the parent's base into its children's files, in one pass too.
+                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False, consume=True, should_stop=should_stop)
+                    base_of = split
+                else:
+                    base_of = {parent: paths}
+                for bucket in children:
+                    if should_stop():
+                        raise InterruptedError("stopped")
+                    for f in dataset_sql.write_base(
+                        con,
+                        plan_of(bucket, base_of.get(bucket, [])),
+                        bits,
+                        lambda b, o: outputs / f"base-{b}-{o}.parquet",
+                        buckets=[bucket],
+                        max_rows=max_rows,
+                    ).get(bucket, []):
+                        records += int(f["records"])
+                        ship(f, bucket)
+                    rewritten.append(bucket)
+                    for changed in by_bucket.get(bucket, []):
+                        Path(changed).unlink(missing_ok=True)
+                shutil.rmtree(held, ignore_errors=True)
+            records += _kept_records(spec, touched)
+            delta_rows = 0
+            kind = "base"
+    finally:
+        con.close()
+
     shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(
         payload={
@@ -178,20 +230,6 @@ def run_fold(
         rows_in=rows_in,
         seconds=time.monotonic() - started,
     )
-
-
-def _touched(con: Any, changes: list[str], bits: int) -> set[int]:
-    """The buckets (at ``bits``) that any delta row or part touches."""
-    if not changes:
-        return set()
-    files = ", ".join(dataset_sql._lit(p) for p in changes)
-    shift = 64 - bits
-    rows = con.execute(
-        f"SELECT DISTINCT (id_hash >> {shift})::BIGINT AS b FROM read_parquet([{files}])"
-        if bits
-        else f"SELECT 0 AS b FROM read_parquet([{files}]) LIMIT 1"
-    ).fetchall()
-    return {int(r[0]) for r in rows}
 
 
 def _kept_records(spec: dict[str, Any], touched: set[int]) -> int:
@@ -241,8 +279,35 @@ def filter_sql(con: Any, flt: dict[str, Any]) -> str | None:
     return " AND ".join(clauses) if clauses else None
 
 
-def _plan(wire: dict[str, Any], inputs: Path, download: Download) -> dataset_sql.Plan:
-    """A read plan with its files downloaded into ``inputs``."""
+def _remote_plan(con: Any, wire: dict[str, Any]) -> dataset_sql.Plan | None:
+    """The plan read in place over its presigned URLs (DuckDB httpfs: only the columns and row
+    groups a query needs, e.g. a time filter on the time-sorted base), or None when httpfs isn't
+    available or a file can't be opened (the job then downloads the files)."""
+    if os.environ.get("GRAD_DATASET_REMOTE_READS", "1") == "0":
+        return None
+    urls = [str(f["url"]) for f in [*(wire.get("base") or []), *(wire.get("deltas") or [])]]
+    if not urls or not all(u.startswith(("http://", "https://")) for u in urls):
+        return None
+    try:
+        try:
+            con.execute("LOAD httpfs")
+        except duckdb.Error:
+            con.execute("INSTALL httpfs")  # bundled in the worker image; elsewhere, once
+            con.execute("LOAD httpfs")
+        con.execute(f"SELECT count(*) FROM parquet_metadata({dataset_sql._lit(urls[0])})").fetchone()
+    except duckdb.Error as exc:
+        log.warning("dataset job: reading the plan over its URLs failed (%s); downloading it", exc)
+        return None
+    return dataset_sql.Plan.from_wire(wire)
+
+
+def _plan(wire: dict[str, Any], inputs: Path, download: Download, con: Any = None) -> dataset_sql.Plan:
+    """A read plan read in place (``con`` given and httpfs works) or with its files downloaded
+    into ``inputs``."""
+    if con is not None:
+        remote = _remote_plan(con, wire)
+        if remote is not None:
+            return remote
     base = _fetch(list(wire.get("base") or []), inputs, download)
     deltas = _fetch(list(wire.get("deltas") or []), inputs, download)
     return dataset_sql.Plan.from_wire(
@@ -254,10 +319,71 @@ def _plan(wire: dict[str, Any], inputs: Path, download: Download) -> dataset_sql
     )
 
 
+def _write_parts(
+    batches: Iterable[pa.RecordBatch],
+    outputs: Path,
+    max_rows: int,
+    done: Callable[[Path, int, int | None, int | None, set[str]], None],
+    should_stop: Callable[[], bool],
+) -> None:
+    """Streams segment-column batches into ingest parts of at most ``max_rows`` (``seq`` the
+    row's position in its part), calling ``done(path, rows, min_ts_us, max_ts_us, score_names)``
+    for each."""
+    schema = segments.SCHEMA
+    seq_at = list(segments.COLUMNS).index("seq")
+    writer: pq.ParquetWriter | None = None
+    path = outputs / "part-0.parquet"
+    state: dict[str, Any] = {}
+
+    def close() -> None:
+        nonlocal writer
+        if writer is not None:
+            writer.close()
+            writer = None
+            done(path, state["rows"], state["lo"], state["hi"], state["names"])
+
+    for batch in batches:
+        if should_stop():
+            raise InterruptedError("stopped")
+        offset = 0
+        while offset < batch.num_rows:
+            if writer is None or state["rows"] >= max_rows:
+                close()
+                path = outputs / f"part-{len(state.get('done', []))}.parquet"
+                state.setdefault("done", []).append(path)
+                writer = pq.ParquetWriter(
+                    path,
+                    schema,
+                    compression="zstd",
+                    compression_level=segments.ZSTD_LEVEL,
+                    write_statistics=True,
+                    write_page_index=True,
+                    data_page_size=segments.DATA_PAGE_BYTES,
+                    use_dictionary=["kind", "source"],
+                )
+                state.update(rows=0, lo=None, hi=None, names=set())
+            take = min(batch.num_rows - offset, max_rows - state["rows"])
+            table = pa.Table.from_batches([batch.slice(offset, take)]).select(list(segments.COLUMNS))
+            table = table.set_column(seq_at, "seq", pa.array(range(state["rows"], state["rows"] + take), pa.int64())).cast(schema)
+            ts = table.column("ts")
+            if ts.null_count < len(ts):
+                lo, hi = pc.min_max(ts).values()
+                lo_us, hi_us = lo.cast(pa.int64()).as_py(), hi.cast(pa.int64()).as_py()
+                state["lo"] = lo_us if state["lo"] is None else min(state["lo"], lo_us)
+                state["hi"] = hi_us if state["hi"] is None else max(state["hi"], hi_us)
+            for chunk in table.column("scores").chunks:
+                state["names"].update(k for k in pc.unique(chunk.keys).to_pylist() if k is not None)
+            for group in segments._row_groups(table):
+                writer.write_table(group, row_group_size=max(1, group.num_rows))
+            state["rows"] += take
+            offset += take
+    close()
+
+
 _OUT_COLUMNS = "id, id_hash, ts, session_id, source, tags, scores, metadata, score_filter, expected_output, payload"
 
 
-def run_filter(
+def _run_filter_once(
     spec: dict[str, Any],
     workdir: Path,
     *,
@@ -265,6 +391,7 @@ def run_filter(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    remote: bool = True,
 ) -> FoldResult:
     """A filtered (and optionally sampled) view: the source version's merged records that match,
     written as ingest parts of the view (each at most ``max_part_rows``)."""
@@ -272,49 +399,27 @@ def run_filter(
     inputs, outputs = workdir / "inputs", workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    plan = _plan(spec["plan"], inputs, download)
     max_rows = int(spec.get("max_part_rows") or 1_000_000)
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
     parts: list[dict[str, Any]] = []
     try:
+        plan = _plan(spec["plan"], inputs, download, con if remote else None)
         where = filter_sql(con, dict(spec.get("filter") or {}))
         sample = spec.get("sample")
-        cols = f"{_OUT_COLUMNS}, 'record' AS kind"
-        key = f"md5_number({_quote(str(int((sample or {}).get('seed') or 0)))} || ':' || id)"
-        for bucket in range(plan.buckets):
-            if should_stop():
-                raise InterruptedError("stopped")
-            sql = dataset_sql.merged_bucket_sql(con, plan, bucket, where)
-            if sample:
-                sql = f"SELECT * FROM ({sql}) ORDER BY {key} LIMIT {int(sample['size'])}"
-            # Merged order: bucket, then the bucket's own order (phase, file/rank, row).
-            select = f"SELECT {cols}, {bucket}::BIGINT * 1099511627776 + row_number() OVER (ORDER BY phase, k1, k2) AS pos FROM ({sql})"
-            con.execute(f"CREATE TEMP TABLE grad_rows AS {select}" if bucket == 0 else f"INSERT INTO grad_rows {select}")
         if sample:
-            # The sample's rows across buckets: the lowest keys overall, kept in merged order.
-            con.execute(
-                f"CREATE OR REPLACE TEMP TABLE grad_rows AS SELECT * FROM grad_rows"
-                f" WHERE id IN (SELECT id FROM grad_rows ORDER BY {key} LIMIT {int(sample['size'])})"
-            )
-        total = int(con.execute("SELECT count(*) FROM grad_rows").fetchone()[0])
-        for i, start in enumerate(range(0, total, max_rows)):
-            path = outputs / f"part-{i}.parquet"
-            con.execute(
-                "CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY pos) - 1 AS seq_out"
-                f" FROM grad_rows WHERE pos IN (SELECT pos FROM grad_rows ORDER BY pos LIMIT {max_rows} OFFSET {start})"
-            )
-            rows = dataset_sql.write_query(
-                con,
-                "SELECT id, id_hash, seq_out AS seq, kind, ts, session_id, source, tags, scores, metadata,"
-                " score_filter, expected_output, payload FROM grad_state ORDER BY seq_out",
-                path,
-                sorted_by_hash=False,
-            )
-            stats = con.execute(
-                "SELECT epoch_us(min(ts)), epoch_us(max(ts)),"
-                " coalesce(list_sort(list_distinct(flatten(list(map_keys(scores))))), [])"
-                " FROM grad_state"
-            ).fetchone()
+            # The sample: the matches with the lowest keys overall (narrow: ids and keys only).
+            key = f"md5_number({_quote(str(int(sample.get('seed') or 0)))} || ':' || id)"
+            con.execute("CREATE OR REPLACE TEMP TABLE grad_keys (id VARCHAR, k UHUGEINT)")
+            for bucket in range(plan.buckets):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                for branch in dataset_sql.merged_bucket_branches(con, plan, bucket, where):
+                    con.execute(f"INSERT INTO grad_keys SELECT id, {key} FROM ({branch})")
+            con.execute(f"CREATE OR REPLACE TEMP TABLE grad_sample AS SELECT id FROM grad_keys ORDER BY k LIMIT {int(sample['size'])}")
+            con.execute("DROP TABLE grad_keys")
+            where = f"({where or 'true'}) AND id IN (SELECT id FROM grad_sample)"
+
+        def done(path: Path, rows: int, lo: int | None, hi: int | None, names: set[str]) -> None:
             sha = _sha256(path)
             parts.append(
                 {
@@ -322,19 +427,24 @@ def run_filter(
                     "sha256": sha,
                     "rows": rows,
                     "count": rows,
-                    "min_ts": _iso(stats[0]),
-                    "max_ts": _iso(stats[1]),
-                    "score_names": list(stats[2] or []),
+                    "min_ts": _iso(lo),
+                    "max_ts": _iso(hi),
+                    "score_names": sorted(names),
                 }
             )
             path.unlink(missing_ok=True)
+
+        # Merged order (bucket, then the bucket's own), streamed into parts of max_rows.
+        columns = [*_OUT_COLUMNS.split(", "), "'record' AS kind", "0::BIGINT AS seq"]
+        batches = dataset_sql.iter_merged(con, plan, where=where, columns=columns, batch_rows=16_384)
+        _write_parts(batches, outputs, max_rows, done, should_stop)
     finally:
         con.close()
         shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(payload={"parts": parts}, rows_in=sum(p["rows"] for p in parts), seconds=time.monotonic() - started)
 
 
-def run_export(
+def _run_export_once(
     spec: dict[str, Any],
     workdir: Path,
     *,
@@ -342,6 +452,7 @@ def run_export(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    remote: bool = True,
 ) -> FoldResult:
     """A version's merged records as downloadable files: gzip JSONL (one record per line, as the
     API returns them) or Parquet (the segment columns), each at most ``max_file_rows``."""
@@ -349,7 +460,6 @@ def run_export(
     inputs, outputs = workdir / "inputs", workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    plan = _plan(spec["plan"], inputs, download)
     fmt = str(spec.get("format") or "jsonl")
     max_rows = int(spec.get("max_file_rows") or 5_000_000)
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
@@ -375,9 +485,10 @@ def run_export(
         if fmt == "parquet":
             state["writer"] = pq.ParquetWriter(path, _EXPORT_SCHEMA, compression="zstd")
         else:
-            state["out"] = gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
+            state["out"] = _GzipPipe(path)
 
     try:
+        plan = _plan(spec["plan"], inputs, download, con if remote else None)
         for batch in dataset_sql.iter_merged(con, plan, batch_rows=8192):
             if should_stop():
                 raise InterruptedError("stopped")
@@ -390,8 +501,7 @@ def run_export(
                 if fmt == "parquet":
                     state["writer"].write_table(pa.Table.from_batches([piece]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                 else:
-                    for row in piece.to_pylist():
-                        state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                    state["out"].write(_jsonl(piece))
                 state["rows"] += piece.num_rows
                 if state["rows"] >= max_rows:
                     close_file()
@@ -400,15 +510,102 @@ def run_export(
                     if fmt == "parquet":
                         state["writer"].write_table(pa.Table.from_batches([rest]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                     else:
-                        for row in rest.to_pylist():
-                            state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                        state["out"].write(_jsonl(rest))
                     state["rows"] += rest.num_rows
         close_file()
     finally:
+        if state["out"] is not None:
+            state["out"].abort()
         con.close()
         shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(payload={"files": files}, rows_in=sum(f["rows"] for f in files), seconds=time.monotonic() - started)
 
 
+def _jsonl(batch: pa.RecordBatch) -> bytes:
+    """A batch's rows as JSON Lines, one record per line as the API returns them."""
+    return "".join(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n" for row in batch.to_pylist()).encode()
+
+
+class _GzipPipe:
+    """A gzip file written on a thread of its own: zlib runs without the GIL, so compressing
+    one batch overlaps serializing the next (gzip at level 6 was half a JSONL export's time).
+    At most a few batches wait in between."""
+
+    def __init__(self, path: Path) -> None:
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        self._error: BaseException | None = None
+        self._file = gzip.open(path, "wb", compresslevel=6)
+        self._thread = threading.Thread(target=self._run, name="export-gzip", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        ended = False
+        try:
+            while (data := self._queue.get()) is not None:
+                self._file.write(data)
+            ended = True
+            # Inside the try: the close flushes the last block and writes the gzip trailer, and
+            # its error (a full disk) must fail the export, not leave a truncated file.
+            self._file.close()
+        except BaseException as exc:  # noqa: BLE001 - raised again on the caller's thread
+            if self._error is None:
+                self._error = exc
+            try:
+                self._file.close()
+            except BaseException:  # noqa: BLE001, S110 - the first error is the one raised
+                pass
+            while not ended:  # drain, so the producer never blocks
+                ended = self._queue.get() is None
+
+    def write(self, data: bytes) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put(data)
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+
+    def abort(self) -> None:
+        """Stops the thread (after an error elsewhere); the file is discarded by the caller."""
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
+
+
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
 _EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})
+
+
+def _remote_failure(exc: BaseException) -> bool:
+    """Whether a DuckDB error came from reading over HTTP(S), not from the local disk."""
+    if isinstance(exc, duckdb.HTTPException):
+        return True
+    text = str(exc).lower()
+    return ("http://" in text or "https://" in text or "http " in text) and "no space left" not in text
+
+
+def _remote_then_download(once: Callable[..., FoldResult]) -> Callable[..., FoldResult]:
+    def run(spec: dict[str, Any], workdir: Path, **kwargs: Any) -> FoldResult:
+        try:
+            return once(spec, workdir, **kwargs, remote=True)
+        except (duckdb.HTTPException, duckdb.IOException) as exc:
+            # A local disk error (a full spill directory) is not a remote read failing:
+            # downloading would need more disk, not less.
+            if not _remote_failure(exc):
+                raise
+            # A URL that expired or a connection that broke mid-scan: start over from downloads
+            # (parts already uploaded become orphans the sweep removes).
+            log.warning("dataset job: a remote read failed (%s); retrying from downloaded files", exc)
+            shutil.rmtree(workdir, ignore_errors=True)
+            workdir.mkdir(parents=True, exist_ok=True)
+            return once(spec, workdir, **kwargs, remote=False)
+
+    run.__doc__ = once.__doc__
+    return run
+
+
+run_filter = _remote_then_download(_run_filter_once)
+run_export = _remote_then_download(_run_export_once)

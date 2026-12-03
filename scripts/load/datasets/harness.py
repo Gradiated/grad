@@ -153,6 +153,12 @@ class Monitor(threading.Thread):
             return self._sample()
 
     def _sample(self) -> dict[str, Any]:
+        self.samples = getattr(self, "samples", 0) + 1
+        if self.samples % 20 == 0:  # a restarted worker container has a new PID
+            try:
+                self.roots = self.roots_fn()
+            except Exception:  # noqa: BLE001
+                pass
         kids = _children()
         rss: dict[str, float] = {}
         io: dict[str, list[int]] = {role: list(v) for role, v in self.retired.items()}
@@ -371,7 +377,14 @@ class JobWatcher(threading.Thread):
                     job["overlapping"] = True
 
     def run(self) -> None:
+        ticks = 0
         while not self.stop_event.wait(1.0):
+            ticks += 1
+            if ticks % 30 == 1 and hasattr(self.stack, "worker_report") and self.stack.worker_containers:
+                try:  # a snapshot survives a preemption that takes the containers down first
+                    self.worker_snapshot = self.stack.worker_report()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 self.poll()
             except Exception as exc:  # noqa: BLE001 - no dataset jobs on this revision, or no database access
@@ -540,11 +553,8 @@ class Run:
         usage = self.monitor.close(wid)
         ds = self.api.dataset(self.big)
         last_version = max(last_version, int(ds["version"]))
-        wid = self.monitor.open()
-        fold_s = self.wait_ready(self.big, last_version, a.fold_timeout)
-        fold_usage = self.monitor.close(wid)
-        ds = self.api.dataset(self.big)
         self.results["big_version_after_import"] = last_version
+        # Recorded before the fold wait, so a fold that never finishes still leaves the import's numbers.
         self.record("bulk_import", {
             "rows": a.rows, "profile": a.profile, "shards": len(shards), "shard_rows": a.shard_rows,
             "parallel_imports": a.parallel_imports, "workers": a.workers,
@@ -557,11 +567,27 @@ class Run:
             "upload_s_total": round(sum(p["upload_s"] for p in per_import), 1),
             "dropped": sum(int(p["dropped"] or 0) for p in per_import),
             "record_count": ds.get("record_count"), "version": ds.get("version"),
+            "ingest_parts": self.part_stats(self.big),
             **usage,
             "wall_s_total": round(time.monotonic() - t_all, 1),
         })
+        wid = self.monitor.open()
+        fold_s = self.wait_ready(self.big, last_version, a.fold_timeout)
+        fold_usage = self.monitor.close(wid)
         self.record("fold_after_import", {"ready_s": fold_s, "version": last_version, **fold_usage,
                                           "folds": self.folds(self.big)[-3:]})
+
+    def part_stats(self, name: str) -> dict[str, Any] | None:
+        """How many ingest segments the dataset's parts hold, and their rows (fold inputs)."""
+        try:
+            row = self.stack.psql(
+                "SELECT count(*), coalesce(sum(p.rows), 0), coalesce(min(p.rows), 0), coalesce(max(p.rows), 0) "
+                f"FROM grad_dataset_parts p JOIN grad_datasets d ON d.id = p.dataset_id WHERE d.name = '{name}'")[0]
+        except Exception:  # noqa: BLE001 - no rows column on this revision, or no database access
+            return None
+        n, total = int(row[0]), int(row[1])
+        return {"parts": n, "rows": total, "rows_per_part_mean": round(total / n, 1) if n else None,
+                "rows_min": int(row[2]), "rows_max": int(row[3])}
 
     def step_fold_small(self) -> None:
         a = self.args
@@ -996,6 +1022,11 @@ def summarize(results: dict[str, Any]) -> str:
                          f"{j.get('bucket_bits', '')} | {'yes' if j.get('split') else ''} | {j.get('rows', '')} | {j.get('queue_s', '')} | "
                          f"{j.get('run_s', '')} | {j.get('s3_sent_mb', '')} | {j.get('worker_rchar_mb', '')} | {j.get('peak_worker_rss_mb', '')} | "
                          f"{'yes' if j.get('overlapping') else ''} |")
+    if results.get("worker_containers"):
+        lines += ["", f"Worker containers ({json.dumps(results['meta'].get('worker_limits'))}):", ""]
+        for w in results["worker_containers"]:
+            lines.append(f"- {w.get('name')}: OOM kills {w.get('oom_kills')}, restarts {w.get('restarts')}, "
+                         f"memory.peak {w.get('memory_peak_mb')} MB, {w.get('status')}")
     lines += ["", f"Peak RSS over the whole run (MB): {json.dumps(results.get('peak_rss_mb', {}))}"]
     if results.get("notes"):
         lines += ["", "Notes:", *[f"- {n}" for n in results["notes"]]]
@@ -1040,6 +1071,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data-dir", help="SeaweedFS data and worker scratch (default: TMPDIR)")
     ap.add_argument("--workspace", default="ws_dsscale")
     ap.add_argument("--python", default=os.environ.get("GRAD_TRAINER_PYTHON") or sys.executable)
+    ap.add_argument("--worker-cpus", help="run each worker in a container with this CPU limit (docker --cpus), e.g. 2")
+    ap.add_argument("--worker-memory", help="... and this memory limit (docker --memory), e.g. 2g")
+    ap.add_argument("--worker-image", help="the workers' container image (default python:<the venv's version>-slim)")
     args = ap.parse_args(argv)
     # SIGTERM (a VM runner or timeout stopping the run) still saves results and tears down.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1072,7 +1106,9 @@ def main(argv: list[str] | None = None) -> int:
         out = Path(args.out)
         stack = Stack(workers=args.workers, s3_bucket=args.s3_bucket, s3_region=args.s3_region, s3_memory=args.s3_memory,
                       workspace=args.workspace, python=args.python, log_dir=out / "logs", server_env=server_env,
-                      data_dir=Path(args.data_dir) if args.data_dir else None)
+                      data_dir=Path(args.data_dir) if args.data_dir else None,
+                      worker_limits=({"cpus": args.worker_cpus or "2", "memory": args.worker_memory or "2g", "image": args.worker_image}
+                                     if (args.worker_cpus or args.worker_memory) else None))
         api = Api(stack.base_url, "grad_ds_scale_admin_key")
         trainer_key = "grad_ds_scale_trainer_key"
         s3_pid = (stack.pids().get("s3") or [None])[0]
@@ -1107,6 +1143,12 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 pass
         run.results["dataset_jobs"] = watcher.report()
+        if hasattr(stack, "worker_report"):
+            report = stack.worker_report()
+            if any("oom_kills" not in w for w in report) and getattr(watcher, "worker_snapshot", None):
+                report = watcher.worker_snapshot  # the containers are already gone: the last snapshot
+            run.results["worker_containers"] = report
+            run.results["meta"]["worker_limits"] = stack.worker_limits
         run.results["meta"]["finished_at"] = datetime.now(timezone.utc).isoformat()
         if run.has_folds is False:
             run.note("this revision has no folds (no ready_version): fold steps report None")

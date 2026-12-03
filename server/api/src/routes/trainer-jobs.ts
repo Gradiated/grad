@@ -526,7 +526,7 @@ export const registerTrainerJobRoutes = (
       path: "/v1/trainer-jobs/{id}/dataset",
       operationId: "downloadTrainerDataset",
       summary:
-        "The pinned dataset version of a claimed train or eval job as a read plan of Parquet segments",
+        "The pinned dataset version of a claimed train or eval job as a read plan of Parquet segments; for a fold job, its input base and delta, signed again",
       tags,
       "x-internal": true,
       request: {
@@ -551,10 +551,14 @@ export const registerTrainerJobRoutes = (
       if (kind === "import" || kind === "trainer")
         throw notFound("trainer_job", id);
       const { attempt } = c.req.valid("query");
+      // A fold's base downloads one bucket at a time for hours: its worker asks for fresh
+      // URLs when storage refuses old ones (signed with expired credentials).
       const plan =
-        kind === "eval"
-          ? await services.evals.datasetPlan(principal, id, attempt)
-          : await services.runs.datasetPlan(principal, id, attempt);
+        kind === "dataset"
+          ? await services.datasetJobs.inputPlan(principal, id, attempt)
+          : kind === "eval"
+            ? await services.evals.datasetPlan(principal, id, attempt)
+            : await services.runs.datasetPlan(principal, id, attempt);
 
       return c.json(plan, 200);
     },

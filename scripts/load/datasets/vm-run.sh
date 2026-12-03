@@ -43,6 +43,8 @@ export TMPDIR="$DATA_DIR/tmp"
 export PATH="$HOME/.local/bin:/usr/local/node/bin:$PATH"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+# A fold opens every input Parquet file; a login shell's 1024 is far below a pod's default.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
 sudo mkdir -p "$DATA_DIR" && sudo chown "$(id -u):$(id -g)" "$DATA_DIR"
 mkdir -p "$TMPDIR" "$OUT"
@@ -88,7 +90,7 @@ for ROWS in "${SIZES[@]}"; do
   mkdir -p "$DIR"
   args=(--rows "$ROWS" --profile "$PROFILE" --workers "$WORKERS" --workspace "$WS" --out "$DIR"
         --tmp "$TMPDIR/harness-$ROWS" --data-dir "$DATA_DIR/stack" --python "$PY" --syncs "$SYNCS"
-        --gen-procs "$(nproc)" --shard-rows "$(( ROWS >= 100000000 ? 8000000 : 1000000 ))"
+        --gen-procs "$(nproc)" --shard-rows "$(( ROWS >= 100000000 ? 6000000 : 1000000 ))"
         --batch-shards "$(( WORKERS > 2 ? WORKERS : 2 ))" --parallel-imports "$(( WORKERS > 2 ? WORKERS : 2 ))")
   if [ "$S3_MODE" = aws ]; then
     args+=(--s3-bucket "${DEV_TRAINING_S3_BUCKET:?set DEV_TRAINING_S3_BUCKET}" --s3-region "$S3_REGION")

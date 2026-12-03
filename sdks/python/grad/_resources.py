@@ -586,8 +586,12 @@ class Datasets(_Resource):
                 _fetch_to(url_of(0), target, fetch_timeout)
             else:
                 target.mkdir(parents=True, exist_ok=True)
+                names = {f"part-{i:05d}.parquet" for i in range(len(files))}
                 for i in range(len(files)):
                     _fetch_to(url_of(i), target / f"part-{i:05d}.parquet", fetch_timeout)
+                for stale in target.glob("part-*.parquet"):  # left by an earlier, bigger download
+                    if stale.name not in names:
+                        stale.unlink()
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.part")
