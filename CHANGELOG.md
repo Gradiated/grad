@@ -7,6 +7,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Decision runs fill their run page.** The decision recipe writes `eval_report.decision` (run report contract v1, `docs/RUN_REPORTS.md`):
+  - each question's type, options, wording, and examples and label counts per fold;
+  - its train and held-out loss per epoch for every (init, LR) run, with the kept run's best epoch and early stopping;
+  - its report-fold calibration;
+  - the records used and skipped.
+
+  The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
+
 ## [0.2.0-alpha.19] - 2026-12-03
 
 Decision models train as per-question heads on frozen linden-1 and deploy to Gradiated Cloud with `grad deploy`; router and decision runs get their own report pages. One new database migration (`0030`).
