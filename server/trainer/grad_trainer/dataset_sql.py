@@ -82,6 +82,9 @@ class Plan:
     merged: bool = False
     #: Each delta's bucket, when known (a bucket then reads only its own).
     delta_buckets: list[int] | None = None
+    #: The deltas carry their own ``rank`` column (``partition_by_bucket``'s files): one file
+    #: holds rows of several inputs, in order.
+    ranked: bool = False
 
     @property
     def buckets(self) -> int:
@@ -114,6 +117,55 @@ def _default_memory() -> str:
     if not limit:
         return "4GB"
     return f"{max(256, min(4096, int(limit * 0.4) >> 20))}MB"
+
+
+#: Rows a bucket's buffer holds before ``partition_by_bucket`` writes it (bounds its memory).
+_PARTITION_FLUSH_BYTES = 4 << 20
+
+
+def partition_by_bucket(paths: Sequence[str], bits: int, out: Path, *, ranked: bool = True) -> dict[int, str]:
+    """Splits segment files into one file per bucket (at ``bits``) in a single streaming pass:
+    each input is read once, a batch at a time, never once per bucket. With ``ranked``, each
+    row keeps its input's position as a ``rank`` column (ingestion order across inputs; read
+    with ``Plan(ranked=True)``). Memory: a batch plus a few MB per bucket."""
+    out.mkdir(parents=True, exist_ok=True)
+    shift = 64 - bits
+    writers: dict[int, pq.ParquetWriter] = {}
+    buffers: dict[int, list[pa.Table]] = {}
+    sizes: dict[int, int] = {}
+    schema: pa.Schema | None = None
+
+    def flush(bucket: int) -> None:
+        if not buffers.get(bucket):
+            return
+        table = pa.concat_tables(buffers.pop(bucket))
+        sizes[bucket] = 0
+        if bucket not in writers:
+            writers[bucket] = pq.ParquetWriter(out / f"bucket-{bucket}.parquet", table.schema, compression="zstd", compression_level=1)
+        writers[bucket].write_table(table)
+
+    for rank, path in enumerate(paths):
+        file = pq.ParquetFile(path)
+        for batch in file.iter_batches(batch_size=8192):
+            table = pa.Table.from_batches([batch])
+            if ranked:
+                table = table.append_column("rank", pa.array([rank] * table.num_rows, pa.int64()))
+            if schema is None:
+                schema = table.schema
+            table = table.cast(schema)
+            ids = table.column("id_hash")
+            buckets = pc.shift_right(ids, pa.scalar(shift, pa.uint64())) if bits else pa.array([0] * table.num_rows, pa.uint64())
+            for b in pc.unique(buckets).to_pylist():
+                piece = table.filter(pc.equal(buckets, pa.scalar(b, buckets.type)))
+                buffers.setdefault(int(b), []).append(piece)
+                sizes[int(b)] = sizes.get(int(b), 0) + piece.nbytes
+                if sizes[int(b)] >= _PARTITION_FLUSH_BYTES:
+                    flush(int(b))
+    for b in list(buffers):
+        flush(b)
+    for w in writers.values():
+        w.close()
+    return {b: str(out / f"bucket-{b}.parquet") for b in sorted(writers)}
 
 
 def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, threads: int | None = None) -> duckdb.DuckDBPyConnection:
@@ -175,7 +227,7 @@ def _delta_rows(plan: Plan, bucket: int, columns: str, scope: tuple[int, int] | 
     range ``scope`` (bits, bucket) inside it."""
     where = _hash_filter(*scope) if scope else _hash_filter(plan.bits, bucket)
     parts = [
-        f"SELECT {columns}, {rank} AS rank, file_row_number AS frow "
+        f"SELECT {columns}, {'rank' if plan.ranked else rank} AS rank, file_row_number AS frow "
         f"FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
         for rank, uri in enumerate(plan.deltas)
         if plan.delta_buckets is None or plan.delta_buckets[rank] == bucket

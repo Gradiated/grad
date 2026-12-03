@@ -128,14 +128,25 @@ def run_fold(
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
     rewritten: list[int] = []
     try:
+        # One pass puts every change row in its output bucket's file: each input is read once,
+        # and each bucket's merge reads only its own rows (not every input once per bucket).
+        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes")
+        for f in [*delta, *parts]:
+            Path(f["path"]).unlink(missing_ok=True)
+
+        def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
+            base_at = [[] for _ in range(1 << bits)]
+            base_at[bucket] = base_files
+            own = [by_bucket[bucket]] if bucket in by_bucket else []
+            return dataset_sql.Plan(bits=bits, base=base_at, deltas=own, ranked=True)
+
         if mode == "minor":
-            plan = dataset_sql.Plan(bits=bits, base=[[] for _ in range(1 << bits)], deltas=changes)
             delta_rows = 0
             visible = 0
-            for bucket in range(1 << bits):
+            for bucket in sorted(by_bucket):
                 if should_stop():
                     raise InterruptedError("stopped")
-                written = dataset_sql.write_delta(con, plan, bucket, outputs / f"delta-{bucket}.parquet")
+                written = dataset_sql.write_delta(con, plan_of(bucket, []), bucket, outputs / f"delta-{bucket}.parquet")
                 if written:
                     delta_rows += written["rows"]
                     visible += written["records"]
@@ -149,7 +160,7 @@ def run_fold(
             records = base_records + visible + min(delta_rows - visible, hidden)
             kind = "delta"
         else:
-            touched = _touched(con, changes, bits) if bits == bits_in and base_refs else set(range(1 << bits))
+            touched = set(by_bucket) if bits == bits_in and base_refs else set(range(1 << bits))
             records = 0
             by_parent: dict[int, list[int]] = {}
             for bucket in sorted(touched):
@@ -173,15 +184,21 @@ def run_fold(
                     shutil.rmtree(held, ignore_errors=True)
                     held.mkdir(parents=True, exist_ok=True)
                     local = _fetch(after, held, download)
-                base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
-                base_by_bucket[parent] = [f["path"] for f in local]
-                plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)
+                paths = [f["path"] for f in local]
+                if bits > bits_in and paths:
+                    # A split: the parent's base into its children's files, in one pass too.
+                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False)
+                    for p in paths:
+                        Path(p).unlink(missing_ok=True)
+                    base_of = {b: [path] for b, path in split.items()}
+                else:
+                    base_of = {parent: paths}
                 for bucket in children:
                     if should_stop():
                         raise InterruptedError("stopped")
                     for f in dataset_sql.write_base(
                         con,
-                        plan,
+                        plan_of(bucket, base_of.get(bucket, [])),
                         bits,
                         lambda b, o: outputs / f"base-{b}-{o}.parquet",
                         buckets=[bucket],
@@ -190,6 +207,9 @@ def run_fold(
                         records += int(f["records"])
                         ship(f, bucket)
                     rewritten.append(bucket)
+                    changed = by_bucket.get(bucket)
+                    if changed:
+                        Path(changed).unlink(missing_ok=True)
                 shutil.rmtree(held, ignore_errors=True)
             records += _kept_records(spec, touched)
             delta_rows = 0
@@ -210,20 +230,6 @@ def run_fold(
         rows_in=rows_in,
         seconds=time.monotonic() - started,
     )
-
-
-def _touched(con: Any, changes: list[str], bits: int) -> set[int]:
-    """The buckets (at ``bits``) that any delta row or part touches."""
-    if not changes:
-        return set()
-    files = ", ".join(dataset_sql._lit(p) for p in changes)
-    shift = 64 - bits
-    rows = con.execute(
-        f"SELECT DISTINCT (id_hash >> {shift})::BIGINT AS b FROM read_parquet([{files}])"
-        if bits
-        else f"SELECT 0 AS b FROM read_parquet([{files}]) LIMIT 1"
-    ).fetchall()
-    return {int(r[0]) for r in rows}
 
 
 def _kept_records(spec: dict[str, Any], touched: set[int]) -> int:

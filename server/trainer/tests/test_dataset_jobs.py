@@ -288,6 +288,40 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self._read()[one]["scores"], {"s": 1.0})
 
 
+class PartitionTest(unittest.TestCase):
+    """partition_by_bucket: a fold reads each input once, not once per bucket."""
+
+    def test_each_input_is_read_once_into_its_buckets(self) -> None:
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = random.Random(1)
+            inputs = []
+            for k in range(3):
+                path = root / f"in-{k}.parquet"
+                segments.encode_records(_random_records(rng, 400, 300), path)
+                inputs.append(str(path))
+            opened: list[str] = []
+            real = pq.ParquetFile
+
+            def counting(path: Any, *a: Any, **kw: Any) -> Any:
+                opened.append(str(path))
+                return real(path, *a, **kw)
+
+            with mock.patch.object(pq, "ParquetFile", counting):
+                out = dataset_sql.partition_by_bucket(inputs, 2, root / "out")
+            self.assertEqual(sorted(opened), sorted(inputs), "one open per input")
+            total = 0
+            for bucket, path in out.items():
+                table = pq.read_table(path)
+                total += table.num_rows
+                self.assertTrue(all(segments.bucket_of(h, 2) == bucket for h in table.column("id_hash").to_pylist()))
+                ranks = table.column("rank").to_pylist()
+                self.assertEqual(ranks, sorted(ranks), "inputs stay in order within a bucket")
+            self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
+
+
 class FilterExportTest(FoldTest):
     """Filter and export jobs over a folded version (a base and a delta)."""
 
