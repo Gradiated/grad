@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.20] - 2026-12-04
+
+Routers train on frozen Qwen3.5-2B cut after layer 12 with an MLP head, decision models train from the schema you call them with, and every SDK gets typed handles for deployed routers and decision models. Zero new database migrations.
+
 - **Train a decision model from the schema you call it with.** `DecisionModelRecipe(schema=Triage)` (`recipes.decisionModel({ schema })`, `DecisionModelRecipe{Schema: grad.Schema[Triage]()}`, `RecipeSpec::new(Decision).schema::<Triage>()`) sends the schema's questions as the new `recipe.questions` (at most 64, SystemOne's shape). A score question also carries `levels`: each level's native value in order (`[1, 2, 3]` for a bounded int, `["low", "mid", "high"]` for ordinal strings), so labels map **by value** whatever the levels' descriptions. A question gives `levels` or `score_range`, not both. The trained bundle keeps `levels`, which reach the published version's contract and let the SDKs map answers back. Records without their own `questions` are asked these, and their `expected_output` keys are the question names. The planner checks the labels before any GPU time: an answer to a question the schema doesn't have, or one that isn't among a question's options or levels, is a `422` (`decision_labels_invalid`, or `invalid_decision_schema` from the record checks). Unanswered questions are counted in a warning (they're masked out of training). `RouterRecipe(candidates=Models)` takes a native literal or enum in every SDK (`models` stays as an alias; two different lists are an error).
 - **The planner flags index-labelled numeric scales.** Up to 0.2.0-alpha.19 a numeric score answer was always the level at that index; it now names a level (see "Scores on other scales" below), so per-record datasets labelled by index with numeric level names (`["1", ..., "5"]` answered `0..4`) shift or fail. The planner warns about every such question: relabel by level name, name the levels `0..K-1`, or set `score_range`.
 - **Use deployed models from every SDK: typed handles on one shared base ([docs/MODEL_CONTRACTS.md](docs/MODEL_CONTRACTS.md), [docs/production/](docs/production/python.md)).**
@@ -33,6 +37,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
   The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
 - **The run page shows `grad deploy` and typed SDK snippets** for router and decision runs: `client.router(name, candidates=...)` and `client.decision(name, schema=...)` in Python and TypeScript. Score fields get the trained scale: a schema-trained model's `levels` (new in `eval_report.decision`), otherwise the trained level names (numbered levels as an int range, named ones as `grad.ordinal`). Question names that aren't identifiers get a Pydantic `alias`.
+- **Fixed: a dataset read could serve the previous version while a fold ran.** A version committed during a fold found that fold active and queued nothing; the fold queued the next one only after its own commit, so a read in between saw the new version pending with no fold running. The completion now queues the next fold inside its own transaction.
 
 ## [0.2.0-alpha.19] - 2026-12-03
 
