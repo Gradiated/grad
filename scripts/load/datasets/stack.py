@@ -74,7 +74,8 @@ class Stack:
     def __init__(self, *, workers: int = 2, s3_bucket: str | None = None, s3_region: str | None = None,
                  s3_memory: str = "4g", workspace: str = "ws_dsscale", python: str | None = None,
                  log_dir: Path | None = None, server_env: dict[str, str] | None = None,
-                 worker_env: dict[str, str] | None = None, data_dir: Path | None = None) -> None:
+                 worker_env: dict[str, str] | None = None, data_dir: Path | None = None,
+                 worker_limits: dict[str, str] | None = None) -> None:
         self.tag = f"{os.getpid()}"
         self.log_dir = log_dir or Path(tempfile.mkdtemp(prefix="gradds-logs-"))
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -85,6 +86,12 @@ class Stack:
         self.containers: dict[str, str] = {}
         self.python = python or os.environ.get("GRAD_TRAINER_PYTHON") or "python3"
         self.workspace = workspace
+        # {"cpus": "2", "memory": "2g", "image": ...}: each worker in its own container with
+        # these limits (host network; python:<venv version>-slim with this checkout and the
+        # venv's site-packages mounted at the same paths),
+        # so code that sizes itself from its cgroup sees what a Kubernetes pod would.
+        self.worker_limits = worker_limits
+        self.worker_containers: list[str] = []
         try:
             self._start(workers, s3_bucket, s3_region, s3_memory, server_env or {}, worker_env or {}, data_dir)
         except BaseException:
@@ -192,8 +199,57 @@ class Stack:
             "TMPDIR": str(workdir),
             **(worker_env or {}),
         }
-        self.procs["worker"].append(subprocess.Popen([self.python, "-m", "grad_trainer.worker"], cwd=TRAINER_DIR, env=env,
-                                                     stdout=log, stderr=subprocess.STDOUT))
+        if not self.worker_limits:
+            self.procs["worker"].append(subprocess.Popen([self.python, "-m", "grad_trainer.worker"], cwd=TRAINER_DIR, env=env,
+                                                         stdout=log, stderr=subprocess.STDOUT))
+            return
+        lim = self.worker_limits
+        name = f"gradds-w{k}-{self.tag}"
+        env_file = self.scratch / f"worker-{k}.env"
+        env_file.write_text("".join(f"{key}={val}\n" for key, val in {**env, "HOME": str(workdir)}.items()
+                                    if "\n" not in val and key not in ("PATH", "PYTHONPATH")))
+        # The official python image of the venv's version, with the venv's site-packages and this
+        # checkout mounted (same CPython ABI, so its wheels load).
+        probe = subprocess.run([self.python, "-c", "import site, sys; print(site.getsitepackages()[0]); "
+                                "print(f'{sys.version_info[0]}.{sys.version_info[1]}')"], capture_output=True, text=True, check=True)
+        site_dir, version = probe.stdout.split()
+        image = lim.get("image") or f"python:{version}-slim"
+        env_file.write_text(env_file.read_text() + f"PYTHONPATH={TRAINER_DIR}:{site_dir}\n")
+        mounts = {str(REPO), str(self.scratch), site_dir}
+        _docker("rm", "-f", name, check=False)
+        _docker("run", "-d", "--name", name, "--network", "host", "--restart", "on-failure",
+                "--cpus", lim.get("cpus", "2"), "--memory", lim.get("memory", "2g"), "--memory-swap", lim.get("memory", "2g"),
+                "--user", f"{os.getuid()}:{os.getgid()}", "--env-file", str(env_file), "-w", str(TRAINER_DIR),
+                *[arg for m in sorted(mounts) for arg in ("-v", f"{m}:{m}")],
+                image, "python", "-m", "grad_trainer.worker")
+        self.worker_containers.append(name)
+        log.close()
+
+    def worker_report(self) -> list[dict[str, Any]]:
+        """Per worker container: OOM kills (its cgroup's memory.events, child processes
+        included), restarts, state and peak memory (memory.peak where the kernel has it)."""
+        out = []
+        for name in self.worker_containers:
+            info = _docker("inspect", "-f", "{{.Id}} {{.RestartCount}} {{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}",
+                           name, check=False).split()
+            if len(info) < 5:
+                out.append({"name": name, "error": "gone"})
+                continue
+            cid, restarts, status, oom_flag, code = info
+            rec: dict[str, Any] = {"name": name, "restarts": int(restarts), "status": status, "oom_killed_flag": oom_flag == "true",
+                                   "exit_code": int(code)}
+            for base in (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope", f"/sys/fs/cgroup/docker/{cid}"):
+                events = Path(base, "memory.events")
+                if events.exists():
+                    fields = dict(line.split() for line in events.read_text().splitlines())
+                    rec["oom_kills"] = int(fields.get("oom_kill", 0))
+                    rec["oom_events"] = int(fields.get("oom", 0))
+                    peak = Path(base, "memory.peak")
+                    if peak.exists():
+                        rec["memory_peak_mb"] = round(int(peak.read_text()) / 1048576, 1)
+                    break
+            out.append(rec)
+        return out
 
     # -- introspection -------------------------------------------------------------------------
     def pids(self) -> dict[str, list[int]]:
@@ -203,6 +259,10 @@ class Stack:
             pid = _docker("inspect", "-f", "{{.State.Pid}}", name, check=False)
             if pid.isdigit() and int(pid) > 0:
                 out[role] = [int(pid)]
+        for name in self.worker_containers:
+            pid = _docker("inspect", "-f", "{{.State.Pid}}", name, check=False)
+            if pid.isdigit() and int(pid) > 0:
+                out.setdefault("worker", []).append(int(pid))
         return out
 
     def psql(self, sql: str) -> list[list[str]]:
@@ -229,6 +289,6 @@ class Stack:
                     p.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     p.kill()
-        for name in self.containers.values():
+        for name in [*self.worker_containers, *self.containers.values()]:
             _docker("rm", "-f", name, check=False)
         shutil.rmtree(self.scratch, ignore_errors=True)

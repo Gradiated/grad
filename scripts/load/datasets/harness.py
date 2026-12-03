@@ -153,6 +153,12 @@ class Monitor(threading.Thread):
             return self._sample()
 
     def _sample(self) -> dict[str, Any]:
+        self.samples = getattr(self, "samples", 0) + 1
+        if self.samples % 20 == 0:  # a restarted worker container has a new PID
+            try:
+                self.roots = self.roots_fn()
+            except Exception:  # noqa: BLE001
+                pass
         kids = _children()
         rss: dict[str, float] = {}
         io: dict[str, list[int]] = {role: list(v) for role, v in self.retired.items()}
@@ -996,6 +1002,11 @@ def summarize(results: dict[str, Any]) -> str:
                          f"{j.get('bucket_bits', '')} | {'yes' if j.get('split') else ''} | {j.get('rows', '')} | {j.get('queue_s', '')} | "
                          f"{j.get('run_s', '')} | {j.get('s3_sent_mb', '')} | {j.get('worker_rchar_mb', '')} | {j.get('peak_worker_rss_mb', '')} | "
                          f"{'yes' if j.get('overlapping') else ''} |")
+    if results.get("worker_containers"):
+        lines += ["", f"Worker containers ({json.dumps(results['meta'].get('worker_limits'))}):", ""]
+        for w in results["worker_containers"]:
+            lines.append(f"- {w.get('name')}: OOM kills {w.get('oom_kills')}, restarts {w.get('restarts')}, "
+                         f"memory.peak {w.get('memory_peak_mb')} MB, {w.get('status')}")
     lines += ["", f"Peak RSS over the whole run (MB): {json.dumps(results.get('peak_rss_mb', {}))}"]
     if results.get("notes"):
         lines += ["", "Notes:", *[f"- {n}" for n in results["notes"]]]
@@ -1040,6 +1051,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data-dir", help="SeaweedFS data and worker scratch (default: TMPDIR)")
     ap.add_argument("--workspace", default="ws_dsscale")
     ap.add_argument("--python", default=os.environ.get("GRAD_TRAINER_PYTHON") or sys.executable)
+    ap.add_argument("--worker-cpus", help="run each worker in a container with this CPU limit (docker --cpus), e.g. 2")
+    ap.add_argument("--worker-memory", help="... and this memory limit (docker --memory), e.g. 2g")
+    ap.add_argument("--worker-image", help="the workers' container image (default python:<the venv's version>-slim)")
     args = ap.parse_args(argv)
     # SIGTERM (a VM runner or timeout stopping the run) still saves results and tears down.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -1072,7 +1086,9 @@ def main(argv: list[str] | None = None) -> int:
         out = Path(args.out)
         stack = Stack(workers=args.workers, s3_bucket=args.s3_bucket, s3_region=args.s3_region, s3_memory=args.s3_memory,
                       workspace=args.workspace, python=args.python, log_dir=out / "logs", server_env=server_env,
-                      data_dir=Path(args.data_dir) if args.data_dir else None)
+                      data_dir=Path(args.data_dir) if args.data_dir else None,
+                      worker_limits=({"cpus": args.worker_cpus or "2", "memory": args.worker_memory or "2g", "image": args.worker_image}
+                                     if (args.worker_cpus or args.worker_memory) else None))
         api = Api(stack.base_url, "grad_ds_scale_admin_key")
         trainer_key = "grad_ds_scale_trainer_key"
         s3_pid = (stack.pids().get("s3") or [None])[0]
@@ -1107,6 +1123,9 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 pass
         run.results["dataset_jobs"] = watcher.report()
+        if hasattr(stack, "worker_report"):
+            run.results["worker_containers"] = stack.worker_report()
+            run.results["meta"]["worker_limits"] = stack.worker_limits
         run.results["meta"]["finished_at"] = datetime.now(timezone.utc).isoformat()
         if run.has_folds is False:
             run.note("this revision has no folds (no ready_version): fold steps report None")
