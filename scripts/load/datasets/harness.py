@@ -1028,8 +1028,9 @@ def summarize(results: dict[str, Any]) -> str:
     if results.get("worker_containers"):
         lines += ["", f"Worker containers ({json.dumps(results['meta'].get('worker_limits'))}):", ""]
         for w in results["worker_containers"]:
-            lines.append(f"- {w.get('name')}: OOM kills {w.get('oom_kills')}, restarts {w.get('restarts')}, "
-                         f"memory.peak {w.get('memory_peak_mb')} MB, {w.get('status')}")
+            lines.append(f"- {w.get('name')}: OOM kills {w.get('oom_kills')} (since its last restart), restarts {w.get('restarts')}, "
+                         f"memory.peak {w.get('memory_peak_mb')} MB, {w.get('status')}"
+                         + (" — **restarted: check kernel-oom.log**" if w.get("restarts") else ""))
     lines += ["", f"Peak RSS over the whole run (MB): {json.dumps(results.get('peak_rss_mb', {}))}"]
     if results.get("notes"):
         lines += ["", "Notes:", *[f"- {n}" for n in results["notes"]]]
