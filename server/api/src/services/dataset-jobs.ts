@@ -199,6 +199,12 @@ export const createDatasetJobService = (
       return false;
     }
     if (await store.datasetJobs.activeFold(dataset.id)) return true;
+    // A view folds once its filter job has written its matches, never before (an
+    // empty pending version 1 must not read as an empty view).
+    if (current.metadata?.view !== undefined) {
+      const filter = await store.datasetJobs.filterOf(dataset.id);
+      if (filter && filter.status !== "completed") return false;
+    }
     // A fold that keeps failing backs off (1 min, doubling, at most an hour) instead of
     // being re-queued on every commit and tick.
     const failures = await store.datasetJobs.foldFailures(dataset.id);
@@ -399,20 +405,17 @@ export const createDatasetJobService = (
       const done = await store.transaction(async () => {
         const closed = await finish(job, { status: "completed", error: null });
         if (!closed) throw leaseLost(job.id);
-        if (parts.length > 0) {
-          await store.datasets.appendVersion({
-            datasetId: job.dataset_id,
-            parts,
-          });
-        }
+        // The matches (none: an empty version) fold into the view's first ready version.
+        await store.datasets.appendVersion({
+          datasetId: job.dataset_id,
+          parts,
+        });
         return closed;
       });
-      if (parts.length > 0) {
-        await requestFold({
-          id: job.dataset_id,
-          workspace_id: job.workspace_id,
-        });
-      }
+      await requestFold({
+        id: job.dataset_id,
+        workspace_id: job.workspace_id,
+      });
       return done;
     }
     const files: Array<{ key: string; bytes: number; rows: number }> = [];

@@ -186,7 +186,13 @@ describe("dataset storage (Parquet segments)", () => {
       "/v1/datasets/src/filter",
       { body: { name: "picked" } },
     );
-    expect(first.body.version).toBe(0); // its job is still queued
+    // Its job is still queued: version 1 is pending (clients wait), not an empty view.
+    expect(first.body).toMatchObject({ version: 1, ready_version: 0 });
+    const early = await t.json(`/v1/datasets/picked/records`);
+    expect([early.status, early.body.code]).toEqual([
+      409,
+      "dataset_version_pending",
+    ]);
     const job = await t.services.datasetJobs.filterOf(first.body.id);
     expect(job?.status).toBe("queued");
     await t.deps.store.datasetJobs.update(job!.id, {
@@ -202,6 +208,13 @@ describe("dataset storage (Parquet segments)", () => {
         code: "dataset_filter_failed",
       },
     );
+    for (const path of ["/v1/datasets/picked", "/v1/datasets/picked/records"]) {
+      const failed = await t.json(path);
+      expect([failed.status, failed.body.code]).toEqual([
+        409,
+        "dataset_filter_failed",
+      ]);
+    }
 
     // The same filter again: the view is kept and its job queued anew (later).
     t.clock.advanceSeconds(1);
@@ -231,7 +244,12 @@ describe("dataset storage (Parquet segments)", () => {
       body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
     });
     expect(view.status).toBe(201);
-    expect(view.body).toMatchObject({ version: 1, record_count: 10 });
+    // Version 1 (pending at creation), then the job's matches as version 2, ready.
+    expect(view.body).toMatchObject({
+      version: 2,
+      ready_version: 2,
+      record_count: 10,
+    });
     const again = await t.json("/v1/datasets/src/filter", {
       body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
     });
