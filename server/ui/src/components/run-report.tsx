@@ -637,7 +637,7 @@ const ExamplesCard = ({ run, shape, questions }: { run: Run; shape: ModelShape; 
                   <tr>
                     <th>State</th>
                     <th>Answers (label → predicted)</th>
-                    <th className="right">Confidence</th>
+                    <th className="right">Lowest confidence</th>
                   </tr>
                 )}
               </thead>
