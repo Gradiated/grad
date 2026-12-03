@@ -65,6 +65,7 @@ import type {
   Run,
   RunCounts,
   RunEventsPage,
+  RunExamplesPage,
   SampleRequest,
   SaveStateRequest,
   ScoreDatasetRequest,
@@ -124,7 +125,11 @@ export const CODEC: CodecTable = {
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
   "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["refLogprobs", "ref_logprobs", 0], ["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
+  "DecisionAnswer": { o: [["goldSoft", "gold_soft", 0]] },
+  "DecisionExample": { o: [["answers", "answers", { m: "DecisionAnswer" }]] },
   "DecisionHeadReport": { o: [["zeroShot", "zero_shot", 0], ["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
+  "DecisionQuestionReport": { o: [["optionText", "option_text", 0], ["training", "training", { o: [["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["earlyStopped", "early_stopped", 0], ["zeroShotSelectionLoss", "zero_shot_selection_loss", 0], ["selectionLoss", "selection_loss", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }]] },
+  "DecisionReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["questions", "questions", { m: "DecisionQuestionReport" }]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0]] },
@@ -132,7 +137,7 @@ export const CODEC: CodecTable = {
   "EvalGateResult": { o: [["maxDrop", "max_drop", 0], ["pairedTasks", "paired_tasks", 0], ["minDetectableDrop", "min_detectable_drop", 0]] },
   "EvalModelSummary": { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0], ["passAtK", "pass_at_k", 0], ["vsBaseline", "vs_baseline", { o: [["ciLow", "ci_low", 0], ["ciHigh", "ci_high", 0]] }], ["tokensPerTask", "tokens_per_task", 0], ["costPer1kTasksUsd", "cost_per_1k_tasks_usd", 0], ["byScorer", "by_scorer", 0], ["meanTurns", "mean_turns", 0]] },
   "EvalOutput": { o: [["evalId", "eval_id", 0], ["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["input", "input", { a: "ChatMessage" }], ["expectedOutput", "expected_output", 0], ["record", "record", "DatasetRecord"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0]] }], ["trajectory", "trajectory", "EvalTrajectory"], ["trajectoryUrl", "trajectory_url", 0]] },
-  "EvalReport": { o: [["metricName", "metric_name", 0], ["metricMode", "metric_mode", 0], ["selectedStep", "selected_step", 0], ["bestStep", "best_step", 0], ["finalStep", "final_step", 0], ["trainRecords", "train_records", 0], ["evalRecords", "eval_records", 0], ["evalLoss", "eval_loss", 0], ["evalTokenAccuracy", "eval_token_accuracy", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["trainExamples", "train_examples", 0], ["evalExamples", "eval_examples", 0], ["selectionExamples", "selection_examples", 0], ["preferenceAccuracy", "preference_accuracy", 0], ["rewardMargin", "reward_margin", 0], ["trainPairs", "train_pairs", 0], ["evalPairs", "eval_pairs", 0], ["droppedRecords", "dropped_records", 0], ["trainPoints", "train_points", 0], ["evalPoints", "eval_points", 0], ["pointwiseBrier", "pointwise_brier", 0], ["evalKl", "eval_kl", 0], ["baseKl", "base_kl", 0], ["noContextKl", "no_context_kl", 0], ["klReduction", "kl_reduction", 0], ["numTokens", "num_tokens", 0], ["fallbackModel", "fallback_model", 0], ["fallbackQuality", "fallback_quality", 0], ["routesAnyTraffic", "routes_any_traffic", 0], ["paretoSummary", "pareto_summary", "RouterParetoSummary"], ["heads", "heads", { m: "DecisionHeadReport" }], ["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0], ["ndcgAt10", "ndcg_at_10", 0], ["corpusSize", "corpus_size", 0], ["baseline", "baseline", "RetrievalMetrics"], ["evalReward", "eval_reward", 0], ["evalPassAt1", "eval_pass_at_1", 0], ["baselineReward", "baseline_reward", 0], ["baselinePassAt1", "baseline_pass_at_1", 0], ["finalTrainReward", "final_train_reward", 0], ["meanTrainReward", "mean_train_reward", 0], ["zeroVarSkipRate", "zero_var_skip_rate", 0], ["meanCompletionTokens", "mean_completion_tokens", 0], ["meanKlRef", "mean_kl_ref", 0], ["groupSize", "group_size", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
+  "EvalReport": { o: [["metricName", "metric_name", 0], ["metricMode", "metric_mode", 0], ["selectedStep", "selected_step", 0], ["bestStep", "best_step", 0], ["finalStep", "final_step", 0], ["trainRecords", "train_records", 0], ["evalRecords", "eval_records", 0], ["evalLoss", "eval_loss", 0], ["evalTokenAccuracy", "eval_token_accuracy", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["trainExamples", "train_examples", 0], ["evalExamples", "eval_examples", 0], ["selectionExamples", "selection_examples", 0], ["preferenceAccuracy", "preference_accuracy", 0], ["rewardMargin", "reward_margin", 0], ["trainPairs", "train_pairs", 0], ["evalPairs", "eval_pairs", 0], ["droppedRecords", "dropped_records", 0], ["trainPoints", "train_points", 0], ["evalPoints", "eval_points", 0], ["pointwiseBrier", "pointwise_brier", 0], ["evalKl", "eval_kl", 0], ["baseKl", "base_kl", 0], ["noContextKl", "no_context_kl", 0], ["klReduction", "kl_reduction", 0], ["numTokens", "num_tokens", 0], ["fallbackModel", "fallback_model", 0], ["fallbackQuality", "fallback_quality", 0], ["routesAnyTraffic", "routes_any_traffic", 0], ["paretoSummary", "pareto_summary", "RouterParetoSummary"], ["selectionEvalLoss", "selection_eval_loss", 0], ["paretoCurve", "pareto_curve", { a: "RouterParetoPoint" }], ["candidateBreakdown", "candidate_breakdown", { m: "RouterCandidateBreakdown" }], ["router", "router", "RouterReport"], ["decision", "decision", "DecisionReport"], ["heads", "heads", { m: "DecisionHeadReport" }], ["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0], ["ndcgAt10", "ndcg_at_10", 0], ["corpusSize", "corpus_size", 0], ["baseline", "baseline", "RetrievalMetrics"], ["evalReward", "eval_reward", 0], ["evalPassAt1", "eval_pass_at_1", 0], ["baselineReward", "baseline_reward", 0], ["baselinePassAt1", "baseline_pass_at_1", 0], ["finalTrainReward", "final_train_reward", 0], ["meanTrainReward", "mean_train_reward", 0], ["zeroVarSkipRate", "zero_var_skip_rate", 0], ["meanCompletionTokens", "mean_completion_tokens", 0], ["meanKlRef", "mean_kl_ref", 0], ["groupSize", "group_size", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
   "EvalRun": { o: [["workspaceId", "workspace_id", 0], ["baselineEval", "baseline_eval", 0], ["env", "env", "EvalEnvConfig"], ["gate", "gate", "EvalGateResult"], ["taskSource", "task_source", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["progress", "progress", { o: [["totalOutputs", "total_outputs", 0], ["pendingLocalScores", "pending_local_scores", 0]] }], ["summary", "summary", { a: "EvalModelSummary" }], ["totalCostUsd", "total_cost_usd", 0], ["scoredDatasetVersion", "scored_dataset_version", 0], ["waitingReason", "waiting_reason", 0], ["lastOutputAt", "last_output_at", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["completedAt", "completed_at", 0], ["consoleUrl", "console_url", 0]] },
   "EvalTaskOutcome": { o: [["taskId", "task_id", 0], ["sampleScores", "sample_scores", 0], ["judgeModel", "judge_model", 0], ["record", "record", "DatasetRecord"]] },
   "EvalTrajectory": { o: [["finishReason", "finish_reason", 0]] },
@@ -180,16 +185,22 @@ export const CODEC: CodecTable = {
   "ResumeRunRequest": { o: [["maxCostUsd", "max_cost_usd", 0]] },
   "RetrievalMetrics": { o: [["recallAt1", "recall_at_1", 0], ["recallAt5", "recall_at_5", 0], ["recallAt10", "recall_at_10", 0], ["ndcgAt10", "ndcg_at_10", 0]] },
   "RolloutSpec": { u: { o: { o: [["maxNewTokens", "max_new_tokens", 0]] } } },
+  "RouterCandidateBreakdown": { o: [["routedShare", "routed_share", 0], ["routedCount", "routed_count", 0], ["meanQuality", "mean_quality", 0], ["routedQuality", "routed_quality", 0], ["meanCostUsd", "mean_cost_usd", 0], ["meanPredictedProb", "mean_predicted_prob", 0]] },
+  "RouterExample": { o: [["qualityKept", "quality_kept", 0]] },
   "RouterModelSummary": { o: [["meanScore", "mean_score", 0], ["missingCostRecords", "missing_cost_records", 0]] },
+  "RouterParetoPoint": { o: [["routedQuality", "routed_quality", 0], ["qualityDrop", "quality_drop", 0], ["offloadRate", "offload_rate", 0], ["costSavingsPct", "cost_savings_pct", 0], ["routedShares", "routed_shares", 0]] },
   "RouterParetoSummary": { o: [["targetMaxDrop", "target_max_drop", 0], ["routedQuality", "routed_quality", 0], ["qualityDrop", "quality_drop", 0], ["qualityDropCi95", "quality_drop_ci95", 0], ["offloadRate", "offload_rate", 0], ["costSavingsPct", "cost_savings_pct", 0]] },
   "RouterPlanSummary": { o: [["totalGroups", "total_groups", 0], ["completeGroups", "complete_groups", 0], ["partialGroups", "partial_groups", 0], ["fallbackModel", "fallback_model", 0], ["missingFallbackGroups", "missing_fallback_groups", 0], ["missingCostRecords", "missing_cost_records", 0], ["allCandidatesPriced", "all_candidates_priced", 0], ["perModel", "per_model", { m: "RouterModelSummary" }], ["splitCounts", "split_counts", "RouterSplitCounts"], ["sessionSkew", "session_skew", "RouterSessionSkew"], ["estimatedPromptTokens", "estimated_prompt_tokens", "RouterPromptTokensSummary"]] },
   "RouterPromptTokensSummary": { o: [["estimatedTruncatedGroups", "estimated_truncated_groups", 0], ["maxSeqLen", "max_seq_len", 0], ["truncationSide", "truncation_side", 0], ["estimationMethod", "estimation_method", 0]] },
+  "RouterReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["data", "data", { o: [["maskedPairs", "masked_pairs", 0], ["completeReportPrompts", "complete_report_prompts", 0]] }], ["training", "training", { o: [["lrGrid", "lr_grid", 0], ["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["maxEpochs", "max_epochs", 0], ["earlyStopped", "early_stopped", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { o: [["all", "all", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }], ["candidates", "candidates", { m: { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } } }]] }]] },
   "RouterSessionSkew": { o: [["uniqueSessions", "unique_sessions", 0], ["topSessionShare", "top_session_share", 0], ["maxSessionRecords", "max_session_records", 0]] },
   "RouterSplitCounts": { o: [["trainGroups", "train_groups", 0], ["selectionGroups", "selection_groups", 0], ["heldoutGroups", "heldout_groups", 0]] },
   "Run": { o: [["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
   "RunCounts": { o: [["byStatus", "by_status", { o: [["stoppedBudget", "stopped_budget", 0], ["stoppedBalance", "stopped_balance", 0]] }]] },
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
+  "RunExample": { o: [["recordId", "record_id", 0], ["sessionId", "session_id", 0], ["router", "router", "RouterExample"], ["decision", "decision", "DecisionExample"]] },
+  "RunExamplesPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunExample" }], ["nextCursor", "next_cursor", 0]] },
   "RunInterruption": { o: [["resumeStep", "resume_step", 0]] },
   "SampleContinuation": { o: [["messages", "messages", { a: "ChatMessage" }], ["preserveThinking", "preserve_thinking", 0]] },
   "SamplePrompt": { u: { o: { o: [["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["continue", "continue", "SampleContinuation"]] } } },
@@ -450,6 +461,19 @@ export interface ListRunEventsParams {
   limit?: number | undefined;
 }
 
+export interface ListRunExamplesParams {
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  /** Case-insensitive text in a message or the record id. */
+  q?: string | undefined;
+  /** Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts. */
+  filter?: "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence" | undefined;
+  /** Decision runs: only examples answering this question. */
+  question?: string | undefined;
+  /** With `question`: only examples whose label is this option. */
+  class?: string | undefined;
+}
+
 export interface ListRunMetricsParams {
   cursor?: string | undefined;
   afterStep?: number | undefined;
@@ -578,6 +602,8 @@ export const LIST_INTEGRATIONS_LIMIT_MAX = 200;
 export const LIST_RUN_CHECKPOINTS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listRunEvents` (the server clamps larger values). */
 export const LIST_RUN_EVENTS_LIMIT_MAX = 5000;
+/** Largest `limit` accepted by `listRunExamples` (the server clamps larger values). */
+export const LIST_RUN_EXAMPLES_LIMIT_MAX = 500;
 /** Largest `limit` accepted by `listRunMetrics` (the server clamps larger values). */
 export const LIST_RUN_METRICS_LIMIT_MAX = 5000;
 /** Largest `max_points` accepted by `listRunMetrics` (the server clamps larger values). */
@@ -1194,6 +1220,16 @@ export class ApiClient {
    */
   listRunEventsStream(id: string, params?: ListRunEventsParams, options?: SSEOptions): AsyncGenerator<ServerSentEvent, void, undefined> {
     return this.transport.sse({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/events`, query: [["cursor", params?.cursor], ["limit", params?.limit]] }, options);
+  }
+
+  /**
+   * Held-out examples with the trained model's predictions
+   *
+   * `GET /v1/runs/{id}/examples`
+   */
+  async listRunExamples(id: string, params?: ListRunExamplesParams, options?: RequestOptions): Promise<RunExamplesPage> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/examples`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q], ["filter", params?.filter], ["question", params?.question], ["class", params?.class]] }, options);
+    return convertKeys(CODEC, "RunExamplesPage", data, "decode") as RunExamplesPage;
   }
 
   /**

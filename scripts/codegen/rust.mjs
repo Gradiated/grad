@@ -40,6 +40,7 @@ export const RUST_MODELS = [
   "RenderDatasetResponse",
   "Run",
   "RunCounts",
+  "RunExamplesPage",
   "ScoreDatasetRequest",
   "Snapshot",
   "TrainableModel",

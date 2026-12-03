@@ -1641,6 +1641,14 @@ impl Runs<'_> {
         collect_all(self.c, &path, LIST_RUN_CHECKPOINTS_LIMIT_MAX, vec![]).await
     }
 
+    /// A finished router or decision run's held-out examples with predictions (at most 500;
+    /// empty for runs that recorded none).
+    pub async fn examples(&self, id: &str, filter: &ExamplesFilter) -> Result<Vec<RunExample>> {
+        check_path_param("run id", id)?;
+        let path = format!("/v1/runs/{}/examples", seg(id));
+        collect_all(self.c, &path, LIST_RUN_EXAMPLES_LIMIT_MAX, filter.query()).await
+    }
+
     /// The run's lifecycle events (phase, metric, checkpoint, attempt, warning,
     /// log, completed). With `follow` they stream live over SSE, reconnecting
     /// with `Last-Event-ID` (never repeating an event) until `completed`;

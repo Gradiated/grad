@@ -46,7 +46,7 @@ pip install grad-sdk              # Python SDK
 npm install @gradiated/grad       # TypeScript SDK
 ```
 
-Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.18`. Enable shell completions with `grad completion bash|zsh|fish`.
+Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.19`. Enable shell completions with `grad completion bash|zsh|fish`.
 
 ### 2. Connect to a server
 
@@ -198,7 +198,7 @@ Eight managed recipes ship with calibrated defaults (learning rate, batch size, 
 
 **Catalog bases & modalities:** Beyond Qwen3, SFT, DPO, distillation, reward modeling, and interactive trainers support Qwen3.5 (0.8B–9B), Qwen3.8-27B, Qwen3.6-35B-A3B, and Gemma 4 (E2B, E4B, 12B, 26B-A4B) — including vision inputs on Qwen3.5+/Gemma 4 and audio inputs on Gemma 4 E2B/E4B. Run `grad models list` to see every available model, its supported recipes, modalities, and GPU requirements.
 
-> Decision models train on frozen `gradiated/linden-1` only, a gated Hugging Face repo: self-hosted trainers need an `HF_TOKEN` with access, or the weights through `GRAD_MODEL_PATHS` / `GRAD_MODELS_MIRROR`. `grad deploy NAME@latest` publishes one on Gradiated Cloud and prints how to call it through `/v1/systemone`; self-hosted, the reference loader in [docs/ARTIFACT_FORMATS.md](docs/ARTIFACT_FORMATS.md#decision_bundle) serves the heads.
+> Decision models train on frozen `gradiated/linden-1` only, whose weights are public on Hugging Face (62.5 GB in BF16; the trainer downloads them, or reads them through `GRAD_MODEL_PATHS` / `GRAD_MODELS_MIRROR`) and need a GPU with at least 80 GB. `grad deploy NAME@latest` publishes one on Gradiated Cloud and prints how to call it through `/v1/systemone`; self-hosted, the reference loader in [docs/ARTIFACT_FORMATS.md](docs/ARTIFACT_FORMATS.md#decision_bundle) serves the heads.
 
 Every managed run includes:
 

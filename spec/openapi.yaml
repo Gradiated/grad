@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.2.0-alpha.18
+  version: 0.2.0-alpha.19
 components:
   schemas:
     IdempotencyKey:
@@ -3578,6 +3578,34 @@ components:
           description: "Written by: router."
         pareto_summary:
           $ref: "#/components/schemas/RouterParetoSummary"
+        selection_eval_loss:
+          type:
+            - number
+            - "null"
+          description: "Written by: router."
+        pareto_curve:
+          type: array
+          items:
+            $ref: "#/components/schemas/RouterParetoPoint"
+          description: "The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router."
+        candidate_breakdown:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/RouterCandidateBreakdown"
+          description: "Written by: router."
+        baselines:
+          type:
+            - object
+            - "null"
+          additionalProperties:
+            type: object
+            additionalProperties: {}
+          description: "fallback (always the fallback model), router and oracle (the cheapest candidate keeping the fallback's
+            score) on the report fold. Written by: router."
+        router:
+          $ref: "#/components/schemas/RouterReport"
+        decision:
+          $ref: "#/components/schemas/DecisionReport"
         ece:
           type:
             - number
@@ -3748,6 +3776,564 @@ components:
       additionalProperties: {}
       description: Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no
         report prompt was scored for every candidate.
+    RouterParetoPoint:
+      type: object
+      properties:
+        policy:
+          type: string
+        lambda:
+          type:
+            - number
+            - "null"
+        threshold:
+          type:
+            - number
+            - "null"
+        routed_quality:
+          type:
+            - number
+            - "null"
+        quality_drop:
+          type:
+            - number
+            - "null"
+        offload_rate:
+          type:
+            - number
+            - "null"
+        cost_savings_pct:
+          type:
+            - number
+            - "null"
+        routed_shares:
+          type: object
+          additionalProperties:
+            type: number
+      required:
+        - routed_quality
+        - quality_drop
+        - offload_rate
+        - cost_savings_pct
+      additionalProperties: {}
+    RouterCandidateBreakdown:
+      type: object
+      properties:
+        routed_share:
+          type:
+            - number
+            - "null"
+        routed_count:
+          type: integer
+          minimum: 0
+        mean_quality:
+          type:
+            - number
+            - "null"
+        routed_quality:
+          type:
+            - number
+            - "null"
+        mean_cost_usd:
+          type:
+            - number
+            - "null"
+        mean_predicted_prob:
+          type:
+            - number
+            - "null"
+        temperature:
+          type: number
+        ece:
+          type:
+            - number
+            - "null"
+      required:
+        - routed_share
+        - routed_count
+        - mean_quality
+        - routed_quality
+        - mean_cost_usd
+        - mean_predicted_prob
+        - temperature
+        - ece
+      additionalProperties: {}
+    RouterReport:
+      type: object
+      properties:
+        version:
+          type: number
+          enum:
+            - 1
+        backbone:
+          type: object
+          properties:
+            model:
+              type: string
+            revision:
+              type:
+                - string
+                - "null"
+            serving_revision:
+              type:
+                - string
+                - "null"
+            layer:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            frozen:
+              type: boolean
+            max_seq_len:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+          required:
+            - model
+            - frozen
+          additionalProperties: {}
+        head:
+          type: object
+          properties:
+            kind:
+              type: string
+          required:
+            - kind
+          additionalProperties: {}
+        data:
+          type: object
+          properties:
+            records:
+              type: integer
+              minimum: 0
+            prompts:
+              type: object
+              properties:
+                train:
+                  type: integer
+                  minimum: 0
+                selection:
+                  type: integer
+                  minimum: 0
+                report:
+                  type: integer
+                  minimum: 0
+              required:
+                - train
+                - selection
+                - report
+            skipped:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+              description: "Records dropped by reason: no_prompt, unscored (no usable score), not_a_candidate (scores only for other
+                models)."
+            masked_pairs:
+              type: integer
+              minimum: 0
+              description: "(prompt, candidate) pairs without a score: masked out of the loss, not failures."
+            complete_report_prompts:
+              type: integer
+              minimum: 0
+          required:
+            - records
+            - prompts
+            - skipped
+            - masked_pairs
+            - complete_report_prompts
+          additionalProperties: {}
+        training:
+          type: object
+          properties:
+            lr_grid:
+              type: array
+              items:
+                type: number
+            lr:
+              type:
+                - number
+                - "null"
+            best_epoch:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            epochs_run:
+              type: integer
+              minimum: 0
+            max_epochs:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            patience:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            early_stopped:
+              type: boolean
+            curves:
+              type: array
+              items:
+                type: object
+                properties:
+                  lr:
+                    type: number
+                  epochs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        epoch:
+                          type: integer
+                          minimum: 0
+                        train_loss:
+                          type:
+                            - number
+                            - "null"
+                        selection_loss:
+                          type:
+                            - number
+                            - "null"
+                      required:
+                        - epoch
+                        - train_loss
+                        - selection_loss
+                required:
+                  - lr
+                  - epochs
+          required:
+            - lr_grid
+            - lr
+            - best_epoch
+            - epochs_run
+            - early_stopped
+            - curves
+          additionalProperties: {}
+        calibration:
+          type:
+            - object
+            - "null"
+          properties:
+            all:
+              type: array
+              items:
+                type: object
+                properties:
+                  lo:
+                    type: number
+                  hi:
+                    type: number
+                  count:
+                    type: integer
+                    minimum: 0
+                  mean_predicted:
+                    type:
+                      - number
+                      - "null"
+                  mean_observed:
+                    type:
+                      - number
+                      - "null"
+                required:
+                  - lo
+                  - hi
+                  - count
+                  - mean_predicted
+                  - mean_observed
+              description: "Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed
+                outcome in each."
+            candidates:
+              type: object
+              additionalProperties:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    lo:
+                      type: number
+                    hi:
+                      type: number
+                    count:
+                      type: integer
+                      minimum: 0
+                    mean_predicted:
+                      type:
+                        - number
+                        - "null"
+                    mean_observed:
+                      type:
+                        - number
+                        - "null"
+                  required:
+                    - lo
+                    - hi
+                    - count
+                    - mean_predicted
+                    - mean_observed
+                description: "Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed
+                  outcome in each."
+          required:
+            - all
+            - candidates
+      required:
+        - version
+        - backbone
+        - head
+        - data
+        - training
+        - calibration
+      additionalProperties: {}
+      description: "What a router run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: router."
+    DecisionReport:
+      type: object
+      properties:
+        version:
+          type: number
+          enum:
+            - 1
+        backbone:
+          type: object
+          properties:
+            model:
+              type: string
+            revision:
+              type:
+                - string
+                - "null"
+            serving_revision:
+              type:
+                - string
+                - "null"
+            layer:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            frozen:
+              type: boolean
+            max_seq_len:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+          required:
+            - model
+            - frozen
+          additionalProperties: {}
+        head:
+          type: object
+          properties:
+            kind:
+              type: string
+          required:
+            - kind
+          additionalProperties: {}
+        data:
+          type: object
+          properties:
+            records:
+              type: integer
+              minimum: 0
+            skipped:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+          required:
+            - records
+            - skipped
+          additionalProperties: {}
+        questions:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/DecisionQuestionReport"
+      required:
+        - version
+        - backbone
+        - head
+        - data
+        - questions
+      additionalProperties: {}
+      description: "What a decision run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: decision."
+    DecisionQuestionReport:
+      type: object
+      properties:
+        type:
+          type: string
+          enum:
+            - choice
+            - noul
+            - score
+        text:
+          type:
+            - string
+            - "null"
+        options:
+          type: array
+          items:
+            type: string
+        option_text:
+          type: object
+          additionalProperties:
+            type: string
+        examples:
+          type: object
+          properties:
+            train:
+              type: integer
+              minimum: 0
+            selection:
+              type: integer
+              minimum: 0
+            report:
+              type: integer
+              minimum: 0
+          required:
+            - train
+            - selection
+            - report
+        labels:
+          type: object
+          properties:
+            train:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+            report:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+          required:
+            - train
+            - report
+        training:
+          type:
+            - object
+            - "null"
+          properties:
+            init:
+              type: string
+              enum:
+                - residual
+                - cold
+            lr:
+              type:
+                - number
+                - "null"
+            best_epoch:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            epochs_run:
+              type: integer
+              minimum: 0
+            patience:
+              type:
+                - integer
+                - "null"
+              minimum: 0
+            early_stopped:
+              type: boolean
+            zero_shot_selection_loss:
+              type:
+                - number
+                - "null"
+            selection_loss:
+              type:
+                - number
+                - "null"
+            curves:
+              type: array
+              items:
+                type: object
+                properties:
+                  init:
+                    type: string
+                    enum:
+                      - residual
+                      - cold
+                  lr:
+                    type: number
+                  epochs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        epoch:
+                          type: integer
+                          minimum: 0
+                        train_loss:
+                          type:
+                            - number
+                            - "null"
+                        selection_loss:
+                          type:
+                            - number
+                            - "null"
+                      required:
+                        - epoch
+                        - train_loss
+                        - selection_loss
+                required:
+                  - init
+                  - lr
+                  - epochs
+          required:
+            - init
+            - lr
+            - best_epoch
+            - epochs_run
+            - early_stopped
+            - zero_shot_selection_loss
+            - selection_loss
+            - curves
+          additionalProperties: {}
+        calibration:
+          type:
+            - array
+            - "null"
+          items:
+            type: object
+            properties:
+              lo:
+                type: number
+              hi:
+                type: number
+              count:
+                type: integer
+                minimum: 0
+              mean_predicted:
+                type:
+                  - number
+                  - "null"
+              mean_observed:
+                type:
+                  - number
+                  - "null"
+            required:
+              - lo
+              - hi
+              - count
+              - mean_predicted
+              - mean_observed
+          description: "Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed
+            outcome in each."
+      required:
+        - type
+        - text
+        - options
+        - examples
+        - labels
+        - training
+        - calibration
+      additionalProperties: {}
     DecisionHeadReport:
       type: object
       properties:
@@ -4005,6 +4591,187 @@ components:
         - data
         - next_cursor
         - tail_cursor
+    RunExamplesPage:
+      type: object
+      properties:
+        run_id:
+          type: string
+        available:
+          type: boolean
+          description: "Whether the run recorded examples: false for other recipes, unfinished runs and runs from before examples
+            existed."
+        total:
+          type: integer
+          minimum: 0
+          description: Examples matching the filters (all pages).
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunExample"
+        next_cursor:
+          type:
+            - string
+            - "null"
+          description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+      required:
+        - run_id
+        - available
+        - total
+        - data
+        - next_cursor
+    RunExample:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        record_id:
+          type:
+            - string
+            - "null"
+          maxLength: 512
+        session_id:
+          type:
+            - string
+            - "null"
+          maxLength: 512
+          default: null
+        fold:
+          type: string
+          enum:
+            - report
+            - selection
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExampleMessage"
+          maxItems: 24
+        truncated:
+          type: boolean
+          default: false
+          description: Messages were dropped or shortened to fit the bounds.
+        router:
+          $ref: "#/components/schemas/RouterExample"
+        decision:
+          $ref: "#/components/schemas/DecisionExample"
+      required:
+        - id
+        - record_id
+        - fold
+        - messages
+      description: "One held-out example with the trained model's prediction (router and decision runs), bounded in size: long
+        messages are shortened."
+    ExampleMessage:
+      type: object
+      properties:
+        role:
+          type: string
+          minLength: 1
+          maxLength: 40
+        content:
+          type: string
+          maxLength: 4064
+      required:
+        - role
+        - content
+    RouterExample:
+      type:
+        - object
+        - "null"
+      properties:
+        scores:
+          type: object
+          additionalProperties:
+            type: number
+          description: Each candidate's recorded score (the label); a candidate left out was not scored and was masked.
+        probabilities:
+          type: object
+          additionalProperties:
+            type: number
+            minimum: 0
+            maximum: 1
+          description: Calibrated predicted success probability per candidate.
+        pick:
+          type: string
+          description: The candidate the router picks at the run's threshold or lambda.
+        oracle:
+          type:
+            - string
+            - "null"
+          description: The cheapest candidate keeping the fallback's score (null unless every candidate was scored).
+        quality_kept:
+          type:
+            - boolean
+            - "null"
+          description: scores[pick] >= scores[fallback] (null when either is unscored).
+        cheaper:
+          type:
+            - boolean
+            - "null"
+          description: The pick costs less than the fallback (null without prices).
+      default: null
+      required:
+        - scores
+        - probabilities
+        - pick
+        - oracle
+        - quality_kept
+        - cheaper
+    DecisionExample:
+      type:
+        - object
+        - "null"
+      properties:
+        answers:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/DecisionAnswer"
+          description: The questions this record answered.
+      default: null
+      required:
+        - answers
+    DecisionAnswer:
+      type: object
+      properties:
+        gold:
+          anyOf:
+            - type: string
+              maxLength: 200
+            - type: number
+            - type: boolean
+        gold_soft:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "Yes/no questions with a soft label: the label itself."
+        predicted:
+          anyOf:
+            - type: string
+              maxLength: 200
+            - type: number
+            - type: boolean
+        probabilities:
+          type: object
+          additionalProperties:
+            type: number
+            minimum: 0
+            maximum: 1
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        expected:
+          type: number
+          description: "Score questions: the expected level index, sum(i * p_i)."
+        correct:
+          type: boolean
+      required:
+        - gold
+        - predicted
+        - probabilities
+        - confidence
+        - correct
     RunEventsPage:
       type: object
       properties:
@@ -6530,8 +7297,14 @@ components:
           default: {}
         eval_report:
           anyOf:
-            - $ref: "#/components/schemas/EvalReport"
+            - $ref: "#/components/schemas/CompletionEvalReport"
             - type: "null"
+        examples:
+          type: array
+          items: {}
+          description: "Completed router and decision runs: held-out examples with predictions (RunExample, bounded;
+            docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples. Examples that don't match or exceed the bounds
+            are dropped with a warning; they never fail the run."
         tokens_processed:
           type: integer
           minimum: 0
@@ -6727,6 +7500,24 @@ components:
         - worker_id
         - attempt
         - status
+    CompletionEvalReport:
+      allOf:
+        - $ref: "#/components/schemas/EvalReport"
+        - type: object
+          properties:
+            pareto_curve:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            candidate_breakdown:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            baselines:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            router:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+            decision:
+              description: Checked against EvalReport on completion; a value that doesn't match is dropped with a warning.
+          additionalProperties: {}
+      description: EvalReport as a worker sends it on completion. Optional sections that don't match the contract (or exceed
+        64 KiB) are dropped with a warning instead of failing the run.
     ArtifactDownloadUrl:
       type: object
       properties:
@@ -12723,6 +13514,138 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MetricsPage"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/runs/{id}/examples:
+    get:
+      operationId: listRunExamples
+      summary: Held-out examples with the trained model's predictions
+      description: "Router and decision runs record up to 500 held-out examples when they complete: each with its labels and
+        the model's predictions (router: every candidate's score and predicted success, the pick and the oracle;
+        decision: gold and predicted answers per question). Filter, search and page them; `available` is false for runs
+        that recorded none."
+      tags: *a3
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+          required: false
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: Case-insensitive text in a message or the record id.
+          required: false
+          description: Case-insensitive text in a message or the record id.
+          name: q
+          in: query
+        - schema:
+            type: string
+            enum:
+              - disagree
+              - cheap
+              - strong
+              - quality_lost
+              - wrong
+              - low_confidence
+            description: "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the
+              fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only
+              that question's answer counts."
+          required: false
+          description: "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the
+            fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that
+            question's answer counts."
+          name: filter
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: "Decision runs: only examples answering this question."
+          required: false
+          description: "Decision runs: only examples answering this question."
+          name: question
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: "With `question`: only examples whose label is this option."
+          required: false
+          description: "With `question`: only examples whose label is this option."
+          name: class
+          in: query
+      responses:
+        "200":
+          description: Examples.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunExamplesPage"
         "400":
           description: Malformed request.
           content:
