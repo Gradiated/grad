@@ -310,7 +310,7 @@ describe("datasets and imports", () => {
       .on("PUT", ticketPath, json({ upload_id: "upl" }))
       .on("POST", "/v1/datasets/support-prod/imports", json(wire("import-job-queued.json"), 202))
       .on("GET", `/v1/imports/${wire<{ id: string }>("import-job-queued.json").id}`, json({ ...wire<Record<string, unknown>>("import-job-queued.json"), status: "running" }), json(wire("import-job-completed.json")));
-    server.on("GET", "/v1/datasets/support-prod", json(wire("dataset.json")));
+    server.on("GET", "/v1/datasets/support-prod", json({ ...wire<Record<string, unknown>>("dataset.json"), version: 2, ready_version: 2 }));
     const { grad, clock } = makeGrad(server);
     const ds = await grad.datasets.get("support-prod");
     const dir = scratch();
@@ -402,7 +402,7 @@ describe("datasets and imports", () => {
       .on("POST", "/v1/datasets", problemFixture("conflict"))
       .on("POST", "/v1/datasets/openai-gsm8k-train/imports", json({ ...done, id: "imp_hf", status: "queued" }, 202))
       .on("GET", "/v1/imports/imp_hf", json(done))
-      .on("GET", "/v1/datasets/openai-gsm8k-train", json({ ...wire<Record<string, unknown>>("dataset.json"), name: "openai-gsm8k-train" }));
+      .on("GET", "/v1/datasets/openai-gsm8k-train", json({ ...wire<Record<string, unknown>>("dataset.json"), name: "openai-gsm8k-train", version: 2, ready_version: 2 }));
     const { grad } = makeGrad(server);
     const ds = await grad.datasets.fromHf("openai/gsm8k", { subset: "main", split: "train", prompt: "question", answer: "answer", limit: 10, revision: "r1", connector: "auto" });
     expect(ds.name).toBe("openai-gsm8k-train");

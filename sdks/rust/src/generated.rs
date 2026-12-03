@@ -443,6 +443,17 @@ pub struct CreateArtifactImportRequest {
     pub name: Option<String>,
 }
 
+/// Generated from the OpenAPI schema `CreateDatasetExportRequest`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateDatasetExportRequest {
+    /// Version to export (default: the latest ready version).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<DatasetExportFormat>,
+}
+
 /// Generated from the OpenAPI schema `CreateEnvironmentRequest`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -511,6 +522,51 @@ pub struct Dataset {
     /// Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `DatasetExport`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetExport {
+    pub id: String,
+    pub dataset: String,
+    pub version: i64,
+    pub format: DatasetExportFormat,
+    pub status: DatasetExportStatus,
+    /// Set once completed, in record order.
+    pub files: Vec<DatasetExportFilesItem>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `DatasetExportFilesItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetExportFilesItem {
+    /// Presigned download URL (valid for an hour).
+    pub url: String,
+    pub bytes: i64,
+    pub rows: i64,
+}
+
+string_enum! {
+    /// jsonl: gzip-compressed JSON Lines, one record per line as `GET /records` returns it. parquet: the grad.dataset/2 columns (docs/DATASET_STORAGE.md) without `seq` and `kind`.
+    DatasetExportFormat {
+        Jsonl => "jsonl",
+        Parquet => "parquet",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `DatasetExportStatus`.
+    DatasetExportStatus {
+        Queued => "queued",
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
 }
 
 /// Generated from the OpenAPI schema `DatasetRecord`.

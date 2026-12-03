@@ -5,6 +5,7 @@
       "workspace_id": "ws_e2e",
       "name": "support-eval",
       "version": 1,
+      "ready_version": 1,
       "record_count": 3,
       "metadata": {},
       "created_at": "2026-11-27T04:35:20.865Z",

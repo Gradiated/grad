@@ -11,7 +11,7 @@ import (
 func TestExpandedHFColumnsAndPromotedLosses(t *testing.T) {
 	ctx := context.Background()
 	dsBody := map[string]any{
-		"id": "ds_1", "workspace_id": "ws_1", "name": "hf-cols", "version": 1, "record_count": 2,
+		"id": "ds_1", "workspace_id": "ws_1", "name": "hf-cols", "version": 1, "ready_version": 1, "record_count": 2,
 		"metadata": map[string]any{}, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
 	}
 	impBody := map[string]any{
