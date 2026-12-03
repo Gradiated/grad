@@ -116,8 +116,7 @@ describe("datasets, uploads and imports", () => {
     const more = sftRecords(3, "more").map((r, i) => ({ ...r, id: `m${i}` }));
     await t.json("/v1/datasets/packed/records", { body: { records: more } });
     const dataset = await t.deps.store.datasets.get("ws_a", "packed");
-    const version = await t.deps.store.datasets.getVersion(dataset!.id, 2);
-    const [part, second] = version!.parts;
+    const [part, second] = await t.deps.store.datasets.partsOf(dataset!.id, 2);
     expect(part!.key).toBe(
       `ws/ws_a/datasets/${dataset!.id}/${part!.sha256}.parquet`,
     );

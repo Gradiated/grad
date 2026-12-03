@@ -133,6 +133,16 @@ class ServerError(Exception):
         return self.status == 429 or self.status >= 500
 
 
+class PresignedUrlExpired(ServerError):
+    """Storage refused a read plan's presigned URL (403): it outlived the credentials that
+    signed it (EKS Pod Identity credentials last hours, the URLs up to 7 days). Another
+    attempt claims a fresh plan, so this is transient."""
+
+    @property
+    def transient(self) -> bool:
+        return True
+
+
 class WorkerAuthError(ServerError):
     """The server rejected the worker key (401/403); retrying cannot help."""
 
@@ -325,6 +335,15 @@ class ProtocolClient:
     def get_json(self, path: str) -> dict[str, Any]:
         with self._open("GET", path, headers={"Accept": "application/json"}) as resp:
             return json.loads(resp.read())
+
+    def download_planned(self, url: str, dest: Path) -> None:
+        """``download`` for a read plan's presigned URL: a 403 is ``PresignedUrlExpired``."""
+        try:
+            self.download(url, dest)
+        except ServerError as exc:
+            if exc.status == 403 and not isinstance(exc, WorkerAuthError) and not self._same_origin(self.resolve(url)):
+                raise PresignedUrlExpired(exc.status, exc.code, "the read plan's URL expired; another attempt fetches a fresh plan", self.shown(url)) from exc
+            raise
 
     def download(self, url: str, dest: Path, *, attempts: int = 5) -> None:
         """GET ``url`` into ``dest``. A connection that drops mid-body, or a body shorter than
@@ -1381,7 +1400,7 @@ class TrainerWorker:
             return []
         plan = self.client.get_json(str(dataset["download_url"]))
         try:
-            return MergedDataset.from_plan(plan, job_dir / "dataset", self.client.download)
+            return MergedDataset.from_plan(plan, job_dir / "dataset", self.client.download_planned)
         except (pa.ArrowInvalid, duckdb.IOException, duckdb.InvalidInputException) as exc:
             # A segment cut short that still looked complete.
             raise ServerUnreachable(f"the dataset download is truncated or corrupt ({exc})") from exc
@@ -1461,7 +1480,7 @@ class TrainerWorker:
         if run is None:
             return self._complete(state, {"status": "failed", "error": f"Unknown dataset job op {op!r}."})
         try:
-            result = run(spec, job_dir / op, download=self.client.download, upload=upload, should_stop=state.stop.is_set)
+            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set)
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except InterruptedError:

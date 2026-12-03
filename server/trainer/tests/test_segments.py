@@ -175,11 +175,15 @@ class MergeTest(unittest.TestCase):
         base = self._compact(head, 1)
         self.assertTrue(all(len(files) > 1 for files in base))  # split by max_rows
         tail = dataset_sql.Plan(bits=1, base=base, deltas=plan.deltas[4:])
-        self.assertEqual(_as_records(self._merged(tail)), expected)
-        # Compacting again (growing to 2 bits) composes: the merge is associative.
+        # Read before the next major fold: a record re-sent in the delta is read as the delta has it.
+        rows_in = [segments.record_to_row(r, i) for i, r in enumerate(records)]
+        provisional = _as_records(segments.provisional_rows(rows_in[:800], rows_in[800:]))
+        self.assertEqual(_as_records(self._merged(tail)), provisional)
+        self.assertNotEqual(provisional, expected, "the fixture re-sends records whose base scores differ")
+        # Compacting again (growing to 2 bits) restores the exact merge: it is associative.
         rebase = dataset_sql.Plan(bits=2, base=self._compact(tail, 2), deltas=[])
         self.assertEqual(_as_records(self._merged(rebase)), expected)
-        self.assertEqual(dataset_sql.count(self.con, tail), len(expected))
+        self.assertEqual(dataset_sql.count(self.con, tail), len(provisional))
 
     def test_filters_apply_after_the_merge(self) -> None:
         records = [

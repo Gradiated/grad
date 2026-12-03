@@ -118,6 +118,7 @@ def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, thr
     if n:
         con.execute(f"SET threads = {int(n)}")
     # Every ordered output sorts explicitly; keeping insertion order would buffer wide rows.
+    con.execute("SET TimeZone = 'UTC'")  # timestamps and date bounds are UTC
     con.execute("SET preserve_insertion_order = false")
     con.execute("SET enable_progress_bar = false")
     return con
@@ -158,8 +159,10 @@ def _hash_filter(bits: int, bucket: int) -> str:
     return f"id_hash >= {lo}::UBIGINT{upper}"
 
 
-def _delta_rows(plan: Plan, bucket: int, columns: str) -> str:
-    where = _hash_filter(plan.bits, bucket)
+def _delta_rows(plan: Plan, bucket: int, columns: str, scope: tuple[int, int] | None = None) -> str:
+    """The delta rows of ``bucket`` (``columns`` plus rank and frow), or of the narrower hash
+    range ``scope`` (bits, bucket) inside it."""
+    where = _hash_filter(*scope) if scope else _hash_filter(plan.bits, bucket)
     parts = [
         f"SELECT {columns}, {rank} AS rank, file_row_number AS frow "
         f"FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
@@ -171,7 +174,7 @@ def _delta_rows(plan: Plan, bucket: int, columns: str) -> str:
     return " UNION ALL ".join(parts)
 
 
-def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> None:
+def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> None:
     """Registers temp table ``grad_delta``: the bucket's delta merged by id, its content (with
     its position) and its folded facts.
 
@@ -184,7 +187,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> Non
     if plan.merged:
         # A version's delta is merged already (one row per id): no aggregate, no join.
         packed = ", ".join(f"{c} := {c}" for c in _CONTENT)
-        rows = _delta_rows(plan, bucket, "id, id_hash, kind, seq, scores, " + ", ".join(_CONTENT))
+        rows = _delta_rows(plan, bucket, "id, id_hash, kind, seq, scores, " + ", ".join(_CONTENT), scope)
         con.execute(f"""
         CREATE OR REPLACE TEMP TABLE grad_delta AS
         SELECT id, id_hash,
@@ -194,7 +197,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> Non
         FROM ({rows})
         """)
         return
-    narrow = _delta_rows(plan, bucket, "id, id_hash, kind, seq, scores, expected_output")
+    narrow = _delta_rows(plan, bucket, "id, id_hash, kind, seq, scores, expected_output", scope)
     con.execute(f"""
     CREATE OR REPLACE TEMP TABLE grad_facts AS
     SELECT id, any_value(id_hash) AS id_hash,
@@ -204,7 +207,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> Non
       arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
     FROM ({narrow}) GROUP BY id
     """)
-    wide = _delta_rows(plan, bucket, ", ".join(_CONTENT))
+    wide = _delta_rows(plan, bucket, ", ".join(_CONTENT), scope)
     content = ", ".join(f"{c} := w.{c}" for c in _CONTENT)
     con.execute(f"""
     CREATE OR REPLACE TEMP TABLE grad_delta AS
@@ -217,10 +220,10 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> Non
     con.execute("DROP TABLE grad_facts")
 
 
-def _base_rows(files: Sequence[str]) -> str:
+def _base_rows(files: Sequence[str], where: str = "true") -> str:
     cols = ", ".join(MERGED_COLUMNS)
     return " UNION ALL ".join(
-        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM read_parquet({_lit(uri)}, file_row_number = true)"
+        f"SELECT {cols}, kind, {i} AS ford, file_row_number AS frow FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
         for i, uri in enumerate(files)
     )
 
@@ -262,44 +265,44 @@ def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: i
             FROM ({_base_rows(files)}) WHERE kind = 'record'"""
         branches.append(f"SELECT * FROM ({base_merged}) WHERE {pred} AND {PASSES}")
     if has_delta:
-        if files:
-            prior = f"""LEFT JOIN (SELECT id, scores AS b_scores, expected_output AS b_expected
-              FROM ({_base_rows(files)}) WHERE id IN (SELECT id FROM grad_delta WHERE c IS NOT NULL)) b ON b.id = d.id"""
-            earlier_scores, earlier_expected = "b.b_scores", "CASE WHEN b.b_expected = 'null' THEN NULL ELSE b.b_expected END"
-        else:
-            prior, earlier_scores, earlier_expected = "", "NULL", "NULL"
+        # A delta record is read as the delta has it: no base lookup. Score names only the base
+        # has are hidden until the next major fold restores the exact merge (docs: "Provisional
+        # reads").
         delta_merged = f"""
         SELECT d.id, d.id_hash, struct_extract(d.c, 'ts') AS ts,
           struct_extract(d.c, 'session_id') AS session_id, struct_extract(d.c, 'source') AS source,
-          struct_extract(d.c, 'tags') AS tags, {_merged_scores(earlier_scores, 'd.d_scores')} AS scores,
+          struct_extract(d.c, 'tags') AS tags, d.d_scores AS scores,
           struct_extract(d.c, 'metadata') AS metadata, struct_extract(d.c, 'score_filter') AS score_filter,
-          coalesce(d.d_expected, {earlier_expected}, struct_extract(d.c, 'expected_output')) AS expected_output,
+          coalesce(d.d_expected, struct_extract(d.c, 'expected_output')) AS expected_output,
           struct_extract(d.c, 'payload') AS payload, 1 AS phase,
           struct_extract(d.c, 'rank') AS k1, struct_extract(d.c, 'frow') AS k2
-        FROM grad_delta d {prior} WHERE d.c IS NOT NULL"""
+        FROM grad_delta d WHERE d.c IS NOT NULL"""
         branches.append(f"SELECT * FROM ({delta_merged}) WHERE {pred} AND {PASSES}")
     if not branches:
         return [f"SELECT {cols}, 0 AS phase, 0 AS k1, 0::BIGINT AS k2 FROM ({_EMPTY})"]
     return branches
 
 
-def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> str:
+def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> str:
     """``state_bucket_branches`` as one query."""
-    return " UNION ALL ".join(state_bucket_branches(con, plan, bucket))
+    return " UNION ALL ".join(state_bucket_branches(con, plan, bucket, scope))
 
 
-def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> list[str]:
+def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope: tuple[int, int] | None = None) -> list[str]:
     """SQL for bucket ``bucket``'s full merged state, as a compaction stores it: one row per id,
     ``kind = 'update'`` for pending ids, records failing their score filter kept (a later score
     may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_sql``.
 
     Base rows join only narrow delta facts, and delta rows only the narrow base facts of their
-    ids: no join holds payloads on both sides."""
+    ids: no join holds payloads on both sides. ``scope`` (bits, bucket), a part of ``bucket``'s
+    hash range, limits every row read to that range: a split merges each new bucket from its
+    own rows, not the whole parent 64 times."""
     files = plan.base[bucket] if bucket < len(plan.base) else []
     cols = ", ".join(MERGED_COLUMNS)
+    where = _hash_filter(*scope) if scope else "true"
     if not plan.deltas:
-        return [f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files) if files else _EMPTY})"]
-    _build_delta(con, plan, bucket)
+        return [f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files, where) if files else _EMPTY})"]
+    _build_delta(con, plan, bucket, scope)
     picked = ", ".join(f"struct_extract(d.c, '{c}') AS {c}" for c in _CONTENT if c != "expected_output")
     arrival = "CASE WHEN d.c IS NOT NULL THEN struct_extract(d.c, 'rank') * 1099511627776 + struct_extract(d.c, 'seq') ELSE d.last_ord END"
     if not files:
@@ -309,7 +312,7 @@ def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: in
           CASE WHEN d.c IS NOT NULL THEN 'record' ELSE 'update' END AS kind, {arrival} AS arrival
         FROM grad_delta d
         """]
-    base = f"SELECT {cols}, kind FROM ({_base_rows(files)})"
+    base = f"SELECT {cols}, kind FROM ({_base_rows(files, where)})"
     kept = ", ".join(f"b.{c}" for c in _CONTENT if c != "expected_output")
     unnull = "CASE WHEN {e} = 'null' THEN NULL ELSE {e} END"
     # Base ids that only the delta's updates touch keep their base row (branch 1).
@@ -512,7 +515,7 @@ def write_base(
     written: dict[int, list[dict[str, Any]]] = {}
     for bucket in buckets if buckets is not None else range(1 << bits):
         parent = bucket >> (bits - plan.bits)
-        materialize(con, "grad_state", state_bucket_branches(con, plan, parent), _hash_filter(bits, bucket))
+        materialize(con, "grad_state", state_bucket_branches(con, plan, parent, scope=(bits, bucket)))
         written[bucket] = _write_sorted(
             con,
             sorted_sqls(con, "grad_state", _TS_KEY, "id_hash", _STATE_COLUMNS),

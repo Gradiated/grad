@@ -149,11 +149,13 @@ mode, and writes:
   rows. A sustained 1M events/hour into a 1B-row dataset therefore triggers a major fold about
   every 20 hours (measured in the scale report).
 
-**Scheduling.** A commit queues a fold unless one is queued or running for the dataset. A
-split dataset (a base of 4M rows or more) folds at most every
-`GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit within the interval of its last fold
-leaves the fold to maintenance, so a constantly syncing large dataset rewrites its delta at
-most every two minutes, never per sync. The
+**Scheduling.** A commit queues a fold unless one is queued or running for the dataset (a
+unique index keeps it to one across replicas). A fold that fails backs off before the next: 1
+minute, doubling, at most an hour. Its worker hands an attempt back when storage refuses a read
+plan's presigned URL (403), so the next attempt gets fresh URLs. A split dataset (a base of 4M
+rows or more) folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit within
+the interval of its last fold leaves the fold to maintenance, so a constantly syncing large
+dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed. `datasets.push`
 releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
 (30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
@@ -168,7 +170,7 @@ in an aggregate, a sort or a join's build side:
 - the delta merge groups only a pointer to each id's latest content row plus its scores and
   expected output, then joins the content back with that narrow table as the build side (a
   version's read plan skips this: its delta is merged already);
-- base rows join only narrow delta facts, and delta rows only the narrow base facts of their ids;
+- base rows join only narrow delta facts, and (in a major fold) delta rows only the narrow base facts of their ids;
 - an ordered write or read sorts at most `GRAD_DUCKDB_SORT_CHUNK_ROWS` (250k) rows at a time: a
   narrow window over the sort keys picks chunk edges, one streaming pass writes chunk files,
   and each chunk is sorted on its own.
@@ -177,9 +179,22 @@ Measured on this design (trace-shaped rows, `GRAD_DUCKDB_MEMORY_LIMIT=1GB`, 16 t
 minor or major fold of 2M rows (1M ids) peaks at about 2.4 GB RSS, the same as at 1M. Before
 these changes, a 600k-row fold failed at 1 GB. The default limit is 4 GB.
 
-**Exactness.** A minor fold counts the version's merged records by overlaying the new delta on
-the base. That is a narrow scan of the base's `id`, `kind` and score columns, and its cost at
-1B rows is in the scale report. A base fold counts exactly from its files.
+**Provisional reads.** A minor fold never reads the base, so it can't merge a re-sent record's
+delta row with that record's base scores. Readers therefore read a delta record exactly as the
+delta has it (its content, and the scores and expected output of the delta's own rows), and they
+never look up base rows. A base record that only score updates touched is still overlaid
+exactly, from the delta's narrow facts. The one inexactness is a record re-sent since the last
+major fold: score names that only its base row has are hidden until the next major fold, which
+merges base and delta exactly and restores them.
+
+Example: a router-labelling job writes `route` scores with `dataset.score()`, and the trace's
+source later re-syncs the same trace with a late span. Until the next major fold, that record
+reads with its new content but without `route`. After the fold, it has both.
+
+**Counts.** A major fold counts exactly from its files. A minor fold counts the base's records
+plus the new delta's visible records: exact for a dataset without a base, and otherwise an upper
+bound (a re-sent record counts twice) until the next major fold. The overcount is at most the
+delta's size.
 
 **Idempotent and fenced.** Outputs are content-addressed uploads. `/complete` lists them, and
 the server commits the fold, the version's `ready` state and its count in one transaction.
@@ -288,7 +303,15 @@ keeps a JSONL path.
   legacy part 1:1 into a Parquet ingest part: same records, same order, deterministic ids for
   id-less records. The fold step then folds the versions. A legacy part whose object is already
   missing (its records were unreadable, a 410) becomes an empty part with a warning, so the
-  rest of its dataset reads.
+  rest of its dataset reads. A malformed line is dropped with a warning, and a part that can't
+  be read at all (corrupt gzip) is logged and retried later without blocking other parts.
+- **Older versions are not kept.** The first fold of a migrated dataset makes its head ready,
+  and the versions before it become `superseded` (409 `dataset_version_superseded`). They were
+  never folded on their own, and v1 doesn't fold versions one at a time. Runs and evals that
+  pinned an older version keep their results, but their inputs can't be re-read. The same is
+  true of any version a coalesced fold skips (`superseded` exists so a reader gets that 409
+  instead of waiting forever). A push whose version a later fold covered returns a
+  `ready_version` that contains its write.
 - **Prod** (a few test datasets) converts on the first maintenance ticks after deploy. This
   agent has no prod access, so the deployer checks the `converted a legacy dataset part` log
   lines.

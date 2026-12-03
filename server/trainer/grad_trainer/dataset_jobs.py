@@ -117,15 +117,17 @@ def run_fold(
                 if written:
                     files.append(written)
                     delta_rows += written["rows"]
-            # The version's merged count: the base overlaid with the new delta.
+            # A minor fold never reads the base: its count is the base's plus the new delta's
+            # visible records (exact without a base; otherwise approximate until the next
+            # major fold, as docs/DATASET_STORAGE.md describes).
             read = dataset_sql.Plan(
                 bits=bits,
-                base=[b if bits == bits_in else [] for b in base_by_bucket] if base else [[] for _ in range(1 << bits)],
+                base=[[] for _ in range(1 << bits)],
                 deltas=[f["path"] for f in files],
                 merged=True,
                 delta_buckets=[int(f["bucket"]) for f in files],
             )
-            records = dataset_sql.count(con, read)
+            records = int(spec.get("base_records") or 0) + dataset_sql.count(con, read)
             kind = "delta"
         else:
             plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)

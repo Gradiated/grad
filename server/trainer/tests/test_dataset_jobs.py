@@ -56,7 +56,9 @@ class FoldTest(unittest.TestCase):
             "mode": mode,
             "input_bucket_bits": self.bits,
             "bucket_bits": bits,
-            "base": self.base,
+            # As grad-server sends it: base files for a major fold only, and the base's count.
+            "base": self.base if mode == "major" else [],
+            "base_records": sum(int(f.get("records") or 0) for f in self.base),
             "delta": self.delta,
             "parts": parts,
             "max_file_rows": 50,
@@ -95,49 +97,80 @@ class FoldTest(unittest.TestCase):
         rng = random.Random(3)
         records = _random_records(rng, 2400, 500)
         chunks = [records[i : i + 300] for i in range(0, 2400, 300)]
-        seen: list[dict[str, Any]] = []
+        based: list[dict[str, Any]] = []  # folded into the base
+        since: list[dict[str, Any]] = []  # since the last major fold
 
-        def expected() -> dict[str, dict[str, Any]]:
-            rows = [segments.record_to_row(r, i) for i, r in enumerate(seen)]
-            return _as_records(segments.merge_rows(rows))
+        def rows(rs: list[dict[str, Any]], at: int = 0) -> list[dict[str, Any]]:
+            return [segments.record_to_row(r, at + i) for i, r in enumerate(rs)]
 
-        # Minor folds without a base: the delta holds the whole dataset.
+        def exact() -> dict[str, dict[str, Any]]:
+            return _as_records(segments.merge_rows(rows(based + since)))
+
+        def provisional() -> dict[str, dict[str, Any]]:
+            # What readers show before the next major fold (docs: "Provisional reads").
+            return _as_records(segments.provisional_rows(rows(based), rows(since, len(based))))
+
+        def major() -> None:
+            based.extend(since)
+            since.clear()
+
+        # Minor folds without a base: the delta holds the whole dataset, merged exactly.
         for chunk in chunks[:3]:
-            seen += chunk
+            since += chunk
             out = self._fold([self._part(chunk)], "minor", 0)
             self.assertEqual((out["kind"], len(out["files"])), ("delta", 1))
-            self.assertEqual(self._read(), expected())
-            self.assertEqual(out["records"], len(expected()))
+            self.assertEqual(self._read(), exact())
+            self.assertEqual(out["records"], len(exact()))
 
         # The split: a major fold into 4 buckets (2 bits) from no base.
-        seen += chunks[3]
+        since += chunks[3]
         out = self._fold([self._part(chunks[3], sort=True)], "major", 2)
+        major()
         self.assertEqual(out["kind"], "base")
         self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
         self.assertTrue(any(f["ordinal"] > 0 for f in out["files"]), "buckets split past max_file_rows")
-        self.assertEqual(self._read(), expected())
-        self.assertEqual(out["records"], len(expected()))
+        self.assertEqual(self._read(), exact())
+        self.assertEqual(out["records"], len(exact()))
+        base_records = out["records"]
 
-        # Minor folds over the base: a delta file per touched bucket.
+        # Minor folds over the base: never read the base; reads are provisional, and the
+        # count is the base's plus the delta's (an upper bound).
         for chunk in chunks[4:6]:
-            seen += chunk
+            since += chunk
             out = self._fold([self._part(chunk)], "minor", 2)
             self.assertEqual(out["kind"], "delta")
-            self.assertEqual(self._read(), expected())
-            self.assertEqual(out["records"], len(expected()))
+            self.assertEqual(self._read(), provisional())
+            delta_only = _as_records(segments.merge_rows(rows(since)))
+            self.assertEqual(out["records"], base_records + len(delta_only))
+            self.assertGreaterEqual(out["records"], len(exact()))
+        self.assertNotEqual(provisional(), exact(), "re-sent records differ until the major fold")
 
-        # A major fold touching only some buckets keeps the others' files.
-        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"late": 1.0}} for r in seen if segments.bucket_of(segments.id_hash(r["id"]), 2) == 1][:20]
-        seen += late
+        # A major fold touching only some buckets keeps the others' files, and is exact again.
+        late = [{"id": r["id"], "metadata": {"score_update": True}, "scores": {"late": 1.0}} for r in based if segments.bucket_of(segments.id_hash(r["id"]), 2) == 1][:20]
+        since += late
         out = self._fold([self._part(late)], "major", 2)
-        self.assertEqual(self._read(), expected())
-        self.assertEqual(out["records"], len(expected()))
+        major()
+        self.assertEqual(self._read(), exact())
+        self.assertEqual(out["records"], len(exact()))
 
-        seen += chunks[6] + chunks[7]
+        since += chunks[6] + chunks[7]
         self._fold([self._part(chunks[6]), self._part(chunks[7])], "minor", 2)
+        self.assertEqual(self._read(), provisional())
         out = self._fold([], "major", 2)
-        self.assertEqual(self._read(), expected())
-        self.assertEqual(out["records"], len(expected()))
+        major()
+        self.assertEqual(self._read(), exact())
+        self.assertEqual(out["records"], len(exact()))
+
+    def test_a_minor_fold_never_downloads_the_base(self) -> None:
+        records = [{"id": f"r{i}", "prompt": "p"} for i in range(200)]
+        self._fold([self._part(records)], "major", 0)
+        fetched: list[str] = []
+        download = self._download
+        self._download = lambda url, dest: (fetched.append(url), download(url, dest))[1]  # type: ignore[method-assign]
+        part = self._part([{"id": "new", "prompt": "q"}])
+        out = self._fold([part], "minor", 0)
+        self.assertEqual(fetched, [part["url"]])
+        self.assertEqual(out["records"], 201)
 
     def test_a_one_bucket_base_splits_on_a_later_major_fold(self) -> None:
         rng = random.Random(8)
@@ -153,7 +186,8 @@ class FoldTest(unittest.TestCase):
         self.assertEqual((out["kind"], out["rewritten"]), ("base", [0]))
         seen += records[300:450]
         self._fold([self._part(records[300:450])], "minor", 0)
-        self.assertEqual(self._read(), expected())
+        rows = [segments.record_to_row(r, i) for i, r in enumerate(seen)]
+        self.assertEqual(self._read(), _as_records(segments.provisional_rows(rows[:300], rows[300:])))
         seen += records[450:]
         out = self._fold([self._part(records[450:])], "major", 2)  # the split
         self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
