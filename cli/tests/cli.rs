@@ -3103,6 +3103,45 @@ fn artifact_upload_import_delete_and_keys() {
 }
 
 #[test]
+fn dataset_download_fetches_each_files_url_fresh() {
+    use std::io::Write;
+    let gz = |s: &str| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(s.as_bytes()).unwrap();
+        e.finish().unwrap()
+    };
+    let (a, b) = (gz("{\"id\":\"a\"}\n"), gz("{\"id\":\"b\"}\n"));
+    let srv = MockServer::start(move |r| {
+        let host = format!("http://{}", r.header("host").unwrap_or_default());
+        let export = |files: &[&str]| {
+            json!({"id": "dse_1", "dataset": "logs", "version": 1, "format": "jsonl", "status": "completed",
+                   "error": null, "created_at": "x", "finished_at": "x",
+                   "files": files.iter().map(|f| json!({"url": format!("{host}/files/{f}"), "bytes": 1, "rows": 1})).collect::<Vec<_>>()})
+        };
+        match (r.method.as_str(), r.path()) {
+            // As created, the second URL has expired; a fresh GET lists a live one.
+            ("POST", "/v1/datasets/logs/exports") => Reply::json(202, export(&["a", "b-expired"])),
+            ("GET", "/v1/datasets/logs/exports/dse_1") => Reply::json(200, export(&["a2", "b"])),
+            ("GET", "/files/a") => Reply::bytes(200, vec![], a.clone()),
+            ("GET", "/files/b") => Reply::bytes(200, vec![], b.clone()),
+            _ => Reply::problem(403, "expired", "the URL expired"),
+        }
+    });
+    let sb = Sandbox::new("download-fresh");
+    let out = sb.path("logs.jsonl");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "download", "logs", "-o", out.to_str().unwrap()],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "{\"id\":\"a\"}\n{\"id\":\"b\"}\n"
+    );
+    assert_eq!(srv.count("GET", "/files/b-expired"), 0);
+}
+
+#[test]
 fn dataset_download_and_sampled_filter() {
     use std::io::Write;
     let gz = |s: &str| {
@@ -3113,6 +3152,8 @@ fn dataset_download_and_sampled_filter() {
     let (a, b) = (gz("{\"id\":\"a\"}\n"), gz("{\"id\":\"b\"}\n"));
     let polls = Arc::new(AtomicUsize::new(0));
     let seen = polls.clone();
+    // The export GET answers for the last export created (its URLs are re-fetched per file).
+    let parquet = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let srv = MockServer::start(move |r| {
         let host = format!("http://{}", r.header("host").unwrap_or_default());
         let export = |status: &str, format: &str, files: &[&str]| {
@@ -3122,12 +3163,21 @@ fn dataset_download_and_sampled_filter() {
                    "files": files.iter().map(|f| json!({"url": format!("{host}/files/{f}"), "bytes": 1, "rows": 1})).collect::<Vec<_>>()})
         };
         match (r.method.as_str(), r.path()) {
-            ("POST", "/v1/datasets/support-prod/exports") => match r.json()["format"].as_str() {
-                Some("parquet") => Reply::json(202, export("completed", "parquet", &["p0", "p1"])),
-                _ => Reply::json(202, export("queued", "jsonl", &[])),
-            },
+            ("POST", "/v1/datasets/support-prod/exports") => {
+                let pq = r.json()["format"].as_str() == Some("parquet");
+                parquet.store(pq, Ordering::SeqCst);
+                if pq {
+                    Reply::json(202, export("completed", "parquet", &["p0", "p1"]))
+                } else {
+                    Reply::json(202, export("queued", "jsonl", &[]))
+                }
+            }
             ("GET", "/v1/datasets/support-prod/exports/dse_1") => {
-                Reply::json(200, export("completed", "jsonl", &["a", "b"]))
+                if parquet.load(Ordering::SeqCst) {
+                    Reply::json(200, export("completed", "parquet", &["p0", "p1"]))
+                } else {
+                    Reply::json(200, export("completed", "jsonl", &["a", "b"]))
+                }
             }
             ("POST", "/v1/datasets/broken/exports") => {
                 Reply::json(202, export("failed", "jsonl", &[]))

@@ -572,21 +572,29 @@ class Datasets(_Resource):
         target = Path(path)
         files = list(exp.get("files") or [])
         fetch_timeout = max(self._client._transport.timeout, 300.0)
+        export_id = exp["id"]
+
+        def url_of(i: int) -> str:
+            # The URLs last an hour: after the first file, each one is fetched fresh.
+            if i == 0:
+                return str(files[0]["url"])
+            return str(self._wire.get_dataset_export(ds, export_id)["files"][i]["url"])
+
         if format == "parquet":
             if len(files) == 1:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                _fetch_to(files[0]["url"], target, fetch_timeout)
+                _fetch_to(url_of(0), target, fetch_timeout)
             else:
                 target.mkdir(parents=True, exist_ok=True)
-                for i, f in enumerate(files):
-                    _fetch_to(f["url"], target / f"part-{i:05d}.parquet", fetch_timeout)
+                for i in range(len(files)):
+                    _fetch_to(url_of(i), target / f"part-{i:05d}.parquet", fetch_timeout)
             return target
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.part")
         opener = gzip.open if target.suffix == ".gz" else open
         with opener(tmp, "wb") as out:
-            for f in files:
-                with httpx.stream("GET", f["url"], timeout=fetch_timeout, follow_redirects=True) as resp:
+            for i in range(len(files)):
+                with httpx.stream("GET", url_of(i), timeout=fetch_timeout, follow_redirects=True) as resp:
                     resp.raise_for_status()
                     decompress = gzip.GzipFile(fileobj=_Chunks(resp.iter_bytes()), mode="rb")
                     shutil.copyfileobj(decompress, out, 1024 * 1024)

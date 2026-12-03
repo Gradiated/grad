@@ -107,23 +107,38 @@ func (s *DatasetsService) Download(ctx context.Context, name, path string, o Dow
 		}
 		return "", newError("export_failed", "export %s of %q %s: %s", e.ID, name, e.Status, msg)
 	}
-	urls := make([]string, len(e.Files))
-	for i, f := range e.Files {
-		urls[i] = f.URL
+	// The URLs last an hour: after the first file, each one is fetched fresh.
+	id := e.ID
+	urlOf := func(ctx context.Context, i int) (string, error) {
+		if i == 0 {
+			return e.Files[0].URL, nil
+		}
+		fresh, err := api.GetDatasetExport(ctx, name, id)
+		if err != nil {
+			return "", err
+		}
+		if i >= len(fresh.Files) {
+			return "", newError("export_changed", "export %s lists %d files, not %d", id, len(fresh.Files), len(e.Files))
+		}
+		return fresh.Files[i].URL, nil
 	}
-	if err := s.writeExport(ctx, urls, path, format); err != nil {
+	if err := s.writeExport(ctx, len(e.Files), urlOf, path, format); err != nil {
 		return "", err
 	}
 	return path, nil
 }
 
-// writeExport writes an export's files (presigned URLs) to path.
-func (s *DatasetsService) writeExport(ctx context.Context, urls []string, path string, format DownloadFormat) error {
-	if format == DownloadParquet && len(urls) != 1 {
+// writeExport writes an export's count files to path; urlOf gives file i's presigned URL.
+func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func(context.Context, int) (string, error), path string, format DownloadFormat) error {
+	if format == DownloadParquet && count != 1 {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			return fmt.Errorf("grad: %w", err)
 		}
-		for i, u := range urls {
+		for i := 0; i < count; i++ {
+			u, err := urlOf(ctx, i)
+			if err != nil {
+				return err
+			}
 			target := filepath.Join(path, fmt.Sprintf("part-%05d.parquet", i))
 			if err := s.fetchInto(ctx, u, target, false); err != nil {
 				return err
@@ -138,13 +153,17 @@ func (s *DatasetsService) writeExport(ctx context.Context, urls []string, path s
 	_ = os.Remove(tmp)
 	// gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
 	gunzip := format == DownloadJSONL && !strings.HasSuffix(path, ".gz")
-	for _, u := range urls {
-		if err := s.fetchInto(ctx, u, tmp, gunzip); err != nil {
+	for i := 0; i < count; i++ {
+		u, err := urlOf(ctx, i)
+		if err == nil {
+			err = s.fetchInto(ctx, u, tmp, gunzip)
+		}
+		if err != nil {
 			_ = os.Remove(tmp)
 			return err
 		}
 	}
-	if len(urls) == 0 {
+	if count == 0 {
 		f, err := os.Create(tmp)
 		if err != nil {
 			return fmt.Errorf("grad: %w", err)
