@@ -36,6 +36,12 @@ Steps (``--steps`` picks a subset, in this order):
                  (id_hash-sorted ingest segments and time-sorted fold-style files), bytes per
                  row by column (typed columns versus payload), and the bytes the stack stored.
 
+Dataset jobs (folds, filters, exports) are timed one by one from the catalog (``grad_jobs``
+kind ``dataset``): run and queue time, S3 bytes sent and worker rchar while each ran, peak
+worker RSS, and the fold it produced (kind, bucket bits, rows; ``split`` marks the 1 → 64
+bucket split). ``syncs`` and ``late-scores`` also probe API page latency while the head has a
+delta (``delta_rows`` from the catalog).
+
 Bytes read: the S3 server's transmitted bytes (SeaweedFS: its container's network counters;
 AWS: the host's received bytes), and ``rchar`` of the API and worker processes. Peak RSS is
 sampled every 0.5 s per role (process trees: API, workers, S3, Postgres).
@@ -133,6 +139,7 @@ class Monitor(threading.Thread):
         self.roots_fn, self.interval, self.s3_pid = roots, interval, s3_pid
         self.roots = roots()
         self.lock = threading.Lock()
+        self.sample_lock = threading.Lock()
         self.windows: dict[int, dict[str, Any]] = {}
         self.next_id = 0
         self.last_io: dict[int, tuple[str, int, int]] = {}
@@ -142,6 +149,10 @@ class Monitor(threading.Thread):
         self.sample()
 
     def sample(self) -> dict[str, Any]:
+        with self.sample_lock:  # the job watcher samples from its own thread
+            return self._sample()
+
+    def _sample(self) -> dict[str, Any]:
         kids = _children()
         rss: dict[str, float] = {}
         io: dict[str, list[int]] = {role: list(v) for role, v in self.retired.items()}
@@ -312,6 +323,87 @@ def generate(pool: cf.ProcessPoolExecutor, path: Path, *, seed: int, start: int,
                 shutil.copyfileobj(fh, out, 16 * MB)
             job[0].unlink()
     return {"rows": sum(s["rows"] for s in stats), "raw_bytes": sum(s["raw_bytes"] for s in stats), "file_bytes": path.stat().st_size}
+
+
+class JobWatcher(threading.Thread):
+    """Times every dataset job (fold, filter, export) from the catalog: polls grad_jobs each
+    second, opens a monitor window when a job is first seen running and closes it when the job
+    finishes, so each job gets its run time, queue time, S3 bytes sent, worker rchar and peak
+    RSS. Jobs that overlap share the bytes of their window (``overlapping`` says so)."""
+
+    SQL = ("SELECT id, status, payload->>'op', coalesce(payload->>'mode', ''), payload->>'dataset_id', "
+           "extract(epoch FROM created_at), attempt FROM grad_jobs WHERE kind = 'dataset' AND "
+           "(status IN ('queued', 'running') OR updated_at > now() - interval '2 minutes')")
+
+    def __init__(self, stack: Any, monitor: Monitor) -> None:
+        super().__init__(daemon=True)
+        self.stack, self.monitor = stack, monitor
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.stop_event = threading.Event()
+        self.available = True
+
+    def poll(self) -> None:
+        rows = self.stack.psql(self.SQL)
+        now = time.time()
+        running = {r[0] for r in rows if r[1] == "running"}
+        for jid, status, op, mode, dataset_id, created, attempt in rows:
+            job = self.jobs.setdefault(jid, {"id": jid, "op": op, "mode": mode or None, "dataset_id": dataset_id,
+                                             "created_at": float(created), "attempts": 0})
+            job["attempts"] = int(attempt)
+            if status == "running" and "window" not in job and "finished" not in job:
+                job["window"] = self.monitor.open()
+                job["started"] = now
+                job["queue_s"] = round(now - job["created_at"], 2)
+                job["overlapping"] = len(running) > 1
+            elif status not in ("queued", "running") and "finished" not in job:
+                job["finished"] = now
+                job["status"] = status
+                if "window" in job:
+                    usage = self.monitor.close(job.pop("window"))
+                    job["run_s"] = round(now - job["started"], 2)
+                    job["s3_sent_mb"] = usage.get("s3_sent_mb")
+                    job["worker_rchar_mb"] = usage["rchar_mb"].get("worker")
+                    job["host_rx_mb"] = usage.get("host_rx_mb")
+                    job["peak_worker_rss_mb"] = usage["peak_rss_mb"].get("worker")
+                else:  # finished between two polls
+                    job["run_s"] = None
+                if len(running) > 0:
+                    job["overlapping"] = True
+
+    def run(self) -> None:
+        while not self.stop_event.wait(1.0):
+            try:
+                self.poll()
+            except Exception as exc:  # noqa: BLE001 - no dataset jobs on this revision, or no database access
+                self.available = False
+                print(f"job watcher stopped: {str(exc)[:200]}", file=sys.stderr)
+                return
+
+    def report(self) -> list[dict[str, Any]]:
+        """Finished jobs with the fold each produced (kind, bucket bits, rows, bytes, files)."""
+        try:
+            folds = {r[0]: r[1:] for r in self.stack.psql(
+                "SELECT f.job_id, f.kind, f.version, f.bucket_bits, f.rows, f.records, f.bytes, "
+                "(SELECT count(*) FROM grad_dataset_fold_files ff WHERE ff.fold_id = f.id), d.name "
+                "FROM grad_dataset_folds f JOIN grad_datasets d ON d.id = f.dataset_id WHERE f.job_id IS NOT NULL")}
+        except Exception:  # noqa: BLE001
+            folds = {}
+        out = []
+        prev_bits: dict[str, int] = {}
+        for job in sorted(self.jobs.values(), key=lambda j: j["created_at"]):
+            if "finished" not in job:
+                continue
+            rec = {k: v for k, v in job.items() if k not in ("window", "started", "finished")}
+            f = folds.get(job["id"])
+            if f:
+                kind, version, bits, rows, records, size, files, name = f
+                rec.update({"dataset": name, "fold_kind": kind, "version": int(version), "bucket_bits": int(bits),
+                            "rows": int(rows), "records": int(records), "bytes": int(size), "files": int(files)})
+                if kind == "base":
+                    rec["split"] = int(bits) > prev_bits.get(name, 0)
+                    prev_bits[name] = int(bits)
+            out.append(rec)
+        return out
 
 
 class Run:
@@ -537,7 +629,8 @@ class Run:
             ds = self.api.post(f"/v1/datasets/{self.big}/records", {"upload_id": upload_id, "format": "jsonl"})
             took = time.monotonic() - t0
             pushed_at[int(ds["version"])] = t0
-            pushes.append({"push_s": round(took, 3), "bytes": size, "version": int(ds["version"])})
+            pushes.append({"push_s": round(took, 3), "bytes": size, "version": int(ds["version"]),
+                           "page_probe": self.page_probe(f"after sync {k}")})
             path.unlink(missing_ok=True)
         last = pushes[-1]["version"] if pushes else 0
         ready_tail = self.wait_ready(self.big, last, a.fold_timeout) if pushes else None
@@ -555,6 +648,9 @@ class Run:
             "ready_lag_s_p50": _pct(lag_values, 0.5), "ready_lag_s_p95": _pct(lag_values, 0.95), "ready_lag_s_max": _pct(lag_values, 1.0),
             "versions_ready_individually": len(lag_values), "tail_ready_s": ready_tail,
             "folds_during": [f for f in self.folds(self.big) if f["version"] > (pushes[0]["version"] - 1 if pushes else 0)],
+            "page_probes": [p["page_probe"] for p in pushes],
+            "probe_first_page_s_p50": _pct([p["page_probe"]["first_s"] for p in pushes if "first_s" in p["page_probe"]], 0.5),
+            "probe_first_page_s_max": _pct([p["page_probe"]["first_s"] for p in pushes if "first_s" in p["page_probe"]], 1.0),
             **usage,
         })
 
@@ -564,6 +660,35 @@ class Run:
         upload_id = self.api.upload(path)
         ds = self.api.post(f"/v1/datasets/{name}/records", {"upload_id": upload_id})
         return {"push_s": round(time.monotonic() - t0, 3), "version": int(ds["version"])}
+
+    def page_probe(self, label: str) -> dict[str, Any]:
+        """API page latency now (first page and the 10th following the cursor), with the head's
+        delta size from the catalog: the read path while a delta is active."""
+        out: dict[str, Any] = {"label": label}
+        try:
+            t0 = time.monotonic()
+            page = self.api.get(f"/v1/datasets/{self.big}/records?limit=100")
+            out["first_s"] = round(time.monotonic() - t0, 4)
+            t0 = time.monotonic()
+            for _ in range(9):
+                if not page.get("next_cursor"):
+                    break
+                page = self.api.get(f"/v1/datasets/{self.big}/records?limit=100&cursor={urllib.parse.quote(page['next_cursor'])}")
+            out["pages_2_to_10_s"] = round(time.monotonic() - t0, 4)
+        except ApiError as exc:
+            out["error"] = str(exc)[:200]
+        try:
+            row = self.stack.psql(
+                "SELECT v.version, coalesce(df.rows, 0), coalesce(bf.rows, 0), coalesce(bf.bucket_bits, 0) "
+                "FROM grad_dataset_versions v JOIN grad_datasets d ON d.id = v.dataset_id "
+                "LEFT JOIN grad_dataset_folds df ON df.id = v.delta_fold LEFT JOIN grad_dataset_folds bf ON bf.id = v.base_fold "
+                f"WHERE d.name = '{self.big}' AND v.version = d.ready_version")
+            if row:
+                out.update({"ready_version": int(row[0][0]), "delta_rows": int(row[0][1]), "base_rows": int(row[0][2]),
+                            "bucket_bits": int(row[0][3])})
+        except Exception:  # noqa: BLE001 - no catalog of folds on this revision
+            pass
+        return out
 
     def step_late_scores(self) -> None:
         """Score updates go in as staged pushes of at most --push-rows rows (an import's parser
@@ -599,6 +724,7 @@ class Run:
             for c in chunks:
                 c.unlink(missing_ok=True)
             new = [f for f in self.folds(self.big) if (f["kind"], f["version"]) not in before]
+            data["page_probe"] = self.page_probe(f"after {label}")
             self.record(label, {"updates": st["rows"], "fraction": a.late_fraction, **data,
                                 "update_rows_per_s": round(st["rows"] / data["wall_s"], 1),
                                 "push_rows_per_s": round(st["rows"] / max(1e-9, data["push_s"]), 1), "new_folds": new})
@@ -860,6 +986,16 @@ def summarize(results: dict[str, Any]) -> str:
             lines += ["", "| Column | bytes/row (ingest, id_hash-sorted) | bytes/row (time-sorted) |", "| --- | --- | --- |"]
             for col, v in d["columns"].items():
                 lines.append(f"| {col} | {v.get('ingest')} | {v.get('time_sorted')} |")
+    jobs = results.get("dataset_jobs") or []
+    if jobs:
+        lines += ["", "## Dataset jobs (from the catalog; bytes are the S3 bytes sent while the job ran)", "",
+                  "| Job | Op | Fold | Bits | Split | Rows out | Queue s | Run s | S3 sent MB | Worker rchar MB | Worker peak RSS MB | Overlap |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for j in jobs:
+            lines.append(f"| {j['id'][-8:]} {j.get('dataset', '')} | {j['op']} {j.get('mode') or ''} | {j.get('fold_kind', '')} | "
+                         f"{j.get('bucket_bits', '')} | {'yes' if j.get('split') else ''} | {j.get('rows', '')} | {j.get('queue_s', '')} | "
+                         f"{j.get('run_s', '')} | {j.get('s3_sent_mb', '')} | {j.get('worker_rchar_mb', '')} | {j.get('peak_worker_rss_mb', '')} | "
+                         f"{'yes' if j.get('overlapping') else ''} |")
     lines += ["", f"Peak RSS over the whole run (MB): {json.dumps(results.get('peak_rss_mb', {}))}"]
     if results.get("notes"):
         lines += ["", "Notes:", *[f"- {n}" for n in results["notes"]]]
@@ -945,6 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
     monitor.start()
     run = Run(args, api, monitor, stack)
     run.stack_trainer_key = trainer_key
+    watcher = JobWatcher(stack, monitor)
+    watcher.start()
     run.results["meta"] = {"rows": args.rows, "profile": args.profile, "seed": args.seed, "commit": commit,
                            "host": f"{platform.node()} {os.cpu_count()} CPUs",
                            "s3": (args.s3_bucket and f"s3://{args.s3_bucket}") or ("external" if args.base_url else "SeaweedFS (local)"),
@@ -962,6 +1100,13 @@ def main(argv: list[str] | None = None) -> int:
                     break
     finally:
         run.results["peak_rss_mb"] = {k: round(v, 1) for k, v in monitor.peak_all.items()}
+        watcher.stop_event.set()
+        if watcher.available:
+            try:
+                watcher.poll()
+            except Exception:  # noqa: BLE001
+                pass
+        run.results["dataset_jobs"] = watcher.report()
         run.results["meta"]["finished_at"] = datetime.now(timezone.utc).isoformat()
         if run.has_folds is False:
             run.note("this revision has no folds (no ready_version): fold steps report None")
