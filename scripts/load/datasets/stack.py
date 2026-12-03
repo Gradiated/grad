@@ -289,6 +289,9 @@ class Stack:
                     p.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     p.kill()
+        for k, name in enumerate(self.worker_containers):  # keep the containers' logs
+            with open(self.log_dir / f"worker-{k}.log", "ab") as log:
+                subprocess.run(["docker", "logs", name], stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)
         for name in [*self.worker_containers, *self.containers.values()]:
             _docker("rm", "-f", name, check=False)
         shutil.rmtree(self.scratch, ignore_errors=True)

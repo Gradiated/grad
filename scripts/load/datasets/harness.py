@@ -377,7 +377,14 @@ class JobWatcher(threading.Thread):
                     job["overlapping"] = True
 
     def run(self) -> None:
+        ticks = 0
         while not self.stop_event.wait(1.0):
+            ticks += 1
+            if ticks % 30 == 1 and hasattr(self.stack, "worker_report") and self.stack.worker_containers:
+                try:  # a snapshot survives a preemption that takes the containers down first
+                    self.worker_snapshot = self.stack.worker_report()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 self.poll()
             except Exception as exc:  # noqa: BLE001 - no dataset jobs on this revision, or no database access
@@ -1137,7 +1144,10 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         run.results["dataset_jobs"] = watcher.report()
         if hasattr(stack, "worker_report"):
-            run.results["worker_containers"] = stack.worker_report()
+            report = stack.worker_report()
+            if any("oom_kills" not in w for w in report) and getattr(watcher, "worker_snapshot", None):
+                report = watcher.worker_snapshot  # the containers are already gone: the last snapshot
+            run.results["worker_containers"] = report
             run.results["meta"]["worker_limits"] = stack.worker_limits
         run.results["meta"]["finished_at"] = datetime.now(timezone.utc).isoformat()
         if run.has_folds is False:
