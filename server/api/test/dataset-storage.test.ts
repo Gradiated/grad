@@ -7,6 +7,7 @@ import { convertLegacyParts } from "../src/services/dataset-convert.js";
 import { throttled } from "../src/services/dataset-jobs.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
+import { sql } from "./fixtures/postgres.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
 
 describe("dataset storage (Parquet segments)", () => {
@@ -58,6 +59,23 @@ describe("dataset storage (Parquet segments)", () => {
 
     return key;
   };
+
+  it("converts a legacy part that keeps failing as empty, after three tries", async () => {
+    const key = await legacy("corrupt", [{ id: "a", prompt: "p" }], false);
+    await t.deps.storage.put(key, Buffer.from("not gzip at all"));
+    for (let i = 0; i < 3; i += 1) await convertLegacyParts(t.deps);
+    expect((await t.deps.store.datasets.listLegacyParts(10))[0]).toMatchObject({
+      key,
+      failures: 3,
+    });
+    await convertLegacyParts(t.deps);
+    expect(await t.deps.store.datasets.listLegacyParts(10)).toEqual([]);
+    await t.services.datasetJobs.tick(t.clock.now());
+    const page = await t.json<{ data: unknown[] }>(
+      "/v1/datasets/corrupt/records",
+    );
+    expect([page.status, page.body.data]).toEqual([200, []]);
+  });
 
   it("converts a legacy part around a malformed line", async () => {
     await legacy("mixed", [
@@ -181,6 +199,51 @@ describe("dataset storage (Parquet segments)", () => {
       409,
       "dataset_version_pending",
     ]);
+  });
+
+  it("heals a rolling upgrade: old pods' parts are legacy, their versions fold", async () => {
+    // A part an older pod writes names no format: it lands as legacy JSONL and converts.
+    const [column] = await sql(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'grad_dataset_parts'
+         AND column_name = 'format'`,
+    );
+    expect(String(column!.column_default)).toContain("jsonl");
+
+    const pushed = await t.json<{ id: string }>("/v1/datasets/rolled/records", {
+      body: { records: sftRecords(3) },
+    });
+    await t.services.datasetJobs.waitReady(pushed.body.id, 1, 10_000);
+    // An older pod committed version 2 without its state row.
+    await sql("UPDATE grad_datasets SET version = 2 WHERE id = $1", [
+      pushed.body.id,
+    ]);
+    const dataset = { id: pushed.body.id, workspace_id: WORKSPACE_A };
+    expect(await t.services.datasetJobs.requestFold(dataset)).toBe(true);
+    expect(
+      await t.services.datasetJobs.waitReady(pushed.body.id, 2, 10_000),
+    ).toBe("ready");
+    // A commit whose version is no longer pending is a no-op, reported as such.
+    expect(
+      await t.deps.store.datasets.commitFold({
+        input: {
+          dataset_id: pushed.body.id,
+          workspace_id: WORKSPACE_A,
+          version: 2,
+          ready_version: 1,
+          base: null,
+          delta: null,
+          parts: [],
+        },
+        jobId: "dsj_stale",
+        kind: "delta",
+        bucketBits: 0,
+        files: [],
+        rewritten: [],
+        rows: 0,
+        records: 0,
+      }),
+    ).toBe(false);
   });
 
   it("queues one fold per dataset, and backs off a fold that keeps failing", async () => {

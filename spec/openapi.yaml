@@ -4708,6 +4708,11 @@ components:
                   - rows
                   - bucket
               description: "The base's files: a major fold's input. A minor fold never reads the base (empty)."
+            base_rows:
+              type: integer
+              minimum: 0
+              description: "The base's stored rows (visible records plus records hidden by their score filter and pending ids): a
+                minor fold's count bound."
             base_records:
               type: integer
               minimum: 0
@@ -4774,6 +4779,7 @@ components:
             - input_bucket_bits
             - bucket_bits
             - base
+            - base_rows
             - base_records
             - delta
             - parts

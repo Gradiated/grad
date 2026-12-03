@@ -101,7 +101,10 @@ export const createServices = (deps: AppDependencies): Services => {
         transaction: (fn) => deps.store.transaction(fn),
       }),
   });
-  const sources = createSourceService(deps, { integrations });
+  const sources = createSourceService(deps, {
+    integrations,
+    requestFold: datasetJobs.requestFold,
+  });
   const artifacts = createArtifactService(deps);
   const checkpoints = createCheckpointService(deps);
   const artifactImports = createArtifactImportService(deps, {

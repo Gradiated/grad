@@ -111,6 +111,10 @@ export const DatasetJobSpecSchema = z
         description:
           "The base's files: a major fold's input. A minor fold never reads the base (empty).",
       }),
+    base_rows: z.number().int().min(0).openapi({
+      description:
+        "The base's stored rows (visible records plus records hidden by their score filter and pending ids): a minor fold's count bound.",
+    }),
     base_records: z.number().int().min(0).openapi({
       description:
         "The base's visible records. A minor fold's count is this plus the new delta's visible records: exact without a base, otherwise approximate (a delta record that replaces a base record counts twice) until the next major fold.",
