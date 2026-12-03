@@ -767,6 +767,9 @@ pub struct DecisionQuestionReport {
     pub options: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub option_text: Option<BTreeMap<String, String>>,
+    /// Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's scale against).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<Value>>,
     pub examples: DecisionQuestionReportExamples,
     pub labels: DecisionQuestionReportLabels,
     pub training: Option<DecisionQuestionReportTraining>,

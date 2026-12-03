@@ -104,6 +104,7 @@ The decision recipe writes `heads{question}` with these fields:
 - **Unanswered questions:** a question without training answers has `training: null`.
 - **Calibration:** ten bins on the report fold. Yes/no questions bin P(true) against the label; choice and score questions bin confidence against correctness. Empty bins are left out.
 - **Options:** choice keys, `true`/`false` for yes/no, and score levels by name when every level is a distinct string of at most 40 characters; otherwise score levels are `1`..`K` and their wording goes in `option_text`. Labels and the examples' answers use the same names.
+- **Levels:** a score question trained from a schema (`DecisionModelRecipe(schema=...)`) also has `levels`, each level's native value in order (`[1, 2, 3, 4, 5]`, `["low", "mid", "high"]`). The run page's typed snippets use them to give the score field the trained scale.
 - **Text:** `text` is the question's instructions, and `option_text` holds the option descriptions (at most 2,000 and 500 characters).
 - **Size:** the trainer keeps the section under 60 KiB. If it would be larger, it first drops the curves of runs it didn't keep, then thins the kept curves to 12 points (keeping the first, best and last epochs), then drops calibration and shortens the wording. A warning says when this happened.
 

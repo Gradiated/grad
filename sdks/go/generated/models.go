@@ -979,13 +979,15 @@ const (
 
 // DecisionQuestionReport is generated from the OpenAPI schema.
 type DecisionQuestionReport struct {
-	Type       DecisionQuestionReportType      `json:"type"`
-	Text       *string                         `json:"text"`
-	Options    []string                        `json:"options"`
-	OptionText map[string]string               `json:"option_text,omitempty"`
-	Examples   DecisionQuestionReportExamples  `json:"examples"`
-	Labels     DecisionQuestionReportLabels    `json:"labels"`
-	Training   *DecisionQuestionReportTraining `json:"training"`
+	Type       DecisionQuestionReportType `json:"type"`
+	Text       *string                    `json:"text"`
+	Options    []string                   `json:"options"`
+	OptionText map[string]string          `json:"option_text,omitempty"`
+	// Levels Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's scale against).
+	Levels   []any                           `json:"levels,omitzero"`
+	Examples DecisionQuestionReportExamples  `json:"examples"`
+	Labels   DecisionQuestionReportLabels    `json:"labels"`
+	Training *DecisionQuestionReportTraining `json:"training"`
 	// Calibration Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
 	Calibration []DecisionQuestionReportCalibrationItem `json:"calibration"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
@@ -997,6 +999,7 @@ var knownDecisionQuestionReportFields = map[string]bool{
 	"text":        true,
 	"options":     true,
 	"option_text": true,
+	"levels":      true,
 	"examples":    true,
 	"labels":      true,
 	"training":    true,
