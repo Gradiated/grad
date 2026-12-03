@@ -1,0 +1,200 @@
+package grad_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	grad "github.com/Gradiated/grad/sdks/go"
+)
+
+const (
+	routerWS         = "0193a1b2-0000-7000-8000-000000000001"
+	routerVersion    = "0193a1b2-0000-7000-8000-0000000000aa"
+	routerGeneration = "0193a1b2-0000-7000-8000-0000000000ff"
+)
+
+var (
+	routerMessages   = []map[string]any{{"role": "system", "content": "Be brief."}, {"role": "user", "content": "I was charged twice."}}
+	routerCandidates = []string{"openai/gpt-5-mini", "openai/gpt-5.5"}
+)
+
+func routerAnswer(choice string, probs map[string]float64) route {
+	return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		w.Header().Set("X-Gradiated-Generation-Id", routerGeneration)
+		jsonValue(200, map[string]any{
+			"model":   "acme/support-router/2026-12-03-1",
+			"answers": map[string]any{"model": map[string]any{"type": "choice", "choice": choice, "confidence": probs[choice], "probabilities": probs}},
+			"usage":   map[string]any{"input_tokens": 31, "cached_input_tokens": 0, "output_tokens": 0},
+		})(w, nil, nil)
+	}
+}
+
+func cloudRoutes() map[string]route {
+	return map[string]route{
+		"GET /v1/whoami": jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": map[string]any{}}),
+		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router": jsonValue(200, map[string]any{"id": "t", "name": "support-router", "production_version_id": routerVersion}),
+		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router/versions/" + routerVersion: jsonValue(200, map[string]any{
+			"id": routerVersion, "name": "2026-12-03-1",
+			"adapter": map[string]any{"format": "router_bundle", "candidates": routerCandidates, "fallback_model": "openai/gpt-5.5"},
+		}),
+		"POST /v1/systemone": routerAnswer("openai/gpt-5-mini", map[string]float64{"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97}),
+	}
+}
+
+func logs() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewTextHandler(&buf, nil)), &buf
+}
+
+func TestRouterSelectSendsAChoiceQuestionAndReturnsTheDecision(t *testing.T) {
+	f := newFake(t, cloudRoutes())
+	c, _ := f.client()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates})
+	pick, err := router.Select(context.Background(), routerMessages, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := 0.91
+	want := &grad.RouterSelection{
+		Model: "openai/gpt-5-mini", Confidence: &conf,
+		Probabilities: map[string]float64{"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97},
+		DecisionID:    routerGeneration, RouterVersion: "acme/support-router/2026-12-03-1",
+	}
+	if !reflect.DeepEqual(pick, want) {
+		t.Fatalf("got %+v, want %+v", pick, want)
+	}
+	if n := len(f.requests()); n != 1 {
+		t.Fatalf("%d requests, want 1", n)
+	}
+	req := f.last("POST", "/v1/systemone")
+	if req.Header.Get("Authorization") != "Bearer grad_test_key" {
+		t.Fatalf("authorization %q", req.Header.Get("Authorization"))
+	}
+	body := req.JSON(t)
+	wantBody := map[string]any{
+		"model":     "acme/support-router",
+		"state":     []any{map[string]any{"role": "system", "content": "Be brief."}, map[string]any{"role": "user", "content": "I was charged twice."}},
+		"questions": map[string]any{"model": map[string]any{"type": "choice", "criteria": []any{"openai/gpt-5-mini", "openai/gpt-5.5"}}},
+	}
+	if !reflect.DeepEqual(body, wantBody) {
+		t.Fatalf("body %v", body)
+	}
+}
+
+func TestRouterSelectRestrictsCandidatesAndReadsDefaultsOnce(t *testing.T) {
+	routes := cloudRoutes()
+	f := newFake(t, routes)
+	c, _ := f.client()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5"})
+	for i := 0; i < 2; i++ {
+		if _, err := router.Select(context.Background(), routerMessages, &grad.SelectOptions{Strict: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.count("GET", "/v1/whoami") != 1 || f.count("POST", "/v1/systemone") != 2 {
+		t.Fatalf("requests %+v", f.requests())
+	}
+	criteria := f.last("POST", "/v1/systemone").JSON(t)["questions"].(map[string]any)["model"].(map[string]any)["criteria"]
+	if !reflect.DeepEqual(criteria, []any{"openai/gpt-5-mini", "openai/gpt-5.5"}) {
+		t.Fatalf("criteria %v", criteria)
+	}
+	info, err := router.Info(context.Background(), false)
+	if err != nil || info.VersionID != routerVersion || info.FallbackModel != "openai/gpt-5.5" || !reflect.DeepEqual(info.Candidates, routerCandidates) {
+		t.Fatalf("info %+v %v", info, err)
+	}
+
+	routes["POST /v1/systemone"] = routerAnswer("openai/gpt-5.5", map[string]float64{"openai/gpt-5.5": 0.97})
+	pick, err := router.Select(context.Background(), routerMessages, &grad.SelectOptions{Candidates: []string{"openai/gpt-5.5"}, Strict: true})
+	if err != nil || pick.Model != "openai/gpt-5.5" {
+		t.Fatalf("pick %+v %v", pick, err)
+	}
+}
+
+func TestRouterInfoWarnsWhenTheTrainedFallbackDiffers(t *testing.T) {
+	f := newFake(t, cloudRoutes())
+	c, _ := f.client()
+	logger, buf := logs()
+	if _, err := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5-mini", Logger: logger}).Info(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "trained=openai/gpt-5.5") {
+		t.Fatalf("log %q", buf.String())
+	}
+}
+
+func TestRouterSelectFailsOpen(t *testing.T) {
+	hang := func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+	cases := []struct {
+		name       string
+		routes     map[string]route
+		candidates []string
+		reason     string
+	}{
+		{"busy", map[string]route{"POST /v1/systemone": jsonValue(429, map[string]any{"error": map[string]any{"message": "busy"}})}, routerCandidates, "HTTP 429: busy"},
+		{"no capacity", map[string]route{"POST /v1/systemone": jsonValue(503, map[string]any{"error": map[string]any{"message": "no capacity"}})}, routerCandidates, "HTTP 503: no capacity"},
+		{"unknown candidate", map[string]route{"POST /v1/systemone": jsonValue(400, map[string]any{"error": map[string]any{"message": "unknown candidate x"}})}, routerCandidates, "unknown candidate x"},
+		{"timeout", map[string]route{"POST /v1/systemone": hang}, routerCandidates, "timed out"},
+		{"not offered", map[string]route{"POST /v1/systemone": routerAnswer("openai/gpt-9", map[string]float64{"openai/gpt-9": 0.5})}, routerCandidates, "not offered"},
+		{"missing answer", map[string]route{"POST /v1/systemone": jsonValue(200, map[string]any{"answers": map[string]any{}})}, routerCandidates, "missing"},
+		{"not cloud", map[string]route{}, routerCandidates, "Gradiated Cloud only"},
+		{"self-hosted", map[string]route{"GET /v1/whoami": jsonValue(200, map[string]any{"workspace_id": routerWS, "deployment_mode": "self-hosted"})}, nil, "Gradiated Cloud only"},
+		{"metadata error", map[string]route{"GET /v1/whoami": jsonValue(500, map[string]any{"error": map[string]any{"message": "boom"}})}, nil, "HTTP 500"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, tc.routes)
+			c, _ := f.client()
+			logger, buf := logs()
+			router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: tc.candidates, Timeout: 50 * time.Millisecond, Logger: logger})
+			pick, err := router.Select(context.Background(), routerMessages, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := &grad.RouterSelection{Model: "openai/gpt-5.5", Probabilities: map[string]float64{}, Fallback: true}
+			if !reflect.DeepEqual(pick, want) {
+				t.Fatalf("pick %+v", pick)
+			}
+			if !strings.Contains(buf.String(), tc.reason) {
+				t.Fatalf("log %q lacks %q", buf.String(), tc.reason)
+			}
+			_, err = router.Select(context.Background(), routerMessages, &grad.SelectOptions{Strict: true})
+			var routerErr *grad.RouterError
+			if !errors.As(err, &routerErr) || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("strict error %v", err)
+			}
+			if tc.name == "busy" && f.count("POST", "/v1/systemone") != 2 {
+				t.Fatalf("select retried: %d requests", f.count("POST", "/v1/systemone"))
+			}
+		})
+	}
+}
+
+func TestRouterRejectsInvalidArguments(t *testing.T) {
+	f := newFake(t, cloudRoutes())
+	c, _ := f.client()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "m"})
+	if _, err := router.Select(context.Background(), nil, nil); err == nil {
+		t.Fatal("empty messages accepted")
+	}
+	if _, err := router.Select(context.Background(), routerMessages, &grad.SelectOptions{Candidates: []string{"a", "a"}}); err == nil {
+		t.Fatal("repeated candidates accepted")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("missing fallback accepted")
+		}
+	}()
+	c.Router("acme/support-router", grad.RouterOptions{})
+}

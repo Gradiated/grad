@@ -1,0 +1,197 @@
+"""client.router(...).select(): SystemOne request shape, fail-open fallback, strict mode and info()."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import Any, Callable
+
+import _fakes  # noqa: F401  (puts the SDK on sys.path)
+import httpx
+
+from grad import Grad, RouterError, RouterInfo, RouterSelection
+
+MESSAGES = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "I was charged twice."}]
+WS = "0193a1b2-0000-7000-8000-000000000001"
+VERSION = "0193a1b2-0000-7000-8000-0000000000aa"
+GENERATION = "0193a1b2-0000-7000-8000-0000000000ff"
+
+
+def answer(choice: str = "openai/gpt-5-mini", probs: dict[str, float] | None = None) -> httpx.Response:
+    probs = probs or {"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97}
+    body = {
+        "model": "acme/support-router/2026-12-03-1",
+        "answers": {"model": {"type": "choice", "choice": choice, "confidence": probs[choice], "probabilities": probs}},
+        "usage": {"input_tokens": 31, "cached_input_tokens": 0, "output_tokens": 0},
+    }
+    return httpx.Response(200, json=body, headers={"x-gradiated-generation-id": GENERATION})
+
+
+def client(handler: Callable[[httpx.Request], httpx.Response]) -> tuple[Grad, list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    return Grad(api_key="grad_test", base_url="https://api.test", _http_transport=httpx.MockTransport(handle), _env={}), seen
+
+
+def cloud(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path == "/v1/whoami":
+        return httpx.Response(200, json={"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}})
+    if path == f"/api/v1/workspaces/{WS}/tasks/support-router":
+        return httpx.Response(200, json={"id": "t", "name": "support-router", "base_model_id": "gradiated/router-heads", "comparison_model_id": None, "production_version_id": VERSION})
+    if path == f"/api/v1/workspaces/{WS}/tasks/support-router/versions/{VERSION}":
+        return httpx.Response(200, json={"id": VERSION, "name": "2026-12-03-1", "adapter": {"format": "router_bundle", "candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"], "fallback_model": "openai/gpt-5.5"}})
+    if path == "/v1/systemone":
+        return answer()
+    return httpx.Response(404, json={"error": {"message": "not found"}})
+
+
+class SelectTests(unittest.TestCase):
+    def test_select_sends_a_systemone_choice_and_returns_the_decision(self) -> None:
+        grad, seen = client(cloud)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        pick = router.select(MESSAGES)
+
+        self.assertEqual(
+            pick,
+            RouterSelection(
+                model="openai/gpt-5-mini",
+                confidence=0.91,
+                probabilities={"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97},
+                decision_id=GENERATION,
+                router_version="acme/support-router/2026-12-03-1",
+                fallback=False,
+            ),
+        )
+        self.assertEqual(len(seen), 1)
+        request = seen[0]
+        self.assertEqual((request.method, request.url.path), ("POST", "/v1/systemone"))
+        self.assertEqual(request.headers["authorization"], "Bearer grad_test")
+        self.assertEqual(
+            json.loads(request.content),
+            {
+                "model": "acme/support-router",
+                "state": MESSAGES,
+                "questions": {"model": {"type": "choice", "criteria": ["openai/gpt-5-mini", "openai/gpt-5.5"]}},
+            },
+        )
+
+    def test_messages_are_sent_unmodified(self) -> None:
+        grad, seen = client(cloud)
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}], "name": "ann"},
+            {"role": "assistant", "content": "earlier answer"},
+            {"role": "user", "content": "and now?"},
+        ]
+        grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"]).select(messages)
+        self.assertEqual(json.loads(seen[0].content)["state"], messages)
+
+    def test_per_call_candidates_restrict_the_choice(self) -> None:
+        grad, seen = client(lambda r: answer("openai/gpt-5.5", {"openai/gpt-5.5": 0.97}))
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        self.assertEqual(router.select(MESSAGES, candidates=["openai/gpt-5.5"]).model, "openai/gpt-5.5")
+        self.assertEqual(json.loads(seen[0].content)["questions"]["model"]["criteria"], ["openai/gpt-5.5"])
+
+    def test_default_candidates_come_from_info_once(self) -> None:
+        grad, seen = client(cloud)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        router.select(MESSAGES)
+        router.select(MESSAGES)
+        paths = [r.url.path for r in seen]
+        self.assertEqual(paths.count("/v1/whoami"), 1)
+        self.assertEqual(paths.count("/v1/systemone"), 2)
+        self.assertEqual(json.loads(seen[-1].content)["questions"]["model"]["criteria"], ["openai/gpt-5-mini", "openai/gpt-5.5"])
+
+    def test_info_reads_the_production_version(self) -> None:
+        grad, _ = client(cloud)
+        info = grad.router("acme/support-router", fallback="openai/gpt-5.5").info()
+        self.assertEqual(
+            info,
+            RouterInfo(
+                name="acme/support-router",
+                version_id=VERSION,
+                version_name="2026-12-03-1",
+                candidates=("openai/gpt-5-mini", "openai/gpt-5.5"),
+                fallback_model="openai/gpt-5.5",
+            ),
+        )
+
+    def test_info_warns_when_the_trained_fallback_differs(self) -> None:
+        grad, _ = client(cloud)
+        with self.assertLogs("grad.router", "WARNING") as logs:
+            grad.router("acme/support-router", fallback="openai/gpt-5-mini").info()
+        self.assertIn("trained with fallback openai/gpt-5.5", logs.output[0])
+
+
+class FailOpenTests(unittest.TestCase):
+    def check_falls_back(self, handler: Callable[[httpx.Request], httpx.Response], reason: str, **kwargs: Any) -> None:
+        grad, _ = client(handler)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", **kwargs)
+        with self.assertLogs("grad.router", "WARNING") as logs:
+            pick = router.select(MESSAGES)
+        self.assertEqual(pick, RouterSelection(model="openai/gpt-5.5", fallback=True))
+        self.assertIn(reason, logs.output[0])
+        with self.assertRaisesRegex(RouterError, reason):
+            router.select(MESSAGES, strict=True)
+
+    def test_server_errors_busy_and_unknown_candidates_fall_back(self) -> None:
+        cands = {"candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"]}
+        self.check_falls_back(lambda r: httpx.Response(503, json={"error": {"message": "no capacity"}}), "HTTP 503", **cands)
+        self.check_falls_back(lambda r: httpx.Response(429, json={"error": {"message": "busy"}}), "HTTP 429", **cands)
+        self.check_falls_back(lambda r: httpx.Response(400, json={"error": {"message": "unknown candidate x"}}), "unknown candidate x", **cands)
+
+    def test_timeouts_and_connection_errors_fall_back(self) -> None:
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("slow", request=request)
+
+        def down(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        cands = {"candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"]}
+        self.check_falls_back(slow, "timed out", **cands)
+        self.check_falls_back(down, "ConnectError", **cands)
+
+    def test_invalid_answers_fall_back(self) -> None:
+        cands = {"candidates": ["openai/gpt-5-mini", "openai/gpt-5.5"]}
+        self.check_falls_back(lambda r: answer("openai/gpt-9", {"openai/gpt-9": 0.5}), "not offered", **cands)
+        self.check_falls_back(lambda r: httpx.Response(200, text="<html>"), "invalid JSON", **cands)
+        self.check_falls_back(lambda r: httpx.Response(200, json={"answers": {}}), "missing", **cands)
+
+    def test_self_hosted_and_missing_router_fall_back(self) -> None:
+        self.check_falls_back(
+            lambda r: httpx.Response(200, json={"workspace_id": WS, "deployment_mode": "self-hosted"}),
+            "Gradiated Cloud only",
+        )
+        self.check_falls_back(
+            lambda r: httpx.Response(404, json={"error": {"message": "not found"}}),
+            "Gradiated Cloud only",
+            candidates=["openai/gpt-5-mini", "openai/gpt-5.5"],
+        )
+
+    def test_metadata_failure_falls_back(self) -> None:
+        self.check_falls_back(lambda r: httpx.Response(500, json={"error": {"message": "boom"}}), "HTTP 500")
+
+    def test_select_never_retries(self) -> None:
+        grad, seen = client(lambda r: httpx.Response(503))
+        grad.router("acme/support-router", fallback="m", candidates=["m", "n"]).select(MESSAGES)
+        self.assertEqual(len(seen), 1)
+
+    def test_invalid_arguments_raise(self) -> None:
+        grad, _ = client(cloud)
+        with self.assertRaises(ValueError):
+            grad.router("acme/support-router", fallback="")
+        router = grad.router("acme/support-router", fallback="m")
+        with self.assertRaises(ValueError):
+            router.select([])
+        with self.assertRaises(ValueError):
+            router.select(MESSAGES, candidates=["a", "a"])
+        with self.assertRaises(ValueError):
+            router.select(MESSAGES, timeout=0)
+
+
+if __name__ == "__main__":
+    unittest.main()

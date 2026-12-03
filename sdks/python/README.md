@@ -142,6 +142,18 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
     print(fb.result().loss)
 ```
 
+## Routing with a published router
+
+A router trained with `RouterRecipe` and published on Gradiated Cloud tells you which model to call; you call it with your own client, keys and billing:
+
+```python
+router = client.router("acme/support-router", fallback="openai/gpt-5.5")  # no network call
+pick = router.select(messages)                 # 300 ms default timeout
+resp = openai.chat.completions.create(model=pick.model, messages=messages)
+```
+
+`select(messages, candidates=None, timeout=None, strict=False)` returns `RouterSelection(model, confidence, probabilities, decision_id, router_version, fallback)`. `candidates` restricts one call to some of the trained candidates (for example while a provider is down); by default the trained ones are read once with `router.info()`. It never raises on a router failure (timeout, busy, unknown candidate, a server that isn't Cloud): it returns the fallback with `fallback` set and logs a warning, unless you ask for strict mode. Probabilities are each candidate's calibrated success probability, independent of each other (not a distribution). To join decisions to the traces your observability tool records, put the decision ID and router version in your LLM call's metadata; it's optional. Routers are served on Gradiated Cloud only; self-hosted, load the bundle with `RouterPolicy` and the reference loader in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md#router_bundle).
+
 ## Configuration
 
 Configuration resolves in the same order across all SDKs and the CLI:

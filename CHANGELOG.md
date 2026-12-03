@@ -7,6 +7,9 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **`router.select()` in all four SDKs.** `client.router(name, fallback=...)` (`grad.router(name, {fallback})`, `client.Router(name, grad.RouterOptions{...})`, `client.router(name, RouterOptions::new(...))`) is a handle on a router published on Gradiated Cloud. `select(messages)` asks it which model to call: a SystemOne `choice` question over the candidate models, sent with no retries and a 300 ms default timeout. It returns `model`, `confidence`, `probabilities` (independent calibrated success probabilities), `decision_id` (the gateway's generation ID), `router_version` and `fallback`. It fails open: any router failure returns the handle's `fallback` and logs a warning, unless `strict`. `candidates` restricts one call; by default the trained candidates are read once with `info()`. Cloud only. There is no feedback call: outcomes return through your traces.
+- **`RouterPolicy.decide(logits, allowed=...)` (Python, TypeScript)** applies the configured policy, optionally over a subset of the candidates, and returns `choice`, `confidence` and `probabilities`. A shared fixture, `spec/fixtures/router_policy.json`, keeps `RouterPolicy`, the router recipe and Gradiated Cloud's router runtime in agreement.
+
 ## [0.2.0-alpha.17] - 2026-12-02
 Drops Arize Phoenix as an integration and source provider. Zero new database migrations.
 

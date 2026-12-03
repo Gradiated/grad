@@ -384,5 +384,32 @@ class RouterPolicyTests(unittest.TestCase):
         self.assertEqual(empty_trainer.tokens_processed, 0)
 
 
+_FIXTURES = Path(__file__).resolve().parents[3] / "spec" / "fixtures" / "router_policy.json"
+
+
+class SharedPolicyFixtureTests(unittest.TestCase):
+    """spec/fixtures/router_policy.json: the cases every router policy copy must agree on."""
+
+    def test_decide_matches_the_shared_fixtures(self) -> None:
+        for case in json.loads(_FIXTURES.read_text(encoding="utf-8"))["cases"]:
+            with self.subTest(case["name"]):
+                got = RouterPolicy.from_config(case["config"]).decide(case["logits"], allowed=case.get("allowed"))
+                want = case["expected"]
+                self.assertEqual(got["choice"], want["choice"])
+                self.assertEqual(list(got["probabilities"]), list(want["probabilities"]))
+                for model, prob in want["probabilities"].items():
+                    self.assertAlmostEqual(got["probabilities"][model], prob, delta=1e-12)
+                self.assertAlmostEqual(got["confidence"], want["confidence"], delta=1e-12)
+
+    def test_decide_rejects_unknown_empty_and_repeated_candidates(self) -> None:
+        policy = RouterPolicy.from_config(_utility_config())
+        with self.assertRaisesRegex(ValueError, "Unknown candidates \\['gpt-x'\\]"):
+            policy.decide([0.0, 0.0, 0.0], allowed=["gpt-x"])
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            policy.decide([0.0, 0.0, 0.0], allowed=[])
+        with self.assertRaisesRegex(ValueError, "repeat"):
+            policy.decide([0.0, 0.0, 0.0], allowed=["strong", "strong"])
+
+
 if __name__ == "__main__":
     unittest.main()

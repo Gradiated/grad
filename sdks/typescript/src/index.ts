@@ -9,6 +9,7 @@ export { Judge, Rubric, Scorer, validators, type BuiltinValidator, type RubricIn
 export {
   RouterPolicy,
   type RouterChooseLambdaOptions,
+  type RouterDecision,
   type RouterEvalRow,
   type RouterEvalSummary,
   type RouterParetoPoint,
@@ -17,6 +18,16 @@ export {
   type RouterRouteOptions,
   type RouterSweepOptions,
 } from "./router.js";
+export {
+  DEFAULT_ROUTER_TIMEOUT_MS,
+  Router,
+  RouterError,
+  type RouterInfo,
+  type RouterMessage,
+  type RouterOptions,
+  type RouterSelection,
+  type RouterSelectOptions,
+} from "./routing.js";
 export { Trajectory } from "./trajectory.js";
 export {
   createRolloutProxy,

@@ -127,6 +127,18 @@ exported, err := tr.Export(ctx, "my-lora").Result(ctx)
 - **Decoupled sampling & streaming:** use `client.Trainers.OpenSampler(ctx, grad.SamplerParams{...})` for sample-only sessions with adapter hot-swap, and `tr.SampleStream(ctx, ...).Deltas(ctx)` for live SSE token streaming.
 - **Custom gradients:** PyTorch `CustomLoss` is Python-only; in Go, compute gradients locally and pass them as `Coefficients` with `grad.Linear{}`.
 
+## Routing with a published router
+
+A router trained with `RouterRecipe` and published on Gradiated Cloud tells you which model to call; you call it with your own client, keys and billing:
+
+```go
+router := client.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5"}) // no network call
+pick, _ := router.Select(ctx, messages, nil) // 300 ms default timeout; errors only on invalid arguments
+// call pick.Model with your own LLM client
+```
+
+`Select(ctx, messages, &grad.SelectOptions{Candidates, Timeout, Strict})` returns a `*RouterSelection` (`Model`, `Confidence`, `Probabilities`, `DecisionID`, `RouterVersion`, `Fallback`). `Candidates` restricts one call to some of the trained candidates (for example while a provider is down); by default the trained ones are read once with `router.Info`. Warnings go to `RouterOptions.Logger` (default `slog.Default()`). It never raises on a router failure (timeout, busy, unknown candidate, a server that isn't Cloud): it returns the fallback with `fallback` set and logs a warning, unless you ask for strict mode. Probabilities are each candidate's calibrated success probability, independent of each other (not a distribution). To join decisions to the traces your observability tool records, put the decision ID and router version in your LLM call's metadata; it's optional. Routers are served on Gradiated Cloud only; self-hosted, load the bundle with `RouterPolicy` and the reference loader in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md#router_bundle).
+
 ## Configuration, retries, and errors
 
 Configuration resolves in standard order: client options (`grad.NewClient(grad.WithBaseURL(...), grad.WithAPIKey(...), grad.WithProfile(...))`) → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile from `grad login` → `https://api.gradiated.com`.

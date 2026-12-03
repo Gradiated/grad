@@ -1,0 +1,146 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { RouterError } from "../src/index.js";
+import { FakeServer, json, makeGrad, type Call } from "./helpers.js";
+
+const MESSAGES = [
+  { role: "system", content: "Be brief." },
+  { role: "user", content: "I was charged twice." },
+];
+const WS = "0193a1b2-0000-7000-8000-000000000001";
+const VERSION = "0193a1b2-0000-7000-8000-0000000000aa";
+const GENERATION = "0193a1b2-0000-7000-8000-0000000000ff";
+const CANDIDATES = ["openai/gpt-5-mini", "openai/gpt-5.5"];
+
+const answer = (choice = "openai/gpt-5-mini", probs: Record<string, number> = { "openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97 }) =>
+  json(
+    {
+      model: "acme/support-router/2026-12-03-1",
+      answers: { model: { type: "choice", choice, confidence: probs[choice], probabilities: probs } },
+      usage: { input_tokens: 31, cached_input_tokens: 0, output_tokens: 0 },
+    },
+    200,
+    { "x-gradiated-generation-id": GENERATION },
+  );
+
+const cloud = (server: FakeServer): FakeServer =>
+  server
+    .on("GET", "/v1/whoami", json({ workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud", capabilities: {} }))
+    .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, json({ id: "t", name: "support-router", production_version_id: VERSION }))
+    .on(
+      "GET",
+      `/api/v1/workspaces/${WS}/tasks/support-router/versions/${VERSION}`,
+      json({ id: VERSION, name: "2026-12-03-1", adapter: { format: "router_bundle", candidates: CANDIDATES, fallback_model: "openai/gpt-5.5" } }),
+    )
+    .on("POST", "/v1/systemone", () => answer());
+
+const FALLBACK = { model: "openai/gpt-5.5", confidence: null, probabilities: {}, decisionId: null, routerVersion: null, fallback: true };
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("grad.router().select", () => {
+  it("sends a SystemOne choice question and returns the decision", async () => {
+    const server = cloud(new FakeServer());
+    const { grad } = makeGrad(server);
+    const pick = await grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES }).select(MESSAGES);
+
+    expect(pick).toEqual({
+      model: "openai/gpt-5-mini",
+      confidence: 0.91,
+      probabilities: { "openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97 },
+      decisionId: GENERATION,
+      routerVersion: "acme/support-router/2026-12-03-1",
+      fallback: false,
+    });
+    expect(server.calls).toHaveLength(1);
+    const call = server.calls[0] as Call;
+    expect(call.method).toBe("POST");
+    expect(call.url.pathname).toBe("/v1/systemone");
+    expect(call.headers.get("authorization")).toBe("Bearer grad_test_key");
+    expect(JSON.parse(call.body!)).toEqual({
+      model: "acme/support-router",
+      state: MESSAGES,
+      questions: { model: { type: "choice", criteria: CANDIDATES } },
+    });
+  });
+
+  it("sends messages unmodified and restricts candidates per call", async () => {
+    const server = cloud(new FakeServer()).on("POST", "/v1/systemone", () => answer("openai/gpt-5.5", { "openai/gpt-5.5": 0.97 }));
+    const { grad } = makeGrad(server);
+    const messages = [{ role: "user", content: [{ type: "text", text: "hi" }], name: "ann" }];
+    const pick = await grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES }).select(messages, { candidates: ["openai/gpt-5.5"] });
+    expect(pick.model).toBe("openai/gpt-5.5");
+    const body = JSON.parse(server.calls[0]!.body!);
+    expect(body.state).toEqual(messages);
+    expect(body.questions.model.criteria).toEqual(["openai/gpt-5.5"]);
+  });
+
+  it("reads the default candidates once from the production version", async () => {
+    const server = cloud(new FakeServer());
+    const { grad } = makeGrad(server);
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5" });
+    await router.select(MESSAGES);
+    await router.select(MESSAGES);
+    const paths = server.calls.map((c) => c.url.pathname);
+    expect(paths.filter((p) => p === "/v1/whoami")).toHaveLength(1);
+    expect(paths.filter((p) => p === "/v1/systemone")).toHaveLength(2);
+    expect(JSON.parse(server.calls.at(-1)!.body!).questions.model.criteria).toEqual(CANDIDATES);
+    expect(await router.info()).toEqual({ name: "acme/support-router", versionId: VERSION, versionName: "2026-12-03-1", candidates: CANDIDATES, fallbackModel: "openai/gpt-5.5" });
+  });
+
+  it("warns when the trained fallback differs", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { grad } = makeGrad(cloud(new FakeServer()));
+    await grad.router("acme/support-router", { fallback: "openai/gpt-5-mini" }).info();
+    expect(warn.mock.calls[0]?.[0]).toContain("trained with fallback openai/gpt-5.5");
+  });
+});
+
+describe("fail open", () => {
+  const check = async (server: FakeServer, why: RegExp, candidates: string[] | null = CANDIDATES, timeoutMs?: number) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    warn.mockClear();
+    const { grad } = makeGrad(server);
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: candidates ?? undefined, timeoutMs });
+    expect(await router.select(MESSAGES)).toEqual(FALLBACK);
+    expect(warn.mock.calls[0]?.[0]).toMatch(why);
+    await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(RouterError);
+    await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(why);
+  };
+
+  it("falls back on gateway errors, busy runtimes and unknown candidates without retrying", async () => {
+    const busy = new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "busy" } }, 429));
+    await check(busy, /HTTP 429: busy/);
+    expect(busy.calls).toHaveLength(3);
+    await check(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "no capacity" } }, 503)), /HTTP 503: no capacity/);
+    await check(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "unknown candidate x" } }, 400)), /unknown candidate x/);
+  });
+
+  it("falls back on timeouts and connection errors", async () => {
+    const hang = new FakeServer().on("POST", "/v1/systemone", () => new Promise<Response>(() => undefined));
+    await check(hang, /timed out/, CANDIDATES, 20);
+    const down = new FakeServer().on("POST", "/v1/systemone", () => {
+      throw new TypeError("fetch failed");
+    });
+    await check(down, /fetch failed/);
+  });
+
+  it("falls back on invalid answers", async () => {
+    await check(new FakeServer().on("POST", "/v1/systemone", () => answer("openai/gpt-9", { "openai/gpt-9": 0.5 })), /not offered/);
+    await check(new FakeServer().on("POST", "/v1/systemone", json({ answers: {} })), /missing/);
+  });
+
+  it("falls back off Cloud and when the router metadata cannot be read", async () => {
+    await check(new FakeServer().on("GET", "/v1/whoami", json({ workspace_id: WS, deployment_mode: "self-hosted" })), /Gradiated Cloud only/, null);
+    await check(new FakeServer(), /Gradiated Cloud only/);
+    await check(new FakeServer().on("GET", "/v1/whoami", json({ error: { message: "boom" } }, 500)), /HTTP 500/, null);
+  });
+
+  it("throws on invalid arguments", async () => {
+    const { grad } = makeGrad(cloud(new FakeServer()));
+    expect(() => grad.router("acme/support-router", { fallback: "" })).toThrow(/fallback is required/);
+    const router = grad.router("acme/support-router", { fallback: "m" });
+    await expect(router.select([])).rejects.toThrow(/non-empty/);
+    await expect(router.select(MESSAGES, { candidates: ["a", "a"] })).rejects.toThrow(/distinct/);
+  });
+});
