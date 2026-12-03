@@ -8,6 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - **Router candidate names keep their case.** The router recipe and the planner lowercased model names, which broke case-sensitive provider IDs in the exported `router_config.json`. Names now keep their case, and spellings that differ only in case still count as one model: the spelling in `models` wins, else the first one seen. `fallback` and `pricing` keys match case-insensitively.
+- **Imported traces map OpenAI's `developer` role to `system`**, as the trainer endpoint already does. Before, such messages failed the record schema and the renderer, so those traces never trained. A router serving them applies the same mapping.
 
 ## [0.2.0-alpha.17] - 2026-12-02
 Drops Arize Phoenix as an integration and source provider. Zero new database migrations.
