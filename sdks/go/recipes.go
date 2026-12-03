@@ -319,7 +319,8 @@ func (r DPORecipe) RecipeSpec() (RecipeSpec, error) {
 	return s, err
 }
 
-// RouterRecipe trains a router that picks the cheapest model meeting the quality bar.
+// RouterRecipe trains a router that picks the cheapest model meeting the quality bar: frozen
+// qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts.
 type RouterRecipe struct {
 	Common
 	// Models are the candidate models (default: those found in the records).
@@ -333,6 +334,11 @@ type RouterRecipe struct {
 	Pricing map[string]float64
 	// Fallback gets every request the router does not offload (default: the best candidate).
 	Fallback string
+	// MaxSeqLen is the prompt tokens the router reads, keeping the last ones (0: the server's 8192).
+	MaxSeqLen int
+	// ScoreRange is the [min, max] the scores use, such as {1, 5}; they are rescaled to
+	// [0, 1]. Nil means [0, 1] (booleans count as 1 and 0).
+	ScoreRange *[2]float64
 }
 
 // RecipeSpec implements Recipe.
@@ -345,6 +351,13 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 	s.MaxQualityDrop = optFloat(r.MaxQualityDrop)
 	s.Pricing = r.Pricing
 	s.Fallback = optString(r.Fallback)
+	s.MaxSeqLen = optInt(r.MaxSeqLen)
+	if r.ScoreRange != nil {
+		if !(r.ScoreRange[0] < r.ScoreRange[1]) {
+			return s, fmt.Errorf("grad: RouterRecipe.ScoreRange must be [min, max] with min < max, got %v", *r.ScoreRange)
+		}
+		s.ScoreRange = r.ScoreRange[:]
+	}
 	switch rubric := r.Rubric.(type) {
 	case nil:
 	case string:

@@ -11,6 +11,7 @@ export {
   type RouterChooseLambdaOptions,
   type RouterDecision,
   type RouterEvalRow,
+  type RouterEvalScores,
   type RouterEvalSummary,
   type RouterParetoPoint,
   type RouterPolicyConfig,

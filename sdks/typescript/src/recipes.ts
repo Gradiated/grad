@@ -287,7 +287,7 @@ export const recipes = {
     const fields = build("dpo", options, ["beta", "loss"]);
     return new Recipe("dpo", { ...fields, ...set("beta", fromLoss("dpo", "beta", options.beta, options.loss?.beta)) });
   },
-  /** Learned router across candidate models (default backbone qwen/qwen3-0.6b). */
+  /** Learned router across candidate models: frozen qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts. */
   router: (
     options: CommonRecipeOptions & {
       models?: ModelRef[];
@@ -297,9 +297,18 @@ export const recipes = {
       /** USD per request for each candidate. */
       pricing?: Record<string, number>;
       fallback?: ModelRef;
+      /** The [min, max] your scores use, such as [1, 5]; they are rescaled to [0, 1] (default [0, 1]; booleans count as 1 and 0). */
+      scoreRange?: [number, number];
+      /** Prompt tokens the router reads, keeping the last ones (server default 8192). */
+      maxSeqLen?: number;
     } = {},
   ): Recipe => {
-    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback"]);
+    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback", "scoreRange", "maxSeqLen"]);
+    if (options.scoreRange !== undefined) {
+      const [min, max] = options.scoreRange;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !(min < max)) throw usage("recipes.router({ scoreRange }) must be [min, max] with min < max.");
+      if (options.rubric !== undefined && typeof options.rubric !== "string") throw usage("recipes.router({ scoreRange }) rescales scores on your records; a Judge rubric labels them in [0, 1].");
+    }
     let rubric: RecipeSpec["rubric"];
     if (typeof options.rubric === "string") rubric = options.rubric;
     else if (options.rubric !== undefined) {
@@ -315,6 +324,8 @@ export const recipes = {
       ...set("rubric", rubric),
       ...set("pricing", options.pricing),
       ...set("fallback", options.fallback === undefined ? undefined : modelId(options.fallback)),
+      ...set("scoreRange", options.scoreRange),
+      ...set("maxSeqLen", options.maxSeqLen),
     });
   },
   /**

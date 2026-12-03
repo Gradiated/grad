@@ -47,7 +47,10 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
     # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
     "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
-    "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    # Pinned: the router recipe's backbone (recipes/router.py), which Gradiated Cloud serves at this commit.
+    "qwen/qwen3.5-2b": CatalogModel(
+        "Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image"), "15852e8c16360a2fea060d615a32b45270f8a8fc"
+    ),
     "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
