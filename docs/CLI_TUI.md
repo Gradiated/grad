@@ -143,9 +143,23 @@ A decision model is called through SystemOne (`POST /v1/systemone`) with its tra
 | `grad datasets view NAME` | the dataset |
 | `grad evals view EVAL` | the eval (`eval_...` or name) |
 | `grad artifacts view REF` | the artifact (id, `NAME@VERSION` or `NAME@latest`) |
-| `grad checkpoints view CKPT` | the checkpoint on the artifacts page |
+| `grad checkpoints view CKPT` | the checkpoint on the artifacts page (`ckpt_...`, or `RUN@latest` for that run's newest) |
 
 Every group also answers to its singular, so `grad run view support-sft` and `grad runs view support-sft` are the same command (`grad eval view` works too).
+
+Every `view` takes `latest` for the newest one by creation time, from the same workspace its `list` command shows. It asks the server for one item of that list rather than reading all of them:
+
+| Command | Opens |
+| --- | --- |
+| `grad runs view latest` | the newest managed run or interactive trainer `grad runs list` shows (sample-mode trainers are skipped, as `list` hides them without `--samples`) |
+| `grad datasets view latest` | the newest dataset |
+| `grad evals view latest` | the newest eval |
+| `grad artifacts view latest` | the newest artifact of any name (`NAME@latest` is the newest version of one name) |
+| `grad checkpoints view latest` | the newest checkpoint of the newest managed run (`RUN@latest` picks the run) |
+
+When there is nothing to open, `view latest` exits `4` with, for example, `No runs in this workspace yet`; `grad checkpoints view latest` also exits `4` when the newest run has no checkpoints yet. A run's checkpoints are listed by step, so `RUN@latest` and `latest` read that run's checkpoints (a run keeps few) and pick the newest.
+
+`latest` is always the keyword. To open something actually named `latest`, pass its id (`run_...`, `trn_...`, `eval_...`) or, for an artifact, `latest@VERSION`. Datasets have no id form, so a dataset actually named `latest` still opens by name, and `grad datasets view latest` means the newest only when no dataset has that name.
 
 Where it opens depends on the server (`grad whoami` shows its `mode`):
 

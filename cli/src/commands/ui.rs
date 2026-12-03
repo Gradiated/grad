@@ -9,14 +9,51 @@
 //! a one-time `#key=` URL fragment: browsers never send fragments to the server,
 //! and the page moves the key into sessionStorage and strips it from the address
 //! bar on load. The key is never printed; `--no-open` prints the URL without it.
+//!
+//! Every `view` takes `latest` for the newest one (see [`LATEST`]).
 
-use grad_sdk::{Client, DeploymentMode};
+use grad_sdk::{
+    ArtifactFilter, Checkpoint, Client, DeploymentMode, Error as SdkError, EvalFilter, ListParams,
+    RunFilter, Trainer, TrainerMode,
+};
 use serde_json::json;
 use std::process::Stdio;
 
 use crate::cli::{OpenArgs, UiArgs};
-use crate::commands::{resolve_eval, resolve_run_or_trainer, Ctx, ResolvedTarget};
-use crate::output::{CliError, CliResult};
+use crate::commands::trainers::ts_ms;
+use crate::commands::{
+    cmp_created_newest_first, resolve_eval, resolve_run, resolve_run_or_trainer, Ctx,
+    ResolvedTarget,
+};
+use crate::output::{CliError, CliResult, EXIT_NOT_FOUND};
+
+/// The reference every `grad <resource> view` takes for the newest one, by
+/// creation time, in the scope its `list` command shows (this workspace).
+///
+/// It is always the keyword: something actually named `latest` opens by its id
+/// (`run_...`, `trn_...`, `eval_...`, `ckpt_...`) or, for an artifact, by
+/// `latest@VERSION`. Datasets have no id form, so a dataset actually named
+/// `latest` still opens by name and the keyword means the newest only when no
+/// dataset has that name.
+pub const LATEST: &str = "latest";
+
+/// The first item of one page of `limit` 1: the newest, as lists are newest first.
+fn newest_only() -> ListParams {
+    ListParams {
+        limit: Some(1),
+        cursor: None,
+    }
+}
+
+/// "No runs in this workspace yet", exit 4.
+fn none_yet(code: &str, what: &str, hint: &str) -> CliError {
+    CliError::new(
+        EXIT_NOT_FOUND,
+        code,
+        format!("No {} in this workspace yet", what),
+    )
+    .hint(hint.to_string())
+}
 
 /// A page of grad's own web UI (local and self-hosted servers).
 #[derive(Debug, Clone, PartialEq)]
@@ -225,10 +262,79 @@ pub async fn ui(ctx: &Ctx, args: UiArgs) -> CliResult {
     open(ctx, &target, link, &args.open)
 }
 
+/// Trainers fetched per page while looking for the newest one `grad runs list` shows.
+const TRAINER_PAGE: u32 = 20;
+/// Pages of sample-mode trainers to skip before giving up on finding another.
+const TRAINER_PAGES_MAX: usize = 5;
+
+/// The newest interactive trainer `grad runs list` shows (sample-mode trainers are
+/// hidden there unless `--samples`), stopping at the first one older than
+/// `older_than` (the newest managed run wins then). Empty when the server has no
+/// `/v1/trainers` or the key can't read it, as in `grad runs list`.
+async fn newest_listed_trainer(c: &Client, older_than: Option<&str>) -> CliResult<Option<Trainer>> {
+    let mut cursor = None;
+    for _ in 0..TRAINER_PAGES_MAX {
+        let p = ListParams {
+            limit: Some(TRAINER_PAGE),
+            cursor,
+        };
+        let page = match c.trainers().list(None, &p).await {
+            Ok(page) => page,
+            Err(
+                SdkError::NotFound(_)
+                | SdkError::PermissionDenied(_)
+                | SdkError::FeatureUnavailable(_),
+            ) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        for t in page.data {
+            if let Some(run_at) = older_than {
+                if cmp_created_newest_first(&t.created_at, run_at) == std::cmp::Ordering::Greater {
+                    return Ok(None);
+                }
+            }
+            if t.mode != TrainerMode::Sample {
+                return Ok(Some(t));
+            }
+        }
+        match page.next_cursor {
+            Some(n) if !n.is_empty() => cursor = Some(n),
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
+/// The newest managed run or interactive trainer, as `grad runs list` shows them.
+async fn newest_run_or_trainer(c: &Client) -> CliResult<ResolvedTarget> {
+    let run = c
+        .runs()
+        .list(&RunFilter::default(), &newest_only())
+        .await?
+        .data
+        .into_iter()
+        .next();
+    let trainer = newest_listed_trainer(c, run.as_ref().map(|r| r.created_at.as_str())).await?;
+    match (run, trainer) {
+        (_, Some(t)) => Ok(ResolvedTarget::Trainer(Box::new(t))),
+        (Some(r), None) => Ok(ResolvedTarget::Run(Box::new(r))),
+        (None, None) => Err(none_yet(
+            "run_not_found",
+            "runs",
+            "Start one with `grad train`, or plan one with `grad runs plan`.",
+        )),
+    }
+}
+
 /// `grad runs view RUN`: a managed run's or an interactive trainer's page.
 pub async fn view_run(ctx: &Ctx, client: &Client, run: &str, args: &OpenArgs) -> CliResult {
     let (target, _) = target(client).await?;
-    let (page, console_url) = match resolve_run_or_trainer(client, &ctx.out, run).await? {
+    let resolved = if run == LATEST {
+        newest_run_or_trainer(client).await?
+    } else {
+        resolve_run_or_trainer(client, &ctx.out, run).await?
+    };
+    let (page, console_url) = match resolved {
         ResolvedTarget::Run(r) => (Page::Run(r.id), r.console_url),
         ResolvedTarget::Trainer(t) => (Page::Trainer(t.id), t.console_url),
     };
@@ -238,7 +344,23 @@ pub async fn view_run(ctx: &Ctx, client: &Client, run: &str, args: &OpenArgs) ->
 /// `grad datasets view NAME`.
 pub async fn view_dataset(ctx: &Ctx, client: &Client, name: &str, args: &OpenArgs) -> CliResult {
     let (target, _) = target(client).await?;
-    let d = client.datasets().get(name).await?;
+    let d = match client.datasets().get(name).await {
+        Err(SdkError::NotFound(_)) if name == LATEST => client
+            .datasets()
+            .list(None, &newest_only())
+            .await?
+            .data
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                none_yet(
+                    "dataset_not_found",
+                    "datasets",
+                    "Push one with `grad datasets push NAME FILE`.",
+                )
+            })?,
+        other => other?,
+    };
     open(
         ctx,
         &target,
@@ -250,7 +372,25 @@ pub async fn view_dataset(ctx: &Ctx, client: &Client, name: &str, args: &OpenArg
 /// `grad evals view EVAL`.
 pub async fn view_eval(ctx: &Ctx, client: &Client, eval: &str, args: &OpenArgs) -> CliResult {
     let (target, _) = target(client).await?;
-    let id = resolve_eval(client, &ctx.out, eval).await?;
+    let id = if eval == LATEST {
+        client
+            .evals()
+            .list(&EvalFilter::default(), &newest_only())
+            .await?
+            .data
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                none_yet(
+                    "eval_not_found",
+                    "evals",
+                    "Start one with `grad evals create`.",
+                )
+            })?
+            .id
+    } else {
+        resolve_eval(client, &ctx.out, eval).await?
+    };
     let ev = client.evals().get(&id).await?;
     open(
         ctx,
@@ -260,7 +400,7 @@ pub async fn view_eval(ctx: &Ctx, client: &Client, eval: &str, args: &OpenArgs) 
     )
 }
 
-/// `grad artifacts view REF` (id, NAME@VERSION or NAME@latest).
+/// `grad artifacts view REF` (id, NAME@VERSION, NAME@latest, or `latest` for the newest).
 pub async fn view_artifact(
     ctx: &Ctx,
     client: &Client,
@@ -268,7 +408,24 @@ pub async fn view_artifact(
     args: &OpenArgs,
 ) -> CliResult {
     let (target, _) = target(client).await?;
-    let a = client.artifacts().get(reference).await?;
+    let a = if reference == LATEST {
+        client
+            .artifacts()
+            .list(&ArtifactFilter::default(), &newest_only())
+            .await?
+            .data
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                none_yet(
+                    "artifact_not_found",
+                    "artifacts",
+                    "Finish a run, or add one with `grad artifacts upload` or `grad artifacts import`.",
+                )
+            })?
+    } else {
+        client.artifacts().get(reference).await?
+    };
     open(
         ctx,
         &target,
@@ -277,7 +434,26 @@ pub async fn view_artifact(
     )
 }
 
+/// A run's newest unexpired checkpoint. The server lists a run's checkpoints by
+/// step (oldest first, no other order), so this reads them all: a run keeps few.
+async fn newest_checkpoint_of(c: &Client, run_id: &str, run_name: &str) -> CliResult<Checkpoint> {
+    c.runs()
+        .checkpoints_all(run_id)
+        .await?
+        .into_iter()
+        .max_by_key(|k| (ts_ms(&k.created_at), k.step, k.attempt))
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_NOT_FOUND,
+                "checkpoint_not_found",
+                format!("Run '{}' ({}) has no checkpoints yet", run_name, run_id),
+            )
+            .hint("Checkpoints appear as the run saves them; list them with `grad runs checkpoints RUN`.")
+        })
+}
+
 /// `grad checkpoints view CKPT`: the artifacts page with the checkpoint's card.
+/// `RUN@latest` is that run's newest checkpoint; `latest` the newest managed run's.
 pub async fn view_checkpoint(
     ctx: &Ctx,
     client: &Client,
@@ -285,7 +461,31 @@ pub async fn view_checkpoint(
     args: &OpenArgs,
 ) -> CliResult {
     let (target, _) = target(client).await?;
-    let ck = client.checkpoints().get(checkpoint).await?;
+    let run_latest = checkpoint
+        .strip_suffix("@latest")
+        .filter(|r| !r.is_empty() && !checkpoint.starts_with("ckpt_"));
+    let ck = if checkpoint == LATEST {
+        let run = client
+            .runs()
+            .list(&RunFilter::default(), &newest_only())
+            .await?
+            .data
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                none_yet(
+                    "checkpoint_not_found",
+                    "checkpoints",
+                    "Runs save checkpoints; start one with `grad train`.",
+                )
+            })?;
+        newest_checkpoint_of(client, &run.id, &run.name).await?
+    } else if let Some(run) = run_latest {
+        let run = resolve_run(client, &ctx.out, run).await?;
+        newest_checkpoint_of(client, &run.id, &run.name).await?
+    } else {
+        client.checkpoints().get(checkpoint).await?
+    };
     open(
         ctx,
         &target,
