@@ -8,9 +8,9 @@ presigned URL (content-addressed key, checksum) and registers it with ``/parts``
 off the data path. A small import is one small part. A reset marker (a full source resync)
 drops the part's earlier rows and marks the part ``resets``: readers start the version there.
 
-Before a record is written it is checked against the API's ``DatasetRecord`` schema
-(``record.schema.json``, generated from ``spec/openapi.yaml``), and a record without an id gets
-a deterministic one, so a retried attempt writes the same bytes.
+Before a record is written its boolean scores become 1.0 / 0.0, it is checked against the API's
+``DatasetRecord`` schema (``record.schema.json``, generated from ``spec/openapi.yaml``), and a
+record without an id gets a deterministic one, so a retried attempt writes the same bytes.
 """
 
 from __future__ import annotations
@@ -49,6 +49,14 @@ def _fast_check() -> Callable[[Any], bool]:
         return schema_check.compile_schema(json.loads(SCHEMA.read_text()))
     except schema_check.UnsupportedSchema:
         return _validator().is_valid
+
+
+def numeric_scores(record: Any) -> Any:
+    """``record`` with boolean scores as 1.0 / 0.0, as the API stores them (``DatasetRecord.scores``)."""
+    scores = record.get("scores") if isinstance(record, dict) else None
+    if isinstance(scores, dict) and any(isinstance(v, bool) for v in scores.values()):
+        return {**record, "scores": {k: float(v) if isinstance(v, bool) else v for k, v in scores.items()}}
+    return record
 
 
 def record_error(record: Any) -> str | None:
@@ -115,6 +123,7 @@ class PartWriter:
             # Everything before a full resync drops out: this part restarts the dataset.
             self._rows, self._sha, self._bytes, self._resets = [], hashlib.sha256(), 0, True
             return
+        record = numeric_scores(record)
         error = record_error(record)
         if error is not None:
             self.dropped += 1

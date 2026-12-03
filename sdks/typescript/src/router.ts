@@ -15,9 +15,12 @@ export interface RouterPolicyConfig {
   [key: string]: unknown;
 }
 
+/** Observed scores per candidate in [0, 1]; booleans count as 1 and 0. */
+export type RouterEvalScores = Record<string, number | boolean>;
+
 export type RouterEvalRow =
-  | { probs: Record<string, number>; scores: Record<string, number> }
-  | readonly [Record<string, number>, Record<string, number>];
+  | { probs: Record<string, number>; scores: RouterEvalScores }
+  | readonly [Record<string, number>, RouterEvalScores];
 
 export interface RouterDecision {
   /** The candidate the policy selected. */
@@ -111,13 +114,16 @@ const normalizeCosts = (costs: Record<string, number>): Record<string, number> =
   return out;
 };
 
+const numericScores = (scores: RouterEvalScores): Record<string, number> =>
+  Object.fromEntries(Object.entries(scores).map(([k, v]) => [k, typeof v === "boolean" ? Number(v) : v]));
+
 const unpackRows = (rows: readonly RouterEvalRow[]): UnpackedRow[] =>
   rows.map((row) => {
     if (Array.isArray(row)) {
-      return { probs: row[0], scores: row[1] };
+      return { probs: row[0], scores: numericScores(row[1]) };
     }
-    const obj = row as { probs: Record<string, number>; scores: Record<string, number> };
-    return { probs: obj.probs, scores: obj.scores };
+    const obj = row as { probs: Record<string, number>; scores: RouterEvalScores };
+    return { probs: obj.probs, scores: numericScores(obj.scores) };
   });
 
 const readNum = (record: Record<string, number>, key: string, label: string): number => {

@@ -81,8 +81,18 @@ class RoutingMathTests(TorchCase):
         self.assertEqual(seen[1]["scores"], {"OpenAI/GPT-5.5": 0.0, "cheap/x": 1.0})
         with self.assertRaisesRegex(RecipeConfigError, "rubric"):
             collect_groups([{"prompt": "p", "metadata": {"model": "m"}, "scores": {"a": 1, "b": 0}}], None, None)
-        with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]"):
+        with self.assertRaisesRegex(RecipeDataError, r"\[0, 1\]; pass score_range"):
             collect_groups([{"prompt": "p", "scores": {"a/x": 3.0}}], None, None)
+        # Booleans are 1 / 0; score_range rescales 1-5 ratings to [0, 1].
+        flags, _, _ = collect_groups([{"prompt": "p", "scores": {"a/x": True, "b/y": False}}], None, None)
+        self.assertEqual(flags[0]["scores"], {"a/x": 1.0, "b/y": 0.0})
+        stars, _, _ = collect_groups([{"prompt": "p", "scores": {"a/x": 1, "b/y": 4}}], None, None, scale=(1.0, 5.0))
+        self.assertEqual(stars[0]["scores"], {"a/x": 0.0, "b/y": 0.75})
+        with self.assertRaisesRegex(RecipeDataError, r"\[1, 5\] \(score_range"):
+            collect_groups([{"prompt": "p", "scores": {"a/x": 0}}], None, None, scale=(1.0, 5.0))
+        # A boolean is not a rating on a score_range (the API would store True as 1, the scale's minimum).
+        with self.assertRaisesRegex(RecipeDataError, "booleans are not ratings"):
+            collect_groups([{"prompt": "p", "scores": {"a/x": True, "b/y": 3}}], None, None, scale=(1.0, 5.0))
 
         # Shared session_id within a prompt group is preserved; conflicting per-row session_ids yield None.
         shared_rows = [
@@ -589,6 +599,16 @@ class RouterTrainingTests(TorchCase):
         ):
             with self.assertRaisesRegex(RecipeConfigError, pattern):
                 run_recipe("router", config, observations(4), self.tmpdir())
+
+    def test_score_range_rescales_ratings(self) -> None:
+        stars = [
+            {**r, "scores": {"ok": 1 + 4 * r["scores"]["ok"]}} for r in observations()
+        ]
+        out = run_recipe("router", {**CONFIG, "recipe_params": {**CONFIG["recipe_params"], "score_range": [1, 5]}}, stars, self.tmpdir())
+        self.assertAlmostEqual(out.eval_report["fallback_quality"], 1.0)
+        for bad in ([5, 1], [0, "x"], [1]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RecipeConfigError, "score_range"):
+                run_recipe("router", {**CONFIG, "recipe_params": {**CONFIG["recipe_params"], "score_range": bad}}, stars, self.tmpdir())
 
     def test_missing_scores_fail_instead_of_guessing(self) -> None:
         unscored = [{"messages": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}]} for i in range(10)]

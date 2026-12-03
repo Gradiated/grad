@@ -446,6 +446,7 @@ Calibrated answers to named questions (`choice`, `noul`, or ordinal `score`) abo
 - **`heads[<name>]`:** `init` (`residual`: trained from zero-shot linden-1, `alpha` starting at 1 and `fc2` at zero; `cold`: `alpha` fixed at 0), `temperature`, `outputs` (`K`) and `loss` (`cross_entropy`, `bce_with_logits`, or `ce_emd`: cross-entropy plus half the squared earth mover's distance between the CDFs).
 - **`calibrated`** (also in `manifest.json`): `false` for checkpoints and runs without a held-out selection fold (temperatures 1.0). Gradiated Cloud serves calibrated decision models only.
 - **`questions[<name>]`:** `type`, `options` (the trained order: `choice` keys, `["true", "false"]`, or `"0"` to `"K-1"`), and the `instructions` and `criteria` the run trained on, as SystemOne takes them (`noul` criteria: only the keys `true` and `false`). A request may send any subset of the questions, with any wording: the type must match, `choice` criteria must have exactly the trained keys (in any order) and `score` the trained number of levels.
+- **Score questions:** a question's levels are its `criteria`. Training data may give `score_range: [min, max]` instead, or with them (one level per rating). The levels are then the ratings, and numeric answers are ratings. Without it, a numeric answer is the level of that name (`3` is level `"3"`), or the level at that index only when no level name is a number. Any other number is rejected. `options` stay `"0"` to `"K-1"`, and the bundle doesn't record `score_range`.
 
 ```python
 # loader: decision_bundle

@@ -342,6 +342,7 @@ const routerGroups = (
       labelled ||
       routerObservations(record, {
         rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
+        scoreRange: recipe.score_range,
         candidates: recipe.models?.map((m) => m.trim()),
       }).models.length > 0;
     const prompt = promptMessages(record);
@@ -938,6 +939,7 @@ export const planRun = (
     recipe.kind === "distill" && recipe.rollout?.kind === "off_policy";
   const sampled = assessRecipeUsability(recipe.kind, records, {
     rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
+    scoreRange: recipe.score_range,
     labelled,
     candidates: recipe.models,
     validator: recipe.validator,

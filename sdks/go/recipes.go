@@ -336,6 +336,9 @@ type RouterRecipe struct {
 	Fallback string
 	// MaxSeqLen is the prompt tokens the router reads, keeping the last ones (0: the server's 8192).
 	MaxSeqLen int
+	// ScoreRange is the [min, max] the scores use, such as {1, 5}; they are rescaled to
+	// [0, 1]. Nil means [0, 1] (booleans count as 1 and 0).
+	ScoreRange *[2]float64
 }
 
 // RecipeSpec implements Recipe.
@@ -349,6 +352,12 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 	s.Pricing = r.Pricing
 	s.Fallback = optString(r.Fallback)
 	s.MaxSeqLen = optInt(r.MaxSeqLen)
+	if r.ScoreRange != nil {
+		if !(r.ScoreRange[0] < r.ScoreRange[1]) {
+			return s, fmt.Errorf("grad: RouterRecipe.ScoreRange must be [min, max] with min < max, got %v", *r.ScoreRange)
+		}
+		s.ScoreRange = r.ScoreRange[:]
+	}
 	switch rubric := r.Rubric.(type) {
 	case nil:
 	case string:

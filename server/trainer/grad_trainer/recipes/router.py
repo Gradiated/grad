@@ -1,7 +1,8 @@
 """Model router: predict each candidate model's quality on a prompt, then route to the cheapest
 candidate that is predicted to succeed.
 
-Training data are recorded per-model scores in ``[0, 1]``, in either shape:
+Training data are recorded per-model scores in ``[0, 1]`` (booleans count as 1 / 0; another
+scale, such as 1-5 ratings, is rescaled with ``score_range=(min, max)``), in either shape:
 
 - one record per (prompt, model) response: ``metadata.model`` names the model and
   ``scores[rubric]`` (or the record's only score) is its quality; records for the same prompt
@@ -307,17 +308,46 @@ class ModelNames:
         return self.by_key.setdefault(text.lower(), text)
 
 
+def score_range(params: dict[str, Any]) -> tuple[float, float] | None:
+    """``score_range`` as (min, max) with min < max, or None for scores already in [0, 1]."""
+    raw = params.get("score_range")
+    if raw is None:
+        return None
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 2
+    ok = ok and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in raw)
+    if not ok or not raw[0] < raw[1]:
+        raise RecipeConfigError(f"RouterRecipe score_range must be [min, max] with min < max, got {raw!r}.")
+    return float(raw[0]), float(raw[1])
+
+
+def rescale_score(value: Any, scale: tuple[float, float] | None) -> float | None:
+    """A recorded score on [0, 1] (booleans as 1 / 0, rescaled from ``scale``), or None when it isn't one.
+
+    With ``scale`` a boolean is not a rating on it: None (the API stores booleans as 1 and 0, which
+    a scale like 1-5 would misread)."""
+    if isinstance(value, bool):
+        return None if scale is not None else float(value)
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    low, high = scale or (0.0, 1.0)
+    if not low <= value <= high:
+        return None
+    return (float(value) - low) / (high - low)
+
+
 def collect_groups(
     records: list[dict[str, Any]],
     candidates: list[str] | None,
     rubric: str | None,
     names: ModelNames | None = None,
     skipped: dict[str, int] | None = None,
+    scale: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
     """Join observations into prompt groups: {key, record_id, prompt, scores{model: q}, costs{model: usd}}.
 
-    ``skipped`` (when given) counts the records left out by reason: ``no_prompt``, ``unscored``
-    (no usable score) and ``not_a_candidate`` (scores for other models only)."""
+    Scores are rescaled from ``scale`` (``score_range``) to [0, 1]. ``skipped`` (when given) counts
+    the records left out by reason: ``no_prompt``, ``unscored`` (no usable score) and
+    ``not_a_candidate`` (scores for other models only)."""
     groups: dict[str, dict[str, Any]] = {}
     unscored = 0
     skipped = {} if skipped is None else skipped
@@ -363,11 +393,19 @@ def collect_groups(
         if isinstance(raw_sid, str) and raw_sid:
             group["session_ids"].add(raw_sid)
         for m, v in observed.items():
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.0 <= v <= 1.0:
-                raise RecipeDataError(
-                    f"Record '{record_id(rec, index)}': router scores must be numbers in [0, 1], got {v!r} for {m}."
+            score = rescale_score(v, scale)
+            if score is None:
+                low, high = scale or (0, 1)
+                hint = (
+                    " (score_range; booleans are not ratings on it)"
+                    if scale
+                    else "; pass score_range=(min, max) for another scale, such as (1, 5)"
                 )
-            group["obs"].setdefault(m, []).append(float(v))
+                raise RecipeDataError(
+                    f"Record '{record_id(rec, index)}': router scores must be numbers in [{low:g}, {high:g}]{hint}, "
+                    f"got {v!r} for {m}."
+                )
+            group["obs"].setdefault(m, []).append(score)
         cost = (rec.get("metrics") or {}).get("cost_usd")
         if model and isinstance(cost, (int, float)):
             group["cost"].setdefault(names(model), []).append(float(cost))
@@ -917,10 +955,11 @@ class RouterTask(PooledLMTask):
         rubric = _rubric(params)
         given = [str(m).strip() for m in params.get("models") or []] or None
         self.names = ModelNames(given)
+        scale = score_range(params)
         self.skipped: dict[str, int] = {}
         self.records_read = len(train) + len(held_out)
-        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names, self.skipped)
-        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names, self.skipped)
+        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names, self.skipped, scale)
+        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names, self.skipped, scale)
         if not train_groups:
             raise RecipeDataError(
                 "RouterRecipe needs recorded per-model scores (scores keyed by model id, or "

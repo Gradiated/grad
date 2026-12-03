@@ -176,6 +176,12 @@ describe("RouterPolicy", () => {
     expect(ev.offloadRate).toBeCloseTo(0.5, 12);
     expect(ev.qualityDrop).toBeCloseTo(0.0, 12);
     expect(ev.costSavingsPct).toBeNull();
+    // Boolean scores count as 1 and 0.
+    const flags: RouterEvalRow[] = [
+      [{ cheap: 0.9, strong: 0.9 }, { cheap: true, strong: true }],
+      [{ cheap: 0.5, strong: 0.9 }, { cheap: false, strong: true }],
+    ];
+    expect(policy.evaluate(flags)).toEqual(ev);
 
     const sw = policy.sweep(rows);
     expect(sw.length).toBeGreaterThanOrEqual(2);

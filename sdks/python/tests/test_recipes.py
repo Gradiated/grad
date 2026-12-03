@@ -112,6 +112,14 @@ class RecipeTests(unittest.TestCase):
             {"kind": "router", "model": "qwen/qwen3.5-4b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05, "max_seq_len": 4096},
         )
         self.assert_contract(spec)
+        stars = RouterRecipe(rubric="stars", score_range=(1, 5)).to_spec()
+        self.assertEqual(stars, {"kind": "router", "rubric": "stars", "score_range": [1.0, 5.0]})
+        self.assert_contract(stars)
+        for bad in ((5, 1), (1,), (0, "x"), (True, 2)):
+            with self.assertRaisesRegex(ValueError, "score_range"):
+                RouterRecipe(score_range=bad)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "score_range"):
+            RouterRecipe(models=["a/b", "c/d"], rubric=grad.Judge(model="m/judge", name="ok"), score_range=(1, 5))
         for bad in (8, 40000, True, 1.5):
             with self.assertRaisesRegex(ValueError, "max_seq_len"):
                 RouterRecipe(max_seq_len=bad)  # type: ignore[arg-type]
