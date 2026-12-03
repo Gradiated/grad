@@ -32,7 +32,6 @@ const QWEN_LRS = {
     rl: 5e-5,
     grpo: 5e-5,
     dpo: 3e-5,
-    decision: 5e-4,
     distill: 3e-4,
     reward: 1.5e-4,
   },
@@ -41,7 +40,6 @@ const QWEN_LRS = {
     rl: 4e-5,
     grpo: 4e-5,
     dpo: 3e-5,
-    decision: 4e-4,
     distill: 2.5e-4,
     reward: 1.2e-4,
   },
@@ -198,18 +196,24 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
     base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
   ],
+  // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
+  // (record, question) prompt, with per-question heads fitted on the cached states (its
+  // LR is unused). The trainer pins the BF16 commit (models.py). min_gpu_memory_gb, an
+  // estimate: 62.5 GB of BF16 weights, about 7 GB of activations for a 4,096-token batch
+  // (16,384 tokens peaked at 90.3 GB on a B300), up to about 13 GB for one 8,192-token
+  // prompt, plus the CUDA context: an 80 GB GPU. Context: linden-1's own request limit.
   {
     id: "gradiated/linden-1",
-    hf_repo: null,
+    hf_repo: "gradiated/linden-1",
     family: "llm",
     modalities: ["text"],
-    adapters: ["lora", "frozen_head"],
+    adapters: ["frozen_head"],
     default_for: ["decision"],
     price_per_million_tokens_usd: 0.2,
-    max_context_tokens: 16_384,
-    template_revision: "systemone@1",
+    max_context_tokens: 32_768,
+    template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
-    min_gpu_memory_gb: 16,
+    min_gpu_memory_gb: 78,
   },
   encoder(
     "baai/bge-small-en-v1.5",

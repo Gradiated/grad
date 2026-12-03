@@ -60,8 +60,12 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    # linden-1 weights are not public; self-hosted installs must provide them.
-    "gradiated/linden-1": CatalogModel(None, "causal_lm", "systemone@1"),
+    # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
+    # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
+    # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.
+    "gradiated/linden-1": CatalogModel(
+        "gradiated/linden-1", "causal_lm", "gemma4@1", ("text",), "eba925a94f6308f486334be5669399bd620f8fce"
+    ),
     "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
 }
 

@@ -39,7 +39,7 @@ DOCUMENTED_FILES = {
     | TOKENIZER,
     # The router recipe trains an MLP head on frozen qwen/qwen3.5-2b cut after layer 12: no adapter files.
     "router_bundle": {"router_config.json", "router_head.safetensors"},
-    "decision_bundle": {"decision_config.json", "decision_head.safetensors"} | LORA,
+    "decision_bundle": {"decision_config.json", "decision_head.safetensors"},
     "reward_bundle": {"reward_config.json", "reward_head.safetensors"} | LORA,
 }
 
@@ -374,29 +374,53 @@ class RecipeBundleTests(TorchCase):
         import torch
         from test_torch_decision import CONFIG, records
 
-        ns = loaders("backbone", "decision_bundle")
+        from grad_trainer import decision_heads as dh
+        from grad_trainer.recipes.decision import record_state
+
+        ns = loaders("decision_bundle")
         data = records()
         out, task = self.run_captured("decision", CONFIG, data)
-        bundle_dir, _ = self.bundle(out, ns)
-        model = ns["DecisionModel"](bundle_dir, dtype=torch.float32)
-        self.assertTrue(model.config["calibrated"])
-        self.assertEqual({q["type"] for q in model.config["questions"].values()}, {"choice", "noul", "score"})
-        for index, rec in enumerate(data[:6]):
-            messages = model.state_messages(rec["state"])
-            from grad_trainer.recipes.decision import state_text
-
-            self.assertEqual(messages, state_text(rec, index))
-            ids = task.encode_prompt(messages, rec["id"], task.max_len)
-            logits = task._head_logits([{"ids": ids}])
-            probs = model.probabilities(messages)
-            answers = model.answers(messages)
-            for name, question in task.questions.items():
-                expected = task._probs(name, logits[name][0], task.temperatures[name])
-                self.assertClose(probs[name], expected)
-                if question["type"] == "noul":
-                    self.assertEqual(answers[name], expected[0] >= 0.5)
+        bundle_dir, manifest = self.bundle(out, ns)
+        self.assertEqual(manifest["format_version"], 3)
+        heads = ns["DecisionHeads"](bundle_dir)
+        self.assertTrue(heads.config["calibrated"])
+        self.assertEqual({q["type"] for q in heads.config["questions"].values()}, {"choice", "noul", "score"})
+        tokenizer, model = ns["load_base"](heads.config, torch.float32)  # a dev model's repo is its local path
+        tensors = {k: v.numpy() for name in task.questions for k, v in dh.head_tensors(name, task.head(name)).items()}
+        by_id = {r["id"]: r for r in data}
+        for pair in task.report_fold[:9]:
+            name, q = pair["q"], task.questions[pair["q"]]
+            rec = by_id[pair["record"]]
+            with self.subTest(record=pair["record"], question=name):
+                # The doc's features: the trainer's h and z, one unpadded forward of the same prompt.
+                h, z = heads.features(tokenizer, model, task.renderer, record_state(rec, 0), rec["questions"])[name]
+                # Asking only this question renders the same prompt (the full set, in bundle order).
+                alone, _ = heads.features(tokenizer, model, task.renderer, record_state(rec, 0), {name: rec["questions"][name]})[name]
+                self.assertClose(alone, h, 1e-5)
+                k = len(z)
+                self.assertClose(h, pair["h"])
+                self.assertClose(z, pair["z"][:k])
+                t = heads.config["heads"][name]["temperature"]
+                self.assertEqual(t, task.temperatures[name])
+                got = heads.answer(name, h, z)
+                reference = dh.answer(q["type"], q["options"], q["criteria"], tensors, name, t, pair["h"].numpy(), pair["z"][:k].numpy())
+                logits, _ = task._logits([pair], name)
+                probs = dh.probabilities(q["type"], logits, t)[0]
+                if q["type"] == "noul":
+                    self.assertClose(got["noul"], reference["noul"], 1e-5)
+                    self.assertClose(got["noul"], probs, 1e-5)
                 else:
-                    self.assertEqual(answers[name], question["options"][max(range(len(expected)), key=expected.__getitem__)])
+                    self.assertEqual(got.keys(), reference.keys())
+                    self.assertClose(list(got["probabilities"].values()), list(reference["probabilities"].values()), 1e-5)
+                    self.assertClose(list(got["probabilities"].values()), probs, 1e-5)
+                    self.assertClose(got["confidence"], reference["confidence"], 1e-5)
+                    self.assertEqual(got.get("legend"), reference.get("legend"))
+        with self.assertRaisesRegex(ValueError, "takes the options"):
+            heads.asked("category", {"type": "choice", "criteria": {"billing": None}})
+        with self.assertRaisesRegex(ValueError, "is a choice question"):
+            heads.asked("category", {"type": "noul"})
+        with self.assertRaisesRegex(ValueError, "takes 3 levels"):
+            heads.asked("effort", {"type": "score", "criteria": ["a", "b"]})
 
     def test_reward_bundle_and_distilled_peft_lora(self) -> None:
         import torch

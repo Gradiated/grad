@@ -46,7 +46,7 @@ pip install grad-sdk              # Python SDK
 npm install @gradiated/grad       # TypeScript SDK
 ```
 
-Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.18`. Enable shell completions with `grad completion bash|zsh|fish`.
+Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.19`. Enable shell completions with `grad completion bash|zsh|fish`.
 
 ### 2. Connect to a server
 
@@ -190,7 +190,7 @@ Eight managed recipes ship with calibrated defaults (learning rate, batch size, 
 | [`SFTRecipe`](https://gradiated.com/docs/training/recipes/sft/) | LoRA fine-tune matching target outputs | Chat records (last assistant turn trained) | `qwen/qwen3-8b` |
 | [`DPORecipe`](https://gradiated.com/docs/training/recipes/dpo/) | Preference-aligned LoRA | `prompt` + `chosen` + `rejected` | `qwen/qwen3-8b` |
 | [`RouterRecipe`](https://gradiated.com/docs/training/recipes/router/) | Picks the cheapest model meeting a quality budget | Prompts + scores, or a `Judge` | `qwen/qwen3.5-2b` cut after layer 12 (frozen, head only; fixed) |
-| [`DecisionModelRecipe`](https://gradiated.com/docs/training/recipes/decision-model/) | Calibrated multi-head classifier (`choice`, `noul`, `score`) | State + questions + `expected_output` | `gradiated/linden-1` |
+| [`DecisionModelRecipe`](https://gradiated.com/docs/training/recipes/decision-model/) | Calibrated answers to SystemOne questions (`choice`, `noul`, `score`): one head per question on frozen linden-1; `grad deploy` serves it on Cloud | State + questions + `expected_output` | `gradiated/linden-1` (the only base) |
 | [`CartridgeRecipe`](https://gradiated.com/docs/training/recipes/cartridges/) | PrefixKV cartridge replacing a long system prompt | Static `Context` (text or file) | `qwen/qwen3-8b` |
 | [`EmbeddingRecipe`](https://gradiated.com/docs/training/recipes/embeddings/) | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) | `baai/bge-small-en-v1.5` |
 | [`DistillRecipe`](https://gradiated.com/docs/training/recipes/distillation/) | Small LoRA student trained from a larger teacher | Prompts + `teacher` model | `qwen/qwen3-4b` |
@@ -198,7 +198,7 @@ Eight managed recipes ship with calibrated defaults (learning rate, batch size, 
 
 **Catalog bases & modalities:** Beyond Qwen3, SFT, DPO, distillation, reward modeling, and interactive trainers support Qwen3.5 (0.8B–9B), Qwen3.8-27B, Qwen3.6-35B-A3B, and Gemma 4 (E2B, E4B, 12B, 26B-A4B) — including vision inputs on Qwen3.5+/Gemma 4 and audio inputs on Gemma 4 E2B/E4B. Run `grad models list` to see every available model, its supported recipes, modalities, and GPU requirements.
 
-> Self-hosted decision models: `gradiated/linden-1` weights are private; pass `model="qwen/qwen3-0.6b"` or `"qwen/qwen3-1.7b"` instead, or supply custom weights via `GRAD_MODEL_PATHS`.
+> Decision models train on frozen `gradiated/linden-1` only, whose weights are public on Hugging Face (62.5 GB in BF16; the trainer downloads them, or reads them through `GRAD_MODEL_PATHS` / `GRAD_MODELS_MIRROR`) and need a GPU with at least 80 GB. `grad deploy NAME@latest` publishes one on Gradiated Cloud and prints how to call it through `/v1/systemone`; self-hosted, the reference loader in [docs/ARTIFACT_FORMATS.md](docs/ARTIFACT_FORMATS.md#decision_bundle) serves the heads.
 
 Every managed run includes:
 

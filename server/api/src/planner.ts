@@ -43,6 +43,7 @@ import {
 import {
   estimateEmbeddingRecordTokens,
   estimateRecordTokens,
+  estimateTextTokens,
   promptTokens,
   renderMessages,
   type RenderOptions,
@@ -372,6 +373,64 @@ const assertRouterModel = (model: TrainableModel): void => {
   );
 };
 
+/**
+ * The one backbone the decision recipe trains: per-question heads on frozen
+ * linden-1 (recipes/decision.py DECISION_BASE_MODEL / DECISION_ADAPTER_KIND).
+ * Dev models (`test/*`) stay allowed for local trials.
+ */
+export const DECISION_BASE_MODEL = "gradiated/linden-1";
+export const DECISION_ADAPTER_KIND = "frozen_head";
+
+const decisionBackbone = `per-question heads on frozen ${DECISION_BASE_MODEL} (adapter '${DECISION_ADAPTER_KIND}')`;
+
+const assertDecisionModel = (model: TrainableModel): void => {
+  if (model.id === DECISION_BASE_MODEL || model.id.startsWith("test/")) return;
+  throw invalid(
+    "recipe_not_supported_for_model",
+    `DecisionModelRecipe trains ${decisionBackbone} and no other base model; got '${model.id}'. Omit recipe.model.`,
+  );
+};
+
+/** Template, instruction and option-label tokens around each decision question block (linden_prompt.py). */
+const DECISION_PROMPT_OVERHEAD_TOKENS = 64;
+/** linden_prompt.READ_TWICE_MAX_TOKENS: shorter requests are written twice into each prompt. */
+const DECISION_READ_TWICE_MAX_TOKENS = 3000;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * A decision record's question prompts, estimated: one per answered question,
+ * each the state (twice when the whole request is short) plus its question
+ * (recipes/decision.py renders them with linden-1's prompt.py).
+ */
+const decisionPrompts = (
+  record: DatasetRecord,
+  charsPerToken: number | undefined,
+): number[] => {
+  const questions = isRecord(record.questions) ? record.questions : {};
+  const expected = isRecord(record.expected_output)
+    ? record.expected_output
+    : {};
+  const state = record.state ?? record.messages ?? "";
+  const tokens = (value: unknown): number =>
+    estimateTextTokens(
+      typeof value === "string" ? value : (JSON.stringify(value) ?? ""),
+      charsPerToken,
+    );
+  const stateTokens = tokens(state);
+  const blocks = Object.entries(questions).map(([name, question]) => ({
+    name,
+    tokens: tokens(question) + DECISION_PROMPT_OVERHEAD_TOKENS,
+  }));
+  const once = stateTokens + blocks.reduce((sum, b) => sum + b.tokens, 0);
+  const reads = once <= DECISION_READ_TWICE_MAX_TOKENS ? 2 : 1;
+
+  return blocks
+    .filter((b) => expected[b.name] !== undefined && expected[b.name] !== null)
+    .map((b) => reads * (stateTokens + b.tokens));
+};
+
 const isV0Recipe = (kind: RecipeKind): boolean =>
   (V0_RECIPE_KINDS as readonly string[]).includes(kind);
 
@@ -424,6 +483,8 @@ const resolveModel = (
   }
   if (kind === "router") assertRouterModel(model);
 
+  if (kind === "decision") assertDecisionModel(model);
+
   assertRecipeSupported(kind, model, catalog);
 
   return model;
@@ -456,6 +517,17 @@ const resolveAdapter = (
       );
     }
     return { kind: ROUTER_ADAPTER_KIND };
+  } else if (recipe.kind === "decision") {
+    if (
+      recipe.adapter !== undefined &&
+      recipe.adapter.kind !== DECISION_ADAPTER_KIND
+    ) {
+      throw invalid(
+        "adapter_not_supported",
+        `DecisionModelRecipe trains ${decisionBackbone}; adapter '${recipe.adapter.kind}' is not supported. Omit recipe.adapter.`,
+      );
+    }
+    return { kind: DECISION_ADAPTER_KIND };
   } else if (recipe.kind === "cartridge") {
     adapter =
       recipe.adapter?.kind === "prefix_kv"
@@ -605,6 +677,27 @@ const countTokens = (
       (sum, t) => sum + Math.min(t, maxSeqLen),
       0,
     );
+  } else if (recipe.kind === "decision") {
+    // One item per (record, answered question): a frozen forward of its prompt
+    // (recipes/decision.py prepare). Records with a prompt over maxSeqLen are
+    // skipped, not truncated: `truncated` counts them.
+    trainItems = 0;
+    for (const record of train) {
+      const prompts = decisionPrompts(record, renderOptions.charsPerToken);
+      if (prompts.some((t) => t > maxSeqLen)) {
+        truncated += 1;
+        continue;
+      }
+      trainItems += prompts.length;
+      totalTokens += prompts.reduce((sum, t) => sum + t, 0);
+    }
+    trainedTokens = totalTokens;
+    for (const record of evalSet) {
+      const prompts = decisionPrompts(record, renderOptions.charsPerToken);
+      if (prompts.every((t) => t <= maxSeqLen)) {
+        evalTokens += prompts.reduce((sum, t) => sum + t, 0);
+      }
+    }
   } else if (recipe.kind === "dpo" || recipe.kind === "reward") {
     // One item per pair: prompt + chosen and prompt + rejected both go through the model.
     const pointwise =
@@ -914,14 +1007,16 @@ export const planRun = (
   };
 
   const maxSeqLen =
-    (recipe.kind === "embedding" || recipe.kind === "router") &&
-    typeof resolvedParams.params.max_seq_len === "number"
-      ? Math.min(
-          resolvedParams.params.max_seq_len,
-          model.max_context_tokens,
-          TRAINER_MAX_SEQ_LEN,
-        )
-      : Math.min(model.max_context_tokens, TRAINER_MAX_SEQ_LEN);
+    recipe.kind === "decision" && typeof recipeParams.max_seq_len === "number"
+      ? recipeParams.max_seq_len
+      : (recipe.kind === "embedding" || recipe.kind === "router") &&
+          typeof resolvedParams.params.max_seq_len === "number"
+        ? Math.min(
+            resolvedParams.params.max_seq_len,
+            model.max_context_tokens,
+            TRAINER_MAX_SEQ_LEN,
+          )
+        : Math.min(model.max_context_tokens, TRAINER_MAX_SEQ_LEN);
   const counted = countTokens(
     recipe,
     { train, eval: evalSet },
@@ -1005,9 +1100,12 @@ export const planRun = (
       ? effectiveEmbeddingTrainItems(trainItems, batchSize)
       : trainItems;
   const stepsPerEpoch = Math.max(1, Math.ceil(effectiveTrainItems / batchSize));
-  // A router's training is one step, the head fit (recipes/router.py fixed_steps),
-  // whatever the epochs and batch size.
-  const rawSteps = recipe.kind === "router" ? 1 : stepsPerEpoch * recipe.epochs;
+  // Router and decision training is one step, the head fits (recipes/router.py and
+  // recipes/decision.py fixed_steps), whatever the epochs and batch size.
+  const rawSteps =
+    recipe.kind === "router" || recipe.kind === "decision"
+      ? 1
+      : stepsPerEpoch * recipe.epochs;
   const estimatedSteps =
     recipe.kind === "grpo" && recipe.max_steps !== undefined
       ? Math.min(rawSteps, recipe.max_steps)
@@ -1015,7 +1113,8 @@ export const planRun = (
   if (
     estimatedSteps < 100 &&
     recipe.max_steps === undefined &&
-    recipe.kind !== "router"
+    recipe.kind !== "router" &&
+    recipe.kind !== "decision"
   ) {
     warnings.push(
       fewStepsWarning({
@@ -1030,7 +1129,9 @@ export const planRun = (
   }
   if (truncated > 0) {
     warnings.push(
-      `${truncated} training records exceed ${maxSeqLen} tokens and will be truncated.`,
+      recipe.kind === "decision"
+        ? `${truncated} training records have a question prompt over ${maxSeqLen} tokens and will be skipped (raise recipe.max_seq_len, up to ${model.max_context_tokens}).`
+        : `${truncated} training records exceed ${maxSeqLen} tokens and will be truncated.`,
     );
   }
 
@@ -1041,11 +1142,12 @@ export const planRun = (
     Math.min(effectiveTrainItems, remSteps * batchSize);
   const effectiveEpochs =
     effectiveTrainItems > 0 ? processedItems / effectiveTrainItems : 0;
-  // A router's frozen backbone encodes each training prompt once (recipes/router.py
-  // prepare); its head is fitted on the cached states.
+  // Router and decision backbones are frozen: each training prompt is read once
+  // (recipes/router.py and recipes/decision.py prepare); the heads are fitted on
+  // the cached states.
   const estimatedTokens = distill
     ? distill.estimatedTokens
-    : recipe.kind === "router"
+    : recipe.kind === "router" || recipe.kind === "decision"
       ? totalTokens
       : estimatedSteps < rawSteps
         ? Math.round(totalTokens * effectiveEpochs)

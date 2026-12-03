@@ -703,7 +703,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     // Incompatible recipes (router, decision, cartridge, embedding) reject multimodal datasets
     for (const badRecipe of [
       { kind: "router", model: "qwen/qwen3.5-2b", models: ["a", "b"] },
-      { kind: "decision", model: "qwen/qwen3-0.6b" },
+      { kind: "decision" },
       { kind: "cartridge", model: "qwen/qwen3-4b", context_text: "doc" },
       { kind: "embedding", model: "baai/bge-small-en-v1.5" },
     ]) {

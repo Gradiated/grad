@@ -295,7 +295,10 @@ class ModelResolutionTests(TempDirCase):
         self.assertEqual(dev_models.models_dir(), root / "hf" / "grad-dev-models")
 
     def test_unknown_and_private_models_fail_clearly(self) -> None:
-        with self.assertRaisesRegex(ModelUnavailableError, "not public"):
+        with self.assertRaisesRegex(ModelUnavailableError, "built-in catalog"):
+            resolve_model("someone/unknown")
+        os.environ["HF_HUB_OFFLINE"] = "1"  # linden-1 is a gated Hub repo: offline, it must already be local
+        with self.assertRaisesRegex(ModelUnavailableError, "gradiated/linden-1.*offline mode"):
             resolve_model("gradiated/linden-1")
         with self.assertRaisesRegex(ModelUnavailableError, "built-in catalog"):
             resolve_model("someone/unknown")
@@ -312,6 +315,10 @@ class ModelResolutionTests(TempDirCase):
             resolved = resolve_model("qwen/qwen3-8b")
         self.assertEqual((resolved.repo, resolved.revision, resolved.source), ("Qwen/Qwen3-8B", "abc123", "hub"))
         self.assertFalse(dl.call_args.kwargs["local_files_only"])
+        self.assertIsNone(dl.call_args.kwargs["revision"])
+        with mock.patch.object(huggingface_hub, "snapshot_download", return_value=str(snap)) as dl:
+            resolve_model("gradiated/linden-1")  # pinned: the decision recipe's BF16 commit
+        self.assertEqual(dl.call_args.kwargs["revision"], "eba925a94f6308f486334be5669399bd620f8fce")
         with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=OSError("boom")):
             with self.assertRaisesRegex(ModelUnavailableError, "download from the Hugging Face Hub failed") as ctx:
                 resolve_model("qwen/qwen3-8b")

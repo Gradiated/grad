@@ -320,8 +320,13 @@ export const recipes = {
       ...set("maxSeqLen", options.maxSeqLen),
     });
   },
-  /** Decision model (default backbone gradiated/linden-1). */
-  decisionModel: (options: CommonRecipeOptions = {}): Recipe => new Recipe("decision", build("decisionModel", options, [])),
+  /**
+   * Decision model: one head per question on frozen gradiated/linden-1 (the only backbone; omit
+   * `model`). `maxSeqLen`: maximum tokens of one question's prompt (default 8192); longer records
+   * are skipped.
+   */
+  decisionModel: (options: CommonRecipeOptions & { maxSeqLen?: number } = {}): Recipe =>
+    new Recipe("decision", { ...build("decisionModel", options, ["maxSeqLen"]), ...set("maxSeqLen", options.maxSeqLen) }),
   /** Context cartridge: compress a document into trainable prefix KV tokens. */
   cartridge: (
     options: CommonRecipeOptions & { context: Context; numTokens?: number; teacher?: ModelRef; loss?: LossSpec; maxNewTokens?: number },

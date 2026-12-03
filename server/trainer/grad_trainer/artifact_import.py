@@ -22,6 +22,7 @@ credential sent, offline mode refuses, and the commit the revision resolves to i
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -36,7 +37,7 @@ import zlib
 from pathlib import Path
 from typing import IO, Any, Callable
 
-from . import artifact_formats
+from . import artifact_formats, linden_prompt
 from .bundles import (
     MAX_BUNDLE_MEMBERS,
     MAX_EXTRACT_BYTES,
@@ -436,6 +437,37 @@ def _check_base_fields(root: Path, file: str, base: ResolvedModel) -> dict[str, 
     return cfg
 
 
+def check_decision_v3(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[str, Any]:
+    """decision_bundle v3 (heads on frozen linden-1): the schema, the base and its pinned commit,
+    linden-1's prompt hash, and every head tensor's dtype and shape."""
+    file = artifact_formats.CONFIG_FILES["decision_bundle"]
+    cfg = _json(root, file)
+    try:
+        artifact_formats.check("decision_bundle", cfg, file)
+    except ValueError as exc:
+        raise InvalidArtifact(file, str(exc)) from exc
+    declared = str(cfg["base_model_repo"])
+    if declared.lower() not in {base.repo.lower(), base.model_id.lower()}:
+        raise InvalidArtifact(file, f"base_model_repo is {declared!r}, expected {base.repo!r} (the base {base.model_id})")
+    if base.revision and cfg["base_model_revision"] not in (None, base.revision):
+        raise InvalidArtifact(file, f"base_model_revision is {cfg['base_model_revision']!r}, but {base.model_id} is at {base.revision!r}")
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    _hidden_size(file, cfg["hidden_size"], text, base)
+    prompt = hashlib.sha256(Path(linden_prompt.__file__).read_bytes()).hexdigest()
+    if cfg["prompt_sha256"] != prompt:
+        raise InvalidArtifact(file, f"prompt_sha256 is {cfg['prompt_sha256']!r}; linden-1's prompt.py hashes to {prompt!r}")
+    safetensors(root, cfg["head_file"])  # offsets within the file
+    try:
+        artifact_formats.check_decision_heads(cfg, root / cfg["head_file"])
+    except ValueError as exc:
+        raise InvalidArtifact(cfg["head_file"], str(exc)) from exc
+    cfg.update(base_model=base.model_id, base_model_repo=base.repo)
+    (root / file).write_text(json.dumps(cfg, indent=2) + "\n")  # choice criteria keep their option order
+    # Gradiated Cloud's publish reads these from manifest.json, never the bundle.
+    keys = ("adapter", "questions", "base_model_repo", "base_model_revision", "serving_revision", "prompt_format", "prompt_sha256", "calibrated")
+    return {k: cfg[k] for k in keys}
+
+
 def check_format(fmt: str, root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[str, Any]:
     """Format-specific checks against the base; returns extra manifest fields."""
     if fmt == "peft_lora":
@@ -470,6 +502,8 @@ def check_format(fmt: str, root: Path, base: ResolvedModel, config: dict[str, An
         return {}
     # router_bundle, decision_bundle, reward_bundle: the backbone fields, the heads and the adapter.
     file = artifact_formats.CONFIG_FILES[fmt]
+    if fmt == "decision_bundle" and _json(root, file).get("format_version") == 3:
+        return check_decision_v3(root, base, config)
     cfg = _check_base_fields(root, file, base)
     _hidden_size(file, cfg.get("hidden_size"), config, base)
     head_file = str(cfg.get("head_file") or "")
