@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -98,19 +99,26 @@ def _score_range(raw: Any, name: str) -> tuple[int, int] | None:
     return int(raw[0]), int(raw[1])
 
 
-def _number_name(value: float | int) -> str:
+def number_name(value: float | int) -> str:
     """How a number reads as a level name, as JavaScript's String(): 3.0 -> "3"."""
     return str(int(value)) if float(value).is_integer() else repr(float(value))
 
 
-def _is_numeric_name(option: str) -> bool:
-    try:
-        return option.strip() != "" and math.isfinite(float(option))
-    except ValueError:
-        return False
+#: A level name that reads as a number: decimal digits, an optional sign, fraction and exponent,
+#: surrounded by optional whitespace. Stricter than both float() ("1_0") and JavaScript's Number()
+#: ("0x1"), so the server (records.ts NUMERIC_NAME) and the trainer agree.
+NUMERIC_NAME = re.compile(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*")
 
 
-def _score_number(question: dict[str, Any], answer: float | int, name: str) -> int:
+def is_numeric_name(option: str) -> bool:
+    """Whether a score level is named by a number: then numeric answers name levels, never indexes."""
+    return NUMERIC_NAME.fullmatch(option) is not None
+
+
+def score_number(question: dict[str, Any], answer: float | int, name: str) -> int:
+    """The level index a number answers for a score question (the rule ``records.ts``
+    ``validateScoreNumber`` applies too): a rating of ``score_range``; else the level of that name;
+    else, only when no level name is a number, the level at that index. Anything else raises."""
     options = question["options"]
     scale = question.get("score_range")
     if scale is not None:
@@ -119,9 +127,9 @@ def _score_number(question: dict[str, Any], answer: float | int, name: str) -> i
         raise RecipeDataError(
             f"Answer {answer!r} for score question '{name}' is not an integer in its score_range [{scale[0]}, {scale[1]}]."
         )
-    if math.isfinite(answer) and _number_name(answer) in options:
-        return options.index(_number_name(answer))
-    if any(_is_numeric_name(o) for o in options):
+    if math.isfinite(answer) and number_name(answer) in options:
+        return options.index(number_name(answer))
+    if any(is_numeric_name(o) for o in options):
         raise RecipeDataError(
             f"Answer {answer!r} for score question '{name}' names no level of {options}. Those levels are numbers, so a "
             "number is read as a level name, not an index; answer with a level, or set score_range."
@@ -146,9 +154,9 @@ def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | i
         raise RecipeDataError(f"Answer for noul question '{name}' must be in [0, 1], got {answer!r}.")
     options = question["options"]
     if kind == "score" and isinstance(answer, (int, float)) and not isinstance(answer, bool):
-        return _score_number(question, answer, name)
+        return score_number(question, answer, name)
     number = isinstance(answer, (int, float)) and not isinstance(answer, bool) and math.isfinite(answer)
-    text = _number_name(answer) if number else str(answer)
+    text = number_name(answer) if number else str(answer)
     if text in options:
         return options.index(text)
     raise RecipeDataError(f"Answer {answer!r} for question '{name}' is not one of {options}.")

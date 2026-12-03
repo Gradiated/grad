@@ -131,6 +131,15 @@ class DecisionTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, "read as a level name, not an index"):
             encode_answer(stars, 0, "q")
         self.assertEqual(encode_answer({"type": "score", "options": ["low", "mid", "high"]}, 2, "q"), 2)
+        # Numeric level names: decimal only, the same on the server (records.ts NUMERIC_NAME).
+        from grad_trainer.recipes.decision import is_numeric_name, number_name, score_number
+
+        for name, numeric in (("1", True), (" 2.5 ", True), ("-3e2", True), (".5", True), ("0x1", False), ("1_0", False), ("inf", False), ("nan", False), ("", False), ("one", False)):
+            self.assertEqual(is_numeric_name(name), numeric, name)
+        self.assertEqual((number_name(3.0), number_name(2.5)), ("3", "2.5"))
+        self.assertEqual(score_number(stars, 4, "q"), 3)
+        hex_levels = {"type": "score", "options": ["0x1", "0x2", "0x3"]}
+        self.assertEqual(encode_answer(hex_levels, 1, "q"), 1)  # not numeric names: an index
         # score_range: 1-10 ratings without criteria, or naming them.
         ten = parse_questions([{"questions": {"q": {"type": "score", "score_range": [1, 10]}}}])["q"]
         self.assertEqual((ten["options"][0], ten["options"][-1], ten["score_range"]), ("1", "10", [1, 10]))

@@ -373,7 +373,7 @@ export const routerObservations = (
     const [min = 0, max = 1] = options.scoreRange ?? [];
     throw invalid(
       "router_score_out_of_range",
-      `Router scores must be in [${min}, ${max}]${options.scoreRange ? " (recipe.score_range)" : "; pass recipe.score_range for another scale, such as [1, 5]"}; record '${r.id ?? "(no id)"}' has ${outOfRange[1]} for '${outOfRange[0]}'.`,
+      `Router scores must be in [${min}, ${max}]${options.scoreRange ? " (recipe.score_range; true/false scores are stored as 1 and 0, so don't combine them with it)" : "; pass recipe.score_range for another scale, such as [1, 5]"}; record '${r.id ?? "(no id)"}' has ${outOfRange[1]} for '${outOfRange[0]}'.`,
     );
   }
   if (observed.length === 0) {
@@ -408,7 +408,7 @@ export interface RecipeUsability {
 
 type DecisionQuestionType = "choice" | "noul" | "score";
 
-interface DecisionQuestionSpec {
+export interface DecisionQuestionSpec {
   type: DecisionQuestionType;
   options: string[];
   /** Score questions only: numeric answers are min..max, level `answer - min`. */
@@ -437,9 +437,15 @@ const parseScoreRange = (
   return [raw[0] as number, raw[1] as number];
 };
 
-/** A level name that reads as a number ("1", "2.5"): numeric answers then name levels, not indexes. */
-const isNumericName = (option: string): boolean =>
-  option.trim() !== "" && Number.isFinite(Number(option));
+/**
+ * A level name that reads as a number ("1", "2.5", "-3e2"): numeric answers then name levels,
+ * not indexes. Stricter than Number() ("0x1") and Python's float() ("1_0"), so the server and
+ * the trainer (recipes/decision.py NUMERIC_NAME) agree.
+ */
+const NUMERIC_NAME = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
+
+export const isNumericName = (option: string): boolean =>
+  NUMERIC_NAME.test(option);
 
 const parseDecisionQuestions = (
   records: readonly DatasetRecord[],
@@ -531,7 +537,7 @@ const parseDecisionQuestions = (
  * level name is a number, the level at that index. A number that is neither is
  * rejected rather than guessed.
  */
-const validateScoreNumber = (
+export const validateScoreNumber = (
   question: DecisionQuestionSpec,
   answer: number,
   name: string,

@@ -633,21 +633,35 @@ describe("recipe parameters", () => {
           [{ ...stars[0], scores: { ok: 6 } } as DatasetRecord],
         ),
       "router_score_out_of_range",
-      /\[1, 5\] \(recipe.score_range\)/,
+      /\[1, 5\] \(recipe.score_range;/,
     );
-    expectCode(
-      () =>
+    for (const range of [
+      [5, 1],
+      [1, 1],
+    ]) {
+      expect(() =>
         plan(
           {
             kind: "router",
             model: "test/tiny-qwen3",
             rubric: "ok",
-            score_range: [5, 1],
+            score_range: range,
           },
           stars,
         ),
-      "recipe_param_invalid",
-    );
+      ).toThrow(/score_range must be \[min, max\] with min < max/);
+    }
+    expect(() =>
+      plan(
+        {
+          kind: "router",
+          model: "test/tiny-qwen3",
+          rubric: "ok",
+          score_range: [1, 5],
+        },
+        [{ ...stars[0], scores: { ok: 0 } } as DatasetRecord],
+      ),
+    ).toThrow(/true\/false scores are stored as 1 and 0/);
     expectCode(
       () =>
         plan(

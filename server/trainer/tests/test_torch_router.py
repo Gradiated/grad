@@ -89,8 +89,11 @@ class RoutingMathTests(TorchCase):
         self.assertEqual(flags[0]["scores"], {"a/x": 1.0, "b/y": 0.0})
         stars, _, _ = collect_groups([{"prompt": "p", "scores": {"a/x": 1, "b/y": 4}}], None, None, scale=(1.0, 5.0))
         self.assertEqual(stars[0]["scores"], {"a/x": 0.0, "b/y": 0.75})
-        with self.assertRaisesRegex(RecipeDataError, r"\[1, 5\] \(score_range\)"):
+        with self.assertRaisesRegex(RecipeDataError, r"\[1, 5\] \(score_range"):
             collect_groups([{"prompt": "p", "scores": {"a/x": 0}}], None, None, scale=(1.0, 5.0))
+        # A boolean is not a rating on a score_range (the API would store True as 1, the scale's minimum).
+        with self.assertRaisesRegex(RecipeDataError, "booleans are not ratings"):
+            collect_groups([{"prompt": "p", "scores": {"a/x": True, "b/y": 3}}], None, None, scale=(1.0, 5.0))
 
         # Shared session_id within a prompt group is preserved; conflicting per-row session_ids yield None.
         shared_rows = [

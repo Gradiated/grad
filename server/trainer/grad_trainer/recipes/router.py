@@ -86,9 +86,12 @@ def score_range(params: dict[str, Any]) -> tuple[float, float] | None:
 
 
 def rescale_score(value: Any, scale: tuple[float, float] | None) -> float | None:
-    """A recorded score on [0, 1] (booleans as 1 / 0, rescaled from ``scale``), or None when it isn't one."""
+    """A recorded score on [0, 1] (booleans as 1 / 0, rescaled from ``scale``), or None when it isn't one.
+
+    With ``scale`` a boolean is not a rating on it: None (the API stores booleans as 1 and 0, which
+    a scale like 1-5 would misread)."""
     if isinstance(value, bool):
-        return float(value)
+        return None if scale is not None else float(value)
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     low, high = scale or (0.0, 1.0)
@@ -151,7 +154,11 @@ def collect_groups(
             score = rescale_score(v, scale)
             if score is None:
                 low, high = scale or (0, 1)
-                hint = " (score_range)" if scale else "; pass score_range=(min, max) for another scale, such as (1, 5)"
+                hint = (
+                    " (score_range; booleans are not ratings on it)"
+                    if scale
+                    else "; pass score_range=(min, max) for another scale, such as (1, 5)"
+                )
                 raise RecipeDataError(
                     f"Record '{record_id(rec, index)}': router scores must be numbers in [{low:g}, {high:g}]{hint}, "
                     f"got {v!r} for {m}."

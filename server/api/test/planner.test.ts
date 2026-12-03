@@ -445,6 +445,13 @@ describe("planRun", () => {
     expect(plan({ kind: "decision" }, scored(ten, "7")).usable_records).toBe(
       12,
     );
+    // Numeric level names are decimal only ("0x1" and "1_0" are names, so a number is an index).
+    expect(
+      plan(
+        { kind: "decision" },
+        scored({ type: "score", criteria: ["0x1", "0x2", "0x3"] }, 1),
+      ).usable_records,
+    ).toBe(12);
     for (const answer of [0, 11, 7.5]) {
       expectCode(
         () => plan({ kind: "decision" }, scored(ten, answer)),
