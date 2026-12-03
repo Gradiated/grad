@@ -195,6 +195,8 @@ pub enum Error {
     Config(String),
     /// Invalid argument passed to an SDK call.
     InvalidInput(String),
+    /// A router call failed (`Router::select` returns it only with `strict`).
+    Router(String),
     /// Local file-system failure.
     Io {
         path: PathBuf,
@@ -262,6 +264,7 @@ impl Error {
             Error::PaginationLimit { .. } => "pagination_limit".into(),
             Error::Config(_) => "config_error".into(),
             Error::InvalidInput(_) => "invalid_input".into(),
+            Error::Router(_) => "router_error".into(),
             Error::Io { .. } => "io_error".into(),
             _ => "error".into(),
         }
@@ -372,6 +375,7 @@ impl fmt::Display for Error {
                 what, expected, actual
             ),
             Error::UnsafeArchive(msg) => write!(f, "refusing to extract artifact bundle: {}", msg),
+            Error::Router(msg) => f.write_str(msg),
             Error::TrainerOp(op) => {
                 let (code, msg) = op.error.as_ref().map(|e| (e.code.as_str(), e.message.as_str())).unwrap_or(("op_failed", "the op failed"));
                 match op.seq {

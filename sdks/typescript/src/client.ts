@@ -40,6 +40,7 @@ import { KeysResource, MediaResource, ModelsResource, UsageResource } from "./re
 import { CheckpointsResource, RunsResource } from "./resources/runs.js";
 import { IntegrationsResource } from "./resources/integrations.js";
 import { SourcesResource } from "./resources/sources.js";
+import { Router, type RouterOptions } from "./routing.js";
 import { SamplingClient, TrainersResource, type OpenSamplerParams } from "./resources/trainers.js";
 
 export interface GradOptions {
@@ -546,6 +547,21 @@ export class Grad {
     this.sources = new SourcesResource(this.#core);
     this.usage = new UsageResource(this.#core);
     this.trainers = new TrainersResource(this.#core);
+  }
+
+  /**
+   * A router published on Gradiated Cloud (`org/name` or `org/name/version`). `fallback` is the model
+   * `select()` returns when the router cannot answer in `timeoutMs` (default 300) or fails. Makes no
+   * network call.
+   *
+   * ```ts
+   * const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5" });
+   * const pick = await router.select(messages);
+   * await openai.chat.completions.create({ model: pick.model, messages });
+   * ```
+   */
+  router(name: string, options: RouterOptions): Router {
+    return new Router(this.#core, name, options);
   }
 
   /** Identifies the authenticated workspace, auth kind, deployment mode, and capabilities (`GET /v1/whoami`). */

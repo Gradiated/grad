@@ -484,6 +484,9 @@ def check_format(fmt: str, root: Path, base: ResolvedModel, config: dict[str, An
         checked = check_lora(root, base, config)
         if (checked["rank"], checked["alpha"]) != (adapter.get("rank"), adapter.get("alpha")):
             raise InvalidArtifact(file, f"adapter rank/alpha {adapter.get('rank')}/{adapter.get('alpha')} don't match adapter_config.json ({checked['rank']}/{checked['alpha']})")
+    if fmt == "router_bundle":
+        # Trained routers record these in manifest.json too; serving reads them without opening the bundle.
+        return {"adapter": adapter, "candidates": cfg.get("candidates"), "fallback_model": cfg.get("fallback_model")}
     return {"adapter": adapter}
 
 

@@ -134,8 +134,10 @@ def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     is_tool_result = isinstance(content, list) and any(
         isinstance(b, dict) and b.get("type") == "tool_result" for b in content
     )
+    role = str(item.get("role", default_role))
     msg: dict[str, Any] = {
-        "role": "tool" if is_tool_result else str(item.get("role", default_role)),
+        # OpenAI's `developer` role is the system prompt of its newer models (as trainer-endpoint.ts maps it).
+        "role": "tool" if is_tool_result else ("system" if role == "developer" else role),
     }
     if _has_media_parts(content):
         msg["content"] = content
