@@ -150,8 +150,9 @@ mode, and writes:
 unique index keeps it to one across replicas). A fold that fails backs off before the next: 1
 minute, doubling, at most an hour. Its worker hands an attempt back when storage refuses a read
 plan's presigned URL (403), so the next attempt gets fresh URLs. A
-dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120), so a
-constantly syncing dataset rewrites its delta at most every two minutes, never per sync. The
+dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit
+within the interval of its last fold leaves the fold to maintenance, so a constantly syncing
+dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed. `datasets.push`
 releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
 (30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
@@ -190,7 +191,7 @@ stays above 15 minutes.
    payloads.
 2. The base files of the bucket in order. A row the delta replaces is skipped, and delta
    scores and `expected_output` are overlaid on the rest.
-3. The delta's record rows, with the base's earlier facts for ids the base had.
+3. The delta's record rows, as the delta has them (no base lookup; see Provisional reads).
 
 Pages use keyset cursors `(bucket, phase, file, row)`. `total` is the version's
 `record_count`. Reads go through `hyparquet` with `useOffsetIndex`, over S3 range reads in
@@ -202,8 +203,9 @@ the merged version into one local Parquet file (`MergedDataset.from_plan`) and r
 group at a time. Dataset jobs (PR 3) read through the same plan.
 
 **Worker read plan.** `GET /v1/trainer-jobs/{id}/dataset?attempt=` returns a `DatasetReadPlan`
-of presigned GETs: the base files per bucket and the delta files. The URLs are valid for 7
-days (S3's maximum), which outlives any lease renewal, so there is no refresh protocol.
+of presigned GETs: the base files per bucket and the delta files. The URLs ask for 7 days
+(S3's maximum), but a URL signed with temporary credentials (EKS Pod Identity) dies with them:
+a worker that gets a 403 hands the attempt back, and the next claim fetches a fresh plan.
 
 ## Filters, samples and exports
 

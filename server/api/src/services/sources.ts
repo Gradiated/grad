@@ -261,10 +261,17 @@ const sourceUnavailable = () =>
 
 export const createSourceService = (
   deps: AppDependencies,
-  collaborators: { integrations: IntegrationService },
+  collaborators: {
+    integrations: IntegrationService;
+    /** Queues the fold that makes a committed version readable. */
+    requestFold?: (dataset: {
+      id: string;
+      workspace_id: string;
+    }) => Promise<unknown>;
+  },
 ): SourceService => {
   const { store, clock, settings } = deps;
-  const { integrations } = collaborators;
+  const { integrations, requestFold } = collaborators;
 
   const lastSync = async (
     source: SourceRecord,
@@ -449,6 +456,7 @@ export const createSourceService = (
         pending_records: 0,
         last_version_at: clock.now().toISOString(),
       });
+      await requestFold?.(dataset);
     }
   };
 

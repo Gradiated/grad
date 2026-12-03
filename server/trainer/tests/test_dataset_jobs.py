@@ -53,6 +53,7 @@ class FoldTest(unittest.TestCase):
 
     def _fold(self, parts: list[dict[str, Any]], mode: str, bits: int) -> dict[str, Any]:
         spec = {
+            "base_rows": sum(int(f.get("rows") or 0) for f in self.base),
             "mode": mode,
             "input_bucket_bits": self.bits,
             "bucket_bits": bits,
@@ -137,9 +138,8 @@ class FoldTest(unittest.TestCase):
             out = self._fold([self._part(chunk)], "minor", 2)
             self.assertEqual(out["kind"], "delta")
             self.assertEqual(self._read(), provisional())
-            delta_only = _as_records(segments.merge_rows(rows(since)))
-            self.assertEqual(out["records"], base_records + len(delta_only))
             self.assertGreaterEqual(out["records"], len(exact()))
+            self.assertGreaterEqual(out["records"], len(provisional()))
         self.assertNotEqual(provisional(), exact(), "re-sent records differ until the major fold")
 
         # A major fold touching only some buckets keeps the others' files, and is exact again.
@@ -157,6 +157,16 @@ class FoldTest(unittest.TestCase):
         major()
         self.assertEqual(self._read(), exact())
         self.assertEqual(out["records"], len(exact()))
+
+    def test_a_minor_fold_counts_base_records_a_late_score_admits(self) -> None:
+        # 100 traces shown only once they have feedback: none visible in the base.
+        traces = [{"id": f"t{i}", "prompt": "p", "metadata": {"score_filter": {"has_feedback": True}}} for i in range(100)]
+        out = self._fold([self._part(traces)], "major", 0)
+        self.assertEqual(out["records"], 0)
+        feedback = [{"id": f"t{i}", "metadata": {"score_update": True}, "scores": {"user_feedback": 1.0}} for i in range(50)]
+        out = self._fold([self._part(feedback)], "minor", 0)
+        self.assertEqual(len(self._read()), 50)
+        self.assertGreaterEqual(out["records"], 50, "an upper bound, never under the readers' count")
 
     def test_a_minor_fold_never_downloads_the_base(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p"} for i in range(200)]
