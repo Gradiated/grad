@@ -27,12 +27,12 @@ FORMAT_VERSIONS: dict[str, int] = {
     "merged_safetensors": 2,
     "cartridge": 2,
     "encoder_safetensors": 2,
-    "router_bundle": 2,
+    "router_bundle": 3,
     "decision_bundle": 2,
     "reward_bundle": 2,
     "reference": 2,
 }
-READABLE_VERSIONS = (1, 2)
+READABLE_VERSIONS = (1, 2, 3)
 #: The file each format's ``<format>.schema.json`` validates (for a cartridge, the safetensors header).
 CONFIG_FILES: dict[str, str] = {
     "peft_lora": "adapter_config.json",

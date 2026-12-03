@@ -16,9 +16,9 @@ The router is one fixed configuration: frozen ``Qwen/Qwen3.5-2B`` (text decoder 
 pinned commit) cut after layer ``ROUTER_LAYER``, read at the prompt's last token (the raw residual
 stream after that layer, no final norm), and an MLP head giving a success logit per candidate:
 ``LayerNorm -> Linear(hidden_size, 256) -> GELU -> Dropout(0.15) -> Linear(256, C)``, trained with
-masked BCE on the observed scores. Head types live in ``ROUTER_HEADS`` (``ROUTER_HEAD`` is the
+masked BCE on the observed scores. Head kinds live in ``ROUTER_HEADS`` (``ROUTER_HEAD`` is the
 one trained): each builds its module, fits it on the cached states and is recorded in
-``router_config.json`` as ``head``, so another type needs no new bundle format. A spec naming
+``router_config.json`` as ``head``, so another kind needs no new bundle format. A spec naming
 another base model or adapter kind fails before anything loads (``test/*`` dev models stay
 allowed for local trials, cut at half their depth). Only the first ``ROUTER_LAYER`` layers load
 and run; on a GPU, the Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``),
@@ -39,6 +39,7 @@ savings, ECE).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -69,6 +70,22 @@ NEVER = math.inf
 #: router runtime pins the same backbone, commit and layer.
 ROUTER_BASE_MODEL = "qwen/qwen3.5-2b"
 ROUTER_ADAPTER_KIND = "frozen_head"
+#: The backbone commit Gradiated Cloud's router runtime serves the heads on (the same BF16 weights
+#: the trainer reads; ``serving_revision`` in the bundle, as decision_bundle v3 records its own).
+ROUTER_SERVING_REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+#: Conversations whose rendering fingerprints the run's prompt format (``render_sha256``): a
+#: server renders the same ones with the bundle's template and refuses a bundle whose hash
+#: isn't its own. SHA-256 of their rendered texts (generation header included), each followed
+#: by U+001E.
+RENDER_PROBE: tuple[tuple[dict[str, str], ...], ...] = (
+    ({"role": "user", "content": "Hello"},),
+    ({"role": "system", "content": "You are terse."}, {"role": "user", "content": "Summarize: the naïve café cat sat. ✓"}),
+    (
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello! How can I help?"},
+        {"role": "user", "content": "Write SQL for monthly revenue by plan."},
+    ),
+)
 #: Decoder layers the backbone runs: the head reads the residual stream after this layer.
 ROUTER_LAYER = 12
 #: Prompt tokens kept (the last ones) when a run doesn't set max_seq_len.
@@ -85,6 +102,7 @@ MLP_BATCH = 256
 MLP_MAX_EPOCHS = 100
 MLP_PATIENCE = 8
 MLP_FIXED_EPOCHS = 20
+MLP_LAYER_NORM_EPS = 1e-5
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
 SMALL_FOLD_WARNING_THRESHOLD = 30
 TRUNCATION_WARNING_THRESHOLD = 0.05
@@ -145,11 +163,11 @@ def masked_bce(logits: torch.Tensor, target: torch.Tensor, observed: torch.Tenso
 
 
 class RouterHead:
-    """A head type: the module that maps a pooled state to one logit per candidate, and its fit
+    """A head kind: the module that maps a pooled state to one logit per candidate, and its fit
     on the cached states. Its tensors go in ``router_head.safetensors`` under the module's
     parameter names; ``router_config.json`` records ``config()`` as ``head``."""
 
-    type = ""
+    kind = ""
 
     def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -165,25 +183,26 @@ class RouterHead:
         raise NotImplementedError
 
     def config(self) -> dict[str, Any]:
-        return {"type": self.type}
+        return {"kind": self.kind}
 
 
 class MLPModule(torch.nn.Module):
-    """LayerNorm -> Linear(hidden_size, hidden) -> GELU -> Dropout -> Linear(hidden, outputs).
+    """LayerNorm -> Linear(hidden_size, hidden) -> GELU (erf) -> Dropout -> Linear(hidden, outputs).
 
-    Parameters ``ln.*``, ``fc1.*``, ``fc2.*`` are the head file's tensors; the LayerNorm stands
-    in for standardizing the raw residual stream. Dropout is train-only."""
+    Parameters ``norm.*``, ``fc1.*``, ``fc2.*`` are the head file's tensors (decision_bundle v3's
+    naming, without the question prefix); the LayerNorm stands in for standardizing the raw
+    residual stream. Dropout is train-only."""
 
     def __init__(self, hidden_size: int, hidden: int, outputs: int, dropout: float) -> None:
         super().__init__()
-        self.ln = torch.nn.LayerNorm(hidden_size)
+        self.norm = torch.nn.LayerNorm(hidden_size, eps=MLP_LAYER_NORM_EPS)
         self.fc1 = torch.nn.Linear(hidden_size, hidden)
         self.act = torch.nn.GELU()
         self.drop = torch.nn.Dropout(dropout)
         self.fc2 = torch.nn.Linear(hidden, outputs)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.drop(self.act(self.fc1(self.ln(x)))))
+        return self.fc2(self.drop(self.act(self.fc1(self.norm(x)))))
 
 
 class MLPHead(RouterHead):
@@ -192,7 +211,7 @@ class MLPHead(RouterHead):
     kept; later epochs never replace them. Without a selection fold it trains MLP_FIXED_EPOCHS
     at MLP_DEFAULT_LR."""
 
-    type = "mlp"
+    kind = "mlp"
     hidden = 256
     dropout = 0.15
 
@@ -200,7 +219,7 @@ class MLPHead(RouterHead):
         return MLPModule(hidden_size, self.hidden, outputs, self.dropout)
 
     def config(self) -> dict[str, Any]:
-        return {"type": self.type, "hidden": self.hidden, "activation": "gelu", "norm": "layernorm"}
+        return {"kind": self.kind, "hidden": self.hidden, "activation": "gelu_erf", "layer_norm_eps": MLP_LAYER_NORM_EPS}
 
     def fit(self, module, train, select, seed):  # type: ignore[no-untyped-def]
         x, y, mask = train
@@ -246,7 +265,7 @@ class MLPHead(RouterHead):
 
 
 ROUTER_HEADS: dict[str, RouterHead] = {"mlp": MLPHead()}
-#: The head the recipe trains; another type is one entry in ROUTER_HEADS.
+#: The head the recipe trains; another kind is one entry in ROUTER_HEADS.
 ROUTER_HEAD = "mlp"
 
 
@@ -1230,8 +1249,23 @@ class RouterTask(PooledLMTask):
             "head_file": self.head_file,
         }
 
+    def render_sha256(self) -> str:
+        """SHA-256 of ``RENDER_PROBE`` rendered as this run renders prompts (see ``_encode``)."""
+        digest = hashlib.sha256()
+        for index, messages in enumerate(RENDER_PROBE):
+            rendered = self.render(list(messages), f"probe-{index}", add_generation_prompt=True, train_on="last")
+            digest.update(rendered.text.encode() + b"\x1e")
+        return digest.hexdigest()
+
     def backbone_manifest(self) -> dict[str, Any]:
-        return {**super().backbone_manifest(), "layer": self.layer, "head": self.head.config()}
+        serving = ROUTER_SERVING_REVISION if self.spec.model.strip().lower() == ROUTER_BASE_MODEL else None
+        return {
+            **super().backbone_manifest(),
+            "layer": self.layer,
+            "head": self.head.config(),
+            "serving_revision": serving,
+            "render_sha256": self.render_sha256(),
+        }
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         self.export_backbone(directory, params)

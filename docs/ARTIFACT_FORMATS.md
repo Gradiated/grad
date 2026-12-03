@@ -18,7 +18,7 @@ Every `grad` training run, trainer export, upload, or Hugging Face import produc
 ## Versioning
 
 - `schema: "grad.artifact/1"` versions the tar layout, `manifest.json`, and checksum rules.
-- `format_version` (currently `2`) versions each format's payload files and config. Readers accept `1` and `2` (version 2 adds required `provenance` to final manifests; version 1 manifests imply `source: "run"`) and must reject unknown versions.
+- `format_version` (currently `2`; `router_bundle` `3`) versions each format's payload files and config. Readers accept `1` and `2` (version 2 adds required `provenance` to final manifests; version 1 manifests imply `source: "run"`), `router_bundle` also `3` (an MLP head on a truncated frozen backbone), and must reject unknown versions.
 - Additive fields keep the same `format_version`; breaking changes to filenames, tensor names/shapes, or inference math increment it.
 
 ## Bundle envelope (`grad.artifact/1`)
@@ -38,7 +38,7 @@ When unpacking untrusted bundles in your own serving stack:
 | `kind` | `"final"` \| `"checkpoint"` | Exported release or intermediate checkpoint. |
 | `step` | integer | Checkpoints only: optimizer step. |
 | `format` | string | Format name from the table above. |
-| `format_version` | integer | Format version (`1` or `2`). |
+| `format_version` | integer | Format version (`1` or `2`; `router_bundle` also `3`). |
 | `recipe_kind` | string | `sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, or `reward`. |
 | `base_model` | string | `grad` catalog ID (e.g. `qwen/qwen3-8b`). |
 | `base_model_repo` | string | Hugging Face repo or local path (e.g. `Qwen/Qwen3-8B`). |
@@ -68,7 +68,7 @@ FORMAT_VERSIONS = {
     "merged_safetensors": (1, 2),
     "cartridge": (1, 2),
     "encoder_safetensors": (1, 2),
-    "router_bundle": (1, 2),
+    "router_bundle": (1, 2, 3),
     "decision_bundle": (1, 2),
     "reward_bundle": (1, 2),
 }
@@ -357,7 +357,8 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperatures[m])`, falling back to `temperature` on legacy bundles). When `policy == "utility"` (default whenever per-candidate `pricing` is present), routes to `argmax_m (p[m] - lambda * pricing[m])` over `route_order + [fallback_model]` (tie-break: cheaper cost, `fallback_model`, then `route_order`; `lambda: null` never offloads). When `policy == "threshold"` (or omitted in legacy bundles), selects the first model in `route_order` with `p >= threshold`, falling back to `fallback_model`.
 
-- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors`, F32 tensors applied to the raw pooled feature. With `head: {"type": "mlp", "hidden": H, "activation": "gelu", "norm": "layernorm"}` the head is `LayerNorm(hidden_size) -> Linear(hidden_size, H) -> GELU -> Linear(H, C)` with `ln.weight`/`ln.bias` `[hidden_size]`, `fc1.weight` `[H, hidden_size]`, `fc1.bias` `[H]`, `fc2.weight` `[C, H]`, `fc2.bias` `[C]` (LayerNorm eps 1e-5, exact GELU; training dropout isn't applied at inference). Bundles without `head` have a linear head: `weight` `[C, hidden_size]`, `bias` `[C]`. The router recipe trains only this head, on frozen `Qwen/Qwen3.5-2B` at a pinned `base_model_revision`, cut after `layer: 12` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. Its head is the MLP above (`hidden: 256`), trained with AdamW and early stopping on the selection fold. `head.type` names the head; another type would add its own tensors and fields under the same files and `format_version`, and a loader refuses a type it doesn't know. `layer` and `head` are in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
+- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors`, F32 tensors applied to the raw pooled feature. Version 3 (the router recipe's) has `head: {"kind": "mlp", "hidden": H, "activation": "gelu_erf", "layer_norm_eps": 1e-5}`: `LayerNorm(hidden_size, eps) -> Linear(hidden_size, H) -> GELU (erf) -> Linear(H, C)` with `norm.weight`/`norm.bias` `[hidden_size]`, `fc1.weight` `[H, hidden_size]`, `fc1.bias` `[H]`, `fc2.weight` `[C, H]`, `fc2.bias` `[C]` (decision_bundle v3's names without the question prefix; training dropout isn't applied at inference). Versions 1 and 2 have a linear head: `weight` `[C, hidden_size]`, `bias` `[C]`.
+- **Version 3 backbone and render:** `base_model_revision` is the commit the features were read with, and `serving_revision` the one Gradiated Cloud serves the heads on (the same BF16 weights; `null` only for `test/*` dev models). `render_sha256` fingerprints the prompt format: the SHA-256 of `RENDER_PROBE`'s conversations (`server/trainer/grad_trainer/recipes/router.py`) rendered with `template_revision` and `chat_template_kwargs`, each text followed by U+001E. A server renders the same probe and refuses a bundle whose hash isn't its own. The router recipe trains only this head, on frozen `Qwen/Qwen3.5-2B` at a pinned `base_model_revision`, cut after `layer: 12` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. Its head is the MLP above (`hidden: 256`), trained with AdamW and early stopping on the selection fold. `head.kind` names the head; another kind would add its own tensors and fields under the same files and `format_version`, and a loader refuses a kind it doesn't know. `layer` and `head` are in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
 - **Shared policy cases:** [`spec/fixtures/router_policy.json`](../spec/fixtures/router_policy.json) holds the routing cases `RouterPolicy` (Python and TypeScript), the router recipe and Gradiated Cloud's router runtime all pass. `RouterPolicy.decide(logits, allowed=...)` applies the policy over a subset of candidates: the pool is `route_order` restricted to the subset, and when `fallback_model` is not offered the fallback is the offered candidate with the highest probability (ties: lower price, then candidate order).
 - **Gradiated Cloud:** a published router is called with `client.router(name, fallback=...).select(messages)` in every SDK. The runtime applies this policy server-side.
@@ -374,11 +375,11 @@ def load_router_head(path, head):
     t = load_file(str(path))
     if head is None:
         return lambda h: t["weight"] @ h + t["bias"]
-    if head["type"] != "mlp" or head["activation"] != "gelu" or head["norm"] != "layernorm":
+    if head["kind"] != "mlp" or head["activation"] != "gelu_erf":
         raise ValueError(f"router head {head!r} is not supported by this loader")
 
     def mlp(h):
-        x = F.layer_norm(h, h.shape[-1:], t["ln.weight"], t["ln.bias"], eps=1e-5)
+        x = F.layer_norm(h, h.shape[-1:], t["norm.weight"], t["norm.bias"], eps=head["layer_norm_eps"])
         x = F.gelu(F.linear(x, t["fc1.weight"], t["fc1.bias"]))  # exact (erf) GELU; dropout is train-only
         return F.linear(x, t["fc2.weight"], t["fc2.bias"])
 

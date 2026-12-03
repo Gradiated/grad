@@ -200,7 +200,10 @@ class RecipeBundleTests(TorchCase):
         )
         dest = self.tmpdir() / "bundle"
         manifest = ns["open_bundle"](path, dest)
-        self.assertEqual((manifest["kind"], manifest["format"], manifest["format_version"]), ("final", out.artifact_format, 2))
+        self.assertEqual(
+            (manifest["kind"], manifest["format"], manifest["format_version"]),
+            ("final", out.artifact_format, formats.FORMAT_VERSIONS[out.artifact_format]),
+        )
         # The loader gets only the documented files.
         self.assertEqual(set(manifest["files"]), DOCUMENTED_FILES[out.artifact_format])
         documented = self.tmpdir() / "documented"

@@ -386,7 +386,7 @@ class RouterTrainingTests(TorchCase):
         head = load_file(str(out.artifact_dir / "router_head.safetensors"))
         self.assertEqual(
             {k: tuple(v.shape) for k, v in head.items()},
-            {"ln.weight": (32,), "ln.bias": (32,), "fc1.weight": (256, 32), "fc1.bias": (256,), "fc2.weight": (2, 256), "fc2.bias": (2,)},
+            {"norm.weight": (32,), "norm.bias": (32,), "fc1.weight": (256, 32), "fc1.bias": (256,), "fc2.weight": (2, 256), "fc2.bias": (2,)},
         )
         self.assertTrue(all(torch.isfinite(v).all() for v in head.values()))
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
@@ -400,7 +400,10 @@ class RouterTrainingTests(TorchCase):
         self.assertEqual(set(config["temperatures"]), {"cheap/m", "strong/m"})
         self.assertIn("argmax_m", config["rule"])
         self.assertEqual(config["adapter"], {"kind": "frozen_head"})
-        self.assertEqual(config["head"], {"type": "mlp", "hidden": 256, "activation": "gelu", "norm": "layernorm"})
+        self.assertEqual(config["head"], {"kind": "mlp", "hidden": 256, "activation": "gelu_erf", "layer_norm_eps": 1e-5})
+        self.assertEqual(config["format_version"], 3)
+        self.assertIsNone(config["serving_revision"])  # a test/* dev model
+        self.assertRegex(config["render_sha256"], "^[0-9a-f]{64}$")
         fit = report["head_fit"]
         self.assertIn(fit["head_lr"], (3e-4, 1e-3))
         self.assertLessEqual(fit["head_best_epoch"], fit["head_epochs_run"])
@@ -617,7 +620,12 @@ class TruncatedBackboneTests(TorchCase):
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual((config["layer"], config["pooling"], config["hidden_size"]), (2, "last_token", 64))
         self.assertEqual(config["adapter"], {"kind": "frozen_head"})
-        self.assertEqual(config["head"]["type"], "mlp")
+        self.assertEqual(config["head"]["kind"], "mlp")
+        # The render fingerprint depends on the template: Qwen3.5's differs from the Qwen3 dev model's.
+        qwen3 = run_recipe("router", {**CONFIG, "epochs": 1}, observations(20), self.tmpdir())
+        qwen3_config = json.loads((qwen3.artifact_dir / "router_config.json").read_text())
+        self.assertNotEqual(config["render_sha256"], qwen3_config["render_sha256"])
+        self.assertEqual(out.manifest["render_sha256"], config["render_sha256"])
         self.assertEqual((out.manifest["layer"], out.manifest["head"]), (2, config["head"]))
         self.assertEqual(config["max_seq_len"], 2048)  # ROUTER_MAX_SEQ_LEN capped at the tiny model's context
         self.assertEqual(config["template_revision"], "qwen3.5@1")
