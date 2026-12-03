@@ -301,6 +301,8 @@ class Encoder:
 
 `router_bundle`, `decision_bundle`, and `reward_bundle` share one backbone: the base causal LM (with optional LoRA when `adapter.kind == "lora"`), pooling the final hidden state of the prompt's last token (left-truncated to `max_seq_len`) into float32 linear heads.
 
+A config with `layer` (router bundles from the router recipe) runs only the text decoder's first `layer` layers and reads the last token's residual stream after them, without the final norm: Hugging Face's `hidden_states[layer]`, where `hidden_states[0]` is the embeddings. Only those layers' weights are loaded. Prompts are right-padded in a batch, and the feature is read at the last real token.
+
 ```python
 # loader: backbone
 import torch
@@ -309,10 +311,33 @@ from peft import PeftModel
 
 def load_backbone(bundle_dir, config, dtype):
     """The base model's tokenizer and transformer (LoRA applied when the bundle has one), without the LM head."""
+    if "layer" in config:
+        return load_text_prefix(config, dtype)
     tokenizer, model = load_base(config, dtype)
     if config["adapter"]["kind"] == "lora":
         model = PeftModel.from_pretrained(model, str(bundle_dir)).eval().get_base_model()
     return tokenizer, model.get_decoder()
+
+
+def load_text_prefix(config, dtype):
+    """The text decoder's first config["layer"] layers, with the final norm an identity (frozen heads only)."""
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    repo = config["base_model_repo"]
+    pin = {"revision": config["base_model_revision"]} if config["base_model_revision"] else {}
+    tokenizer = AutoTokenizer.from_pretrained(repo, **pin)
+    base = AutoConfig.from_pretrained(repo, **pin)
+    text = base.get_text_config()
+    text.num_hidden_layers = config["layer"]
+    if getattr(text, "layer_types", None):
+        text.layer_types = text.layer_types[: config["layer"]]
+    arch = (base.architectures or [""])[0]
+    cls = getattr(transformers, arch) if arch.endswith("ForConditionalGeneration") else AutoModelForCausalLM
+    model = cls.from_pretrained(repo, config=base, dtype=dtype, **pin)
+    decoder = model.model.language_model if cls is not AutoModelForCausalLM else model.model
+    decoder.norm = torch.nn.Identity()
+    return tokenizer, decoder.eval()
 
 
 def prompt_ids(tokenizer, config, messages):
@@ -323,7 +348,7 @@ def prompt_ids(tokenizer, config, messages):
 
 @torch.no_grad()
 def pooled_state(tokenizer, backbone, config, messages):
-    """The float32 feature the heads read: the last prompt token's final hidden state."""
+    """The float32 feature the heads read: the last prompt token's final hidden state (after `layer`, when set)."""
     ids = torch.tensor([prompt_ids(tokenizer, config, messages)], device=backbone.device)
     return backbone(input_ids=ids).last_hidden_state[0, -1].float().cpu()
 ```
@@ -332,7 +357,7 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperatures[m])`, falling back to `temperature` on legacy bundles). When `policy == "utility"` (default whenever per-candidate `pricing` is present), routes to `argmax_m (p[m] - lambda * pricing[m])` over `route_order + [fallback_model]` (tie-break: cheaper cost, `fallback_model`, then `route_order`; `lambda: null` never offloads). When `policy == "threshold"` (or omitted in legacy bundles), selects the first model in `route_order` with `p >= threshold`, falling back to `fallback_model`.
 
-- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`). The router recipe trains only this head, on frozen `qwen/qwen3-0.6b` (`adapter.kind == "frozen_head"`), so every router served on Cloud shares one stock base model. Router bundles trained before that (`adapter.kind == "lora"`) also carry LoRA files, and the loaders still read them.
+- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`, applied to the raw feature: the training set's standardization is folded in). The router recipe trains only this head, on frozen `Qwen/Qwen3.5-4B` at a pinned `base_model_revision`, cut after `layer: 16` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. `layer` is in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
 - **Shared policy cases:** [`spec/fixtures/router_policy.json`](../spec/fixtures/router_policy.json) holds the routing cases `RouterPolicy` (Python and TypeScript), the router recipe and Gradiated Cloud's router runtime all pass. `RouterPolicy.decide(logits, allowed=...)` applies the policy over a subset of candidates: the pool is `route_order` restricted to the subset, and when `fallback_model` is not offered the fallback is the offered candidate with the highest probability (ties: lower price, then candidate order).
 - **Gradiated Cloud:** a published router is called with `client.router(name, fallback=...).select(messages)` in every SDK. The runtime applies this policy server-side.

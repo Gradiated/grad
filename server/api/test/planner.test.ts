@@ -221,7 +221,7 @@ describe("planRun", () => {
         scores: { "qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9 },
       })),
     );
-    expect(router.resolved_config.model).toBe("qwen/qwen3-0.6b");
+    expect(router.resolved_config.model).toBe("qwen/qwen3.5-4b");
     expect(router.resolved_config.recipe_params.models).toEqual([
       "qwen/qwen3-32b",
       "qwen/qwen3-8b",
@@ -491,14 +491,19 @@ describe("planRun", () => {
         scores: { correct: j % 2 },
       })),
     ).flat();
-    const router = plan({ kind: "router", batch_size: 16 }, rows);
+    const router = plan(
+      { kind: "router", batch_size: 16, model: "test/tiny-qwen3" },
+      rows,
+    );
     const { train_records, eval_records, strategy } =
       router.resolved_config.split;
     expect(strategy).toBe("by_session");
     expect(train_records % 4).toBe(0); // whole groups land on one side
     expect(eval_records % 4).toBe(0);
     const groups = train_records / 4;
-    expect(router.estimated_steps).toBe(Math.ceil(groups / 16));
+    // Training is one step, the head fit (recipes/router.py fixed_steps).
+    expect(router.estimated_steps).toBe(1);
+    expect(router.warnings.join(" ")).not.toMatch(/steps/);
     // Prompt tokens only, once per group: header 3 + text + footer 2 + generation header 3.
     const perGroup = 3 + Math.ceil(prompt(0).length / 4) + 2 + 3;
     expect(router.estimated_tokens).toBeGreaterThanOrEqual(groups * perGroup);
@@ -515,21 +520,27 @@ describe("planRun", () => {
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
 
-    // The router trains one configuration: a head on frozen Qwen3-0.6B, encoding each
-    // training prompt once whatever the epochs.
-    expect(router.resolved_config.model).toBe("qwen/qwen3-0.6b");
-    expect(router.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    // The router trains one configuration: a head on frozen Qwen3.5-4B cut after layer 16,
+    // encoding each training prompt once whatever the epochs, reading its last 8192 tokens.
+    const defaults = plan({ kind: "router", batch_size: 16 }, rows);
+    expect(defaults.resolved_config.model).toBe("qwen/qwen3.5-4b");
+    expect(defaults.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    expect(defaults.resolved_config.recipe_params.max_seq_len).toBe(8192);
     const threeEpochs = plan(
       { kind: "router", batch_size: 16, epochs: 3 },
       rows,
     );
-    expect(threeEpochs.estimated_tokens).toBe(router.estimated_tokens);
-    expect(threeEpochs.estimated_steps).toBe(3 * router.estimated_steps);
-    for (const model of ["qwen/qwen3-4b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"]) {
+    expect(threeEpochs.estimated_tokens).toBe(defaults.estimated_tokens);
+    expect(threeEpochs.estimated_steps).toBe(1);
+    for (const model of [
+      "qwen/qwen3-0.6b",
+      "qwen/qwen3-4b",
+      "qwen/qwen3.5-9b",
+    ]) {
       expectCode(
         () => plan({ kind: "router", model }, rows),
         "recipe_not_supported_for_model",
-        /frozen qwen\/qwen3-0\.6b .*no other base model/,
+        /frozen qwen\/qwen3\.5-4b cut after layer 16.*no other base model/,
       );
     }
     expectCode(
@@ -545,6 +556,22 @@ describe("planRun", () => {
       plan({ kind: "router", adapter: { kind: "frozen_head" } }, rows)
         .resolved_config.adapter,
     ).toEqual({ kind: "frozen_head" });
+
+    // max_seq_len caps each prompt (left truncation in the trainer) and the token estimate.
+    const capped = plan({ kind: "router", max_seq_len: 16 }, rows);
+    expect(capped.resolved_config.recipe_params.max_seq_len).toBe(16);
+    expect(capped.estimated_tokens).toBeLessThanOrEqual(
+      16 * capped.resolved_config.split.train_records,
+    );
+    expect(capped.warnings.join(" ")).toMatch(/exceed 16 tokens/);
+    expectCode(
+      () =>
+        plan(
+          { kind: "router", max_seq_len: 32_768, model: "test/tiny-qwen3" },
+          rows,
+        ),
+      "max_seq_len_exceeds_context",
+    );
   });
 
   it("keeps multi-turn conversations intact under by_session for router splits", () => {
@@ -795,23 +822,23 @@ describe("planRun", () => {
         );
         continue;
       }
-      expect(model.recipes).toEqual([
-        "distill",
-        "dpo",
-        "grpo",
-        "reward",
-        "sft",
-      ]);
+      expect(model.recipes).toEqual(
+        model.id === "qwen/qwen3.5-4b"
+          ? ["distill", "dpo", "grpo", "reward", "router", "sft"]
+          : ["distill", "dpo", "grpo", "reward", "sft"],
+      );
       expect(model.adapters).toEqual(["lora"]);
       // An "80 GB" H100 reports 79.6 GB to the claim: asking for 80 would never be claimed.
       expect(model.min_gpu_memory_gb).toBeLessThan(79.6);
       const p = plan({ kind: "sft", model: model.id }, records);
       expect(p.resolved_config.template_revision).toBe(model.template_revision);
       expect(p.resolved_config.lr_source).toMatch(/calibrated/);
-      expectCode(
-        () => plan({ kind: "router", model: model.id }, records),
-        "recipe_not_supported_for_model",
-      );
+      if (model.id !== "qwen/qwen3.5-4b") {
+        expectCode(
+          () => plan({ kind: "router", model: model.id }, records),
+          "recipe_not_supported_for_model",
+        );
+      }
     }
     expect(
       bases.filter((m) => m.recipes.length === 0).map((m) => m.id),

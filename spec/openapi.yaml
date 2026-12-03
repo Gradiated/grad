@@ -2717,7 +2717,8 @@ components:
           type: integer
           minimum: 16
           maximum: 32768
-          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window)."
+          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe:
+            prompt tokens the router reads, keeping the last ones (default 8192)."
         rubric:
           anyOf:
             - type: string

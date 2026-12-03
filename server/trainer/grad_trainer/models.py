@@ -34,6 +34,8 @@ class CatalogModel:
     family: str  # "causal_lm" | "encoder"
     template_revision: str
     modalities: tuple[str, ...] = ("text",)
+    #: A Hub commit the download is pinned to (None: the repo's main branch).
+    revision: str | None = None
 
 
 BUILTIN_MODELS: dict[str, CatalogModel] = {
@@ -46,7 +48,10 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
     "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image")),
-    "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    # Pinned: the router recipe's backbone (recipes/router.py), which Gradiated Cloud serves at this commit.
+    "qwen/qwen3.5-4b": CatalogModel(
+        "Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image"), "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+    ),
     "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
     "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1", ("text", "image")),
@@ -259,6 +264,12 @@ def _hub_transient(exc: BaseException) -> bool:
     return True
 
 
+def _pinned_revision(model_id: str, repo: str) -> str | None:
+    """The catalog's pinned commit, when ``repo`` is the catalog's repo (not a GRAD_MODEL_PATHS override)."""
+    catalog = BUILTIN_MODELS.get(model_id)
+    return catalog.revision if catalog and catalog.repo == repo else None
+
+
 def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     offline = is_offline()
     try:
@@ -269,6 +280,7 @@ def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     try:
         path = snapshot_download(
             repo,
+            revision=_pinned_revision(model_id, repo),
             local_files_only=offline,
             allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"],
         )
@@ -325,7 +337,9 @@ def _hub_config(model_id: str, repo: str) -> Path:
     except ImportError as exc:
         raise _unavailable(model_id, repo, "huggingface_hub is not installed") from exc
     try:
-        return Path(hf_hub_download(repo, "config.json", local_files_only=offline)).parent
+        return Path(
+            hf_hub_download(repo, "config.json", revision=_pinned_revision(model_id, repo), local_files_only=offline)
+        ).parent
     except Exception as exc:
         how = (
             "offline mode is on and its config.json is not in the local Hugging Face cache"

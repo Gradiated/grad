@@ -319,8 +319,8 @@ func (r DPORecipe) RecipeSpec() (RecipeSpec, error) {
 	return s, err
 }
 
-// RouterRecipe trains a router that picks the cheapest model meeting the quality bar: a linear
-// head on frozen qwen/qwen3-0.6b, the only backbone the server accepts for routers.
+// RouterRecipe trains a router that picks the cheapest model meeting the quality bar: frozen
+// qwen/qwen3.5-4b cut after layer 16 with a linear head, the only backbone the server accepts.
 type RouterRecipe struct {
 	Common
 	// Models are the candidate models (default: those found in the records).
@@ -334,6 +334,8 @@ type RouterRecipe struct {
 	Pricing map[string]float64
 	// Fallback gets every request the router does not offload (default: the best candidate).
 	Fallback string
+	// MaxSeqLen is the prompt tokens the router reads, keeping the last ones (0: the server's 8192).
+	MaxSeqLen int
 }
 
 // RecipeSpec implements Recipe.
@@ -346,6 +348,7 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 	s.MaxQualityDrop = optFloat(r.MaxQualityDrop)
 	s.Pricing = r.Pricing
 	s.Fallback = optString(r.Fallback)
+	s.MaxSeqLen = optInt(r.MaxSeqLen)
 	switch rubric := r.Rubric.(type) {
 	case nil:
 	case string:

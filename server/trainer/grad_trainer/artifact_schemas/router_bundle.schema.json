@@ -158,6 +158,11 @@
     "pooling": {
       "const": "last_token"
     },
+    "layer": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Decoder layers the backbone runs: the head reads the last token's residual stream after this layer (no final norm). Absent: the whole model, final norm included."
+    },
     "hidden_size": {
       "type": "integer",
       "minimum": 1

@@ -125,7 +125,7 @@
     "reduction": "per_example",
     "select": "best",
     "checkpoint_every_steps": 1,
-    "eval_every_steps": 5,
+    "eval_every_steps": 1,
     "optimizer": {
       "kind": "adamw",
       "betas": [
@@ -152,6 +152,7 @@
       },
       "fallback": "strong/m",
       "max_quality_drop": 0.05,
+      "max_seq_len": 2048,
       "rubric": "ok",
       "models": [
         "cheap/m",

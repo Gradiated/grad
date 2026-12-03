@@ -32,7 +32,6 @@ const QWEN_LRS = {
     rl: 5e-5,
     grpo: 5e-5,
     dpo: 3e-5,
-    router: 5e-4,
     decision: 5e-4,
     distill: 3e-4,
     reward: 1.5e-4,
@@ -120,13 +119,14 @@ const base = (
   lrs: Partial<Record<RecipeKind | "rl", number>>,
   charsPerToken: number,
   modalities: Modality[],
+  defaultFor: RecipeKind[] = [],
 ): CatalogEntry => ({
   id,
   hf_repo: hfRepo,
   family: "llm",
   modalities,
   adapters: ["lora"],
-  default_for: [],
+  default_for: defaultFor,
   price_per_million_tokens_usd: price,
   max_context_tokens: maxContextTokens,
   template_revision: template,
@@ -163,7 +163,7 @@ const encoder = (
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
-  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.15, 8, ["lora"], ["router"]),
+  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.15, 8, ["lora"], []),
   qwen("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", 0.22, 12, ["lora"], []),
   qwen(
     "qwen/qwen3-4b",
@@ -187,7 +187,8 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   ...[
     base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
     base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    // The router recipe's only backbone (frozen, cut after layer 16, head fitted in closed form: its LR is unused).
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4, router: 5e-4 }, 4.5, ["text", "image"], ["router"]),
     base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
     base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
     base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),

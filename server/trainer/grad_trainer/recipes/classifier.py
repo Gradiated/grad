@@ -24,20 +24,26 @@ from ..multimodal import MediaItem, build_mm_inputs, load_processor
 class PooledLMTask(TorchTask):
     head_file = "head.safetensors"
     default_adapter_kind = "lora"
+    #: Prompts are text only: no multimodal processor is loaded.
+    text_only = False
 
     def __init__(self, spec: TrainSpec, workdir: Path) -> None:
         super().__init__(spec, workdir)
         self.resolved = self.resolve(spec.model, "causal_lm")
         self._template = self.template_revision(self.resolved)
         self.tokenizer = tc.load_tokenizer(self.resolved)
-        self.processor = load_processor(self.resolved, tokenizer=self.tokenizer)
-        self.base = self.load_lm(self.resolved)
+        self.processor = None if self.text_only else load_processor(self.resolved, tokenizer=self.tokenizer)
+        self.base = self.load_base(self.resolved)
         self.max_len = tc.model_max_len(self.base, spec)
         self.hidden_size = int(self.base.config.get_text_config().hidden_size)
         self.pad_id = int(self.tokenizer.pad_token_id)
         self.adapter_kind = spec.adapter.get("kind", self.default_adapter_kind)
         if self.adapter_kind not in ("lora", "frozen_head"):
             raise RecipeConfigError(f"Adapter kind '{self.adapter_kind}' is not supported for {self.kind}.")
+
+    def load_base(self, resolved: Any) -> Any:
+        """The backbone: the whole causal LM (its language model is pooled)."""
+        return self.load_lm(resolved)
 
     def build_backbone(self, heads: torch.nn.Module) -> None:
         torch.manual_seed(self.spec.seed)

@@ -106,9 +106,15 @@ class RecipeTests(unittest.TestCase):
     def test_router(self) -> None:
         self.assertEqual(RouterRecipe().to_spec(), {"kind": "router"})
         artifact = grad.Artifact.from_api({"id": "x@1", "name": "x", "version": "1"})
-        spec = RouterRecipe(model="qwen/qwen3-0.6b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05).to_spec()
-        self.assertEqual(spec, {"kind": "router", "model": "qwen/qwen3-0.6b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05})
+        spec = RouterRecipe(model="qwen/qwen3.5-4b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05, max_seq_len=4096).to_spec()
+        self.assertEqual(
+            spec,
+            {"kind": "router", "model": "qwen/qwen3.5-4b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05, "max_seq_len": 4096},
+        )
         self.assert_contract(spec)
+        for bad in (8, 40000, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "max_seq_len"):
+                RouterRecipe(max_seq_len=bad)  # type: ignore[arg-type]
         labelled = RouterRecipe(rubric="resolved", pricing={"cheap/m": 0.001, "strong/m": 1}, fallback="strong/m").to_spec()
         self.assertEqual(labelled, {"kind": "router", "rubric": "resolved", "pricing": {"cheap/m": 0.001, "strong/m": 1.0}, "fallback": "strong/m"})
         self.assert_contract(labelled)

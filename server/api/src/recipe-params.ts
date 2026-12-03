@@ -26,7 +26,7 @@ const RECIPE_FIELDS = {
   matryoshka_dims: ["embedding"],
   query_prefix: ["embedding"],
   doc_prefix: ["embedding"],
-  max_seq_len: ["embedding"],
+  max_seq_len: ["embedding", "router"],
   validator: ["grpo"],
   validator_pattern: ["grpo"],
   system_prompt: ["grpo"],
@@ -65,6 +65,12 @@ export const normalizeGrpoValidator = (
 
   return validator;
 };
+
+/**
+ * Prompt tokens a router reads when recipe.max_seq_len is unset (its last ones:
+ * recipes/router.py ROUTER_MAX_SEQ_LEN).
+ */
+export const ROUTER_MAX_SEQ_LEN = 8192;
 
 const DEFAULT_OPTIMIZER: OptimizerSpec = {
   kind: "adamw",
@@ -284,13 +290,28 @@ export const resolveRecipeParams = (
       }
       if (recipe.rubric !== undefined) params.rubric = recipe.rubric;
       break;
-    case "router":
+    case "router": {
       copy(ROUTER_KEYS);
+      if (
+        recipe.max_seq_len !== undefined &&
+        options.maxContextTokens !== undefined &&
+        recipe.max_seq_len > options.maxContextTokens
+      ) {
+        throw invalid(
+          "max_seq_len_exceeds_context",
+          `recipe.max_seq_len (${recipe.max_seq_len}) exceeds model '${options.modelId ?? "router"}' max context (${options.maxContextTokens} tokens).`,
+        );
+      }
+      params.max_seq_len = Math.min(
+        recipe.max_seq_len ?? ROUTER_MAX_SEQ_LEN,
+        options.maxContextTokens ?? Number.POSITIVE_INFINITY,
+      );
       if (recipe.rubric !== undefined) {
         params.rubric =
           typeof recipe.rubric === "string" ? recipe.rubric : LABEL_SCORE;
       }
       break;
+    }
     case "grpo": {
       const validator = normalizeGrpoValidator(recipe.validator);
       if (validator === "regex") {

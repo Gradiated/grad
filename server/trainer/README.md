@@ -11,7 +11,7 @@ validated by `grad_trainer/artifact_formats.py` against the JSON Schemas in
 | ----------- | --------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `sft`       | LoRA on a causal LM, assistant-only thinking-aware loss, packed | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
 | `dpo`       | LoRA, sigmoid DPO against the base with the adapter disabled    | PEFT adapter (`peft_lora`)                                                  |
-| `router`    | Per-candidate success head on frozen `qwen/qwen3-0.6b` (fixed) | `router_head.safetensors` + `router_config.json` (`router_bundle`)         |
+| `router`    | Per-candidate success head on frozen `qwen/qwen3.5-4b`, layer 16 (fixed) | `router_head.safetensors` + `router_config.json` (`router_bundle`) |
 | `decision`  | LoRA (or frozen) backbone + one head per question               | adapter + `decision_head.safetensors` + `decision_config.json`              |
 | `cartridge` | Input embeddings distilled from the model reading the context   | `cartridge.safetensors`, `gradiated.cartridge/1` (`cartridge`)              |
 | `embedding` | Full encoder fine-tune with in-batch-negative InfoNCE           | transformers + sentence-transformers directory (`encoder_safetensors`)      |

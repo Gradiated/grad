@@ -353,14 +353,16 @@ const routerGroups = (
 };
 
 /**
- * The one backbone the router recipe trains: a linear head on frozen Qwen3-0.6B
- * (recipes/router.py ROUTER_BASE_MODEL / ROUTER_ADAPTER_KIND). Dev models
- * (`test/*`) stay allowed for local trials.
+ * The one backbone the router recipe trains: frozen Qwen3.5-4B cut after layer
+ * ROUTER_LAYER, read at the last prompt token, with a linear head
+ * (recipes/router.py ROUTER_BASE_MODEL / ROUTER_LAYER / ROUTER_ADAPTER_KIND).
+ * Dev models (`test/*`) stay allowed for local trials.
  */
-export const ROUTER_BASE_MODEL = "qwen/qwen3-0.6b";
+export const ROUTER_BASE_MODEL = "qwen/qwen3.5-4b";
+export const ROUTER_LAYER = 16;
 export const ROUTER_ADAPTER_KIND = "frozen_head";
 
-const routerBackbone = `a linear head on frozen ${ROUTER_BASE_MODEL} (adapter '${ROUTER_ADAPTER_KIND}')`;
+const routerBackbone = `frozen ${ROUTER_BASE_MODEL} cut after layer ${ROUTER_LAYER}, with a linear head (adapter '${ROUTER_ADAPTER_KIND}')`;
 
 const assertRouterModel = (model: TrainableModel): void => {
   if (model.id === ROUTER_BASE_MODEL || model.id.startsWith("test/")) return;
@@ -911,9 +913,10 @@ export const planRun = (
   };
 
   const maxSeqLen =
-    recipe.kind === "embedding" && recipe.max_seq_len !== undefined
+    (recipe.kind === "embedding" || recipe.kind === "router") &&
+    typeof resolvedParams.params.max_seq_len === "number"
       ? Math.min(
-          recipe.max_seq_len,
+          resolvedParams.params.max_seq_len,
           model.max_context_tokens,
           TRAINER_MAX_SEQ_LEN,
         )
@@ -982,12 +985,18 @@ export const planRun = (
       ? effectiveEmbeddingTrainItems(trainItems, batchSize)
       : trainItems;
   const stepsPerEpoch = Math.max(1, Math.ceil(effectiveTrainItems / batchSize));
-  const rawSteps = stepsPerEpoch * recipe.epochs;
+  // A router's training is one step, the head fit (recipes/router.py fixed_steps),
+  // whatever the epochs and batch size.
+  const rawSteps = recipe.kind === "router" ? 1 : stepsPerEpoch * recipe.epochs;
   const estimatedSteps =
     recipe.kind === "grpo" && recipe.max_steps !== undefined
       ? Math.min(rawSteps, recipe.max_steps)
       : rawSteps;
-  if (estimatedSteps < 100 && recipe.max_steps === undefined) {
+  if (
+    estimatedSteps < 100 &&
+    recipe.max_steps === undefined &&
+    recipe.kind !== "router"
+  ) {
     warnings.push(
       fewStepsWarning({
         kind: recipe.kind,
@@ -1013,7 +1022,7 @@ export const planRun = (
   const effectiveEpochs =
     effectiveTrainItems > 0 ? processedItems / effectiveTrainItems : 0;
   // A router's frozen backbone encodes each training prompt once (recipes/router.py
-  // prepare); its head trains on the cached states for every epoch.
+  // prepare); its head is fitted on the cached states.
   const estimatedTokens = distill
     ? distill.estimatedTokens
     : recipe.kind === "router"

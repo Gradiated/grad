@@ -119,13 +119,14 @@
         "weight_decay": 0.0,
         "grad_clip": 1.0
       },
-      "eval_every": 5,
+      "eval_every": 1,
       "rubric": "ok",
       "pricing": {
         "cheap/m": 0.001,
         "strong/m": 0.01
       },
-      "fallback": "strong/m"
+      "fallback": "strong/m",
+      "max_seq_len": 2048
     },
     "split": {
       "strategy": "by_session",

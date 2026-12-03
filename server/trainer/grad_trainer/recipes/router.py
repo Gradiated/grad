@@ -12,27 +12,30 @@ Records without scores are an error: the trainer never invents labels. Replaying
 against other models or judging them needs the inference service, which the trainer
 doesn't have.
 
-The router is one fixed configuration: a linear head on frozen ``qwen/qwen3-0.6b`` (adapter
-``frozen_head``) giving one success logit per candidate, trained with masked BCE on the
-observed scores. A spec naming another base model or adapter kind fails before anything
-loads (``test/*`` dev models stay allowed for local trials). The choice was measured on
-public tau2/SWE traces and RouterBench: a LoRA (all linear layers, LR sweep, early stopping,
-also started from the fitted head) recovered no more of the oracle's routing gain, and a frozen
-Qwen3-Embedding-0.6B gained on traces but lost on RouterBench at every data size. Head-only
-bundles serve on one shared stock base model.
+The router is one fixed configuration: frozen ``Qwen/Qwen3.5-4B`` (text decoder only, at a
+pinned commit) cut after layer ``ROUTER_LAYER``, read at the prompt's last token (the raw residual
+stream after that layer, no final norm), and one linear head giving a success logit per
+candidate, trained with masked BCE on the observed scores. A spec naming another base model or
+adapter kind fails before anything loads (``test/*`` dev models stay allowed for local trials,
+cut at half their depth). Only the first ``ROUTER_LAYER`` layers load and run; on a GPU, the
+Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``), and a run without
+them says so in its warnings. Head-only bundles serve on one shared, truncated stock backbone.
 
 Because the backbone is frozen, each prompt is encoded once (``prepare``, metered as training
-tokens) and the head trains on the cached last-token states: a ridge-regularized logistic fit
-on standardized states, the L2 strength chosen on the selection fold, then the run's optimizer
-steps from there. The held-out split is divided into two folds by group: the *selection* fold
-picks the L2 strength and the best checkpoint, fits a temperature and picks the routing
-threshold; the *report* fold, never used for any choice, gives ``pareto_summary`` (quality
-drop with a 95% bootstrap CI, offload rate, cost savings, ECE).
+tokens; prompts longer than ``max_seq_len``, default ``ROUTER_MAX_SEQ_LEN``, keep their last
+tokens). Training is then one step: an exact full-batch L-BFGS solve of the ridge-regularized
+logistic fit on states standardized with the training mean and std, the L2 strength chosen on
+the selection fold. No optimizer steps follow it: gradient steps after the fit made held-out
+loss worse. The held-out split is divided into two folds by group: the *selection* fold picks
+the L2 strength, fits a temperature per candidate and picks the routing threshold (or lambda);
+the *report* fold, never used for any choice, gives ``pareto_summary`` (quality drop with a 95%
+bootstrap CI, offload rate, cost savings, ECE).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Sequence
@@ -40,21 +43,33 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
+from ..backends import torch_common as tc
 from ..backends.torch_common import chunk_by_tokens
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..artifact_formats import FORMAT_VERSIONS
 from ..metrics import binary_nll, bootstrap_ci, expected_calibration_error, fit_temperature, sigmoid
 from ..splits import two_folds
+from ..telemetry import setup_step
 from ..trainer import EvalResult
 from .base import RecipeRunner
 from .classifier import PooledLMTask
 from .data import prepare_router_records, prompt_key, prompt_messages, record_id
 
+log = logging.getLogger(__name__)
+
 NEVER = math.inf
-#: The one configuration the router recipe trains (see the module docstring).
-ROUTER_BASE_MODEL = "qwen/qwen3-0.6b"
+#: The one configuration the router recipe trains (see the module docstring). Gradiated Cloud's
+#: router runtime pins the same backbone, commit and layer.
+ROUTER_BASE_MODEL = "qwen/qwen3.5-4b"
 ROUTER_ADAPTER_KIND = "frozen_head"
+#: Decoder layers the backbone runs: the head reads the residual stream after this layer.
+ROUTER_LAYER = 16
+#: Prompt tokens kept (the last ones) when a run doesn't set max_seq_len.
+ROUTER_MAX_SEQ_LEN = 8192
+#: Encoding batches during prepare: padded tokens and rows per forward pass.
+ENCODE_BATCH_TOKENS = 65536
+ENCODE_BATCH_ROWS = 64
 #: L2 strengths tried for the head fit on standardized states, and the one used without a selection fold.
 HEAD_L2_GRID = (1e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0)
 HEAD_L2_DEFAULT = 1.0
@@ -75,20 +90,38 @@ def _rubric(params: dict[str, Any]) -> str | None:
     )
 
 
+ROUTER_BACKBONE = f"frozen {ROUTER_BASE_MODEL} cut after layer {ROUTER_LAYER}, with a linear head (adapter '{ROUTER_ADAPTER_KIND}')"
+
+
 def check_router_spec(spec: TrainSpec) -> None:
     """Fail before loading anything when a spec asks for a backbone the router doesn't train."""
     model = spec.model.strip().lower()
     if model != ROUTER_BASE_MODEL and not model.startswith("test/"):
         raise RecipeConfigError(
-            f"The router recipe trains a linear head on frozen {ROUTER_BASE_MODEL} (adapter "
-            f"'{ROUTER_ADAPTER_KIND}') and no other base model; got model '{spec.model}'. Omit model."
+            f"The router recipe trains {ROUTER_BACKBONE} and no other base model; got model '{spec.model}'. Omit model."
         )
     kind = spec.adapter.get("kind", ROUTER_ADAPTER_KIND)
     if kind != ROUTER_ADAPTER_KIND:
         raise RecipeConfigError(
-            f"The router recipe trains a linear head on frozen {ROUTER_BASE_MODEL} (adapter "
-            f"'{ROUTER_ADAPTER_KIND}'); adapter kind '{kind}' is not supported. Omit adapter."
+            f"The router recipe trains {ROUTER_BACKBONE}; adapter kind '{kind}' is not supported. Omit adapter."
         )
+
+
+def router_layer(model_id: str, total_layers: int) -> int:
+    """Layers the router runs: ``ROUTER_LAYER`` on its backbone; half the depth of a test model."""
+    if model_id.strip().lower().startswith("test/"):
+        return max(1, total_layers // 2)
+    return ROUTER_LAYER
+
+
+def encode_batches(lengths: Sequence[int]) -> list[list[int]]:
+    """Indices in length order, batched to at most ENCODE_BATCH_TOKENS padded tokens and
+    ENCODE_BATCH_ROWS rows, so prompts of similar length share a forward pass."""
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    batches: list[list[int]] = []
+    for chunk in chunk_by_tokens(order, lengths, ENCODE_BATCH_TOKENS):
+        batches.extend(chunk[i : i + ENCODE_BATCH_ROWS] for i in range(0, len(chunk), ENCODE_BATCH_ROWS))
+    return batches
 
 
 def fit_linear_head(
@@ -697,6 +730,9 @@ class RouterTask(PooledLMTask):
     metric_mode = "min"
     head_file = "router_head.safetensors"
     default_adapter_kind = ROUTER_ADAPTER_KIND
+    text_only = True
+    #: Training is the head fit alone (``train_step``): no optimizer steps follow it.
+    fixed_steps = 1
 
     def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
         params = spec.params
@@ -716,6 +752,8 @@ class RouterTask(PooledLMTask):
                 "Replaying prompts against other models is not available in the trainer."
             )
         super().__init__(spec, workdir)
+        requested = params.get("max_seq_len") or spec.max_seq_len or ROUTER_MAX_SEQ_LEN
+        self.max_len = tc.text_max_len(self.base.config, int(requested))
         self.candidates = candidates
         self.unscored = unscored_train + unscored_eval
         if self.unscored:
@@ -734,10 +772,13 @@ class RouterTask(PooledLMTask):
         ]
         select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
-        self.build_backbone(torch.nn.Linear(self.hidden_size, len(candidates)))
-        # A frozen backbone's states never change: encode each prompt once (prepare) and train
-        # the head on the cache. The head is fitted there unless a checkpoint restored it.
-        self.cached = self.adapter_kind == "frozen_head"
+        torch.manual_seed(spec.seed)
+        self.lora = None
+        self.model = self.base
+        self.heads = torch.nn.Linear(self.hidden_size, len(candidates)).to(self.device)
+        self.init_optimizer(torch.nn.ModuleDict({"heads": self.heads}))
+        # A frozen backbone's states never change: encode each prompt once (prepare) and fit
+        # the head on the cache (train_step), unless a checkpoint restored it.
         self.restored = False
         self.head_l2: float | None = None
         self.calibration: dict[str, Any] = {
@@ -787,50 +828,80 @@ class RouterTask(PooledLMTask):
         ids = raw_ids[-self.max_len :].copy() if raw_len > self.max_len else raw_ids
         target = torch.tensor([group["scores"].get(m, 0.0) for m in self.candidates])
         observed = torch.tensor([m in group["scores"] for m in self.candidates])
-        return {"ids": ids, "target": target, "observed": observed, "scores": group["scores"]}
+        return {"ids": ids, "tokens": len(ids), "target": target, "observed": observed, "scores": group["scores"]}
+
+    def load_base(self, resolved: Any) -> Any:
+        """The text decoder's first ``layer`` layers (see ``tc.load_text_prefix``)."""
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
+        self.layer = router_layer(resolved.model_id, int(config.get_text_config().num_hidden_layers))
+        if tc.linear_attention_kernels_missing(config, self.device):
+            message = (
+                "flash-linear-attention (fla-core) is not installed: the backbone's Gated DeltaNet layers run "
+                "transformers' PyTorch reference path, which is correct but several times slower. The GPU "
+                "trainer image includes it (requirements-gpu.txt)."
+            )
+            log.warning(message)
+            self.warnings.append(message)
+        with setup_step("model_load"):
+            return tc.load_text_prefix(resolved, self.device, self.layer)
 
     def num_train_items(self) -> int:
         return len(self.train)
 
     def item_tokens(self, index: int) -> int:
-        return 0 if self.cached else len(self.train[index]["ids"])
+        return 0
 
     def planned_prep_tokens(self) -> int:
-        return sum(len(it["ids"]) for it in self.train) if self.cached else 0
+        return sum(it["tokens"] for it in self.train)
+
+    def pooled(self, sequences: list[Any], *, grad: bool = False, media: Any = None) -> torch.Tensor:
+        """Last-token states after layer ``layer`` of right-padded prompts, float32."""
+        ids, mask = tc.padded_batch(sequences, self.pad_id, self.device)
+        with torch.no_grad():
+            hidden = self.base(input_ids=ids, attention_mask=mask).last_hidden_state
+        return tc.last_token_pool(hidden, mask).float()
 
     def prepare(self) -> int:
-        """Frozen backbone: cache every prompt's pooled state, then fit the head (not on resume).
+        """Encode every prompt's state once, in length-sorted batches; the token ids are then dropped.
 
         Only training prompts are metered, like held-out evals elsewhere.
         """
-        if not self.cached:
-            return 0
-        for items in (self.train, self.select_fold, self.report_fold):
-            for start in range(0, len(items), 32):
-                part = items[start : start + 32]
-                with torch.no_grad():
-                    states = self.pooled([it["ids"] for it in part], grad=False).cpu()
-                for item, state in zip(part, states):
-                    item["state"] = state
+        items = [*self.train, *self.select_fold, *self.report_fold]
+        for batch in encode_batches([it["tokens"] for it in items]):
+            states = self.pooled([items[i]["ids"] for i in batch]).cpu()
+            for i, state in zip(batch, states):
+                items[i]["state"] = state
+                items[i].pop("ids", None)
+        return self.planned_prep_tokens()
+
+    def _stack(self, items: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return tuple(  # type: ignore[return-value]
+            torch.stack([it[k] for it in items]).to(self.device).float() for k in ("state", "target", "observed")
+        )
+
+    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
+        """The head fit (see the module docstring); a head restored from a checkpoint is kept."""
         if not self.restored and self.train:
-            stack = lambda items: tuple(  # noqa: E731
-                torch.stack([it[k] for it in items]).to(self.device).float() for k in ("state", "target", "observed")
-            )
-            select = stack(self.select_fold) if self.select_fold else None
-            weight, bias, self.head_l2 = fit_linear_head(*stack(self.train), select)
+            select = self._stack(self.select_fold) if self.select_fold else None
+            weight, bias, self.head_l2 = fit_linear_head(*self._stack(self.train), select)
             with torch.no_grad():
                 self.heads.weight.copy_(weight)
                 self.heads.bias.copy_(bias)
-        return self.planned_prep_tokens()
+        stats = {"loss": self._fold_loss(self.train) if self.train else 0.0, "grad_norm": 0.0}
+        if self.head_l2 is not None:
+            stats["head_l2"] = self.head_l2
+        return stats
 
     def load_weights(self, directory: Path) -> None:
         super().load_weights(directory)
         self.restored = True
 
     def _features(self, items: list[dict[str, Any]], *, grad: bool) -> torch.Tensor:
-        if self.cached and all("state" in it for it in items):
+        if all("state" in it for it in items):
             return torch.stack([it["state"] for it in items]).to(self.device)
-        return self.pooled([it["ids"] for it in items], grad=grad)
+        return self.pooled([it["ids"] for it in items])
 
     def _batch_loss(self, items: list[dict[str, Any]], n: int, *, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self.heads(self._features(items, grad=grad))
@@ -840,28 +911,19 @@ class RouterTask(PooledLMTask):
         per_group = per.sum(1) / observed.sum(1).clamp(min=1)
         return per_group.sum() / n, logits
 
-    def accumulate(self, indices: list[int]) -> dict[str, float]:
-        lengths = [len(it["ids"]) for it in self.train]
-        total = 0.0
-        for chunk in chunk_by_tokens(indices, lengths, self.micro_batch_tokens):
-            loss, _ = self._batch_loss([self.train[i] for i in chunk], len(indices), grad=True)
-            loss.backward()
-            total += float(loss.detach())
-        return {"loss": total}
-
     def _logits(self, items: list[dict[str, Any]]) -> list[list[float]]:
         out: list[list[float]] = []
         with torch.no_grad():
-            for start in range(0, len(items), 32):
-                part = items[start : start + 32]
+            for start in range(0, len(items), 1024):
+                part = items[start : start + 1024]
                 out.extend(self.heads(self._features(part, grad=False)).cpu().tolist())
         return out
 
     def _fold_loss(self, items: list[dict[str, Any]]) -> float:
         with torch.no_grad():
             total = 0.0
-            for start in range(0, len(items), 32):
-                loss, _ = self._batch_loss(items[start : start + 32], len(items), grad=False)
+            for start in range(0, len(items), 1024):
+                loss, _ = self._batch_loss(items[start : start + 1024], len(items), grad=False)
                 total += float(loss)
         return total
 
@@ -1090,6 +1152,9 @@ class RouterTask(PooledLMTask):
             **self.backbone_manifest(),
             "head_file": self.head_file,
         }
+
+    def backbone_manifest(self) -> dict[str, Any]:
+        return {**super().backbone_manifest(), "layer": self.layer}
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         self.export_backbone(directory, params)

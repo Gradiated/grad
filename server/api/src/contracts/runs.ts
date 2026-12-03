@@ -295,7 +295,7 @@ export const RecipeSpecSchema = z
     }),
     max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
       description:
-        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).",
+        "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192).",
     }),
     rubric: z
       .union([
