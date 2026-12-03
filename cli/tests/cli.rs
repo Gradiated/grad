@@ -6924,6 +6924,12 @@ fn deploy_api(
         | ("GET", "/v1/artifacts/ticket-triage%402026-12-03-1") => {
             Reply::json(200, decision_artifact())
         }
+        ("GET", "/v1/artifacts/ticket-triage%402026-12-03-0") => {
+            let mut a = decision_artifact();
+            a["id"] = json!("ticket-triage@2026-12-03-0");
+            a["manifest"]["calibrated"] = json!(false);
+            Reply::json(200, a)
+        }
         ("GET", "/v1/runs/run_1") => {
             let mut run = run_obj("run_1", "ticket-triage", "completed");
             run["artifact_id"] = json!("ticket-triage@2026-12-03-1");
@@ -7065,6 +7071,14 @@ fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
     let r = run(sb.grad(Some(&srv.url)), &["deploy", "run_2", "--json"]);
     expect(&r, 5);
     assert!(r.stderr.contains("run_has_no_artifact"), "{}", r.stderr);
+    // An uncalibrated decision model (a promoted checkpoint) is refused before publishing.
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["deploy", "ticket-triage@2026-12-03-0", "--json"],
+    );
+    expect(&r, 5);
+    assert!(r.stderr.contains("artifact_uncalibrated"), "{}", r.stderr);
+    assert!(r.stderr.contains("checkpoint"), "{}", r.stderr);
     // Self-hosted servers don't serve.
     let srv = deploy_api(false, 0, 0, "passed");
     let r = run(

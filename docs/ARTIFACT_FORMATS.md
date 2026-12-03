@@ -397,12 +397,13 @@ Calibrated answers to named questions (`choice`, `noul`, or ordinal `score`) abo
 
 - **Files:** `decision_config.json` ([`decision_bundle.schema.json`](../spec/artifacts/decision_bundle.schema.json)) and `decision_head.safetensors`. No adapter: the backbone is linden-1 as it is.
 - **Backbone:** `base_model_revision` is the BF16 Hub commit the features were extracted with (the `bf16` branch of `gradiated/linden-1`); `serving_revision` is the FP8 commit Gradiated Cloud's linden-1 runtime serves the heads on. Both are `null` only for `test/*` dev models.
-- **Prompt (`prompt_format: "linden@1"`):** linden-1's own `prompt.py` (`prompt_sha256` is its SHA-256; grad's byte-identical copy is `server/trainer/grad_trainer/linden_prompt.py`). Render a request with `Renderer(tokenizer).render(state, questions)` after reordering each question's criteria to the trained `options` order (a `choice` question's object keys; `score` levels and `noul` as given), and tokenize each question's prompt without special tokens (the chat template writes them). The trainer renders each record with all of that record's questions, as a SystemOne request carrying them is rendered, and skips records whose longest question prompt exceeds `max_seq_len`.
+- **Prompt (`prompt_format: "linden@1"`):** linden-1's own `prompt.py` (`prompt_sha256` is its SHA-256; grad's byte-identical copy is `server/trainer/grad_trainer/linden_prompt.py`). The prompt text depends on the whole question set (whether the input is read twice, the header's stems, their order), so trainer and runtime render the same set: `Renderer(tokenizer).render(state, Q)` where `Q` holds every trained question in `questions` (bundle) order, each the record's (trainer) or request's (runtime) own definition when it carries that question and the trained definition otherwise, with criteria reordered to the trained `options` order (a `choice` question's object keys; `score` levels and `noul` as given). Only the needed prompts are forwarded: the trainer's answered questions, the runtime's requested ones. So a request asking any subset of the questions, in any order, reads exactly the training prompt for them (given the same wording). Tokenize each prompt without special tokens (the chat template writes them). The trainer skips records whose longest answered question prompt exceeds `max_seq_len`.
 - **Features (`pooling: "answer_token"`):** one forward per question prompt. `h` is the decoder's final post-norm hidden state at the last prompt token (after `Answer:`, where linden-1 reads its answer); `z` are linden-1's logits for the question's option labels in the trained order: the LM head rows of the renderer's `label_ids[:K]`, with the model's final logit soft cap (`noul`: the labels of `true` then `false`). Serving may use the label log-probabilities instead: they differ from the logits by one constant per prompt, which cancels in the softmax and in `z_true - z_false`.
-- **`decision_head.safetensors`:** all F32; per question `<name>`: `<name>.alpha` `[1]`, `<name>.norm.weight` and `<name>.norm.bias` `[hidden_size]`, `<name>.fc1.weight` `[head.hidden, hidden_size]`, `<name>.fc1.bias` `[head.hidden]`, `<name>.fc2.weight` `[K, head.hidden]`, `<name>.fc2.bias` `[K]`, where `K` is the number of options (`noul`: 1). Question names are 1 to 200 characters without `.`.
+- **`decision_head.safetensors`:** all F32; per question `<name>`: `<name>.alpha` `[1]`, `<name>.norm.weight` and `<name>.norm.bias` `[hidden_size]`, `<name>.fc1.weight` `[head.hidden, hidden_size]`, `<name>.fc1.bias` `[head.hidden]`, `<name>.fc2.weight` `[K, head.hidden]`, `<name>.fc2.bias` `[K]`, where `K` is the number of options (`noul`: 1). Every tensor is finite with `|x| <= 1e4` (the trainer refuses to export, and imports refuse, anything else). Question names are 1 to 200 characters without `.`; a model has at most 64 questions.
 - **Answer:** `logits = alpha * base + fc2(gelu_erf(fc1(layer_norm(h, eps=head.layer_norm_eps))))` with `base = z[:K]` (`choice`, `score`) or `z[0] - z[1]` (`noul`), then the question's `heads[<name>].temperature`: `choice` and `score` take `p = softmax(logits / T)`; `noul` is `sigmoid(logits[0] / T)`. The answer has linden-1's fields: `choice` (the most probable option), `confidence` (one minus the normalized entropy of `p`) and `probabilities` by option key; `noul`; `score` (`sum(i * p_i)`), `legend` (level index to its text), `confidence` and `probabilities`. Serving must match this loader to 1e-5.
 - **`heads[<name>]`:** `init` (`residual`: trained from zero-shot linden-1, `alpha` starting at 1 and `fc2` at zero; `cold`: `alpha` fixed at 0), `temperature`, `outputs` (`K`) and `loss` (`cross_entropy`, `bce_with_logits`, or `ce_emd`: cross-entropy plus half the squared earth mover's distance between the CDFs).
-- **`questions[<name>]`:** `type`, `options` (the trained order: `choice` keys, `["true", "false"]`, or `"0"` to `"K-1"`), and the `instructions` and `criteria` the run trained on, as SystemOne takes them. A request may send any subset of the questions, with any wording: the type must match, `choice` criteria must have exactly the trained keys (in any order) and `score` the trained number of levels.
+- **`calibrated`** (also in `manifest.json`): `false` for checkpoints and runs without a held-out selection fold (temperatures 1.0). Gradiated Cloud serves calibrated decision models only.
+- **`questions[<name>]`:** `type`, `options` (the trained order: `choice` keys, `["true", "false"]`, or `"0"` to `"K-1"`), and the `instructions` and `criteria` the run trained on, as SystemOne takes them (`noul` criteria: only the keys `true` and `false`). A request may send any subset of the questions, with any wording: the type must match, `choice` criteria must have exactly the trained keys (in any order) and `score` the trained number of levels.
 
 ```python
 # loader: decision_bundle
@@ -440,14 +441,17 @@ class DecisionHeads:
 
     @torch.no_grad()
     def features(self, tokenizer, model, renderer, state, questions):
-        """Per question name: (h, z) from one forward of its prompt. `renderer` is linden-1's
-        prompt.Renderer(tokenizer); `model` the base causal LM (load_base)."""
-        asked = {name: self.asked(name, q) for name, q in questions.items()}
+        """Per requested question name: (h, z) from one forward of its prompt. `renderer` is
+        linden-1's prompt.Renderer(tokenizer); `model` the base causal LM (load_base). Every
+        trained question is rendered (the requested wording where given), in bundle order."""
+        everything = {name: self.asked(name, questions.get(name)) for name in self.config["questions"]}
         decoder = model.get_decoder()
         head = model.get_output_embeddings().weight
         cap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
         out = {}
-        for name, (text, keys) in renderer.render(state, asked).prompts.items():
+        prompts = renderer.render(state, everything).prompts
+        for name in questions:
+            text, keys = prompts[name]
             ids = torch.tensor([tokenizer.encode(text, add_special_tokens=False)], device=head.device)
             h = decoder(input_ids=ids, use_cache=False).last_hidden_state[0, -1]
             z = h.float() @ head[renderer.label_ids[: len(keys)]].float().T

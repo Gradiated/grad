@@ -385,7 +385,7 @@ class RecipeBundleTests(TorchCase):
         self.assertTrue(heads.config["calibrated"])
         self.assertEqual({q["type"] for q in heads.config["questions"].values()}, {"choice", "noul", "score"})
         tokenizer, model = ns["load_base"](heads.config, torch.float32)  # a dev model's repo is its local path
-        tensors = {k: v.numpy() for name, head in task.heads.items() for k, v in dh.head_tensors(name, head).items()}
+        tensors = {k: v.numpy() for name in task.questions for k, v in dh.head_tensors(name, task.head(name)).items()}
         by_id = {r["id"]: r for r in data}
         for pair in task.report_fold[:9]:
             name, q = pair["q"], task.questions[pair["q"]]
@@ -393,6 +393,9 @@ class RecipeBundleTests(TorchCase):
             with self.subTest(record=pair["record"], question=name):
                 # The doc's features: the trainer's h and z, one unpadded forward of the same prompt.
                 h, z = heads.features(tokenizer, model, task.renderer, record_state(rec, 0), rec["questions"])[name]
+                # Asking only this question renders the same prompt (the full set, in bundle order).
+                alone, _ = heads.features(tokenizer, model, task.renderer, record_state(rec, 0), {name: rec["questions"][name]})[name]
+                self.assertClose(alone, h, 1e-5)
                 k = len(z)
                 self.assertClose(h, pair["h"])
                 self.assertClose(z, pair["z"][:k])
