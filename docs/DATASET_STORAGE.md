@@ -232,6 +232,22 @@ days (S3's maximum), which outlives any lease renewal, so there is no refresh pr
 These are dataset jobs too (same kind, ops `filter` and `export`), so the API never scans a
 version.
 
+**Reading in place.** A filter or export job reads the version's Parquet over its presigned
+URLs with DuckDB httpfs (installed in the worker image) instead of downloading it, so it fetches
+only the columns and row groups a query needs. A filter with `created_after`/`created_before`
+also gets a plan without the base files outside its range. If httpfs can't load, a file can't
+be opened, or a read fails partway (an expired URL), the job downloads the files and starts
+over. Measured on a 1M-row, 430 MB base:
+
+| Filter | In place | Downloaded |
+|---|---|---|
+| `created_after` (5% of rows, the latest) | 31 MB | 430 MB |
+| `correctness >= 0.97` (0.2% of rows) | 431 MB | 430 MB |
+
+A score or metadata filter still reads about the whole version. Its matches fall in every row
+group (64k rows), the map columns have no statistics to skip on, and DuckDB reads a row group's
+payload whole. Only a match rate under about one per row group would let it skip.
+
 - **`POST /v1/datasets/{name}/filter`** validates the filter, creates the view dataset (version
   0, `metadata.view`) and queues a `filter` job. The job runs DuckDB over the source version's
   plan: filters on merged columns, then an optional deterministic `sample: {size, seed}` (the

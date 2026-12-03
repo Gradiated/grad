@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import http.server
 import random
+import threading
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
+
+import duckdb
 
 from grad_trainer import dataset_jobs, dataset_sql, segments
 from tests.test_segments import _as_records, _random_records
@@ -205,10 +210,6 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self._read()[one]["scores"], {"s": 1.0})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FilterExportTest(FoldTest):
     """Filter and export jobs over a folded version (a base and a delta)."""
 
@@ -283,3 +284,121 @@ class FilterExportTest(FoldTest):
                 self.assertNotIn("kind", table.column_names)
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
+
+
+class _RangeFiles(http.server.BaseHTTPRequestHandler):
+    """Serves a directory with Range requests (as S3 does), counting the bytes sent."""
+
+    root: Path
+    sent = 0
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._serve(head=True)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._serve(head=False)
+
+    def _serve(self, head: bool) -> None:
+        path = self.root / self.path.split("?")[0].lstrip("/")
+        if not path.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        size = path.stat().st_size
+        start, end = 0, size - 1
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            a, b = rng[6:].split("-")
+            start, end = (int(a), int(b) if b else size - 1) if a else (size - int(b), size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        if not head:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read(end - start + 1)
+            self.wfile.write(data)
+            type(self).sent += len(data)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class RemoteReadTest(FilterExportTest):
+    """Filter and export jobs read the plan in place over its URLs (DuckDB httpfs)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        handler = type("Files", (_RangeFiles,), {"root": self.store, "sent": 0})
+        self.files = handler
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.http = f"http://127.0.0.1:{self.server.server_address[1]}"
+        con = duckdb.connect()
+        try:
+            con.execute("INSTALL httpfs")
+            con.execute("LOAD httpfs")
+        except duckdb.Error:
+            self.skipTest("DuckDB httpfs is not available here")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def _wire(self) -> dict[str, Any]:
+        wire = super()._wire()
+        url = lambda f: f"{self.http}/{Path(f['url']).name}"  # noqa: E731
+        return {**wire, "base": [{**f, "url": url(f)} for f in wire["base"]], "deltas": [{**d, "url": url(d)} for d in wire["deltas"]]}
+
+    def _download(self, url: str, dest: Path) -> None:
+        if url.startswith("http"):
+            raise AssertionError(f"downloaded {url}: a remote plan reads in place")
+        super()._download(url, dest)
+
+    def test_a_time_filter_reads_only_the_row_groups_it_needs(self) -> None:
+        # Payloads big enough that data, not footers, dominates what is read.
+        rng = random.Random(4)
+        text = lambda: " ".join(rng.choice(["alpha", "beta", "gamma", "delta", "omega"]) + str(rng.randrange(999)) for _ in range(600))  # noqa: E731
+        records = [{"id": f"r{i}", "prompt": text(), "timestamp": f"2025-0{1 + i % 9}-01T00:00:00Z"} for i in range(450)]
+        self._fold([self._part(records)], "major", 0)
+        plan, merged = self._wire(), self._read()
+
+        def run(flt: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+            self.files.sent = 0
+            spec = {"plan": plan, "filter": flt, "max_part_rows": 40}
+            result = dataset_jobs.run_filter(spec, self.dir / f"remote-{self.n}", download=self._download, upload=self._upload)
+            self.n += 1
+            return self._parts_records(result.payload), self.files.sent
+
+        everything, all_bytes = run({})
+        self.assertEqual(len(everything), len(merged))
+        got, sept_bytes = run({"created_after": "2025-09-01"})
+        self.assertEqual(sorted(r["id"] for r in got), sorted(i for i, r in merged.items() if r["timestamp"] >= "2025-09"))
+        self.assertLess(sept_bytes, all_bytes * 0.8, "base files outside the range send only their footers")
+
+    def test_a_failed_remote_read_falls_back_to_downloads(self) -> None:
+        plan, merged = self._version()
+        real = dataset_sql.iter_merged
+        calls = {"n": 0}
+
+        def flaky(con: Any, p: Any, **kw: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise duckdb.HTTPException("HTTP 403 (the presigned URL expired)")
+            return real(con, p, **kw)
+
+        local = {**plan, "base": [{**f, "url": str(self.store / Path(f["url"]).name)} for f in plan["base"]],
+                 "deltas": [{**d, "url": str(self.store / Path(d["url"]).name)} for d in plan["deltas"]]}  # fmt: skip
+        with mock.patch.object(dataset_sql, "iter_merged", flaky), mock.patch.object(dataset_jobs, "_remote_plan", return_value=None):
+            result = dataset_jobs.run_export({"plan": local, "format": "jsonl", "max_file_rows": 1000}, self.dir / "e", download=self._download, upload=self._upload)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sum(f["rows"] for f in result.payload["files"]), len(merged))
+
+
+if __name__ == "__main__":
+    unittest.main()

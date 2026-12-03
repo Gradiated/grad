@@ -20,6 +20,8 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
+import os
 import re
 import shutil
 import time
@@ -28,11 +30,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import dataset_sql, segments
+
+log = logging.getLogger(__name__)
 
 Download = Callable[[str, Path], None]
 Upload = Callable[[Path, str, int], str]  # (path, sha256, size) -> upload_id
@@ -245,8 +250,35 @@ def filter_sql(con: Any, flt: dict[str, Any]) -> str | None:
     return " AND ".join(clauses) if clauses else None
 
 
-def _plan(wire: dict[str, Any], inputs: Path, download: Download) -> dataset_sql.Plan:
-    """A read plan with its files downloaded into ``inputs``."""
+def _remote_plan(con: Any, wire: dict[str, Any]) -> dataset_sql.Plan | None:
+    """The plan read in place over its presigned URLs (DuckDB httpfs: only the columns and row
+    groups a query needs, e.g. a time filter on the time-sorted base), or None when httpfs isn't
+    available or a file can't be opened (the job then downloads the files)."""
+    if os.environ.get("GRAD_DATASET_REMOTE_READS", "1") == "0":
+        return None
+    urls = [str(f["url"]) for f in [*(wire.get("base") or []), *(wire.get("deltas") or [])]]
+    if not urls or not all(u.startswith(("http://", "https://")) for u in urls):
+        return None
+    try:
+        try:
+            con.execute("LOAD httpfs")
+        except duckdb.Error:
+            con.execute("INSTALL httpfs")  # bundled in the worker image; elsewhere, once
+            con.execute("LOAD httpfs")
+        con.execute(f"SELECT count(*) FROM parquet_metadata({dataset_sql._lit(urls[0])})").fetchone()
+    except duckdb.Error as exc:
+        log.warning("dataset job: reading the plan over its URLs failed (%s); downloading it", exc)
+        return None
+    return dataset_sql.Plan.from_wire(wire)
+
+
+def _plan(wire: dict[str, Any], inputs: Path, download: Download, con: Any = None) -> dataset_sql.Plan:
+    """A read plan read in place (``con`` given and httpfs works) or with its files downloaded
+    into ``inputs``."""
+    if con is not None:
+        remote = _remote_plan(con, wire)
+        if remote is not None:
+            return remote
     base = _fetch(list(wire.get("base") or []), inputs, download)
     deltas = _fetch(list(wire.get("deltas") or []), inputs, download)
     return dataset_sql.Plan.from_wire(
@@ -322,7 +354,7 @@ def _write_parts(
 _OUT_COLUMNS = "id, id_hash, ts, session_id, source, tags, scores, metadata, score_filter, expected_output, payload"
 
 
-def run_filter(
+def _run_filter_once(
     spec: dict[str, Any],
     workdir: Path,
     *,
@@ -330,6 +362,7 @@ def run_filter(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    remote: bool = True,
 ) -> FoldResult:
     """A filtered (and optionally sampled) view: the source version's merged records that match,
     written as ingest parts of the view (each at most ``max_part_rows``)."""
@@ -337,11 +370,11 @@ def run_filter(
     inputs, outputs = workdir / "inputs", workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    plan = _plan(spec["plan"], inputs, download)
     max_rows = int(spec.get("max_part_rows") or 1_000_000)
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
     parts: list[dict[str, Any]] = []
     try:
+        plan = _plan(spec["plan"], inputs, download, con if remote else None)
         where = filter_sql(con, dict(spec.get("filter") or {}))
         sample = spec.get("sample")
         if sample:
@@ -382,7 +415,7 @@ def run_filter(
     return FoldResult(payload={"parts": parts}, rows_in=sum(p["rows"] for p in parts), seconds=time.monotonic() - started)
 
 
-def run_export(
+def _run_export_once(
     spec: dict[str, Any],
     workdir: Path,
     *,
@@ -390,6 +423,7 @@ def run_export(
     upload: Upload,
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
+    remote: bool = True,
 ) -> FoldResult:
     """A version's merged records as downloadable files: gzip JSONL (one record per line, as the
     API returns them) or Parquet (the segment columns), each at most ``max_file_rows``."""
@@ -397,7 +431,6 @@ def run_export(
     inputs, outputs = workdir / "inputs", workdir / "outputs"
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
-    plan = _plan(spec["plan"], inputs, download)
     fmt = str(spec.get("format") or "jsonl")
     max_rows = int(spec.get("max_file_rows") or 5_000_000)
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
@@ -426,6 +459,7 @@ def run_export(
             state["out"] = gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
 
     try:
+        plan = _plan(spec["plan"], inputs, download, con if remote else None)
         for batch in dataset_sql.iter_merged(con, plan, batch_rows=8192):
             if should_stop():
                 raise InterruptedError("stopped")
@@ -460,3 +494,23 @@ def run_export(
 
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
 _EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})
+
+
+def _remote_then_download(once: Callable[..., FoldResult]) -> Callable[..., FoldResult]:
+    def run(spec: dict[str, Any], workdir: Path, **kwargs: Any) -> FoldResult:
+        try:
+            return once(spec, workdir, **kwargs, remote=True)
+        except (duckdb.HTTPException, duckdb.IOException) as exc:
+            # A URL that expired or a connection that broke mid-scan: start over from downloads
+            # (parts already uploaded become orphans the sweep removes).
+            log.warning("dataset job: a remote read failed (%s); retrying from downloaded files", exc)
+            shutil.rmtree(workdir, ignore_errors=True)
+            workdir.mkdir(parents=True, exist_ok=True)
+            return once(spec, workdir, **kwargs, remote=False)
+
+    run.__doc__ = once.__doc__
+    return run
+
+
+run_filter = _remote_then_download(_run_filter_once)
+run_export = _remote_then_download(_run_export_once)
