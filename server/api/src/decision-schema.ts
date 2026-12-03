@@ -160,7 +160,7 @@ const validAnswer = (shape: Shape, answer: unknown): boolean => {
 
 /**
  * Score questions whose numeric level names aren't 0..K-1 (a 1-5 rating): a numeric answer
- * names the level, where grad up to 0.2.0-alpha.18 read it as an index (breaking).
+ * names the level, where grad up to 0.2.0-alpha.19 read it as an index (breaking).
  */
 export const numericLevelWarnings = (
   records: readonly DatasetRecord[],
@@ -181,7 +181,7 @@ export const numericLevelWarnings = (
 
   return [...flagged].map(
     ([name, names]) =>
-      `Score question '${name}' has numeric level names (${names.join(", ")}): a numeric answer is the level of that name (3 is level "3"), no longer the level at that index (changed after grad 0.2.0-alpha.18). Relabel index-based answers, or name the levels 0..${names.length - 1}.`,
+      `Score question '${name}' has numeric level names (${names.join(", ")}): a numeric answer is the level of that name (3 is level "3"), no longer the level at that index (changed after grad 0.2.0-alpha.19). Relabel index-based answers, or name the levels 0..${names.length - 1}.`,
   );
 };
 
