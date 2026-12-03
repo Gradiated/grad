@@ -297,9 +297,16 @@ export const recipes = {
       /** USD per request for each candidate. */
       pricing?: Record<string, number>;
       fallback?: ModelRef;
+      /** The [min, max] your scores use, such as [1, 5]; they are rescaled to [0, 1] (default [0, 1]; booleans count as 1 and 0). */
+      scoreRange?: [number, number];
     } = {},
   ): Recipe => {
-    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback"]);
+    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback", "scoreRange"]);
+    if (options.scoreRange !== undefined) {
+      const [min, max] = options.scoreRange;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !(min < max)) throw usage("recipes.router({ scoreRange }) must be [min, max] with min < max.");
+      if (options.rubric !== undefined && typeof options.rubric !== "string") throw usage("recipes.router({ scoreRange }) rescales scores on your records; a Judge rubric labels them in [0, 1].");
+    }
     let rubric: RecipeSpec["rubric"];
     if (typeof options.rubric === "string") rubric = options.rubric;
     else if (options.rubric !== undefined) {
@@ -315,6 +322,7 @@ export const recipes = {
       ...set("rubric", rubric),
       ...set("pricing", options.pricing),
       ...set("fallback", options.fallback === undefined ? undefined : modelId(options.fallback)),
+      ...set("scoreRange", options.scoreRange),
     });
   },
   /** Decision model (default backbone gradiated/linden-1). */

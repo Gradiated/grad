@@ -12,6 +12,7 @@ silently dropped.
 from __future__ import annotations
 
 import difflib
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar, Literal
@@ -312,6 +313,8 @@ class RouterRecipe(Recipe):
         pricing: USD per request for each candidate (overrides ``metrics.cost_usd``).
         fallback: The candidate that gets every request the router doesn't offload
             (default: the best-scoring candidate).
+        score_range: The ``(min, max)`` your scores use, such as ``(1, 5)`` or ``(1, 10)``; they
+            are rescaled to [0, 1]. By default scores are in [0, 1]; booleans count as 1 and 0.
     """
 
     kind: ClassVar[str] = "router"
@@ -320,9 +323,18 @@ class RouterRecipe(Recipe):
     max_quality_drop: float | None = None
     pricing: Mapping[str, Any] | None = None
     fallback: Any = None
+    score_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.score_range is not None:
+            low_high = tuple(self.score_range)
+            numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in low_high)
+            if len(low_high) != 2 or not numbers or not low_high[0] < low_high[1]:
+                raise ValueError(f"RouterRecipe(score_range=...) must be (min, max) with min < max, got {self.score_range!r}.")
+            if self.rubric is not None and not isinstance(self.rubric, str):
+                raise ValueError("RouterRecipe(score_range=...) rescales scores on your records; a Judge or Rubric labels them in [0, 1].")
+            self.score_range = (float(low_high[0]), float(low_high[1]))
         if self.rubric is not None and not isinstance(self.rubric, str):
             rubric = coerce_rubric(self.rubric)
             if rubric.local_scorers or rubric.group_scorers or any(isinstance(i, StatefulScorer) for i in rubric.items):
@@ -356,6 +368,8 @@ class RouterRecipe(Recipe):
             value = getattr(self, key)
             if value is not None:
                 out[key] = value
+        if self.score_range is not None:
+            out["score_range"] = list(self.score_range)
         return out
 
 

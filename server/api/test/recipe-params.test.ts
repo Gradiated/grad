@@ -586,7 +586,91 @@ describe("recipe parameters", () => {
           { ...responses[0], scores: { ok: 3 } } as DatasetRecord,
         ]),
       "router_score_out_of_range",
+      /pass recipe.score_range for another scale/,
     );
+
+    // score_range rescales 1-5 ratings to [0, 1]; scores outside it are rejected.
+    const stars = responses.map((r) => ({
+      ...r,
+      scores: { ok: 1 + 4 * (r.scores?.ok ?? 0) },
+    }));
+    expectCode(
+      () =>
+        plan({ kind: "router", model: "test/tiny-qwen3", rubric: "ok" }, stars),
+      "router_score_out_of_range",
+    );
+    const rated = plan(
+      {
+        kind: "router",
+        model: "test/tiny-qwen3",
+        rubric: "ok",
+        score_range: [1, 5],
+      },
+      stars,
+    );
+    expect(rated.resolved_config.recipe_params.score_range).toEqual([1, 5]);
+    expect(rated.usable_records).toBe(responses.length);
+    expect(
+      plan(
+        {
+          kind: "router",
+          model: "test/tiny-qwen3",
+          rubric: "ok",
+          score_range: [0, 1],
+        },
+        responses,
+      ).resolved_config.recipe_params,
+    ).not.toHaveProperty("score_range");
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "router",
+            model: "test/tiny-qwen3",
+            rubric: "ok",
+            score_range: [1, 5],
+          },
+          [{ ...stars[0], scores: { ok: 6 } } as DatasetRecord],
+        ),
+      "router_score_out_of_range",
+      /\[1, 5\] \(recipe.score_range\)/,
+    );
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "router",
+            model: "test/tiny-qwen3",
+            rubric: "ok",
+            score_range: [5, 1],
+          },
+          stars,
+        ),
+      "recipe_param_invalid",
+    );
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "router",
+            model: "test/tiny-qwen3",
+            models: ["cheap/m", "strong/m"],
+            rubric: [{ name: "q", kind: "judge", model: "j/m", prompt: "ok?" }],
+            score_range: [1, 5],
+          },
+          responses,
+        ),
+      "recipe_param_unsupported",
+    );
+    expectCode(
+      () =>
+        plan(
+          { kind: "sft", model: "test/tiny-qwen3", score_range: [1, 5] },
+          responses,
+        ),
+      "recipe_param_unsupported",
+    );
+
     const unpriced = plan(
       { kind: "router", model: "test/tiny-qwen3", rubric: "ok" },
       responses,

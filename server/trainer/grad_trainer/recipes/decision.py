@@ -4,6 +4,12 @@ Records carry ``state`` (text or JSON; a chat ``messages`` transcript also works
 ``questions`` (``{name: {type: choice|noul|score, criteria}}``) and ``expected_output``
 (``{name: answer}``). Only ``state``/``messages`` reach the model, so labels can't leak.
 
+A ``score`` question can give ``score_range: [min, max]`` instead of (or naming) its levels:
+numeric answers are then ``min..max`` (1-5 or 1-10 ratings). Without it, a numeric answer is
+the level of that name (``3`` is level ``"3"``), else, only when no level name is a number,
+the level at that index; anything else is rejected rather than guessed. ``noul`` answers are
+numbers in [0, 1] or booleans. ``server/api/src/records.ts`` applies the same rules.
+
 Losses by question type: cross-entropy (``choice``), BCE with logits (``noul``) and ordinal
 BCE over ``K-1`` cumulative thresholds sharing one score (``score``, CORAL-style), so
 confusing the extremes costs more than confusing neighbours. Temperatures are fitted per head
@@ -51,18 +57,81 @@ def parse_questions(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                     raise RecipeDataError(f"Choice question '{name}' needs at least two criteria.")
             elif kind == "score":
                 options = [str(c) for c in criteria] if isinstance(criteria, list) else []
+                scale = _score_range(raw.get("score_range"), name)
+                if scale is not None:
+                    levels = scale[1] - scale[0] + 1
+                    if not options:
+                        options = [str(v) for v in range(scale[0], scale[1] + 1)]
+                    elif len(options) != levels:
+                        raise RecipeDataError(
+                            f"Score question '{name}' has {len(options)} criteria for score_range "
+                            f"[{scale[0]}, {scale[1]}] ({levels} levels)."
+                        )
                 if len(options) < 2:
-                    raise RecipeDataError(f"Score question '{name}' needs an ordered list of at least two criteria.")
+                    raise RecipeDataError(
+                        f"Score question '{name}' needs an ordered list of at least two criteria, or score_range [min, max]."
+                    )
             elif kind == "noul":
                 options = []
             else:
                 raise RecipeDataError(f"Question '{name}' has unknown type '{kind}' (choice, noul or score).")
             spec = {"type": kind, "options": [str(o) for o in options]}
+            if kind == "score" and scale is not None:
+                spec["score_range"] = list(scale)
             if questions.setdefault(name, spec) != spec:
                 raise RecipeDataError(f"Question '{name}' is defined differently across records.")
     if not questions:
         raise RecipeDataError("DecisionModelRecipe needs records with 'questions'.")
     return questions
+
+
+def _score_range(raw: Any, name: str) -> tuple[int, int] | None:
+    if raw is None:
+        return None
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 2
+    ok = ok and all(isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() for v in raw)
+    if not ok or not raw[0] < raw[1] or raw[1] - raw[0] > 100:
+        raise RecipeDataError(
+            f"Score question '{name}' has score_range {raw!r}; it must be [min, max] integers with min < max "
+            "(at most 101 levels)."
+        )
+    return int(raw[0]), int(raw[1])
+
+
+def _number_name(value: float | int) -> str:
+    """How a number reads as a level name, as JavaScript's String(): 3.0 -> "3"."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
+def _is_numeric_name(option: str) -> bool:
+    try:
+        return option.strip() != "" and math.isfinite(float(option))
+    except ValueError:
+        return False
+
+
+def _score_number(question: dict[str, Any], answer: float | int, name: str) -> int:
+    options = question["options"]
+    scale = question.get("score_range")
+    if scale is not None:
+        if float(answer).is_integer() and scale[0] <= answer <= scale[1]:
+            return int(answer) - scale[0]
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' is not an integer in its score_range [{scale[0]}, {scale[1]}]."
+        )
+    if math.isfinite(answer) and _number_name(answer) in options:
+        return options.index(_number_name(answer))
+    if any(_is_numeric_name(o) for o in options):
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' names no level of {options}. Those levels are numbers, so a "
+            "number is read as a level name, not an index; answer with a level, or set score_range."
+        )
+    if float(answer).is_integer() and 0 <= answer < len(options):
+        return int(answer)
+    raise RecipeDataError(
+        f"Answer {answer!r} for score question '{name}' is neither a level of {options} nor a level index "
+        f"(0-{len(options) - 1})."
+    )
 
 
 def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | int | None:
@@ -76,10 +145,12 @@ def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | i
             return float(answer)
         raise RecipeDataError(f"Answer for noul question '{name}' must be in [0, 1], got {answer!r}.")
     options = question["options"]
-    if kind == "score" and isinstance(answer, int) and not isinstance(answer, bool) and 0 <= answer < len(options):
-        return answer
-    if str(answer) in options:
-        return options.index(str(answer))
+    if kind == "score" and isinstance(answer, (int, float)) and not isinstance(answer, bool):
+        return _score_number(question, answer, name)
+    number = isinstance(answer, (int, float)) and not isinstance(answer, bool) and math.isfinite(answer)
+    text = _number_name(answer) if number else str(answer)
+    if text in options:
+        return options.index(text)
     raise RecipeDataError(f"Answer {answer!r} for question '{name}' is not one of {options}.")
 
 

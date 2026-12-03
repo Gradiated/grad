@@ -550,6 +550,8 @@ components:
           type: object
           additionalProperties:
             type: number
+          description: Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with
+            recipe.score_range). Booleans are stored as 1 and 0.
         metrics:
           type: object
           additionalProperties:
@@ -2662,6 +2664,12 @@ components:
           type: number
           minimum: 0
           maximum: 0.5
+        score_range:
+          type: array
+          items:
+            type: number
+          description: "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it
+            and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]."
         context_text:
           type: string
           maxLength: 4000000

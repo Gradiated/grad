@@ -396,6 +396,7 @@ Multi-head calibrated classifier over a shared backbone, with one head per named
 
 - **Files:** `decision_config.json` ([`decision_bundle.schema.json`](../spec/artifacts/decision_bundle.schema.json)), `decision_head.safetensors` (per-question F32 weights/biases/thresholds), plus optional LoRA files.
 - **Input:** string state as a single user message, structured state serialized with `json.dumps(state, sort_keys=True, ensure_ascii=False)`, or chat `messages` (trailing assistant turns dropped).
+- **Score questions:** `options` are the ordered levels. A question trained with `score_range: [min, max]` (1-5 or 1-10 ratings) records it in `decision_config.json`, and option `i` is the rating `min + i`. In training data, a numeric answer is a rating of `score_range`. Without one, it's the level of that name (`3` is level `"3"`), or the level at that index only when no level name is a number; any other number is rejected. `noul` answers are numbers in [0, 1] or booleans.
 
 ```python
 # loader: decision_bundle

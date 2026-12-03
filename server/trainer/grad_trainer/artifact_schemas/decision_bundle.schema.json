@@ -57,6 +57,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "score_range": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Score questions given score_range [min, max]: option i is the rating min + i."
           }
         },
         "allOf": [

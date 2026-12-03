@@ -415,6 +415,54 @@ describe("planRun", () => {
       "invalid_decision_schema",
       /defined differently across records/,
     );
+    // Score answers given as numbers name levels before indexes (recipes/decision.py).
+    const scored = (
+      question: Record<string, unknown>,
+      answer: unknown,
+    ): DatasetRecord[] =>
+      Array.from({ length: 12 }, (_, i) => ({
+        state: { ticket: `${i}` },
+        questions: { sev: question },
+        expected_output: { sev: answer },
+      }));
+    const stars = { type: "score", criteria: ["1", "2", "3", "4", "5"] };
+    expect(plan({ kind: "decision" }, scored(stars, 3)).usable_records).toBe(
+      12,
+    );
+    expectCode(
+      () => plan({ kind: "decision" }, scored(stars, 0)),
+      "invalid_decision_schema",
+      /read as a level name, not an index/,
+    );
+    expect(
+      plan(
+        { kind: "decision" },
+        scored({ type: "score", criteria: ["low", "mid", "high"] }, 2),
+      ).usable_records,
+    ).toBe(12);
+    const ten = { type: "score", score_range: [1, 10] };
+    expect(plan({ kind: "decision" }, scored(ten, 10)).usable_records).toBe(12);
+    expect(plan({ kind: "decision" }, scored(ten, "7")).usable_records).toBe(
+      12,
+    );
+    for (const answer of [0, 11, 7.5]) {
+      expectCode(
+        () => plan({ kind: "decision" }, scored(ten, answer)),
+        "invalid_decision_schema",
+        /score_range \[1, 10\]/,
+      );
+    }
+    for (const question of [
+      { type: "score", criteria: ["a", "b"], score_range: [1, 5] },
+      { type: "score", score_range: [5, 1] },
+      { type: "score", score_range: [1.5, 3] },
+    ]) {
+      expectCode(
+        () => plan({ kind: "decision" }, scored(question, 1)),
+        "invalid_decision_schema",
+      );
+    }
+
     expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(16);
     expectCode(() => plan({ kind: "sft" }, []), "empty_dataset");
     const partial = plan({ kind: "sft" }, [...records, { query: "x" }]);

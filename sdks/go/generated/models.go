@@ -783,9 +783,10 @@ type DatasetRecord struct {
 	State          any                  `json:"state,omitempty"`
 	Questions      map[string]any       `json:"questions,omitempty"`
 	ExpectedOutput any                  `json:"expected_output,omitempty"`
-	Scores         map[string]float64   `json:"scores,omitempty"`
-	Metrics        map[string]float64   `json:"metrics,omitempty"`
-	Metadata       map[string]any       `json:"metadata,omitempty"`
+	// Scores Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.
+	Scores   map[string]float64 `json:"scores,omitempty"`
+	Metrics  map[string]float64 `json:"metrics,omitempty"`
+	Metadata map[string]any     `json:"metadata,omitempty"`
 }
 
 // DatasetRecordRole is an enumeration of allowed values.
@@ -2951,9 +2952,11 @@ type RecipeSpec struct {
 	Beta              *float64             `json:"beta,omitempty"`
 	Models            []string             `json:"models,omitzero"`
 	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
-	ContextText       *string              `json:"context_text,omitempty"`
-	NumTokens         *int                 `json:"num_tokens,omitempty"`
-	Temp              *float64             `json:"temp,omitempty"`
+	// ScoreRange RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].
+	ScoreRange  []float64 `json:"score_range,omitzero"`
+	ContextText *string   `json:"context_text,omitempty"`
+	NumTokens   *int      `json:"num_tokens,omitempty"`
+	Temp        *float64  `json:"temp,omitempty"`
 	// Teacher CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy.
 	Teacher   *string        `json:"teacher,omitempty"`
 	Rollout   *RolloutSpec   `json:"rollout,omitempty"`

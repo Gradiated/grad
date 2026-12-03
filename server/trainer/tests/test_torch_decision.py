@@ -120,6 +120,34 @@ class DecisionTests(TorchCase):
         ):
             with self.subTest(bad), self.assertRaises(RecipeDataError):
                 parse_questions(bad)
+        # Score questions: numbers name levels before indexes; ambiguous ones are rejected.
+        stars = {"type": "score", "options": ["1", "2", "3", "4", "5"]}
+        self.assertEqual(encode_answer(stars, 3, "q"), 2)
+        self.assertEqual(encode_answer(stars, 3.0, "q"), 2)
+        self.assertEqual(encode_answer(stars, "5", "q"), 4)
+        for answer in (0, 6, 2.5, True):
+            with self.subTest(answer=answer), self.assertRaises(RecipeDataError):
+                encode_answer(stars, answer, "q")
+        with self.assertRaisesRegex(RecipeDataError, "read as a level name, not an index"):
+            encode_answer(stars, 0, "q")
+        self.assertEqual(encode_answer({"type": "score", "options": ["low", "mid", "high"]}, 2, "q"), 2)
+        # score_range: 1-10 ratings without criteria, or naming them.
+        ten = parse_questions([{"questions": {"q": {"type": "score", "score_range": [1, 10]}}}])["q"]
+        self.assertEqual((ten["options"][0], ten["options"][-1], ten["score_range"]), ("1", "10", [1, 10]))
+        self.assertEqual([encode_answer(ten, a, "q") for a in (1, 7, 10.0, "7")], [0, 6, 9, 6])
+        for answer in (0, 11, 7.5):
+            with self.subTest(answer=answer), self.assertRaisesRegex(RecipeDataError, "score_range"):
+                encode_answer(ten, answer, "q")
+        named = parse_questions([{"questions": {"q": {"type": "score", "criteria": ["bad", "ok", "good"], "score_range": [0, 2]}}}])["q"]
+        self.assertEqual((encode_answer(named, 2, "q"), encode_answer(named, "ok", "q")), (2, 1))
+        for bad in (
+            [{"questions": {"q": {"type": "score", "criteria": ["a", "b"], "score_range": [1, 5]}}}],
+            [{"questions": {"q": {"type": "score", "score_range": [5, 1]}}}],
+            [{"questions": {"q": {"type": "score", "score_range": [1.5, 3]}}}],
+            [{"questions": {"q": {"type": "score", "score_range": [0, 1000]}}}],
+        ):
+            with self.subTest(bad), self.assertRaises(RecipeDataError):
+                parse_questions(bad)
         with self.assertRaisesRegex(RecipeDataError, "expected_output must map"):
             run_recipe("decision", CONFIG, [{**records(1)[0], "expected_output": "billing"}], self.tmpdir())
         with self.assertRaisesRegex(RecipeDataError, "expected_output answers"):

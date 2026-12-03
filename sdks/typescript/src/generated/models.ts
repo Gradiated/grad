@@ -479,6 +479,7 @@ export interface DatasetRecord {
   state?: unknown | undefined;
   questions?: Record<string, unknown> | undefined;
   expectedOutput?: unknown | undefined;
+  /** Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0. */
   scores?: Record<string, number> | undefined;
   metrics?: Record<string, number> | undefined;
   metadata?: Record<string, unknown> | undefined;
@@ -1542,6 +1543,8 @@ export interface RecipeSpec {
   beta?: number | undefined;
   models?: Array<string> | undefined;
   maxQualityDrop?: number | undefined;
+  /** RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]. */
+  scoreRange?: Array<number> | undefined;
   contextText?: string | undefined;
   numTokens?: number | undefined;
   temp?: number | undefined;

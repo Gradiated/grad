@@ -258,6 +258,10 @@ export const RecipeSpecSchema = z
     beta: z.number().positive().optional(),
     models: z.array(ModelIdSchema).optional(),
     max_quality_drop: z.number().min(0).max(0.5).optional(),
+    score_range: z.array(z.number()).length(2).optional().openapi({
+      description:
+        "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].",
+    }),
     context_text: z.string().max(4_000_000).optional(),
     num_tokens: z.number().int().min(16).max(4096).optional(),
     temp: z.number().positive().optional(),

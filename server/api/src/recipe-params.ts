@@ -15,6 +15,7 @@ const RECIPE_FIELDS = {
   rubric: ["router", "reward"],
   pricing: ["router"],
   fallback: ["router"],
+  score_range: ["router"],
   context_text: ["cartridge", "distill"],
   num_tokens: ["cartridge"],
   max_new_tokens: ["cartridge"],
@@ -286,6 +287,22 @@ export const resolveRecipeParams = (
       break;
     case "router":
       copy(ROUTER_KEYS);
+      if (recipe.score_range !== undefined) {
+        const [min = Number.NaN, max = Number.NaN] = recipe.score_range;
+        if (!Number.isFinite(min) || !Number.isFinite(max) || !(min < max)) {
+          throw invalid(
+            "recipe_param_invalid",
+            `recipe.score_range must be [min, max] with min < max, got [${min}, ${max}].`,
+          );
+        }
+        if (Array.isArray(recipe.rubric)) {
+          throw invalid(
+            "recipe_param_unsupported",
+            "recipe.score_range rescales scores already on your records; a Judge or validator rubric labels them in [0, 1]. Omit score_range.",
+          );
+        }
+        if (min !== 0 || max !== 1) params.score_range = [min, max];
+      }
       if (recipe.rubric !== undefined) {
         params.rubric =
           typeof recipe.rubric === "string" ? recipe.rubric : LABEL_SCORE;

@@ -5,7 +5,7 @@ import type {
   PlanRunRequest,
   RouterPlanSummary,
 } from "./contracts.js";
-import { promptMessages } from "./records.js";
+import { promptMessages, rescaleRouterScore } from "./records.js";
 import { promptTokens, type RenderOptions } from "./render.js";
 
 const MIN_RECOMMENDED_FOLD_GROUPS = 30;
@@ -49,6 +49,7 @@ const extractObserved = (
   record: DatasetRecord,
   candidatesSet: ReadonlySet<string>,
   rubric: string | undefined,
+  scoreRange: readonly number[] | undefined,
 ): {
   observed: Array<[string, number]>;
   modelField: string | null;
@@ -71,13 +72,18 @@ const extractObserved = (
       return { observed: [], modelField: model, hasNumericCost };
     }
 
-    return { observed: [[model, value]], modelField: model, hasNumericCost };
+    return {
+      observed: [[model, rescaleRouterScore(value, scoreRange)]],
+      modelField: model,
+      hasNumericCost,
+    };
   }
 
   const observed: Array<[string, number]> = [];
   for (const [k, v] of Object.entries(scores)) {
     const m = k.trim().toLowerCase();
-    if (candidatesSet.has(m)) observed.push([m, v]);
+    if (candidatesSet.has(m))
+      observed.push([m, rescaleRouterScore(v, scoreRange)]);
   }
 
   return { observed, modelField: null, hasNumericCost };
@@ -88,6 +94,7 @@ const collectSideGroups = (
   candidates: readonly string[],
   candidatesSet: ReadonlySet<string>,
   rubric: string | undefined,
+  scoreRange: readonly number[] | undefined,
   labelled: boolean,
   groupKeyOf: (record: DatasetRecord) => string,
   renderOptions: RenderOptions,
@@ -132,6 +139,7 @@ const collectSideGroups = (
       record,
       candidatesSet,
       rubric,
+      scoreRange,
     );
     if (observed.length === 0) continue;
 
@@ -270,6 +278,7 @@ export const analyzeRouterPlan = (input: {
     candidates,
     candidatesSet,
     rubric,
+    recipe.score_range,
     labelled,
     groupKeyOf,
     renderOptions,
@@ -280,6 +289,7 @@ export const analyzeRouterPlan = (input: {
     candidates,
     candidatesSet,
     rubric,
+    recipe.score_range,
     labelled,
     groupKeyOf,
     renderOptions,
