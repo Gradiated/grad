@@ -77,7 +77,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tracegen  # noqa: E402
 
-REPO = Path(os.environ.get("GRAD_REPO") or HERE.parents[2])  # the grad checkout under test
+REPO = Path(os.environ.get("GRAD_REPO") or HERE.parents[2])
+# Set by SIGTERM: threads polling a job (imports run in a pool) give up, so the run can stop.
+STOP = threading.Event()  # the grad checkout under test
 PAGE = os.sysconf("SC_PAGE_SIZE")
 MB = 1024 * 1024
 
@@ -512,6 +514,8 @@ class Run:
         job = self.api.post(f"/v1/datasets/{name}/imports", {"source": {"kind": "upload", "upload_id": upload_id, "format": "jsonl"},
                                                              "connector": "grad_trajectories"})
         while job["status"] not in ("completed", "failed"):
+            if STOP.is_set():
+                raise RuntimeError("stopped (SIGTERM)")
             time.sleep(0.5)
             job = self.api.get(f"/v1/imports/{job['id']}")
         if job["status"] == "failed":
@@ -1082,7 +1086,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--worker-image", help="the workers' container image (default python:<the venv's version>-slim)")
     args = ap.parse_args(argv)
     # SIGTERM (a VM runner or timeout stopping the run) still saves results and tears down.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    def _stop(*_: Any) -> None:
+        STOP.set()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, _stop)
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
     unknown = set(steps) - set(STEPS)
     if unknown:
