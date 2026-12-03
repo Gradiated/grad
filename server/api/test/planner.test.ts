@@ -365,6 +365,23 @@ describe("planRun", () => {
       "invalid_decision_schema",
       /only the keys 'true' and 'false'/,
     );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: "x",
+            questions: Object.fromEntries(
+              Array.from({ length: 64 }, (_, i) => [
+                `q${i}`,
+                { type: "noul", instructions: "w".repeat(4200) },
+              ]),
+            ),
+            expected_output: { q0: true },
+          },
+        ]),
+      "invalid_decision_schema",
+      /instructions and criteria take \d+ bytes as JSON; a decision model allows 262144/,
+    );
     const planned = plan({ kind: "decision", epochs: 3 }, decisions);
     expect(planned.estimated_steps).toBe(1);
     expect(planned.warnings.join(" ")).not.toMatch(/optimizer steps/);

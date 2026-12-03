@@ -330,6 +330,10 @@ class HeadTests(TempDirCase):
     def test_questions_answers_and_renderer_fallback(self) -> None:
         from grad_trainer.recipes.decision import encode_answer, make_renderer, parse_questions, prompt_sha256, reorder
 
+        long = {f"q{i}": {"type": "noul", "instructions": "w" * 4000} for i in range(64)}
+        self.assertEqual(len(parse_questions([{"questions": long}])[0]), 64)  # 64 x 4 KB fits 256 KiB
+        with self.assertRaisesRegex(RecipeDataError, "allows 262,144"):
+            parse_questions([{"questions": {**long, "q0": {"type": "noul", "instructions": "w" * 20_000}}}])
         self.assertEqual(prompt_sha256(), "f8e71d4fa9d0d25476e4b93b3046f8e4e313ec71917cfa3ca4227139f5ef7e47")
         questions, warnings = parse_questions([{"questions": {"q": {"type": "choice", "criteria": ["a", "b"]}}}])
         self.assertEqual((questions["q"]["options"], warnings), (["a", "b"], []))
@@ -354,6 +358,7 @@ class HeadTests(TempDirCase):
             [{"questions": {"q": {"type": "noul", "criteria": ["yes"]}}}],
             [{"questions": {"q": {"type": "noul", "criteria": {"true": "Yes", "maybe": "?"}}}}],
             [{"questions": {f"q{i}": {"type": "noul"} for i in range(65)}}],
+            [{"questions": {f"q{i}": {"type": "noul", "instructions": "w" * 4200} for i in range(64)}}],
             [{"questions": {"q": {"type": "essay"}}}],
             [{"questions": {"q": "noul"}}],
             [{"questions": ["q"]}],

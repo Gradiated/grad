@@ -76,6 +76,9 @@ ENCODE_BATCH_ROWS = 16
 MAX_NAME = 200
 #: Questions one decision model answers (the runtime and publish enforce the same).
 MAX_QUESTIONS = DECISION_MAX_QUESTIONS
+#: The trained questions' wording (instructions and criteria, as compact JSON) travels in
+#: manifest.json, which Gradiated Cloud's runtime reads up to 1 MiB: at most this many bytes.
+MAX_WORDING_BYTES = 256 * 1024
 #: Every head tensor is finite with |x| <= HEAD_MAX_ABS (artifact_formats checks bundles too).
 HEAD_MAX_ABS = DECISION_HEAD_MAX_ABS
 HEAD_FILE = "decision_head.safetensors"
@@ -170,6 +173,18 @@ def parse_questions(records: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[s
     if len(questions) > MAX_QUESTIONS:
         raise RecipeDataError(
             f"A decision model answers at most {MAX_QUESTIONS} questions; the records define {len(questions)}."
+        )
+    wording = len(
+        json.dumps(
+            {name: {"instructions": q["instructions"], "criteria": q["criteria"]} for name, q in questions.items()},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    )
+    if wording > MAX_WORDING_BYTES:
+        raise RecipeDataError(
+            f"The questions' instructions and criteria take {wording:,} bytes as JSON; a decision model allows "
+            f"{MAX_WORDING_BYTES:,} (they travel with the model and every request). Shorten them."
         )
     warnings = [
         f"Question '{name}' is worded differently across records; each record is read as written and the bundle keeps the first wording."
