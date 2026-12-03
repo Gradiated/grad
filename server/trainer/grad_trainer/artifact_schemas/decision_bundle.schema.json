@@ -2,25 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Gradiated/grad/blob/main/spec/artifacts/decision_bundle.schema.json",
   "title": "decision_bundle decision_config.json",
-  "description": "Decision model runtime config: questions (one head each), head layout and calibration.",
+  "description": "Decision model runtime config. format_version 3: per-question residual MLP heads on frozen gradiated/linden-1 (docs/ARTIFACT_FORMATS.md); 1 and 2: linear heads on a LoRA or frozen backbone.",
   "type": "object",
   "required": [
     "format",
-    "format_version",
-    "questions",
-    "temperatures",
-    "calibrated",
-    "head_file",
-    "adapter",
-    "pooling",
-    "hidden_size",
-    "max_seq_len",
-    "chat_template_kwargs",
-    "truncation_side",
-    "template_revision",
-    "base_model",
-    "base_model_repo",
-    "base_model_revision"
+    "format_version"
   ],
   "properties": {
     "format": {
@@ -29,170 +15,455 @@
     "format_version": {
       "enum": [
         1,
-        2
+        2,
+        3
       ]
-    },
-    "questions": {
-      "type": "object",
-      "minProperties": 1,
-      "propertyNames": {
-        "pattern": "^[^.]+$"
+    }
+  },
+  "if": {
+    "properties": {
+      "format_version": {
+        "const": 3
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "format",
+      "format_version",
+      "base_model",
+      "base_model_repo",
+      "base_model_revision",
+      "serving_revision",
+      "adapter",
+      "head",
+      "pooling",
+      "prompt_format",
+      "prompt_sha256",
+      "hidden_size",
+      "max_seq_len",
+      "questions",
+      "heads",
+      "calibrated",
+      "head_file"
+    ],
+    "properties": {
+      "base_model": {
+        "type": "string",
+        "minLength": 1
       },
-      "additionalProperties": {
+      "base_model_repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "base_model_revision": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^[0-9a-f]{40}$",
+        "description": "The BF16 Hub commit features were extracted with (null only for test/* dev models)."
+      },
+      "serving_revision": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^[0-9a-f]{40}$",
+        "description": "The commit Gradiated Cloud's linden-1 runtime serves these heads on (null for test/* dev models)."
+      },
+      "adapter": {
         "type": "object",
         "required": [
-          "type",
-          "options"
+          "kind"
         ],
         "properties": {
-          "type": {
-            "enum": [
-              "choice",
-              "noul",
-              "score"
-            ]
-          },
-          "options": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+          "kind": {
+            "const": "frozen_head"
           }
         },
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "type": {
-                  "const": "noul"
-                }
-              }
-            },
-            "then": {
-              "properties": {
-                "options": {
-                  "maxItems": 0
-                }
-              }
-            },
-            "else": {
-              "properties": {
-                "options": {
-                  "minItems": 2,
-                  "uniqueItems": true
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "temperatures": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "number",
-        "exclusiveMinimum": 0
-      }
-    },
-    "calibrated": {
-      "type": "boolean"
-    },
-    "head_file": {
-      "const": "decision_head.safetensors"
-    },
-    "adapter": {
-      "type": "object",
-      "required": [
-        "kind"
-      ],
-      "properties": {
-        "kind": {
-          "enum": [
-            "lora",
-            "frozen_head"
-          ]
-        },
-        "rank": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "alpha": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "target_modules": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          }
-        }
+        "additionalProperties": false
       },
-      "if": {
+      "head": {
+        "type": "object",
+        "required": [
+          "kind",
+          "hidden",
+          "activation",
+          "layer_norm_eps"
+        ],
         "properties": {
           "kind": {
-            "const": "lora"
+            "const": "residual_mlp"
+          },
+          "hidden": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "activation": {
+            "const": "gelu_erf"
+          },
+          "layer_norm_eps": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "pooling": {
+        "const": "answer_token"
+      },
+      "prompt_format": {
+        "const": "linden@1"
+      },
+      "prompt_sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "hidden_size": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "max_seq_len": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "questions": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "pattern": "^[^.]{1,200}$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "required": [
+            "type",
+            "options",
+            "instructions",
+            "criteria"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "choice",
+                "noul",
+                "score"
+              ]
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 2,
+              "maxItems": 255,
+              "uniqueItems": true
+            },
+            "instructions": {
+              "description": "The question's SystemOne instructions as trained (any JSON value), or null."
+            },
+            "criteria": {
+              "type": [
+                "object",
+                "array",
+                "null"
+              ],
+              "description": "The question's SystemOne criteria as trained: choice keys in options order."
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "noul"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "options": {
+                    "const": [
+                      "true",
+                      "false"
+                    ]
+                  },
+                  "criteria": {
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "choice"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "criteria": {
+                    "type": "object",
+                    "minProperties": 2
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "score"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "criteria": {
+                    "type": "array",
+                    "minItems": 2
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "heads": {
+        "type": "object",
+        "propertyNames": {
+          "pattern": "^[^.]{1,200}$"
+        },
+        "additionalProperties": {
+          "type": "object",
+          "required": [
+            "init",
+            "temperature",
+            "outputs",
+            "loss"
+          ],
+          "properties": {
+            "init": {
+              "enum": [
+                "residual",
+                "cold"
+              ]
+            },
+            "temperature": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "outputs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "loss": {
+              "enum": [
+                "cross_entropy",
+                "bce_with_logits",
+                "ce_emd"
+              ]
+            }
           }
         }
       },
-      "then": {
-        "required": [
-          "rank",
-          "alpha",
-          "target_modules"
-        ]
+      "calibrated": {
+        "type": "boolean"
+      },
+      "head_file": {
+        "const": "decision_head.safetensors"
       }
-    },
-    "pooling": {
-      "const": "last_token"
-    },
-    "hidden_size": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "max_seq_len": {
-      "type": "integer",
-      "minimum": 1
-    },
-    "chat_template_kwargs": {
-      "type": "object",
-      "required": [
-        "add_generation_prompt",
-        "enable_thinking"
-      ],
-      "properties": {
-        "add_generation_prompt": {
-          "const": true
+    }
+  },
+  "else": {
+    "required": [
+      "format",
+      "format_version",
+      "questions",
+      "temperatures",
+      "calibrated",
+      "head_file",
+      "adapter",
+      "pooling",
+      "hidden_size",
+      "max_seq_len",
+      "chat_template_kwargs",
+      "truncation_side",
+      "template_revision",
+      "base_model",
+      "base_model_repo",
+      "base_model_revision"
+    ],
+    "properties": {
+      "questions": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "pattern": "^[^.]+$"
         },
-        "enable_thinking": {
-          "type": "boolean"
+        "additionalProperties": {
+          "type": "object",
+          "required": [
+            "type",
+            "options"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "choice",
+                "noul",
+                "score"
+              ]
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "type": {
+                    "const": "noul"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "options": {
+                    "maxItems": 0
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "options": {
+                    "minItems": 2,
+                    "uniqueItems": true
+                  }
+                }
+              }
+            }
+          ]
         }
+      },
+      "temperatures": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "calibrated": {
+        "type": "boolean"
+      },
+      "head_file": {
+        "const": "decision_head.safetensors"
+      },
+      "adapter": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "lora",
+              "frozen_head"
+            ]
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "alpha": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "target_modules": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "lora"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "rank",
+            "alpha",
+            "target_modules"
+          ]
+        }
+      },
+      "pooling": {
+        "const": "last_token"
+      },
+      "hidden_size": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "max_seq_len": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "chat_template_kwargs": {
+        "type": "object",
+        "required": [
+          "add_generation_prompt",
+          "enable_thinking"
+        ],
+        "properties": {
+          "add_generation_prompt": {
+            "const": true
+          },
+          "enable_thinking": {
+            "type": "boolean"
+          }
+        }
+      },
+      "truncation_side": {
+        "const": "left"
+      },
+      "template_revision": {
+        "type": "string",
+        "minLength": 1
+      },
+      "preserve_thinking": {
+        "type": "boolean"
+      },
+      "base_model": {
+        "type": "string",
+        "minLength": 1
+      },
+      "base_model_repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "base_model_revision": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1
       }
-    },
-    "truncation_side": {
-      "const": "left"
-    },
-    "template_revision": {
-      "type": "string",
-      "minLength": 1
-    },
-    "preserve_thinking": {
-      "type": "boolean"
-    },
-    "base_model": {
-      "type": "string",
-      "minLength": 1
-    },
-    "base_model_repo": {
-      "type": "string",
-      "minLength": 1
-    },
-    "base_model_revision": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "minLength": 1
     }
   }
 }

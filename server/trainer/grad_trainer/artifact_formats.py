@@ -28,11 +28,12 @@ FORMAT_VERSIONS: dict[str, int] = {
     "cartridge": 2,
     "encoder_safetensors": 2,
     "router_bundle": 2,
-    "decision_bundle": 2,
+    "decision_bundle": 3,
     "reward_bundle": 2,
     "reference": 2,
 }
-READABLE_VERSIONS = (1, 2)
+#: Version 3 is decision_bundle only: per-question residual MLP heads on frozen linden-1.
+READABLE_VERSIONS = (1, 2, 3)
 #: The file each format's ``<format>.schema.json`` validates (for a cartridge, the safetensors header).
 CONFIG_FILES: dict[str, str] = {
     "peft_lora": "adapter_config.json",
@@ -97,6 +98,48 @@ def validate_bundle(manifest: dict[str, Any], root: Path) -> None:
     check(fmt, config, CONFIG_FILES[fmt])
     if fmt in ("router_bundle", "decision_bundle", "reward_bundle"):
         needed = [config["head_file"]] + (list(ADAPTER_FILES) if config["adapter"]["kind"] == "lora" else [])
+        if fmt == "decision_bundle" and config["format_version"] >= 3:
+            check_decision_heads(config, root / config["head_file"])
         missing = [name for name in needed if name not in manifest["files"]]
         if missing:
             raise ValueError(f"{fmt} bundle is missing {missing}.")
+
+
+#: decision_bundle v3: each question's tensors, by name suffix -> shape (H hidden size, D head width, K outputs).
+DECISION_HEAD_TENSORS = ("alpha", "norm.weight", "norm.bias", "fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias")
+
+
+def decision_head_shapes(hidden_size: int, width: int, outputs: int) -> dict[str, list[int]]:
+    return {
+        "alpha": [1],
+        "norm.weight": [hidden_size],
+        "norm.bias": [hidden_size],
+        "fc1.weight": [width, hidden_size],
+        "fc1.bias": [width],
+        "fc2.weight": [outputs, width],
+        "fc2.bias": [outputs],
+    }
+
+
+def check_decision_heads(config: dict[str, Any], head_path: Path) -> None:
+    """decision_bundle v3: the head file holds exactly each question's F32 tensors at the
+    shapes ``decision_config.json`` implies, and the heads match the questions."""
+    questions, heads = config["questions"], config["heads"]
+    if set(questions) != set(heads):
+        raise ValueError(f"decision_config.json heads {sorted(heads)} don't match questions {sorted(questions)}.")
+    expected: dict[str, list[int]] = {}
+    for name, question in questions.items():
+        outputs = 1 if question["type"] == "noul" else len(question["options"])
+        if heads[name]["outputs"] != outputs:
+            raise ValueError(f"decision_config.json heads/{name}/outputs is {heads[name]['outputs']}, expected {outputs}.")
+        shapes = decision_head_shapes(config["hidden_size"], config["head"]["hidden"], outputs)
+        expected.update({f"{name}.{suffix}": shape for suffix, shape in shapes.items()})
+    header = {k: v for k, v in safetensors_header(head_path).items() if k != "__metadata__"}
+    if set(header) != set(expected):
+        missing, extra = sorted(set(expected) - set(header)), sorted(set(header) - set(expected))
+        raise ValueError(f"{head_path.name} tensors don't match the questions (missing {missing}, unexpected {extra}).")
+    for tensor, info in header.items():
+        if info.get("dtype") != "F32" or list(info.get("shape", [])) != expected[tensor]:
+            raise ValueError(
+                f"{head_path.name}: {tensor} is {info.get('dtype')} {info.get('shape')}, expected F32 {expected[tensor]}."
+            )

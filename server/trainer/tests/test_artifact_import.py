@@ -296,6 +296,69 @@ class ArtifactImportTests(TorchCase):
             self.run_dir(router, "router_bundle")
         self.assertTrue(str(ctx.exception).startswith("router_head.safetensors: weight has width"), ctx.exception)
 
+    def test_decision_bundle_v3_uploads(self) -> None:
+        import torch
+        from safetensors.torch import save_file
+
+        from fixtures.tiny_models import ensure_tiny_models
+        from grad_trainer.artifact_formats import decision_head_shapes
+
+        width = json.loads((ensure_tiny_models()[QWEN_ID] / "config.json").read_text())["hidden_size"]
+        bundle = self.tmpdir() / "decision"
+        bundle.mkdir()
+        config = {
+            "format": "decision_bundle", "format_version": 3, "base_model": QWEN_ID, "base_model_repo": QWEN_ID,
+            "base_model_revision": None, "serving_revision": None, "adapter": {"kind": "frozen_head"},
+            "head": {"kind": "residual_mlp", "hidden": 8, "activation": "gelu_erf", "layer_norm_eps": 1e-5},
+            "pooling": "answer_token", "prompt_format": "linden@1",
+            "prompt_sha256": "f8e71d4fa9d0d25476e4b93b3046f8e4e313ec71917cfa3ca4227139f5ef7e47",
+            "hidden_size": width, "max_seq_len": 8192,
+            "questions": {
+                "tier": {"type": "choice", "options": ["b", "a"], "instructions": None, "criteria": {"b": None, "a": "A"}},
+                "ok": {"type": "noul", "options": ["true", "false"], "instructions": "OK?", "criteria": None},
+            },
+            "heads": {
+                "tier": {"init": "cold", "temperature": 0.9, "outputs": 2, "loss": "cross_entropy"},
+                "ok": {"init": "residual", "temperature": 1.2, "outputs": 1, "loss": "bce_with_logits"},
+            },
+            "calibrated": True, "head_file": "decision_head.safetensors",
+        }
+
+        def write(cfg: dict[str, Any], tensors: dict[str, Any] | None = None) -> None:
+            (bundle / "decision_config.json").write_text(json.dumps(cfg))
+            if tensors is None:
+                tensors = {
+                    f"{name}.{suffix}": torch.zeros(shape)
+                    for name, outputs in (("tier", 2), ("ok", 1))
+                    for suffix, shape in decision_head_shapes(width, 8, outputs).items()
+                }
+            save_file(tensors, str(bundle / "decision_head.safetensors"))
+
+        write(config)
+        manifest = self.run_dir(bundle, "decision_bundle").manifest
+        self.assertEqual((manifest["format_version"], manifest["recipe_kind"]), (3, "decision"))
+        self.assertEqual(manifest["questions"], config["questions"])
+        self.assertEqual(manifest["adapter"], {"kind": "frozen_head"})
+        self.assertIsNone(manifest["serving_revision"])
+        self.assertEqual(manifest["prompt_format"], "linden@1")
+
+        good = {f"{n}.{k}": torch.zeros(v) for n, o in (("tier", 2), ("ok", 1)) for k, v in decision_head_shapes(width, 8, o).items()}
+        for cfg, tensors, message in (
+            ({**config, "prompt_sha256": "0" * 64}, None, "decision_config.json: prompt_sha256"),
+            ({**config, "base_model_repo": "someone/else"}, None, "decision_config.json: base_model_repo"),
+            ({**config, "hidden_size": width + 1}, None, "decision_config.json: hidden size"),
+            ({**config, "pooling": "last_token"}, None, "decision_config.json: .*pooling"),
+            ({**config, "heads": {**config["heads"], "ok": {**config["heads"]["ok"], "outputs": 2}}}, None, "outputs is 2, expected 1"),
+            ({**config, "heads": {"tier": config["heads"]["tier"]}}, None, "heads .* don't match questions"),
+            (config, {**good, "ok.fc1.weight": torch.zeros(8, width + 1)}, r"ok.fc1.weight is F32 \[8, 33\]"),
+            (config, {**good, "tier.alpha": torch.zeros(1, dtype=torch.bfloat16)}, "tier.alpha is BF16"),
+            (config, {k: v for k, v in good.items() if k != "ok.alpha"}, r"missing \['ok.alpha'\]"),
+        ):
+            with self.subTest(message):
+                write(cfg, tensors)
+                with self.assertRaisesRegex(InvalidArtifact, message):
+                    self.run_dir(bundle, "decision_bundle")
+
     def test_a_hub_base_fetches_only_its_config(self) -> None:
         from grad_trainer import models
 
@@ -306,8 +369,15 @@ class ArtifactImportTests(TorchCase):
             "huggingface_hub.hf_hub_download", return_value=str(snapshot / "config.json")
         ) as fetch:
             resolved, config = models.resolve_config("qwen/qwen3-8b")
-        fetch.assert_called_once_with("Qwen/Qwen3-8B", "config.json", local_files_only=mock.ANY)
+        fetch.assert_called_once_with("Qwen/Qwen3-8B", "config.json", revision=None, local_files_only=mock.ANY)
         self.assertEqual((resolved.repo, resolved.revision, config["model_type"]), ("Qwen/Qwen3-8B", "e" * 40, "qwen3"))
+        # A pinned catalog model fetches its pinned commit (linden-1: the decision recipe's BF16 weights).
+        with mock.patch.dict("os.environ", {"GRAD_MODEL_PATHS": "{}", "GRAD_MODELS_MIRROR": ""}), mock.patch(
+            "huggingface_hub.hf_hub_download", return_value=str(snapshot / "config.json")
+        ) as fetch:
+            models.resolve_config("gradiated/linden-1")
+        pinned = models.BUILTIN_MODELS["gradiated/linden-1"].revision
+        fetch.assert_called_once_with("gradiated/linden-1", "config.json", revision=pinned, local_files_only=mock.ANY)
 
     def test_hf_import_pins_the_commit_and_sends_only_the_workspace_token(self) -> None:
         files = {p.name: p.read_bytes() for p in self.lora.iterdir()}
