@@ -56,6 +56,45 @@ class DecisionTests(TorchCase):
         self.assertIn("mae", report["heads"]["effort"])
         self.assertIsNotNone(report["ece"])
         self.assertTrue(any("placeholder" in w for w in report["warnings"]))  # the tiny tokenizer's labels
+        # Run report contract v1 (docs/RUN_REPORTS.md): what was trained, curves, labels, calibration.
+        section = report["decision"]
+        self.assertEqual((section["version"], section["backbone"]["model"], section["backbone"]["frozen"]), (1, QWEN_ID, True))
+        self.assertEqual(section["head"], {"kind": "residual_mlp", "hidden": 256})
+        self.assertEqual(section["data"], {"records": 48, "skipped": {"unanswered": 0, "too_long": 0}})
+        self.assertEqual(list(section["questions"]), ["category", "urgent", "effort"])
+        cat = section["questions"]["category"]
+        self.assertEqual((cat["type"], cat["options"]), ("choice", ["billing", "technical", "other"]))
+        self.assertEqual(cat["option_text"], {"billing": "Charges", "technical": "Broken", "other": "Else"})
+        self.assertEqual(cat["examples"]["train"] + cat["examples"]["selection"] + cat["examples"]["report"], 48)
+        self.assertEqual(sum(cat["labels"]["report"].values()), cat["examples"]["report"])
+        self.assertEqual(section["questions"]["urgent"]["text"], "Immediate?")
+        self.assertEqual(set(section["questions"]["urgent"]["labels"]["train"]), {"true", "false"})
+        self.assertEqual(section["questions"]["effort"]["options"], ["Can wait", "Today", "Now"])
+        training = cat["training"]
+        self.assertEqual(len(training["curves"]), 4)  # residual and cold, two LRs each
+        kept = next(c for c in training["curves"] if (c["init"], c["lr"]) == (training["init"], training["lr"]))
+        self.assertEqual(kept["epochs"][0]["epoch"], 0)
+        self.assertEqual(len(kept["epochs"]), training["epochs_run"] + 1)
+        self.assertIn(training["best_epoch"], [p["epoch"] for p in kept["epochs"]])
+        best = next(p for p in kept["epochs"] if p["epoch"] == training["best_epoch"])
+        self.assertAlmostEqual(best["selection_loss"], training["selection_loss"], places=3)
+        self.assertEqual(sum(b["count"] for b in cat["calibration"]), cat["examples"]["report"])
+        self.assertLessEqual(len(json.dumps(section)), 64 * 1024)
+        # Held-out examples: the report fold first, each answered question's label and answer.
+        examples = out.examples
+        self.assertGreater(len(examples), 0)
+        self.assertEqual(examples[0]["fold"], "report")
+        self.assertEqual(sum(e["fold"] == "report" for e in examples), report["eval_examples"])
+        first = examples[0]
+        self.assertTrue(first["messages"][0]["content"].startswith('{"ticket": '))
+        self.assertEqual(set(first["decision"]["answers"]), {"category", "urgent", "effort"})
+        urgent = first["decision"]["answers"]["urgent"]
+        self.assertIsInstance(urgent["gold"], bool)
+        self.assertAlmostEqual(urgent["probabilities"]["true"] + urgent["probabilities"]["false"], 1.0, places=3)
+        effort = first["decision"]["answers"]["effort"]
+        self.assertIn(effort["gold"], ["Can wait", "Today", "Now"])
+        self.assertIn("expected", effort)
+        self.assertEqual(effort["correct"], effort["gold"] == effort["predicted"])
         # Gradiated Cloud's publish reads only manifest.json: the backbone, revisions and questions.
         self.assertEqual(out.manifest["questions"]["urgent"], {"type": "noul", "options": ["true", "false"], "instructions": "Immediate?", "criteria": None})
         self.assertEqual(out.manifest["adapter"], {"kind": "frozen_head"})
@@ -145,6 +184,11 @@ class DecisionTests(TorchCase):
         self.assertIsNone(out.eval_report["ece"])
         self.assertIsNone(out.eval_report["eval_loss"])
         self.assertEqual(out.eval_report["heads"], {name: None for name in QUESTIONS})
+        section = out.eval_report["decision"]
+        curves = section["questions"]["category"]["training"]["curves"]
+        self.assertEqual([(c["init"], c["epochs"][1]["selection_loss"]) for c in curves], [("residual", None)])
+        self.assertIsNone(section["questions"]["category"]["calibration"])
+        self.assertEqual(out.examples, [])
         self.assertTrue(any("not early-stopped" in w for w in out.eval_report["warnings"]))
         config = json.loads((out.artifact_dir / "decision_config.json").read_text())
         self.assertFalse(config["calibrated"])
@@ -167,6 +211,13 @@ class DecisionTests(TorchCase):
         self.assertTrue(any("no answers" in w for w in warnings), warnings)
         self.assertTrue(any("over max_seq_len (1500 tokens)" in w for w in warnings), warnings)
         self.assertTrue(any("'never' has no training answers" in w for w in warnings), warnings)
+        section = out.eval_report["decision"]
+        self.assertEqual(section["data"]["skipped"], {"unanswered": 1, "too_long": 1})
+        self.assertIsNone(section["questions"]["never"]["training"])  # zero-shot: nothing trained
+        self.assertEqual(section["questions"]["never"]["examples"], {"train": 0, "selection": 0, "report": 0})
+        for example in out.examples:
+            self.assertEqual(example["messages"][0]["role"], "user")  # a chat state stays a chat
+            self.assertEqual(set(example["decision"]["answers"]), {"urgent"})
         config = json.loads((out.artifact_dir / "decision_config.json").read_text())
         self.assertEqual(config["max_seq_len"], 1500)
         self.assertEqual(config["questions"]["never"]["criteria"], {"a": None, "b": None})
@@ -219,6 +270,13 @@ class HeadTests(TempDirCase):
         train, select = dh.Fold(h[:80], informative[:80] * 0, y[:80]), dh.Fold(h[80:], informative[80:] * 0, y[80:])
         fit = dh.fit_head("choice", 3, train, select, seed=0)
         self.assertEqual(set(fit.epochs), {"residual@0.0003", "residual@0.001", "cold@0.0003", "cold@0.001"})
+        self.assertEqual([(c["init"], c["lr"]) for c in fit.curves], [("residual", 3e-4), ("residual", 1e-3), ("cold", 3e-4), ("cold", 1e-3)])
+        for curve in fit.curves:
+            self.assertEqual([p["epoch"] for p in curve["epochs"]], list(range(fit.epochs[f"{curve['init']}@{curve['lr']:g}"] + 1)))
+        kept = next(c for c in fit.curves if (c["init"], c["lr"]) == (fit.init, fit.lr))
+        self.assertEqual(min(p["selection_loss"] for p in kept["epochs"]), fit.select_loss)
+        self.assertEqual(kept["epochs"][fit.best_epoch]["selection_loss"], fit.select_loss)
+        self.assertEqual(fit.epochs_run, len(kept["epochs"]) - 1)
         self.assertGreater(float((dh.head_logits(fit.head, "choice", select, 3).argmax(1) == y[80:]).float().mean()), 0.9)
 
         # linden-1 already right: the residual start (zero-shot) is a candidate and can't lose.

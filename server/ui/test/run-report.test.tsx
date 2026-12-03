@@ -172,7 +172,8 @@ describe("router and decision run pages", () => {
     select.value = "category";
     select.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => expect(server.calls.some((c) => c.path.includes("question=category"))).toBe(true));
-    expect(container.textContent).toContain("class SupportTriage(BaseModel)");
+    expect(container.textContent).not.toContain("class SupportTriage(BaseModel)"); // typed snippets wait for the SDK release (SHOW_SDK_SNIPPETS)
+    expect(container.textContent).toContain(`grad deploy ${DECISION.id} --model support-triage`);
   });
 
   it("says examples and curves come later while a router trains", async () => {

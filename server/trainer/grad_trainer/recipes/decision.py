@@ -42,6 +42,7 @@ import torch
 from safetensors.torch import save_file
 
 from .. import decision_heads as dh
+from .. import decision_report as dr
 from .. import linden_prompt, score_labels
 from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FORMAT_VERSIONS
 from ..backends import torch_common as tc
@@ -50,6 +51,7 @@ from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..splits import two_folds
 from ..trainer import EvalResult
+from ..run_examples import MAX_EXAMPLES, bound_messages
 from .base import RecipeRunner
 from .data import record_id
 
@@ -83,6 +85,10 @@ MAX_WORDING_BYTES = 256 * 1024
 #: Every head tensor is finite with |x| <= HEAD_MAX_ABS (artifact_formats checks bundles too).
 HEAD_MAX_ABS = DECISION_HEAD_MAX_ABS
 HEAD_FILE = "decision_head.safetensors"
+#: Held-out records whose input the run report keeps for its examples, and the characters kept
+#: per message (bounded at the split: the records themselves are released after it).
+REPORT_INPUT_RECORDS = 1500
+REPORT_INPUT_CHARS = 2000
 CONFIG_FILE = "decision_config.json"
 
 DECISION_BACKBONE = f"per-question heads on frozen {DECISION_BASE_MODEL} (adapter '{DECISION_ADAPTER_KIND}')"
@@ -412,6 +418,19 @@ def question_fold(pairs: Sequence[dict[str, Any]], name: str) -> dh.Fold:
     )
 
 
+def held_out_inputs(records: Sequence[dict[str, Any]], *, offset: int) -> dict[str, tuple[list[dict[str, str]], bool]]:
+    """What linden-1 read for each held-out record (the first REPORT_INPUT_RECORDS), as bounded chat
+    messages for the run report's examples; records without a state are left out."""
+    inputs: dict[str, tuple[list[dict[str, str]], bool]] = {}
+    for index, rec in enumerate(records[:REPORT_INPUT_RECORDS]):
+        try:
+            state = record_state(rec, index + offset)
+        except RecipeDataError:
+            continue
+        inputs[record_id(rec, index + offset)] = bound_messages(dr.state_messages(state), REPORT_INPUT_CHARS)
+    return inputs
+
+
 def bundle_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """``decision_config.json`` questions: type, trained option order, and the SystemOne wording."""
     return {
@@ -458,6 +477,9 @@ class DecisionTask(TorchTask):
         if not self.train:
             raise RecipeDataError("DecisionModelRecipe needs training records with expected_output answers.")
         self.select_fold, self.report_fold = two_folds(held, [p["key"] for p in held], spec.split.seed)
+        self.record_count = len(train) + len(held_out)
+        self.skipped = {k: skipped[k] + held_skipped[k] for k in skipped}
+        self.example_inputs = held_out_inputs(held_out, offset=len(train))
         if skipped["unanswered"] + held_skipped["unanswered"]:
             self.warnings.append(
                 f"{skipped['unanswered'] + held_skipped['unanswered']} records had no answers for any question and were skipped."
@@ -532,6 +554,8 @@ class DecisionTask(TorchTask):
                 self.fits[name] = {
                     "init": fit.init, "lr": fit.lr, "select_loss": fit.select_loss,
                     "zero_shot_select_loss": fit.zero_shot_loss, "epochs": fit.epochs,
+                    "best_epoch": fit.best_epoch, "epochs_run": fit.epochs_run,
+                    "early_stopped": fit.early_stopped, "curves": fit.curves,
                 }
         return {"loss": self._loss(self.train), "grad_norm": 0.0}
 
@@ -614,7 +638,15 @@ class DecisionTask(TorchTask):
         else:
             warnings.append("The held-out report fold is empty: decision metrics are null.")
         eces = [h["ece"] for h in heads.values() if h and h.get("ece") is not None]
+        decision: dict[str, Any] | None = None
+        try:
+            decision, note = dr.fit_section(self._decision_section())
+            if note:
+                warnings.append(note)
+        except Exception:  # noqa: BLE001 - optional report data never fails a run that trained
+            log.warning("the decision run report section failed; the run completes without it", exc_info=True)
         return {
+            **({"decision": decision} if decision is not None else {}),
             "eval_examples": len({p["record"] for p in self.report_fold}),
             "selection_examples": len({p["record"] for p in self.select_fold}),
             "eval_loss": self._loss(self.report_fold) if self.report_fold else None,
@@ -622,6 +654,99 @@ class DecisionTask(TorchTask):
             "heads": heads or {name: None for name in self.questions},
             "warnings": warnings,
         }
+
+    def _decision_section(self) -> dict[str, Any]:
+        """``eval_report.decision`` (run report contract v1, docs/RUN_REPORTS.md)."""
+        revision, serving = self._revisions()
+        questions: dict[str, Any] = {}
+        for name, q in self.questions.items():
+            options, option_text = dr.display_options(q)
+            ys = {
+                fold: [p["y"] for p in pairs if p["q"] == name]
+                for fold, pairs in (("train", self.train), ("selection", self.select_fold), ("report", self.report_fold))
+            }
+            fit = self.fits.get(name) or {}
+            training = None
+            if fit.get("curves"):
+                training = {
+                    "init": fit.get("init", "residual"),
+                    "lr": fit.get("lr"),
+                    "best_epoch": fit.get("best_epoch"),
+                    "epochs_run": int(fit.get("epochs_run") or 0),
+                    "patience": dh.PATIENCE,
+                    "early_stopped": bool(fit.get("early_stopped")),
+                    "zero_shot_selection_loss": dr._round(fit.get("zero_shot_select_loss")),
+                    "selection_loss": dr._round(fit.get("select_loss")),
+                    "curves": [
+                        {"init": c["init"], "lr": c["lr"], "epochs": dr.curve_points(c["epochs"])} for c in fit["curves"]
+                    ],
+                }
+            calibration = None
+            if ys["report"]:
+                logits, data = self._logits(self.report_fold, name)
+                probs = dh.probabilities(q["type"], logits, self.temperatures[name])
+                calibration = dr.calibration_bins(q["type"], probs, data.y.tolist())
+            questions[name] = {
+                "type": q["type"],
+                "text": dr._text(q.get("instructions"), dr.MAX_TEXT_CHARS),
+                "options": options,
+                **({"option_text": option_text} if option_text else {}),
+                "examples": {fold: len(v) for fold, v in ys.items()},
+                "labels": {fold: dr.label_counts(q["type"], options, ys[fold]) for fold in ("train", "report")},
+                "training": training,
+                "calibration": calibration,
+            }
+        return {
+            "version": 1,
+            "backbone": {
+                "model": self.resolved.model_id,
+                "revision": revision,
+                "serving_revision": serving,
+                "frozen": True,
+                "max_seq_len": self.max_len,
+            },
+            "head": {"kind": "residual_mlp", "hidden": dh.HIDDEN},
+            "data": {"records": self.record_count, "skipped": dict(self.skipped)},
+            "questions": questions,
+        }
+
+    def report_examples(self) -> list[dict[str, Any]]:
+        """Held-out records with every answered question's label and the model's answer: the
+        report fold first, then the selection fold, at most MAX_EXAMPLES records."""
+        picked: list[tuple[str, str, str]] = []
+        for fold, pairs in (("report", self.report_fold), ("selection", self.select_fold)):
+            keys = {p["record"]: p["key"] for p in pairs}
+            picked.extend((fold, rid, key) for rid, key in keys.items())
+        picked = picked[:MAX_EXAMPLES]
+        wanted = {rid for _, rid, _ in picked}
+        answers: dict[str, dict[str, Any]] = {rid: {} for rid in wanted}
+        for pairs in (self.report_fold, self.select_fold):
+            for name, q in self.questions.items():
+                rows = [p for p in pairs if p["q"] == name]
+                if not rows or not any(p["record"] in wanted for p in rows):
+                    continue
+                logits, _ = self._logits(pairs, name)
+                probs = dh.probabilities(q["type"], logits, self.temperatures[name])
+                options, _ = dr.display_options(q)
+                for p, row in zip(rows, probs):
+                    if p["record"] in wanted:
+                        answers[p["record"]][name] = dr.answer(q["type"], options, row, float(p["y"]))
+        out = []
+        for i, (fold, rid, key) in enumerate(picked):
+            messages, truncated = self.example_inputs.get(rid, ([], True))
+            out.append(
+                {
+                    "id": f"d{i}",
+                    "record_id": rid,
+                    "session_id": key if key != rid else None,
+                    "fold": fold,
+                    "messages": messages,
+                    "truncated": truncated,
+                    "router": None,
+                    "decision": {"answers": answers[rid]},
+                }
+            )
+        return out
 
     def _head_report(self, name: str) -> dict[str, Any] | None:
         q = self.questions[name]

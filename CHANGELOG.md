@@ -15,6 +15,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   - **Routers (breaking for typed languages):** `client.router(name, candidates=Models)` takes optional native candidates (a `Literal`/`Enum`, an `as const` array or `z.enum`, a Go string type with `Values()`, a serde enum) that type `pick.model` and are checked against the deployed router's; a mismatch fails open unless `strict`. `fallback` is optional (default: the trained fallback). Names may omit the organization (`support-router`, `support-router@v3`). Selections add `id` and `version`. Go's handle type is now `RouterHandle[M]` (`grad.Router[M](client, name, opts)`; `client.Router` returns `RouterHandle[string]`) and `RouterSelection` became generic (`RouterSelection[M]`), so code naming `*grad.RouterSelection` must write `*grad.RouterSelection[string]`. Rust's `client.router::<M>(name, options)` returns a `Result<Router<M>>` with `RouterOptions.fallback: Option<String>`; `SelectOptions<M>` types `candidates` and `fallback`, `select_among(&messages, &[M], ...)` restricts one call, and candidate enums derive `Serialize` too. Without a known fallback, a router's first call waits for its metadata (the trained fallback) under its own budget, so the default mode doesn't raise on a cold start. After a failed metadata load, calls fall back at once for 30 s instead of retrying the load (or waiting for it) on every call.
   - **`client.deploy(artifact_or_run, model=, version=, promote=True, wait=True)`** in all four SDKs calls the same Cloud routes as `grad deploy` and returns the deployment's `model`, `version` and `status` (`serving`, `available`, `pending`); `client.model(name)` returns an untyped handle (`kind`, `contract`, `versions`).
   - Errors from Gradiated Cloud's inference gateway (`{"error": {"code", "message"}}`) now carry their code and message in every SDK's API errors.
+- **Decision runs fill their run page.** The decision recipe writes `eval_report.decision` (run report contract v1, `docs/RUN_REPORTS.md`):
+  - each question's type, options, wording, and examples and label counts per fold;
+  - its train and held-out loss per epoch for every (init, LR) run, with the kept run's best epoch and early stopping;
+  - its report-fold calibration;
+  - the records used and skipped.
+
+  The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
+- **The run page shows `grad deploy` without the typed SDK snippets.** The snippets call the typed deployed-model handles, which aren't released yet. They're behind `SHOW_SDK_SNIPPETS` in the web UI.
 
 ## [0.2.0-alpha.19] - 2026-12-03
 
