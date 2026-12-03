@@ -27,6 +27,12 @@ import {
   estimateDurationS,
   requiredGpuMemoryGb,
 } from "./gpu-profile.js";
+import {
+  checkDecisionLabels,
+  type DecisionQuestionSpec,
+  normalizeDecisionQuestions,
+  recordQuestions,
+} from "./decision-schema.js";
 import { resolveRecipeParams } from "./recipe-params.js";
 import {
   assessRecipeUsability,
@@ -387,8 +393,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const decisionPrompts = (
   record: DatasetRecord,
   charsPerToken: number | undefined,
+  schema?: Record<string, DecisionQuestionSpec>,
 ): number[] => {
-  const questions = isRecord(record.questions) ? record.questions : {};
+  const questions = recordQuestions(record, schema);
   const expected = isRecord(record.expected_output)
     ? record.expected_output
     : {};
@@ -649,8 +656,15 @@ const countTokens = (
     // (recipes/decision.py prepare). Records with a prompt over maxSeqLen are
     // skipped, not truncated: `truncated` counts them.
     trainItems = 0;
+    const schema = recipe.questions as
+      | Record<string, DecisionQuestionSpec>
+      | undefined;
     for (const record of train) {
-      const prompts = decisionPrompts(record, renderOptions.charsPerToken);
+      const prompts = decisionPrompts(
+        record,
+        renderOptions.charsPerToken,
+        schema,
+      );
       if (prompts.some((t) => t > maxSeqLen)) {
         truncated += 1;
         continue;
@@ -660,7 +674,11 @@ const countTokens = (
     }
     trainedTokens = totalTokens;
     for (const record of evalSet) {
-      const prompts = decisionPrompts(record, renderOptions.charsPerToken);
+      const prompts = decisionPrompts(
+        record,
+        renderOptions.charsPerToken,
+        schema,
+      );
       if (prompts.every((t) => t <= maxSeqLen)) {
         evalTokens += prompts.reduce((sum, t) => sum + t, 0);
       }
@@ -902,11 +920,17 @@ export const planRun = (
   const labelled = Array.isArray(recipe.rubric);
   const offPolicy =
     recipe.kind === "distill" && recipe.rollout?.kind === "off_policy";
+  // recipe.questions are validated first: usability asks them of records without their own.
+  const decisionSchema =
+    recipe.kind === "decision" && recipe.questions !== undefined
+      ? normalizeDecisionQuestions(recipe.questions)
+      : undefined;
   const sampled = assessRecipeUsability(recipe.kind, records, {
     rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
     labelled,
     candidates: recipe.models,
     validator: recipe.validator,
+    decisionQuestions: decisionSchema,
   });
   const usability = {
     ...sampled,
@@ -933,6 +957,23 @@ export const planRun = (
     modelId: model.id,
   });
   const recipeParams = resolvedParams.params;
+  if (recipe.kind === "decision" && recipeParams.questions !== undefined) {
+    const labels = checkDecisionLabels(
+      records,
+      recipeParams.questions as Record<string, DecisionQuestionSpec>,
+    );
+    if (labels.errors.length > 0) {
+      throw invalid(
+        "decision_labels_invalid",
+        `Records don't fit recipe.questions: ${labels.errors.join("; ")}. Fix the labels or the schema before training.`,
+      );
+    }
+    if (labels.unanswered > 0) {
+      warnings.push(
+        `${labels.unanswered} answers are missing across the sampled records (a question a record doesn't answer is masked out of training).`,
+      );
+    }
+  }
   if ((labelled || offPolicy) && !context.labeling) {
     throw new Error("This run trains on a labeling eval and needs its plan.");
   }

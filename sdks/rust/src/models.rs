@@ -292,6 +292,37 @@ impl RecipeSpec {
         self.model = Some(model.into());
         self
     }
+
+    /// Decision models: train `T`'s questions, the serde + schemars type you'll call the
+    /// deployed model with (`client.decision::<T>(name)`). Records then need only a state and
+    /// `expected_output` keyed by field name, checked against the schema at plan time.
+    pub fn schema<T: schemars::JsonSchema>(mut self) -> crate::Result<Self> {
+        let questions = crate::schemas::questions_of::<T>()
+            .map_err(|e| crate::Error::InvalidInput(e.message))?;
+        let mut out = std::collections::BTreeMap::new();
+        for q in questions {
+            let value = q.to_json();
+            out.insert(
+                q.name.clone(),
+                serde_json::from_value::<crate::generated::RecipeSpecQuestionsValue>(value)
+                    .map_err(|e| crate::Error::InvalidInput(e.to_string()))?,
+            );
+        }
+        self.questions = Some(out);
+        Ok(self)
+    }
+
+    /// Routers: the candidates are `M`'s variants (a `#[derive(Deserialize, JsonSchema)]` enum
+    /// of model IDs), the type `client.router::<M>(name)` checks against the trained router.
+    pub fn candidates<M: schemars::JsonSchema>(mut self) -> crate::Result<Self> {
+        let list = crate::routing::candidates_of::<M>().ok_or_else(|| {
+            crate::Error::InvalidInput(
+                "candidates need an enum of model IDs; set `models` for a list".into(),
+            )
+        })?;
+        self.models = Some(list);
+        Ok(self)
+    }
 }
 
 impl PlanRunRequest {

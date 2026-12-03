@@ -127,6 +127,32 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             RouterRecipe(max_quality_drop=0.9)
 
+    def test_router_candidates_and_decision_schema(self) -> None:
+        from typing import Literal
+
+        Models = Literal["cheap/m", "strong/m"]
+        self.assertEqual(RouterRecipe(candidates=Models).to_spec()["models"], ["cheap/m", "strong/m"])
+        self.assertEqual(RouterRecipe(candidates=["cheap/m", "strong/m"], models=["cheap/m", "strong/m"]).to_spec()["models"], ["cheap/m", "strong/m"])
+        with self.assertRaises(ValueError):
+            RouterRecipe(candidates=Models, models=["a/b", "c/d"])
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "escalate": {"type": "boolean", "description": "Escalate?"},
+                "urgency": {"type": "integer", "minimum": 1, "maximum": 3, "description": "How urgent?"},
+            },
+        }
+        spec = DecisionModelRecipe(schema=schema, max_seq_len=1024).to_spec()
+        self.assertEqual(
+            spec["questions"],
+            {"escalate": {"type": "noul", "instructions": "Escalate?"}, "urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"]}},
+        )
+        self.assertEqual(spec["max_seq_len"], 1024)
+        self.assertNotIn("questions", DecisionModelRecipe().to_spec())
+        with self.assertRaises(grad.DecisionSchemaError):
+            DecisionModelRecipe(schema={"type": "object", "properties": {"note": {"type": "string", "description": "x"}}}).to_spec()
+
     def test_decision_split_goes_to_the_run(self) -> None:
         recipe = DecisionModelRecipe(model="gradiated/linden-1", split=splits.BySession(eval_fraction=0.15))
         spec, split = coerce_recipe(recipe)

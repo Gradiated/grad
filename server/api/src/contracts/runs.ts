@@ -293,6 +293,33 @@ export const RecipeSpecSchema = z
       description:
         "EmbeddingRecipe: text prepended to every positive and negative document before tokenization.",
     }),
+    questions: z
+      .record(
+        z.string().min(1).max(200),
+        z
+          .object({
+            type: z.enum(["choice", "noul", "score"]),
+            instructions: z.unknown().optional(),
+            criteria: z.unknown().optional(),
+          })
+          .strict(),
+      )
+      .optional()
+      .openapi({
+        description:
+          "DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.",
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["type"],
+          properties: {
+            type: { type: "string", enum: ["choice", "noul", "score"] },
+            instructions: {},
+            criteria: {},
+          },
+          additionalProperties: false,
+        },
+      }),
     max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
       description:
         "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.",

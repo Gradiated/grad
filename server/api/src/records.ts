@@ -299,6 +299,8 @@ interface RouterLabelOptions {
   candidates?: readonly string[] | undefined;
   /** GRPO only: built-in validator name (some validators don't require a reference). */
   validator?: string | undefined;
+  /** Decision only: recipe.questions, asked of records without their own questions. */
+  decisionQuestions?: Record<string, unknown> | undefined;
 }
 
 const looksLikeModelId = (key: string): boolean =>
@@ -395,11 +397,20 @@ interface DecisionQuestionSpec {
 
 const parseDecisionQuestions = (
   records: readonly DatasetRecord[],
+  schema?: Record<string, unknown>,
 ): Map<string, DecisionQuestionSpec> => {
   const questions = new Map<string, DecisionQuestionSpec>();
-  records.forEach((r, index) => {
-    const rawQuestions = r.questions;
-    if (!rawQuestions) return;
+  // recipe.questions (a DecisionModelRecipe schema) come first: records without their
+  // own questions are asked these.
+  const sources: { questions: unknown; label: string }[] = [
+    ...(schema ? [{ questions: schema, label: "recipe.questions" }] : []),
+    ...records.map((r, index) => ({
+      questions: r.questions,
+      label: recordLabel(r, index),
+    })),
+  ];
+  sources.forEach(({ questions: rawQuestions, label }) => {
+    if (!isObject(rawQuestions)) return;
     for (const [name, raw] of Object.entries(rawQuestions)) {
       if (!name || name.includes(".")) {
         throw invalid(
@@ -410,7 +421,7 @@ const parseDecisionQuestions = (
       if (!isObject(raw)) {
         throw invalid(
           "invalid_decision_schema",
-          `Record '${recordLabel(r, index)}': question '${name}' must be an object.`,
+          `Record '${label}': question '${name}' must be an object.`,
         );
       }
       const kind = String(raw.type ?? raw.kind ?? "").toLowerCase();
@@ -599,7 +610,10 @@ export const assessRecipeUsability = (
   }
 
   if (kind === "decision") {
-    const questions = parseDecisionQuestions(records);
+    const questions = parseDecisionQuestions(
+      records,
+      routerOptions.decisionQuestions,
+    );
     let usable = 0;
     records.forEach((r, index) => {
       if (questions.size === 0) {

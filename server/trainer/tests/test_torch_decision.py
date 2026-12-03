@@ -103,6 +103,16 @@ class DecisionTests(TorchCase):
         out = run_recipe("decision", CONFIG, records(36) + reworded, self.tmpdir())
         self.assertTrue(any("'urgent' is worded differently" in w for w in out.eval_report["warnings"]))
 
+    def test_recipe_questions_train_records_without_their_own(self) -> None:
+        # DecisionModelRecipe(schema=...): the questions travel in recipe_params, records carry answers only.
+        bare = [{k: v for k, v in r.items() if k != "questions"} for r in records(24)]
+        config = {**CONFIG, "recipe_params": {"questions": QUESTIONS}}
+        out = run_recipe("decision", config, bare, self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        trained = json.loads((out.artifact_dir / "decision_config.json").read_text())["questions"]
+        self.assertEqual(list(trained), list(QUESTIONS))
+        self.assertEqual(trained["urgent"]["instructions"], "Immediate?")
+
     def test_without_held_out_data_heads_are_uncalibrated(self) -> None:
         out = run_recipe("decision", {**CONFIG, "split": {"eval_fraction": 0.0}}, records(12), self.tmpdir())
         self.assertEqual(out.eval_report["eval_examples"], 0)
@@ -297,6 +307,29 @@ class HeadTests(TempDirCase):
         ):
             with self.subTest(bad), self.assertRaises(RecipeDataError):
                 parse_questions(bad)
+
+        # A number names the level of that name (a 1-5 rating); an index only without numeric names.
+        rating = {"type": "score", "options": ["0", "1", "2", "3", "4"], "criteria": ["1", "2", "3", "4", "5"]}
+        self.assertEqual((encode_answer(rating, 3, "q"), encode_answer(rating, 5, "q"), encode_answer(rating, 3.0, "q")), (2, 4, 2))
+        with self.assertRaises(RecipeDataError):
+            encode_answer(rating, 0, "q")
+
+        # recipe questions (DecisionModelRecipe(schema=...)) come first and fill records without their own.
+        from grad_trainer.recipes.decision import with_schema
+
+        schema = {"urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"]}, "escalate": {"type": "noul"}}
+        records = with_schema([{"state": "a", "expected_output": {"urgency": 2}}, {"state": "b", "questions": {"escalate": {"type": "noul", "instructions": "Escalate now?"}}}], schema)
+        self.assertEqual(records[0]["questions"], schema)
+        questions, warnings = parse_questions(records, schema)
+        self.assertEqual(list(questions), ["urgency", "escalate"])
+        self.assertEqual(questions["urgency"]["instructions"], "How urgent?")
+        self.assertEqual(len(warnings), 1)  # the second record words 'escalate' its own way
+        self.assertEqual(with_schema(records, None), records)
+        for bad_schema in ({"q": {"type": "essay"}}, {f"q{i}": {"type": "noul"} for i in range(65)}):
+            with self.assertRaises(RecipeDataError):
+                parse_questions([{}], bad_schema)
+        with self.assertRaises(RecipeDataError):
+            parse_questions([{"questions": {"urgency": {"type": "noul"}}}], schema)
 
         class Letters:
             """A tokenizer that spells every letter: no single-token 'AA' labels."""

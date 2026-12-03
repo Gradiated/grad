@@ -19,6 +19,17 @@ dep, err := client.Deploy(ctx, run.ID, &grad.DeployOptions{Model: "support-triag
 
 `Deploy` publishes the artifact (`name@version`, a run, or an artifact name) as a version of the model (idempotent), waits until serving has tested it unless `NoWait`, and promotes it unless `NoPromote` (then call it as `dep.Ref`). It works for decision models, routers and LoRA chat models, like `grad deploy`. Failures are `*grad.DeployError` (`Code`: `grad.DeployRejected`, `DeployUnavailable`, `DeployTimeout`, `RunHasNoArtifact`).
 
+## Train with the same schema
+
+```go
+run := client.Runs.Create(ctx, grad.RunParams{
+	Dataset: grad.DatasetName("support-tickets"), Name: "support-triage",
+	Recipe:  grad.DecisionModelRecipe{Schema: grad.Schema[Triage]()},
+})
+```
+
+The struct's questions are sent as `recipe.questions`; records need only a state and answers keyed by json name, checked at plan time. Routers: `grad.RouterRecipe{Candidates: grad.CandidatesOf[Model]()}`.
+
 ## Call a decision model
 
 Define the questions once, as a struct. Each field is a question (its json name) and its description is the question text: `bool` is yes/no, a string with enum values a choice, a bounded int a score.

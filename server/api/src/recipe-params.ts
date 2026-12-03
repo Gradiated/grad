@@ -5,6 +5,7 @@ import type {
   RecipeSpec,
   TrainableModel,
 } from "./contracts.js";
+import { normalizeDecisionQuestions } from "./decision-schema.js";
 import { invalid } from "./errors.js";
 
 /** Recipe-specific RecipeSpec fields and the recipes that use them. */
@@ -27,6 +28,7 @@ const RECIPE_FIELDS = {
   query_prefix: ["embedding"],
   doc_prefix: ["embedding"],
   max_seq_len: ["embedding", "decision"],
+  questions: ["decision"],
   validator: ["grpo"],
   validator_pattern: ["grpo"],
   system_prompt: ["grpo"],
@@ -377,6 +379,9 @@ export const resolveRecipeParams = (
         recipe.max_seq_len ?? DECISION_MAX_SEQ_LEN,
         options.maxContextTokens ?? Number.POSITIVE_INFINITY,
       );
+      if (recipe.questions !== undefined) {
+        params.questions = normalizeDecisionQuestions(recipe.questions);
+      }
       break;
     default:
       // sft: cross_entropy (reduction above).

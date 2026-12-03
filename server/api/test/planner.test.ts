@@ -312,6 +312,112 @@ describe("planRun", () => {
     );
   });
 
+  it("trains decision models from recipe.questions (a schema): records carry only answers", () => {
+    const questions = {
+      route: {
+        type: "choice",
+        instructions: "Which team?",
+        criteria: ["refund", "other"],
+      },
+      urgent: { type: "noul", instructions: "Now?" },
+      rating: {
+        type: "score",
+        instructions: "How urgent?",
+        criteria: ["1", "2", "3", "4", "5"],
+      },
+    };
+    const bare = Array.from({ length: 40 }, (_, i) => ({
+      session_id: `s${i}`,
+      state: { ticket: `ticket ${i} `.repeat(10) },
+      expected_output:
+        i % 4
+          ? { route: "refund", urgent: true, rating: 5 }
+          : { route: "other" },
+    }));
+    const planned = plan({ kind: "decision", questions }, bare);
+    expect(planned.resolved_config.recipe_params.questions).toEqual({
+      route: {
+        type: "choice",
+        instructions: "Which team?",
+        criteria: { refund: null, other: null },
+      },
+      urgent: { type: "noul", instructions: "Now?" },
+      rating: {
+        type: "score",
+        instructions: "How urgent?",
+        criteria: ["1", "2", "3", "4", "5"],
+      },
+    });
+    expect(planned.usable_records).toBe(40);
+    expect(planned.warnings.some((w) => /answers are missing/.test(w))).toBe(
+      true,
+    );
+    // Without the schema the same records have no questions.
+    expectCode(
+      () => plan({ kind: "decision" }, bare),
+      "no_usable_records",
+      /questions/,
+    );
+
+    // Labels are checked against the schema before any GPU time.
+    const relabel = (answer: Record<string, unknown>) =>
+      bare.map((r) => ({ ...r, expected_output: answer }));
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", questions },
+          relabel({ route: "refund", sentiment: "angry" }),
+        ),
+      "decision_labels_invalid",
+      /'sentiment', which isn't a question in the schema/,
+    );
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", questions },
+          relabel({ route: "refund", rating: 0 }),
+        ),
+      "decision_labels_invalid",
+      /'rating' with a value that isn't one of its options/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision", questions }, relabel({ route: "refunds" })),
+      "invalid_decision_schema",
+    );
+    for (const [bad, message] of [
+      [{}, /1 to 64 questions/],
+      [{ "a.b": { type: "noul" } }, /without '\.'/],
+      [{ q: { type: "choice", criteria: ["only"] } }, /2 to 255 options/],
+      [{ q: { type: "score", criteria: { a: 1 } } }, /ordered list/],
+      [{ q: { type: "noul", criteria: { maybe: "x" } } }, /'true' and 'false'/],
+      [
+        Object.fromEntries(
+          Array.from({ length: 65 }, (_, i) => [`q${i}`, { type: "noul" }]),
+        ),
+        /1 to 64 questions/,
+      ],
+    ] as const) {
+      expectCode(
+        () => plan({ kind: "decision", questions: bad } as never, bare),
+        "recipe_param_invalid",
+        message,
+      );
+    }
+    const chat = [
+      {
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "hello" },
+        ],
+      },
+    ];
+    expectCode(
+      () => plan({ kind: "sft", questions } as never, chat as never),
+      "recipe_param_unsupported",
+    );
+  });
+
   it("trains decision models on frozen linden-1 only: one step over every question prompt", () => {
     const decisions = Array.from({ length: 40 }, (_, i) => ({
       session_id: `s${i}`,

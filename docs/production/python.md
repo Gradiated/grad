@@ -21,6 +21,19 @@ dep.model, dep.version, dep.status                  # "support-triage", "2026-12
 
 `deploy` publishes the artifact as a version of the model (deploying the same artifact again returns its version), waits until serving has loaded and tested it (`wait=True`, up to `timeout=900` seconds), and makes it the production version (`promote=False` deploys it without production traffic: call it as `dep.ref`, `support-triage@2026-12-03-1`). It works for decision models, routers and LoRA chat models, exactly like `grad deploy`. A rejected version, a self-hosted server or a wait that runs out raise `grad.DeployError` (`code`: `deploy_rejected`, `deploy_unavailable`, `deploy_timeout`, `run_has_no_artifact`).
 
+## Train with the same schema
+
+```python
+run = client.runs.create(
+    dataset="support-tickets",              # records: {"state": ..., "expected_output": {"escalate": true, "category": "billing", "urgency": 4}}
+    name="support-triage",
+    recipe=grad.DecisionModelRecipe(schema=Triage),
+    max_cost_usd=20,
+)
+```
+
+The schema's questions (at most 64) are sent as `recipe.questions`, so records need only a state and answers keyed by field name. Answers to questions the schema doesn't have, or that aren't one of a question's options, fail the plan before any GPU time; unanswered questions are masked out and counted. A score answer that is a number names the level of that name (`4` is level `"4"` of a 1–5 rating). The trained model's wording is then exactly your schema's, so `decide` checks clean. Routers take candidates the same way: `RouterRecipe(candidates=Models)` (`models=` is an alias).
+
 ## Call a decision model
 
 Define the questions once, as a Pydantic model. Each field is a question and its description is the question text: `bool` is yes/no, a `Literal` or `Enum` is a choice, a bounded `int` (or `IntEnum`) is a score.

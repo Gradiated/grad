@@ -804,3 +804,22 @@ async fn deploy_publishes_waits_and_promotes() {
         Err(Error::InvalidInput(_)) | Err(Error::Model(_))
     ));
 }
+
+#[test]
+fn recipes_take_the_schema_and_candidates() {
+    let spec = RecipeSpec::new(RecipeKind::Decision).schema::<Triage>().unwrap();
+    let questions = serde_json::to_value(spec.questions.unwrap()).unwrap();
+    assert_eq!(questions["escalate"], json!({"type": "noul", "instructions": "Does this ticket need a human right now?"}));
+    assert_eq!(questions["urgency"]["criteria"], json!(["1", "2", "3", "4", "5"]));
+    assert_eq!(questions["category"]["criteria"], json!({"billing": null, "technical": null, "account": null}));
+    let router = RecipeSpec::new(RecipeKind::Router).candidates::<Model>().unwrap();
+    assert_eq!(router.models, Some(vec!["openai/gpt-5-mini".to_string(), "openai/gpt-5.5".to_string()]));
+    assert!(RecipeSpec::new(RecipeKind::Router).candidates::<String>().is_err());
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Bad {
+        /// Notes
+        note: String,
+    }
+    assert!(RecipeSpec::new(RecipeKind::Decision).schema::<Bad>().is_err());
+}

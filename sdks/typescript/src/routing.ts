@@ -291,7 +291,7 @@ export class Router<M extends string = string> {
 }
 
 /** Candidates from an array, a Zod enum (`.options`) or a Standard Schema enum's JSON Schema. */
-const nativeCandidates = (candidates: unknown): string[] => {
+export const nativeCandidates = (candidates: unknown): string[] => {
   if (typeof candidates === "string") throw new Error("candidates must be an array of model IDs or an enum schema, not one string.");
   if (Array.isArray(candidates)) return candidates.map(String);
   const c = candidates as { options?: unknown; "~standard"?: { jsonSchema?: { output?: (o: object) => unknown } } };

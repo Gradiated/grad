@@ -153,7 +153,7 @@ describe("recipes", () => {
     expect(() => recipes.dpo({ beta: 0.1, loss: losses.dpo({ beta: 0.2 }) })).toThrow(/conflicts/);
     expect(() => recipes.sft({ lr: 1e-3, optimizer: optim.adamW({ lr: 1e-4 }) })).toThrow(/conflicts/);
     expect(() => recipes.router({ models: ["a", "b"], rubric: new Scorer("mine", { fn: () => 1 }) })).toThrow(/sandbox/);
-    expect(() => recipes.router({ rubric: new Judge({ name: "j", model: "m" }) })).toThrow(/pass models/);
+    expect(() => recipes.router({ rubric: new Judge({ name: "j", model: "m" }) })).toThrow(/pass candidates/);
     expect(() => recipes.grpo({ clipLow: 0.1, loss: losses.grpo({ clipLow: 0.2 }) })).toThrow(/conflicts/);
     expect(() => recipes.grpo({ loss: losses.dpo() as never })).toThrow(/loss kind 'grpo'/);
   });
@@ -274,5 +274,26 @@ describe("trajectory", () => {
       source: "ci",
     });
     expect(Trajectory.fromMessages([])).toEqual({ schema: "grad.trajectory/1", messages: [], scores: {}, metrics: {}, metadata: {} });
+  });
+});
+
+describe("recipe schema and candidates", () => {
+  it("decisionModel({ schema }) sends the questions; router({ candidates }) the models", async () => {
+    const { z } = await import("zod");
+    const { recipes } = await import("../src/index.js");
+    const Triage = z.object({
+      escalate: z.boolean().describe("Escalate?"),
+      urgency: z.number().int().min(1).max(3).describe("How urgent?"),
+    });
+    const spec = await recipes.decisionModel({ schema: Triage, maxSeqLen: 1024 }).toSpec();
+    expect(spec.questions).toEqual({
+      escalate: { type: "noul", instructions: "Escalate?" },
+      urgency: { type: "score", instructions: "How urgent?", criteria: ["1", "2", "3"] },
+    });
+    expect((await recipes.decisionModel().toSpec()).questions).toBeUndefined();
+    await expect(recipes.decisionModel({ schema: z.object({ note: z.string().describe("x") }) }).toSpec()).rejects.toThrow(/note/);
+    expect((await recipes.router({ candidates: ["cheap/m", "strong/m"] as const }).toSpec()).models).toEqual(["cheap/m", "strong/m"]);
+    expect((await recipes.router({ candidates: z.enum(["cheap/m", "strong/m"]) }).toSpec()).models).toEqual(["cheap/m", "strong/m"]);
+    expect(() => recipes.router({ candidates: ["a/b", "c/d"], models: ["x/y", "z/w"] })).toThrow(/two different lists/);
   });
 });
