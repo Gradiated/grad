@@ -53,6 +53,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -867,6 +868,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", default="ws_dsscale")
     ap.add_argument("--python", default=os.environ.get("GRAD_TRAINER_PYTHON") or sys.executable)
     args = ap.parse_args(argv)
+    # SIGTERM (a VM runner or timeout stopping the run) still saves results and tears down.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
     unknown = set(steps) - set(STEPS)
     if unknown:
