@@ -597,6 +597,33 @@ Example:
         /// View name (default: <dataset>-f-<hash of the filter>)
         #[arg(long, alias = "view")]
         name: Option<String>,
+        /// Keep a deterministic random sample of this many matching records
+        #[arg(long, value_name = "N")]
+        sample: Option<i64>,
+        /// Seed of the sample (the same seed picks the same records)
+        #[arg(long, requires = "sample")]
+        seed: Option<i64>,
+    },
+    /// Write a dataset version to a file (exported server-side, then downloaded)
+    #[command(after_help = "\
+Examples:
+  grad datasets download support-prod                       # ./support-prod.jsonl
+  grad datasets download support-prod -o prod.jsonl.gz      # kept gzip-compressed
+  grad datasets download support-prod --format parquet -o prod/
+
+A Parquet export of several files is written as a directory of part-NNNNN.parquet files.")]
+    Download {
+        /// Dataset name
+        name: String,
+        /// Output path (default: ./<name>.jsonl or ./<name>.parquet)
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// jsonl (gzip-compressed when the path ends in .gz) or parquet
+        #[arg(long, default_value = "jsonl", value_parser = ["jsonl", "parquet"])]
+        format: String,
+        /// Dataset version (default: the latest ready version)
+        #[arg(long)]
+        version: Option<i64>,
     },
 }
 

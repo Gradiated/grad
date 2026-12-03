@@ -264,21 +264,21 @@ fn handler(r: &Recorded) -> Reply {
         ),
         ("GET", "/v1/datasets") => Reply::json(
             200,
-            json!({"data": [{"name": "support-prod", "version": 3, "record_count": 4820, "updated_at": "2026-11-26T09:00:00Z"}], "next_cursor": null}),
+            json!({"data": [{"name": "support-prod", "version": 3, "ready_version": 3, "record_count": 4820, "updated_at": "2026-11-26T09:00:00Z"}], "next_cursor": null}),
         ),
         ("GET", "/v1/datasets/support-prod") => Reply::json(
             200,
-            json!({"name": "support-prod", "version": 3, "record_count": 4820}),
+            json!({"name": "support-prod", "version": 3, "ready_version": 3, "record_count": 4820}),
         ),
         ("POST", "/v1/datasets") => Reply::json(
             201,
-            json!({"name": r.json()["name"], "version": 0, "record_count": 0}),
+            json!({"name": r.json()["name"], "version": 0, "ready_version": 0, "record_count": 0}),
         ),
         ("POST", p) if p.ends_with("/records") => {
             let n = r.json()["records"].as_array().map(|a| a.len()).unwrap_or(0);
             Reply::json(
                 200,
-                json!({"name": "support-sft", "version": 1, "record_count": n}),
+                json!({"name": "support-sft", "version": 1, "ready_version": 1, "record_count": n}),
             )
         }
         ("GET", "/v1/datasets/support-prod/records") => Reply::json(
@@ -489,7 +489,7 @@ fn handler(r: &Recorded) -> Reply {
         ),
         ("POST", "/v1/datasets/support-prod/filter") => Reply::json(
             201,
-            json!({"id": "ds_v", "name": "support-prod-f-0123456789", "version": 1, "record_count": 1200}),
+            json!({"id": "ds_v", "name": "support-prod-f-0123456789", "version": 1, "ready_version": 1, "record_count": 1200}),
         ),
         ("POST", "/v1/evals/eval_1/cancel") => {
             Reply::json(200, json!({"id": "eval_1", "status": "cancelled"}))
@@ -1972,6 +1972,10 @@ fn sources_api() -> MockServer {
             ("POST", "/v1/sources/src_01J9X/sync") => Reply::json(202, job("queued")),
             ("POST", "/v1/sources/src_recent/sync") => Reply::json(202, job("completed")),
             ("POST", "/v1/sources/src_busy/sync") => Reply::json(202, job("running")),
+            ("GET", "/v1/datasets/support-prod") => Reply::json(
+                200,
+                json!({"name": "support-prod", "version": 3, "ready_version": 3, "record_count": 4}),
+            ),
             ("GET", "/v1/imports/imp_7c1d") => {
                 let n = polls.fetch_add(1, Ordering::SeqCst);
                 Reply::json(200, job(if n == 0 { "running" } else { "completed" }))
@@ -3099,6 +3103,224 @@ fn artifact_upload_import_delete_and_keys() {
 }
 
 #[test]
+fn dataset_download_fetches_each_files_url_fresh() {
+    use std::io::Write;
+    let gz = |s: &str| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(s.as_bytes()).unwrap();
+        e.finish().unwrap()
+    };
+    let (a, b) = (gz("{\"id\":\"a\"}\n"), gz("{\"id\":\"b\"}\n"));
+    let srv = MockServer::start(move |r| {
+        let host = format!("http://{}", r.header("host").unwrap_or_default());
+        let export = |files: &[&str]| {
+            json!({"id": "dse_1", "dataset": "logs", "version": 1, "format": "jsonl", "status": "completed",
+                   "error": null, "created_at": "x", "finished_at": "x",
+                   "files": files.iter().map(|f| json!({"url": format!("{host}/files/{f}"), "bytes": 1, "rows": 1})).collect::<Vec<_>>()})
+        };
+        match (r.method.as_str(), r.path()) {
+            // As created, the second URL has expired; a fresh GET lists a live one.
+            ("POST", "/v1/datasets/logs/exports") => Reply::json(202, export(&["a", "b-expired"])),
+            ("GET", "/v1/datasets/logs/exports/dse_1") => Reply::json(200, export(&["a2", "b"])),
+            ("GET", "/files/a") => Reply::bytes(200, vec![], a.clone()),
+            ("GET", "/files/b") => Reply::bytes(200, vec![], b.clone()),
+            _ => Reply::problem(403, "expired", "the URL expired"),
+        }
+    });
+    let sb = Sandbox::new("download-fresh");
+    let out = sb.path("logs.jsonl");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "download", "logs", "-o", out.to_str().unwrap()],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "{\"id\":\"a\"}\n{\"id\":\"b\"}\n"
+    );
+    assert_eq!(srv.count("GET", "/files/b-expired"), 0);
+}
+
+#[test]
+fn dataset_download_and_sampled_filter() {
+    use std::io::Write;
+    let gz = |s: &str| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(s.as_bytes()).unwrap();
+        e.finish().unwrap()
+    };
+    let (a, b) = (gz("{\"id\":\"a\"}\n"), gz("{\"id\":\"b\"}\n"));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    // The export GET answers for the last export created (its URLs are re-fetched per file).
+    let parquet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let srv = MockServer::start(move |r| {
+        let host = format!("http://{}", r.header("host").unwrap_or_default());
+        let export = |status: &str, format: &str, files: &[&str]| {
+            json!({"id": "dse_1", "dataset": "support-prod", "version": 3, "format": format,
+                   "status": status, "error": if status == "failed" { json!("boom") } else { Value::Null },
+                   "created_at": "x", "finished_at": null,
+                   "files": files.iter().map(|f| json!({"url": format!("{host}/files/{f}"), "bytes": 1, "rows": 1})).collect::<Vec<_>>()})
+        };
+        match (r.method.as_str(), r.path()) {
+            ("POST", "/v1/datasets/support-prod/exports") => {
+                let pq = r.json()["format"].as_str() == Some("parquet");
+                parquet.store(pq, Ordering::SeqCst);
+                if pq {
+                    Reply::json(202, export("completed", "parquet", &["p0", "p1"]))
+                } else {
+                    Reply::json(202, export("queued", "jsonl", &[]))
+                }
+            }
+            ("GET", "/v1/datasets/support-prod/exports/dse_1") => {
+                if parquet.load(Ordering::SeqCst) {
+                    Reply::json(200, export("completed", "parquet", &["p0", "p1"]))
+                } else {
+                    Reply::json(200, export("completed", "jsonl", &["a", "b"]))
+                }
+            }
+            ("POST", "/v1/datasets/broken/exports") => {
+                Reply::json(202, export("failed", "jsonl", &[]))
+            }
+            ("GET", "/files/a") => Reply::bytes(200, vec![], a.clone()),
+            ("GET", "/files/b") => Reply::bytes(200, vec![], b.clone()),
+            ("GET", "/files/p0") => Reply::bytes(200, vec![], b"PAR1-zero".to_vec()),
+            ("GET", "/files/p1") => Reply::bytes(200, vec![], b"PAR1-one".to_vec()),
+            ("POST", "/v1/datasets/support-prod/filter") => Reply::json(
+                201,
+                json!({"name": "support-prod-f-1", "version": 1, "ready_version": 0, "record_count": 25}),
+            ),
+            ("GET", "/v1/datasets/support-prod-f-1") => {
+                let ready = seen.fetch_add(1, Ordering::SeqCst) > 0;
+                Reply::json(
+                    200,
+                    json!({"name": "support-prod-f-1", "version": 1, "ready_version": i64::from(ready), "record_count": 25}),
+                )
+            }
+            _ => Reply::problem(404, "not_found", "nope"),
+        }
+    });
+    let sb = Sandbox::new("download");
+    let u = Some(srv.url.as_str());
+
+    let out = sb.path("out/prod.jsonl");
+    let r = run(
+        sb.grad(u),
+        &[
+            "datasets",
+            "download",
+            "support-prod",
+            "-o",
+            out.to_str().unwrap(),
+            "--version",
+            "3",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "{\"id\":\"a\"}\n{\"id\":\"b\"}\n"
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/support-prod/exports")
+            .unwrap()
+            .json(),
+        json!({"format": "jsonl", "version": 3})
+    );
+    assert!(srv
+        .last("GET", "/files/a")
+        .unwrap()
+        .header("authorization")
+        .is_none());
+
+    let kept = sb.path("prod.jsonl.gz");
+    let r = run(
+        sb.grad(u),
+        &[
+            "datasets",
+            "download",
+            "support-prod",
+            "-o",
+            kept.to_str().unwrap(),
+        ],
+    );
+    expect(&r, 0);
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(&kept).unwrap()),
+        &mut text,
+    )
+    .unwrap();
+    assert_eq!(text, "{\"id\":\"a\"}\n{\"id\":\"b\"}\n");
+
+    let dir = sb.path("pq");
+    let r = run(
+        sb.grad(u),
+        &[
+            "--json",
+            "datasets",
+            "download",
+            "support-prod",
+            "--format",
+            "parquet",
+            "-o",
+            dir.to_str().unwrap(),
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        std::fs::read(dir.join("part-00000.parquet")).unwrap(),
+        b"PAR1-zero"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("part-00001.parquet")).unwrap(),
+        b"PAR1-one"
+    );
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["format"], "parquet");
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "datasets",
+            "download",
+            "broken",
+            "-o",
+            sb.path("x.jsonl").to_str().unwrap(),
+        ],
+    );
+    assert_ne!(r.code, 0);
+    assert!(r.stderr.contains("boom"), "{}", r.stderr);
+
+    let r = run(
+        sb.grad(u),
+        &[
+            "datasets",
+            "filter",
+            "support-prod",
+            "--metadata",
+            "env=prod",
+            "--sample",
+            "25",
+            "--seed",
+            "3",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/support-prod/filter")
+            .unwrap()
+            .json(),
+        json!({"metadata": {"env": "prod"}, "sample": {"size": 25, "seed": 3}})
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        2,
+        "the view is polled until ready"
+    );
+}
+
+#[test]
 fn dataset_score_and_filter_commands() {
     let srv = api();
     let sb = Sandbox::new("score");
@@ -3406,7 +3628,7 @@ fn view_api(cloud: bool) -> MockServer {
         ("GET", "/v1/datasets/support-prod") => Reply::json(
             200,
             linked(
-                json!({"name": "support-prod", "version": 3, "record_count": 4820}),
+                json!({"name": "support-prod", "version": 3, "ready_version": 3, "record_count": 4820}),
                 "d/support-prod",
             ),
         ),
@@ -5558,7 +5780,9 @@ fn standardized_verbs_commands_and_aliases() {
     let dataset_body = wire("dataset.json");
     let render_body = wire("python-render.json");
     let upload_ticket_body = wire("upload-ticket.json");
-    let import_done_body = wire("import-job-completed.json");
+    let mut import_done_body = wire("import-job-completed.json");
+    // The import produced the version dataset.json is at (so its wait finds it ready).
+    import_done_body["dataset_version"] = dataset_body["version"].clone();
     let artifact_body = wire("artifact.json");
 
     let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {

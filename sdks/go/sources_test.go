@@ -166,7 +166,7 @@ func TestSourcesThroughTheDataset(t *testing.T) {
 	source := parityResponse(t, "source")
 	job := map[string]any{"id": "imp_7c1d", "workspace_id": "ws", "dataset": "support-prod", "status": "completed", "source": map[string]any{}, "connector": "auto",
 		"attempt": 1, "imported_count": 3, "dropped_count": 0, "detected_scores": []any{}, "drop_reasons": []any{}, "dataset_version": 3, "error": nil, "created_at": "x", "updated_at": "x"}
-	dataset := map[string]any{"id": "ds_1", "workspace_id": "ws", "name": "support-prod", "version": 2, "record_count": 10, "metadata": map[string]any{}, "created_at": "x", "updated_at": "x"}
+	dataset := map[string]any{"id": "ds_1", "workspace_id": "ws", "name": "support-prod", "version": 3, "ready_version": 3, "record_count": 10, "metadata": map[string]any{}, "created_at": "x", "updated_at": "x"}
 	f := newFake(t, map[string]route{
 		"GET /v1/datasets/support-prod":          jsonValue(200, dataset),
 		"POST /v1/datasets/support-prod/sources": jsonValue(201, source),

@@ -777,5 +777,11 @@ func (s *ImportsService) Wait(ctx context.Context, id string, opts ...WaitOption
 	if err != nil {
 		return job, err
 	}
+	// Its version is readable once the dataset's fold job has run.
+	if job.DatasetVersion != nil {
+		if _, err := s.c.Datasets.waitReady(ctx, job.Dataset, *job.DatasetVersion, opts...); err != nil {
+			return job, err
+		}
+	}
 	return job, nil
 }

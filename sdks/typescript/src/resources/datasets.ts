@@ -87,10 +87,29 @@ export interface ViewOptions extends RequestOptions {
 }
 
 /** Field filters run on the server; `scores` conditions look like `">=0.8"`. */
-export interface FilterOptions extends ViewOptions, Omit<FilterDatasetRequest, "createdAfter" | "createdBefore" | "version" | "name"> {
+export interface FilterOptions extends ViewOptions, Omit<FilterDatasetRequest, "createdAfter" | "createdBefore" | "version" | "name" | "sample"> {
   /** On the record `timestamp`: a Date, an ISO timestamp or a UTC date `YYYY-MM-DD`. */
   createdAfter?: string | Date;
   createdBefore?: string | Date;
+  /** Keep a deterministic random sample of this many of the matches. */
+  sample?: number;
+  /** The sample's seed (the same seed picks the same records; default 0). */
+  seed?: number;
+}
+
+/** Waits until a dataset's current version is readable (its fold ran: docs/DATASET_STORAGE.md). */
+export const waitReady = async (core: Core, dataset: DatasetData, options: WaitOptions = {}): Promise<DatasetData> => {
+  const ready = (d: DatasetData) => d.readyVersion === undefined || d.readyVersion === null || d.readyVersion >= d.version;
+  if (ready(dataset)) return dataset;
+
+  return pollUntil(`dataset ${dataset.name} version ${dataset.version}`, (signal) => core.api.getDataset(dataset.name, { signal }), ready, options, core.poll);
+};
+
+export interface DownloadDatasetOptions extends WaitOptions {
+  /** `jsonl` (default; gzip-compressed when the path ends in `.gz`) or `parquet`. */
+  format?: "jsonl" | "parquet";
+  /** Default: the latest readable version. */
+  version?: number;
 }
 
 export type RecordPredicate = (record: DatasetRecord) => boolean | Promise<boolean>;
@@ -124,6 +143,17 @@ export class ImportJob {
     );
     Object.assign(this, done);
     if (done.status === "failed") throw new ImportFailedError(done);
+    // Its version is readable once the dataset's fold job has run.
+    if (done.datasetVersion !== null && done.datasetVersion !== undefined) {
+      const version = done.datasetVersion;
+      await pollUntil(
+        `dataset ${done.dataset} version ${version}`,
+        (signal) => this.#core.api.getDataset(done.dataset, { signal }),
+        (d) => d.readyVersion === undefined || d.readyVersion === null || d.readyVersion >= version,
+        options,
+        this.#core.poll,
+      );
+    }
     return this;
   }
 }
@@ -254,7 +284,10 @@ export const filterDataset = async (
   options: ViewOptions = {},
 ): Promise<Dataset> => {
   const merged: FilterOptions = typeof filter === "function" ? options : { ...filter, ...options };
-  const { scores, metadata, createdAfter, createdBefore, ids, version, name: viewName, ...request } = merged;
+  const { scores, metadata, createdAfter, createdBefore, ids, sample, seed, version, name: viewName, ...request } = merged;
+  if (sample !== undefined && (!Number.isInteger(sample) || sample < 1)) {
+    throw new GradUsageError(`sample must be a positive integer, got ${String(sample)}.`, "invalid_argument");
+  }
   let pinned = version;
   let selected = ids;
   if (typeof filter === "function") {
@@ -272,10 +305,12 @@ export const filterDataset = async (
     ...(after !== undefined ? { createdAfter: after } : {}),
     ...(before !== undefined ? { createdBefore: before } : {}),
     ...(selected !== undefined ? { ids: selected } : {}),
+    ...(sample !== undefined ? { sample: { size: sample, seed: seed ?? 0 } } : {}),
     ...(pinned !== undefined ? { version: pinned } : {}),
     ...(viewName !== undefined ? { name: viewName } : {}),
   };
-  return new Dataset(core, await core.api.filterDataset(name, body, request));
+  // The filter runs as a dataset job: wait until the view is readable.
+  return new Dataset(core, await waitReady(core, await core.api.filterDataset(name, body, request), { signal: request.signal }));
 };
 
 export const pushRecords = async (
@@ -505,6 +540,30 @@ export class DatasetsResource {
   /** Deletes a dataset and its versions (409 ConflictError while referenced). */
   async delete(name: DatasetRef, options?: RequestOptions): Promise<void> {
     await this.core.api.deleteDataset(datasetName(name), options);
+  }
+
+  /**
+   * Downloads a dataset version (Node only): `jsonl` writes JSON Lines to `path` (gzip when it
+   * ends in `.gz`); `parquet` writes one file at `path`, or a directory of `part-*.parquet`
+   * when the export has several. It runs as an export job on the server, then streams the
+   * files from storage. Returns `path`.
+   */
+  async download(name: DatasetRef, path: string, options: DownloadDatasetOptions = {}): Promise<string> {
+    if (!isNodeRuntime()) throw new GradUsageError("datasets.download writes files and needs Node.js.", "node_only");
+    const { format = "jsonl", version, ...wait } = options;
+    if (format !== "jsonl" && format !== "parquet") throw new GradUsageError(`format must be jsonl or parquet, got ${String(format)}.`, "invalid_argument");
+    const ds = datasetName(name);
+    const created = await this.core.api.createDatasetExport(ds, { format, ...(version !== undefined ? { version } : {}) });
+    const finished = (e: { status: string }) => e.status !== "queued" && e.status !== "running";
+    const done = finished(created)
+      ? created
+      : await pollUntil(`export ${created.id}`, (signal) => this.core.api.getDatasetExport(ds, created.id, { signal }), finished, wait, this.core.poll);
+    if (done.status !== "completed") throw new GradUsageError(`Export ${done.id} of '${ds}' ${done.status}: ${done.error ?? "no detail"}`, "export_failed");
+    const { writeExport } = await import("../node/files.js");
+    // The URLs last an hour: after the first file, each one is fetched fresh.
+    const urlOf = async (i: number) => (i === 0 ? done.files[0]!.url : (await this.core.api.getDatasetExport(ds, done.id)).files[i]!.url);
+    await writeExport(done.files.length, urlOf, path, format);
+    return path;
   }
 
   /** Record count of the dataset's latest version. */

@@ -3,6 +3,7 @@
   "workspace_id": "ws_e2e",
   "name": "support-prod",
   "version": 0,
+  "ready_version": 0,
   "record_count": 0,
   "metadata": {
     "team": "support"

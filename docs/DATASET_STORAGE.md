@@ -223,6 +223,12 @@ version.
   or Parquet files (the segment columns without `seq` and `kind`), at most 4M rows each.
   `GET /v1/datasets/{name}/exports/{id}` returns its status and, once completed, presigned
   download URLs valid for an hour.
+- **SDKs and CLI.** Every SDK's filter takes `sample`/`seed` and returns the view once it is
+  ready; an import's wait also waits for its version to be ready. `datasets.download(name,
+  path, format=jsonl|parquet, version=)` (Go `Datasets.Download`, Rust `datasets().download`,
+  CLI `grad datasets download NAME [-o PATH] [--format] [--version]`) creates an export, polls
+  it, and writes one file (JSONL gunzipped unless the path ends in `.gz`), or a directory of
+  `part-NNNNN.parquet` files for a Parquet export of several files.
 - **Eval plans** count tasks on a sample of at most 100k records and scale the counts by the
   version's `record_count`.
 - **Training guard.** The trainer copies a version locally: its stored size, plus the

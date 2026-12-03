@@ -253,7 +253,7 @@ func TestImportFileUploadsWithoutCredentialsAndWaits(t *testing.T) {
 	running := wireMap(t, "import-job-queued.json")
 	running["status"] = "running"
 	f := newFake(t, map[string]route{
-		"GET /v1/datasets/support-prod": jsonBody(200, wire(t, "dataset.json")),
+		"GET /v1/datasets/support-prod": readyAt(t, 2),
 		"POST /v1/uploads":              jsonValue(201, ticket),
 		"PUT /blobs/uploads/*": func(w http.ResponseWriter, r *http.Request, body []byte) {
 			putHeader, putBody = r.Header.Clone(), body
@@ -306,7 +306,7 @@ func TestImportFailuresAndUploadErrors(t *testing.T) {
 	failed["error"] = "line 3: not a trajectory"
 	id := failed["id"].(string)
 	f := newFake(t, map[string]route{
-		"GET /v1/datasets/support-prod": jsonBody(200, wire(t, "dataset.json")),
+		"GET /v1/datasets/support-prod": readyAt(t, 2),
 		"GET /v1/imports/" + id:         jsonValue(200, failed),
 		"GET /v1/imports":               jsonValue(200, map[string]any{"data": []any{failed}, "next_cursor": nil}),
 		"POST /v1/uploads":              jsonValue(201, map[string]any{"upload_id": "upl_1", "method": "PUT", "url": "/blobs/uploads/upl_1?sig=x", "headers": map[string]string{}, "expires_at": "t"}),
@@ -347,7 +347,7 @@ func TestFromHFCreatesOrReusesAndWaits(t *testing.T) {
 		"GET /v1/datasets/hf-openai-gsm8k-main-train": jsonBody(200, wire(t, "dataset.json")),
 		"POST /v1/datasets/support-prod/imports":      jsonValue(202, job),
 		"GET /v1/imports/" + job["id"].(string):       jsonValue(200, job),
-		"GET /v1/datasets/support-prod":               jsonBody(200, wire(t, "dataset.json")),
+		"GET /v1/datasets/support-prod":               readyAt(t, 2),
 	})
 	c, _ := f.client()
 	ds, err := c.Datasets.FromHF(ctx, "openai/gsm8k", grad.HFOptions{Subset: "main", Split: "train", Prompt: "question", Answer: "answer", Limit: 50, Revision: "r1"})
