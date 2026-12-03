@@ -341,7 +341,7 @@ const routerGroups = (
       labelled ||
       routerObservations(record, {
         rubric: typeof recipe.rubric === "string" ? recipe.rubric : undefined,
-        candidates: recipe.models?.map((m) => m.trim().toLowerCase()),
+        candidates: recipe.models?.map((m) => m.trim()),
       }).models.length > 0;
     const prompt = promptMessages(record);
     if (scored && prompt.length > 0) {
@@ -474,14 +474,18 @@ const resolveRouterCandidates = (
       "Router training needs scores for at least two candidate models: pass recipe.models or include scored responses from two or more models.",
     );
   }
-  if (recipe.fallback !== undefined && !candidates.includes(recipe.fallback)) {
+  const known = new Set(candidates.map((c) => c.toLowerCase()));
+  if (
+    recipe.fallback !== undefined &&
+    !known.has(recipe.fallback.trim().toLowerCase())
+  ) {
     throw invalid(
       "router_fallback_not_candidate",
       `recipe.fallback '${recipe.fallback}' is not one of the candidates (${candidates.join(", ")}).`,
     );
   }
   const unknownPrices = Object.keys(recipe.pricing ?? {}).filter(
-    (m) => !candidates.includes(m),
+    (m) => !known.has(m.trim().toLowerCase()),
   );
   if (unknownPrices.length > 0) {
     throw invalid(
