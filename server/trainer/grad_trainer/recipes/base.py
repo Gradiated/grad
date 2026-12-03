@@ -11,6 +11,7 @@ from ..errors import GPUOutOfMemoryError, RecipeConfigError
 from ..gpu import describe_gpu, is_out_of_memory
 from ..runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks, RunOutput
 from ..records import MergedDataset
+from ..run_examples import bound_examples
 from ..splits import split_indices
 from ..trainer import TrainingLoop, TrainingTask
 
@@ -132,6 +133,8 @@ class RecipeRunner:
             if callbacks is not None and callbacks.on_phase is not None:
                 callbacks.on_phase("evaluating", loop.step)
             report = task.final_report()
+            report_examples = getattr(task, "report_examples", None)
+            examples = bound_examples(report_examples()) if report_examples is not None else []
             artifact_dir = workdir / "artifact"
             shutil.rmtree(artifact_dir, ignore_errors=True)
             artifact_dir.mkdir(parents=True)
@@ -169,6 +172,7 @@ class RecipeRunner:
                 manifest=manifest,
                 eval_report=eval_report,
                 tokens_processed=loop.tokens_total - loop.tokens_at_start,
+                examples=examples,
             )
         finally:
             if close is not None:

@@ -656,6 +656,31 @@ pub struct DatasetRecordsPage {
     pub next_cursor: Option<String>,
 }
 
+/// Generated from the OpenAPI schema `DecisionAnswer`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionAnswer {
+    pub gold: Value,
+    /// Yes/no questions with a soft label: the label itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gold_soft: Option<f64>,
+    pub predicted: Value,
+    pub probabilities: BTreeMap<String, f64>,
+    pub confidence: f64,
+    /// Score questions: the expected level index, sum(i * p_i).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<f64>,
+    pub correct: bool,
+}
+
+/// Generated from the OpenAPI schema `DecisionExample`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionExample {
+    /// The questions this record answered.
+    pub answers: BTreeMap<String, DecisionAnswer>,
+}
+
 /// Generated from the OpenAPI schema `DecisionHeadReport`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -707,6 +732,169 @@ string_enum! {
         Noul => "noul",
         Score => "score",
     }
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReport`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReport {
+    pub r#type: DecisionQuestionReportType,
+    pub text: Option<String>,
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option_text: Option<BTreeMap<String, String>>,
+    pub examples: DecisionQuestionReportExamples,
+    pub labels: DecisionQuestionReportLabels,
+    pub training: Option<DecisionQuestionReportTraining>,
+    /// Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
+    pub calibration: Option<Vec<DecisionQuestionReportCalibrationItem>>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportCalibrationItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportCalibrationItem {
+    pub lo: f64,
+    pub hi: f64,
+    pub count: i64,
+    pub mean_predicted: Option<f64>,
+    pub mean_observed: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportExamples`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportExamples {
+    pub train: i64,
+    pub selection: i64,
+    pub report: i64,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportLabels`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportLabels {
+    pub train: BTreeMap<String, i64>,
+    pub report: BTreeMap<String, i64>,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportTraining`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportTraining {
+    pub init: DecisionQuestionReportTrainingInit,
+    pub lr: Option<f64>,
+    pub best_epoch: Option<i64>,
+    pub epochs_run: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patience: Option<i64>,
+    pub early_stopped: bool,
+    pub zero_shot_selection_loss: Option<f64>,
+    pub selection_loss: Option<f64>,
+    pub curves: Vec<DecisionQuestionReportTrainingCurvesItem>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportTrainingCurvesItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportTrainingCurvesItem {
+    pub init: DecisionQuestionReportTrainingCurvesItemInit,
+    pub lr: f64,
+    pub epochs: Vec<DecisionQuestionReportTrainingCurvesItemEpochsItem>,
+}
+
+/// Generated from the OpenAPI schema `DecisionQuestionReportTrainingCurvesItemEpochsItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionQuestionReportTrainingCurvesItemEpochsItem {
+    pub epoch: i64,
+    pub train_loss: Option<f64>,
+    pub selection_loss: Option<f64>,
+}
+
+string_enum! {
+    /// Allowed values of `DecisionQuestionReportTrainingCurvesItemInit`.
+    DecisionQuestionReportTrainingCurvesItemInit {
+        Residual => "residual",
+        Cold => "cold",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `DecisionQuestionReportTrainingInit`.
+    DecisionQuestionReportTrainingInit {
+        Residual => "residual",
+        Cold => "cold",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `DecisionQuestionReportType`.
+    DecisionQuestionReportType {
+        Choice => "choice",
+        Noul => "noul",
+        Score => "score",
+    }
+}
+
+/// What a decision run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: decision.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionReport {
+    pub version: f64,
+    pub backbone: DecisionReportBackbone,
+    pub head: DecisionReportHead,
+    pub data: DecisionReportData,
+    pub questions: BTreeMap<String, DecisionQuestionReport>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `DecisionReportBackbone`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionReportBackbone {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<i64>,
+    pub frozen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<i64>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `DecisionReportData`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionReportData {
+    pub records: i64,
+    pub skipped: BTreeMap<String, i64>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `DecisionReportHead`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionReportHead {
+    pub kind: String,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
 }
 
 /// Generated from the OpenAPI schema `DeleteEnvironmentResponse`.
@@ -1003,6 +1191,22 @@ pub struct EvalReport {
     pub routes_any_traffic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pareto_summary: Option<RouterParetoSummary>,
+    /// Written by: router.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_eval_loss: Option<f64>,
+    /// The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pareto_curve: Option<Vec<RouterParetoPoint>>,
+    /// Written by: router.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_breakdown: Option<BTreeMap<String, RouterCandidateBreakdown>>,
+    /// fallback (always the fallback model), router and oracle (the cheapest candidate keeping the fallback's score) on the report fold. Written by: router.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baselines: Option<BTreeMap<String, BTreeMap<String, Value>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<RouterReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionReport>,
     /// Written by: decision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ece: Option<f64>,
@@ -1277,6 +1481,14 @@ pub struct EvalTrajectory {
     pub policy: Option<BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `ExampleMessage`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExampleMessage {
+    pub role: String,
+    pub content: String,
 }
 
 /// Generated from the OpenAPI schema `ExportResult`.
@@ -2514,6 +2726,41 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `RouterCandidateBreakdown`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterCandidateBreakdown {
+    pub routed_share: Option<f64>,
+    pub routed_count: i64,
+    pub mean_quality: Option<f64>,
+    pub routed_quality: Option<f64>,
+    pub mean_cost_usd: Option<f64>,
+    pub mean_predicted_prob: Option<f64>,
+    pub temperature: f64,
+    pub ece: Option<f64>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterExample`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterExample {
+    /// Each candidate's recorded score (the label); a candidate left out was not scored and was masked.
+    pub scores: BTreeMap<String, f64>,
+    /// Calibrated predicted success probability per candidate.
+    pub probabilities: BTreeMap<String, f64>,
+    /// The candidate the router picks at the run's threshold or lambda.
+    pub pick: String,
+    /// The cheapest candidate keeping the fallback's score (null unless every candidate was scored).
+    pub oracle: Option<String>,
+    /// scores[pick] >= scores[fallback] (null when either is unscored).
+    pub quality_kept: Option<bool>,
+    /// The pick costs less than the fallback (null without prices).
+    pub cheaper: Option<bool>,
+}
+
 /// Generated from the OpenAPI schema `RouterModelSummary`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2522,6 +2769,27 @@ pub struct RouterModelSummary {
     pub groups: i64,
     pub mean_score: Option<f64>,
     pub missing_cost_records: i64,
+}
+
+/// Generated from the OpenAPI schema `RouterParetoPoint`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterParetoPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lambda: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    pub routed_quality: Option<f64>,
+    pub quality_drop: Option<f64>,
+    pub offload_rate: Option<f64>,
+    pub cost_savings_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_shares: Option<BTreeMap<String, f64>>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
 }
 
 /// Router quality vs. cost on the held-out report fold, against the fallback model. Values are null when no report prompt was scored for every candidate.
@@ -2587,6 +2855,142 @@ string_enum! {
     RouterPromptTokensSummaryTruncationSide {
         Left => "left",
     }
+}
+
+/// What a router run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: router.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReport {
+    pub version: f64,
+    pub backbone: RouterReportBackbone,
+    pub head: RouterReportHead,
+    pub data: RouterReportData,
+    pub training: RouterReportTraining,
+    pub calibration: Option<RouterReportCalibration>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportBackbone`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportBackbone {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<i64>,
+    pub frozen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<i64>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportCalibration`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportCalibration {
+    /// Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
+    pub all: Vec<RouterReportCalibrationAllItem>,
+    pub candidates: BTreeMap<String, Vec<RouterReportCalibrationCandidatesValueItem>>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportCalibrationAllItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportCalibrationAllItem {
+    pub lo: f64,
+    pub hi: f64,
+    pub count: i64,
+    pub mean_predicted: Option<f64>,
+    pub mean_observed: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportCalibrationCandidatesValueItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportCalibrationCandidatesValueItem {
+    pub lo: f64,
+    pub hi: f64,
+    pub count: i64,
+    pub mean_predicted: Option<f64>,
+    pub mean_observed: Option<f64>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportData`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportData {
+    pub records: i64,
+    pub prompts: RouterReportDataPrompts,
+    /// Records dropped by reason: no_prompt, unscored (no usable score), not_a_candidate (scores only for other models).
+    pub skipped: BTreeMap<String, i64>,
+    /// (prompt, candidate) pairs without a score: masked out of the loss, not failures.
+    pub masked_pairs: i64,
+    pub complete_report_prompts: i64,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportDataPrompts`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportDataPrompts {
+    pub train: i64,
+    pub selection: i64,
+    pub report: i64,
+}
+
+/// Generated from the OpenAPI schema `RouterReportHead`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportHead {
+    pub kind: String,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportTraining`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportTraining {
+    pub lr_grid: Vec<f64>,
+    pub lr: Option<f64>,
+    pub best_epoch: Option<i64>,
+    pub epochs_run: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_epochs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patience: Option<i64>,
+    pub early_stopped: bool,
+    pub curves: Vec<RouterReportTrainingCurvesItem>,
+    /// Members not declared in the schema (round-tripped verbatim).
+    #[serde(flatten)]
+    pub additional_properties: BTreeMap<String, Value>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportTrainingCurvesItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportTrainingCurvesItem {
+    pub lr: f64,
+    pub epochs: Vec<RouterReportTrainingCurvesItemEpochsItem>,
+}
+
+/// Generated from the OpenAPI schema `RouterReportTrainingCurvesItemEpochsItem`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterReportTrainingCurvesItemEpochsItem {
+    pub epoch: i64,
+    pub train_loss: Option<f64>,
+    pub selection_loss: Option<f64>,
 }
 
 /// Generated from the OpenAPI schema `RouterSessionSkew`.
@@ -2698,6 +3102,47 @@ pub struct RunCountsByStatus {
     pub cancelled: i64,
     pub stopped_budget: i64,
     pub stopped_balance: i64,
+}
+
+/// One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunExample {
+    pub id: String,
+    pub record_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub fold: RunExampleFold,
+    pub messages: Vec<ExampleMessage>,
+    /// Messages were dropped or shortened to fit the bounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<RouterExample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionExample>,
+}
+
+string_enum! {
+    /// Allowed values of `RunExampleFold`.
+    RunExampleFold {
+        Report => "report",
+        Selection => "selection",
+    }
+}
+
+/// Generated from the OpenAPI schema `RunExamplesPage`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunExamplesPage {
+    pub run_id: String,
+    /// Whether the run recorded examples: false for other recipes, unfinished runs and runs from before examples existed.
+    pub available: bool,
+    /// Examples matching the filters (all pages).
+    pub total: i64,
+    pub data: Vec<RunExample>,
+    /// Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+    pub next_cursor: Option<String>,
 }
 
 /// Generated from the OpenAPI schema `RunInterruption`.
@@ -3629,6 +4074,8 @@ pub const LIST_INTEGRATIONS_LIMIT_MAX: u32 = 200;
 pub const LIST_RUN_CHECKPOINTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_run_events` (the server clamps larger values).
 pub const LIST_RUN_EVENTS_LIMIT_MAX: u32 = 5000;
+/// Largest `limit` accepted by `list_run_examples` (the server clamps larger values).
+pub const LIST_RUN_EXAMPLES_LIMIT_MAX: u32 = 500;
 /// Largest `limit` accepted by `list_run_metrics` (the server clamps larger values).
 pub const LIST_RUN_METRICS_LIMIT_MAX: u32 = 5000;
 /// Largest `max_points` accepted by `list_run_metrics` (the server clamps larger values).

@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
 } from "./common.js";
 import { EvalReportSchema } from "./eval-report.js";
+import { MAX_RUN_EXAMPLES, RunExampleSchema } from "./run-examples.js";
 import {
   EvalModeSchema,
   EvalRubricItemSchema,
@@ -665,6 +666,14 @@ export const CompleteJobRequestSchema = z
     format: ArtifactFormatSchema.optional(),
     manifest: z.record(z.string(), z.unknown()).default({}),
     eval_report: nullable(EvalReportSchema).optional(),
+    examples: z
+      .array(RunExampleSchema)
+      .max(MAX_RUN_EXAMPLES)
+      .optional()
+      .openapi({
+        description:
+          "Completed router and decision runs: held-out examples with predictions (bounded; docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples.",
+      }),
     tokens_processed: z.number().int().min(0).default(0),
     error: z.string().max(4000).optional(),
     error_code: z

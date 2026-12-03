@@ -55,6 +55,156 @@ export const DecisionHeadReportSchema = z
   })
   .openapi("DecisionHeadReport");
 
+const curvePoint = z.object({
+  epoch: count,
+  train_loss: score,
+  selection_loss: score,
+});
+
+const calibrationBins = z
+  .array(
+    z.object({
+      lo: z.number(),
+      hi: z.number(),
+      count,
+      mean_predicted: score,
+      mean_observed: score,
+    }),
+  )
+  .openapi({
+    description:
+      "Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.",
+  });
+
+const backbone = z.looseObject({
+  model: z.string(),
+  revision: z.string().nullable().optional(),
+  serving_revision: z.string().nullable().optional(),
+  layer: count.nullable().optional(),
+  frozen: z.boolean(),
+  max_seq_len: count.nullable().optional(),
+});
+
+const headConfig = z.looseObject({ kind: z.string() });
+
+export const RouterParetoPointSchema = z
+  .looseObject({
+    policy: z.string().optional(),
+    lambda: score.optional(),
+    threshold: score.optional(),
+    routed_quality: score,
+    quality_drop: score,
+    offload_rate: score,
+    cost_savings_pct: score,
+    routed_shares: z.record(z.string(), z.number()).optional(),
+  })
+  .openapi("RouterParetoPoint");
+
+export const RouterCandidateBreakdownSchema = z
+  .looseObject({
+    routed_share: score,
+    routed_count: count,
+    mean_quality: score,
+    routed_quality: score,
+    mean_cost_usd: score,
+    mean_predicted_prob: score,
+    temperature: z.number(),
+    ece: score,
+  })
+  .openapi("RouterCandidateBreakdown");
+
+export const RouterReportSchema = z
+  .looseObject({
+    version: z.literal(1),
+    backbone,
+    head: headConfig,
+    data: z.looseObject({
+      records: count,
+      prompts: z.object({ train: count, selection: count, report: count }),
+      skipped: z.record(z.string(), count).openapi({
+        description:
+          "Records dropped by reason: no_prompt, unscored (no usable score), not_a_candidate (scores only for other models).",
+      }),
+      masked_pairs: count.openapi({
+        description:
+          "(prompt, candidate) pairs without a score: masked out of the loss, not failures.",
+      }),
+      complete_report_prompts: count,
+    }),
+    training: z.looseObject({
+      lr_grid: z.array(z.number()),
+      lr: z.number().nullable(),
+      best_epoch: count.nullable(),
+      epochs_run: count,
+      max_epochs: count.nullable().optional(),
+      patience: count.nullable().optional(),
+      early_stopped: z.boolean(),
+      curves: z.array(
+        z.object({ lr: z.number(), epochs: z.array(curvePoint) }),
+      ),
+    }),
+    calibration: z
+      .object({
+        all: calibrationBins,
+        candidates: z.record(z.string(), calibrationBins),
+      })
+      .nullable(),
+  })
+  .openapi("RouterReport", {
+    description:
+      "What a router run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: router.",
+  });
+
+export const DecisionQuestionReportSchema = z
+  .looseObject({
+    type: z.enum(["choice", "noul", "score"]),
+    text: z.string().nullable(),
+    options: z.array(z.string()),
+    option_text: z.record(z.string(), z.string()).optional(),
+    examples: z.object({ train: count, selection: count, report: count }),
+    labels: z.object({
+      train: z.record(z.string(), count),
+      report: z.record(z.string(), count),
+    }),
+    training: z
+      .looseObject({
+        init: z.enum(["residual", "cold"]),
+        lr: z.number().nullable(),
+        best_epoch: count.nullable(),
+        epochs_run: count,
+        patience: count.nullable().optional(),
+        early_stopped: z.boolean(),
+        zero_shot_selection_loss: score,
+        selection_loss: score,
+        curves: z.array(
+          z.object({
+            init: z.enum(["residual", "cold"]),
+            lr: z.number(),
+            epochs: z.array(curvePoint),
+          }),
+        ),
+      })
+      .nullable(),
+    calibration: calibrationBins.nullable(),
+  })
+  .openapi("DecisionQuestionReport");
+
+export const DecisionReportSchema = z
+  .looseObject({
+    version: z.literal(1),
+    backbone,
+    head: headConfig,
+    data: z.looseObject({
+      records: count,
+      skipped: z.record(z.string(), count),
+    }),
+    questions: z.record(z.string(), DecisionQuestionReportSchema),
+  })
+  .openapi("DecisionReport", {
+    description:
+      "What a decision run trained and how (run-report contract v1, docs/RUN_REPORTS.md). Written by: decision.",
+  });
+
 export const RetrievalMetricsSchema = z
   .looseObject({
     recall_at_1: score,
@@ -136,6 +286,28 @@ export const EvalReportSchema = z
     fallback_quality: score.optional().openapi(recipes("router")),
     routes_any_traffic: z.boolean().optional().openapi(recipes("router")),
     pareto_summary: RouterParetoSummarySchema.optional(),
+    selection_eval_loss: score.optional().openapi(recipes("router")),
+    pareto_curve: z
+      .array(RouterParetoPointSchema)
+      .optional()
+      .openapi({
+        description:
+          "The quality-vs-cost frontier on the report fold (at most 25 points). Written by: router.",
+      }),
+    candidate_breakdown: z
+      .record(z.string(), RouterCandidateBreakdownSchema)
+      .optional()
+      .openapi(recipes("router")),
+    baselines: z
+      .record(z.string(), z.record(z.string(), z.unknown()))
+      .nullable()
+      .optional()
+      .openapi({
+        description:
+          "fallback (always the fallback model), router and oracle (the cheapest candidate keeping the fallback's score) on the report fold. Written by: router.",
+      }),
+    router: RouterReportSchema.optional(),
+    decision: DecisionReportSchema.optional(),
 
     ece: score.optional().openapi(recipes("decision")),
     heads: z

@@ -66,6 +66,7 @@ from ._models import (
     RenderPreview,
     Run,
     RunEvent,
+    RunExample,
     run_event_from_api,
     Integration,
     Source,
@@ -1040,6 +1041,28 @@ class Runs(_Resource):
         """Unexpired checkpoints of a run (best and final never expire)."""
         page = self._page(Checkpoint, lambda cursor: self._wire.list_run_checkpoints(run_id, cursor=cursor))
         return sorted(page.to_list(), key=lambda c: (c.step, c.attempt or 0))
+
+    def examples(
+        self,
+        run_id: str,
+        *,
+        filter: str | None = None,
+        q: str | None = None,
+        question: str | None = None,
+        cls: str | None = None,
+    ) -> builtins.list[RunExample]:
+        """A finished router or decision run's held-out examples with predictions (at most 500).
+
+        ``filter``: ``disagree``, ``cheap``, ``strong``, ``quality_lost`` (router) or ``wrong``,
+        ``low_confidence`` (decision); ``question`` and ``cls`` narrow a decision run to one
+        question and label; ``q`` searches messages. Empty for runs that recorded none."""
+        page = self._page(
+            RunExample,
+            lambda cursor: self._wire.list_run_examples(
+                run_id, limit=500, cursor=cursor, q=q, filter=cast(Any, filter), question=question, class_=cls
+            ),
+        )
+        return page.to_list()
 
     def metrics(self, run_id: str, *, follow: bool = False, after_step: int | None = None) -> Iterator[MetricPoint]:
         """Metric points so far; ``follow=True`` streams live (SSE) until the run finishes."""
