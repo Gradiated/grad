@@ -1474,10 +1474,12 @@ class TrainerWorker:
         def upload(path: Path, sha256: str, size: int) -> str:
             return self._until_answered("fold upload", lambda: self._upload(state, "records", path, sha256, size))
 
+        op = str(spec.get("op") or "fold")
+        run = {"fold": dataset_jobs.run_fold, "filter": dataset_jobs.run_filter, "export": dataset_jobs.run_export}.get(op)
+        if run is None:
+            return self._complete(state, {"status": "failed", "error": f"Unknown dataset job op {op!r}."})
         try:
-            result = dataset_jobs.run_fold(
-                spec, job_dir / "fold", download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set
-            )
+            result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set)
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except InterruptedError:
@@ -1488,11 +1490,10 @@ class TrainerWorker:
             if _transient(exc):
                 return self._retry_later(state, str(exc))
             return self._complete(state, {"status": "failed", "error": str(exc)[:4000] or type(exc).__name__})
-        _log(
-            f"folded dataset {spec.get('dataset_id')} to version {spec.get('version')} ({spec.get('mode')}):"
-            f" {result.rows_in} rows in, {len(result.payload['files'])} files, {result.seconds:.1f} s"
-        )
-        return self._complete(state, {"status": "completed", "fold": result.payload})
+        _log(f"dataset job {op} on {spec.get('dataset_id')}: {result.rows_in} rows, {result.seconds:.1f} s")
+        if op == "fold":
+            return self._complete(state, {"status": "completed", "fold": result.payload})
+        return self._complete(state, {"status": "completed", "dataset_result": result.payload})
 
     def _run_import(
         self, job: dict[str, Any], state: _JobState, job_dir: Path

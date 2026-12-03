@@ -1101,6 +1101,89 @@ components:
       required:
         - rubric
       additionalProperties: false
+    DatasetExport:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 1
+        dataset:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+        version:
+          type: integer
+          minimum: 0
+        format:
+          $ref: "#/components/schemas/DatasetExportFormat"
+        status:
+          type: string
+          enum:
+            - queued
+            - running
+            - completed
+            - failed
+            - cancelled
+        files:
+          type: array
+          items:
+            type: object
+            properties:
+              url:
+                type: string
+                minLength: 1
+                description: Presigned download URL (valid for an hour).
+              bytes:
+                type: integer
+                minimum: 0
+              rows:
+                type: integer
+                minimum: 0
+            required:
+              - url
+              - bytes
+              - rows
+          description: Set once completed, in record order.
+        error:
+          anyOf:
+            - type: string
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+        finished_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+      required:
+        - id
+        - dataset
+        - version
+        - format
+        - status
+        - files
+        - error
+        - created_at
+        - finished_at
+    DatasetExportFormat:
+      type: string
+      enum:
+        - jsonl
+        - parquet
+      description: "jsonl: gzip-compressed JSON Lines, one record per line as `GET /records` returns it. parquet: the
+        grad.dataset/2 columns (docs/DATASET_STORAGE.md) without `seq` and `kind`."
+    CreateDatasetExportRequest:
+      type: object
+      properties:
+        version:
+          type: integer
+          minimum: 0
+          description: "Version to export (default: the latest ready version)."
+        format:
+          $ref: "#/components/schemas/DatasetExportFormat"
+      additionalProperties: false
     FilterDatasetRequest:
       allOf:
         - $ref: "#/components/schemas/DatasetFilter"
@@ -1163,6 +1246,23 @@ components:
             maxLength: 160
           maxItems: 200000
           description: Keep only these record ids (what the SDKs send for a filter function they ran locally).
+        sample:
+          type: object
+          properties:
+            size:
+              type: integer
+              minimum: 1
+              maximum: 100000000
+            seed:
+              type: integer
+              minimum: 0
+              maximum: 2147483647
+              default: 0
+          required:
+            - size
+          additionalProperties: false
+          description: Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same
+            ones).
       additionalProperties: false
     RenderDatasetResponse:
       type: object
@@ -4664,6 +4764,11 @@ components:
               type: string
               enum:
                 - fold
+                - filter
+                - export
+              description: "fold: make the dataset's pending versions readable. filter: write a source version's matching records
+                (`plan`, `filter`, `sample`) as the dataset's parts. export: write a version (`plan`) as downloadable
+                files in `format`."
             version:
               type: integer
               minimum: 1
@@ -4672,8 +4777,8 @@ components:
               enum:
                 - minor
                 - major
-              description: "minor: fold `parts` into the delta; major: fold the delta and `parts` into a new base at `bucket_bits`
-                (rewriting only the buckets they touch)."
+              description: "Fold: minor folds `parts` into the delta; major folds the delta and `parts` into a new base at
+                `bucket_bits` (rewriting only the buckets they touch)."
             input_bucket_bits:
               type: integer
               minimum: 0
@@ -4707,16 +4812,16 @@ components:
                   - bytes
                   - rows
                   - bucket
-              description: "The base's files: a major fold's input. A minor fold never reads the base (empty)."
+              description: "Fold: the base's files, a major fold's input. A minor fold never reads the base (empty)."
             base_rows:
               type: integer
               minimum: 0
-              description: "The base's stored rows (visible records plus records hidden by their score filter and pending ids): a
-                minor fold's count bound."
+              description: "Fold: the base's stored rows (visible records plus records hidden by their score filter and pending ids):
+                a minor fold's count bound."
             base_records:
               type: integer
               minimum: 0
-              description: "The base's visible records. A minor fold's count is this plus the new delta's visible records: exact
+              description: "Fold: the base's visible records. A minor fold's count is this plus the new delta's visible records: exact
                 without a base, otherwise approximate (a delta record that replaces a base record counts twice) until
                 the next major fold."
             delta:
@@ -4765,25 +4870,41 @@ components:
                   - url
                   - bytes
                   - rows
-              description: Ingest segments after the delta, in ingestion order.
+              description: "Fold: ingest segments after the delta, in ingestion order."
             max_file_rows:
               type: integer
               minimum: 1
+            plan:
+              $ref: "#/components/schemas/DatasetReadPlan"
+            filter:
+              type: object
+              additionalProperties: {}
+            sample:
+              type:
+                - object
+                - "null"
+              properties:
+                size:
+                  type: integer
+                  minimum: 1
+                seed:
+                  type: integer
+              required:
+                - size
+                - seed
+            max_part_rows:
+              type: integer
+              minimum: 1
+            format:
+              type: string
+              enum:
+                - jsonl
+                - parquet
           required:
             - id
             - workspace_id
             - dataset_id
             - op
-            - version
-            - mode
-            - input_bucket_bits
-            - bucket_bits
-            - base
-            - base_rows
-            - base_records
-            - delta
-            - parts
-            - max_file_rows
           description: "Dataset jobs: the operation and its input segments (docs/DATASET_STORAGE.md)."
         price_per_million_tokens:
           type:
@@ -5044,6 +5165,80 @@ components:
         dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a
         key that may claim train jobs may claim them), dataset (folds, filters and exports over a dataset's Parquet
         segments, on CPU trainer workers: a key that may claim import jobs may claim them)."
+    DatasetReadPlan:
+      type: object
+      properties:
+        format:
+          type: string
+          enum:
+            - grad.dataset/2
+        version:
+          type: integer
+          minimum: 0
+        record_count:
+          type: integer
+          minimum: 0
+        bucket_bits:
+          type: integer
+          minimum: 0
+          maximum: 12
+          description: The base's buckets are 2^bucket_bits ranges of the id hash (its top bits).
+        base:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket:
+                type: integer
+                minimum: 0
+              url:
+                type: string
+                minLength: 1
+                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
+              bytes:
+                type: integer
+                minimum: 0
+              rows:
+                type: integer
+                minimum: 0
+            required:
+              - bucket
+              - url
+              - bytes
+              - rows
+        deltas:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket:
+                type: integer
+                minimum: 0
+              url:
+                type: string
+                minLength: 1
+                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
+              bytes:
+                type: integer
+                minimum: 0
+              rows:
+                type: integer
+                minimum: 0
+            required:
+              - bucket
+              - url
+              - bytes
+              - rows
+          description: "At most one delta file per bucket (merged, one row per id): a delta record replaces the base record with
+            its id, a delta score update overlays its scores (docs/DATASET_STORAGE.md)."
+      required:
+        - format
+        - version
+        - record_count
+        - bucket_bits
+        - base
+        - deltas
+      description: A dataset version as Parquet segments for a worker to read and merge (docs/DATASET_STORAGE.md).
     TrainerMode:
       type: string
       enum:
@@ -6370,6 +6565,73 @@ components:
             - files
             - records
           description: "Fold jobs: the files written (each uploaded with a `records` ticket) and the version's merged count."
+        dataset_result:
+          type: object
+          properties:
+            parts:
+              type: array
+              items:
+                type: object
+                properties:
+                  upload_id:
+                    type: string
+                    pattern: ^[0-9a-f]{64}$
+                  sha256:
+                    type: string
+                    pattern: ^[0-9a-f]{64}$
+                  rows:
+                    type: integer
+                    minimum: 0
+                  count:
+                    type: integer
+                    minimum: 0
+                  min_ts:
+                    type:
+                      - string
+                      - "null"
+                    format: date-time
+                    default: null
+                  max_ts:
+                    type:
+                      - string
+                      - "null"
+                    format: date-time
+                    default: null
+                  score_names:
+                    type: array
+                    items:
+                      type: string
+                      maxLength: 160
+                    maxItems: 1000
+                    default: []
+                required:
+                  - upload_id
+                  - sha256
+                  - rows
+                  - count
+              maxItems: 100000
+              default: []
+            files:
+              type: array
+              items:
+                type: object
+                properties:
+                  upload_id:
+                    type: string
+                    pattern: ^[0-9a-f]{64}$
+                  rows:
+                    type: integer
+                    minimum: 0
+                  bytes:
+                    type: integer
+                    minimum: 0
+                required:
+                  - upload_id
+                  - rows
+                  - bytes
+              maxItems: 100000
+              default: []
+          description: "Filter jobs: the view's parts (each uploaded with a `records` ticket). Export jobs: the files written."
         import_summary:
           type: object
           properties:
@@ -6406,80 +6668,6 @@ components:
         - worker_id
         - attempt
         - status
-    DatasetReadPlan:
-      type: object
-      properties:
-        format:
-          type: string
-          enum:
-            - grad.dataset/2
-        version:
-          type: integer
-          minimum: 0
-        record_count:
-          type: integer
-          minimum: 0
-        bucket_bits:
-          type: integer
-          minimum: 0
-          maximum: 12
-          description: The base's buckets are 2^bucket_bits ranges of the id hash (its top bits).
-        base:
-          type: array
-          items:
-            type: object
-            properties:
-              bucket:
-                type: integer
-                minimum: 0
-              url:
-                type: string
-                minLength: 1
-                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
-              bytes:
-                type: integer
-                minimum: 0
-              rows:
-                type: integer
-                minimum: 0
-            required:
-              - bucket
-              - url
-              - bytes
-              - rows
-        deltas:
-          type: array
-          items:
-            type: object
-            properties:
-              bucket:
-                type: integer
-                minimum: 0
-              url:
-                type: string
-                minLength: 1
-                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
-              bytes:
-                type: integer
-                minimum: 0
-              rows:
-                type: integer
-                minimum: 0
-            required:
-              - bucket
-              - url
-              - bytes
-              - rows
-          description: "At most one delta file per bucket (merged, one row per id): a delta record replaces the base record with
-            its id, a delta score update overlays its scores (docs/DATASET_STORAGE.md)."
-      required:
-        - format
-        - version
-        - record_count
-        - bucket_bits
-        - base
-        - deltas
-      description: A dataset version as Parquet segments for a worker to read and merge (docs/DATASET_STORAGE.md).
     ArtifactDownloadUrl:
       type: object
       properties:
@@ -11016,6 +11204,161 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EvalRun"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/datasets/{name}/exports:
+    post:
+      operationId: createDatasetExport
+      summary: Export a dataset version as downloadable files
+      description: Queues a dataset job that writes the version's merged records as gzip JSON Lines (default) or Parquet
+        files. Poll `GET /v1/datasets/{name}/exports/{id}` for their download URLs; the SDKs' `datasets.download` and
+        `grad datasets download` do both.
+      tags: *a1
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: true
+          name: name
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDatasetExportRequest"
+      responses:
+        "202":
+          description: Queued export.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetExport"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/datasets/{name}/exports/{id}:
+    get:
+      operationId: getDatasetExport
+      summary: An export's status and, once completed, its files
+      tags: *a1
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: true
+          name: name
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: The export.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetExport"
         "400":
           description: Malformed request.
           content:

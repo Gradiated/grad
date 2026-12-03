@@ -24,7 +24,7 @@ func TestDatasetScoreRunsLocalScorersAndReturnsTheScoredDataset(t *testing.T) {
 		"record": map[string]any{"id": "rec_a"}, "scores": map[string]any{}, "error": nil,
 		"usage": map[string]any{"prompt_tokens": 0, "completion_tokens": 0}}
 	dataset := wireMap(t, "dataset.json")
-	dataset["name"], dataset["version"] = "support-logs", 2
+	dataset["name"], dataset["version"], dataset["ready_version"] = "support-logs", 2, 2
 	f := newFake(t, map[string]route{
 		"POST /v1/datasets/support-logs/score": jsonValue(202, queued),
 		"GET /v1/evals/" + id:                  sequence(jsonValue(200, awaiting), jsonValue(200, done)),
@@ -71,7 +71,7 @@ func TestDatasetScoreRunsLocalScorersAndReturnsTheScoredDataset(t *testing.T) {
 func TestDatasetFilterByFieldsAndByFunction(t *testing.T) {
 	ctx := context.Background()
 	dataset := wireMap(t, "dataset.json")
-	dataset["name"], dataset["version"] = "support-logs", 3
+	dataset["name"], dataset["version"], dataset["ready_version"] = "support-logs", 3, 3
 	view := wireMap(t, "dataset.json")
 	view["name"] = "support-logs-f-0123456789"
 	page := map[string]any{"dataset": "support-logs", "version": 3, "total": 3, "next_cursor": nil, "data": []any{

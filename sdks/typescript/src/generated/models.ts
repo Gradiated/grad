@@ -302,6 +302,12 @@ export interface CreateArtifactImportRequest {
   name?: string | undefined;
 }
 
+export interface CreateDatasetExportRequest {
+  /** Version to export (default: the latest ready version). */
+  version?: number | undefined;
+  format?: DatasetExportFormat | undefined;
+}
+
 export interface CreateDatasetRequest {
   /** Dataset name: lowercase letters, digits, `.`, `_` and `-`, unique in the workspace. */
   name: string;
@@ -427,6 +433,29 @@ export interface Dataset {
   /** Web console deep-link when GRAD_CONSOLE_URL is configured; null otherwise. */
   consoleUrl?: string | null | undefined;
 }
+
+export interface DatasetExport {
+  id: string;
+  dataset: string;
+  version: number;
+  format: DatasetExportFormat;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  /** Set once completed, in record order. */
+  files: Array<{
+    /** Presigned download URL (valid for an hour). */
+    url: string;
+    bytes: number;
+    rows: number;
+  }>;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+
+/** jsonl: gzip-compressed JSON Lines, one record per line as `GET /records` returns it. parquet: the grad.dataset/2 columns (docs/DATASET_STORAGE.md) without `seq` and `kind`. */
+export type DatasetExportFormat = "jsonl" | "parquet";
+
+export const DatasetExportFormatValues = ["jsonl", "parquet"] as const;
 
 export interface DatasetRecord {
   schema?: "grad.trajectory/1" | undefined;
@@ -874,6 +903,11 @@ export interface FilterDatasetRequest {
   createdBefore?: string | string | undefined;
   /** Keep only these record ids (what the SDKs send for a filter function they ran locally). */
   ids?: Array<string> | undefined;
+  /** Keep a deterministic random sample of `size` of the matching records (the same `seed` always picks the same ones). */
+  sample?: {
+    size: number;
+    seed?: number | undefined;
+  } | undefined;
   /** Source version to filter (default: the current version). */
   version?: number | undefined;
   /** Name of the view. Default: `<dataset>-f-<hash of source, version and filter>`, so the same filter returns the same view. */

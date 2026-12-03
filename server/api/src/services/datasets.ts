@@ -23,7 +23,6 @@ import {
   validationFailed,
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { newId } from "../ids.js";
 import {
   assertModalitiesSupported,
   validateMessagesMedia,
@@ -124,6 +123,8 @@ export interface DatasetService {
    * for the dataset's current version to be readable; the dataset then.
    */
   waitReadable(dataset: Dataset): Promise<Dataset>;
+  /** Waits (bounded) for a new filter view's records to be readable. */
+  waitFiltered(dataset: Dataset): Promise<Dataset>;
   /**
    * A version's merged records (docs/DATASET_STORAGE.md), read bucket by
    * bucket with range reads: memory is a bucket's delta heads and a chunk of
@@ -370,9 +371,6 @@ const loadStagedPushRecords = async (
   return records;
 };
 
-/** Records per part a filtered view writes. */
-const FILTER_PART_RECORDS = 20_000;
-
 export const createDatasetService = (
   deps: AppDependencies,
   collaborators: { uploads: UploadService; datasetJobs: DatasetJobService },
@@ -394,9 +392,23 @@ export const createDatasetService = (
    * read right after an import or a sync sees it. A large one serves its
    * last ready version at once.
    */
+  /** A view whose filter job failed never becomes ready: 409, never an empty view. */
+  const assertFilterNotFailed = async (dataset: Dataset): Promise<void> => {
+    if (dataset.metadata.view === undefined) return;
+    if (dataset.ready_version >= dataset.version) return;
+    const job = await datasetJobs.filterOf(dataset.id);
+    if (job && (job.status === "failed" || job.status === "cancelled")) {
+      throw conflict(
+        "dataset_filter_failed",
+        `The filter job for view '${dataset.name}' ${job.status}${job.error ? `: ${job.error}` : ""}. Run the same filter again to retry.`,
+      );
+    }
+  };
+
   const show = async (workspaceId: string, name: string): Promise<Dataset> => {
     const dataset = await get(workspaceId, name);
     if (dataset.ready_version >= dataset.version) return dataset;
+    await assertFilterNotFailed(dataset);
     const small =
       deps.settings.waitForFolds ||
       !(await store.datasets.getVersion(dataset.id, dataset.ready_version))
@@ -474,6 +486,31 @@ export const createDatasetService = (
     );
   };
 
+  /** Waits (bounded) for a view's filter job and its version's fold. */
+  const waitFiltered = async (view: Dataset): Promise<Dataset> => {
+    const deadline = Date.now() + pushWaitMs();
+    for (;;) {
+      const now =
+        (await store.datasets.getById(view.workspace_id, view.id)) ?? view;
+      const job = await datasetJobs.filterOf(view.id);
+      // A failed filter is an error, never an empty view; asking again re-runs it.
+      if (job && (job.status === "failed" || job.status === "cancelled")) {
+        throw conflict(
+          "dataset_filter_failed",
+          `The filter job for view '${now.name}' ${job.status}${job.error ? `: ${job.error}` : ""}. Run the same filter again to retry.`,
+        );
+      }
+      const finished = job !== null && job.status === "completed";
+      if (
+        (finished && now.ready_version >= now.version) ||
+        Date.now() >= deadline
+      ) {
+        return now;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  };
+
   const resolve = async (
     workspaceId: string,
     name: string,
@@ -483,6 +520,7 @@ export const createDatasetService = (
       version === undefined
         ? await show(workspaceId, name)
         : await get(workspaceId, name);
+    await assertFilterNotFailed(dataset);
     // The latest readable version unless one is asked for. A dataset whose first
     // version is still folding has none yet: 409, never an empty read.
     if (
@@ -739,6 +777,7 @@ export const createDatasetService = (
     resolve,
     afterCommit,
     waitReadable,
+    waitFiltered,
     records,
     sample,
     filter: async (workspaceId, name, request, options) => {
@@ -752,8 +791,36 @@ export const createDatasetService = (
         version: source.version.version,
         filter,
       };
+      const queue = (viewId: string) =>
+        datasetJobs.requestFilter({
+          workspaceId,
+          viewId,
+          source: {
+            dataset_id: source.dataset.id,
+            version: source.version.version,
+          },
+          filter: filter as Record<string, unknown>,
+          sample: filter.sample
+            ? { size: filter.sample.size, seed: filter.sample.seed ?? 0 }
+            : null,
+        });
       if (existing) {
         if (canonicalJson(existing.metadata.view) === canonicalJson(view)) {
+          // The same filter again: a view whose job failed (or never ran) runs it again.
+          const job = await datasetJobs.filterOf(existing.id);
+          if (
+            existing.ready_version === 0 &&
+            (!job || job.status === "failed" || job.status === "cancelled")
+          ) {
+            await queue(existing.id);
+            return {
+              dataset:
+                options?.wait === false
+                  ? existing
+                  : await waitFiltered(existing),
+              created: false,
+            };
+          }
           return { dataset: existing, created: false };
         }
         throw conflict(
@@ -762,46 +829,32 @@ export const createDatasetService = (
         );
       }
 
-      // The matches stream into parts of FILTER_PART_RECORDS (never the
-      // whole view in memory), written before the view exists: a read that
-      // fails leaves no empty view for the next identical filter to return.
-      const matches = compileFilter(filter);
-      const id = newId("ds");
-      const parts: DatasetPart[] = [];
-      let chunk: DatasetRecord[] = [];
-      const flush = async () => {
-        if (chunk.length > 0)
-          parts.push(await writePart(workspaceId, id, chunk));
-        chunk = [];
-      };
-      for await (const record of records(source.version)) {
-        if (!matches(record)) continue;
-        chunk.push(record);
-        if (chunk.length === FILTER_PART_RECORDS) await flush();
-      }
-      await flush();
-
+      // A dataset job writes the matches (docs/DATASET_STORAGE.md): the view
+      // exists at once (version 0) and folds its version 1 when they land.
+      compileFilter(filter); // 422 on a malformed condition, before anything exists
+      // The view and its job commit together: never a view without the job that fills it.
+      // Version 1 is pending until the job's matches fold (an empty view too), so a
+      // client waits for ready_version >= version as for any write.
       const dataset = await store.transaction(async () => {
         const created = await store.datasets.create({
-          id,
           workspaceId,
           name: target,
           metadata: { view },
         });
-        if (!created || parts.length === 0) return created;
-
-        return store.datasets.appendVersion({ datasetId: id, parts });
+        if (!created) return null;
+        await queue(created.id);
+        return store.datasets.appendVersion({
+          datasetId: created.id,
+          parts: [],
+        });
       });
       // A concurrent identical filter won the race.
       if (!dataset)
         return { dataset: await get(workspaceId, target), created: false };
 
-      if (parts.length === 0) return { dataset, created: true };
-      await datasetJobs.requestFold(dataset);
-
       return {
         dataset:
-          options?.wait === false ? dataset : await waitReadable(dataset),
+          options?.wait === false ? dataset : await waitFiltered(dataset),
         created: true,
       };
     },

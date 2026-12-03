@@ -234,6 +234,25 @@ func (c *Client) CreateDataset(ctx context.Context, body *CreateDatasetRequest, 
 	return &out, nil
 }
 
+// CreateDatasetExport calls POST /v1/datasets/{name}/exports.
+//
+// Export a dataset version as downloadable files.
+func (c *Client) CreateDatasetExport(ctx context.Context, name string, body *CreateDatasetExportRequest, opts ...RequestOption) (*DatasetExport, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateDatasetExport: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/datasets/" + p0 + "/exports", Body: body, Idempotent: true}
+	var out DatasetExport
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateDatasetImport calls POST /v1/datasets/{name}/imports.
 //
 // Import an uploaded file or a Hugging Face dataset into a dataset (async job).
@@ -571,6 +590,26 @@ func (c *Client) GetDataset(ctx context.Context, name string, opts ...RequestOpt
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/datasets/" + p0}
 	var out Dataset
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetDatasetExport calls GET /v1/datasets/{name}/exports/{id}.
+//
+// An export's status and, once completed, its files.
+func (c *Client) GetDatasetExport(ctx context.Context, name string, id string, opts ...RequestOption) (*DatasetExport, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/datasets/" + p0 + "/exports/" + p1}
+	var out DatasetExport
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

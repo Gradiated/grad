@@ -75,6 +75,10 @@ type FilterOptions struct {
 	Version int
 	// Name of the view (default "<dataset>-f-<hash>", the same for the same filter).
 	Name string
+	// Sample keeps a deterministic random sample of this many matching records (0: all).
+	Sample int
+	// Seed picks the sample (the same seed always picks the same records).
+	Seed int
 }
 
 func (o FilterOptions) wire() generated.FilterDatasetRequest {
@@ -93,6 +97,9 @@ func (o FilterOptions) wire() generated.FilterDatasetRequest {
 	}
 	if o.CreatedBefore != "" {
 		req.CreatedBefore = o.CreatedBefore
+	}
+	if o.Sample > 0 {
+		req.Sample = &generated.FilterDatasetRequestSample{Size: o.Sample, Seed: optInt(o.Seed)}
 	}
 	return req
 }
@@ -115,7 +122,8 @@ func (s *DatasetsService) Filter(ctx context.Context, name string, o FilterOptio
 	if err != nil {
 		return nil, err
 	}
-	return s.c.dataset(d), nil
+	// The view is readable once its filter job has run.
+	return s.ready(ctx, s.c.dataset(d))
 }
 
 // FilterFunc runs keep over the records here (they stream once) and saves the
@@ -152,7 +160,7 @@ func (s *DatasetsService) FilterFunc(ctx context.Context, name string, keep func
 	if err := api.T.DoJSON(ctx, spec, &out); err != nil {
 		return nil, err
 	}
-	return s.c.dataset(&out), nil
+	return s.ready(ctx, s.c.dataset(&out))
 }
 
 // Score grades this dataset's records (see DatasetsService.Score).

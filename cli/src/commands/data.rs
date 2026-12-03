@@ -1,12 +1,14 @@
 //! `grad models`, `grad datasets`, `grad import`, `grad imports`, `grad render`.
 
 use grad_sdk::{
-    recipes, Client, CreateOptions, FilterDatasetRequest, HfColumnMapping, ImportFileOptions,
+    recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
+    FilterDatasetRequest, FilterDatasetRequestSample, HfColumnMapping, ImportFileOptions,
     ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions, RecipeKind,
     RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::eval::{load_rubric, wait_eval};
@@ -402,6 +404,8 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             ids,
             version,
             name,
+            sample,
+            seed,
         } => {
             let scores = scores
                 .iter()
@@ -417,6 +421,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 created_after: created_after.map(Value::from),
                 created_before: created_before.map(Value::from),
                 ids: (!ids.is_empty()).then_some(ids),
+                sample: sample.map(|size| FilterDatasetRequestSample { size, seed }),
                 version,
                 name,
             };
@@ -428,6 +433,33 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 thousands(d.record_count)
             ));
             out.done(&d)
+        }
+        DatasetsCmd::Download {
+            name,
+            output,
+            format,
+            version,
+        } => {
+            let parquet = format == "parquet";
+            let path = output.unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "{name}.{}",
+                    if parquet { "parquet" } else { "jsonl" }
+                ))
+            });
+            let opts = DatasetDownloadOptions {
+                format: if parquet {
+                    DatasetExportFormat::Parquet
+                } else {
+                    DatasetExportFormat::Jsonl
+                },
+                version,
+                ..Default::default()
+            };
+            let c = ctx.client().await?;
+            let written = c.datasets().download(&name, &path, &opts).await?;
+            out.line(format!("✓ Wrote {} to {}", name, written.display()));
+            out.done(&json!({ "dataset": name, "path": written, "format": format }))
         }
         DatasetsCmd::Import { source } => match source {
             DatasetImportCmd::File(a) => import(ctx, a).await,

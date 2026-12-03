@@ -22,6 +22,7 @@ import type {
   CompleteEvalRequest,
   CreateApiKeyRequest,
   CreateArtifactImportRequest,
+  CreateDatasetExportRequest,
   CreateDatasetRequest,
   CreateEnvironmentRequest,
   CreateImportRequest,
@@ -32,6 +33,7 @@ import type {
   CreateUploadRequest,
   CreatedApiKey,
   Dataset,
+  DatasetExport,
   DatasetRecordsPage,
   DeleteEnvironmentResponse,
   Environment,
@@ -118,6 +120,7 @@ export const CODEC: CodecTable = {
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["readyVersion", "ready_version", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["consoleUrl", "console_url", 0]] },
+  "DatasetExport": { o: [["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
   "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["refLogprobs", "ref_logprobs", 0], ["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
@@ -691,6 +694,16 @@ export class ApiClient {
   }
 
   /**
+   * Export a dataset version as downloadable files
+   *
+   * `POST /v1/datasets/{name}/exports`
+   */
+  async createDatasetExport(name: string, body: CreateDatasetExportRequest, options?: RequestOptions): Promise<DatasetExport> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/exports`, json: body, idempotent: true }, options);
+    return convertKeys(CODEC, "DatasetExport", data, "decode") as DatasetExport;
+  }
+
+  /**
    * Import an uploaded file or a Hugging Face dataset into a dataset (async job)
    *
    * `POST /v1/datasets/{name}/imports`
@@ -904,6 +917,16 @@ export class ApiClient {
   async getDataset(name: string, options?: RequestOptions): Promise<Dataset> {
     const data = await this.transport.json({ method: "GET", path: `/v1/datasets/${encodePathParam(name, "name")}` }, options);
     return convertKeys(CODEC, "Dataset", data, "decode") as Dataset;
+  }
+
+  /**
+   * An export's status and, once completed, its files
+   *
+   * `GET /v1/datasets/{name}/exports/{id}`
+   */
+  async getDatasetExport(name: string, id: string, options?: RequestOptions): Promise<DatasetExport> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/datasets/${encodePathParam(name, "name")}/exports/${encodePathParam(id, "id")}` }, options);
+    return convertKeys(CODEC, "DatasetExport", data, "decode") as DatasetExport;
   }
 
   /**

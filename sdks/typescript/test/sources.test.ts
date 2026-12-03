@@ -199,7 +199,7 @@ describe("sources", () => {
     const server = new FakeServer()
       .on("POST", "/v1/datasets", json(DATASET, 201))
       .on("POST", "/v1/datasets/gated/imports", json({ ...JOB, dataset: "gated" }, 202))
-      .on("GET", "/v1/imports/imp_7c1d", json(JOB))
+      .on("GET", "/v1/imports/imp_7c1d", json({ ...JOB, dataset: "gated" }))
       .on("GET", "/v1/datasets/gated", json({ ...DATASET, name: "gated" }));
     const { grad } = makeGrad(server);
     const hf = new Integration(undefined as never, { name: "hf" } as never);

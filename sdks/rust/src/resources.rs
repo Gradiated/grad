@@ -339,6 +339,27 @@ pub struct ImportFileOptions {
     pub connector: Option<String>,
 }
 
+/// Options of [`Datasets::download`].
+#[derive(Debug, Clone)]
+pub struct DatasetDownloadOptions {
+    /// `jsonl` (default) or `parquet`.
+    pub format: DatasetExportFormat,
+    /// Version to export (default: the latest ready version).
+    pub version: Option<i64>,
+    /// Polling of the export job.
+    pub wait: WaitOptions,
+}
+
+impl Default for DatasetDownloadOptions {
+    fn default() -> Self {
+        DatasetDownloadOptions {
+            format: DatasetExportFormat::Jsonl,
+            version: None,
+            wait: WaitOptions::default(),
+        }
+    }
+}
+
 impl Datasets<'_> {
     /// Datasets, newest first; `search` keeps names containing it (any case) or the exact id.
     pub async fn list(&self, search: Option<&str>, p: &ListParams) -> Result<Page<Dataset>> {
@@ -622,13 +643,184 @@ impl Datasets<'_> {
 
     /// Save a filtered view (`POST /v1/datasets/{name}/filter`); field filters
     /// run on the server at no cost, and the same filter returns the same view.
+    /// The view is returned once readable (its filter job has run).
     pub async fn filter(&self, name: &str, req: &FilterDatasetRequest) -> Result<Dataset> {
         check_path_param("dataset name", name)?;
-        get(
+        let view: Dataset = get(
             self.c,
             Req::post(format!("/v1/datasets/{}/filter", seg(name))).json(body(req)?),
         )
-        .await
+        .await?;
+        if view.ready_version >= view.version {
+            return Ok(view);
+        }
+        self.wait_ready(&view.name, view.version, &WaitOptions::default())
+            .await
+    }
+
+    /// Poll until `version` of the dataset is readable: a new version is
+    /// pending until the dataset's fold job merges it (seconds for a small
+    /// dataset, a few minutes for a large or constantly syncing one).
+    pub async fn wait_ready(
+        &self,
+        name: &str,
+        version: i64,
+        opts: &WaitOptions,
+    ) -> Result<Dataset> {
+        let mut poll = Poller::new(opts);
+        loop {
+            match self.get(name).await {
+                Ok(d) if d.ready_version >= version => return Ok(d),
+                Ok(_) => {}
+                Err(e) => poll.on_error(e)?,
+            }
+            if poll.expired() {
+                return Err(poll.timeout_error("dataset", name, "pending"));
+            }
+            poll.sleep().await;
+        }
+    }
+
+    /// Export a version server-side and write it to `path`: one file, or for
+    /// a Parquet export of several files, a directory of
+    /// `part-NNNNN.parquet` files. JSONL is gzip-compressed when `path` ends
+    /// in `.gz`.
+    pub async fn download(
+        &self,
+        name: &str,
+        path: &Path,
+        opts: &DatasetDownloadOptions,
+    ) -> Result<PathBuf> {
+        check_path_param("dataset name", name)?;
+        let mut req = CreateDatasetExportRequest {
+            format: Some(opts.format.clone()),
+            ..Default::default()
+        };
+        req.version = opts.version;
+        let mut export: DatasetExport = get(
+            self.c,
+            Req::post(format!("/v1/datasets/{}/exports", seg(name))).json(body(&req)?),
+        )
+        .await?;
+        let running = |e: &DatasetExport| {
+            matches!(
+                e.status,
+                DatasetExportStatus::Queued | DatasetExportStatus::Running
+            )
+        };
+        let mut poll = Poller::new(&opts.wait);
+        while running(&export) {
+            if poll.expired() {
+                return Err(poll.timeout_error("export", &export.id, export.status.as_str()));
+            }
+            poll.sleep().await;
+            match get(
+                self.c,
+                Req::get(format!(
+                    "/v1/datasets/{}/exports/{}",
+                    seg(name),
+                    seg(&export.id)
+                )),
+            )
+            .await
+            {
+                Ok(e) => export = e,
+                Err(e) => poll.on_error(e)?,
+            }
+        }
+        if export.status != DatasetExportStatus::Completed {
+            return Err(Error::InvalidInput(format!(
+                "export {} of '{}' {}: {}",
+                export.id,
+                name,
+                export.status.as_str(),
+                export.error.as_deref().unwrap_or("no detail")
+            )));
+        }
+        let count = export.files.len();
+        let parquet = opts.format == DatasetExportFormat::Parquet;
+        if parquet && count != 1 {
+            std::fs::create_dir_all(path).map_err(|e| Error::io(path, e))?;
+            for i in 0..count {
+                let url = self.export_url(name, &export, i).await?;
+                let target = path.join(format!("part-{i:05}.parquet"));
+                let _ = std::fs::remove_file(&target);
+                self.fetch_into(&url, &target, false).await?;
+            }
+            return Ok(path.to_path_buf());
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        }
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".part");
+        let tmp = PathBuf::from(tmp);
+        std::fs::File::create(&tmp).map_err(|e| Error::io(&tmp, e))?;
+        // gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
+        let gunzip = !parquet && path.extension().is_none_or(|e| e != "gz");
+        for i in 0..count {
+            let fetched = match self.export_url(name, &export, i).await {
+                Ok(url) => self.fetch_into(&url, &tmp, gunzip).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = fetched {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
+        Ok(path.to_path_buf())
+    }
+
+    /// File `i`'s URL: the export's own for the first, then a fresh one from
+    /// `GET /exports/{id}` (they last an hour).
+    async fn export_url(&self, name: &str, export: &DatasetExport, i: usize) -> Result<String> {
+        if i == 0 {
+            return Ok(export.files[0].url.clone());
+        }
+        let fresh: DatasetExport = get(
+            self.c,
+            Req::get(format!(
+                "/v1/datasets/{}/exports/{}",
+                seg(name),
+                seg(&export.id)
+            )),
+        )
+        .await?;
+        fresh.files.get(i).map(|f| f.url.clone()).ok_or_else(|| {
+            Error::InvalidInput(format!("export {} lists fewer files now", export.id))
+        })
+    }
+
+    /// Append a presigned URL's body to `target` (no API key: the URL is signed).
+    async fn fetch_into(&self, url: &str, target: &Path, gunzip: bool) -> Result<()> {
+        use std::io::Write;
+        let mut req = Req::new(Method::GET, url.to_string());
+        req.absolute = true;
+        req.auth = false;
+        req.accept = Some("application/octet-stream");
+        req.deadline = Deadline::Streaming;
+        let mut resp = self.c.t().send(&req).await?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(target)
+            .map_err(|e| Error::io(target, e))?;
+        let mut out: Box<dyn Write> = if gunzip {
+            Box::new(flate2::write::MultiGzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+        let interrupted = |e: reqwest::Error| Error::Connection {
+            method: "GET".into(),
+            url: "<presigned export URL>".into(),
+            cause: format!("download interrupted: {e}"),
+        };
+        while let Some(chunk) = resp.chunk().await.map_err(interrupted)? {
+            out.write_all(&chunk).map_err(|e| Error::io(target, e))?;
+        }
+        out.flush().map_err(|e| Error::io(target, e))?;
+        Ok(())
     }
 
     /// Run `keep` over the records of `version` (default: current) here and
@@ -1275,7 +1467,15 @@ impl Imports<'_> {
         loop {
             match self.get(id).await {
                 Ok(job) => match job.status {
-                    ImportStatus::Completed => return Ok(job),
+                    ImportStatus::Completed => {
+                        // Its version is readable once the dataset's fold job has run.
+                        if let Some(version) = job.dataset_version {
+                            Datasets { c: self.c }
+                                .wait_ready(&job.dataset, version, opts)
+                                .await?;
+                        }
+                        return Ok(job);
+                    }
                     ImportStatus::Failed => return Err(Error::ImportFailed(Box::new(job))),
                     _ => {
                         if poll.expired() {

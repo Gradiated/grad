@@ -194,6 +194,9 @@ const resolveJudgeTargets = async (
   return targets;
 };
 
+/** Records an eval plan reads (spread estimates past them): the API never scans a version. */
+const PLAN_SAMPLE_RECORDS = 100_000;
+
 interface BuiltTasks {
   count: number;
   skipped: number;
@@ -592,12 +595,30 @@ export const planEvalRequest = async (
     targetModalities = resolved.modalities;
   }
 
+  // A sample of the version (never a scan of it: the API reads small
+  // pages), scaled by the version's merged count when there are more.
+  const sampled = await datasets.sample(dataset.version, PLAN_SAMPLE_RECORDS);
   const built = await countTasks(
-    datasets.records(dataset.version),
+    (async function* () {
+      yield* sampled.records;
+    })(),
     request.limit,
     scoring ? names : null,
     envMode,
   );
+  if (
+    sampled.records.length > 0 &&
+    sampled.total > sampled.records.length &&
+    (request.limit === undefined || built.count < request.limit)
+  ) {
+    const factor = sampled.total / sampled.records.length;
+    built.count = Math.min(
+      request.limit ?? Number.POSITIVE_INFINITY,
+      Math.round(built.count * factor),
+    );
+    built.promptTokens *= factor;
+    built.referenceTokens *= factor;
+  }
   const taskCount = built.count;
 
   const hasMedia =

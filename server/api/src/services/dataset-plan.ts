@@ -83,18 +83,55 @@ export const storeSegment =
     },
   });
 
-/** Presigned GETs outlive any job's lease renewals (S3's maximum). */
+/**
+ * S3's maximum. A URL signed with temporary credentials (EKS Pod Identity) dies with
+ * them sooner: a worker that gets a 403 hands its attempt back for a fresh plan.
+ */
 const PLAN_URL_SECONDS = 7 * 24 * 3600;
 
-/** A ready version's read plan for a worker: presigned GETs of its files. */
+/** Whether a base file can hold a record with `after <= ts < before` (ms; unset: open). */
+const overlaps = (
+  file: { min_ts: string | null; max_ts: string | null },
+  range: { after?: number; before?: number },
+): boolean => {
+  // Bounds never match a record without a timestamp; a file of only those has no range.
+  if (file.min_ts === null || file.max_ts === null) {
+    return range.after === undefined && range.before === undefined;
+  }
+  if (range.after !== undefined && Date.parse(file.max_ts) < range.after) {
+    return false;
+  }
+  if (range.before !== undefined && Date.parse(file.min_ts) >= range.before) {
+    return false;
+  }
+  return true;
+};
+
+/**
+ * A version's plan for a worker, presigned. `range` (a filter's created_after /
+ * created_before, epoch ms) leaves out base files with no record in it: base files
+ * are time-sorted, and a reader never needs a base row its delta's records replace
+ * (docs/DATASET_STORAGE.md, "Provisional reads").
+ */
 export const workerPlan = async (
   storage: ObjectStore,
   version: Pick<
     DatasetVersion,
     "dataset_id" | "version" | "state" | "base" | "delta" | "record_count"
   >,
+  range: { after?: number; before?: number } = {},
 ): Promise<DatasetReadPlan> => {
-  const plan = versionPlan(version);
+  const pruned =
+    version.base && (range.after !== undefined || range.before !== undefined)
+      ? {
+          ...version,
+          base: {
+            ...version.base,
+            files: version.base.files.filter((f) => overlaps(f, range)),
+          },
+        }
+      : version;
+  const plan = versionPlan(pruned);
   const link = async (ref: SegmentRef, bucket: number) => ({
     bucket,
     url: await storage.presignDownload(ref.key, PLAN_URL_SECONDS),

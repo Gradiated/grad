@@ -1439,7 +1439,7 @@ async fn dataset_scoring_waits_and_filters_stream_ids() {
         }
         ("POST", "/v1/datasets/logs/filter") => Reply::json(
             201,
-            json!({"id": "ds_2", "name": "logs-f-0123456789", "version": 1}),
+            json!({"id": "ds_2", "name": "logs-f-0123456789", "version": 1, "ready_version": 1}),
         ),
         _ => Reply::problem(404, "route_not_found", "no route"),
     });

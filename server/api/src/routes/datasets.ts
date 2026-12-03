@@ -2,8 +2,10 @@ import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
 
 import {
   CreateDatasetRequestSchema,
+  CreateExportRequestSchema,
   CreateImportRequestSchema,
   CreateUploadRequestSchema,
+  DatasetExportSchema,
   DatasetRecordsPageSchema,
   DatasetSchema,
   EvalRunSchema,
@@ -24,7 +26,7 @@ import {
 } from "../contracts.js";
 import { consolePath, consoleUrlField } from "../deps.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
-import { invalid } from "../errors.js";
+import { invalid, notFound } from "../errors.js";
 import { MAX_ENV_BUNDLE_BYTES } from "../services/environment-archive.js";
 import type { Services } from "../services/index.js";
 import { stagingKey } from "../services/uploads.js";
@@ -266,6 +268,84 @@ export const registerDatasetRoutes = (
     },
   );
 
+  const exportView = async (
+    job: Awaited<ReturnType<Services["datasetJobs"]["getExport"]>>,
+    dataset: string,
+  ) => ({
+    id: job.id,
+    dataset,
+    version: job.params?.version ?? 0,
+    format: job.params?.format ?? "jsonl",
+    status: job.status,
+    files: await services.datasetJobs.exportFiles(job),
+    error: job.error,
+    created_at: job.created_at,
+    finished_at: job.finished_at,
+  });
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/datasets/{name}/exports",
+      operationId: "createDatasetExport",
+      summary: "Export a dataset version as downloadable files",
+      description:
+        "Queues a dataset job that writes the version's merged records as gzip JSON Lines (default) or Parquet files. Poll `GET /v1/datasets/{name}/exports/{id}` for their download URLs; the SDKs' `datasets.download` and `grad datasets download` do both.",
+      tags,
+      request: {
+        params: NameParamSchema,
+        ...jsonBody(CreateExportRequestSchema),
+      },
+      responses: {
+        202: jsonResponse(DatasetExportSchema, "Queued export."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const workspaceId = workspaceOf(c, "datasets:read");
+      const name = c.req.valid("param").name;
+      const input = c.req.valid("json");
+      const { dataset, version } = await services.datasets.resolve(
+        workspaceId,
+        name,
+        input.version,
+      );
+      const job = await services.datasetJobs.createExport(
+        workspaceId,
+        { dataset_id: dataset.id, version: version.version },
+        input.format,
+      );
+
+      return c.json(await exportView(job, dataset.name), 202);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/datasets/{name}/exports/{id}",
+      operationId: "getDatasetExport",
+      summary: "An export's status and, once completed, its files",
+      tags,
+      request: {
+        params: NameParamSchema.extend({ id: z.string().min(1).max(64) }),
+      },
+      responses: {
+        200: jsonResponse(DatasetExportSchema, "The export."),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const workspaceId = workspaceOf(c, "datasets:read");
+      const { name, id } = c.req.valid("param");
+      const dataset = await services.datasets.get(workspaceId, name);
+      const job = await services.datasetJobs.getExport(workspaceId, id);
+      if (job.dataset_id !== dataset.id) throw notFound("export", id);
+
+      return c.json(await exportView(job, dataset.name), 200);
+    },
+  );
+
   app.openapi(
     createRoute({
       method: "post",
@@ -293,7 +373,9 @@ export const registerDatasetRoutes = (
         { wait: false },
       );
       c.get("releaseBody")?.();
-      const readable = await services.datasets.waitReadable(dataset);
+      const readable = created
+        ? await services.datasets.waitFiltered(dataset)
+        : dataset;
 
       return created ? c.json(readable, 201) : c.json(readable, 200);
     },
