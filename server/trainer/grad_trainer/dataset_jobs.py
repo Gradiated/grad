@@ -349,8 +349,8 @@ def run_filter(
             for bucket in range(plan.buckets):
                 if should_stop():
                     raise InterruptedError("stopped")
-                sql = dataset_sql.merged_bucket_sql(con, plan, bucket, where, ordered=False)
-                con.execute(f"INSERT INTO grad_keys SELECT id, {key} FROM ({sql})")
+                for branch in dataset_sql.merged_bucket_branches(con, plan, bucket, where):
+                    con.execute(f"INSERT INTO grad_keys SELECT id, {key} FROM ({branch})")
             con.execute(f"CREATE OR REPLACE TEMP TABLE grad_sample AS SELECT id FROM grad_keys ORDER BY k LIMIT {int(sample['size'])}")
             con.execute("DROP TABLE grad_keys")
             where = f"({where or 'true'}) AND id IN (SELECT id FROM grad_sample)"

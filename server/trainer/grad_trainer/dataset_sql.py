@@ -117,7 +117,8 @@ def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, thr
     n = threads or int(os.environ.get("GRAD_DUCKDB_THREADS") or 0)
     if n:
         con.execute(f"SET threads = {int(n)}")
-    con.execute("SET preserve_insertion_order = true")
+    # Every ordered output sorts explicitly; keeping insertion order would buffer wide rows.
+    con.execute("SET preserve_insertion_order = false")
     con.execute("SET enable_progress_bar = false")
     return con
 
@@ -230,6 +231,14 @@ def _merged_scores(earlier: str, later: str) -> str:
 
 def merged_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, where: str | None = None, *, ordered: bool = True) -> str:
     """SQL for bucket ``bucket``'s merged, visible rows matching ``where`` (SQL over the merged
+    columns), in merged order unless ``ordered`` is false. Registers the bucket's merged delta as
+    temp table ``grad_delta``. Big reads use ``merged_bucket_branches`` one at a time instead."""
+    union = " UNION ALL ".join(merged_bucket_branches(con, plan, bucket, where))
+    return union + " ORDER BY phase, k1, k2" if ordered else union
+
+
+def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, where: str | None = None) -> list[str]:
+    """SQL for bucket ``bucket``'s merged, visible rows matching ``where`` (SQL over the merged
     columns), in merged order. Registers the bucket's merged delta as temp table ``grad_delta``."""
     has_delta = bool(plan.deltas)
     files = plan.base[bucket] if bucket < len(plan.base) else []
@@ -270,12 +279,16 @@ def merged_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, w
         FROM grad_delta d {prior} WHERE d.c IS NOT NULL"""
         branches.append(f"SELECT * FROM ({delta_merged}) WHERE {pred} AND {PASSES}")
     if not branches:
-        return f"SELECT {cols}, 0 AS phase, 0 AS k1, 0::BIGINT AS k2 FROM ({_EMPTY})"
-    union = " UNION ALL ".join(branches)
-    return union + " ORDER BY phase, k1, k2" if ordered else union
+        return [f"SELECT {cols}, 0 AS phase, 0 AS k1, 0::BIGINT AS k2 FROM ({_EMPTY})"]
+    return branches
 
 
 def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> str:
+    """``state_bucket_branches`` as one query."""
+    return " UNION ALL ".join(state_bucket_branches(con, plan, bucket))
+
+
+def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) -> list[str]:
     """SQL for bucket ``bucket``'s full merged state, as a compaction stores it: one row per id,
     ``kind = 'update'`` for pending ids, records failing their score filter kept (a later score
     may admit them). Unordered; registers ``grad_delta`` like ``merged_bucket_sql``.
@@ -285,29 +298,29 @@ def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) ->
     files = plan.base[bucket] if bucket < len(plan.base) else []
     cols = ", ".join(MERGED_COLUMNS)
     if not plan.deltas:
-        return f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files) if files else _EMPTY})"
+        return [f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files) if files else _EMPTY})"]
     _build_delta(con, plan, bucket)
     picked = ", ".join(f"struct_extract(d.c, '{c}') AS {c}" for c in _CONTENT if c != "expected_output")
     arrival = "CASE WHEN d.c IS NOT NULL THEN struct_extract(d.c, 'rank') * 1099511627776 + struct_extract(d.c, 'seq') ELSE d.last_ord END"
     if not files:
-        return f"""
+        return [f"""
         SELECT d.id, d.id_hash, {picked}, d.d_scores AS scores,
           coalesce(d.d_expected, struct_extract(d.c, 'expected_output')) AS expected_output,
           CASE WHEN d.c IS NOT NULL THEN 'record' ELSE 'update' END AS kind, {arrival} AS arrival
         FROM grad_delta d
-        """
+        """]
     base = f"SELECT {cols}, kind FROM ({_base_rows(files)})"
     kept = ", ".join(f"b.{c}" for c in _CONTENT if c != "expected_output")
     unnull = "CASE WHEN {e} = 'null' THEN NULL ELSE {e} END"
     # Base ids that only the delta's updates touch keep their base row (branch 1).
     updated_in_base = f"SELECT id FROM ({base}) WHERE id IN (SELECT id FROM grad_delta WHERE c IS NULL)"
-    return f"""
+    return [f"""
     SELECT b.id, b.id_hash, {kept}, {_merged_scores('b.scores', 'd.d_scores')} AS scores,
       coalesce(d.d_expected, {unnull.format(e='b.expected_output')}, b.expected_output) AS expected_output,
       b.kind AS kind, d.last_ord AS arrival
     FROM ({base}) b LEFT JOIN ({_NARROW_DELTA}) d ON d.id = b.id
     WHERE d.has_c IS NOT TRUE
-    UNION ALL
+    """, f"""
     SELECT d.id, d.id_hash, {picked}, {_merged_scores('p.scores', 'd.d_scores')} AS scores,
       coalesce(d.d_expected, {unnull.format(e='p.expected_output')}, struct_extract(d.c, 'expected_output')) AS expected_output,
       CASE WHEN d.c IS NOT NULL THEN 'record' ELSE 'update' END AS kind, {arrival} AS arrival
@@ -315,7 +328,7 @@ def state_bucket_sql(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int) ->
       LEFT JOIN (SELECT id, scores, expected_output FROM ({base}) WHERE id IN (SELECT id FROM grad_delta WHERE c IS NOT NULL)) p
       ON p.id = d.id
     WHERE d.c IS NOT NULL OR d.id NOT IN ({updated_in_base})
-    """
+    """]
 
 
 def write_query(con: duckdb.DuckDBPyConnection, sql: str, path: Any, *, sorted_by_hash: bool, batch_rows: int = 65_536) -> int:
@@ -344,6 +357,15 @@ def write_query(con: duckdb.DuckDBPyConnection, sql: str, path: Any, *, sorted_b
                 writer.write_table(group, row_group_size=max(1, group.num_rows))
             rows += batch.num_rows
     return rows
+
+
+def materialize(con: duckdb.DuckDBPyConnection, table: str, branches: Sequence[str], where: str | None = None) -> None:
+    """Temp table ``table`` of the branches' rows, one branch at a time: DuckDB runs a UNION
+    ALL's branches together, which doubles their joins' memory."""
+    filtered = f" WHERE {where}" if where else ""
+    con.execute(f"CREATE OR REPLACE TEMP TABLE {table} AS SELECT * FROM ({branches[0]}){filtered}")
+    for branch in branches[1:]:
+        con.execute(f"INSERT INTO {table} SELECT * FROM ({branch}){filtered}")
 
 
 #: The most rows one DuckDB sort holds. A sort of wide rows (payloads) doesn't spill in DuckDB
@@ -490,8 +512,7 @@ def write_base(
     written: dict[int, list[dict[str, Any]]] = {}
     for bucket in buckets if buckets is not None else range(1 << bits):
         parent = bucket >> (bits - plan.bits)
-        state = state_bucket_sql(con, plan, parent)
-        con.execute(f"CREATE OR REPLACE TEMP TABLE grad_state AS SELECT * FROM ({state}) WHERE {_hash_filter(bits, bucket)}")
+        materialize(con, "grad_state", state_bucket_branches(con, plan, parent), _hash_filter(bits, bucket))
         written[bucket] = _write_sorted(
             con,
             sorted_sqls(con, "grad_state", _TS_KEY, "id_hash", _STATE_COLUMNS),
@@ -506,8 +527,7 @@ def write_base(
 def write_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, path: Any) -> dict[str, Any] | None:
     """Bucket ``bucket``'s merged state of ``plan`` (no base: the delta's own) as one delta file in
     arrival order (each id at its latest content), or None when it has no rows."""
-    state = state_bucket_sql(con, plan, bucket)
-    con.execute(f"CREATE OR REPLACE TEMP TABLE grad_state AS {state}")
+    materialize(con, "grad_state", state_bucket_branches(con, plan, bucket))
     arrival = f"coalesce(arrival, {_I64_MAX})"
     files = _write_sorted(con, sorted_sqls(con, "grad_state", arrival, "id_hash", _STATE_COLUMNS), lambda _ordinal: path, max_rows=None, number_seq=True)
     con.execute("DROP TABLE grad_state")
@@ -528,8 +548,7 @@ def iter_merged(
     """The plan's merged, visible rows (``where`` applied) as Arrow batches, bucket by bucket."""
     cols = ", ".join(columns)
     for bucket in buckets if buckets is not None else range(plan.buckets):
-        sql = merged_bucket_sql(con, plan, bucket, where, ordered=False)
-        con.execute(f"CREATE OR REPLACE TEMP TABLE grad_merged AS {sql}")
+        materialize(con, "grad_merged", merged_bucket_branches(con, plan, bucket, where))
         # Merged order (phase, file or rank, row) as one key: phase << 61 | k1 << 40 | k2.
         key = "(phase::BIGINT << 61) + (k1::BIGINT << 40) + k2::BIGINT"
         for chunk in sorted_sqls(con, "grad_merged", key, "0::UBIGINT", cols):
@@ -543,6 +562,6 @@ def count(con: duckdb.DuckDBPyConnection, plan: Plan, *, where: str | None = Non
     """Merged, visible records (``where`` applied)."""
     total = 0
     for bucket in range(plan.buckets):
-        sql = merged_bucket_sql(con, plan, bucket, where, ordered=False)
-        total += int(con.execute(f"SELECT count(*) FROM ({sql})").fetchone()[0])  # type: ignore[index]
+        for branch in merged_bucket_branches(con, plan, bucket, where):
+            total += int(con.execute(f"SELECT count(*) FROM ({branch})").fetchone()[0])  # type: ignore[index]
     return total
