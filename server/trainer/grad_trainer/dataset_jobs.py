@@ -26,9 +26,10 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import dataset_sql, segments
@@ -121,6 +122,8 @@ def run_fold(
                 bits=bits,
                 base=[b if bits == bits_in else [] for b in base_by_bucket] if base else [[] for _ in range(1 << bits)],
                 deltas=[f["path"] for f in files],
+                merged=True,
+                delta_buckets=[int(f["bucket"]) for f in files],
             )
             records = dataset_sql.count(con, read)
             kind = "delta"
@@ -253,6 +256,67 @@ def _plan(wire: dict[str, Any], inputs: Path, download: Download) -> dataset_sql
     )
 
 
+def _write_parts(
+    batches: Iterable[pa.RecordBatch],
+    outputs: Path,
+    max_rows: int,
+    done: Callable[[Path, int, int | None, int | None, set[str]], None],
+    should_stop: Callable[[], bool],
+) -> None:
+    """Streams segment-column batches into ingest parts of at most ``max_rows`` (``seq`` the
+    row's position in its part), calling ``done(path, rows, min_ts_us, max_ts_us, score_names)``
+    for each."""
+    schema = segments.SCHEMA
+    seq_at = list(segments.COLUMNS).index("seq")
+    writer: pq.ParquetWriter | None = None
+    path = outputs / "part-0.parquet"
+    state: dict[str, Any] = {}
+
+    def close() -> None:
+        nonlocal writer
+        if writer is not None:
+            writer.close()
+            writer = None
+            done(path, state["rows"], state["lo"], state["hi"], state["names"])
+
+    for batch in batches:
+        if should_stop():
+            raise InterruptedError("stopped")
+        offset = 0
+        while offset < batch.num_rows:
+            if writer is None or state["rows"] >= max_rows:
+                close()
+                path = outputs / f"part-{len(state.get('done', []))}.parquet"
+                state.setdefault("done", []).append(path)
+                writer = pq.ParquetWriter(
+                    path,
+                    schema,
+                    compression="zstd",
+                    compression_level=segments.ZSTD_LEVEL,
+                    write_statistics=True,
+                    write_page_index=True,
+                    data_page_size=segments.DATA_PAGE_BYTES,
+                    use_dictionary=["kind", "source"],
+                )
+                state.update(rows=0, lo=None, hi=None, names=set())
+            take = min(batch.num_rows - offset, max_rows - state["rows"])
+            table = pa.Table.from_batches([batch.slice(offset, take)]).select(list(segments.COLUMNS))
+            table = table.set_column(seq_at, "seq", pa.array(range(state["rows"], state["rows"] + take), pa.int64())).cast(schema)
+            ts = table.column("ts")
+            if ts.null_count < len(ts):
+                lo, hi = pc.min_max(ts).values()
+                lo_us, hi_us = lo.cast(pa.int64()).as_py(), hi.cast(pa.int64()).as_py()
+                state["lo"] = lo_us if state["lo"] is None else min(state["lo"], lo_us)
+                state["hi"] = hi_us if state["hi"] is None else max(state["hi"], hi_us)
+            for chunk in table.column("scores").chunks:
+                state["names"].update(k for k in pc.unique(chunk.keys).to_pylist() if k is not None)
+            for group in segments._row_groups(table):
+                writer.write_table(group, row_group_size=max(1, group.num_rows))
+            state["rows"] += take
+            offset += take
+    close()
+
+
 _OUT_COLUMNS = "id, id_hash, ts, session_id, source, tags, scores, metadata, score_filter, expected_output, payload"
 
 
@@ -278,42 +342,20 @@ def run_filter(
     try:
         where = filter_sql(con, dict(spec.get("filter") or {}))
         sample = spec.get("sample")
-        cols = f"{_OUT_COLUMNS}, 'record' AS kind"
-        key = f"md5_number({_quote(str(int((sample or {}).get('seed') or 0)))} || ':' || id)"
-        for bucket in range(plan.buckets):
-            if should_stop():
-                raise InterruptedError("stopped")
-            sql = dataset_sql.merged_bucket_sql(con, plan, bucket, where)
-            if sample:
-                sql = f"SELECT * FROM ({sql}) ORDER BY {key} LIMIT {int(sample['size'])}"
-            # Merged order: bucket, then the bucket's own order (phase, file/rank, row).
-            select = f"SELECT {cols}, {bucket}::BIGINT * 1099511627776 + row_number() OVER (ORDER BY phase, k1, k2) AS pos FROM ({sql})"
-            con.execute(f"CREATE TEMP TABLE grad_rows AS {select}" if bucket == 0 else f"INSERT INTO grad_rows {select}")
         if sample:
-            # The sample's rows across buckets: the lowest keys overall, kept in merged order.
-            con.execute(
-                f"CREATE OR REPLACE TEMP TABLE grad_rows AS SELECT * FROM grad_rows"
-                f" WHERE id IN (SELECT id FROM grad_rows ORDER BY {key} LIMIT {int(sample['size'])})"
-            )
-        total = int(con.execute("SELECT count(*) FROM grad_rows").fetchone()[0])
-        for i, start in enumerate(range(0, total, max_rows)):
-            path = outputs / f"part-{i}.parquet"
-            con.execute(
-                "CREATE OR REPLACE TEMP TABLE grad_state AS SELECT *, row_number() OVER (ORDER BY pos) - 1 AS seq_out"
-                f" FROM grad_rows WHERE pos IN (SELECT pos FROM grad_rows ORDER BY pos LIMIT {max_rows} OFFSET {start})"
-            )
-            rows = dataset_sql.write_query(
-                con,
-                "SELECT id, id_hash, seq_out AS seq, kind, ts, session_id, source, tags, scores, metadata,"
-                " score_filter, expected_output, payload FROM grad_state ORDER BY seq_out",
-                path,
-                sorted_by_hash=False,
-            )
-            stats = con.execute(
-                "SELECT epoch_us(min(ts)), epoch_us(max(ts)),"
-                " coalesce(list_sort(list_distinct(flatten(list(map_keys(scores))))), [])"
-                " FROM grad_state"
-            ).fetchone()
+            # The sample: the matches with the lowest keys overall (narrow: ids and keys only).
+            key = f"md5_number({_quote(str(int(sample.get('seed') or 0)))} || ':' || id)"
+            con.execute("CREATE OR REPLACE TEMP TABLE grad_keys (id VARCHAR, k UHUGEINT)")
+            for bucket in range(plan.buckets):
+                if should_stop():
+                    raise InterruptedError("stopped")
+                sql = dataset_sql.merged_bucket_sql(con, plan, bucket, where, ordered=False)
+                con.execute(f"INSERT INTO grad_keys SELECT id, {key} FROM ({sql})")
+            con.execute(f"CREATE OR REPLACE TEMP TABLE grad_sample AS SELECT id FROM grad_keys ORDER BY k LIMIT {int(sample['size'])}")
+            con.execute("DROP TABLE grad_keys")
+            where = f"({where or 'true'}) AND id IN (SELECT id FROM grad_sample)"
+
+        def done(path: Path, rows: int, lo: int | None, hi: int | None, names: set[str]) -> None:
             sha = _sha256(path)
             parts.append(
                 {
@@ -321,12 +363,17 @@ def run_filter(
                     "sha256": sha,
                     "rows": rows,
                     "count": rows,
-                    "min_ts": _iso(stats[0]),
-                    "max_ts": _iso(stats[1]),
-                    "score_names": list(stats[2] or []),
+                    "min_ts": _iso(lo),
+                    "max_ts": _iso(hi),
+                    "score_names": sorted(names),
                 }
             )
             path.unlink(missing_ok=True)
+
+        # Merged order (bucket, then the bucket's own), streamed into parts of max_rows.
+        columns = [*_OUT_COLUMNS.split(", "), "'record' AS kind", "0::BIGINT AS seq"]
+        batches = dataset_sql.iter_merged(con, plan, where=where, columns=columns, batch_rows=16_384)
+        _write_parts(batches, outputs, max_rows, done, should_stop)
     finally:
         con.close()
         shutil.rmtree(inputs, ignore_errors=True)

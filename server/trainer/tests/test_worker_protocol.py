@@ -839,6 +839,28 @@ class WorkerProtocolTests(unittest.TestCase):
             },
         )
 
+    def test_a_large_jsonl_upload_takes_the_bulk_path(self) -> None:
+        lines = [json.dumps({"id": f"r{i}", "messages": [{"role": "user", "content": f"q{i}"}]}) for i in range(300)]
+        lines += ["{broken", json.dumps({"id": "r3", "metadata": {"score_update": True}, "scores": {"q": 1.0}})]
+        srv = self.server(
+            jobs=[import_job({"kind": "upload", "upload_id": "upl_b", "format": "jsonl", "download_url": "/blobs/objects?key=raw"})]
+        )
+        srv.blobs["/blobs/objects"] = ("\n".join(lines) + "\n").encode()
+        env = {"GRAD_IMPORT_BULK_MIN_BYTES": "1024", "GRAD_IMPORT_BULK_CHUNK_BYTES": "4096", "GRAD_IMPORT_PROCESSES": "2"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(worker_module.bulk_import, "run", wraps=worker_module.bulk_import.run) as bulk:
+            result = self.worker(srv, importer=worker_module.connector_import_runner).run_once()
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(bulk.call_count, 1)
+        bodies = srv.bodies("parts")
+        self.assertGreater(len({b["seq"] for b in bodies}), 3, "one part per chunk")
+        self.assertEqual(sorted({b["seq"] for b in bodies}), list(range(len({b["seq"] for b in bodies}))))
+        records = [r for part in srv.parts() for r in part]
+        self.assertEqual([r["id"] for r in records if "messages" in r], [f"r{i}" for i in range(300)])
+        self.assertEqual(sum(b["score_updates"] for b in bodies), 1)
+        complete = srv.bodies("complete")[0]
+        self.assertEqual(complete["import_summary"]["dropped_count"], 1)
+        self.assertIn("invalid JSON", complete["import_summary"]["drop_reasons"][0])
+
     def test_import_hf_source_passes_through_and_chunks(self) -> None:
         hf = {
             "kind": "hf",

@@ -80,7 +80,10 @@ class FoldTest(unittest.TestCase):
         base: list[list[str]] = [[] for _ in range(1 << self.bits)]
         for f in self.base:
             base[f["bucket"]].append(f["url"])
-        plan = dataset_sql.Plan(bits=self.bits, base=base, deltas=[f["url"] for f in self.delta])
+        # As a worker's read plan (Plan.from_wire): merged deltas, each with its bucket.
+        plan = dataset_sql.Plan(
+            bits=self.bits, base=base, deltas=[f["url"] for f in self.delta], merged=True, delta_buckets=[f["bucket"] for f in self.delta]
+        )
         con = dataset_sql.connect(threads=2)
         try:
             rows = [r for b in dataset_sql.iter_merged(con, plan) for r in b.to_pylist()]
@@ -133,6 +136,28 @@ class FoldTest(unittest.TestCase):
         seen += chunks[6] + chunks[7]
         self._fold([self._part(chunks[6]), self._part(chunks[7])], "minor", 2)
         out = self._fold([], "major", 2)
+        self.assertEqual(self._read(), expected())
+        self.assertEqual(out["records"], len(expected()))
+
+    def test_a_one_bucket_base_splits_on_a_later_major_fold(self) -> None:
+        rng = random.Random(8)
+        records = _random_records(rng, 900, 400)
+        seen: list[dict[str, Any]] = []
+
+        def expected() -> dict[str, dict[str, Any]]:
+            rows = [segments.record_to_row(r, i) for i, r in enumerate(seen)]
+            return _as_records(segments.merge_rows(rows))
+
+        seen += records[:300]
+        out = self._fold([self._part(records[:300])], "major", 0)  # a first base, one bucket
+        self.assertEqual((out["kind"], out["rewritten"]), ("base", [0]))
+        seen += records[300:450]
+        self._fold([self._part(records[300:450])], "minor", 0)
+        self.assertEqual(self._read(), expected())
+        seen += records[450:]
+        out = self._fold([self._part(records[450:])], "major", 2)  # the split
+        self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
+        self.assertEqual({f["bucket"] for f in self.base}, {0, 1, 2, 3})
         self.assertEqual(self._read(), expected())
         self.assertEqual(out["records"], len(expected()))
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
+import { foldPlan, throttled } from "../src/services/dataset-jobs.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
@@ -311,5 +312,103 @@ describe("eval worker segment reads", () => {
     await expect(down.segment(ref).slice(0, 4)).rejects.toBeInstanceOf(
       ServerUnavailable,
     );
+  });
+});
+
+describe("fold policy", () => {
+  const settings = {
+    majorRatio: 0.1,
+    majorRows: 20_000_000,
+    baseMinRows: 100_000,
+    intervalSeconds: 120,
+  };
+  const at = "2026-12-03T00:00:00.000Z";
+  const fold = (kind: "base" | "delta", rows: number, bits = 0) => ({
+    id: `${kind}-${rows}`,
+    kind,
+    version: 1,
+    bucket_bits: bits,
+    rows,
+    records: rows,
+    bytes: rows * 400,
+    files: [],
+    created_at: at,
+  });
+  const parts = (rows: number) =>
+    [{ rows }] as unknown as Parameters<typeof foldPlan>[0]["parts"];
+
+  it("gives a dataset a one-bucket base past the floor, then splits it past 4M rows", () => {
+    const plan = (
+      base: ReturnType<typeof fold> | null,
+      delta: number,
+      add: number,
+    ) =>
+      foldPlan(
+        { base, delta: delta ? fold("delta", delta) : null, parts: parts(add) },
+        settings,
+      );
+    expect(plan(null, 50_000, 40_000)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    expect(plan(null, 90_000, 20_000)).toEqual({
+      mode: "major",
+      bucketBits: 0,
+    });
+    expect(plan(null, 3_000_000, 2_000_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+    // With a base, the delta is capped at 10% of it.
+    expect(plan(fold("base", 1_000_000), 50_000, 40_000)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    expect(plan(fold("base", 1_000_000), 90_000, 20_000)).toEqual({
+      mode: "major",
+      bucketBits: 0,
+    });
+    expect(plan(fold("base", 3_900_000), 300_000, 100_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+    expect(plan(fold("base", 3_900_000), 300_000, 0)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    // A split base keeps its buckets; the delta cap stops at 20M rows.
+    expect(plan(fold("base", 500_000_000, 6), 15_000_000, 4_000_000)).toEqual({
+      mode: "minor",
+      bucketBits: 6,
+    });
+    expect(plan(fold("base", 500_000_000, 6), 19_000_000, 2_000_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+  });
+
+  it("throttles only a split dataset that folded within the interval", () => {
+    const now = new Date(Date.parse(at) + 60_000);
+    const later = new Date(Date.parse(at) + 121_000);
+    expect(
+      throttled({ base: null, delta: fold("delta", 10) }, settings, now),
+    ).toBe(false);
+    expect(
+      throttled({ base: fold("base", 1_000_000), delta: null }, settings, now),
+    ).toBe(false);
+    expect(
+      throttled(
+        { base: fold("base", 5_000_000, 6), delta: null },
+        settings,
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      throttled(
+        { base: fold("base", 5_000_000, 6), delta: null },
+        settings,
+        later,
+      ),
+    ).toBe(false);
   });
 });

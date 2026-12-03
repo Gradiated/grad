@@ -1574,6 +1574,7 @@ export const createRunLifecycle = (
           rows: part.rows,
           records: part.count,
           bytes: part.bytes,
+          created_at: clock.now().toISOString(),
           files: [
             {
               bucket: 0,

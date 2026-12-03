@@ -278,6 +278,7 @@ export const createDatasetRepository = (
         rows: Number(f.rows),
         records: Number(f.records),
         bytes: Number(f.bytes),
+        created_at: iso(f.created_at),
         files: files
           .filter((x) => x.fold_id === f.id)
           .map((x) => ({

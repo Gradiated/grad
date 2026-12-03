@@ -40,7 +40,7 @@ import { jobBlobKey, type UploadService } from "./uploads.js";
  * read a version's base and at most one delta.
  */
 
-/** Rows past which a dataset without a base gets one, at SPLIT_BITS. */
+/** Rows past which a major fold splits a dataset into 2^SPLIT_BITS buckets. */
 const SPLIT_ROWS = 4_000_000;
 /** A split dataset has 2^6 = 64 buckets (the top bits of id_hash). */
 const SPLIT_BITS = 6;
@@ -55,38 +55,61 @@ export interface FoldSettings {
   /** ...or past this many rows, whichever is smaller. */
   majorRows: number;
   /** A dataset with a base folds at most this often (seconds). */
+  baseMinRows: number;
   intervalSeconds: number;
 }
 
 export const foldSettings = (): FoldSettings => ({
   majorRatio: Number(process.env.GRAD_DATASET_MAJOR_FOLD_RATIO ?? 0.1),
   majorRows: Number(process.env.GRAD_DATASET_MAJOR_FOLD_ROWS ?? 20_000_000),
+  baseMinRows: Number(process.env.GRAD_DATASET_BASE_MIN_ROWS ?? 100_000),
   intervalSeconds: Number(
     process.env.GRAD_DATASET_FOLD_INTERVAL_SECONDS ?? 120,
   ),
 });
 
-/** Minor or major, and the buckets of the result. */
+/**
+ * Minor or major, and the buckets of the result. A dataset gets a base (one
+ * bucket) once its delta passes `baseMinRows`, so a fold rewrites the delta
+ * and not the whole dataset; a major fold past SPLIT_ROWS splits it into
+ * 2^SPLIT_BITS buckets.
+ */
 export const foldPlan = (
   input: Pick<FoldInput, "base" | "delta" | "parts">,
   settings: FoldSettings,
 ): { mode: "minor" | "major"; bucketBits: number } => {
   const deltaRows =
     (input.delta?.rows ?? 0) + input.parts.reduce((n, p) => n + p.rows, 0);
+  const baseRows = input.base?.rows ?? 0;
+  const bits = Math.max(
+    input.base?.bucket_bits ?? 0,
+    baseRows + deltaRows > SPLIT_ROWS ? SPLIT_BITS : 0,
+  );
   if (!input.base) {
-    return deltaRows > SPLIT_ROWS
-      ? { mode: "major", bucketBits: SPLIT_BITS }
+    return deltaRows > settings.baseMinRows
+      ? { mode: "major", bucketBits: bits }
       : { mode: "minor", bucketBits: 0 };
   }
-  const cap = Math.min(
-    settings.majorRatio * input.base.rows,
-    settings.majorRows,
+  const cap = Math.min(settings.majorRatio * baseRows, settings.majorRows);
+
+  return deltaRows > cap
+    ? { mode: "major", bucketBits: bits }
+    : { mode: "minor", bucketBits: input.base.bucket_bits };
+};
+
+/** A split dataset (past SPLIT_ROWS) folds at most every interval. */
+export const throttled = (
+  input: Pick<FoldInput, "base" | "delta">,
+  settings: FoldSettings,
+  now: Date,
+): boolean => {
+  if (!input.base || input.base.rows < SPLIT_ROWS) return false;
+  const last = Math.max(
+    Date.parse(input.base.created_at),
+    input.delta ? Date.parse(input.delta.created_at) : 0,
   );
 
-  return {
-    mode: deltaRows > cap ? "major" : "minor",
-    bucketBits: input.base.bucket_bits,
-  };
+  return (now.getTime() - last) / 1000 < settings.intervalSeconds;
 };
 
 type CompleteBody = z.infer<typeof CompleteJobRequestSchema>;
@@ -97,7 +120,11 @@ export interface DatasetJobService {
    * Queues a fold of the dataset's pending versions unless one is queued or
    * running; whether a fold is now queued or running.
    */
-  requestFold(dataset: { id: string; workspace_id: string }): Promise<boolean>;
+  requestFold(
+    dataset: { id: string; workspace_id: string },
+    /** Ignore the interval of a split dataset (maintenance already applied it). */
+    force?: boolean,
+  ): Promise<boolean>;
   /** Queues the job that writes a filter view's records (its version 1). */
   requestFilter(input: {
     workspaceId: string;
@@ -165,7 +192,10 @@ export const createDatasetJobService = (
     return job;
   };
 
-  const requestFold: DatasetJobService["requestFold"] = async (dataset) => {
+  const requestFold: DatasetJobService["requestFold"] = async (
+    dataset,
+    force = false,
+  ) => {
     const current = await store.datasets.getById(
       dataset.workspace_id,
       dataset.id,
@@ -176,7 +206,10 @@ export const createDatasetJobService = (
     }
     if (await store.datasetJobs.activeFold(dataset.id)) return true;
     // Nothing foldable yet (a part still to convert): no job.
-    if (!(await store.datasets.foldInput(dataset.id))) return false;
+    const input = await store.datasets.foldInput(dataset.id);
+    if (!input) return false;
+    // A split dataset that folded recently waits for maintenance's next tick.
+    if (!force && throttled(input, foldSettings(), clock.now())) return false;
     await store.datasetJobs.create({
       workspaceId: dataset.workspace_id,
       datasetId: dataset.id,
@@ -460,12 +493,17 @@ export const createDatasetJobService = (
           : 0,
       );
       for (const d of waiting) {
-        // A dataset with a base folds at most every interval (its delta is rewritten each time).
+        // A split dataset folds at most every interval (its delta is rewritten each time).
         const sinceFold = d.last_fold_at
           ? (now.getTime() - Date.parse(d.last_fold_at)) / 1000
           : Number.POSITIVE_INFINITY;
-        if (d.base_rows > 0 && sinceFold < settings.intervalSeconds) continue;
-        await requestFold({ id: d.dataset_id, workspace_id: d.workspace_id });
+        if (d.base_rows >= SPLIT_ROWS && sinceFold < settings.intervalSeconds) {
+          continue;
+        }
+        await requestFold(
+          { id: d.dataset_id, workspace_id: d.workspace_id },
+          true,
+        );
         requested += 1;
       }
 
