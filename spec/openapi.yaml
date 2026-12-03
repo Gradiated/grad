@@ -4198,6 +4198,14 @@ components:
           type: object
           additionalProperties:
             type: string
+        levels:
+          type: array
+          items:
+            anyOf:
+              - type: string
+              - type: number
+          description: "Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's
+            scale against)."
         examples:
           type: object
           properties:

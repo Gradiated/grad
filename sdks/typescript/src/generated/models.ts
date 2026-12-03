@@ -568,6 +568,8 @@ export interface DecisionQuestionReport {
   text: string | null;
   options: Array<string>;
   optionText?: Record<string, string> | undefined;
+  /** Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's scale against). */
+  levels?: Array<string | number> | undefined;
   examples: {
     train: number;
     selection: number;

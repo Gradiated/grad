@@ -32,7 +32,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   - the records used and skipped.
 
   The section stays under 64 KiB by thinning curves when there are many questions. Completed decision runs also send their held-out examples: each answered question's label, the model's answer with its probabilities and confidence, and whether it was right. A failure in either one never fails the run.
-- **The run page shows `grad deploy` without the typed SDK snippets.** The snippets call the typed deployed-model handles, which aren't released yet. They're behind `SHOW_SDK_SNIPPETS` in the web UI.
+- **The run page shows `grad deploy` and typed SDK snippets** for router and decision runs: `client.router(name, candidates=...)` and `client.decision(name, schema=...)` in Python and TypeScript. Score fields get the trained scale: a schema-trained model's `levels` (new in `eval_report.decision`), otherwise the trained level names (numbered levels as an int range, named ones as `grad.ordinal`). Question names that aren't identifiers get a Pydantic `alias`.
 
 ## [0.2.0-alpha.19] - 2026-12-03
 

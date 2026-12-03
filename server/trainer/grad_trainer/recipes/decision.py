@@ -834,6 +834,8 @@ class DecisionTask(TorchTask):
                 "text": dr._text(q.get("instructions"), dr.MAX_TEXT_CHARS),
                 "options": options,
                 **({"option_text": option_text} if option_text else {}),
+                # A schema-trained score's native level values (#68): the SDK checks a schema's scale against them.
+                **({"levels": list(q["levels"])} if q.get("levels") is not None else {}),
                 "examples": {fold: len(v) for fold, v in ys.items()},
                 "labels": {fold: dr.label_counts(q["type"], options, ys[fold]) for fold in ("train", "report")},
                 "training": training,
