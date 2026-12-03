@@ -1,5 +1,11 @@
 import type { DatasetRecord } from "./contracts.js";
 import { invalid } from "./errors.js";
+import {
+  checkLevels,
+  levelName,
+  numericNamesShift,
+  scoreLabelValid,
+} from "./score-labels.js";
 
 /**
  * recipe.questions: the decision questions a DecisionModelRecipe trains, from the
@@ -15,13 +21,18 @@ export type DecisionQuestionSpec = {
   type: "choice" | "noul" | "score";
   instructions?: unknown;
   criteria?: unknown;
+  /** score: each level's native value, in level order (labels map by value). */
+  levels?: (string | number)[];
 };
 
 /** The trained shape of a question: its type and options (choice names, noul true/false, score 0..K-1). */
 type Shape = {
   type: DecisionQuestionSpec["type"];
   options: string[];
-  levels: string[];
+  /** score: the level names (criteria as text). */
+  names: string[];
+  /** score: each level's native value, when the schema gives them. */
+  levels?: (string | number)[] | undefined;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -51,12 +62,15 @@ export const normalizeDecisionQuestions = (
     const q = raw[name];
     if (!isRecord(q)) throw bad(`question '${name}' must be an object.`);
     const extra = Object.keys(q).filter(
-      (k) => !["type", "instructions", "criteria"].includes(k),
+      (k) => !["type", "instructions", "criteria", "levels"].includes(k),
     );
     if (extra.length)
       throw bad(
-        `question '${name}' has unknown fields ${extra.join(", ")} (type, instructions, criteria).`,
+        `question '${name}' has unknown fields ${extra.join(", ")} (type, instructions, criteria, levels).`,
       );
+    if (q.levels !== undefined && q.type !== "score") {
+      throw bad(`question '${name}': levels apply to score questions only.`);
+    }
     const { type, instructions } = q;
     let criteria = q.criteria;
     if (type === "choice") {
@@ -101,6 +115,11 @@ export const normalizeDecisionQuestions = (
       type,
       ...(instructions === undefined ? {} : { instructions }),
       ...(criteria === undefined || criteria === null ? {} : { criteria }),
+      ...(q.levels === undefined
+        ? {}
+        : {
+            levels: checkLevels(q.levels, (criteria as unknown[]).length, name),
+          }),
     };
   }
 
@@ -112,15 +131,18 @@ const shapeOf = (q: DecisionQuestionSpec): Shape => {
     return {
       type: q.type,
       options: Object.keys(q.criteria as object),
-      levels: [],
+      names: [],
     };
   if (q.type === "noul")
-    return { type: q.type, options: ["true", "false"], levels: [] };
-  const levels = (q.criteria as unknown[]).map((l) =>
-    typeof l === "string" ? l : JSON.stringify(l),
-  );
+    return { type: q.type, options: ["true", "false"], names: [] };
+  const names = (q.criteria as unknown[]).map(levelName);
 
-  return { type: q.type, options: levels.map((_, i) => String(i)), levels };
+  return {
+    type: q.type,
+    options: names.map((_, i) => String(i)),
+    names,
+    levels: q.levels,
+  };
 };
 
 /** An answer recipes/decision.py encode_answer accepts for this question. */
@@ -130,25 +152,37 @@ const validAnswer = (shape: Shape, answer: unknown): boolean => {
       typeof answer === "boolean" ||
       (typeof answer === "number" && answer >= 0 && answer <= 1)
     );
-  if (shape.type === "score") {
-    // A number is the level of that name (3 is level "3"); only when no level name is a
-    // number is it the level at that index (recipes/decision.py encode_answer).
-    if (typeof answer === "number") {
-      if (shape.levels.includes(String(answer))) return true;
-      const numericNames = shape.levels.some(
-        (l) => l.trim() !== "" && Number.isFinite(Number(l)),
-      );
-      return (
-        !numericNames &&
-        Number.isInteger(answer) &&
-        answer >= 0 &&
-        answer < shape.levels.length
-      );
-    }
-    return typeof answer === "string" && shape.levels.includes(answer);
-  }
+  if (shape.type === "score")
+    return scoreLabelValid(shape.names, shape.levels, answer);
 
   return shape.options.includes(String(answer));
+};
+
+/**
+ * Score questions whose numeric level names aren't 0..K-1 (a 1-5 rating): a numeric answer
+ * names the level, where grad up to 0.2.0-alpha.18 read it as an index (breaking).
+ */
+export const numericLevelWarnings = (
+  records: readonly DatasetRecord[],
+  questions: Record<string, DecisionQuestionSpec> | undefined,
+): string[] => {
+  const flagged = new Map<string, string[]>();
+  const consider = (name: string, q: unknown) => {
+    if (!isRecord(q) || q.type !== "score" || q.levels !== undefined) return;
+    if (!Array.isArray(q.criteria) || flagged.has(name)) return;
+    const names = q.criteria.map(levelName);
+    if (numericNamesShift(names)) flagged.set(name, names);
+  };
+  for (const [name, q] of Object.entries(questions ?? {})) consider(name, q);
+  for (const record of records) {
+    if (!isRecord(record.questions)) continue;
+    for (const [name, q] of Object.entries(record.questions)) consider(name, q);
+  }
+
+  return [...flagged].map(
+    ([name, names]) =>
+      `Score question '${name}' has numeric level names (${names.join(", ")}): a numeric answer is the level of that name (3 is level "3"), no longer the level at that index (changed after grad 0.2.0-alpha.18). Relabel index-based answers, or name the levels 0..${names.length - 1}.`,
+  );
 };
 
 /**
@@ -200,7 +234,7 @@ export const checkDecisionLabels = (
     ),
     ...[...invalidAnswers].map(
       ([name, { count, example }]) =>
-        `${count} records answer '${name}' with a value that isn't one of its options ${JSON.stringify(shapes[name]!.type === "score" ? shapes[name]!.levels : shapes[name]!.options)} (e.g. ${JSON.stringify(example)})`,
+        `${count} records answer '${name}' with a value that isn't one of its options ${JSON.stringify(shapes[name]!.type === "score" ? (shapes[name]!.levels ?? shapes[name]!.names) : shapes[name]!.options)} (e.g. ${JSON.stringify(example)})`,
     ),
   ];
 

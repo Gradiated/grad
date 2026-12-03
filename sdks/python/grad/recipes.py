@@ -407,7 +407,7 @@ class DecisionModelRecipe(Recipe):
         if self.schema is not None:
             from .schemas import decision_questions
 
-            out["questions"] = {q.name: q.to_json() for q in decision_questions(self.schema)}
+            out["questions"] = {q.name: q.to_recipe_json() for q in decision_questions(self.schema)}
         return out
 
 

@@ -24,6 +24,11 @@ dep.model, dep.version, dep.status; // "support-triage", "2026-12-03-1", "servin
 ## Train with the same schema
 
 ```ts
+import { Grad, recipes } from "@gradiated/grad";
+import { z } from "zod";
+
+const Triage = z.object({ escalate: z.boolean().describe("Does this ticket need a human right now?") }); // as above
+const client = new Grad();
 const run = await client.runs.create({
   dataset: "support-tickets", // records: { state, expected_output: { escalate: true, category: "billing", urgency: 4 } }
   name: "support-triage",

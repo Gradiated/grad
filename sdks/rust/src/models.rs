@@ -301,7 +301,11 @@ impl RecipeSpec {
             .map_err(|e| crate::Error::InvalidInput(e.message))?;
         let mut out = std::collections::BTreeMap::new();
         for q in questions {
-            let value = q.to_json();
+            let mut value = q.to_json();
+            if q.kind == "score" {
+                // Each level's native value: labels map by value.
+                value["levels"] = Value::Array(q.values.clone());
+            }
             out.insert(
                 q.name.clone(),
                 serde_json::from_value::<crate::generated::RecipeSpecQuestionsValue>(value)

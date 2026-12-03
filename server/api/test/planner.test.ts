@@ -377,8 +377,8 @@ describe("planRun", () => {
           { kind: "decision", questions },
           relabel({ route: "refund", rating: 0 }),
         ),
-      "decision_labels_invalid",
-      /'rating' with a value that isn't one of its options/,
+      "invalid_decision_schema",
+      /Answer 0 for question 'rating' is not one of/,
     );
     expectCode(
       () =>
@@ -404,6 +404,93 @@ describe("planRun", () => {
         message,
       );
     }
+    // Review blocker: a described int scale trains by value (labels 1..3, levels [1, 2, 3]).
+    const described = {
+      u: {
+        type: "score",
+        instructions: "U",
+        criteria: ["calm", "mild", "urgent"],
+        levels: [1, 2, 3],
+      },
+    };
+    const byValue = bare.map((r, i) => ({
+      ...r,
+      expected_output: { u: (i % 3) + 1 },
+    }));
+    expect(
+      plan({ kind: "decision", questions: described }, byValue).usable_records,
+    ).toBe(40);
+    expectCode(
+      () => plan({ kind: "decision", questions: described }, relabel({ u: 0 })),
+      "invalid_decision_schema",
+      /Answer 0 for question 'u' is not one of/,
+    );
+    const ordinal = {
+      m: {
+        type: "score",
+        instructions: "M",
+        criteria: ["Not at all", "mid", "high"],
+        levels: ["low", "mid", "high"],
+      },
+    };
+    expect(
+      plan({ kind: "decision", questions: ordinal }, relabel({ m: "low" }))
+        .usable_records,
+    ).toBe(40);
+    for (const levels of [
+      [1, 2],
+      [1, 1, 2],
+      ["a", "b", "a"],
+    ]) {
+      expectCode(
+        () =>
+          plan(
+            {
+              kind: "decision",
+              questions: { u: { ...described.u, levels } },
+            } as never,
+            byValue,
+          ),
+        "recipe_param_invalid",
+        /levels must be 3 distinct/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "decision",
+            questions: { q: { type: "noul", levels: [0, 1] } },
+          } as never,
+          byValue,
+        ),
+      "recipe_param_invalid",
+      /score questions only/,
+    );
+
+    // The planner applies the trainer's score rule to per-record questions too: with numeric
+    // names, 0 isn't an index any more (and the change is flagged).
+    const rated = bare.map((r) => ({
+      ...r,
+      questions: { r: { type: "score", criteria: ["1", "2", "3", "4", "5"] } },
+      expected_output: { r: 5 },
+    }));
+    const planned5 = plan({ kind: "decision" }, rated);
+    expect(
+      planned5.warnings.some((w) =>
+        /Score question 'r' has numeric level names \(1, 2, 3, 4, 5\)/.test(w),
+      ),
+    ).toBe(true);
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision" },
+          rated.map((r) => ({ ...r, expected_output: { r: 0 } })),
+        ),
+      "invalid_decision_schema",
+      /not one of/,
+    );
+
     const chat = [
       {
         messages: [

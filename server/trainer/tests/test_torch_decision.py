@@ -129,6 +129,16 @@ class DecisionTests(TorchCase):
         self.assertEqual(list(trained), list(QUESTIONS))
         self.assertEqual(trained["urgent"]["instructions"], "Immediate?")
 
+        # Review blocker: a described int scale (levels [1, 2, 3]) trains labels by value and
+        # keeps the levels in the bundle, so the contract can carry them.
+        described = {"effort": {"type": "score", "criteria": ["Can wait", "Today", "Now"], "levels": [1, 2, 3]}}
+        rated = [{**r, "expected_output": {"effort": r["expected_output"]["effort"] + 1}} for r in bare]
+        out = run_recipe("decision", {**CONFIG, "recipe_params": {"questions": described}}, rated, self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        config = json.loads((out.artifact_dir / "decision_config.json").read_text())
+        self.assertEqual(config["questions"]["effort"]["levels"], [1, 2, 3])
+        self.assertEqual(out.manifest["questions"]["effort"]["levels"], [1, 2, 3])
+
     def test_without_held_out_data_heads_are_uncalibrated(self) -> None:
         out = run_recipe("decision", {**CONFIG, "split": {"eval_fraction": 0.0}}, records(12), self.tmpdir())
         self.assertEqual(out.eval_report["eval_examples"], 0)

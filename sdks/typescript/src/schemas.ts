@@ -112,7 +112,13 @@ export const decisionQuestions = (root: JsonSchema): LocalQuestion[] => {
 
 export const localFingerprint = (questions: LocalQuestion[]): Promise<string> => fingerprint(structure("decision", { questions }));
 
-/** The question as SystemOne takes it (what training with `schema` sends). */
+/** The question as DecisionModelRecipe({ schema }) trains it: SystemOne's shape plus, for a score, `levels` (each level's native value, so labels map by value). */
+export const recipeQuestionJson = (q: LocalQuestion): Record<string, unknown> => ({
+  ...questionJson(q),
+  ...(q.type === "score" ? { levels: q.values } : {}),
+});
+
+/** The question as SystemOne takes it. */
 export const questionJson = (q: LocalQuestion): Record<string, unknown> => ({
   type: q.type,
   instructions: q.instructions,

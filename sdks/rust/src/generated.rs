@@ -2194,6 +2194,9 @@ pub struct RecipeSpecQuestionsValue {
     pub instructions: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Value>,
+    /// score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<Value>>,
 }
 
 string_enum! {

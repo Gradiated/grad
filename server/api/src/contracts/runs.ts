@@ -301,6 +301,7 @@ export const RecipeSpecSchema = z
             type: z.enum(["choice", "noul", "score"]),
             instructions: z.unknown().optional(),
             criteria: z.unknown().optional(),
+            levels: z.array(z.union([z.string(), z.number()])).optional(),
           })
           .strict(),
       )
@@ -316,6 +317,12 @@ export const RecipeSpecSchema = z
             type: { type: "string", enum: ["choice", "noul", "score"] },
             instructions: {},
             criteria: {},
+            levels: {
+              type: "array",
+              items: { type: ["string", "number"] },
+              description:
+                "score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.",
+            },
           },
           additionalProperties: false,
         },

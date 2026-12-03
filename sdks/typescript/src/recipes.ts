@@ -4,7 +4,7 @@ import { GradUsageError } from "./errors.js";
 import { toRubric, type RubricInput } from "./rubrics.js";
 import { integrationName, type IntegrationLike } from "./resources/integrations.js";
 import { type Candidates, nativeCandidates } from "./routing.js";
-import { decisionQuestions, jsonSchemaOf, questionJson } from "./schemas.js";
+import { decisionQuestions, jsonSchemaOf, recipeQuestionJson } from "./schemas.js";
 
 /** A catalog model id, or an Artifact (`name@version`) to keep training its adapter (SFT and DPO). */
 export type ModelRef = string | { name: string; version: string };
@@ -348,7 +348,7 @@ export const recipes = {
       options.schema === undefined
         ? undefined
         : async () => ({
-            questions: Object.fromEntries(decisionQuestions(await jsonSchemaOf(options.schema)).map((q) => [q.name, questionJson(q)])) as RecipeSpec["questions"],
+            questions: Object.fromEntries(decisionQuestions(await jsonSchemaOf(options.schema)).map((q) => [q.name, recipeQuestionJson(q)])) as RecipeSpec["questions"],
           }),
     ),
   /** Context cartridge: compress a document into trainable prefix KV tokens. */

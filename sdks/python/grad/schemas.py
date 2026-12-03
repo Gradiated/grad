@@ -84,10 +84,18 @@ class LocalQuestion:
     """``yes_no``, ``choice`` or ``score``."""
 
     def to_json(self) -> dict[str, Any]:
-        """The question as SystemOne takes it (what training with ``schema=`` sends)."""
+        """The question as SystemOne takes it."""
         out: dict[str, Any] = {"type": self.type, "instructions": self.instructions}
         if self.criteria is not None:
             out["criteria"] = self.criteria
+        return out
+
+    def to_recipe_json(self) -> dict[str, Any]:
+        """The question as ``DecisionModelRecipe(schema=...)`` trains it: SystemOne's shape plus,
+        for a score, ``levels`` (each level's native value, so labels map by value)."""
+        out = self.to_json()
+        if self.type == "score":
+            out["levels"] = list(self.values)
         return out
 
 

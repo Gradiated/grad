@@ -288,7 +288,7 @@ describe("recipe schema and candidates", () => {
     const spec = await recipes.decisionModel({ schema: Triage, maxSeqLen: 1024 }).toSpec();
     expect(spec.questions).toEqual({
       escalate: { type: "noul", instructions: "Escalate?" },
-      urgency: { type: "score", instructions: "How urgent?", criteria: ["1", "2", "3"] },
+      urgency: { type: "score", instructions: "How urgent?", criteria: ["1", "2", "3"], levels: [1, 2, 3] },
     });
     expect((await recipes.decisionModel().toSpec()).questions).toBeUndefined();
     await expect(recipes.decisionModel({ schema: z.object({ note: z.string().describe("x") }) }).toSpec()).rejects.toThrow(/note/);

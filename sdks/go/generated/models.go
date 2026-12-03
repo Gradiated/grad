@@ -3051,6 +3051,8 @@ type RecipeSpecQuestionsValue struct {
 	Type         RecipeSpecQuestionsValueType `json:"type"`
 	Instructions any                          `json:"instructions,omitempty"`
 	Criteria     any                          `json:"criteria,omitempty"`
+	// Levels score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.
+	Levels []any `json:"levels,omitzero"`
 }
 
 // RecipeSpecQuestionsValueType is an enumeration of allowed values.

@@ -1574,6 +1574,8 @@ export interface RecipeSpec {
     type: "choice" | "noul" | "score";
     instructions?: unknown | undefined;
     criteria?: unknown | undefined;
+    /** score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back. */
+    levels?: Array<string | number> | undefined;
   }> | undefined;
   /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
   maxSeqLen?: number | undefined;

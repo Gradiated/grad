@@ -42,7 +42,7 @@ import torch
 from safetensors.torch import save_file
 
 from .. import decision_heads as dh
-from .. import linden_prompt
+from .. import linden_prompt, score_labels
 from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FORMAT_VERSIONS
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
@@ -136,7 +136,12 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
         options = ["true", "false"]
     else:
         raise RecipeDataError(f"Question '{name}' has unknown type '{kind}' (choice, noul or score).")
-    return {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria}
+    out = {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria}
+    if raw.get("levels") is not None:
+        if kind != "score":
+            raise RecipeDataError(f"Question '{name}': levels apply to score questions only.")
+        out["levels"] = score_labels.check_levels(raw["levels"], len(options), name)
+    return out
 
 
 def reorder(question: dict[str, Any], options: Sequence[str]) -> dict[str, Any]:
@@ -223,29 +228,10 @@ def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | i
         raise RecipeDataError(f"Answer for noul question '{name}' must be in [0, 1], got {answer!r}.")
     options = question["options"]
     if kind == "score":
-        levels = [lvl if isinstance(lvl, str) else json.dumps(lvl, sort_keys=True) for lvl in question["criteria"]]
-        if isinstance(answer, (int, float)) and not isinstance(answer, bool):
-            # A number is the level of that name (3 is level "3", a 1-5 rating); only when no
-            # level name is a number is it the level at that index.
-            named = str(int(answer)) if float(answer).is_integer() else repr(float(answer))
-            if named in levels:
-                return levels.index(named)
-            numeric_names = any(_is_number(lvl) for lvl in levels)
-            if not numeric_names and float(answer).is_integer() and 0 <= answer < len(options):
-                return int(answer)
-            raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not one of its levels {levels}.")
-        if isinstance(answer, str) and answer in levels:
-            return levels.index(answer)
+        return score_labels.score_index(question, answer, name)
     if str(answer) in options:
         return options.index(str(answer))
     raise RecipeDataError(f"Answer {answer!r} for question '{name}' is not one of {options}.")
-
-
-def _is_number(text: str) -> bool:
-    try:
-        return text.strip() != "" and math.isfinite(float(text))
-    except ValueError:
-        return False
 
 
 def record_state(rec: dict[str, Any], index: int) -> Any:
@@ -434,6 +420,7 @@ def bundle_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str
             "options": q["options"],
             "instructions": q["instructions"],
             "criteria": reorder(q, q["options"])["criteria"],
+            **({"levels": q["levels"]} if q.get("levels") is not None else {}),
         }
         for name, q in questions.items()
     }

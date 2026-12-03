@@ -146,9 +146,12 @@ class RecipeTests(unittest.TestCase):
         spec = DecisionModelRecipe(schema=schema, max_seq_len=1024).to_spec()
         self.assertEqual(
             spec["questions"],
-            {"escalate": {"type": "noul", "instructions": "Escalate?"}, "urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"]}},
+            {"escalate": {"type": "noul", "instructions": "Escalate?"}, "urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"], "levels": [1, 2, 3]}},
         )
         self.assertEqual(spec["max_seq_len"], 1024)
+        # A described scale keeps its values: labels 1..3 map by value, not to "calm"/"mild"/"urgent".
+        described = {"type": "object", "properties": {"u": {"type": "integer", "minimum": 1, "maximum": 3, "description": "U", "x-grad-options": {"1": "calm", "2": "mild", "3": "urgent"}}}}
+        self.assertEqual(DecisionModelRecipe(schema=described).to_spec()["questions"]["u"], {"type": "score", "instructions": "U", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3]})
         self.assertNotIn("questions", DecisionModelRecipe().to_spec())
         with self.assertRaises(grad.DecisionSchemaError):
             DecisionModelRecipe(schema={"type": "object", "properties": {"note": {"type": "string", "description": "x"}}}).to_spec()

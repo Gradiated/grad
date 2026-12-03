@@ -5,6 +5,7 @@ import {
   type RecipeKind,
 } from "./contracts.js";
 import { invalid } from "./errors.js";
+import { levelName, scoreLabelValid } from "./score-labels.js";
 
 const asMessages = (
   value: string | ChatMessage[] | undefined,
@@ -402,6 +403,8 @@ type DecisionQuestionType = "choice" | "noul" | "score";
 interface DecisionQuestionSpec {
   type: DecisionQuestionType;
   options: string[];
+  /** score from recipe.questions: each level's native value (labels map by value). */
+  levels?: (string | number)[] | undefined;
 }
 
 const parseDecisionQuestions = (
@@ -451,7 +454,7 @@ const parseDecisionQuestions = (
           );
         }
       } else if (kind === "score") {
-        options = Array.isArray(criteria) ? criteria.map(String) : [];
+        options = Array.isArray(criteria) ? criteria.map(levelName) : [];
         if (options.length < 2) {
           throw invalid(
             "invalid_decision_schema",
@@ -479,13 +482,20 @@ const parseDecisionQuestions = (
       }
       const spec: DecisionQuestionSpec = { type: kind, options };
       const existing = questions.get(name);
-      if (existing && sortedJson(existing) !== sortedJson(spec)) {
+      if (
+        existing &&
+        sortedJson({ type: existing.type, options: existing.options }) !==
+          sortedJson(spec)
+      ) {
         throw invalid(
           "invalid_decision_schema",
           `Question '${name}' is defined differently across records.`,
         );
       }
-      questions.set(name, spec);
+      if (kind === "score" && Array.isArray(raw.levels)) {
+        spec.levels = raw.levels as (string | number)[];
+      }
+      if (!existing) questions.set(name, spec);
       if (!(name in wording)) {
         wording[name] = {
           instructions: raw.instructions ?? null,
@@ -532,16 +542,12 @@ const validateDecisionAnswer = (
       `Answer for noul question '${name}' must be in [0, 1], got ${JSON.stringify(answer)}.`,
     );
   }
-  if (
-    question.type === "score" &&
-    typeof answer === "number" &&
-    Number.isInteger(answer) &&
-    answer >= 0 &&
-    answer < question.options.length
-  ) {
+  if (question.type === "score") {
+    // The trainer's rule (recipes/decision.py encode_answer, score_labels.py).
+    if (scoreLabelValid(question.options, question.levels, answer)) return true;
+  } else if (question.options.includes(String(answer))) {
     return true;
   }
-  if (question.options.includes(String(answer))) return true;
   throw invalid(
     "invalid_decision_schema",
     `Answer ${JSON.stringify(answer)} for question '${name}' is not one of [${question.options.join(", ")}].`,

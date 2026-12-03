@@ -429,6 +429,9 @@ func (r DecisionModelRecipe) RecipeSpec() (RecipeSpec, error) {
 			if q.Criteria != nil {
 				value.Criteria = q.Criteria
 			}
+			if q.Type == "score" {
+				value.Levels = q.Values // each level's native value: labels map by value
+			}
 			s.Questions[q.Name] = value
 		}
 	}

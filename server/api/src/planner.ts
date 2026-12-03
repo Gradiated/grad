@@ -31,6 +31,7 @@ import {
   checkDecisionLabels,
   type DecisionQuestionSpec,
   normalizeDecisionQuestions,
+  numericLevelWarnings,
   recordQuestions,
 } from "./decision-schema.js";
 import { resolveRecipeParams } from "./recipe-params.js";
@@ -957,6 +958,16 @@ export const planRun = (
     modelId: model.id,
   });
   const recipeParams = resolvedParams.params;
+  if (recipe.kind === "decision") {
+    warnings.push(
+      ...numericLevelWarnings(
+        records,
+        recipeParams.questions as
+          | Record<string, DecisionQuestionSpec>
+          | undefined,
+      ),
+    );
+  }
   if (recipe.kind === "decision" && recipeParams.questions !== undefined) {
     const labels = checkDecisionLabels(
       records,

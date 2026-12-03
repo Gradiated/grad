@@ -633,7 +633,7 @@ func TestRecipesTakeTheSchemaAndCandidates(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := json.Marshal(spec.Questions)
-	want := `{"category":{"type":"choice","instructions":"Which team should handle it?","criteria":{"account":null,"billing":null,"technical":null}},"escalate":{"type":"noul","instructions":"Does this ticket need a human right now?"},"urgency":{"type":"score","instructions":"How urgent is it?","criteria":["1","2","3","4","5"]}}`
+	want := `{"category":{"type":"choice","instructions":"Which team should handle it?","criteria":{"account":null,"billing":null,"technical":null}},"escalate":{"type":"noul","instructions":"Does this ticket need a human right now?"},"urgency":{"type":"score","instructions":"How urgent is it?","criteria":["1","2","3","4","5"],"levels":[1,2,3,4,5]}}`
 	if string(got) != want {
 		t.Fatalf("questions %s", got)
 	}
@@ -653,6 +653,7 @@ func TestRecipesTakeTheSchemaAndCandidates(t *testing.T) {
 		Note string `json:"note" jsonschema_description:"x"`
 	}
 	grad.Schema[Bad]()
+}
 
 func TestReviewRegressions(t *testing.T) {
 	ctx := context.Background()
