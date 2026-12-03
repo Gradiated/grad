@@ -83,10 +83,12 @@ export const storeSegment =
     },
   });
 
-/** Presigned GETs outlive any job's lease renewals (S3's maximum). */
+/**
+ * S3's maximum. A URL signed with temporary credentials (EKS Pod Identity) dies with
+ * them sooner: a worker that gets a 403 hands its attempt back for a fresh plan.
+ */
 const PLAN_URL_SECONDS = 7 * 24 * 3600;
 
-/** A ready version's read plan for a worker: presigned GETs of its files. */
 /** Whether a base file can hold a record with `after <= ts < before` (ms; unset: open). */
 const overlaps = (
   file: { min_ts: string | null; max_ts: string | null },
