@@ -546,11 +546,8 @@ class Run:
         usage = self.monitor.close(wid)
         ds = self.api.dataset(self.big)
         last_version = max(last_version, int(ds["version"]))
-        wid = self.monitor.open()
-        fold_s = self.wait_ready(self.big, last_version, a.fold_timeout)
-        fold_usage = self.monitor.close(wid)
-        ds = self.api.dataset(self.big)
         self.results["big_version_after_import"] = last_version
+        # Recorded before the fold wait, so a fold that never finishes still leaves the import's numbers.
         self.record("bulk_import", {
             "rows": a.rows, "profile": a.profile, "shards": len(shards), "shard_rows": a.shard_rows,
             "parallel_imports": a.parallel_imports, "workers": a.workers,
@@ -563,11 +560,27 @@ class Run:
             "upload_s_total": round(sum(p["upload_s"] for p in per_import), 1),
             "dropped": sum(int(p["dropped"] or 0) for p in per_import),
             "record_count": ds.get("record_count"), "version": ds.get("version"),
+            "ingest_parts": self.part_stats(self.big),
             **usage,
             "wall_s_total": round(time.monotonic() - t_all, 1),
         })
+        wid = self.monitor.open()
+        fold_s = self.wait_ready(self.big, last_version, a.fold_timeout)
+        fold_usage = self.monitor.close(wid)
         self.record("fold_after_import", {"ready_s": fold_s, "version": last_version, **fold_usage,
                                           "folds": self.folds(self.big)[-3:]})
+
+    def part_stats(self, name: str) -> dict[str, Any] | None:
+        """How many ingest segments the dataset's parts hold, and their rows (fold inputs)."""
+        try:
+            row = self.stack.psql(
+                "SELECT count(*), coalesce(sum(p.rows), 0), coalesce(min(p.rows), 0), coalesce(max(p.rows), 0) "
+                f"FROM grad_dataset_parts p JOIN grad_datasets d ON d.id = p.dataset_id WHERE d.name = '{name}'")[0]
+        except Exception:  # noqa: BLE001 - no rows column on this revision, or no database access
+            return None
+        n, total = int(row[0]), int(row[1])
+        return {"parts": n, "rows": total, "rows_per_part_mean": round(total / n, 1) if n else None,
+                "rows_min": int(row[2]), "rows_max": int(row[3])}
 
     def step_fold_small(self) -> None:
         a = self.args
