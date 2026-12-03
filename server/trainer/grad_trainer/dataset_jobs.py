@@ -66,14 +66,20 @@ def _iso(micros: Any) -> str | None:
     return datetime.fromtimestamp(int(micros) / 1e6, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _fetch(refs: list[dict[str, Any]], into: Path, download: Download) -> list[dict[str, Any]]:
-    """Downloads ``refs`` and returns them with a local ``path``."""
+def _fetch(refs: list[dict[str, Any]], into: Path, download: Download, prefix: str) -> list[dict[str, Any]]:
+    """Downloads ``refs`` and returns them with a local ``path`` (``<prefix>-<i>.parquet``)."""
     out = []
     for i, ref in enumerate(refs):
-        path = into / f"{len(list(into.iterdir()))}-{i}.parquet"
+        path = into / f"{prefix}-{i}.parquet"
         download(str(ref["url"]), path)
         out.append({**ref, "path": str(path)})
     return out
+
+
+Progress = Callable[[dict[str, Any]], None]
+
+#: A fold partitions into at most 2^PARTITION_BITS groups of buckets (see run_fold).
+PARTITION_BITS = 6
 
 
 def run_fold(
@@ -85,10 +91,13 @@ def run_fold(
     should_stop: Callable[[], bool] = lambda: False,
     memory_limit: str | None = None,
     resign: Callable[[], dict[str, Any]] | None = None,
+    progress: Progress = lambda _event: None,
 ) -> FoldResult:
     """Runs a fold job and returns the ``fold`` result for ``/complete``. ``resign`` returns the
     fold's input plan freshly signed (``GET /v1/trainer-jobs/{id}/dataset``): a major fold that
-    runs longer than the credentials that signed its base URLs asks for new ones."""
+    runs longer than the credentials that signed its base URLs asks for new ones. ``progress``
+    receives each step (``downloaded``, ``partitioned``, ``bucket`` with ``done``/``total``), so a
+    long fold shows it is moving."""
     started = time.monotonic()
     inputs = workdir / "inputs"
     outputs = workdir / "outputs"
@@ -100,8 +109,9 @@ def run_fold(
     # bucket into its children's files, deleting each base file once read: about one copy of
     # the bucket (plus at most one base file) at a time.
     base_refs = list(spec.get("base") or [])
-    delta = _fetch(list(spec.get("delta") or []), inputs, download)
-    parts = _fetch(list(spec.get("parts") or []), inputs, download)
+    delta = _fetch(list(spec.get("delta") or []), inputs, download, "delta")
+    parts = _fetch(list(spec.get("parts") or []), inputs, download, "part")
+    progress({"step": "downloaded", "inputs": len(delta) + len(parts), "seconds": round(time.monotonic() - started, 1)})
     bits_in = int(spec.get("input_bucket_bits") or 0)
     bits = int(spec.get("bucket_bits") or 0)
     mode = str(spec["mode"])
@@ -129,31 +139,65 @@ def run_fold(
         )
         path.unlink(missing_ok=True)
 
-    con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+    def connect() -> duckdb.DuckDBPyConnection:
+        return dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
+
+    # A fresh connection per bucket: one kept across buckets held memory outside DuckDB's limit
+    # that grew bucket after bucket (measured +270 MB over 12 buckets; flat when reconnected).
+    con = connect()
+
+    def fresh() -> duckdb.DuckDBPyConnection:
+        nonlocal con
+        con.close()
+        con = connect()
+        return con
+
     rewritten: list[int] = []
     try:
         # One pass puts every change row in its output bucket's file: each input is read once,
         # and each bucket's merge reads only its own rows (not every input once per bucket).
         # Each input is deleted once read, so the disk holds about one copy of the changes.
-        by_bucket = dataset_sql.partition_by_bucket(changes, bits, inputs / "changes", consume=True, should_stop=should_stop)
+        # At most 64 groups (the top PARTITION_BITS of the output bits): a dataset of 256 or
+        # 1,024 buckets partitions into 64 groups, and each bucket's merge keeps its own hash
+        # range of its group's files. The pass's writers and buffers never grow with the
+        # bucket count.
+        pbits = min(bits, PARTITION_BITS)
+        by_group = dataset_sql.partition_by_bucket(changes, pbits, inputs / "changes", consume=True, should_stop=should_stop)
+        progress({"step": "partitioned", "groups": len(by_group), "seconds": round(time.monotonic() - started, 1)})
+
+        def group_of(bucket: int) -> int:
+            return bucket >> (bits - pbits)
+
+        def children_of(group: int) -> range:
+            return range(group << (bits - pbits), (group + 1) << (bits - pbits))
+
+        def done_with(bucket: int) -> None:
+            """Deletes a group's change files after its last bucket."""
+            if bucket == children_of(group_of(bucket))[-1]:
+                for changed in by_group.get(group_of(bucket), []):
+                    Path(changed).unlink(missing_ok=True)
 
         def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
             base_at = [[] for _ in range(1 << bits)]
             base_at[bucket] = base_files
-            own = by_bucket.get(bucket, [])
+            own = by_group.get(group_of(bucket), [])
             return dataset_sql.Plan(bits=bits, base=base_at, deltas=own, ranked=True)
 
         if mode == "minor":
             delta_rows = 0
             visible = 0
-            for bucket in sorted(by_bucket):
+            minor_buckets = [b for g in sorted(by_group) for b in children_of(g)]
+            for done, bucket in enumerate(minor_buckets, start=1):
                 if should_stop():
                     raise InterruptedError("stopped")
-                written = dataset_sql.write_delta(con, plan_of(bucket, []), bucket, outputs / f"delta-{bucket}.parquet")
+                written = dataset_sql.write_delta(fresh(), plan_of(bucket, []), bucket, outputs / f"delta-{bucket}.parquet")
                 if written:
                     delta_rows += written["rows"]
                     visible += written["records"]
                     ship(written, bucket)
+                done_with(bucket)
+                progress({"step": "bucket", "done": done, "total": len(minor_buckets), "rows_out": delta_rows,
+                          "seconds": round(time.monotonic() - started, 1)})
             # A minor fold never reads the base, so its count is an upper bound (exact without
             # a base), exact again at the next major fold: the base's visible records, the
             # delta's, and as many base rows (hidden by a score filter, or pending) as the
@@ -163,7 +207,9 @@ def run_fold(
             records = base_records + visible + min(delta_rows - visible, hidden)
             kind = "delta"
         else:
-            touched = set(by_bucket) if bits == bits_in and base_refs else set(range(1 << bits))
+            # Every bucket of a group with changes (at most 64 groups: past 64 buckets a group's
+            # untouched children are rewritten too), or all of them in a split or a first base.
+            touched = {b for g in by_group for b in children_of(g)} if bits == bits_in and base_refs else set(range(1 << bits))
             records = 0
             by_parent: dict[int, list[int]] = {}
             for bucket in sorted(touched):
@@ -174,7 +220,7 @@ def run_fold(
                 held = inputs / f"base-{parent}"
                 held.mkdir(parents=True, exist_ok=True)
                 try:
-                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download, "base")
                 except Exception as exc:
                     if resign is None or getattr(exc, "status", None) != 403:
                         raise
@@ -186,19 +232,21 @@ def run_fold(
                         raise RuntimeError(f"bucket {parent} lists {len(after)} base files after signing again, not {before}") from exc
                     shutil.rmtree(held, ignore_errors=True)
                     held.mkdir(parents=True, exist_ok=True)
-                    local = _fetch(after, held, download)
+                    local = _fetch(after, held, download, "base")
                 paths = [f["path"] for f in local]
                 if bits > bits_in and paths:
-                    # A split: the parent's base into its children's files, in one pass too.
-                    split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False, consume=True, should_stop=should_stop)
-                    base_of = split
+                    # A split: the parent's base into its children's groups (at most 64), in one
+                    # pass too; each child keeps its own hash range of its group's files.
+                    gbits = min(bits, bits_in + PARTITION_BITS)
+                    split = dataset_sql.partition_by_bucket(paths, gbits, held / "split", ranked=False, consume=True, should_stop=should_stop)
+                    base_of = {b: split.get(b >> (bits - gbits), []) for b in children}
                 else:
                     base_of = {parent: paths}
                 for bucket in children:
                     if should_stop():
                         raise InterruptedError("stopped")
                     for f in dataset_sql.write_base(
-                        con,
+                        fresh(),
                         plan_of(bucket, base_of.get(bucket, [])),
                         bits,
                         lambda b, o: outputs / f"base-{b}-{o}.parquet",
@@ -208,8 +256,9 @@ def run_fold(
                         records += int(f["records"])
                         ship(f, bucket)
                     rewritten.append(bucket)
-                    for changed in by_bucket.get(bucket, []):
-                        Path(changed).unlink(missing_ok=True)
+                    done_with(bucket)
+                    progress({"step": "bucket", "done": len(rewritten), "total": len(touched), "records_out": records,
+                              "seconds": round(time.monotonic() - started, 1)})
                 shutil.rmtree(held, ignore_errors=True)
             records += _kept_records(spec, touched)
             delta_rows = 0
@@ -308,8 +357,8 @@ def _plan(wire: dict[str, Any], inputs: Path, download: Download, con: Any = Non
         remote = _remote_plan(con, wire)
         if remote is not None:
             return remote
-    base = _fetch(list(wire.get("base") or []), inputs, download)
-    deltas = _fetch(list(wire.get("deltas") or []), inputs, download)
+    base = _fetch(list(wire.get("base") or []), inputs, download, "base")
+    deltas = _fetch(list(wire.get("deltas") or []), inputs, download, "delta")
     return dataset_sql.Plan.from_wire(
         {
             "bucket_bits": wire.get("bucket_bits") or 0,

@@ -21,6 +21,33 @@ import type {
 } from "../types.js";
 import { Params, type Db } from "./db.js";
 import { iso, isoN, toApiKey, toDataset, toPart } from "./mappers.js";
+
+/**
+ * The last version a fold of `parts` (in fold order, after the ready version)
+ * takes: the head, or the last whole version within `limits` (rows, parts),
+ * and at least the first version.
+ */
+export const chunkEnd = (
+  parts: ReadonlyArray<{ version: number; part: { rows: number } }>,
+  head: number,
+  limits?: { maxRows?: number; maxParts?: number },
+): number => {
+  const maxRows = limits?.maxRows ?? Infinity;
+  const maxParts = limits?.maxParts ?? Infinity;
+  let rows = 0;
+  let count = 0;
+  let end = 0;
+  for (let i = 0; i < parts.length; i++) {
+    rows += parts[i]!.part.rows;
+    count += 1;
+    const last =
+      i + 1 === parts.length || parts[i + 1]!.version !== parts[i]!.version;
+    if (!last) continue;
+    if (end > 0 && (rows > maxRows || count > maxParts)) return end;
+    end = parts[i]!.version;
+  }
+  return head;
+};
 import { filterSql, first, listNewest, nowIso } from "./shared.js";
 
 const findHit = async (
@@ -321,11 +348,12 @@ export const createDatasetRepository = (
     };
   };
 
-  const partsBetween = async (
+  /** Parts after `after` up to `upTo`, in fold order, each with its version. */
+  const versionedParts = async (
     datasetId: string,
     after: number,
     upTo: number,
-  ): Promise<DatasetPart[]> =>
+  ): Promise<Array<{ version: number; part: DatasetPart }>> =>
     (
       await db.query(
         `SELECT * FROM grad_dataset_parts
@@ -333,7 +361,14 @@ export const createDatasetRepository = (
          ORDER BY version, settled_at, batch, id`,
         [datasetId, after, upTo],
       )
-    ).map(toPart);
+    ).map((r) => ({ version: Number(r.version), part: toPart(r) }));
+
+  const partsBetween = async (
+    datasetId: string,
+    after: number,
+    upTo: number,
+  ): Promise<DatasetPart[]> =>
+    (await versionedParts(datasetId, after, upTo)).map((p) => p.part);
 
   const pendingCount = async (
     datasetId: string,
@@ -564,7 +599,7 @@ export const createDatasetRepository = (
           ),
         )?.v ?? 0,
       ),
-    foldInput: async (datasetId) => {
+    foldInput: async (datasetId, limits) => {
       const dataset = first(
         await db.query("SELECT * FROM grad_datasets WHERE id = $1", [
           datasetId,
@@ -586,12 +621,12 @@ export const createDatasetRepository = (
       if (head === 0 || ready >= head) return null;
       const readyState =
         ready > 0 ? await versionState(datasetId, ready) : null;
-      let parts = await partsBetween(datasetId, ready, head);
+      let parts = await versionedParts(datasetId, ready, head);
       let base = readyState?.base ?? null;
       let delta = readyState?.delta ?? null;
       let readyVersion = ready;
       // A full resync since: the fold starts over from its resetting part.
-      const reset = parts.map((p) => p.resets).lastIndexOf(true);
+      const reset = parts.map((p) => p.part.resets).lastIndexOf(true);
       if (reset >= 0) {
         parts = parts.slice(reset);
         base = null;
@@ -600,20 +635,25 @@ export const createDatasetRepository = (
       }
       if (ready === 0 && reset < 0) {
         // Never folded: every part from the last reset of the whole history.
-        const all = await partsBetween(datasetId, 0, head);
-        const from = all.map((p) => p.resets).lastIndexOf(true);
+        const all = await versionedParts(datasetId, 0, head);
+        const from = all.map((p) => p.part.resets).lastIndexOf(true);
         parts = all.slice(Math.max(0, from));
       }
-      if (parts.some((p) => p.format !== "parquet")) return null;
+      if (parts.some((p) => p.part.format !== "parquet")) return null;
+      // A backlog folds in chunks of whole versions within the limits (at least
+      // one version): each chunk commits a ready version, and its completion
+      // queues the next. One fold never takes an unbounded input.
+      const version = chunkEnd(parts, head, limits);
 
       return {
         dataset_id: datasetId,
         workspace_id: String(dataset.workspace_id),
-        version: head,
+        version,
         ready_version: readyVersion,
+        head,
         base,
         delta,
-        parts,
+        parts: parts.filter((p) => p.version <= version).map((p) => p.part),
       };
     },
     commitFold: ({

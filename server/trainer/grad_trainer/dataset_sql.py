@@ -122,6 +122,10 @@ def _default_memory() -> str:
 
 #: Bytes a bucket's buffer holds before ``partition_by_bucket`` writes it (bounds its memory).
 _PARTITION_FLUSH_BYTES = 2 << 20
+#: Row groups a bucket file takes before the partition starts that bucket's next file. An open
+#: writer keeps every row group's metadata until it closes: without a cap that grew with the
+#: input (about 20 MB per million rows; a 94M-row fold passed 2 GiB).
+_PARTITION_FILE_GROUPS = 128
 #: A partition batch's decoded bytes (from the input's row-group sizes): 16k narrow rows, or
 #: 256 rows of 32 KB. A worker holds a few copies of one (decode, cast, sort).
 _PARTITION_BATCH_BYTES = 8 << 20
@@ -201,19 +205,21 @@ def partition_by_bucket(
             found = list(pool.map(run, groups))
     merged: dict[int, list[str]] = {}
     for files in found:
-        for bucket, path in files.items():
-            merged.setdefault(bucket, []).append(path)
+        for bucket, paths in files.items():
+            merged.setdefault(bucket, []).extend(paths)
     return dict(sorted(merged.items()))
 
 
 def _partition_group(
     inputs: list[tuple[int, str, int]], bits: int, out: Path, ranked: bool, consume: bool, should_stop: Callable[[], bool]
-) -> dict[int, str]:
-    """One worker of partition_by_bucket: (rank, path, bytes per row) inputs into one file per
-    bucket in ``out``."""
+) -> dict[int, list[str]]:
+    """One worker of partition_by_bucket: (rank, path, bytes per row) inputs into files per
+    bucket in ``out``, a new one every ``_PARTITION_FILE_GROUPS`` row groups."""
     out.mkdir(parents=True, exist_ok=True)
     shift = 64 - bits
     writers: dict[int, pq.ParquetWriter] = {}
+    groups: dict[int, int] = {}
+    files: dict[int, list[str]] = {}
     buffers: dict[int, list[pa.Table]] = {}
     sizes: dict[int, int] = {}
 
@@ -223,8 +229,16 @@ def _partition_group(
         table = pa.concat_tables(buffers.pop(bucket))
         sizes[bucket] = 0
         if bucket not in writers:
-            writers[bucket] = pq.ParquetWriter(out / f"bucket-{bucket}.parquet", table.schema, compression="zstd", compression_level=1)
+            path = out / f"bucket-{bucket}-{len(files.get(bucket, []))}.parquet"
+            # Scratch files read whole by the merge: no statistics (a payload column's min/max
+            # alone was KBs per row group, held in memory until the writer closes).
+            writers[bucket] = pq.ParquetWriter(path, table.schema, compression="zstd", compression_level=1, write_statistics=False)
+            files.setdefault(bucket, []).append(str(path))
+            groups[bucket] = 0
         writers[bucket].write_table(table)
+        groups[bucket] += 1
+        if groups[bucket] >= _PARTITION_FILE_GROUPS:
+            writers.pop(bucket).close()
 
     def add(table: pa.Table) -> None:
         if table.num_rows == 0:
@@ -269,7 +283,7 @@ def _partition_group(
     finally:
         for w in writers.values():
             w.close()
-    return {b: str(out / f"bucket-{b}.parquet") for b in sorted(writers)}
+    return {b: files[b] for b in sorted(files)}
 
 
 def connect(*, memory_limit: str | None = None, temp_dir: str | None = None, threads: int | None = None) -> duckdb.DuckDBPyConnection:

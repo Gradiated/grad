@@ -1484,6 +1484,7 @@ class TrainerWorker:
             if op == "fold":
                 plan = f"/v1/trainer-jobs/{urllib.parse.quote(state.job_id)}/dataset?attempt={state.attempt}"
                 extra["resign"] = lambda: self.client.get_json(plan)
+                extra["progress"] = _fold_progress(spec)
             result = run(spec, job_dir / op, download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set, **extra)
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
@@ -1720,6 +1721,24 @@ def _gpu_from_env(raw: str | None) -> dict[str, Any] | None | bool:
     if not isinstance(value, dict) or not {"name", "memory_gb"} <= value.keys():
         raise ValueError('GRAD_WORKER_GPU must be "none" or JSON {"name": ..., "memory_gb": ...}.')
     return {"name": str(value["name"]), "memory_gb": float(value["memory_gb"])}
+
+
+def _fold_progress(spec: dict[str, Any], every_s: float = 30.0) -> Callable[[dict[str, Any]], None]:
+    """Logs a fold's steps: each download and partition, and its buckets at most every
+    ``every_s`` (and the last), so an hours-long fold shows it is moving."""
+    last = [0.0]
+    dataset_id = spec.get("dataset_id")
+
+    def report(event: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if event.get("step") == "bucket" and event.get("done") != event.get("total") and now - last[0] < every_s:
+            return
+        last[0] = now
+        step = event.get("step")
+        where = f" {event['done']}/{event['total']} buckets" if step == "bucket" else ""
+        _log(f"fold of {dataset_id} version {spec.get('version')}: {step}{where}", dataset_id=dataset_id, version=spec.get("version"), **event)
+
+    return report
 
 
 def main() -> None:
