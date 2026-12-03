@@ -676,6 +676,28 @@ class MetricPoint(APIObject):
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
+class RunExample(APIObject):
+    """A held-out example with the trained model's prediction (router and decision runs).
+
+    ``router``: each candidate's ``scores`` (labels) and predicted ``probabilities``, the ``pick``,
+    the ``oracle`` and whether the pick kept quality or was cheaper. ``decision``: per question
+    ``answers[name]`` with ``gold``, ``predicted``, ``probabilities``, ``confidence``, ``correct``.
+    Long messages are shortened (``truncated``)."""
+
+    id: str = ""
+    record_id: str | None = None
+    session_id: str | None = None
+    fold: str = "report"
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    truncated: bool = False
+    router: AttrDict | None = None
+    decision: AttrDict | None = None
+
+    _repr_fields = ("id", "record_id", "fold")
+    _converters: ClassVar[dict[str, Callable[[Any, Any], Any]]] = {"router": _attrdict, "decision": _attrdict}
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
 class RunInterruption(APIObject):
     """A run's latest attempt that ended without a result (``run.last_interruption``)."""
 
@@ -911,6 +933,11 @@ class Run(APIObject):
         """Resume from the latest checkpoint, optionally raising the cap."""
         self._update_from(self._need_client().runs.resume(self.id, max_cost_usd=max_cost_usd))
         return self
+
+    def examples(self, *, filter: str | None = None, q: str | None = None, question: str | None = None, cls: str | None = None) -> list[RunExample]:
+        """Held-out examples with predictions (router and decision runs; see ``client.runs.examples``)."""
+        examples: list[RunExample] = self._need_client().runs.examples(self.id, filter=filter, q=q, question=question, cls=cls)
+        return examples
 
     def checkpoints(self) -> list[Checkpoint]:
         """Unexpired checkpoints, oldest step first."""

@@ -73,6 +73,8 @@ class RunOutput:
     manifest: dict[str, Any]
     eval_report: dict[str, Any]
     tokens_processed: int
+    #: Held-out examples with predictions (router, decision), already bounded (run_examples.py).
+    examples: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

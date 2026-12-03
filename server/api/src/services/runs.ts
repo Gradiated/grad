@@ -28,6 +28,10 @@ import {
 } from "../contracts.js";
 import type { z } from "@hono/zod-openapi";
 import type {
+  RunExamplesPage,
+  RunExamplesQuery,
+} from "../contracts/run-examples.js";
+import type {
   CompleteJobRequestSchema,
   RegisterCheckpointRequestSchema,
   ReportEventRequestSchema,
@@ -93,6 +97,7 @@ import {
   toRunEvent,
 } from "./run-events.js";
 import { holdBlob, toPublicArtifact } from "./artifacts.js";
+import { filterExamples, sanitizeRunReport } from "./run-examples.js";
 import { toPublicCheckpoint, type CheckpointService } from "./checkpoints.js";
 import { createRunPlanner } from "./run-plan.js";
 import type { IntegrationService } from "./integrations.js";
@@ -286,6 +291,11 @@ export interface RunLifecycle {
     id: string,
     query: EventsQuery,
   ): Promise<RunEventsPage>;
+  examples(
+    workspaceId: string,
+    id: string,
+    query: RunExamplesQuery,
+  ): Promise<RunExamplesPage>;
   /**
    * How a run's event stream ends once the event hub reports it settled:
    * `done` is false when it was resumed meanwhile (keep following); `event`
@@ -976,6 +986,36 @@ export const createRunLifecycle = (
       return { done: event !== null, event };
     },
 
+    examples: async (workspaceId, id, query) => {
+      const run = await loadRun(workspaceId, id);
+      const stored = await store.runs.getExamples(run.id);
+      if (!stored) {
+        return {
+          run_id: run.id,
+          available: false,
+          total: 0,
+          data: [],
+          next_cursor: null,
+        };
+      }
+      const fallback =
+        typeof run.eval_report?.fallback_model === "string"
+          ? run.eval_report.fallback_model
+          : null;
+      const matching = filterExamples(stored, query, fallback);
+      const start = decodeIntCursor(query.cursor);
+      const data = matching.slice(start, start + query.limit);
+      const end = start + data.length;
+
+      return {
+        run_id: run.id,
+        available: true,
+        total: matching.length,
+        data,
+        next_cursor: end < matching.length ? encodeCursor([end]) : null,
+      };
+    },
+
     metrics: async (workspaceId, id, query) => {
       const run = await loadRun(workspaceId, id);
       const afterSeq = decodeIntCursor(query.cursor);
@@ -1337,6 +1377,20 @@ export const createRunLifecycle = (
         throw leaseLost(id);
       }
       assertCompletion(run, body.status);
+      // Optional report data is checked piece by piece and dropped with a
+      // warning when it doesn't fit: it never fails a run that trained.
+      const sanitized = sanitizeRunReport(
+        body.eval_report,
+        body.status === "completed" ? body.examples : undefined,
+      );
+      const evalReport = sanitized.report;
+      const examples = sanitized.examples;
+      if (sanitized.warnings.length) {
+        log("warn", "run report data dropped", {
+          run_id: run.id,
+          warnings: sanitized.warnings,
+        });
+      }
       observePhaseEnd(run, null);
 
       const wantsArtifact =
@@ -1445,7 +1499,7 @@ export const createRunLifecycle = (
                   dataset_version: run.dataset_version,
                   resolved_config: run.resolved_config,
                 },
-                evalReport: body.eval_report ?? null,
+                evalReport: evalReport ?? null,
               })
             : null;
 
@@ -1456,13 +1510,14 @@ export const createRunLifecycle = (
               finished_at: now,
               error: closingError(),
               ...(artifact ? { artifact_id: artifact.id } : {}),
-              ...(body.eval_report !== undefined
-                ? { eval_report: body.eval_report }
-                : {}),
+              ...(evalReport !== undefined ? { eval_report: evalReport } : {}),
             };
 
         const updated = await closeAttempt(current, tokens, patch);
-        const warnings = body.eval_report?.warnings ?? [];
+        if (examples.length > 0 && !cancelled) {
+          await store.runs.putExamples(run.id, examples);
+        }
+        const warnings = evalReport?.warnings ?? [];
         for (const [i, message] of warnings.entries()) {
           await appendNote(store.jobs, {
             jobId: run.id,

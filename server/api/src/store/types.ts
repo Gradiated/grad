@@ -29,6 +29,7 @@ import type {
   Modality,
   RecipeKind,
   ResolvedRunConfig,
+  RunExample,
   RunStatus,
   SourceProviderKind,
   StoredIntegrationProvider,
@@ -834,6 +835,10 @@ export interface RunRepository {
   ): Promise<RunRecord | null>;
   /** Appends a checkpoint eval result once per eval_id (a replay is a no-op). */
   appendCheckpointEval(id: string, result: CheckpointEvalResult): Promise<void>;
+  /** Stores a finished run's held-out examples (replacing any stored before). */
+  putExamples(id: string, examples: RunExample[]): Promise<void>;
+  /** The run's held-out examples; null when it stored none. */
+  getExamples(id: string): Promise<RunExample[] | null>;
 }
 
 // --- Artifacts: checkpoints and releases --------------------------------------
