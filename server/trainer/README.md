@@ -164,7 +164,28 @@ holds the same numbers for `estimated_duration_s`.
 | Gemma 4 26B-A4B | 55.4 GiB | 68 | 4,600 | 21 s |
 | Gemma 4 31B | 73.5 GiB | not trainable in v0 | 1,350 | 145 s |
 
-**Router (frozen Qwen3.5-2B, first 12 layers).** Measurements for this configuration follow.
+**Router (frozen Qwen3.5-2B, first 12 layers, MLP head, fla-core 0.6.0, bf16).** The recipe encodes
+prompts once, forward only, in length-sorted batches of at most 65,536 padded tokens / 64 rows,
+then trains the head on the cached states. Measured 2026-12-03 on one H100 80 GB with
+`expandable_segments:True`, after warm-up (fla autotunes per batch size and compiles long widths
+on first use); GB as torch reports them:
+
+| Read | 1k-token prompts | 8k-token prompts | Peak reserved | Batch-1 forward (1k / 8k) |
+| --- | --- | --- | --- | --- |
+| Layer 12 (the router) | 182,600 tokens/s | 178,700 tokens/s | 7.7 GB | 16 ms / 44 ms |
+| Layer 12 without fla-core | 115,900 tokens/s | | 11.3 GB | 35 ms / |
+| All 24 layers | 91,800 tokens/s | 89,800 tokens/s | 9.1 GB | 32 ms / 88 ms |
+
+End to end through `RouterRunner` (two candidates; synthetic prompts of p50 ~1,570 and p95
+~5,600-6,000 tokens, 1-2% left-truncated at 8,192):
+
+| Prompt groups | Wall | Metered training tokens | Head fit | Peak GPU reserved | Peak host RSS |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 83 s | 1.8M | 1.0 s | 8.3 GB | 3.6 GB |
+| 25,000 | 494 s | 44.8M | 17.4 s (100 epochs x 2 learning rates) | 8.3 GB | 4.9 GB |
+
+The rest of the wall time is model load, tokenization (CPU) and encoding, including the held-out
+folds.
 
 The Qwen3.5+ and Gemma 4 rows (p4): peak from in-process probes at batch 128; tokens/s and
 load to first step from runs through the stack (grad-server, Postgres, S3, one worker; batch 32,
