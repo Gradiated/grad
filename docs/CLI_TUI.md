@@ -119,6 +119,20 @@ more: grad runs get trn_7c2e4a91b03d5f6e8a1c2b3d --ops 12
 
 When a trainer name matches multiple sessions, `get` and `view` show the newest; `stop` requires a name to match a single open trainer (or pass its `trn_...` ID, or `--latest`). Results over 256 KiB are stored behind `result_url` and fetched via an SDK.
 
+## Deploying on Gradiated Cloud
+
+`grad deploy REF` publishes an artifact as a version of a model served on Gradiated Cloud, waits until serving has loaded and tested it, makes it the production version, and prints how to call it (curl and Python). It uses the routes the console's Deploy uses: `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions` (`{"artifact": "NAME@VERSION", "name": VERSION}`; publishing the same artifact again returns its version and tests it again) and `PUT /api/v1/workspaces/{workspace}/tasks/{model}/production` (`{"version_id": ...}`), in the workspace `GET /api/v1/credentials/current` names.
+
+- `REF`: an artifact (`NAME@VERSION` or `NAME@latest`), a run (id or name: its released artifact), or an artifact name (its latest version).
+- `--model NAME`: the model to publish under (default: the artifact's name). It is served as `<org>/<model>` (its production version) and `<org>/<model>/<version>` (one version).
+- `--version NAME`: the version's name (default: the artifact's version).
+- `--no-promote`: publish and test without sending production traffic to it.
+- `--no-wait`: publish (and promote) once; a version serving couldn't test yet reports `status: pending` and exits `0`. Waiting (the default) publishes again while the check is `pending` and promotes again while serving answers `503`, up to `--timeout` seconds (default 900), then exits `1` (`deploy_timeout`).
+- A version the serving runtime rejects exits `5` (`deploy_rejected`). On a self-hosted server it exits `6` (`deploy_unavailable`): grad trains models there but doesn't serve them; download the artifact and serve it with the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
+- `--json` returns `{model, pinned_model, version, created, status, artifact, call: {model, curl, python}}`; `status` is `production`, `available` (tested, not promoted) or `pending`.
+
+A decision model is called through SystemOne (`POST /v1/systemone`) with its trained questions, which the printed request carries; a router through `client.router(...)`; other formats through `/v1/chat/completions`.
+
 ## Opening pages in the web UI
 
 `grad ui` opens the runs page. `grad <resource> view REF` opens one resource's page, resolving `REF` exactly as that group's `get` does (a name several runs share opens the newest and says so; a missing one exits `4` with the same error):
