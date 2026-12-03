@@ -427,6 +427,28 @@ class RouterTrainingTests(TorchCase):
         flat = [lengths[i] for b in batches for i in b]
         self.assertEqual(flat, sorted(flat))
 
+    def test_masked_bce_ignores_unscored_pairs(self) -> None:
+        """Independent per-candidate BCE averaged over scored pairs: an unscored pair adds no loss and no gradient."""
+        import torch
+        import torch.nn.functional as F
+
+        from grad_trainer.recipes.router import masked_bce
+
+        logits = torch.tensor([[2.0, -1.0, 0.5], [0.3, 1.5, -2.0]], requires_grad=True)
+        target = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+        mask = torch.tensor([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+        loss = masked_bce(logits, target, mask)
+        loss.backward()
+        assert logits.grad is not None
+        self.assertTrue(torch.equal(logits.grad[mask == 0], torch.zeros(2)))
+        self.assertTrue(bool((logits.grad[mask == 1] != 0).all()))
+        scored = F.binary_cross_entropy_with_logits(logits[mask == 1], target[mask == 1])
+        self.assertAlmostEqual(float(loss), float(scored), places=6)
+        # Whatever an unscored pair's target says, the loss is the same: it is never a failure.
+        flipped = target.clone()
+        flipped[mask == 0] = 1 - flipped[mask == 0]
+        self.assertAlmostEqual(float(masked_bce(logits.detach(), flipped, mask)), float(loss), places=6)
+
     def test_mlp_head_keeps_its_best_epoch(self) -> None:
         """Early stopping on the selection fold: the kept weights are the best epoch's, never a later one."""
         import torch

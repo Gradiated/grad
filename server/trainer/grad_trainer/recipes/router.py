@@ -137,9 +137,11 @@ def encode_batches(lengths: Sequence[int]) -> list[list[int]]:
 
 
 def masked_bce(logits: torch.Tensor, target: torch.Tensor, observed: torch.Tensor) -> torch.Tensor:
-    """Mean over prompts of each prompt's mean BCE over its observed candidates (the eval loss)."""
+    """Masked multi-label BCE: an independent sigmoid per candidate (``[batch, C]``), averaged over
+    the scored (prompt, candidate) pairs only, so a missing score is never a failure and gets no
+    gradient. The head's training, its early stopping and the eval losses all use it."""
     per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
-    return (per.sum(1) / observed.sum(1).clamp(min=1)).mean()
+    return per.sum() / observed.sum().clamp(min=1)
 
 
 class RouterHead:
@@ -750,7 +752,9 @@ def fit_candidate_temperatures(
     *,
     min_samples: int = MIN_CANDIDATE_CALIBRATION_SAMPLES,
 ) -> tuple[float, dict[str, float]]:
-    """Fit global and per-candidate temperatures (falling back to global when sparse or constant)."""
+    """Fit global and per-candidate temperatures (falling back to global when sparse or constant).
+
+    The objective is ``masked_bce``'s: BCE over the scored (prompt, candidate) pairs only."""
     all_zs: list[float] = []
     all_ys: list[float] = []
     per_cand: dict[str, tuple[list[float], list[float]]] = {m: ([], []) for m in candidates}
@@ -983,14 +987,6 @@ class RouterTask(PooledLMTask):
             return torch.stack([it["state"] for it in items]).to(self.device)
         return self.pooled([it["ids"] for it in items])
 
-    def _batch_loss(self, items: list[dict[str, Any]], n: int, *, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.heads(self._features(items, grad=grad))
-        target = torch.stack([it["target"] for it in items]).to(self.device)
-        observed = torch.stack([it["observed"] for it in items]).to(self.device).float()
-        per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
-        per_group = per.sum(1) / observed.sum(1).clamp(min=1)
-        return per_group.sum() / n, logits
-
     def _logits(self, items: list[dict[str, Any]]) -> list[list[float]]:
         out: list[list[float]] = []
         with torch.no_grad():
@@ -1000,12 +996,13 @@ class RouterTask(PooledLMTask):
         return out
 
     def _fold_loss(self, items: list[dict[str, Any]]) -> float:
-        with torch.no_grad():
-            total = 0.0
-            for start in range(0, len(items), 1024):
-                loss, _ = self._batch_loss(items[start : start + 1024], len(items), grad=False)
-                total += float(loss)
-        return total
+        """``masked_bce`` over the fold (the selection and held-out eval losses)."""
+        if not items:
+            return 0.0
+        target = torch.stack([it["target"] for it in items]).to(self.device).float()
+        observed = torch.stack([it["observed"] for it in items]).to(self.device).float()
+        logits = torch.tensor(self._logits(items), device=self.device)
+        return float(masked_bce(logits, target, observed))
 
     def evaluate(self) -> EvalResult | None:
         if not self.select_fold:
