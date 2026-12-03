@@ -34,6 +34,25 @@ export const DecisionHeadReportSchema = z
     temperature: z.number(),
     brier: z.number().optional().openapi(recipes("noul heads")),
     mae: z.number().optional().openapi(recipes("score heads")),
+    qwk: score.optional().openapi({
+      description:
+        "Quadratic weighted kappa of the rounded expected score. Written by: score heads.",
+    }),
+    auroc: score.optional().openapi(recipes("noul heads")),
+    nll: z.number().optional().openapi({
+      description: "Negative log-likelihood at the fitted temperature.",
+    }),
+    init: z.enum(["residual", "cold"]).nullable().optional().openapi({
+      description:
+        "The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold.",
+    }),
+    zero_shot: z
+      .looseObject({})
+      .optional()
+      .openapi({
+        description:
+          "The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).",
+      }),
     macro_f1: score.optional(),
     per_option: z
       .record(

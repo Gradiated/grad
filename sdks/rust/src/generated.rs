@@ -671,6 +671,21 @@ pub struct DecisionHeadReport {
     /// Written by: score heads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mae: Option<f64>,
+    /// Quadratic weighted kappa of the rounded expected score. Written by: score heads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qwk: Option<f64>,
+    /// Written by: noul heads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auroc: Option<f64>,
+    /// Negative log-likelihood at the fitted temperature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nll: Option<f64>,
+    /// The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init: Option<DecisionHeadReportInit>,
+    /// The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zero_shot: Option<BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macro_f1: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -688,6 +703,14 @@ pub struct DecisionHeadReport {
 pub struct DecisionHeadReportConfusionMatrix {
     pub labels: Vec<String>,
     pub matrix: Vec<Vec<i64>>,
+}
+
+string_enum! {
+    /// Allowed values of `DecisionHeadReportInit`.
+    DecisionHeadReportInit {
+        Residual => "residual",
+        Cold => "cold",
+    }
 }
 
 /// Generated from the OpenAPI schema `DecisionHeadReportPerOptionValue`.
@@ -2083,7 +2106,7 @@ pub struct RecipeSpec {
     /// EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_prefix: Option<String>,
-    /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).
+    /// EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_seq_len: Option<i64>,
     /// RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.

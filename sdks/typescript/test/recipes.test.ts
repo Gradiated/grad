@@ -66,6 +66,7 @@ describe("recipes", () => {
     expect(await spec(recipes.router({ models: ["a", "b"], maxQualityDrop: 0.02 }))).toEqual({ kind: "router", models: ["a", "b"], maxQualityDrop: 0.02 });
     expect(await spec(recipes.router())).toEqual({ kind: "router" });
     expect(await spec(recipes.decisionModel({ adapter: adapters.frozenHead() }))).toEqual({ kind: "decision", adapter: { kind: "frozen_head" } });
+    expect(await spec(recipes.decisionModel({ maxSeqLen: 4096 }))).toEqual({ kind: "decision", maxSeqLen: 4096 });
     expect(await spec(recipes.embedding({ temp: 0.05 }))).toEqual({ kind: "embedding", temp: 0.05 });
     expect(await spec(recipes.embedding({ loss: losses.infoNCE({ temp: 0.1 }) }))).toEqual({ kind: "embedding", temp: 0.1 });
     expect(await spec(recipes.embedding())).toEqual({ kind: "embedding" });

@@ -237,7 +237,12 @@ describe("planRun", () => {
       })),
     );
     expect(decision.resolved_config.model).toBe("gradiated/linden-1");
-    expect(decision.min_gpu_memory_gb).toBe(16);
+    expect(decision.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    expect(decision.resolved_config.template_revision).toBe("gemma4@1");
+    expect(decision.resolved_config.recipe_params).toEqual({
+      max_seq_len: 8192,
+    });
+    expect(decision.min_gpu_memory_gb).toBe(72);
 
     const embedding = plan(
       { kind: "embedding" },
@@ -304,6 +309,49 @@ describe("planRun", () => {
       () => plan({ kind: "sft", model: "sql-helper@latest" }, records),
       "unknown_model",
       /not found in this workspace/,
+    );
+  });
+
+  it("trains decision models on frozen linden-1 only: one step over every question prompt", () => {
+    const decisions = Array.from({ length: 40 }, (_, i) => ({
+      session_id: `s${i}`,
+      state: { ticket: `ticket ${i} `.repeat(10) },
+      questions: {
+        route: { type: "choice", criteria: { refund: "Money", other: null } },
+        urgent: { type: "noul", instructions: "Now?" },
+      },
+      expected_output: i % 4 ? { route: "refund", urgent: true } : { route: "other" },
+    }));
+    for (const model of ["qwen/qwen3-8b", "qwen/qwen3-0.6b"]) {
+      expectCode(
+        () => plan({ kind: "decision", model }, decisions),
+        "recipe_not_supported_for_model",
+        /frozen gradiated\/linden-1.*no other base model.*Omit recipe.model/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", adapter: { kind: "lora", rank: 8, alpha: 8 } },
+          decisions,
+        ),
+      "adapter_not_supported",
+      /adapter 'lora' is not supported/,
+    );
+    const planned = plan({ kind: "decision", epochs: 3 }, decisions);
+    expect(planned.estimated_steps).toBe(1);
+    expect(planned.warnings.join(" ")).not.toMatch(/optimizer steps/);
+    // 30 answered train records ask both questions, 10 only the route: one prompt each.
+    const train = planned.resolved_config.split.train_records;
+    expect(planned.estimated_tokens).toBeGreaterThan(train * 2 * 64);
+    // The state is read twice in short requests, and each prompt is metered once.
+    const longer = plan({ kind: "decision", max_seq_len: 4096 }, decisions);
+    expect(longer.estimated_tokens).toBe(planned.estimated_tokens);
+    expect(longer.resolved_config.recipe_params).toEqual({ max_seq_len: 4096 });
+    const short = plan({ kind: "decision", max_seq_len: 64 }, decisions);
+    expect(short.estimated_tokens).toBe(0);
+    expect(short.warnings.join(" ")).toMatch(
+      /training records have a question prompt over 64 tokens and will be skipped/,
     );
   });
 
@@ -415,7 +463,7 @@ describe("planRun", () => {
       "invalid_decision_schema",
       /defined differently across records/,
     );
-    expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(16);
+    expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(72);
     expectCode(() => plan({ kind: "sft" }, []), "empty_dataset");
     const partial = plan({ kind: "sft" }, [...records, { query: "x" }]);
     expect(partial.usable_records).toBe(40);
