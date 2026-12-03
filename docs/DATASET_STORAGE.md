@@ -25,11 +25,11 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 - **Freshness.** A small dataset's version is readable seconds after the commit. A large or
   constantly syncing one takes up to a few minutes, because its folds are throttled. A version
   is `pending` until folded, then `ready`. Reads, runs and evals use ready versions.
-- **Buckets.** A dataset has 1 bucket until its first major fold past about 4M rows splits it
+- **Buckets.** A dataset has 1 bucket until a major fold past about 4M rows splits it
   into **64** (the top 6 bits of `id_hash`). It stays at 64 afterwards. The top-bits scheme
   keeps a later raise possible.
 - JSONL exists only at the edges: push, import and download. Downloads default to JSONL and
-  take `format="parquet"` (PR 5).
+  take `format="parquet"`.
 
 ## Records and the merge rule
 
@@ -140,8 +140,11 @@ mode, and writes:
 - **Major fold**: base ⊕ delta ⊕ parts → new base. Only touched buckets are rewritten; the
   others keep their files. It triggers when the delta's rows exceed
   `min(GRAD_DATASET_MAJOR_FOLD_RATIO × base rows, GRAD_DATASET_MAJOR_FOLD_ROWS)` (defaults 0.1
-  and 20M rows). For a dataset without a base, it triggers past 4M rows, which splits the
-  dataset into 64 buckets.
+  and 20M rows). A dataset without a base gets a one-bucket base once its delta passes
+  `GRAD_DATASET_BASE_MIN_ROWS` (100k), so later folds rewrite the delta, not the whole dataset.
+  A major fold whose result passes 4M rows splits the dataset into 64 buckets.
+- Measured before the base floor (scale smoke, 350k rows): every fold rewrote the whole delta,
+  so a 2,905-row late-score push into it took about 13 s and wrote 144 MB.
 - The absolute cap keeps every minor fold bounded: at 1B rows the delta never grows past 20M
   rows. A sustained 1M events/hour into a 1B-row dataset therefore triggers a major fold about
   every 20 hours (measured in the scale report).
@@ -149,14 +152,51 @@ mode, and writes:
 **Scheduling.** A commit queues a fold unless one is queued or running for the dataset (a
 unique index keeps it to one across replicas). A fold that fails backs off before the next: 1
 minute, doubling, at most an hour. Its worker hands an attempt back when storage refuses a read
-plan's presigned URL (403), so the next attempt gets fresh URLs. A
-dataset with a base folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit
-within the interval of its last fold leaves the fold to maintenance, so a constantly syncing
+plan's presigned URL (403), so the next attempt gets fresh URLs. A split dataset (a base of 4M
+rows or more) folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit within
+the interval of its last fold leaves the fold to maintenance, so a constantly syncing large
 dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed. `datasets.push`
 releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
 (30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
-small batches, and a large batch returns its version as pending.
+small batches, and a large batch returns its version as pending. A push whose fold is deferred
+(throttled or backing off) returns at once, and a GET never queues a fold.
+
+**Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
+major fold takes the base one input bucket at a time: download it, write the new bucket files,
+upload each as it's written, and delete both. A worker's disk holds the delta plus one bucket's
+input and output, never the whole base.
+
+**Freshness limit.** One fold runs per dataset at a time, so versions committed during a major
+fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
+buckets of about 15.6M rows. At the measured ~30k rows/s per worker (a 2M-row major fold in
+66 s), that is about 9 minutes per bucket and 9–10 hours for all 64 (inferred), every ~20 hours
+at 1M events/hour. Reads stay available throughout, at the last ready version. A fold this
+long outlives the credentials that signed its base URLs (EKS Pod Identity: a few hours). On a
+403, the worker asks `GET /v1/trainer-jobs/{id}/dataset` (lease-checked) to sign them again and
+retries only that bucket. Fanning a major
+fold out by bucket across workers (future work) would cut this to about one bucket's time.
+
+**Bounded memory.** DuckDB 1.5 spills joins, plain aggregates and narrow sorts, but not an
+aggregate whose state holds payloads (`arg_max` of the content struct) or a sort or window of
+payload-wide rows: measured, a minor fold needed about 15 KB of RAM per delta row, and a 2 GB / 4
+thread sort of 1M trace rows passed and of 2M failed. So the worker's SQL never holds payloads
+in an aggregate, a sort or a join's build side:
+
+- the delta merge groups only a pointer to each id's latest content row plus its scores and
+  expected output, then joins the content back with that narrow table as the build side (a
+  version's read plan skips this: its delta is merged already);
+- base rows join only narrow delta facts, and (in a major fold) delta rows only the narrow base facts of their ids;
+- an ordered write or read sorts at most `GRAD_DUCKDB_SORT_CHUNK_ROWS` (250k) rows at a time: a
+  narrow window over the sort keys picks chunk edges, one streaming pass writes chunk files,
+  and each chunk is sorted on its own.
+
+Measured on this design (trace-shaped rows, `GRAD_DUCKDB_MEMORY_LIMIT=1GB`, 16 threads): a
+minor or major fold of 2M rows (1M ids) peaks at about 2.4 GB RSS, the same as at 1M. Before
+these changes, a 600k-row fold failed at 1 GB. The per-id aggregate of the delta merge runs
+over hash sub-ranges of at most `GRAD_DUCKDB_SORT_CHUNK_ROWS` rows, because its ordered score lists
+don't spill. By default DuckDB gets 40% of the container's memory (cgroup), at most 4 GB, and its
+CPU quota.
 
 **Provisional reads.** A minor fold never reads the base, so it can't merge a re-sent record's
 delta row with that record's base scores. Readers therefore read a delta record exactly as the
@@ -212,8 +252,28 @@ a worker that gets a 403 hands the attempt back, and the next claim fetches a fr
 These are dataset jobs too (same kind, ops `filter` and `export`), so the API never scans a
 version.
 
-- **`POST /v1/datasets/{name}/filter`** validates the filter, creates the view dataset (version
-  0, `metadata.view`) and queues a `filter` job. The job runs DuckDB over the source version's
+**Reading in place.** A filter or export job reads the version's Parquet over its presigned
+URLs with DuckDB httpfs (installed in the worker image) instead of downloading it, so it fetches
+only the columns and row groups a query needs. A filter with `created_after`/`created_before`
+also gets a plan without the base files outside its range. If httpfs can't load, a file can't
+be opened, or a read fails partway (an expired URL), the job downloads the files and starts
+over. Measured on a 1M-row, 430 MB base:
+
+| Filter | In place | Downloaded |
+|---|---|---|
+| `created_after` (5% of rows, the latest) | 31 MB | 430 MB |
+| `correctness >= 0.97` (0.2% of rows) | 431 MB | 430 MB |
+
+A score or metadata filter still reads about the whole version. Its matches fall in every row
+group (64k rows), the map columns have no statistics to skip on, and DuckDB reads a row group's
+payload whole. Only a match rate under about one per row group would let it skip.
+
+- **`POST /v1/datasets/{name}/filter`** validates the filter, then in one transaction creates
+  the view dataset (`metadata.view`) with a pending, empty version 1 and queues a `filter` job.
+  Clients therefore wait for `ready_version >= version` as for any write. The job's matches
+  become version 2, even when there are none, and fold. A view never folds before its job
+  completes. A view whose job failed answers GET and reads with 409 `dataset_filter_failed`,
+  and the same filter again re-queues it. The job runs DuckDB over the source version's
   plan: filters on merged columns, then an optional deterministic `sample: {size, seed}` (the
   lowest `md5(seed:id)` of the matches). It writes the matches as the view's ingest parts, which
   fold like any version. The route waits, bounded by the push wait, for the view to be readable,
@@ -242,10 +302,16 @@ version.
 | --- | --- | --- |
 | `GRAD_DATASET_PUSH_WAIT_SECONDS` | `30` | How long a push (or a new filter view) waits for its fold before returning the version as pending. |
 | `GRAD_DATASET_READ_WAIT_SECONDS` | `10` | How long a default-version read of a small dataset (no base) waits for a fold already in flight. |
-| `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A dataset with a base folds at most this often. |
+| `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A split dataset (a base of 4M rows or more) folds at most this often. |
+| `GRAD_DATASET_BASE_MIN_ROWS` | `100000` | Delta rows past which a dataset without a base gets one (one bucket). |
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
-| `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | DuckDB's | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). |
+| `GRAD_IMPORT_PART_RECORDS` / `GRAD_IMPORT_PART_BYTES` | `1000000` / 128 MiB | An import's part size (per-row path). |
+| `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
+| `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part). A pool process peaks at about 12× this. |
+| `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
+| `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | 40% of the container's memory (at most 4 GB), its CPU quota | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). Measured at 800 MB and 2 threads (the Helm import pool's 2 Gi / 2 CPUs): a 2M-row fold peaks at 1.3 GB RSS, and reading a 1M-row base plus a 200k delta runs at 27.6k rows/s. |
+| `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
 
 ## Consumers
 
@@ -257,7 +323,14 @@ version.
 - **Writes back** (`dataset.score`, eval score updates, router labels, failures written into a
   dataset): ingest parts written by the API's Parquet writer and appended as a version.
 - **Imports and syncs** (`grad_trainer/parts.py`): `PartWriter` buffers compact rows and writes
-  zstd parts. A bulk fast path for large files comes in PR 6.
+  zstd parts. Each record is checked against the record schema by a compiled check
+  (`schema_check.py`, held equal to `jsonschema` by a differential test); `jsonschema` only
+  explains rejects. Grad-native score updates (`metadata.score_update`, an `id`, `scores`)
+  import as update rows.
+- **Bulk imports** (`grad_trainer/bulk_import.py`): an uploaded JSONL file (plain or gzip) of
+  at least `GRAD_IMPORT_BULK_MIN_BYTES` is read in line-aligned chunks. A pool of
+  `GRAD_IMPORT_PROCESSES` spawned processes turns each chunk into one part, running the per-row
+  path's code. Parts upload in file order, and at most `processes + 1` chunks are in flight.
 
 ## Migration
 

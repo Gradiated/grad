@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
-import { throttled } from "../src/services/dataset-jobs.js";
+import { foldPlan, throttled } from "../src/services/dataset-jobs.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
 import {
   makeTestApp,
@@ -14,7 +14,9 @@ import {
 } from "./fixtures/app.js";
 import { startFoldWorker } from "./fixtures/fold-worker.js";
 import { workerPlan } from "../src/services/dataset-plan.js";
-import { sql } from "./fixtures/postgres.js";
+import pg from "pg";
+
+import { fileSchemaName, postgresUrl, sql } from "./fixtures/postgres.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
 
 describe("dataset storage (Parquet segments)", () => {
@@ -426,6 +428,100 @@ describe("dataset storage (Parquet segments)", () => {
     ).toBe(false);
   });
 
+  it("looks up a view's latest filter job by index (migration 0029)", async () => {
+    const [index] = await sql(
+      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'grad_jobs_dataset_filter_idx'",
+    );
+    expect(String(index?.indexdef)).toContain("created_at DESC");
+    const client = new pg.Client({
+      connectionString: postgresUrl(),
+      options: `-c search_path=${await fileSchemaName()}`,
+    });
+    await client.connect();
+    try {
+      // Tiny tables favour a scan; the planner must still be able to use the index.
+      await client.query("SET enable_seqscan = off");
+      const { rows } = await client.query<{ "QUERY PLAN": string }>(
+        `EXPLAIN SELECT j.status FROM grad_jobs j
+         WHERE j.kind = 'dataset' AND j.payload->>'op' = 'filter'
+           AND j.payload->>'dataset_id' = 'ds_x'
+         ORDER BY j.created_at DESC, j.id COLLATE "C" DESC LIMIT 1`,
+      );
+      expect(rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
+        "grad_jobs_dataset_filter_idx",
+      );
+    } finally {
+      await client.end();
+    }
+  });
+
+  it("never lets views whose filter failed starve maintenance's folds", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    const worker = startFoldWorker({
+      request: t.request,
+      token: TRAINER_KEY,
+      queued: () => t.deps.store.datasetJobs.anyQueued(),
+    });
+    const src = await t.json<{ id: string }>("/v1/datasets/src/records", {
+      body: { records: sftRecords(3) },
+    });
+    await t.services.datasetJobs.waitReady(src.body.id, 1, 10_000);
+    await worker.stop();
+    // 101 views whose filter jobs failed: each has a pending version 1 forever.
+    for (let i = 0; i < 101; i += 1) {
+      const view = await t.json("/v1/datasets/src/filter", {
+        body: { name: `v${i}`, ids: [`x${i}`] },
+      });
+      expect(view.status).toBe(201);
+    }
+    await sql(
+      `UPDATE grad_jobs SET status = 'failed'
+       WHERE kind = 'dataset' AND payload->>'op' = 'filter'`,
+    );
+    // A dataset whose version waits for maintenance (committed without a fold request).
+    const other = await t.json<{ id: string }>("/v1/datasets/other/records", {
+      body: { records: sftRecords(2) },
+    });
+    await sql(
+      "UPDATE grad_jobs SET status = 'cancelled' WHERE kind = 'dataset' AND payload->>'op' = 'fold'",
+    );
+    expect(await t.deps.store.datasetJobs.activeFold(other.body.id)).toBeNull();
+    await t.services.datasetJobs.tick(t.clock.now());
+    expect(
+      await t.deps.store.datasetJobs.activeFold(other.body.id),
+    ).not.toBeNull();
+  });
+
+  it("signs a claimed fold's inputs again for its worker", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    t = await makeTestApp({ foldWorker: false });
+    await t.json("/v1/datasets/long/records", {
+      body: { records: sftRecords(3) },
+    });
+    const claim = await t.json<{
+      job: { id: string; attempt: number; dataset_job: { op: string } };
+    }>("/v1/trainer-jobs/claim", {
+      token: TRAINER_KEY,
+      body: { worker_id: "w1", lease_seconds: 600, kinds: ["dataset"] },
+    });
+    const job = claim.body.job;
+    expect(job.dataset_job.op).toBe("fold");
+    const plan = await t.json<{ version: number; base: unknown[] }>(
+      `/v1/trainer-jobs/${job.id}/dataset?attempt=${job.attempt}`,
+      { token: TRAINER_KEY },
+    );
+    expect(plan.status).toBe(200);
+    expect(plan.body).toMatchObject({ version: 1, base: [], deltas: [] });
+    const stale = await t.json(
+      `/v1/trainer-jobs/${job.id}/dataset?attempt=${job.attempt + 1}`,
+      { token: TRAINER_KEY },
+    );
+    expect(stale.status).toBe(409);
+  });
+
   it("queues one fold per dataset, and backs off a fold that keeps failing", async () => {
     await t.close();
     vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
@@ -551,6 +647,104 @@ describe("eval worker segment reads", () => {
   });
 });
 
+describe("fold policy", () => {
+  const settings = {
+    majorRatio: 0.1,
+    majorRows: 20_000_000,
+    baseMinRows: 100_000,
+    intervalSeconds: 120,
+  };
+  const at = "2026-12-03T00:00:00.000Z";
+  const fold = (kind: "base" | "delta", rows: number, bits = 0) => ({
+    id: `${kind}-${rows}`,
+    kind,
+    version: 1,
+    bucket_bits: bits,
+    rows,
+    records: rows,
+    bytes: rows * 400,
+    files: [],
+    created_at: at,
+  });
+  const parts = (rows: number) =>
+    [{ rows }] as unknown as Parameters<typeof foldPlan>[0]["parts"];
+
+  it("gives a dataset a one-bucket base past the floor, then splits it past 4M rows", () => {
+    const plan = (
+      base: ReturnType<typeof fold> | null,
+      delta: number,
+      add: number,
+    ) =>
+      foldPlan(
+        { base, delta: delta ? fold("delta", delta) : null, parts: parts(add) },
+        settings,
+      );
+    expect(plan(null, 50_000, 40_000)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    expect(plan(null, 90_000, 20_000)).toEqual({
+      mode: "major",
+      bucketBits: 0,
+    });
+    expect(plan(null, 3_000_000, 2_000_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+    // With a base, the delta is capped at 10% of it.
+    expect(plan(fold("base", 1_000_000), 50_000, 40_000)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    expect(plan(fold("base", 1_000_000), 90_000, 20_000)).toEqual({
+      mode: "major",
+      bucketBits: 0,
+    });
+    expect(plan(fold("base", 3_900_000), 300_000, 100_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+    expect(plan(fold("base", 3_900_000), 300_000, 0)).toEqual({
+      mode: "minor",
+      bucketBits: 0,
+    });
+    // A split base keeps its buckets; the delta cap stops at 20M rows.
+    expect(plan(fold("base", 500_000_000, 6), 15_000_000, 4_000_000)).toEqual({
+      mode: "minor",
+      bucketBits: 6,
+    });
+    expect(plan(fold("base", 500_000_000, 6), 19_000_000, 2_000_000)).toEqual({
+      mode: "major",
+      bucketBits: 6,
+    });
+  });
+
+  it("throttles only a split dataset that folded within the interval", () => {
+    const now = new Date(Date.parse(at) + 60_000);
+    const later = new Date(Date.parse(at) + 121_000);
+    expect(
+      throttled({ base: null, delta: fold("delta", 10) }, settings, now),
+    ).toBe(false);
+    expect(
+      throttled({ base: fold("base", 1_000_000), delta: null }, settings, now),
+    ).toBe(false);
+    expect(
+      throttled(
+        { base: fold("base", 5_000_000, 6), delta: null },
+        settings,
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      throttled(
+        { base: fold("base", 5_000_000, 6), delta: null },
+        settings,
+        later,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("filter read plans", () => {
   const file = (key: string, min: string | null, max: string | null) => ({
     bucket: 0,
@@ -619,6 +813,7 @@ describe("fold throttle", () => {
   const settings = {
     majorRatio: 0.1,
     majorRows: 20_000_000,
+    baseMinRows: 100_000,
     intervalSeconds: 120,
   };
 

@@ -386,12 +386,6 @@ export const createDatasetService = (
     return dataset;
   };
 
-  /**
-   * `get` for readers of the latest version: a small dataset (no base yet:
-   * its folds take seconds) waits briefly for a pending head's fold, so a
-   * read right after an import or a sync sees it. A large one serves its
-   * last ready version at once.
-   */
   /** A view whose filter job failed never becomes ready: 409, never an empty view. */
   const assertFilterNotFailed = async (dataset: Dataset): Promise<void> => {
     if (dataset.metadata.view === undefined) return;
@@ -405,6 +399,12 @@ export const createDatasetService = (
     }
   };
 
+  /**
+   * `get` for readers of the latest version: a small dataset (no base yet:
+   * its folds take seconds) waits briefly for a fold already queued or
+   * running, so a read right after an import or a sync sees it. A large one
+   * serves its last ready version at once. A failed view is 409.
+   */
   const show = async (workspaceId: string, name: string): Promise<Dataset> => {
     const dataset = await get(workspaceId, name);
     if (dataset.ready_version >= dataset.version) return dataset;
@@ -830,7 +830,7 @@ export const createDatasetService = (
       }
 
       // A dataset job writes the matches (docs/DATASET_STORAGE.md): the view
-      // exists at once (version 0) and folds its version 1 when they land.
+      // exists at once with a pending version 1, and its matches fold as version 2.
       compileFilter(filter); // 422 on a malformed condition, before anything exists
       // The view and its job commit together: never a view without the job that fills it.
       // Version 1 is pending until the job's matches fold (an empty view too), so a

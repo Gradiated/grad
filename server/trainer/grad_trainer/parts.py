@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import segments
+from . import schema_check, segments
 from .records import is_reset
 
 PART_RECORDS = int(os.environ.get("GRAD_IMPORT_PART_RECORDS") or 1_000_000)
@@ -42,8 +42,19 @@ def _validator() -> Draft202012Validator:
     return Draft202012Validator(json.loads(SCHEMA.read_text()))
 
 
+@functools.cache
+def _fast_check() -> Callable[[Any], bool]:
+    """The compiled check (schema_check); jsonschema's own if the schema outgrows it."""
+    try:
+        return schema_check.compile_schema(json.loads(SCHEMA.read_text()))
+    except schema_check.UnsupportedSchema:
+        return _validator().is_valid
+
+
 def record_error(record: Any) -> str | None:
     """Why ``record`` is not a valid DatasetRecord, or ``None``."""
+    if _fast_check()(record):
+        return None
     validator = _validator()
     if validator.is_valid(record):
         return None
