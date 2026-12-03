@@ -3,7 +3,7 @@
 //! ```no_run
 //! # async fn run() -> grad::Result<()> {
 //! let client = grad::Client::new();
-//! let router = client.router::<String>("support-router", grad::RouterOptions::new("openai/gpt-5.5"));
+//! let router = client.router::<String>("support-router", grad::RouterOptions::new("openai/gpt-5.5"))?;
 //! let messages = vec![serde_json::json!({"role": "user", "content": "I was charged twice."})];
 //! let pick = router.select(&messages, grad::SelectOptions::default()).await?; // never fails unless strict
 //! // call pick.model with your own LLM client

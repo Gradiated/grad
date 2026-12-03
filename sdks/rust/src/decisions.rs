@@ -2,7 +2,7 @@
 //!
 //! ```no_run
 //! # async fn run() -> grad::Result<()> {
-//! #[derive(serde::Deserialize, schemars::JsonSchema)]
+//! #[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 //! struct Triage {
 //!     /// Does this ticket need a human right now?
 //!     escalate: bool,
