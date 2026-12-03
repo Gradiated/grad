@@ -191,6 +191,13 @@ in an aggregate, a sort or a join's build side:
   narrow window over the sort keys picks chunk edges, one streaming pass writes chunk files,
   and each chunk is sorted on its own.
 
+**One read of each input.** A fold first partitions its changes (the delta and new parts), and in
+a split the parent's base, into files per output bucket in one streaming pass (pyarrow, a few
+threads, one input open at a time). Each bucket's merge then reads only its own files, so a fold
+never scans an input once per bucket, and open files don't grow with the part count. Measured,
+the 1→64 split of 10M trace rows (a 4M base plus 114 parts) in a 2 GiB / 2 CPU worker: 75.9 GB
+read and 928 s, against 301.7 GB and 2,281 s before; peak RSS 1.5 GB.
+
 Measured on this design (trace-shaped rows, `GRAD_DUCKDB_MEMORY_LIMIT=1GB`, 16 threads): a
 minor or major fold of 2M rows (1M ids) peaks at about 2.4 GB RSS, the same as at 1M. Before
 these changes, a 600k-row fold failed at 1 GB. The per-id aggregate of the delta merge runs
@@ -312,6 +319,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
 | `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | 40% of the container's memory (at most 4 GB), its CPU quota | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). Measured at 800 MB and 2 threads (the Helm import pool's 2 Gi / 2 CPUs): a 2M-row fold peaks at 1.3 GB RSS, and reading a 1M-row base plus a 200k delta runs at 27.6k rows/s. |
 | `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
+| `GRAD_DATASET_PARTITION_THREADS` | the CPU quota, at most 8, within a quarter of free memory | Threads of a fold's partition pass (about 64 MB plus 2 MB per bucket each). |
 
 ## Consumers
 
