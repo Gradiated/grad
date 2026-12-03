@@ -158,7 +158,12 @@ class MetadataRefreshTests(unittest.TestCase):
         # Metadata older than INFO_TTL is read again.
         router._info_at -= routing.INFO_TTL + 1
         reads = sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen)
-        self.assertFalse(router.select(MESSAGES, strict=True).fallback)
+        self.assertFalse(router.select(MESSAGES, strict=True).fallback)  # Served stale while it refreshes.
+        import time
+
+        deadline = time.monotonic() + 2
+        while sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen) < reads + 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(sum(r.url.path.endswith(f"/versions/{VERSION}") for r in seen), reads + 1)
 
 
