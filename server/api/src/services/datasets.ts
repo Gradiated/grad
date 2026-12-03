@@ -414,15 +414,16 @@ export const createDatasetService = (
       !(await store.datasets.getVersion(dataset.id, dataset.ready_version))
         ?.base;
     // Waits only for a fold already queued or running (a GET never queues one).
-    if (!small || !(await store.datasetJobs.activeFold(dataset.id))) {
-      return dataset;
+    if (small && (await store.datasetJobs.activeFold(dataset.id))) {
+      await datasetJobs.waitReady(
+        dataset.id,
+        dataset.version,
+        deps.settings.waitForFolds ? pushWaitMs() : readWaitMs(),
+      );
     }
-    await datasetJobs.waitReady(
-      dataset.id,
-      dataset.version,
-      deps.settings.waitForFolds ? pushWaitMs() : readWaitMs(),
-    );
-
+    // Read the row again either way: a fold that finished after the first read
+    // and before activeFold() looked (so found nothing running) made the head
+    // ready, and the first read's ready_version would serve the version before.
     return (await store.datasets.getById(workspaceId, dataset.id)) ?? dataset;
   };
 
