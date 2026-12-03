@@ -539,6 +539,16 @@ export interface DecisionHeadReport {
   brier?: number | undefined;
   /** Written by: score heads. */
   mae?: number | undefined;
+  /** Quadratic weighted kappa of the rounded expected score. Written by: score heads. */
+  qwk?: number | null | undefined;
+  /** Written by: noul heads. */
+  auroc?: number | null | undefined;
+  /** Negative log-likelihood at the fitted temperature. */
+  nll?: number | undefined;
+  /** The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold. */
+  init?: ("residual" | "cold") | null | undefined;
+  /** The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison). */
+  zeroShot?: Record<string, unknown> | undefined;
   macroF1?: number | null | undefined;
   perOption?: Record<string, {
     precision: number | null;
@@ -1643,6 +1653,9 @@ export interface RecipeSpec {
   select?: "best" | "last" | undefined;
   checkpointTtlDays?: number | undefined;
   beta?: number | undefined;
+  /** RouterRecipe: the candidate models the router chooses between (default: those scored in your records). */
+  candidates?: Array<string> | undefined;
+  /** RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422). */
   models?: Array<string> | undefined;
   maxQualityDrop?: number | undefined;
   /** RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]. */
@@ -1664,7 +1677,7 @@ export interface RecipeSpec {
   queryPrefix?: string | undefined;
   /** EmbeddingRecipe: text prepended to every positive and negative document before tokenization. */
   docPrefix?: string | undefined;
-  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). */
+  /** EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped. */
   maxSeqLen?: number | undefined;
   /** RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs. */
   rubric?: string | Array<EvalRubricItem> | undefined;

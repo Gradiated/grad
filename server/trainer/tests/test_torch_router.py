@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from helpers import QWEN_ID, TorchCase, run_recipe
+from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
 
@@ -28,7 +28,6 @@ CONFIG = {
     "epochs": 4,
     "lr": 1e-2,
     "warmup": 0.0,
-    "adapter": {"kind": "lora", "rank": 4, "alpha": 8},
     "split": {"eval_fraction": 0.4, "seed": 5},
     "recipe_params": {"max_quality_drop": 0.05, "rubric": "ok"},
 }
@@ -392,10 +391,14 @@ class RouterTrainingTests(TorchCase):
         self.assertGreater(trunc["token_length_max"], 0)
 
         files = {p.name for p in out.artifact_dir.iterdir()}
-        self.assertEqual(files, {"adapter_config.json", "adapter_model.safetensors", "router_config.json", "router_head.safetensors"})
+        # Head-only bundle on the frozen base: no adapter files.
+        self.assertEqual(files, {"router_config.json", "router_head.safetensors"})
         head = load_file(str(out.artifact_dir / "router_head.safetensors"))
-        self.assertEqual(tuple(head["weight"].shape), (2, 32))
-        self.assertTrue(torch.isfinite(head["weight"]).all())
+        self.assertEqual(
+            {k: tuple(v.shape) for k, v in head.items()},
+            {"norm.weight": (32,), "norm.bias": (32,), "fc1.weight": (256, 32), "fc1.bias": (256,), "fc2.weight": (2, 256), "fc2.bias": (2,)},
+        )
+        self.assertTrue(all(torch.isfinite(v).all() for v in head.values()))
         config = json.loads((out.artifact_dir / "router_config.json").read_text())
         self.assertEqual(config["candidates"], ["cheap/m", "strong/m"])
         self.assertEqual(config["route_order"], ["cheap/m"])
@@ -406,6 +409,196 @@ class RouterTrainingTests(TorchCase):
         self.assertGreater(config["temperature"], 0)
         self.assertEqual(set(config["temperatures"]), {"cheap/m", "strong/m"})
         self.assertIn("argmax_m", config["rule"])
+        self.assertEqual(config["adapter"], {"kind": "frozen_head"})
+        self.assertEqual(config["head"], {"kind": "mlp", "hidden": 256, "activation": "gelu_erf", "layer_norm_eps": 1e-5})
+        self.assertEqual(config["format_version"], 3)
+        self.assertIsNone(config["serving_revision"])  # a test/* dev model
+        self.assertRegex(config["render_sha256"], "^[0-9a-f]{64}$")
+        # The contract fingerprint the SDKs check: sorted candidates and the fallback, canonical JSON.
+        import hashlib
+
+        canonical = '{"candidates":["cheap/m","strong/m"],"fallback":"strong/m"}'
+        self.assertEqual(config["fingerprint"], hashlib.sha256(canonical.encode()).hexdigest())
+        self.assertEqual(out.manifest["fingerprint"], config["fingerprint"])
+        fit = report["head_fit"]
+        self.assertIn(fit["head_lr"], (3e-4, 1e-3))
+        self.assertLessEqual(fit["head_best_epoch"], fit["head_epochs_run"])
+
+    def test_run_report_router_section_and_examples(self) -> None:
+        """eval_report.router and report_examples() as the run report contract v1 defines them."""
+        records = observations(60) + [
+            {"messages": [{"role": "user", "content": "no score"}], "metadata": {"model": "cheap/m"}},
+            {"messages": [], "scores": {"cheap/m": 1.0}},
+        ]
+        records[0] = {**records[0], "id": "rec_first"}
+        from grad_trainer.recipes import get_recipe_runner
+        from grad_trainer.runner_types import Budget
+
+        runner = get_recipe_runner("router")
+        built: list = []
+        build = runner.build_task
+        runner.build_task = lambda *a: built.append(build(*a)) or built[-1]  # type: ignore[method-assign]
+        out = runner.run(CONFIG, records, budget=Budget(None, 1.0), workdir=self.tmpdir())
+        task = built[0]
+        section = out.eval_report["router"]
+        self.assertEqual(section["version"], 1)
+        self.assertEqual((section["backbone"]["layer"], section["backbone"]["frozen"]), (1, True))
+        self.assertEqual(section["head"], {"kind": "mlp", "hidden": 256, "activation": "gelu_erf", "layer_norm_eps": 1e-5})
+        data = section["data"]
+        self.assertEqual(data["records"], 122)
+        self.assertEqual(data["skipped"], {"no_prompt": 1, "unscored": 1, "not_a_candidate": 0})
+        self.assertEqual(sum(data["prompts"].values()), 60)
+        self.assertEqual(data["masked_pairs"], 0)
+        self.assertEqual(data["complete_report_prompts"], out.eval_report["eval_examples"])
+        self.assertEqual(section["training"]["lr"], out.eval_report["head_fit"]["head_lr"])
+        bins = section["calibration"]["all"]
+        self.assertEqual((len(bins), bins[0]["lo"], bins[-1]["hi"]), (10, 0.0, 1.0))
+        self.assertEqual(sum(b["count"] for b in bins), 2 * out.eval_report["eval_examples"])
+        self.assertEqual(set(section["calibration"]["candidates"]), {"cheap/m", "strong/m"})
+        self.assertLess(len(json.dumps(section)), 64 * 1024)
+
+        # Only held-out items keep their prompt messages (for the examples); training items don't.
+        self.assertTrue(all("prompt" not in it for it in task.train))
+        self.assertTrue(all("prompt" in it for it in task.select_fold + task.report_fold))
+        examples = task.report_examples()
+        self.assertEqual(len(examples), data["prompts"]["report"] + data["prompts"]["selection"])
+        self.assertEqual([e["fold"] for e in examples], sorted((e["fold"] for e in examples), key=lambda f: f != "report"))
+        self.assertEqual(examples, task.report_examples())  # deterministic
+        for e in examples:
+            r = e["router"]
+            self.assertIn(r["pick"], ("cheap/m", "strong/m"))
+            self.assertIn(r["oracle"], ("cheap/m", "strong/m"))
+            self.assertEqual(r["quality_kept"], r["scores"][r["pick"]] >= r["scores"]["strong/m"])
+            self.assertEqual(r["cheaper"], r["pick"] == "cheap/m")
+            self.assertTrue(all(0.0 <= p <= 1.0 for p in r["probabilities"].values()))
+            self.assertIsNone(e["decision"])
+            self.assertEqual(e["messages"][-1]["role"], "user")
+
+    def test_example_messages_are_bounded(self) -> None:
+        from grad_trainer.recipes.router import EXAMPLE_MAX_CHARS, EXAMPLE_MAX_MESSAGES, _bounded_messages
+
+        long = [{"role": "system", "content": "s" * 5000}] + [
+            {"role": "user" if i % 2 else "assistant", "content": f"turn {i} " + "x" * 5000} for i in range(40)
+        ]
+        kept, truncated = _bounded_messages(long)
+        self.assertTrue(truncated)
+        self.assertEqual(len(kept), EXAMPLE_MAX_MESSAGES)
+        self.assertEqual(kept[0]["role"], "system")
+        self.assertTrue(all(len(m["content"]) <= EXAMPLE_MAX_CHARS for m in kept))
+        self.assertTrue(kept[-1]["content"].endswith("x"))  # the last user turn keeps its end
+        self.assertTrue(kept[1]["content"].startswith("turn"))  # others keep their start
+        self.assertEqual(_bounded_messages([{"role": "user", "content": "hi"}]), ([{"role": "user", "content": "hi"}], False))
+
+    def test_frozen_states_are_encoded_once_and_the_fit_learns(self) -> None:
+        """Training prompts are metered once (prepare), and training is the head fit alone: one step whatever the epochs."""
+        rec = Recorder(self.tmpdir())
+        one = run_recipe("router", {**CONFIG, "epochs": 1}, observations(), self.tmpdir())
+        four = run_recipe("router", CONFIG, observations(), self.tmpdir(), recorder=rec)
+        self.assertGreater(one.tokens_processed, 0)
+        self.assertEqual(four.tokens_processed, one.tokens_processed)
+        self.assertEqual([m["step"] for m in rec.metrics], [1])
+        self.assertIn(rec.metrics[0]["head_lr"], (3e-4, 1e-3))
+
+    def test_encode_batches_group_similar_lengths_within_budget(self) -> None:
+        from grad_trainer.recipes import router
+
+        lengths = [5, 9000, 7, 6, 8000, 3] + [10] * 100
+        batches = router.encode_batches(lengths)
+        self.assertEqual(sorted(i for b in batches for i in b), list(range(len(lengths))))
+        for batch in batches:
+            self.assertLessEqual(len(batch), router.ENCODE_BATCH_ROWS)
+            self.assertLessEqual(len(batch) * max(lengths[i] for i in batch), max(router.ENCODE_BATCH_TOKENS, max(lengths)))
+        flat = [lengths[i] for b in batches for i in b]
+        self.assertEqual(flat, sorted(flat))
+
+    def test_render_sha256_is_pinned_for_the_router_backbone(self) -> None:
+        """The render fingerprint of a default router run (qwen3.5@1, thinking auto); Gradiated
+        Cloud's router runtime pins the same value. A change here is a prompt-format change."""
+        import hashlib
+
+        from grad_trainer.recipes.router import RENDER_PROBE
+        from grad_trainer.templates import render_chat
+
+        digest = hashlib.sha256()
+        for index, messages in enumerate(RENDER_PROBE):
+            rendered = render_chat(
+                list(messages), record_id=f"probe-{index}", train_on="last", thinking="auto",
+                preserve_thinking=False, template_revision="qwen3.5@1", add_generation_prompt=True,
+            )
+            digest.update(rendered.text.encode() + b"\x1e")
+        self.assertEqual(digest.hexdigest(), "20ba118536acd1c13d8c8af07527f6a19e605583943cf48ec7ccf87b4318e184")
+
+    def test_masked_bce_ignores_unscored_pairs(self) -> None:
+        """Independent per-candidate BCE averaged over scored pairs: an unscored pair adds no loss and no gradient."""
+        import torch
+        import torch.nn.functional as F
+
+        from grad_trainer.recipes.router import masked_bce
+
+        logits = torch.tensor([[2.0, -1.0, 0.5], [0.3, 1.5, -2.0]], requires_grad=True)
+        target = torch.tensor([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+        mask = torch.tensor([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+        loss = masked_bce(logits, target, mask)
+        loss.backward()
+        assert logits.grad is not None
+        self.assertTrue(torch.equal(logits.grad[mask == 0], torch.zeros(2)))
+        self.assertTrue(bool((logits.grad[mask == 1] != 0).all()))
+        scored = F.binary_cross_entropy_with_logits(logits[mask == 1], target[mask == 1])
+        self.assertAlmostEqual(float(loss), float(scored), places=6)
+        # Whatever an unscored pair's target says, the loss is the same: it is never a failure.
+        flipped = target.clone()
+        flipped[mask == 0] = 1 - flipped[mask == 0]
+        self.assertAlmostEqual(float(masked_bce(logits.detach(), flipped, mask)), float(loss), places=6)
+
+    def test_mlp_head_keeps_its_best_epoch(self) -> None:
+        """Early stopping on the selection fold: the kept weights are the best epoch's, never a later one."""
+        import torch
+
+        from grad_trainer.recipes.router import MLP_PATIENCE, MLPHead, masked_bce
+
+        torch.manual_seed(0)
+        x = torch.randn(400, 16) * 30 + 5  # an unnormalized residual stream: the LayerNorm handles scale
+        signal = (x[:, 0] > 5).float()
+        y = torch.stack([signal, torch.ones(400)], 1)
+        y[:300, 0] = torch.where(torch.rand(300) < 0.1, 1 - y[:300, 0], y[:300, 0])  # noisy train labels invite overfitting
+        observed = torch.ones_like(y)
+        observed[:40, 1] = 0.0
+        head = MLPHead()
+        module = head.build(16, 2)
+        train, select = (x[:300], y[:300], observed[:300]), (x[300:], y[300:], observed[300:])
+        stats, training = head.fit(module, train, select, seed=3)
+        self.assertFalse(module.training)
+        # The run report's training section: one curve per learning rate, the kept epoch's loss on it.
+        self.assertEqual([c["lr"] for c in training["curves"]], [3e-4, 1e-3])
+        chosen = next(c for c in training["curves"] if c["lr"] == training["lr"])
+        self.assertEqual(len(chosen["epochs"]), training["epochs_run"])
+        best = chosen["epochs"][training["best_epoch"] - 1]
+        self.assertAlmostEqual(best["selection_loss"], stats["head_selection_bce"], places=6)
+        self.assertEqual(training["early_stopped"], training["epochs_run"] < training["max_epochs"])
+        with torch.no_grad():
+            kept = float(masked_bce(module(select[0]), select[1], select[2]))
+        self.assertAlmostEqual(kept, stats["head_selection_bce"], places=5)
+        self.assertLessEqual(stats["head_epochs_run"] - stats["head_best_epoch"], MLP_PATIENCE)
+        self.assertGreater(float(((module(select[0])[:, 0] > 0).float() == select[1][:, 0]).float().mean()), 0.8)
+        # Deterministic for a seed; the fixed schedule without a selection fold.
+        torch.manual_seed(0)
+        a, b = head.build(16, 2), head.build(16, 2)
+        b.load_state_dict(a.state_dict())
+        self.assertEqual(head.fit(a, train, select, seed=3), head.fit(b, train, select, seed=3))
+        fixed_stats, fixed = head.fit(head.build(16, 2), train, None, seed=3)
+        self.assertNotIn("head_selection_bce", fixed_stats)
+        self.assertFalse(fixed["early_stopped"])
+        self.assertTrue(all(e["selection_loss"] is None for e in fixed["curves"][0]["epochs"]))
+
+    def test_rejects_other_backbones_before_loading(self) -> None:
+        """Only frozen qwen/qwen3.5-2b (and test/* dev models) are trained; the error comes before any model load."""
+        for config, pattern in (
+            ({**CONFIG, "model": "qwen/qwen3-0.6b"}, r"frozen qwen/qwen3\.5-2b cut after layer 12.*model 'qwen/qwen3-0\.6b'"),
+            ({**CONFIG, "model": "qwen/qwen3.5-4b"}, r"no other base model"),
+            ({**CONFIG, "adapter": {"kind": "lora", "rank": 4, "alpha": 8}}, r"adapter kind 'lora' is not supported"),
+        ):
+            with self.assertRaisesRegex(RecipeConfigError, pattern):
+                run_recipe("router", config, observations(4), self.tmpdir())
 
     def test_score_range_rescales_ratings(self) -> None:
         stars = [
@@ -435,7 +628,7 @@ class RouterTrainingTests(TorchCase):
         params = {"rubric": "ok", "pricing": None}
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "adapter": {"kind": "frozen_head"}, "split": {"eval_fraction": 0.0}, "recipe_params": params},
+            {**CONFIG, "epochs": 1, "split": {"eval_fraction": 0.0}, "recipe_params": params},
             records,
             self.tmpdir(),
         )
@@ -464,7 +657,7 @@ class RouterTrainingTests(TorchCase):
             records.append({"messages": prompt + [{"role": "assistant", "content": "y"}], "metadata": {"model": "strong/m"}, "scores": {"ok": 1.0}})
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "max_seq_len": 16, "adapter": {"kind": "frozen_head"}, "recipe_params": {"rubric": "ok"}},
+            {**CONFIG, "epochs": 1, "max_seq_len": 16, "recipe_params": {"rubric": "ok"}},
             records,
             self.tmpdir(),
         )
@@ -485,10 +678,92 @@ class RouterTrainingTests(TorchCase):
         # 160 prompts with eval_fraction=0.5 -> ~40 select + ~40 report (>= 30 each).
         out = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "adapter": {"kind": "frozen_head"}, "split": {"eval_fraction": 0.5, "seed": 5}},
+            {**CONFIG, "epochs": 1, "split": {"eval_fraction": 0.5, "seed": 5}},
             observations(160),
             self.tmpdir(),
         )
         warnings = out.eval_report["warnings"]
         self.assertFalse(any("Small selection fold" in w for w in warnings), warnings)
         self.assertFalse(any("Small report fold" in w for w in warnings), warnings)
+
+
+class TruncatedBackboneTests(TorchCase):
+    """The router's backbone on a tiny Qwen3.5 (hybrid Gated DeltaNet + attention, multimodal checkpoint)."""
+
+    def test_prefix_reads_the_raw_residual_stream_after_layer_l(self) -> None:
+        import torch
+        import transformers
+
+        from test_architectures import build, resolved
+
+        from grad_trainer.backends import torch_common as tc
+
+        build("qwen3_5")
+        res = resolved("qwen3_5")
+        full = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(str(res.path)).eval().requires_grad_(False)
+        ids = torch.tensor([[3, 7, 11, 19, 23, 5], [3, 7, 11, 2, 0, 0]])
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
+        for layers in (1, 2, 4):
+            with self.subTest(layers=layers):
+                prefix = tc.load_text_prefix(res, torch.device("cpu"), layers)
+                self.assertEqual(len(prefix.layers), layers)
+                self.assertIsInstance(prefix.norm, torch.nn.Identity)
+                with torch.no_grad():
+                    got = prefix(input_ids=ids, attention_mask=mask).last_hidden_state
+                    want = full.model.language_model(input_ids=ids, attention_mask=mask, output_hidden_states=True)
+                # hidden_states[0] is the embeddings and [L] the residual after layer L; the
+                # full depth's last entry is normed, so cutting at 4 matches before the norm.
+                if layers < 4:
+                    self.assertLess(float((got - want.hidden_states[layers]).abs().max()), 1e-5)
+                else:
+                    normed = full.model.language_model.norm(got)
+                    self.assertLess(float((normed - want.last_hidden_state).abs().max()), 1e-5)
+                # A padded row's last real token matches the same prompt alone.
+                with torch.no_grad():
+                    alone = prefix(input_ids=ids[1:, :4], attention_mask=mask[1:, :4]).last_hidden_state
+                pooled = tc.last_token_pool(got, mask)
+                self.assertLess(float((pooled[1] - alone[0, -1]).abs().max()), 1e-5)
+        with self.assertRaisesRegex(RecipeConfigError, "has 4 layers"):
+            tc.load_text_prefix(res, torch.device("cpu"), 5)
+
+    def test_router_trains_on_the_truncated_qwen35_and_records_the_layer(self) -> None:
+        from safetensors.torch import load_file
+
+        from test_architectures import ARCHS, build
+
+        build("qwen3_5")
+        model_id, template = ARCHS["qwen3_5"]
+        out = run_recipe("router", {**CONFIG, "model": model_id, "template_revision": template}, observations(), self.tmpdir())
+        self.assertEqual((out.status, out.artifact_format), ("completed", "router_bundle"))
+        config = json.loads((out.artifact_dir / "router_config.json").read_text())
+        self.assertEqual((config["layer"], config["pooling"], config["hidden_size"]), (2, "last_token", 64))
+        self.assertEqual(config["adapter"], {"kind": "frozen_head"})
+        self.assertEqual(config["head"]["kind"], "mlp")
+        # The render fingerprint depends on the template: Qwen3.5's differs from the Qwen3 dev model's.
+        qwen3 = run_recipe("router", {**CONFIG, "epochs": 1}, observations(20), self.tmpdir())
+        qwen3_config = json.loads((qwen3.artifact_dir / "router_config.json").read_text())
+        self.assertNotEqual(config["render_sha256"], qwen3_config["render_sha256"])
+        self.assertEqual(out.manifest["render_sha256"], config["render_sha256"])
+        self.assertEqual((out.manifest["layer"], out.manifest["head"]), (2, config["head"]))
+        self.assertEqual(config["max_seq_len"], 2048)  # ROUTER_MAX_SEQ_LEN capped at the tiny model's context
+        self.assertEqual(config["template_revision"], "qwen3.5@1")
+        self.assertEqual(tuple(load_file(str(out.artifact_dir / "router_head.safetensors"))["fc1.weight"].shape), (256, 64))
+        self.assertFalse(any("flash-linear-attention" in w for w in out.eval_report["warnings"]))
+
+    def test_missing_linear_attention_kernels_are_detected_on_gpu_only(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        import torch
+        import transformers
+
+        from grad_trainer.backends import torch_common as tc
+
+        hybrid = transformers.Qwen3_5TextConfig(layer_types=["linear_attention", "full_attention"], num_hidden_layers=2)
+        dense = transformers.Qwen3Config()
+        with mock.patch.object(importlib.util, "find_spec", return_value=None):
+            self.assertTrue(tc.linear_attention_kernels_missing(hybrid, torch.device("cuda")))
+            self.assertFalse(tc.linear_attention_kernels_missing(hybrid, torch.device("cpu")))
+            self.assertFalse(tc.linear_attention_kernels_missing(dense, torch.device("cuda")))
+        with mock.patch.object(importlib.util, "find_spec", return_value=object()):
+            self.assertFalse(tc.linear_attention_kernels_missing(hybrid, torch.device("cuda")))

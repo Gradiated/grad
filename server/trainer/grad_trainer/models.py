@@ -34,6 +34,8 @@ class CatalogModel:
     family: str  # "causal_lm" | "encoder"
     template_revision: str
     modalities: tuple[str, ...] = ("text",)
+    #: A Hub commit the download is pinned to (None: the repo's main branch).
+    revision: str | None = None
 
 
 BUILTIN_MODELS: dict[str, CatalogModel] = {
@@ -45,7 +47,10 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
     # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
     "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
-    "qwen/qwen3.5-2b": CatalogModel("Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image")),
+    # Pinned: the router recipe's backbone (recipes/router.py), which Gradiated Cloud serves at this commit.
+    "qwen/qwen3.5-2b": CatalogModel(
+        "Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image"), "15852e8c16360a2fea060d615a32b45270f8a8fc"
+    ),
     "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
@@ -55,8 +60,12 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    # linden-1 weights are not public; self-hosted installs must provide them.
-    "gradiated/linden-1": CatalogModel(None, "causal_lm", "systemone@1"),
+    # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
+    # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
+    # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.
+    "gradiated/linden-1": CatalogModel(
+        "gradiated/linden-1", "causal_lm", "gemma4@1", ("text",), "eba925a94f6308f486334be5669399bd620f8fce"
+    ),
     "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
 }
 
@@ -259,6 +268,12 @@ def _hub_transient(exc: BaseException) -> bool:
     return True
 
 
+def _pinned_revision(model_id: str, repo: str) -> str | None:
+    """The catalog's pinned commit, when ``repo`` is the catalog's repo (not a GRAD_MODEL_PATHS override)."""
+    catalog = BUILTIN_MODELS.get(model_id)
+    return catalog.revision if catalog and catalog.repo == repo else None
+
+
 def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     offline = is_offline()
     try:
@@ -269,6 +284,7 @@ def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     try:
         path = snapshot_download(
             repo,
+            revision=_pinned_revision(model_id, repo),
             local_files_only=offline,
             allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"],
         )
@@ -325,7 +341,9 @@ def _hub_config(model_id: str, repo: str) -> Path:
     except ImportError as exc:
         raise _unavailable(model_id, repo, "huggingface_hub is not installed") from exc
     try:
-        return Path(hf_hub_download(repo, "config.json", local_files_only=offline)).parent
+        return Path(
+            hf_hub_download(repo, "config.json", revision=_pinned_revision(model_id, repo), local_files_only=offline)
+        ).parent
     except Exception as exc:
         how = (
             "offline mode is on and its config.json is not in the local Hugging Face cache"

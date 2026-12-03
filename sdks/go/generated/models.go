@@ -886,7 +886,17 @@ type DecisionHeadReport struct {
 	// Brier Written by: noul heads.
 	Brier *float64 `json:"brier,omitempty"`
 	// Mae Written by: score heads.
-	Mae             *float64                                    `json:"mae,omitempty"`
+	Mae *float64 `json:"mae,omitempty"`
+	// Qwk Quadratic weighted kappa of the rounded expected score. Written by: score heads.
+	Qwk *float64 `json:"qwk,omitempty"`
+	// Auroc Written by: noul heads.
+	Auroc *float64 `json:"auroc,omitempty"`
+	// Nll Negative log-likelihood at the fitted temperature.
+	Nll *float64 `json:"nll,omitempty"`
+	// Init The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was better on the selection fold.
+	Init *DecisionHeadReportInit `json:"init,omitempty"`
+	// ZeroShot The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).
+	ZeroShot        map[string]any                              `json:"zero_shot,omitempty"`
 	MacroF1         *float64                                    `json:"macro_f1,omitempty"`
 	PerOption       map[string]DecisionHeadReportPerOptionValue `json:"per_option,omitempty"`
 	ConfusionMatrix *DecisionHeadReportConfusionMatrix          `json:"confusion_matrix,omitempty"`
@@ -902,6 +912,11 @@ var knownDecisionHeadReportFields = map[string]bool{
 	"temperature":      true,
 	"brier":            true,
 	"mae":              true,
+	"qwk":              true,
+	"auroc":            true,
+	"nll":              true,
+	"init":             true,
+	"zero_shot":        true,
 	"macro_f1":         true,
 	"per_option":       true,
 	"confusion_matrix": true,
@@ -934,6 +949,15 @@ type DecisionHeadReportConfusionMatrix struct {
 	Labels []string `json:"labels"`
 	Matrix [][]int  `json:"matrix"`
 }
+
+// DecisionHeadReportInit is an enumeration of allowed values.
+type DecisionHeadReportInit string
+
+// Values of DecisionHeadReportInit.
+const (
+	DecisionHeadReportInitResidual DecisionHeadReportInit = "residual"
+	DecisionHeadReportInitCold     DecisionHeadReportInit = "cold"
+)
 
 // DecisionHeadReportPerOptionValue is generated from the OpenAPI schema.
 type DecisionHeadReportPerOptionValue struct {
@@ -3331,8 +3355,11 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitzero"`
-	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
+	// Candidates RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+	Candidates []string `json:"candidates,omitzero"`
+	// Models RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
+	Models         []string `json:"models,omitzero"`
+	MaxQualityDrop *float64 `json:"max_quality_drop,omitempty"`
 	// ScoreRange RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].
 	ScoreRange  []float64 `json:"score_range,omitzero"`
 	ContextText *string   `json:"context_text,omitempty"`
@@ -3352,7 +3379,7 @@ type RecipeSpec struct {
 	QueryPrefix *string `json:"query_prefix,omitempty"`
 	// DocPrefix EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
 	DocPrefix *string `json:"doc_prefix,omitempty"`
-	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window).
+	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
 	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
 	Rubric any `json:"rubric,omitempty"`

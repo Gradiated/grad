@@ -221,7 +221,7 @@ describe("planRun", () => {
         scores: { "qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9 },
       })),
     );
-    expect(router.resolved_config.model).toBe("qwen/qwen3-0.6b");
+    expect(router.resolved_config.model).toBe("qwen/qwen3.5-2b");
     expect(router.resolved_config.recipe_params.models).toEqual([
       "qwen/qwen3-32b",
       "qwen/qwen3-8b",
@@ -237,7 +237,12 @@ describe("planRun", () => {
       })),
     );
     expect(decision.resolved_config.model).toBe("gradiated/linden-1");
-    expect(decision.min_gpu_memory_gb).toBe(16);
+    expect(decision.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    expect(decision.resolved_config.template_revision).toBe("gemma4@1");
+    expect(decision.resolved_config.recipe_params).toEqual({
+      max_seq_len: 8192,
+    });
+    expect(decision.min_gpu_memory_gb).toBe(78);
 
     const embedding = plan(
       { kind: "embedding" },
@@ -304,6 +309,93 @@ describe("planRun", () => {
       () => plan({ kind: "sft", model: "sql-helper@latest" }, records),
       "unknown_model",
       /not found in this workspace/,
+    );
+  });
+
+  it("trains decision models on frozen linden-1 only: one step over every question prompt", () => {
+    const decisions = Array.from({ length: 40 }, (_, i) => ({
+      session_id: `s${i}`,
+      state: { ticket: `ticket ${i} `.repeat(10) },
+      questions: {
+        route: { type: "choice", criteria: { refund: "Money", other: null } },
+        urgent: { type: "noul", instructions: "Now?" },
+      },
+      expected_output:
+        i % 4 ? { route: "refund", urgent: true } : { route: "other" },
+    }));
+    for (const model of ["qwen/qwen3-8b", "qwen/qwen3-0.6b"]) {
+      expectCode(
+        () => plan({ kind: "decision", model }, decisions),
+        "recipe_not_supported_for_model",
+        /frozen gradiated\/linden-1.*no other base model.*Omit recipe.model/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          { kind: "decision", adapter: { kind: "lora", rank: 8, alpha: 8 } },
+          decisions,
+        ),
+      "adapter_not_supported",
+      /adapter 'lora' is not supported/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: "x",
+            questions: Object.fromEntries(
+              Array.from({ length: 65 }, (_, i) => [`q${i}`, { type: "noul" }]),
+            ),
+            expected_output: { q0: true },
+          },
+        ]),
+      "invalid_decision_schema",
+      /at most 64 questions/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: "x",
+            questions: { ok: { type: "noul", criteria: { yes: "Y" } } },
+            expected_output: { ok: true },
+          },
+        ]),
+      "invalid_decision_schema",
+      /only the keys 'true' and 'false'/,
+    );
+    expectCode(
+      () =>
+        plan({ kind: "decision" }, [
+          {
+            state: "x",
+            questions: Object.fromEntries(
+              Array.from({ length: 64 }, (_, i) => [
+                `q${i}`,
+                { type: "noul", instructions: "w".repeat(4200) },
+              ]),
+            ),
+            expected_output: { q0: true },
+          },
+        ]),
+      "invalid_decision_schema",
+      /instructions and criteria take \d+ bytes as JSON; a decision model allows 262144/,
+    );
+    const planned = plan({ kind: "decision", epochs: 3 }, decisions);
+    expect(planned.estimated_steps).toBe(1);
+    expect(planned.warnings.join(" ")).not.toMatch(/optimizer steps/);
+    // 30 answered train records ask both questions, 10 only the route: one prompt each.
+    const train = planned.resolved_config.split.train_records;
+    expect(planned.estimated_tokens).toBeGreaterThan(train * 2 * 64);
+    // The state is read twice in short requests, and each prompt is metered once.
+    const longer = plan({ kind: "decision", max_seq_len: 4096 }, decisions);
+    expect(longer.estimated_tokens).toBe(planned.estimated_tokens);
+    expect(longer.resolved_config.recipe_params).toEqual({ max_seq_len: 4096 });
+    const short = plan({ kind: "decision", max_seq_len: 64 }, decisions);
+    expect(short.estimated_tokens).toBe(0);
+    expect(short.warnings.join(" ")).toMatch(
+      /training records have a question prompt over 64 tokens and will be skipped/,
     );
   });
 
@@ -470,7 +562,7 @@ describe("planRun", () => {
       );
     }
 
-    expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(16);
+    expect(catalog.find("gradiated/linden-1")?.min_gpu_memory_gb).toBe(78);
     expectCode(() => plan({ kind: "sft" }, []), "empty_dataset");
     const partial = plan({ kind: "sft" }, [...records, { query: "x" }]);
     expect(partial.usable_records).toBe(40);
@@ -546,14 +638,19 @@ describe("planRun", () => {
         scores: { correct: j % 2 },
       })),
     ).flat();
-    const router = plan({ kind: "router", batch_size: 16 }, rows);
+    const router = plan(
+      { kind: "router", batch_size: 16, model: "test/tiny-qwen3" },
+      rows,
+    );
     const { train_records, eval_records, strategy } =
       router.resolved_config.split;
     expect(strategy).toBe("by_session");
     expect(train_records % 4).toBe(0); // whole groups land on one side
     expect(eval_records % 4).toBe(0);
     const groups = train_records / 4;
-    expect(router.estimated_steps).toBe(Math.ceil(groups / 16));
+    // Training is one step, the head fit (recipes/router.py fixed_steps).
+    expect(router.estimated_steps).toBe(1);
+    expect(router.warnings.join(" ")).not.toMatch(/steps/);
     // Prompt tokens only, once per group: header 3 + text + footer 2 + generation header 3.
     const perGroup = 3 + Math.ceil(prompt(0).length / 4) + 2 + 3;
     expect(router.estimated_tokens).toBeGreaterThanOrEqual(groups * perGroup);
@@ -570,19 +667,106 @@ describe("planRun", () => {
     expect(ungrouped.resolved_config.split.train_records % 4).toBe(0);
     expect(ungrouped.estimated_tokens).toBeGreaterThan(0);
 
-    // Larger Qwen3 backbones (4B and 8B) are enabled for router runs with calibrated LRs.
-    const r4b = plan(
-      { kind: "router", model: "qwen/qwen3-4b", batch_size: 128 },
+    // The router trains one configuration: a head on frozen Qwen3.5-2B cut after layer 12,
+    // encoding each training prompt once whatever the epochs, reading its last 8192 tokens.
+    const defaults = plan({ kind: "router", batch_size: 16 }, rows);
+    expect(defaults.resolved_config.model).toBe("qwen/qwen3.5-2b");
+    expect(defaults.resolved_config.adapter).toEqual({ kind: "frozen_head" });
+    expect(defaults.resolved_config.recipe_params.max_seq_len).toBe(8192);
+    const threeEpochs = plan(
+      { kind: "router", batch_size: 16, epochs: 3 },
       rows,
     );
-    expect(r4b.resolved_config.model).toBe("qwen/qwen3-4b");
-    expect(r4b.resolved_config.lr).toBeCloseTo(4e-4, 8);
-    const r8b = plan(
-      { kind: "router", model: "qwen/qwen3-8b", batch_size: 128 },
+    expect(threeEpochs.estimated_tokens).toBe(defaults.estimated_tokens);
+    expect(threeEpochs.estimated_steps).toBe(1);
+    // The head's own schedule: lr, epochs and batch_size are ignored, and the plan says so.
+    expect(threeEpochs.warnings.join(" ")).toMatch(
+      /ignores recipe\.epochs, recipe\.batch_size: .*Omit them/,
+    );
+    expect(defaults.resolved_config.lr_source).toMatch(/^unused: /);
+    expect(plan({ kind: "router", lr: 1e-3 }, rows).warnings.join(" ")).toMatch(
+      /ignores recipe\.lr:/,
+    );
+    expect(plan({ kind: "router" }, rows).warnings.join(" ")).not.toMatch(
+      /ignores recipe/,
+    );
+    for (const model of [
+      "qwen/qwen3-0.6b",
+      "qwen/qwen3-4b",
+      "qwen/qwen3.5-4b",
+    ]) {
+      expectCode(
+        () => plan({ kind: "router", model }, rows),
+        "recipe_not_supported_for_model",
+        /frozen qwen\/qwen3\.5-2b cut after layer 12.*no other base model/,
+      );
+    }
+    expectCode(
+      () =>
+        plan(
+          { kind: "router", adapter: { kind: "lora", rank: 8, alpha: 16 } },
+          rows,
+        ),
+      "adapter_not_supported",
+      /adapter 'lora' is not supported\. Omit recipe\.adapter/,
+    );
+    expect(
+      plan({ kind: "router", adapter: { kind: "frozen_head" } }, rows)
+        .resolved_config.adapter,
+    ).toEqual({ kind: "frozen_head" });
+
+    // recipe.candidates is the router's candidate list; recipe.models its deprecated alias.
+    const named = plan(
+      { kind: "router", candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"] },
       rows,
     );
-    expect(r8b.resolved_config.model).toBe("qwen/qwen3-8b");
-    expect(r8b.resolved_config.lr).toBeCloseTo(3e-4, 8);
+    expect(named.resolved_config.recipe_params.models).toEqual([
+      "qwen/qwen3-8b",
+      "qwen/qwen3-14b",
+    ]);
+    expect(
+      plan(
+        {
+          kind: "router",
+          candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+          models: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+        },
+        rows,
+      ).resolved_config.recipe_params.models,
+    ).toEqual(["qwen/qwen3-8b", "qwen/qwen3-14b"]);
+    expectCode(
+      () =>
+        plan(
+          {
+            kind: "router",
+            candidates: ["qwen/qwen3-8b", "qwen/qwen3-14b"],
+            models: ["qwen/qwen3-8b", "qwen/qwen3-4b"],
+          },
+          rows,
+        ),
+      "recipe_param_invalid",
+      /candidates and recipe.models/,
+    );
+    expectCode(
+      () => plan({ kind: "sft", candidates: ["qwen/qwen3-8b"] }, rows),
+      "recipe_param_unsupported",
+    );
+
+    // max_seq_len caps each prompt (left truncation in the trainer) and the token estimate.
+    const capped = plan({ kind: "router", max_seq_len: 16 }, rows);
+    expect(capped.resolved_config.recipe_params.max_seq_len).toBe(16);
+    expect(capped.estimated_tokens).toBeLessThanOrEqual(
+      16 * capped.resolved_config.split.train_records,
+    );
+    expect(capped.warnings.join(" ")).toMatch(/exceed 16 tokens/);
+    expectCode(
+      () =>
+        plan(
+          { kind: "router", max_seq_len: 32_768, model: "test/tiny-qwen3" },
+          rows,
+        ),
+      "max_seq_len_exceeds_context",
+    );
   });
 
   it("keeps multi-turn conversations intact under by_session for router splits", () => {
@@ -833,23 +1017,23 @@ describe("planRun", () => {
         );
         continue;
       }
-      expect(model.recipes).toEqual([
-        "distill",
-        "dpo",
-        "grpo",
-        "reward",
-        "sft",
-      ]);
+      expect(model.recipes).toEqual(
+        model.id === "qwen/qwen3.5-2b"
+          ? ["distill", "dpo", "grpo", "reward", "router", "sft"]
+          : ["distill", "dpo", "grpo", "reward", "sft"],
+      );
       expect(model.adapters).toEqual(["lora"]);
       // An "80 GB" H100 reports 79.6 GB to the claim: asking for 80 would never be claimed.
       expect(model.min_gpu_memory_gb).toBeLessThan(79.6);
       const p = plan({ kind: "sft", model: model.id }, records);
       expect(p.resolved_config.template_revision).toBe(model.template_revision);
       expect(p.resolved_config.lr_source).toMatch(/calibrated/);
-      expectCode(
-        () => plan({ kind: "router", model: model.id }, records),
-        "recipe_not_supported_for_model",
-      );
+      if (model.id !== "qwen/qwen3.5-2b") {
+        expectCode(
+          () => plan({ kind: "router", model: model.id }, records),
+          "recipe_not_supported_for_model",
+        );
+      }
     }
     expect(
       bases.filter((m) => m.recipes.length === 0).map((m) => m.id),

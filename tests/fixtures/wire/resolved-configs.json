@@ -111,14 +111,10 @@
     "model": "test/tiny-qwen3",
     "template_revision": "qwen3@3",
     "adapter": {
-      "kind": "lora",
-      "rank": 32,
-      "alpha": 32,
-      "merge_on_export": false,
-      "train_multimodal_projector": false
+      "kind": "frozen_head"
     },
     "lr": 0.000177,
-    "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+    "lr_source": "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)",
     "batch_size": 4,
     "epochs": 1,
     "schedule": "linear",
@@ -129,7 +125,7 @@
     "reduction": "per_example",
     "select": "best",
     "checkpoint_every_steps": 1,
-    "eval_every_steps": 5,
+    "eval_every_steps": 1,
     "optimizer": {
       "kind": "adamw",
       "betas": [
@@ -156,6 +152,7 @@
       },
       "fallback": "strong/m",
       "max_quality_drop": 0.05,
+      "max_seq_len": 2048,
       "rubric": "ok",
       "models": [
         "cheap/m",
@@ -354,7 +351,7 @@
     "reduction": "per_example",
     "select": "best",
     "checkpoint_every_steps": 1,
-    "eval_every_steps": 5,
+    "eval_every_steps": 1,
     "optimizer": {
       "kind": "adamw",
       "betas": [
@@ -374,7 +371,9 @@
     },
     "label_eval_id": null,
     "base_artifact": null,
-    "recipe_params": {}
+    "recipe_params": {
+      "max_seq_len": 2048
+    }
   },
   "embedding": {
     "rule_version": "auto@2",

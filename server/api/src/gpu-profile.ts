@@ -144,6 +144,14 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 200,
     checkpoint_s: 3,
   },
+  // Forward only (frozen backbone, the decision recipe): the rate is Gemma 4 31B's SFT
+  // rate, and RECIPE_SPEED.decision scales it.
+  "gradiated/linden-1": {
+    weights_gb: 62.5,
+    train_tokens_per_s: 1_350,
+    load_s: 200,
+    checkpoint_s: 1,
+  },
   // The CPU dev models (`grad local up --dev-models`): measured, a run trains in
   // 3-6 s and finishes about 10 s after it is claimed on a laptop-class CPU.
   "test/tiny-qwen3": DEV_PROFILE,
@@ -157,15 +165,18 @@ const PROFILES: Record<string, GpuProfile> = {
   },
 };
 
-/** Unknown bases (GRAD_EXTRA_MODELS_JSON, linden-1) are estimated like an 8B. */
+/** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like an 8B. */
 const FALLBACK = PROFILES["qwen/qwen3-8b"] as GpuProfile;
 
 /** Training throughput relative to SFT on the same base (derived from the recipes' passes). */
 const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {
   sft: 1,
   dpo: 0.75, // plus a forward pass of the frozen reference
-  router: 0.85, // prompt only, pooled; padded batches
-  decision: 0.85,
+  // Forward only through 12 of Qwen3.5-2B's 24 layers, each prompt once (held-out ones too),
+  // then the MLP head's fit: 25k groups (44.8M training tokens) took 494 s on an H100, ~7x the
+  // base's SFT rate counting tokenization and the held-out encodes.
+  router: 7,
+  decision: 3, // one forward per question prompt, no backward pass (frozen backbone)
   reward: 0.75,
   distill: 0.35, // the student generates before it trains
   grpo: 0.25, // group rollouts + policy update (+ optional reference KL pass)

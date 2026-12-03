@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.2.0-alpha.18
+  version: 0.2.0-alpha.19
 components:
   schemas:
     IdempotencyKey:
@@ -2654,12 +2654,21 @@ components:
         beta:
           type: number
           exclusiveMinimum: 0
+        candidates:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 160
+          description: "RouterRecipe: the candidate models the router chooses between (default: those scored in your records)."
         models:
           type: array
           items:
             type: string
             minLength: 1
             maxLength: 160
+          description: "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422)."
+          deprecated: true
         max_quality_drop:
           type: number
           minimum: 0
@@ -2725,7 +2734,9 @@ components:
           type: integer
           minimum: 16
           maximum: 32768
-          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window)."
+          description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe:
+            prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of
+            one question's prompt (default 8192); longer records are skipped."
         rubric:
           anyOf:
             - type: string
@@ -4339,6 +4350,34 @@ components:
         mae:
           type: number
           description: "Written by: score heads."
+        qwk:
+          type:
+            - number
+            - "null"
+          description: "Quadratic weighted kappa of the rounded expected score. Written by: score heads."
+        auroc:
+          type:
+            - number
+            - "null"
+          description: "Written by: noul heads."
+        nll:
+          type: number
+          description: Negative log-likelihood at the fitted temperature.
+        init:
+          type:
+            - string
+            - "null"
+          enum:
+            - residual
+            - cold
+            - null
+          description: "The head's start: residual (from zero-shot linden-1) or cold (linden-1's logits unused), whichever was
+            better on the selection fold."
+        zero_shot:
+          type: object
+          properties: {}
+          additionalProperties: {}
+          description: The same metrics for zero-shot linden-1 on the report fold, as it serves (for comparison).
         macro_f1:
           type:
             - number

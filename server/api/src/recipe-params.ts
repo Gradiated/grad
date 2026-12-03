@@ -10,6 +10,7 @@ import { invalid } from "./errors.js";
 /** Recipe-specific RecipeSpec fields and the recipes that use them. */
 const RECIPE_FIELDS = {
   beta: ["dpo"],
+  candidates: ["router"],
   models: ["router"],
   max_quality_drop: ["router"],
   rubric: ["router", "reward"],
@@ -27,7 +28,7 @@ const RECIPE_FIELDS = {
   matryoshka_dims: ["embedding"],
   query_prefix: ["embedding"],
   doc_prefix: ["embedding"],
-  max_seq_len: ["embedding"],
+  max_seq_len: ["embedding", "router", "decision"],
   validator: ["grpo"],
   validator_pattern: ["grpo"],
   system_prompt: ["grpo"],
@@ -66,6 +67,42 @@ export const normalizeGrpoValidator = (
 
   return validator;
 };
+
+/**
+ * A request whose router `candidates` (the name SDKs use) are folded into
+ * `models`, the name the planner, labeling and the trainer read. Sending both
+ * with different lists is a 422.
+ */
+export const withRouterCandidates = <T extends { recipe: RecipeSpec }>(
+  request: T,
+): T => {
+  const { candidates, models } = request.recipe;
+  if (candidates === undefined) return request;
+  if (
+    models !== undefined &&
+    JSON.stringify(models) !== JSON.stringify(candidates)
+  ) {
+    throw invalid(
+      "recipe_param_invalid",
+      "recipe.candidates and recipe.models (its deprecated alias) differ; send only candidates.",
+    );
+  }
+  const { candidates: _alias, ...recipe } = request.recipe;
+
+  return { ...request, recipe: { ...recipe, models: candidates } };
+};
+
+/**
+ * Prompt tokens a router reads when recipe.max_seq_len is unset (its last ones:
+ * recipes/router.py ROUTER_MAX_SEQ_LEN).
+ */
+export const ROUTER_MAX_SEQ_LEN = 8192;
+
+/**
+ * Prompt tokens a decision question may take when recipe.max_seq_len is unset:
+ * longer records are skipped (recipes/decision.py DECISION_MAX_SEQ_LEN).
+ */
+export const DECISION_MAX_SEQ_LEN = 8192;
 
 const DEFAULT_OPTIMIZER: OptimizerSpec = {
   kind: "adamw",
@@ -285,7 +322,7 @@ export const resolveRecipeParams = (
       }
       if (recipe.rubric !== undefined) params.rubric = recipe.rubric;
       break;
-    case "router":
+    case "router": {
       copy(ROUTER_KEYS);
       if (recipe.score_range !== undefined) {
         const [min = Number.NaN, max = Number.NaN] = recipe.score_range;
@@ -303,11 +340,26 @@ export const resolveRecipeParams = (
         }
         if (min !== 0 || max !== 1) params.score_range = [min, max];
       }
+      if (
+        recipe.max_seq_len !== undefined &&
+        options.maxContextTokens !== undefined &&
+        recipe.max_seq_len > options.maxContextTokens
+      ) {
+        throw invalid(
+          "max_seq_len_exceeds_context",
+          `recipe.max_seq_len (${recipe.max_seq_len}) exceeds model '${options.modelId ?? "router"}' max context (${options.maxContextTokens} tokens).`,
+        );
+      }
+      params.max_seq_len = Math.min(
+        recipe.max_seq_len ?? ROUTER_MAX_SEQ_LEN,
+        options.maxContextTokens ?? Number.POSITIVE_INFINITY,
+      );
       if (recipe.rubric !== undefined) {
         params.rubric =
           typeof recipe.rubric === "string" ? recipe.rubric : LABEL_SCORE;
       }
       break;
+    }
     case "grpo": {
       const validator = normalizeGrpoValidator(recipe.validator);
       if (validator === "regex") {
@@ -373,8 +425,24 @@ export const resolveRecipeParams = (
       params.loss = { kind: "grpo", clip_low: clipLow, clip_high: clipHigh };
       break;
     }
+    case "decision":
+      if (
+        recipe.max_seq_len !== undefined &&
+        options.maxContextTokens !== undefined &&
+        recipe.max_seq_len > options.maxContextTokens
+      ) {
+        throw invalid(
+          "max_seq_len_exceeds_context",
+          `recipe.max_seq_len (${recipe.max_seq_len}) exceeds model '${options.modelId ?? "decision"}' max context (${options.maxContextTokens} tokens).`,
+        );
+      }
+      params.max_seq_len = Math.min(
+        recipe.max_seq_len ?? DECISION_MAX_SEQ_LEN,
+        options.maxContextTokens ?? Number.POSITIVE_INFINITY,
+      );
+      break;
     default:
-      // sft and decision: cross_entropy (reduction above).
+      // sft: cross_entropy (reduction above).
       break;
   }
 

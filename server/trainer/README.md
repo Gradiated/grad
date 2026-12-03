@@ -11,8 +11,8 @@ validated by `grad_trainer/artifact_formats.py` against the JSON Schemas in
 | ----------- | --------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `sft`       | LoRA on a causal LM, assistant-only thinking-aware loss, packed | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
 | `dpo`       | LoRA, sigmoid DPO against the base with the adapter disabled    | PEFT adapter (`peft_lora`)                                                  |
-| `router`    | LoRA backbone + per-candidate success head on recorded scores   | adapter + `router_head.safetensors` + `router_config.json` (`router_bundle`) |
-| `decision`  | LoRA (or frozen) backbone + one head per question               | adapter + `decision_head.safetensors` + `decision_config.json`              |
+| `router`    | Per-candidate success head on frozen `qwen/qwen3.5-2b`, layer 12 (fixed) | `router_head.safetensors` + `router_config.json` (`router_bundle`) |
+| `decision`  | Frozen linden-1 + one residual MLP head per question, fitted on cached features | `decision_head.safetensors` + `decision_config.json` (`decision_bundle` v3) |
 | `cartridge` | Input embeddings distilled from the model reading the context   | `cartridge.safetensors`, `gradiated.cartridge/1` (`cartridge`)              |
 | `embedding` | Full encoder fine-tune with in-batch-negative InfoNCE           | transformers + sentence-transformers directory (`encoder_safetensors`)      |
 | `distill`   | LoRA student: on-policy top-k KL to a local teacher, or SFT on its answers | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
@@ -111,8 +111,17 @@ Catalog ids map to Hugging Face repos (`qwen/qwen3-8b` -> `Qwen/Qwen3-8B`, ...).
 `GRAD_MODEL_PATHS='{"qwen/qwen3-8b": "/models/qwen3-8b"}'` or point `GRAD_MODELS_MIRROR` at a
 directory or `s3://bucket/prefix` holding `<id>/` or `<repo>/` (air-gapped installs; S3 objects
 are cached in `GRAD_MODELS_CACHE`). With `HF_HUB_OFFLINE=1` or `GRAD_OFFLINE=1` the trainer
-never downloads and fails with `model_unavailable` instead. `gradiated/linden-1` weights are
-not public and must be provided this way.
+never downloads and fails with `model_unavailable` instead. `gradiated/linden-1` (the decision
+recipe's backbone, pinned to its BF16 commit) is a gated repo: give the trainer an `HF_TOKEN` with
+access, or provide the weights this way.
+
+The decision recipe (`recipes/decision.py`, heads in `decision_heads.py`) runs one frozen forward
+per (record, answered question), then fits the heads on the cached features in seconds. On a GPU,
+`grad_trainer.recipes.decision.train_bundle(records_jsonl, out_dir)` runs the whole recipe without
+a server (it writes `decision.grad.tar.gz` and `eval_report.json`), and `extract_features(records)`
+returns the features for `decision_heads.fit_head`. linden-1 in BF16 is 62 GB of weights, so it
+needs an 80 GB GPU; feature extraction batches `ENCODE_BATCH_TOKENS` (4,096) padded tokens, a longer
+prompt runs alone, and the peak reserved memory is logged (`extract_features` returns it).
 
 Other settings: `GRAD_TRAINER_DEVICE` (default `cuda` when available), `GRAD_TORCH_THREADS`.
 v0 trains on one device.
@@ -163,6 +172,29 @@ holds the same numbers for `estimated_duration_s`.
 | Gemma 4 12B | 37.9 GiB | 48 | 2,900 | 23 s |
 | Gemma 4 26B-A4B | 55.4 GiB | 68 | 4,600 | 21 s |
 | Gemma 4 31B | 73.5 GiB | not trainable in v0 | 1,350 | 145 s |
+
+**Router (frozen Qwen3.5-2B, first 12 layers, MLP head, fla-core 0.6.0, bf16).** The recipe encodes
+prompts once, forward only, in length-sorted batches of at most 65,536 padded tokens / 64 rows,
+then trains the head on the cached states. Measured 2026-12-03 on one H100 80 GB with
+`expandable_segments:True`, after warm-up (fla autotunes per batch size and compiles long widths
+on first use); GB as torch reports them:
+
+| Read | 1k-token prompts | 8k-token prompts | Peak reserved | Batch-1 forward (1k / 8k) |
+| --- | --- | --- | --- | --- |
+| Layer 12 (the router) | 182,600 tokens/s | 178,700 tokens/s | 7.7 GB | 16 ms / 44 ms |
+| Layer 12 without fla-core | 115,900 tokens/s | | 11.3 GB | 35 ms / |
+| All 24 layers | 91,800 tokens/s | 89,800 tokens/s | 9.1 GB | 32 ms / 88 ms |
+
+End to end through `RouterRunner` (two candidates; synthetic prompts of p50 ~1,570 and p95
+~5,600-6,000 tokens, 1-2% left-truncated at 8,192):
+
+| Prompt groups | Wall | Metered training tokens | Head fit | Peak GPU reserved | Peak host RSS |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | 83 s | 1.8M | 1.0 s | 8.3 GB | 3.6 GB |
+| 25,000 | 494 s | 44.8M | 17.4 s (100 epochs x 2 learning rates) | 8.3 GB | 4.9 GB |
+
+The rest of the wall time is model load, tokenization (CPU) and encoding, including the held-out
+folds.
 
 The Qwen3.5+ and Gemma 4 rows (p4): peak from in-process probes at batch 128; tokens/s and
 load to first step from runs through the stack (grad-server, Postgres, S3, one worker; batch 32,

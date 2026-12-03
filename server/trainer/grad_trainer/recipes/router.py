@@ -13,36 +13,104 @@ Records without scores are an error: the trainer never invents labels. Replaying
 against other models or judging them needs the inference service, which the trainer
 doesn't have.
 
-The router is a LoRA'd backbone (``qwen/qwen3-0.6b`` by default) with a linear head giving one
-success logit per candidate, trained with masked BCE on the observed scores. The held-out
-split is divided into two folds by group: the *selection* fold picks the best checkpoint,
-fits a temperature and picks the routing threshold; the *report* fold, never used for any
+The router is one fixed configuration: frozen ``Qwen/Qwen3.5-2B`` (text decoder only, at a
+pinned commit) cut after layer ``ROUTER_LAYER``, read at the prompt's last token (the raw residual
+stream after that layer, no final norm), and an MLP head giving a success logit per candidate:
+``LayerNorm -> Linear(hidden_size, 256) -> GELU -> Dropout(0.15) -> Linear(256, C)``, trained with
+masked BCE on the observed scores. Head kinds live in ``ROUTER_HEADS`` (``ROUTER_HEAD`` is the
+one trained): each builds its module, fits it on the cached states and is recorded in
+``router_config.json`` as ``head``, so another kind needs no new bundle format. A spec naming
+another base model or adapter kind fails before anything loads (``test/*`` dev models stay
+allowed for local trials, cut at half their depth). Only the first ``ROUTER_LAYER`` layers load
+and run; on a GPU, the Gated DeltaNet layers use flash-linear-attention's kernels (``fla-core``),
+and a run without them says so in its warnings. Head-only bundles serve on one shared, truncated
+stock backbone.
+
+Because the backbone is frozen, each prompt is encoded once (``prepare``, metered as training
+tokens; prompts longer than ``max_seq_len``, default ``ROUTER_MAX_SEQ_LEN``, keep their last
+tokens). Training is then one loop step, the head's fit on the cached states: AdamW with weight
+decay for each learning rate of ``MLP_LR_GRID``, early-stopped on the selection fold's masked BCE,
+keeping the best epoch's weights of the best rate. Nothing trains after that: later epochs and
+the loop never replace the kept weights. The held-out split is divided into two folds by group:
+the *selection* fold early-stops and picks the head's learning rate, fits a temperature per
+candidate and picks the routing threshold (or lambda); the *report* fold, never used for any
 choice, gives ``pareto_summary`` (quality drop with a 95% bootstrap CI, offload rate, cost
 savings, ECE).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
+import random
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from ..backends import torch_common as tc
 from ..backends.torch_common import chunk_by_tokens
 from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..artifact_formats import FORMAT_VERSIONS
 from ..metrics import binary_nll, bootstrap_ci, expected_calibration_error, fit_temperature, sigmoid
 from ..splits import two_folds
+from ..telemetry import setup_step
 from ..trainer import EvalResult
 from .base import RecipeRunner
 from .classifier import PooledLMTask
 from .data import prepare_router_records, prompt_key, prompt_messages, record_id
 
+log = logging.getLogger(__name__)
+
 NEVER = math.inf
+#: The one configuration the router recipe trains (see the module docstring). Gradiated Cloud's
+#: router runtime pins the same backbone, commit and layer.
+ROUTER_BASE_MODEL = "qwen/qwen3.5-2b"
+ROUTER_ADAPTER_KIND = "frozen_head"
+#: The backbone commit Gradiated Cloud's router runtime serves the heads on (the same BF16 weights
+#: the trainer reads; ``serving_revision`` in the bundle, as decision_bundle v3 records its own).
+ROUTER_SERVING_REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+#: Conversations whose rendering fingerprints the run's prompt format (``render_sha256``): a
+#: server renders the same ones with the bundle's template and refuses a bundle whose hash
+#: isn't its own. SHA-256 of their rendered texts (generation header included), each followed
+#: by U+001E.
+RENDER_PROBE: tuple[tuple[dict[str, str], ...], ...] = (
+    ({"role": "user", "content": "Hello"},),
+    ({"role": "system", "content": "You are terse."}, {"role": "user", "content": "Summarize: the naïve café cat sat. ✓"}),
+    (
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello! How can I help?"},
+        {"role": "user", "content": "Write SQL for monthly revenue by plan."},
+    ),
+)
+#: Decoder layers the backbone runs: the head reads the residual stream after this layer.
+ROUTER_LAYER = 12
+#: Prompt tokens kept (the last ones) when a run doesn't set max_seq_len.
+ROUTER_MAX_SEQ_LEN = 8192
+#: Encoding batches during prepare: padded tokens and rows per forward pass.
+ENCODE_BATCH_TOKENS = 65536
+ENCODE_BATCH_ROWS = 64
+#: The MLP head's training (MLPHead): AdamW learning rates tried, weight decay, minibatch,
+#: epoch cap and early-stopping patience on the selection fold; without one, a fixed schedule.
+MLP_LR_GRID = (3e-4, 1e-3)
+MLP_DEFAULT_LR = 1e-3
+MLP_WEIGHT_DECAY = 0.01
+MLP_BATCH = 256
+MLP_MAX_EPOCHS = 100
+MLP_PATIENCE = 8
+MLP_FIXED_EPOCHS = 20
+MLP_LAYER_NORM_EPS = 1e-5
+#: Held-out run examples (report_examples): count and size bounds of the run report contract.
+EXAMPLE_LIMIT = 500
+EXAMPLE_MAX_MESSAGES = 24
+EXAMPLE_MAX_CHARS = 4000
+EXAMPLE_MAX_BYTES = 32 * 1024
+EXAMPLES_MAX_BYTES = 4 * 1024 * 1024
 MIN_CANDIDATE_CALIBRATION_SAMPLES = 20
 SMALL_FOLD_WARNING_THRESHOLD = 30
 TRUNCATION_WARNING_THRESHOLD = 0.05
@@ -58,6 +126,173 @@ def _rubric(params: dict[str, Any]) -> str | None:
         "replaying prompts against other models need the inference service; score the dataset "
         "first (dataset.score(judge)) and pass the score name."
     )
+
+
+ROUTER_BACKBONE = f"frozen {ROUTER_BASE_MODEL} cut after layer {ROUTER_LAYER}, with a trained head (adapter '{ROUTER_ADAPTER_KIND}')"
+
+
+def check_router_spec(spec: TrainSpec) -> None:
+    """Fail before loading anything when a spec asks for a backbone the router doesn't train."""
+    model = spec.model.strip().lower()
+    if model != ROUTER_BASE_MODEL and not model.startswith("test/"):
+        raise RecipeConfigError(
+            f"The router recipe trains {ROUTER_BACKBONE} and no other base model; got model '{spec.model}'. Omit model."
+        )
+    kind = spec.adapter.get("kind", ROUTER_ADAPTER_KIND)
+    if kind != ROUTER_ADAPTER_KIND:
+        raise RecipeConfigError(
+            f"The router recipe trains {ROUTER_BACKBONE}; adapter kind '{kind}' is not supported. Omit adapter."
+        )
+
+
+def router_layer(model_id: str, total_layers: int) -> int:
+    """Layers the router runs: ``ROUTER_LAYER`` on its backbone; half the depth of a test model."""
+    if model_id.strip().lower().startswith("test/"):
+        return max(1, total_layers // 2)
+    return ROUTER_LAYER
+
+
+def encode_batches(lengths: Sequence[int]) -> list[list[int]]:
+    """Indices in length order, batched to at most ENCODE_BATCH_TOKENS padded tokens and
+    ENCODE_BATCH_ROWS rows, so prompts of similar length share a forward pass."""
+    order = sorted(range(len(lengths)), key=lambda i: lengths[i])
+    batches: list[list[int]] = []
+    for chunk in chunk_by_tokens(order, lengths, ENCODE_BATCH_TOKENS):
+        batches.extend(chunk[i : i + ENCODE_BATCH_ROWS] for i in range(0, len(chunk), ENCODE_BATCH_ROWS))
+    return batches
+
+
+def masked_bce(logits: torch.Tensor, target: torch.Tensor, observed: torch.Tensor) -> torch.Tensor:
+    """Masked multi-label BCE: an independent sigmoid per candidate (``[batch, C]``), averaged over
+    the scored (prompt, candidate) pairs only, so a missing score is never a failure and gets no
+    gradient. The head's training, its early stopping and the eval losses all use it."""
+    per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
+    return per.sum() / observed.sum().clamp(min=1)
+
+
+class RouterHead:
+    """A head kind: the module that maps a pooled state to one logit per candidate, and its fit
+    on the cached states. Its tensors go in ``router_head.safetensors`` under the module's
+    parameter names; ``router_config.json`` records ``config()`` as ``head``."""
+
+    kind = ""
+
+    def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def fit(
+        self,
+        module: torch.nn.Module,
+        train: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        select: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        seed: int,
+    ) -> tuple[dict[str, float], dict[str, Any]]:  # pragma: no cover - abstract
+        """Fit ``module`` in place on (states, targets, observed); returns the loop's stats (floats)
+        and the run report's ``training`` section (``eval_report.router.training``)."""
+        raise NotImplementedError
+
+    def config(self) -> dict[str, Any]:
+        return {"kind": self.kind}
+
+
+class MLPModule(torch.nn.Module):
+    """LayerNorm -> Linear(hidden_size, hidden) -> GELU (erf) -> Dropout -> Linear(hidden, outputs).
+
+    Parameters ``norm.*``, ``fc1.*``, ``fc2.*`` are the head file's tensors (decision_bundle v3's
+    naming, without the question prefix); the LayerNorm stands in for standardizing the raw
+    residual stream. Dropout is train-only."""
+
+    def __init__(self, hidden_size: int, hidden: int, outputs: int, dropout: float) -> None:
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(hidden_size, eps=MLP_LAYER_NORM_EPS)
+        self.fc1 = torch.nn.Linear(hidden_size, hidden)
+        self.act = torch.nn.GELU()
+        self.drop = torch.nn.Dropout(dropout)
+        self.fc2 = torch.nn.Linear(hidden, outputs)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.drop(self.act(self.fc1(self.norm(x)))))
+
+
+class MLPHead(RouterHead):
+    """The router's head: AdamW with weight decay over a small LR grid, minibatches of cached
+    states, early stopping on the selection fold's masked BCE. The best epoch's weights are
+    kept; later epochs never replace them. Without a selection fold it trains MLP_FIXED_EPOCHS
+    at MLP_DEFAULT_LR."""
+
+    kind = "mlp"
+    hidden = 256
+    dropout = 0.15
+
+    def build(self, hidden_size: int, outputs: int) -> torch.nn.Module:
+        return MLPModule(hidden_size, self.hidden, outputs, self.dropout)
+
+    def config(self) -> dict[str, Any]:
+        return {"kind": self.kind, "hidden": self.hidden, "activation": "gelu_erf", "layer_norm_eps": MLP_LAYER_NORM_EPS}
+
+    def fit(self, module, train, select, seed):  # type: ignore[no-untyped-def]
+        x, y, mask = train
+        initial = {k: v.detach().clone() for k, v in module.state_dict().items()}
+        best: tuple[float, dict[str, torch.Tensor], float, int, int] | None = None
+        grid = MLP_LR_GRID if select is not None else (MLP_DEFAULT_LR,)
+        max_epochs = MLP_MAX_EPOCHS if select is not None else MLP_FIXED_EPOCHS
+        curves: list[dict[str, Any]] = []
+        for lr in grid:
+            module.load_state_dict(initial)
+            torch.manual_seed(seed)
+            order = torch.Generator().manual_seed(seed)
+            opt = torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=MLP_WEIGHT_DECAY)
+            run_best: tuple[float, dict[str, torch.Tensor], int] | None = None
+            epochs = 0
+            curve: list[dict[str, Any]] = []
+            curves.append({"lr": lr, "epochs": curve})
+            for epoch in range(1, max_epochs + 1):
+                epochs = epoch
+                module.train()
+                with torch.enable_grad():
+                    for idx in torch.randperm(len(x), generator=order).split(MLP_BATCH):
+                        idx = idx.to(x.device)
+                        opt.zero_grad()
+                        masked_bce(module(x[idx]), y[idx], mask[idx]).backward()
+                        opt.step()
+                module.eval()
+                with torch.no_grad():
+                    train_loss = float(masked_bce(module(x), y, mask))
+                    score = float(masked_bce(module(select[0]), select[1], select[2])) if select is not None else None
+                curve.append({"epoch": epoch, "train_loss": train_loss, "selection_loss": score})
+                if score is None:
+                    continue
+                if run_best is None or score < run_best[0]:
+                    run_best = (score, {k: v.detach().clone() for k, v in module.state_dict().items()}, epoch)
+                elif epoch - run_best[2] >= MLP_PATIENCE:
+                    break
+            if run_best is None:  # no selection fold: the last epoch
+                run_best = (math.nan, {k: v.detach().clone() for k, v in module.state_dict().items()}, epochs)
+            if best is None or run_best[0] < best[0]:
+                best = (run_best[0], run_best[1], lr, run_best[2], epochs)
+        assert best is not None
+        score, weights, lr, best_epoch, epochs = best
+        module.load_state_dict(weights)
+        module.eval()
+        stats = {"head_lr": lr, "head_best_epoch": float(best_epoch), "head_epochs_run": float(epochs)}
+        if select is not None:
+            stats["head_selection_bce"] = score
+        training = {
+            "lr_grid": list(grid),
+            "lr": lr,
+            "best_epoch": best_epoch,
+            "epochs_run": epochs,
+            "max_epochs": max_epochs,
+            "patience": MLP_PATIENCE if select is not None else None,
+            "early_stopped": select is not None and epochs < max_epochs,
+            "curves": curves,
+        }
+        return stats, training
+
+
+ROUTER_HEADS: dict[str, RouterHead] = {"mlp": MLPHead()}
+#: The head the recipe trains; another kind is one entry in ROUTER_HEADS.
+ROUTER_HEAD = "mlp"
 
 
 class ModelNames:
@@ -105,19 +340,24 @@ def collect_groups(
     candidates: list[str] | None,
     rubric: str | None,
     names: ModelNames | None = None,
+    skipped: dict[str, int] | None = None,
     scale: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
-    """Join observations into prompt groups: {key, prompt, scores{model: q}, costs{model: usd}}.
+    """Join observations into prompt groups: {key, record_id, prompt, scores{model: q}, costs{model: usd}}.
 
-    Scores are rescaled from ``scale`` (``score_range``) to [0, 1]."""
+    Scores are rescaled from ``scale`` (``score_range``) to [0, 1]. ``skipped`` (when given) counts
+    the records left out by reason: ``no_prompt``, ``unscored`` (no usable score) and
+    ``not_a_candidate`` (scores for other models only)."""
     groups: dict[str, dict[str, Any]] = {}
     unscored = 0
+    skipped = {} if skipped is None else skipped
     names = names or ModelNames(candidates)
     wanted = {m.strip().lower() for m in candidates} if candidates else None
     for index, rec in enumerate(records):
         prompt = prompt_messages(rec)
         if not prompt:
             unscored += 1
+            skipped["no_prompt"] = skipped.get("no_prompt", 0) + 1
             continue
         scores = rec.get("scores") or {}
         metadata = rec.get("metadata") or {}
@@ -138,14 +378,16 @@ def collect_groups(
                 observed[names(model)] = value
         else:
             observed = {names(k): v for k, v in scores.items()}
+        reason = "unscored" if not observed else "not_a_candidate"
         if wanted is not None:
             observed = {m: v for m, v in observed.items() if m.lower() in wanted}
         if not observed:
             unscored += 1
+            skipped[reason] = skipped.get(reason, 0) + 1
             continue
         group = groups.setdefault(
             prompt_key(rec),
-            {"key": prompt_key(rec), "session_ids": set(), "prompt": prompt, "obs": {}, "cost": {}},
+            {"key": prompt_key(rec), "record_id": rec.get("id"), "session_ids": set(), "prompt": prompt, "obs": {}, "cost": {}},
         )
         raw_sid = rec.get("session_id")
         if isinstance(raw_sid, str) and raw_sid:
@@ -174,6 +416,7 @@ def collect_groups(
         out.append(
             {
                 "key": group["key"],
+                "record_id": None if group["record_id"] is None else str(group["record_id"]),
                 "session_id": next(iter(sids)) if len(sids) == 1 else None,
                 "prompt": group["prompt"],
                 "scores": {m: sum(v) / len(v) for m, v in group["obs"].items()},
@@ -537,6 +780,34 @@ def pareto_frontier(
     return frontier
 
 
+def oracle_pick(scores: dict[str, float], order: list[str], fallback: str, costs: dict[str, float] | None) -> str:
+    """The cheapest candidate scoring at least the fallback's (else the best scorer, cheapest on ties);
+    without prices, the first such candidate in ``order`` before the fallback. ``scores`` covers every candidate."""
+    pool = [*order, fallback]
+    order_idx = {m: i for i, m in enumerate(order)}
+    fb_score = scores[fallback]
+    if costs is not None:
+        return min(
+            pool,
+            key=lambda m: (
+                0 if scores[m] >= fb_score - 1e-12 else 1,
+                costs[m] if scores[m] >= fb_score - 1e-12 else -scores[m],
+                -scores[m] if scores[m] >= fb_score - 1e-12 else costs[m],
+                0 if m == fallback else 1,
+                order_idx.get(m, len(order)),
+            ),
+        )
+    return min(
+        pool,
+        key=lambda m: (
+            0 if scores[m] >= fb_score - 1e-12 else 1,
+            (1 if m == fallback else 0) if scores[m] >= fb_score - 1e-12 else -scores[m],
+            order_idx.get(m, len(order)),
+            -scores[m],
+        ),
+    )
+
+
 def evaluate_oracle(
     rows: list[tuple[dict[str, float], dict[str, float]]],
     order: list[str],
@@ -544,36 +815,15 @@ def evaluate_oracle(
     costs: dict[str, float] | None,
 ) -> dict[str, Any]:
     """Per prompt, pick cheapest candidate with score >= scores[fallback] (else highest score, cheapest tie-break)."""
-    pool = [*order, fallback]
-    order_idx = {m: i for i, m in enumerate(order)}
     routed_q = 0.0
     deltas = 0.0
     offloaded = 0
     routed_cost = 0.0
     for _, scores in rows:
         fb_score = scores[fallback]
+        chosen = oracle_pick(scores, order, fallback, costs)
         if costs is not None:
-            chosen = min(
-                pool,
-                key=lambda m: (
-                    0 if scores[m] >= fb_score - 1e-12 else 1,
-                    costs[m] if scores[m] >= fb_score - 1e-12 else -scores[m],
-                    -scores[m] if scores[m] >= fb_score - 1e-12 else costs[m],
-                    0 if m == fallback else 1,
-                    order_idx.get(m, len(order)),
-                ),
-            )
             routed_cost += costs[chosen]
-        else:
-            chosen = min(
-                pool,
-                key=lambda m: (
-                    0 if scores[m] >= fb_score - 1e-12 else 1,
-                    (1 if m == fallback else 0) if scores[m] >= fb_score - 1e-12 else -scores[m],
-                    order_idx.get(m, len(order)),
-                    -scores[m],
-                ),
-            )
         routed_q += scores[chosen]
         deltas += fb_score - scores[chosen]
         offloaded += int(chosen != fallback)
@@ -600,7 +850,9 @@ def fit_candidate_temperatures(
     *,
     min_samples: int = MIN_CANDIDATE_CALIBRATION_SAMPLES,
 ) -> tuple[float, dict[str, float]]:
-    """Fit global and per-candidate temperatures (falling back to global when sparse or constant)."""
+    """Fit global and per-candidate temperatures (falling back to global when sparse or constant).
+
+    The objective is ``masked_bce``'s: BCE over the scored (prompt, candidate) pairs only."""
     all_zs: list[float] = []
     all_ys: list[float] = []
     per_cand: dict[str, tuple[list[float], list[float]]] = {m: ([], []) for m in candidates}
@@ -621,6 +873,45 @@ def fit_candidate_temperatures(
         else:
             temperatures[m] = global_t
     return global_t, temperatures
+
+
+def calibration_bins(pairs: Sequence[tuple[float, float]], bins: int = 10) -> list[dict[str, Any]]:
+    """Equal-width bins on predicted P(success): count, mean predicted and mean observed score."""
+    out: list[dict[str, Any]] = []
+    for b in range(bins):
+        lo, hi = b / bins, (b + 1) / bins
+        inside = [(p, y) for p, y in pairs if lo <= p < hi or (b == bins - 1 and p == 1.0)]
+        out.append(
+            {
+                "lo": lo,
+                "hi": hi,
+                "count": len(inside),
+                "mean_predicted": sum(p for p, _ in inside) / len(inside) if inside else None,
+                "mean_observed": sum(y for _, y in inside) / len(inside) if inside else None,
+            }
+        )
+    return out
+
+
+def _bounded_messages(messages: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """A prompt for a run example: at most EXAMPLE_MAX_MESSAGES messages (the system message and the
+    last ones) of at most EXAMPLE_MAX_CHARS each (the last user turn keeps its end, others their start)."""
+    truncated = False
+    kept = list(messages)
+    if len(kept) > EXAMPLE_MAX_MESSAGES:
+        system = [m for m in kept[:1] if m.get("role") == "system"]
+        kept = system + kept[-(EXAMPLE_MAX_MESSAGES - len(system)) :]
+        truncated = True
+    last_user = max((i for i, m in enumerate(kept) if m.get("role") == "user"), default=-1)
+    out = []
+    for i, message in enumerate(kept):
+        content = message.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
+        if len(text) > EXAMPLE_MAX_CHARS:
+            text = text[-EXAMPLE_MAX_CHARS:] if i == last_user else text[:EXAMPLE_MAX_CHARS]
+            truncated = True
+        out.append({"role": str(message.get("role", "user")), "content": text})
+    return out, truncated
 
 
 def _percentile(sorted_vals: Sequence[int], q: float) -> float | None:
@@ -654,6 +945,10 @@ class RouterTask(PooledLMTask):
     metric_name = "eval_loss"
     metric_mode = "min"
     head_file = "router_head.safetensors"
+    default_adapter_kind = ROUTER_ADAPTER_KIND
+    text_only = True
+    #: Training is the head fit alone (``train_step``): no optimizer steps follow it.
+    fixed_steps = 1
 
     def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
         params = spec.params
@@ -661,8 +956,10 @@ class RouterTask(PooledLMTask):
         given = [str(m).strip() for m in params.get("models") or []] or None
         self.names = ModelNames(given)
         scale = score_range(params)
-        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names, scale)
-        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names, scale)
+        self.skipped: dict[str, int] = {}
+        self.records_read = len(train) + len(held_out)
+        train_groups, candidates, unscored_train = collect_groups(train, given, rubric, self.names, self.skipped, scale)
+        eval_groups, _, unscored_eval = collect_groups(held_out, candidates, rubric, self.names, self.skipped, scale)
         if not train_groups:
             raise RecipeDataError(
                 "RouterRecipe needs recorded per-model scores (scores keyed by model id, or "
@@ -674,6 +971,8 @@ class RouterTask(PooledLMTask):
                 "Replaying prompts against other models is not available in the trainer."
             )
         super().__init__(spec, workdir)
+        requested = params.get("max_seq_len") or spec.max_seq_len or ROUTER_MAX_SEQ_LEN
+        self.max_len = tc.text_max_len(self.base.config, int(requested))
         self.candidates = candidates
         self.unscored = unscored_train + unscored_eval
         if self.unscored:
@@ -685,14 +984,24 @@ class RouterTask(PooledLMTask):
         self.order = sorted(others, key=lambda m: self.costs[m]) if self.costs else others
 
         self._raw_token_lengths: list[int] = []
-        self.train = [self._encode(g) for g in train_groups]
+        self.train = [self._encode(g, held_out=False) for g in train_groups]
         keys = [
             str(g["session_id"]) if (spec.split.strategy == "by_session" and g.get("session_id")) else g["key"]
             for g in eval_groups
         ]
-        select, report = two_folds([self._encode(g) for g in eval_groups], keys, spec.split.seed)
+        select, report = two_folds([self._encode(g, held_out=True) for g in eval_groups], keys, spec.split.seed)
         self.select_fold, self.report_fold = select, report
-        self.build_backbone(torch.nn.Linear(self.hidden_size, len(candidates)))
+        torch.manual_seed(spec.seed)
+        self.lora = None
+        self.model = self.base
+        self.head = ROUTER_HEADS[ROUTER_HEAD]
+        self.heads = self.head.build(self.hidden_size, len(candidates)).to(self.device).eval()
+        self.init_optimizer(torch.nn.ModuleDict({"heads": self.heads}))
+        # A frozen backbone's states never change: encode each prompt once (prepare) and fit
+        # the head on the cache (train_step), unless a checkpoint restored it.
+        self.restored = False
+        self.head_fit: dict[str, float] | None = None
+        self.head_training: dict[str, Any] | None = None
         self.calibration: dict[str, Any] = {
             "policy": "utility" if self.costs is not None else "threshold",
             "lambda": None,
@@ -732,7 +1041,7 @@ class RouterTask(PooledLMTask):
 
         return max(self.candidates, key=lambda m: (mean_quality(m), m))
 
-    def _encode(self, group: dict[str, Any]) -> dict[str, Any]:
+    def _encode(self, group: dict[str, Any], *, held_out: bool) -> dict[str, Any]:
         rendered = self.render(group["prompt"], group["key"], add_generation_prompt=True, train_on="last")
         raw_ids = self.tokenize(rendered, None).input_ids
         raw_len = int(len(raw_ids))
@@ -740,46 +1049,105 @@ class RouterTask(PooledLMTask):
         ids = raw_ids[-self.max_len :].copy() if raw_len > self.max_len else raw_ids
         target = torch.tensor([group["scores"].get(m, 0.0) for m in self.candidates])
         observed = torch.tensor([m in group["scores"] for m in self.candidates])
-        return {"ids": ids, "target": target, "observed": observed, "scores": group["scores"]}
+        item = {"ids": ids, "tokens": len(ids), "target": target, "observed": observed, "scores": group["scores"]}
+        if held_out:
+            # For run examples (report_examples, held-out folds only): the prompt as the dataset gave it.
+            item.update(prompt=group["prompt"], record_id=group.get("record_id"), session_id=group.get("session_id"))
+        return item
+
+    def load_base(self, resolved: Any) -> Any:
+        """The text decoder's first ``layer`` layers (see ``tc.load_text_prefix``)."""
+        from transformers import AutoConfig
+
+        config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
+        self.layer = router_layer(resolved.model_id, int(config.get_text_config().num_hidden_layers))
+        if tc.linear_attention_kernels_missing(config, self.device):
+            message = (
+                "flash-linear-attention (fla-core) is not installed: the backbone's Gated DeltaNet layers run "
+                "transformers' PyTorch reference path, which is correct but several times slower. The GPU "
+                "trainer image includes it (requirements-gpu.txt)."
+            )
+            log.warning(message)
+            self.warnings.append(message)
+        with setup_step("model_load"):
+            return tc.load_text_prefix(resolved, self.device, self.layer)
 
     def num_train_items(self) -> int:
         return len(self.train)
 
     def item_tokens(self, index: int) -> int:
-        return len(self.train[index]["ids"])
+        return 0
 
-    def _batch_loss(self, items: list[dict[str, Any]], n: int, *, grad: bool) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.heads(self.pooled([it["ids"] for it in items], grad=grad))
-        target = torch.stack([it["target"] for it in items]).to(self.device)
-        observed = torch.stack([it["observed"] for it in items]).to(self.device).float()
-        per = F.binary_cross_entropy_with_logits(logits, target, reduction="none") * observed
-        per_group = per.sum(1) / observed.sum(1).clamp(min=1)
-        return per_group.sum() / n, logits
+    def planned_prep_tokens(self) -> int:
+        return sum(it["tokens"] for it in self.train)
 
-    def accumulate(self, indices: list[int]) -> dict[str, float]:
-        lengths = [len(it["ids"]) for it in self.train]
-        total = 0.0
-        for chunk in chunk_by_tokens(indices, lengths, self.micro_batch_tokens):
-            loss, _ = self._batch_loss([self.train[i] for i in chunk], len(indices), grad=True)
-            loss.backward()
-            total += float(loss.detach())
-        return {"loss": total}
+    def pooled(self, sequences: list[Any], *, grad: bool = False, media: Any = None) -> torch.Tensor:
+        """Last-token states after layer ``layer`` of right-padded prompts, float32."""
+        ids, mask = tc.padded_batch(sequences, self.pad_id, self.device)
+        with torch.no_grad():
+            hidden = self.base(input_ids=ids, attention_mask=mask).last_hidden_state
+        return tc.last_token_pool(hidden, mask).float()
+
+    def prepare(self) -> int:
+        """Encode every prompt's state once, in length-sorted batches; the token ids are then dropped.
+
+        Only training prompts are metered, like held-out evals elsewhere.
+        """
+        items = [*self.train, *self.select_fold, *self.report_fold]
+        for batch in encode_batches([it["tokens"] for it in items]):
+            states = self.pooled([items[i]["ids"] for i in batch]).cpu()
+            for i, state in zip(batch, states):
+                items[i]["state"] = state
+                items[i].pop("ids", None)
+        return self.planned_prep_tokens()
+
+    def _stack(self, items: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return tuple(  # type: ignore[return-value]
+            torch.stack([it[k] for it in items]).to(self.device).float() for k in ("state", "target", "observed")
+        )
+
+    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
+        """The head fit (see the module docstring); a head restored from a checkpoint is kept."""
+        if not self.restored and self.train:
+            select = self._stack(self.select_fold) if self.select_fold else None
+            started = time.perf_counter()
+            self.head_fit, self.head_training = self.head.fit(self.heads, self._stack(self.train), select, self.spec.seed)
+            self.head_fit["head_fit_seconds"] = time.perf_counter() - started
+            if select is None:
+                self.warnings.append(
+                    f"No selection fold: the head trained a fixed {MLP_FIXED_EPOCHS} epochs at lr {MLP_DEFAULT_LR:g}, "
+                    "without early stopping."
+                )
+        self.heads.eval()
+        stats = {"loss": self._fold_loss(self.train) if self.train else 0.0, "grad_norm": 0.0}
+        stats.update(self.head_fit or {})
+        return stats
+
+    def load_weights(self, directory: Path) -> None:
+        super().load_weights(directory)
+        self.restored = True
+
+    def _features(self, items: list[dict[str, Any]], *, grad: bool) -> torch.Tensor:
+        if all("state" in it for it in items):
+            return torch.stack([it["state"] for it in items]).to(self.device)
+        return self.pooled([it["ids"] for it in items])
 
     def _logits(self, items: list[dict[str, Any]]) -> list[list[float]]:
         out: list[list[float]] = []
         with torch.no_grad():
-            for start in range(0, len(items), 32):
-                part = items[start : start + 32]
-                out.extend(self.heads(self.pooled([it["ids"] for it in part], grad=False)).cpu().tolist())
+            for start in range(0, len(items), 1024):
+                part = items[start : start + 1024]
+                out.extend(self.heads(self._features(part, grad=False)).cpu().tolist())
         return out
 
     def _fold_loss(self, items: list[dict[str, Any]]) -> float:
-        with torch.no_grad():
-            total = 0.0
-            for start in range(0, len(items), 32):
-                loss, _ = self._batch_loss(items[start : start + 32], len(items), grad=False)
-                total += float(loss)
-        return total
+        """``masked_bce`` over the fold (the selection and held-out eval losses)."""
+        if not items:
+            return 0.0
+        target = torch.stack([it["target"] for it in items]).to(self.device).float()
+        observed = torch.stack([it["observed"] for it in items]).to(self.device).float()
+        logits = torch.tensor(self._logits(items), device=self.device)
+        return float(masked_bce(logits, target, observed))
 
     def evaluate(self) -> EvalResult | None:
         if not self.select_fold:
@@ -976,8 +1344,99 @@ class RouterTask(PooledLMTask):
             "baselines": baselines,
             "pareto_curve": curve,
             "truncation_stats": trunc_stats,
+            "head_fit": self.head_fit,
+            "router": self._router_section(report_rows_all, len(report_rows)),
             "warnings": warnings,
         }
+
+    def _router_section(self, report_rows: list[tuple[dict[str, float], dict[str, float]]], complete: int) -> dict[str, Any]:
+        """``eval_report.router`` (run report contract v1): backbone, head, data, training, calibration."""
+        folds = (self.train, self.select_fold, self.report_fold)
+        masked = sum(len(self.candidates) - len(it["scores"]) for items in folds for it in items)
+        return {
+            "version": 1,
+            "backbone": {
+                "model": self.resolved.model_id,
+                "revision": self.resolved.revision,
+                "layer": self.layer,
+                "frozen": True,
+                "max_seq_len": self.max_len,
+            },
+            "head": self.head.config(),
+            "data": {
+                "records": self.records_read,
+                "prompts": {"train": len(self.train), "selection": len(self.select_fold), "report": len(self.report_fold)},
+                "skipped": {reason: self.skipped.get(reason, 0) for reason in ("no_prompt", "unscored", "not_a_candidate")},
+                "masked_pairs": masked,
+                "complete_report_prompts": complete,
+            },
+            "training": self.head_training,
+            "calibration": {
+                "all": calibration_bins([(p[m], s[m]) for p, s in report_rows for m in self.candidates if m in s]),
+                "candidates": {
+                    m: calibration_bins([(p[m], s[m]) for p, s in report_rows if m in s]) for m in self.candidates
+                },
+            },
+        }
+
+    def report_examples(self) -> list[dict[str, Any]]:
+        """Held-out run examples (run report contract v1, at most EXAMPLE_LIMIT, size-bounded): the
+        report fold, then the selection fold, each in an order fixed by the split seed."""
+        temperatures = self.calibration["temperatures"]
+        threshold = self.calibration.get("threshold")
+        lam = self.calibration.get("lambda")
+        utility = self.calibration.get("policy") == "utility" and self.costs is not None
+        examples: list[dict[str, Any]] = []
+        total = 0
+        for fold, items in (("report", self.report_fold), ("selection", self.select_fold)):
+            order = list(range(len(items)))
+            random.Random(self.spec.split.seed).shuffle(order)
+            order = order[: max(0, EXAMPLE_LIMIT - len(examples))]
+            chosen = [items[i] for i in order]
+            for item, (probs, scores) in zip(chosen, self._calibrated_rows(chosen, temperatures)):
+                pick = (
+                    route_utility(probs, self.order, self.fallback, self.costs, lam)
+                    if utility and self.costs is not None
+                    else route(probs, self.order, self.fallback, NEVER if threshold is None else threshold)
+                )
+                complete = all(m in scores for m in self.candidates)
+                messages, truncated = _bounded_messages(item["prompt"])
+                example = {
+                    "id": f"e{len(examples)}",
+                    "record_id": item.get("record_id"),
+                    "session_id": item.get("session_id"),
+                    "fold": fold,
+                    "messages": messages,
+                    "truncated": truncated,
+                    "router": {
+                        "scores": dict(scores),
+                        "probabilities": probs,
+                        "pick": pick,
+                        "oracle": oracle_pick(scores, self.order, self.fallback, self.costs) if complete else None,
+                        "quality_kept": (scores[pick] >= scores[self.fallback]) if pick in scores and self.fallback in scores else None,
+                        "cheaper": (self.costs[pick] < self.costs[self.fallback]) if self.costs is not None else None,
+                    },
+                    "decision": None,
+                }
+                size = len(json.dumps(example, ensure_ascii=False).encode())
+                while size > EXAMPLE_MAX_BYTES and len(example["messages"]) > 1:
+                    example["messages"] = example["messages"][1:]
+                    example["truncated"] = True
+                    size = len(json.dumps(example, ensure_ascii=False).encode())
+                if size > EXAMPLE_MAX_BYTES or total + size > EXAMPLES_MAX_BYTES:
+                    continue
+                total += size
+                examples.append(example)
+        return examples
+
+    def fingerprint(self) -> str:
+        """The router's contract fingerprint (docs/ARTIFACT_FORMATS.md): SHA-256 of the canonical JSON
+        ``{"candidates": sorted, "fallback": ...}``, as the SDKs compute it to check a deployed router."""
+        canonical = json.dumps(
+            {"candidates": sorted(self.candidates), "fallback": self.fallback},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
     def router_config(self) -> dict[str, Any]:
         policy = self.calibration.get("policy", "threshold")
@@ -999,6 +1458,7 @@ class RouterTask(PooledLMTask):
             "route_order": self.order,
             "fallback_model": self.fallback,
             "pricing": self.costs,
+            "fingerprint": self.fingerprint(),
             "max_quality_drop": self.max_quality_drop,
             "rule": rule,
             **self.calibration,
@@ -1006,12 +1466,35 @@ class RouterTask(PooledLMTask):
             "head_file": self.head_file,
         }
 
+    def render_sha256(self) -> str:
+        """SHA-256 of ``RENDER_PROBE`` rendered as this run renders prompts (see ``_encode``)."""
+        digest = hashlib.sha256()
+        for index, messages in enumerate(RENDER_PROBE):
+            rendered = self.render(list(messages), f"probe-{index}", add_generation_prompt=True, train_on="last")
+            digest.update(rendered.text.encode() + b"\x1e")
+        return digest.hexdigest()
+
+    def backbone_manifest(self) -> dict[str, Any]:
+        serving = ROUTER_SERVING_REVISION if self.spec.model.strip().lower() == ROUTER_BASE_MODEL else None
+        return {
+            **super().backbone_manifest(),
+            "layer": self.layer,
+            "head": self.head.config(),
+            "serving_revision": serving,
+            "render_sha256": self.render_sha256(),
+        }
+
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         self.export_backbone(directory, params)
         (directory / "router_config.json").write_text(json.dumps(self.router_config(), indent=2, sort_keys=True))
 
     def manifest(self) -> dict[str, Any]:
-        return {**self.backbone_manifest(), "candidates": self.candidates, "fallback_model": self.fallback}
+        return {
+            **self.backbone_manifest(),
+            "candidates": self.candidates,
+            "fallback_model": self.fallback,
+            "fingerprint": self.fingerprint(),
+        }
 
 
 class RouterRunner(RecipeRunner):
@@ -1021,6 +1504,7 @@ class RouterRunner(RecipeRunner):
         return spec.split.strategy
 
     def prepare_records(self, spec: TrainSpec, records: Sequence[dict[str, Any]]) -> Sequence[dict[str, Any]]:
+        check_router_spec(spec)
         return prepare_router_records(records, spec.split.strategy)
 
     def build_task(self, spec, train, held_out, workdir, base):  # type: ignore[no-untyped-def]

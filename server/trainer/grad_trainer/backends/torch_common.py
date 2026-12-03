@@ -116,6 +116,53 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
     return model.to(device)
 
 
+def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int) -> Any:
+    """The text decoder's first ``layers`` layers, frozen, in eval mode: its ``last_hidden_state``
+    is the raw residual stream after layer ``layers`` (the final norm is an identity).
+
+    Only those layers' weights load; the rest of the checkpoint (later layers, a multimodal
+    checkpoint's vision tower, the LM head) is never computed. A multimodal checkpoint
+    (``*ForConditionalGeneration``, e.g. Qwen3.5) loads as its own class so the weight names
+    match, and its language model is kept.
+    """
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
+    text = config.get_text_config()
+    total = int(text.num_hidden_layers)
+    if not 1 <= layers <= total:
+        raise RecipeConfigError(f"Model '{resolved.model_id}' has {total} layers; cannot keep the first {layers}.")
+    text.num_hidden_layers = layers
+    if getattr(text, "layer_types", None):
+        text.layer_types = list(text.layer_types)[:layers]
+    arch = next(iter(getattr(config, "architectures", None) or []), "")
+    cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
+    model = (cls or AutoModelForCausalLM).from_pretrained(
+        str(resolved.path),
+        config=config,
+        dtype=pick_dtype(device),
+        attn_implementation={"text_config": "sdpa"} if cls is not None else "sdpa",
+        trust_remote_code=False,
+    )
+    inner = model.model
+    decoder = inner.language_model if cls is not None else inner
+    decoder.norm = torch.nn.Identity()
+    decoder.config.use_cache = False
+    del model, inner
+    return decoder.to(device).eval().requires_grad_(False)
+
+
+def linear_attention_kernels_missing(config: Any, device: torch.device) -> bool:
+    """Whether a model with linear-attention layers (Qwen3.5's Gated DeltaNet) would run them on
+    transformers' PyTorch reference path on this GPU: correct, but several times slower than
+    flash-linear-attention's kernels (``fla-core``, in the GPU image)."""
+    import importlib.util
+
+    types = set(getattr(config.get_text_config(), "layer_types", None) or ())
+    return device.type == "cuda" and "linear_attention" in types and importlib.util.find_spec("fla") is None
+
+
 def packable(config: Any) -> bool:
     """Whether examples can share a row: every layer is softmax attention (full or sliding window),
     which varlen cuts at example boundaries. Linear-attention layers (Qwen3.5's Gated DeltaNet)

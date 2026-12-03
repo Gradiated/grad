@@ -302,7 +302,8 @@ class RouterRecipe(Recipe):
     """Learns which candidate model to call per request, within ``max_quality_drop`` of the best.
 
     Attributes:
-        model: Router backbone, ``"qwen/qwen3-0.6b"`` by default.
+        model: Router backbone: always frozen ``"qwen/qwen3.5-2b"`` cut after layer 12, with a
+            trained head (adapter ``frozen_head``); the server rejects any other model or adapter.
         models: Candidate models; by default the models scored in your records.
         max_quality_drop: Quality the router may trade for cost (``0.02``).
         rubric: How quality is measured: a score name already on your records
@@ -315,6 +316,7 @@ class RouterRecipe(Recipe):
             (default: the best-scoring candidate).
         score_range: The ``(min, max)`` your scores use, such as ``(1, 5)`` or ``(1, 10)``; they
             are rescaled to [0, 1]. By default scores are in [0, 1]; booleans count as 1 and 0.
+        max_seq_len: Prompt tokens the router reads, keeping the last ones (server default 8192).
     """
 
     kind: ClassVar[str] = "router"
@@ -324,6 +326,7 @@ class RouterRecipe(Recipe):
     pricing: Mapping[str, Any] | None = None
     fallback: Any = None
     score_range: tuple[float, float] | None = None
+    max_seq_len: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -335,6 +338,10 @@ class RouterRecipe(Recipe):
             if self.rubric is not None and not isinstance(self.rubric, str):
                 raise ValueError("RouterRecipe(score_range=...) rescales scores on your records; a Judge or Rubric labels them in [0, 1].")
             self.score_range = (float(low_high[0]), float(low_high[1]))
+        if self.max_seq_len is not None and (
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+        ):
+            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
         if self.rubric is not None and not isinstance(self.rubric, str):
             rubric = coerce_rubric(self.rubric)
             if rubric.local_scorers or rubric.group_scorers or any(isinstance(i, StatefulScorer) for i in rubric.items):
@@ -364,7 +371,7 @@ class RouterRecipe(Recipe):
         out: dict[str, Any] = {}
         if self.models is not None:
             out["models"] = list(self.models)
-        for key in ("max_quality_drop", "rubric", "pricing", "fallback"):
+        for key in ("max_quality_drop", "rubric", "pricing", "fallback", "max_seq_len"):
             value = getattr(self, key)
             if value is not None:
                 out[key] = value
@@ -375,21 +382,33 @@ class RouterRecipe(Recipe):
 
 @dataclass(kw_only=True)
 class DecisionModelRecipe(Recipe):
-    """Calibrated multi-head decision model (``choice`` / ``noul`` / ``score`` questions).
+    """Calibrated answers to ``choice`` / ``noul`` / ``score`` questions: one head per question
+    on frozen ``gradiated/linden-1``, deployable with ``grad deploy`` and called through
+    SystemOne (``/v1/systemone``).
 
     Attributes:
-        model: ``gradiated/linden-1``, chosen by the recipe.
+        model: ``gradiated/linden-1``, the only backbone (omit it).
         loss: Chosen per question type; overriding it is not available in v0.
         split: ``splits.BySession(0.15)`` by default.
+        max_seq_len: Maximum tokens of one question's prompt (default 8192); longer records
+            are skipped.
     """
 
     kind: ClassVar[str] = "decision"
     loss: Any = None
+    max_seq_len: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.loss is not None:
             raise _unsupported("DecisionModelRecipe", "loss=", "the loss is chosen per question type by the recipe.")
+        if self.max_seq_len is not None and (
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+        ):
+            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
+
+    def _extra_spec(self) -> dict[str, Any]:
+        return {} if self.max_seq_len is None else {"max_seq_len": self.max_seq_len}
 
 
 @dataclass(kw_only=True)

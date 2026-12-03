@@ -106,8 +106,11 @@ class RecipeTests(unittest.TestCase):
     def test_router(self) -> None:
         self.assertEqual(RouterRecipe().to_spec(), {"kind": "router"})
         artifact = grad.Artifact.from_api({"id": "x@1", "name": "x", "version": "1"})
-        spec = RouterRecipe(model="qwen/qwen3-0.6b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05).to_spec()
-        self.assertEqual(spec, {"kind": "router", "model": "qwen/qwen3-0.6b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05})
+        spec = RouterRecipe(model="qwen/qwen3.5-4b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05, max_seq_len=4096).to_spec()
+        self.assertEqual(
+            spec,
+            {"kind": "router", "model": "qwen/qwen3.5-4b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05, "max_seq_len": 4096},
+        )
         self.assert_contract(spec)
         stars = RouterRecipe(rubric="stars", score_range=(1, 5)).to_spec()
         self.assertEqual(stars, {"kind": "router", "rubric": "stars", "score_range": [1.0, 5.0]})
@@ -117,6 +120,9 @@ class RecipeTests(unittest.TestCase):
                 RouterRecipe(score_range=bad)  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "score_range"):
             RouterRecipe(models=["a/b", "c/d"], rubric=grad.Judge(model="m/judge", name="ok"), score_range=(1, 5))
+        for bad in (8, 40000, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "max_seq_len"):
+                RouterRecipe(max_seq_len=bad)  # type: ignore[arg-type]
         labelled = RouterRecipe(rubric="resolved", pricing={"cheap/m": 0.001, "strong/m": 1}, fallback="strong/m").to_spec()
         self.assertEqual(labelled, {"kind": "router", "rubric": "resolved", "pricing": {"cheap/m": 0.001, "strong/m": 1.0}, "fallback": "strong/m"})
         self.assert_contract(labelled)
@@ -142,6 +148,11 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(split, {"strategy": "by_session", "eval_fraction": 0.15})
         with self.assertRaises(grad.NotAvailableInV0Error):
             DecisionModelRecipe(loss=losses.CrossEntropy())
+        # The model defaults to linden-1 on the server; max_seq_len caps one question's prompt.
+        self.assertEqual(coerce_recipe(DecisionModelRecipe(max_seq_len=4096))[0], {"kind": "decision", "max_seq_len": 4096})
+        for bad in (8, 40000, True, 1.5):
+            with self.assertRaises(ValueError):
+                DecisionModelRecipe(max_seq_len=bad)  # type: ignore[arg-type]
 
     def test_cartridge_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -32,8 +32,6 @@ const QWEN_LRS = {
     rl: 5e-5,
     grpo: 5e-5,
     dpo: 3e-5,
-    router: 5e-4,
-    decision: 5e-4,
     distill: 3e-4,
     reward: 1.5e-4,
   },
@@ -42,8 +40,6 @@ const QWEN_LRS = {
     rl: 4e-5,
     grpo: 4e-5,
     dpo: 3e-5,
-    router: 5e-4,
-    decision: 4e-4,
     distill: 2.5e-4,
     reward: 1.2e-4,
   },
@@ -52,7 +48,6 @@ const QWEN_LRS = {
     rl: 3e-5,
     grpo: 3e-5,
     dpo: 2.5e-5,
-    router: 4e-4,
     cartridge: 1.2e-2,
     distill: 2e-4,
     reward: 1e-4,
@@ -62,7 +57,6 @@ const QWEN_LRS = {
     rl: 2.5e-5,
     grpo: 2.5e-5,
     dpo: 2e-5,
-    router: 3e-4,
     cartridge: 1e-2,
     distill: 2e-4,
     reward: 1e-4,
@@ -123,13 +117,14 @@ const base = (
   lrs: Partial<Record<RecipeKind | "rl", number>>,
   charsPerToken: number,
   modalities: Modality[],
+  defaultFor: RecipeKind[] = [],
 ): CatalogEntry => ({
   id,
   hf_repo: hfRepo,
   family: "llm",
   modalities,
   adapters: ["lora"],
-  default_for: [],
+  default_for: defaultFor,
   price_per_million_tokens_usd: price,
   max_context_tokens: maxContextTokens,
   template_revision: template,
@@ -166,7 +161,7 @@ const encoder = (
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
-  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.15, 8, ["lora"], ["router"]),
+  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.15, 8, ["lora"], []),
   qwen("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", 0.22, 12, ["lora"], []),
   qwen(
     "qwen/qwen3-4b",
@@ -189,7 +184,8 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // prettier-ignore
   ...[
     base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4.5, ["text", "image"]),
+    // The router recipe's only backbone (frozen, cut after layer 12; its MLP head picks its own LR from a grid, so this one is unused).
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], ["router"]),
     base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
     base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
     base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
@@ -200,18 +196,24 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
     base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
   ],
+  // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
+  // (record, question) prompt, with per-question heads fitted on the cached states (its
+  // LR is unused). The trainer pins the BF16 commit (models.py). min_gpu_memory_gb, an
+  // estimate: 62.5 GB of BF16 weights, about 7 GB of activations for a 4,096-token batch
+  // (16,384 tokens peaked at 90.3 GB on a B300), up to about 13 GB for one 8,192-token
+  // prompt, plus the CUDA context: an 80 GB GPU. Context: linden-1's own request limit.
   {
     id: "gradiated/linden-1",
-    hf_repo: null,
+    hf_repo: "gradiated/linden-1",
     family: "llm",
     modalities: ["text"],
-    adapters: ["lora", "frozen_head"],
+    adapters: ["frozen_head"],
     default_for: ["decision"],
     price_per_million_tokens_usd: 0.2,
-    max_context_tokens: 16_384,
-    template_revision: "systemone@1",
+    max_context_tokens: 32_768,
+    template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
-    min_gpu_memory_gb: 16,
+    min_gpu_memory_gb: 78,
   },
   encoder(
     "baai/bge-small-en-v1.5",
