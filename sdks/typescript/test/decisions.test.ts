@@ -464,3 +464,65 @@ describe("review regressions", () => {
     expect(bodies(server)[0].questions.category.instructions).toBe("Which team should handle it? (trained)");
   });
 });
+
+describe("re-check regressions", () => {
+  const moodCloud = (criteria: unknown[], levels?: unknown) =>
+    cloud({
+      ...ADAPTER,
+      questions: { mood: { type: "score", options: criteria.map((_, i) => String(i)), instructions: "How upset?", criteria, ...(levels !== undefined ? { levels } : {}) } },
+    });
+  const checkMood = async (server: FakeServer, schema: z.ZodObject) => (await makeGrad(server).grad.decision("support-triage", { schema }).check());
+
+  it("1: a reversed text scale or a partly described numeric scale is an error", async () => {
+    const Ordinal = z.object({ mood: g.ordinal(z.enum(["low", "mid", "high"])).describe("How upset?") });
+    const reversed = await checkMood(moodCloud(["high", "mid", "low"]), Ordinal);
+    expect(reversed.ok).toBe(false);
+    expect(reversed.errors[0]).toContain('mood: trained on levels ["high","mid","low"], your schema\'s are ["low","mid","high"]');
+    expect((await checkMood(moodCloud(["calm", "annoyed", "furious"]), Ordinal)).ok).toBe(false);
+    expect((await checkMood(moodCloud(["low", "mid", "high"]), Ordinal)).ok).toBe(true);
+    const Described = z.object({ mood: g.ordinal(g.options(z.enum(["low", "mid", "high"]), { low: "Calm", mid: "Annoyed", high: "Furious" })).describe("How upset?") });
+    expect((await checkMood(moodCloud(["Calm", "Annoyed", "Furious"]), Described)).ok).toBe(true);
+    expect((await checkMood(moodCloud(["Furious", "Annoyed", "Calm"]), Described)).ok).toBe(false);
+
+    const ZeroBased = z.object({ mood: z.number().int().min(0).max(2).describe("How upset?") });
+    const shifted = await checkMood(moodCloud(["1 - calm", "2", "3"]), ZeroBased);
+    expect(shifted.ok).toBe(false);
+    expect(shifted.errors[0]).toContain('mood: trained on levels ["1 - calm","2","3"], your schema\'s are [0,1,2]');
+    const OneBased = z.object({ mood: z.number().int().min(1).max(3).describe("How upset?") });
+    expect((await checkMood(moodCloud(["1 - calm", "2", "3: furious"]), OneBased)).ok).toBe(true);
+    expect((await checkMood(moodCloud(["0 issues", "1-2 issues", "3+ issues"]), ZeroBased)).ok).toBe(true);
+    expect((await checkMood(moodCloud([0, 1, 2]), ZeroBased)).ok).toBe(true);
+  });
+
+  it("4: malformed levels throw instead of being dropped", async () => {
+    for (const levels of [[1, 2], "123", [1, 2, 3, 4]]) {
+      await expect(makeGrad(moodCloud(["a", "b", "c"], levels)).grad.model("support-triage").contract()).rejects.toThrow(/malformed levels/);
+    }
+  });
+
+  it("5: a failed router metadata load falls back at once until the backoff passes", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const ROUTER = TASK.replace("support-triage", "support-router");
+    const adapter = { format: "router_bundle", candidates: ["openai/gpt-5-mini", "openai/gpt-5.5"], fallback_model: "openai/gpt-5.5" };
+    const server = new FakeServer()
+      .on("GET", "/v1/whoami", json({ workspace_id: WS, deployment_mode: "cloud" }))
+      .on("GET", "/api/v1/credentials/current", json({ workspace_id: WS, organization_slug: "acme" }))
+      .on("GET", ROUTER, json({ error: { message: "down" } }, 503))
+      .on("POST", "/v1/systemone", json({ error: { message: "down" } }, 503));
+    const { grad } = makeGrad(server);
+    const router = grad.router("support-router", { fallback: "openai/gpt-5.5" });
+    const messages = [{ role: "user" as const, content: "hi" }];
+    expect((await router.select(messages, { timeoutMs: 1_000 })).fallback).toBe(true);
+    const loads = server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/tasks/")).length;
+    const started = Date.now();
+    for (let i = 0; i < 5; i++) expect((await router.select(messages, { timeoutMs: 1_000 })).fallback).toBe(true);
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(server.calls.filter((c) => c.method === "GET" && c.url.pathname.includes("/tasks/")).length).toBe(loads);
+    // A cold handle with no fallback doesn't wait for a load per call either.
+    const cold = grad.router("support-router");
+    await expect(cold.select(messages)).rejects.toThrow();
+    const coldStarted = Date.now();
+    await expect(cold.select(messages)).rejects.toThrow();
+    expect(Date.now() - coldStarted).toBeLessThan(100);
+  });
+});

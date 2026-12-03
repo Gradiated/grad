@@ -502,12 +502,18 @@ func contractQuestion(name string, raw, definition any) (ContractQuestion, error
 	if !q.has("criteria") {
 		wording = asOmap(definition)
 	}
-	levels, _ := plain(q.get("levels")).([]any)
-	if levels == nil {
-		levels, _ = plain(asOmap(definition).get("levels")).([]any)
+	rawLevels := plain(q.get("levels"))
+	if rawLevels == nil {
+		rawLevels = plain(asOmap(definition).get("levels"))
 	}
-	if len(levels) != len(options) {
-		levels = nil
+	var levels []any
+	if rawLevels != nil {
+		list, ok := rawLevels.([]any)
+		if kind != "score" || !ok || len(list) != len(options) {
+			// A malformed scale can't be checked; dropping it would pass a mismatch silently.
+			return ContractQuestion{}, fmt.Errorf("grad: the deployed question %q has malformed levels (one per option, score questions only)", name)
+		}
+		levels = list
 	}
 	if !wording.has("criteria") {
 		return ContractQuestion{Name: name, Type: kind, Options: options, Levels: levels}, nil

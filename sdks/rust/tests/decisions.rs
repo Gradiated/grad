@@ -815,26 +815,58 @@ async fn review_regressions() {
         urgency: u8,
     }
     let srv = MockServer::start(cloud_with(adapter(), answering));
-    let check = client(&srv).decision::<Renumbered>("support-triage").unwrap().check().await.unwrap();
+    let check = client(&srv)
+        .decision::<Renumbered>("support-triage")
+        .unwrap()
+        .check()
+        .await
+        .unwrap();
     assert!(!check.ok());
-    assert!(check.errors[0].contains(r#"urgency: trained on levels ["1","2","3","4","5"], your schema's are [0,1,2,3,4]"#), "{:?}", check.errors);
+    assert!(
+        check.errors[0].contains(
+            r#"urgency: trained on levels ["1","2","3","4","5"], your schema's are [0,1,2,3,4]"#
+        ),
+        "{:?}",
+        check.errors
+    );
     #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
     struct Urgency {
         /// How urgent is it?
         #[schemars(range(min = 1, max = 5))]
         urgency: u8,
     }
-    let with_levels = |levels: Value| {
-        json!({"format": "decision_bundle", "questions": {"urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["calm", "b", "c", "d", "urgent"], "levels": levels}}})
-    };
+    let with_levels = |levels: Value| json!({"format": "decision_bundle", "questions": {"urgency": {"type": "score", "options": ["0", "1", "2", "3", "4"], "instructions": "How urgent is it?", "criteria": ["calm", "b", "c", "d", "urgent"], "levels": levels}}});
     let reversed = MockServer::start(cloud_with(with_levels(json!([5, 4, 3, 2, 1])), answering));
-    assert!(!client(&reversed).decision::<Urgency>("support-triage").unwrap().check().await.unwrap().ok());
+    assert!(!client(&reversed)
+        .decision::<Urgency>("support-triage")
+        .unwrap()
+        .check()
+        .await
+        .unwrap()
+        .ok());
     let same = MockServer::start(cloud_with(with_levels(json!([1, 2, 3, 4, 5])), answering));
     let handle = client(&same).decision::<Urgency>("support-triage").unwrap();
     assert!(handle.check().await.unwrap().ok());
-    assert_eq!(handle.decide(&json!("x"), DecideOptions::default()).await.unwrap().data.unwrap().urgency, 3);
-    let contract = client(&same).model("support-triage").unwrap().contract(false).await.unwrap();
-    assert_eq!(contract.to_json()["decision"]["questions"]["urgency"]["levels"], json!([1, 2, 3, 4, 5]));
+    assert_eq!(
+        handle
+            .decide(&json!("x"), DecideOptions::default())
+            .await
+            .unwrap()
+            .data
+            .unwrap()
+            .urgency,
+        3
+    );
+    let contract = client(&same)
+        .model("support-triage")
+        .unwrap()
+        .contract(false)
+        .await
+        .unwrap();
+    assert_eq!(
+        contract.to_json()["decision"]["questions"]["urgency"]["levels"],
+        json!([1, 2, 3, 4, 5])
+    );
 
     // 3: default never hides a contract mismatch.
     #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -851,7 +883,15 @@ async fn review_regressions() {
     let err = client(&srv)
         .decision::<Drifted>("support-triage")
         .unwrap()
-        .decide(&json!("x"), DecideOptions { default: Some(Drifted { category: Drift::Billing }), ..Default::default() })
+        .decide(
+            &json!("x"),
+            DecideOptions {
+                default: Some(Drifted {
+                    category: Drift::Billing,
+                }),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(kind(&err), Some(ModelErrorKind::ContractMismatch));
@@ -862,7 +902,10 @@ async fn review_regressions() {
         assert_eq!(err.field.as_deref(), Some(name));
     }
     let err = grad::schemas::decision_questions(&json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "maximum": 1_000_000_000, "description": "N"}}})).unwrap_err();
-    assert_eq!(err.message, "Field 'n': a score needs 2 to 255 levels, got 1000000001.");
+    assert_eq!(
+        err.message,
+        "Field 'n': a score needs 2 to 255 levels, got 1000000001."
+    );
 
     // 7: no fallback yet: the first select waits for metadata and falls back to the trained one.
     let slow = MockServer::start(|r: &Recorded| {
@@ -872,25 +915,49 @@ async fn review_regressions() {
         router_cloud(true)(r)
     });
     let pick = client(&slow)
-        .router::<String>("support-triage", RouterOptions::default().timeout(Duration::from_millis(300)))
+        .router::<String>(
+            "support-triage",
+            RouterOptions::default().timeout(Duration::from_millis(300)),
+        )
         .unwrap()
         .select(&[json!({"role": "user"})], SelectOptions::default())
         .await
         .unwrap();
-    assert_eq!((pick.model.as_str(), pick.fallback), ("openai/gpt-5.5", true));
+    assert_eq!(
+        (pick.model.as_str(), pick.fallback),
+        ("openai/gpt-5.5", true)
+    );
 
     // 12: typed per-call candidates.
     let srv = MockServer::start(router_cloud(false));
-    let router = client(&srv).router::<Model>("support-triage", RouterOptions::default().timeout(Duration::from_secs(2))).unwrap();
-    let pick = router.select_among(&[json!({"role": "user"})], &[Model::Full], SelectOptions::default()).await.unwrap();
+    let router = client(&srv)
+        .router::<Model>(
+            "support-triage",
+            RouterOptions::default().timeout(Duration::from_secs(2)),
+        )
+        .unwrap();
+    let pick = router
+        .select_among(
+            &[json!({"role": "user"})],
+            &[Model::Full],
+            SelectOptions::default(),
+        )
+        .await
+        .unwrap();
     assert_eq!(pick.model, Model::Full);
-    assert_eq!(srv.last("POST", "/v1/systemone").unwrap().json()["questions"]["model"]["criteria"], json!(["openai/gpt-5.5"]));
+    assert_eq!(
+        srv.last("POST", "/v1/systemone").unwrap().json()["questions"]["model"]["criteria"],
+        json!(["openai/gpt-5.5"])
+    );
 
     // 10: a contract without wording reads the manifest.
     let bare = MockServer::start(move |r: &Recorded| {
         if r.path() == format!("{}/versions/{VERSION}", task()) {
             let questions = json!({"category": {"type": "choice", "options": ["billing", "technical", "account"]}});
-            return Reply::json(200, json!({"id": VERSION, "name": "2026-12-03-1", "adapter": adapter(), "contract": {"kind": "decision", "decision": {"questions": questions}}}));
+            return Reply::json(
+                200,
+                json!({"id": VERSION, "name": "2026-12-03-1", "adapter": adapter(), "contract": {"kind": "decision", "decision": {"questions": questions}}}),
+            );
         }
         cloud_with(adapter(), answering)(r)
     });
@@ -899,9 +966,135 @@ async fn review_regressions() {
         /// Which team should handle it?
         category: Team,
     }
-    client(&bare).decision::<Category>("support-triage").unwrap().decide(&json!("x"), DecideOptions::default()).await.unwrap();
+    client(&bare)
+        .decision::<Category>("support-triage")
+        .unwrap()
+        .decide(&json!("x"), DecideOptions::default())
+        .await
+        .unwrap();
     assert_eq!(
         bare.last("POST", "/v1/systemone").unwrap().json()["questions"]["category"]["instructions"],
         "Which team should handle it? (trained)"
     );
+}
+
+#[tokio::test]
+async fn recheck_regressions() {
+    fn mood(criteria: Value, levels: Option<Value>) -> Value {
+        let n = criteria.as_array().unwrap().len();
+        let mut q = json!({"type": "score", "options": (0..n).map(|i| i.to_string()).collect::<Vec<_>>(), "instructions": "How upset?", "criteria": criteria});
+        if let Some(levels) = levels {
+            q["levels"] = levels;
+        }
+        json!({"format": "decision_bundle", "questions": {"mood": q}})
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum Level {
+        Low,
+        Mid,
+        High,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Ordinal {
+        /// How upset?
+        #[schemars(extend("x-grad-ordinal" = true))]
+        mood: Level,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Described {
+        /// How upset?
+        #[schemars(extend("x-grad-ordinal" = true, "x-grad-options" = {"low": "Calm", "mid": "Annoyed", "high": "Furious"}))]
+        mood: Level,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct ZeroBased {
+        /// How upset?
+        #[schemars(range(min = 0, max = 2))]
+        mood: u8,
+    }
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct OneBased {
+        /// How upset?
+        #[schemars(range(min = 1, max = 3))]
+        mood: u8,
+    }
+    async fn ok<T: schemars::JsonSchema + serde::de::DeserializeOwned + Serialize + Clone>(
+        adapter: Value,
+    ) -> (bool, Vec<String>) {
+        let srv = MockServer::start(cloud_with(adapter, answering));
+        let check = client(&srv)
+            .decision::<T>("support-triage")
+            .unwrap()
+            .check()
+            .await
+            .unwrap();
+        (check.ok(), check.errors.clone())
+    }
+    // 1: a reversed text scale is an error, and so is a partly described numeric scale that's shifted.
+    let (reversed, errors) = ok::<Ordinal>(mood(json!(["high", "mid", "low"]), None)).await;
+    assert!(!reversed);
+    assert!(errors[0].contains(r#"mood: trained on levels ["high","mid","low"], your schema's are ["low","mid","high"]"#), "{errors:?}");
+    assert!(
+        !ok::<Ordinal>(mood(json!(["calm", "annoyed", "furious"]), None))
+            .await
+            .0
+    );
+    assert!(
+        ok::<Ordinal>(mood(json!(["low", "mid", "high"]), None))
+            .await
+            .0
+    );
+    assert!(
+        ok::<Described>(mood(json!(["Calm", "Annoyed", "Furious"]), None))
+            .await
+            .0
+    );
+    assert!(
+        !ok::<Described>(mood(json!(["Furious", "Annoyed", "Calm"]), None))
+            .await
+            .0
+    );
+    let (shifted, errors) = ok::<ZeroBased>(mood(json!(["1 - calm", "2", "3"]), None)).await;
+    assert!(!shifted);
+    assert!(
+        errors[0]
+            .contains(r#"mood: trained on levels ["1 - calm","2","3"], your schema's are [0,1,2]"#),
+        "{errors:?}"
+    );
+    assert!(
+        ok::<OneBased>(mood(json!(["1 - calm", "2", "3: furious"]), None))
+            .await
+            .0
+    );
+    assert!(
+        ok::<ZeroBased>(mood(json!(["0 issues", "1-2 issues", "3+ issues"]), None))
+            .await
+            .0
+    );
+    assert!(ok::<ZeroBased>(mood(json!([0, 1, 2]), None)).await.0);
+
+    // 4: malformed levels are an error, not dropped.
+    for levels in [json!([1, 2]), json!("123"), json!([1, 2, 3, 4])] {
+        let srv = MockServer::start(cloud_with(
+            mood(json!(["a", "b", "c"]), Some(levels.clone())),
+            answering,
+        ));
+        let err = client(&srv)
+            .model("support-triage")
+            .unwrap()
+            .contract(false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("malformed levels"),
+            "{levels}: {err}"
+        );
+    }
+
+    // 6: an exclusive bound at i64::MAX doesn't overflow (it's no bound).
+    let err = grad::schemas::decision_questions(&json!({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "exclusiveMaximum": i64::MIN, "description": "N"}}})).unwrap_err();
+    assert_eq!(err.field.as_deref(), Some("n"));
+    let err = grad::schemas::decision_questions(&json!({"type": "object", "properties": {"n": {"type": "integer", "exclusiveMinimum": i64::MAX, "maximum": 3, "description": "N"}}})).unwrap_err();
+    assert_eq!(err.field.as_deref(), Some("n"));
 }

@@ -28,7 +28,7 @@ import httpx
 
 from ._errors import GradError
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
-from .deployed import ModelRef, bounded, cloud_identity
+from .deployed import ModelRef, Slots, cloud_identity, timed_request
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -45,6 +45,9 @@ INFO_TTL = 300.0
 """Seconds the router's metadata (its production version's candidates) is reused before re-reading."""
 
 INFO_LOAD_TIMEOUT = 5.0
+
+INFO_FAILURE_BACKOFF = 30.0
+"""Seconds after a failed metadata load before another is tried; calls meanwhile fall back at once."""
 """Seconds a background metadata load may take; it never counts against a select's own timeout."""
 
 _EXECUTOR: ThreadPoolExecutor | None = None
@@ -151,7 +154,9 @@ class Router:
         self._info: RouterInfo | None = None
         self._info_at = 0.0
         self._loading: Future[RouterInfo] | None = None
+        self._failed: tuple[str, float] | None = None
         self._lock = threading.Lock()
+        self._slots = Slots()
 
     def __repr__(self) -> str:
         return f"Router(name={self.name!r}, fallback={self.fallback!r})" if self.fallback else f"Router(name={self.name!r})"
@@ -202,7 +207,7 @@ class Router:
             elif self.candidates is not None:
                 self._refresh()  # Load the contract in the background, to check the candidates.
             self._check_cached()
-            pick = bounded(lambda: self._select(state, offered, model, deadline), deadline)
+            pick = self._select(state, offered, model, deadline)
             return pick if self._enum is None else RouterSelection(**{**pick.__dict__, "model": self._enum(pick.model)})
         except Exception as exc:  # noqa: BLE001 - every router failure falls back
             if used_info and getattr(exc, "status", None) in _STALE_METADATA:
@@ -236,11 +241,12 @@ class Router:
         if refresh:
             with self._lock:
                 self._info = None
-        pending = self._refresh()
+        pending = self._refresh(force=True)
         if pending is not None:
             pending.result(timeout=timeout if timeout is not None else INFO_LOAD_TIMEOUT + 1)
         with self._lock:
-            assert self._info is not None
+            if self._info is None:
+                raise RouterError(f"Router {self.name}: metadata unavailable")
             return self._info
 
     # -- internals ------------------------------------------------------------------------
@@ -274,12 +280,22 @@ class Router:
         if info is not None and info.contract is not None:
             check_router(self.candidates, info.contract, fallback=self.fallback).raise_for_mismatch()
 
+    def _recent_failure(self) -> str | None:
+        """Why the last metadata load failed, while within ``INFO_FAILURE_BACKOFF`` of it."""
+        with self._lock:
+            if self._failed is not None and time.monotonic() - self._failed[1] < INFO_FAILURE_BACKOFF:
+                return self._failed[0]
+            return None
+
     def _await_info(self) -> None:
         """Wait up to ``INFO_LOAD_TIMEOUT`` for metadata that isn't loaded yet (errors are left to
-        the call: it falls back to a candidate, or raises when there's nothing to fall back to)."""
+        the call: it falls back to a candidate, or raises when there's nothing to fall back to).
+        After a failed load, calls don't wait again for ``INFO_FAILURE_BACKOFF``."""
         with self._lock:
             if self._info is not None:
                 return
+        if self._recent_failure() is not None:
+            return
         pending = self._refresh()
         if pending is not None:
             try:
@@ -294,24 +310,45 @@ class Router:
             return offered[0] if offered else None
         return _call_fallback(None, info.fallback_model, offered)
 
-    def _refresh(self) -> Future[RouterInfo] | None:
-        """Start a background metadata load unless the cached copy is fresh or one is in flight."""
+    def _refresh(self, *, force: bool = False) -> Future[RouterInfo] | None:
+        """Start a background metadata load unless the cached copy is fresh, one is in flight, or
+        the last one failed under ``INFO_FAILURE_BACKOFF`` ago (``force`` ignores the backoff)."""
         with self._lock:
             if self._info is not None and time.monotonic() - self._info_at < INFO_TTL:
                 return None
             if self._loading is None or self._loading.done():
-                self._loading = _executor().submit(self._fetch_info, time.monotonic() + INFO_LOAD_TIMEOUT)
+                if not force and self._failed is not None and time.monotonic() - self._failed[1] < INFO_FAILURE_BACKOFF:
+                    return None
+                self._loading = _executor().submit(self._load_info, time.monotonic() + INFO_LOAD_TIMEOUT)
             return self._loading
+
+    def _load_info(self, deadline: float) -> RouterInfo:
+        try:
+            info = self._fetch_info(deadline)
+        except Exception as exc:
+            with self._lock:
+                self._failed = (_reason(exc), time.monotonic())
+            raise
+        with self._lock:
+            self._failed = None
+        return info
 
     def _current_info(self, deadline: float) -> RouterInfo:
         """Cached metadata, stale or not, while a refresh runs; otherwise wait for the load until the
-        caller's own deadline. The load keeps running for later calls when this one gives up."""
+        caller's own deadline. The load keeps running for later calls when this one gives up.
+        Within ``INFO_FAILURE_BACKOFF`` of a failed load it fails at once (the call falls back)."""
+        with self._lock:
+            cached_now = self._info
+        failure = self._recent_failure()
+        if cached_now is None and failure is not None:
+            raise RouterError(failure)
         pending = self._refresh()
         with self._lock:
             cached = self._info
         if cached is not None:
             return cached
-        assert pending is not None
+        if pending is None:  # A load failed meanwhile and is backing off.
+            raise RouterError(self._recent_failure() or "the router's metadata is unavailable")
         try:
             return pending.result(timeout=max(0.0, deadline - time.monotonic()))
         except FutureTimeout:
@@ -404,9 +441,10 @@ class Router:
             bearer=transport._resolve_bearer_token(),
         )
         # No retries: a router answer is only useful before the LLM call it precedes.
-        return transport.http.request(
-            method, transport.url(path), headers=headers, content=payload, timeout=httpx.Timeout(remaining)
+        resp, _ = timed_request(
+            transport.http, method, transport.url(path), headers=headers, content=payload, deadline=deadline, slots=self._slots
         )
+        return resp
 
 
 def check_router(local: Sequence[str] | None, contract: Contract, *, fallback: str | None = None) -> ContractCheck:

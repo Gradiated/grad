@@ -453,5 +453,49 @@ class NoFallbackYetTests(unittest.TestCase):
             self.assertEqual(router.select(MESSAGES).model, "openai/gpt-5.5")
 
 
+
+class MetadataBackoffTests(unittest.TestCase):
+    """Re-check item 5: a failed metadata load isn't retried by every call for INFO_FAILURE_BACKOFF."""
+
+    def test_a_failed_load_falls_back_at_once_until_the_backoff_passes(self) -> None:
+        import time
+        from unittest import mock
+
+        from grad import routing
+
+        down = [True]
+
+        def metadata_down(request: httpx.Request) -> httpx.Response:
+            if down[0] and request.url.path != "/v1/systemone":
+                time.sleep(0.05)
+                return httpx.Response(503, json={"error": {"message": "down"}})
+            return cloud(request)
+
+        grad, seen = client(metadata_down)
+        router = grad.router("support-router", fallback="openai/gpt-5.5")
+        with self.assertLogs("grad.router", "WARNING"):
+            self.assertTrue(router.select(MESSAGES, timeout=1).fallback)
+        loads = sum(r.url.path != "/v1/systemone" for r in seen)
+        started = time.monotonic()
+        with self.assertLogs("grad.router", "WARNING"):
+            for _ in range(5):
+                self.assertTrue(router.select(MESSAGES, timeout=1).fallback)
+        self.assertLess(time.monotonic() - started, 0.05)  # No waiting on another load.
+        self.assertEqual(sum(r.url.path != "/v1/systemone" for r in seen), loads)
+        # No fallback known: a cold handle doesn't wait 5 s per call either.
+        cold = grad.router("support-router")
+        with self.assertRaises(routing.RouterError):
+            cold.select(MESSAGES)
+        started = time.monotonic()
+        with self.assertRaises(routing.RouterError):
+            cold.select(MESSAGES)
+        self.assertLess(time.monotonic() - started, 0.05)
+        # After the backoff the next call loads again, and success clears it.
+        down[0] = False
+        with mock.patch.object(routing, "INFO_FAILURE_BACKOFF", 0.0):
+            self.assertFalse(router.select(MESSAGES, timeout=1).fallback)
+        self.assertIsNone(router._failed)
+
+
 if __name__ == "__main__":
     unittest.main()

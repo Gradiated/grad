@@ -106,7 +106,11 @@ const question = (name: string, raw: unknown, definition: unknown): ContractQues
   }
   const wording = "criteria" in q ? q : record(definition);
   const defined = "criteria" in wording;
-  const levels = Array.isArray(q.levels) ? q.levels : record(definition).levels;
+  const levels = q.levels ?? record(definition).levels ?? undefined;
+  if (levels !== undefined && (type !== "score" || !Array.isArray(levels) || levels.length !== options.length)) {
+    // A malformed scale can't be checked; dropping it would pass a mismatch silently.
+    throw new GradError(`The deployed question '${name}' has malformed levels (one per option, score questions only).`, { code: "invalid_contract" });
+  }
   return {
     name,
     type,
@@ -114,7 +118,7 @@ const question = (name: string, raw: unknown, definition: unknown): ContractQues
     instructions: defined ? (wording.instructions ?? null) : null,
     criteria: defined ? (wording.criteria ?? null) : null,
     defined,
-    ...(Array.isArray(levels) && levels.length === options.length ? { levels: levels as (string | number)[] } : {}),
+    ...(levels !== undefined ? { levels: levels as (string | number)[] } : {}),
   };
 };
 

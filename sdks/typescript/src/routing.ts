@@ -11,6 +11,9 @@ export const ROUTER_INFO_TTL_MS = 300_000;
 /** Milliseconds a background metadata load may take; it never counts against a select's own timeout. */
 export const ROUTER_INFO_LOAD_TIMEOUT_MS = 5_000;
 
+/** After a failed metadata load, calls fall back at once for this long before another load is tried. */
+export const ROUTER_INFO_FAILURE_BACKOFF_MS = 30_000;
+
 const QUESTION = "model";
 // A promoted version can change the candidates: these answers drop the cached metadata.
 const STALE_METADATA = new Set([400, 404, 409, 422]);
@@ -96,6 +99,7 @@ export class Router<M extends string = string> {
   #contract: Contract | undefined;
   #infoAt = 0;
   #loading: Promise<RouterInfo> | undefined;
+  #failed: { reason: string; at: number } | undefined;
 
   constructor(core: Core, name: string, options: RouterOptions<M> = {}, warn: Logger = (m) => console.warn(m)) {
     if (typeof name !== "string" || name.trim() === "") throw new Error("router name is required, e.g. 'support-router' or 'support-router@v3'.");
@@ -168,7 +172,7 @@ export class Router<M extends string = string> {
   async info(options: { refresh?: boolean; timeoutMs?: number } = {}): Promise<RouterInfo> {
     if (options.refresh) this.#info = undefined;
     const fresh = this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS;
-    return fresh ? this.#info! : withDeadline(this.#refresh(), Date.now() + (options.timeoutMs ?? ROUTER_INFO_LOAD_TIMEOUT_MS + 1_000));
+    return fresh ? this.#info! : withDeadline(this.#refresh(true), Date.now() + (options.timeoutMs ?? ROUTER_INFO_LOAD_TIMEOUT_MS + 1_000));
   }
 
   /** `org/name/version`: the version whose candidates are offered (a production alias moves). */
@@ -201,15 +205,30 @@ export class Router<M extends string = string> {
     return callFallback(undefined, trained, offered);
   }
 
-  /** One background metadata load at a time, under its own budget; resolves with fresh or newly loaded metadata. */
-  #refresh(): Promise<RouterInfo> {
+  /**
+   * One background metadata load at a time, under its own budget; resolves with fresh or newly
+   * loaded metadata. Within ROUTER_INFO_FAILURE_BACKOFF_MS of a failed load it rejects at once
+   * (the call falls back) instead of loading again; `force` ignores the backoff.
+   */
+  #refresh(force = false): Promise<RouterInfo> {
     if (this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS) return Promise.resolve(this.#info);
+    const failed = this.#failed;
+    if (this.#loading === undefined && !force && failed !== undefined && Date.now() - failed.at < ROUTER_INFO_FAILURE_BACKOFF_MS) {
+      return Promise.reject(new RouterError(failed.reason));
+    }
     this.#loading ??= this.#fetchInfo(Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)
-      .then((info) => {
-        this.#info = info;
-        this.#infoAt = Date.now();
-        return info;
-      })
+      .then(
+        (info) => {
+          this.#info = info;
+          this.#infoAt = Date.now();
+          this.#failed = undefined;
+          return info;
+        },
+        (error: unknown) => {
+          this.#failed = { reason: reason(error), at: Date.now() };
+          throw error;
+        },
+      )
       .finally(() => {
         this.#loading = undefined;
       });

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -727,5 +728,117 @@ func TestReviewRegressions(t *testing.T) {
 	}
 	if got := f.last("POST", "/v1/systemone").JSON(t)["questions"].(map[string]any)["category"].(map[string]any)["instructions"]; got != "Which team should handle it? (trained)" {
 		t.Fatalf("wording %v", got)
+	}
+}
+
+func TestRecheckRegressions(t *testing.T) {
+	ctx := context.Background()
+	moodRoutes := func(criteria []any, levels any) map[string]route {
+		q := map[string]any{"type": "score", "options": []string{}, "instructions": "How upset?", "criteria": criteria}
+		options := make([]string, len(criteria))
+		for i := range criteria {
+			options[i] = fmt.Sprint(i)
+		}
+		q["options"] = options
+		if levels != nil {
+			q["levels"] = levels
+		}
+		return decisionRoutes(map[string]any{"format": "decision_bundle", "questions": map[string]any{"mood": q}})
+	}
+	type Ordinal struct {
+		Mood string `json:"mood" jsonschema:"enum=low,enum=mid,enum=high" grad:"ordinal" jsonschema_description:"How upset?"`
+	}
+	type Described struct {
+		Mood string `json:"mood" jsonschema:"enum=low,enum=mid,enum=high" grad:"ordinal" grad_options:"low=Calm;mid=Annoyed;high=Furious" jsonschema_description:"How upset?"`
+	}
+	type ZeroBased struct {
+		Mood int `json:"mood" jsonschema:"minimum=0,maximum=2" jsonschema_description:"How upset?"`
+	}
+	type OneBased struct {
+		Mood int `json:"mood" jsonschema:"minimum=1,maximum=3" jsonschema_description:"How upset?"`
+	}
+	check := func(routes map[string]route, schema any) *grad.ContractCheck {
+		t.Helper()
+		f := newFake(t, routes)
+		c, _ := f.client()
+		var got *grad.ContractCheck
+		var err error
+		switch schema.(type) {
+		case Ordinal:
+			h, _ := grad.Decision[Ordinal](c, "support-triage")
+			got, err = h.Check(ctx)
+		case Described:
+			h, _ := grad.Decision[Described](c, "support-triage")
+			got, err = h.Check(ctx)
+		case ZeroBased:
+			h, _ := grad.Decision[ZeroBased](c, "support-triage")
+			got, err = h.Check(ctx)
+		case OneBased:
+			h, _ := grad.Decision[OneBased](c, "support-triage")
+			got, err = h.Check(ctx)
+		}
+		if err != nil {
+			t.Fatalf("check: %v", err)
+		}
+		return got
+	}
+	// 1: a reversed text scale, other names on an undescribed ordinal, and reordered descriptions are errors.
+	reversed := check(moodRoutes([]any{"high", "mid", "low"}, nil), Ordinal{})
+	if reversed.OK() || !strings.Contains(reversed.Errors[0], `mood: trained on levels ["high","mid","low"], your schema's are ["low","mid","high"]`) {
+		t.Fatalf("reversed %v", reversed.Errors)
+	}
+	for _, tc := range []struct {
+		criteria []any
+		schema   any
+		ok       bool
+	}{
+		{[]any{"calm", "annoyed", "furious"}, Ordinal{}, false},
+		{[]any{"low", "mid", "high"}, Ordinal{}, true},
+		{[]any{"Calm", "Annoyed", "Furious"}, Described{}, true},
+		{[]any{"Furious", "Annoyed", "Calm"}, Described{}, false},
+		// 1: a partly described numeric scale is checked by its numbers.
+		{[]any{"1 - calm", "2", "3"}, ZeroBased{}, false},
+		{[]any{"1 - calm", "2", "3: furious"}, OneBased{}, true},
+		{[]any{"0 issues", "1-2 issues", "3+ issues"}, ZeroBased{}, true},
+		{[]any{0, 1, 2}, ZeroBased{}, true},
+	} {
+		if got := check(moodRoutes(tc.criteria, nil), tc.schema); got.OK() != tc.ok {
+			t.Errorf("%v with %T: ok=%v, want %v (%v)", tc.criteria, tc.schema, got.OK(), tc.ok, got.Errors)
+		}
+	}
+
+	// 4: malformed levels are an error, not dropped.
+	for _, levels := range []any{[]int{1, 2}, "123", []int{1, 2, 3, 4}} {
+		f := newFake(t, moodRoutes([]any{"a", "b", "c"}, levels))
+		c, _ := f.client()
+		m, _ := c.Model("support-triage")
+		if _, err := m.Contract(ctx, false); err == nil || !strings.Contains(err.Error(), "malformed levels") {
+			t.Errorf("levels %v: %v", levels, err)
+		}
+	}
+
+	// 5: a failed metadata load falls back at once, without another load, until the backoff passes.
+	routes := cloudRoutes()
+	task := "GET /api/v1/workspaces/" + routerWS + "/tasks/support-router"
+	routes[task] = jsonValue(503, map[string]any{"error": map[string]any{"message": "down"}})
+	f := newFake(t, routes)
+	c, _ := f.client()
+	logger, _ := logs()
+	router := c.Router("support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Timeout: time.Second, Logger: logger})
+	if pick, err := router.Select(ctx, routerMessages, nil); err != nil || !pick.Fallback {
+		t.Fatalf("first %+v %v", pick, err)
+	}
+	loads := f.count("GET", "/api/v1/workspaces/"+routerWS+"/tasks/support-router")
+	started := time.Now()
+	for i := 0; i < 5; i++ {
+		if pick, err := router.Select(ctx, routerMessages, nil); err != nil || !pick.Fallback {
+			t.Fatalf("backoff %+v %v", pick, err)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("backoff calls took %v", elapsed)
+	}
+	if got := f.count("GET", "/api/v1/workspaces/"+routerWS+"/tasks/support-router"); got != loads {
+		t.Fatalf("loads %d -> %d", loads, got)
 	}
 }

@@ -352,7 +352,7 @@ func CheckDecision(local []LocalQuestion, contract *Contract) *ContractCheck {
 	return check
 }
 
-var numberName = regexp.MustCompile(`^-?\d+(\.\d+)?$`)
+var numberName = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?$`)
 
 // levelKey compares a level value across languages: numbers by value, everything else as text.
 func levelKey(v any) string {
@@ -377,34 +377,96 @@ func levelKey(v any) string {
 // scaleError reports a score whose levels mean other values than your schema's (renumbered,
 // reversed, shifted): every answer would map to the wrong level. Trained values come from Levels
 // (a schema-trained model), else from undescribed numeric level names.
+// numberedName matches a level name that numbers its level: "2", "1 - calm", "3: furious", "1. low"
+// (not "1-2 issues").
+var numberedName = regexp.MustCompile(`^(-?[0-9]+(?:\.[0-9]+)?)\s*(?:[-\x{2013}\x{2014}:.)]\s+\S(?s:.*)|\s+\S(?s:.*))?$`)
+
+func levelText(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func texts(values []any) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = levelText(v)
+	}
+	return out
+}
+
+// scaleError reports a score whose levels mean other values than the schema's (renumbered,
+// reversed, shifted): it maps every answer to the wrong level, so it's an error, not a wording
+// difference.
+//
+// With Levels (a schema-trained model) the trained values are compared with yours. Without them,
+// the trained level names are: identical wording in order is the same scale; numeric names, or
+// names that start with a number ("1 - calm"), must number the levels as your values do; the same
+// names in another order is a reordered scale; and an undescribed string ordinal's values are its
+// level names, so they must match in order.
 func scaleError(local LocalQuestion, trained *ContractQuestion) string {
-	values := trained.Levels
-	if values == nil && trained.Defined {
-		names, ok := trained.Criteria.([]any)
-		if ok {
-			for _, n := range names {
-				if !strings.HasPrefix(levelKey(n), "n:") {
-					ok = false
-				}
+	mismatch := func(values any) string {
+		trainedJSON, _ := json.Marshal(values)
+		localJSON, _ := json.Marshal(local.Values)
+		return fmt.Sprintf("%s: trained on levels %s, your schema's are %s (a renumbered or reordered scale maps answers to the wrong level)", local.Name, trainedJSON, localJSON)
+	}
+	if trained.Levels != nil {
+		same := len(trained.Levels) == len(local.Values)
+		for i := 0; same && i < len(trained.Levels); i++ {
+			same = levelKey(trained.Levels[i]) == levelKey(local.Values[i])
+		}
+		if same {
+			return ""
+		}
+		return mismatch(trained.Levels)
+	}
+	criteria, ok := trained.Criteria.([]any)
+	if !trained.Defined || !ok || len(criteria) != len(local.Values) {
+		return ""
+	}
+	names := texts(criteria)
+	localCriteria, hasLocal := local.Criteria.([]any)
+	var localNames []string
+	if hasLocal {
+		localNames = texts(localCriteria)
+		if sameStrings(names, localNames) {
+			return ""
+		}
+	}
+	numbered := false
+	for i, n := range names {
+		m := numberedName.FindStringSubmatch(strings.TrimSpace(n))
+		if m == nil {
+			continue
+		}
+		numbered = true
+		if levelKey(m[1]) != levelKey(local.Values[i]) {
+			return mismatch(names)
+		}
+	}
+	if numbered {
+		return ""
+	}
+	if hasLocal {
+		a, b := append([]string(nil), names...), append([]string(nil), localNames...)
+		sort.Strings(a)
+		sort.Strings(b)
+		if sameStrings(a, b) {
+			return mismatch(names)
+		}
+		allStrings := true
+		for _, v := range local.Values {
+			if _, ok := v.(string); !ok {
+				allStrings = false
 			}
 		}
-		if ok {
-			values = names
+		if allStrings && sameStrings(localNames, texts(local.Values)) {
+			return mismatch(names)
 		}
 	}
-	if values == nil {
-		return ""
-	}
-	same := len(values) == len(local.Values)
-	for i := 0; same && i < len(values); i++ {
-		same = levelKey(values[i]) == levelKey(local.Values[i])
-	}
-	if same {
-		return ""
-	}
-	trainedJSON, _ := json.Marshal(values)
-	localJSON, _ := json.Marshal(local.Values)
-	return fmt.Sprintf("%s: trained on levels %s, your schema's are %s (a renumbered or reordered scale maps answers to the wrong level)", local.Name, trainedJSON, localJSON)
+	return ""
 }
 
 func wordingDiffers(local LocalQuestion, trained *ContractQuestion) bool {

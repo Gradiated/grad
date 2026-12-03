@@ -220,24 +220,47 @@ export const checkDecision = async (local: LocalQuestion[], contract: Contract):
   return { contract, localFingerprint: await localFingerprint(local), errors, warnings: [...warnings], ok: errors.length === 0 };
 };
 
-const NUMBER = /^-?\d+(\.\d+)?$/;
+const NUMBER = /^-?[0-9]+(?:\.[0-9]+)?$/;
+/** A level name that numbers its level: "2", "1 - calm", "3: furious", "1. low" (not "1-2 issues"). */
+const NUMBERED = /^(-?[0-9]+(?:\.[0-9]+)?)\s*(?:[-\u2013\u2014:.)]\s+\S[\s\S]*|\s+\S[\s\S]*)?$/;
 
 /** A level value compared across languages: numbers by value, everything else as text. */
 const levelKey = (v: unknown): string =>
   typeof v === "number" ? `n:${v}` : typeof v === "string" && NUMBER.test(v) ? `n:${Number(v)}` : `s:${String(v)}`;
 
+const levelText = (v: unknown): string => (typeof v === "string" ? v : JSON.stringify(v));
+
+const sameList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
+
 /**
  * A score whose levels mean other values than your schema's (renumbered, reversed, shifted) maps
- * every answer to the wrong level: an error, not a wording difference. Trained values come from
- * `levels` (a schema-trained model), else from undescribed numeric level names.
+ * every answer to the wrong level: an error, not a wording difference.
+ *
+ * With `levels` (a schema-trained model) the trained values are compared with yours. Without them,
+ * the trained level names are: identical wording in order is the same scale; numeric names, or
+ * names that start with a number ("1 - calm"), must number the levels as your values do; the same
+ * names in another order is a reordered scale; and an undescribed string ordinal's values are its
+ * level names, so they must match in order.
  */
 const scaleError = (local: LocalQuestion, trained: ContractQuestion): string | undefined => {
-  let values: unknown[] | undefined;
-  if (trained.levels) values = trained.levels;
-  else if (trained.defined && Array.isArray(trained.criteria) && trained.criteria.every((c) => levelKey(c).startsWith("n:"))) values = trained.criteria;
-  if (values === undefined) return undefined;
-  if (values.map(levelKey).join("\u0000") === local.values.map(levelKey).join("\u0000")) return undefined;
-  return `${local.name}: trained on levels ${JSON.stringify(values)}, your schema's are ${JSON.stringify(local.values)} (a renumbered or reordered scale maps answers to the wrong level)`;
+  const mismatch = (values: readonly unknown[]) =>
+    `${local.name}: trained on levels ${JSON.stringify(values)}, your schema's are ${JSON.stringify(local.values)} (a renumbered or reordered scale maps answers to the wrong level)`;
+  if (trained.levels) {
+    return sameList(trained.levels.map(levelKey), local.values.map(levelKey)) ? undefined : mismatch(trained.levels);
+  }
+  if (!trained.defined || !Array.isArray(trained.criteria) || trained.criteria.length !== local.values.length) return undefined;
+  const names = trained.criteria.map(levelText);
+  const localNames = Array.isArray(local.criteria) ? (local.criteria as unknown[]).map(levelText) : undefined;
+  if (localNames && sameList(names, localNames)) return undefined;
+  const numbered = names.map((n) => NUMBERED.exec(n.trim())?.[1]);
+  if (numbered.some((n) => n !== undefined)) {
+    return numbered.every((n, i) => n === undefined || levelKey(n) === levelKey(local.values[i])) ? undefined : mismatch(names);
+  }
+  if (localNames && sameList([...names].sort(), [...localNames].sort())) return mismatch(names);
+  const undescribed = localNames !== undefined && sameList(localNames, local.values.map(levelText));
+  if (undescribed && local.values.every((v) => typeof v === "string")) return mismatch(names);
+  return undefined;
 };
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
