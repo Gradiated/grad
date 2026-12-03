@@ -334,6 +334,8 @@ Predicts each candidate model's calibrated success probability (`sigmoid((weight
 
 - **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)), `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`), plus optional LoRA files.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
+- **Shared policy cases:** [`spec/fixtures/router_policy.json`](../spec/fixtures/router_policy.json) holds the routing cases `RouterPolicy` (Python and TypeScript), the router recipe and Gradiated Cloud's router runtime all pass. `RouterPolicy.decide(logits, allowed=...)` applies the policy over a subset of candidates: the pool is `route_order` restricted to the subset, and when `fallback_model` is not offered the fallback is the offered candidate with the highest probability (ties: lower price, then candidate order).
+- **Gradiated Cloud:** a published router is called with `client.router(name, fallback=...).select(messages)` in every SDK. The runtime applies this policy server-side.
 
 ```python
 # loader: router_bundle

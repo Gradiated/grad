@@ -124,6 +124,18 @@ console.log(checkpoint.id, artifact.ref);
 - **Decoupled sampling & streaming:** use `await using sampler = await grad.openSampler({ model: "qwen/qwen3-8b", maxCostUsd: 10 })` for sample-only sessions with adapter hot-swap (`weights` accepts `"current"`, `"base"`, `"initial"`, `"checkpoint:<id>"`, `"artifact:<id>"`, or `Checkpoint`, `Artifact`, `SaveStateOutput`, and `ExportOutput` objects directly), and `for await (const delta of trainer.sampleStream(...))` for live token streaming (reconnects with `Last-Event-ID`, settles `.result()` on `done`, and throws `TrainerOpError` on SSE `error` events).
 - **Custom gradients:** PyTorch `CustomLoss` is Python-only; in TypeScript, pass your per-token gradients as `coefficients` with `losses.linear()`.
 
+## Routing with a published router
+
+A router trained with `recipes.router()` and published on Gradiated Cloud tells you which model to call; you call it with your own client, keys and billing:
+
+```ts
+const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5" }); // no network call
+const pick = await router.select(messages); // 300 ms default timeout
+const resp = await openai.chat.completions.create({ model: pick.model, messages });
+```
+
+`select(messages, { candidates, timeoutMs, strict })` returns `{ model, confidence, probabilities, decisionId, routerVersion, fallback }`. `candidates` restricts one call to some of the trained candidates (for example while a provider is down). Without `candidates`, the trained candidates come from the router's metadata, which loads in the background under its own 5-second budget, never inside `select`'s timeout. It is refreshed every 5 minutes while the cached copy keeps serving, and re-read after the router rejects a request. Until the first load finishes, `select` falls back. Requests then name the exact version whose candidates are offered (`org/name/<version>`). **Pass `candidates` to the handle for a single round trip per call and no metadata reads.** It never raises on a router failure (timeout, busy, unknown candidate, a server that isn't Cloud): it returns the fallback with `fallback` set and logs a warning, unless you ask for strict mode. Probabilities are each candidate's calibrated success probability, independent of each other (not a distribution). To join decisions to the traces your observability tool records, put the decision ID and router version in your LLM call's metadata; it's optional. Routers are served on Gradiated Cloud only; self-hosted, load the bundle with `RouterPolicy` and the reference loader in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md#router_bundle).
+
 ## Configuration, OAuth 2.1, retries, and errors
 
 Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` or OAuth `access_token` from `grad login` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
