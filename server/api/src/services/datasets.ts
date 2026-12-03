@@ -200,20 +200,29 @@ const readWaitMs = (): number =>
 const pushWaitMs = (): number =>
   Number(process.env.GRAD_DATASET_PUSH_WAIT_SECONDS ?? 30) * 1000;
 
-const encodePlanCursor = (c: PlanCursor): string =>
-  encodeCursor([c.bucket, c.phase, c.file, c.row]);
+/** A records page cursor: the version it pages and the position in its plan. */
+const encodePlanCursor = (version: number, c: PlanCursor): string =>
+  encodeCursor([version, c.bucket, c.phase, c.file, c.row]);
 
-const decodePlanCursor = (cursor: string | undefined): PlanCursor => {
+const decodePlanCursor = (
+  cursor: string | undefined,
+): { version: number | null; at: PlanCursor } => {
   const decoded = cursor
-    ? decodeCursor(cursor, ["int", "int", "int", "bigint"] as const)
+    ? decodeCursor(cursor, ["int", "int", "int", "int", "bigint"] as const)
     : null;
-  if (!decoded) return START;
-  const [bucket, phase, file, row] = decoded;
-  if (bucket < 0 || (phase !== 0 && phase !== 1) || file < 0 || row < 0) {
+  if (!decoded) return { version: null, at: START };
+  const [version, bucket, phase, file, row] = decoded;
+  if (
+    version < 0 ||
+    bucket < 0 ||
+    (phase !== 0 && phase !== 1) ||
+    file < 0 ||
+    row < 0
+  ) {
     throw invalid("invalid_cursor", "The pagination cursor is malformed.");
   }
 
-  return { bucket, phase, file, row };
+  return { version, at: { bucket, phase, file, row } };
 };
 
 /**
@@ -468,7 +477,16 @@ export const createDatasetService = (
       version === undefined
         ? await show(workspaceId, name)
         : await get(workspaceId, name);
-    // The latest readable version unless one is asked for.
+    // The latest readable version unless one is asked for. A dataset whose first
+    // version is still folding has none yet: 409, never an empty read.
+    if (
+      version === undefined &&
+      dataset.ready_version === 0 &&
+      dataset.version > 0
+    ) {
+      const head = await store.datasets.getVersion(dataset.id, dataset.version);
+      if (head) throw versionNotReady(head);
+    }
     const wanted = version ?? dataset.ready_version;
     const row = await store.datasets.getVersion(dataset.id, wanted);
     if (!row) {
@@ -487,20 +505,37 @@ export const createDatasetService = (
     name,
     input,
   ) => {
+    // A cursor pages the version it started on, even after a newer one is ready.
+    const cursor = decodePlanCursor(input.cursor);
+    if (
+      input.version !== undefined &&
+      cursor.version !== null &&
+      cursor.version !== input.version
+    ) {
+      throw invalid(
+        "invalid_cursor",
+        `The cursor pages version ${cursor.version}, not ${input.version}.`,
+      );
+    }
     const { dataset, version } = await resolve(
       workspaceId,
       name,
-      input.version,
+      input.version ?? cursor.version ?? undefined,
     );
-    const cursor = decodePlanCursor(input.cursor);
-    const page = await reader.page(versionPlan(version), cursor, input.limit);
+    const page = await reader.page(
+      versionPlan(version),
+      cursor.at,
+      input.limit,
+    );
 
     return {
       dataset: dataset.name,
       version: version.version,
       total: version.record_count,
       data: page.records,
-      next_cursor: page.next ? encodePlanCursor(page.next) : null,
+      next_cursor: page.next
+        ? encodePlanCursor(version.version, page.next)
+        : null,
     };
   };
 

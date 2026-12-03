@@ -47,6 +47,25 @@ export const createDatasetJobRepository = (
           [options?.running ? ["queued", "running"] : ["queued"]],
         )
       ).length > 0,
+    foldFailures: async (datasetId) => {
+      const [row] = await db.query(
+        `SELECT count(*) AS n, max(finished_at) AS last
+         FROM grad_jobs
+         WHERE kind = 'dataset' AND payload->>'op' = 'fold' AND payload->>'dataset_id' = $1
+           AND status = 'failed'
+           AND finished_at > coalesce(
+             (SELECT max(created_at) FROM grad_dataset_folds WHERE dataset_id = $1),
+             'epoch'::timestamptz)`,
+        [datasetId],
+      );
+
+      return {
+        count: Number(row?.n ?? 0),
+        last: row?.last
+          ? new Date(row.last as string | Date).toISOString()
+          : null,
+      };
+    },
     activeFold: (datasetId) =>
       repo.find(
         "payload->>'dataset_id' = $1 AND payload->>'op' = 'fold' AND status IN ('queued', 'running')",

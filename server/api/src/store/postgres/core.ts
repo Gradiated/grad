@@ -497,15 +497,17 @@ export const createDatasetRepository = (
       if (!dataset || version < 0 || version > Number(dataset.version)) {
         return null;
       }
-      const parts = await partsBetween(datasetId, 0, version);
       const state =
         version === 0 ? null : await versionState(datasetId, version);
+      // A folded version has its count; only a pending one tallies its parts.
+      const count =
+        state?.record_count ??
+        tally(await partsBetween(datasetId, 0, version)).added;
 
       return {
         dataset_id: datasetId,
         version,
-        parts,
-        record_count: state?.record_count ?? tally(parts).added,
+        record_count: count,
         // Version 0 is the empty dataset: always readable.
         state: version === 0 ? "ready" : (state?.state ?? "pending"),
         base: state?.base ?? null,
@@ -672,7 +674,7 @@ export const createDatasetRepository = (
              AND NOT EXISTS (
                SELECT 1 FROM grad_jobs j
                WHERE j.kind = 'dataset' AND j.status IN ('queued', 'running')
-                 AND j.payload->>'dataset_id' = v.dataset_id)
+                 AND j.payload->>'op' = 'fold' AND j.payload->>'dataset_id' = v.dataset_id)
            GROUP BY v.dataset_id, d.workspace_id
            ORDER BY since LIMIT $1`,
           [limit],
@@ -684,6 +686,14 @@ export const createDatasetRepository = (
         base_rows: Number(r.base_rows),
         last_fold_at: isoN(r.last_fold_at),
       })),
+    partsOf: (datasetId, version) => partsBetween(datasetId, 0, version),
+    oldestPending: async () => {
+      const [row] = await db.query(
+        "SELECT min(created_at) AS since FROM grad_dataset_versions WHERE state = 'pending'",
+      );
+
+      return isoN(row?.since);
+    },
     stagePart: async ({ datasetId, jobId, attempt, batch, part, dropped }) =>
       (
         await db.query(

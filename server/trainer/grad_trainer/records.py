@@ -22,6 +22,7 @@ from itertools import accumulate
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence, overload
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from . import dataset_sql, segments
@@ -256,6 +257,50 @@ def passes_score_filter(record: dict[str, Any]) -> bool:
 _SPLIT_KEYS = ("id", "session_id", "group_id")
 
 
+class SplitHeads(Sequence[dict[str, Any]]):
+    """Each record's split keys (id, session_id, group_id) as Arrow columns: about the ids'
+    bytes per record, not a Python dict each (a 100M-record version would need ~40 GB of
+    dicts). A head is built when it is read."""
+
+    def __init__(self, columns: dict[str, pa.Array]) -> None:
+        self._columns = columns
+        self._len = len(columns["id"])
+
+    @classmethod
+    def of(cls, batches: list[pa.RecordBatch]) -> "SplitHeads":
+        return cls({k: pa.concat_arrays([b.column(k) for b in batches]) if batches else pa.array([], pa.string()) for k in _SPLIT_KEYS})
+
+    def __len__(self) -> int:
+        return self._len
+
+    def _head(self, i: int) -> dict[str, Any]:
+        head = {"id": self._columns["id"][i].as_py()}
+        for k in ("session_id", "group_id"):
+            v = self._columns[k][i].as_py()
+            if v is not None:
+                head[k] = v
+        return head
+
+    @overload
+    def __getitem__(self, index: int) -> dict[str, Any]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[dict[str, Any]]: ...
+
+    def __getitem__(self, index: int | slice) -> dict[str, Any] | list[dict[str, Any]]:
+        if isinstance(index, slice):
+            return [self._head(i) for i in range(*index.indices(self._len))]
+        if index < 0:
+            index += self._len
+        if not 0 <= index < self._len:
+            raise IndexError(index)
+        return self._head(index)
+
+    def take(self, indices: list[int]) -> "SplitHeads":
+        chosen = pa.array(indices, pa.int64())
+        return SplitHeads({k: v.take(chosen) for k, v in self._columns.items()})
+
+
 class MergedDataset(Sequence[dict[str, Any]]):
     """A dataset version's merged records in a local Parquet file, read a row group at a time.
 
@@ -267,7 +312,7 @@ class MergedDataset(Sequence[dict[str, Any]]):
     dataset.
     """
 
-    def __init__(self, path: Path, heads: list[dict[str, Any]], index: Sequence[int] | None = None) -> None:
+    def __init__(self, path: Path, heads: SplitHeads, index: Sequence[int] | None = None) -> None:
         self.path = path
         self.heads = heads
         self._index = index
@@ -298,19 +343,13 @@ class MergedDataset(Sequence[dict[str, Any]]):
             columns = (*dataset_sql.MERGED_COLUMNS, "json_extract_string(payload, '$.group_id') AS group_id")
             schema = None
             writer: pq.ParquetWriter | None = None
-            heads: list[dict[str, Any]] = []
+            keys: list[pa.RecordBatch] = []
             for batch in dataset_sql.iter_merged(con, dataset_sql.Plan.from_wire(wire), columns=columns):
                 if writer is None:
                     schema = batch.schema
                     writer = pq.ParquetWriter(out, schema, compression="zstd")
                 writer.write_batch(batch, row_group_size=_ROW_GROUP)
-                for rid, sid, gid in zip(*(batch.column(k).to_pylist() for k in _SPLIT_KEYS)):
-                    head = {"id": rid}
-                    if sid is not None:
-                        head["session_id"] = sid
-                    if gid is not None:
-                        head["group_id"] = gid
-                    heads.append(head)
+                keys.append(batch.select(list(_SPLIT_KEYS)))
             if writer is None:
                 empty = con.execute(f"SELECT {', '.join(columns)} FROM ({dataset_sql._EMPTY})").to_arrow_table()
                 pq.write_table(empty, out)
@@ -319,12 +358,12 @@ class MergedDataset(Sequence[dict[str, Any]]):
         finally:
             con.close()
             shutil.rmtree(segs, ignore_errors=True)
-        return cls(out, heads)
+        return cls(out, SplitHeads.of(keys))
 
     def select(self, indices: Iterable[int]) -> "MergedDataset":
         chosen = list(indices)
         rows = [self._row_of(i) for i in chosen]
-        return MergedDataset(self.path, [self.heads[i] for i in chosen], rows)
+        return MergedDataset(self.path, self.heads.take(chosen), rows)
 
     def __len__(self) -> int:
         return len(self.heads)

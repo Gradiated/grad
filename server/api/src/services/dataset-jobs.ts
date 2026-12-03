@@ -56,6 +56,12 @@ export interface FoldSettings {
   intervalSeconds: number;
 }
 
+/** Postgres unique_violation (a constraint rejected a duplicate). */
+const isUniqueViolation = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  (error as { code?: unknown }).code === "23505";
+
 export const foldSettings = (): FoldSettings => ({
   majorRatio: Number(process.env.GRAD_DATASET_MAJOR_FOLD_RATIO ?? 0.1),
   majorRows: Number(process.env.GRAD_DATASET_MAJOR_FOLD_ROWS ?? 20_000_000),
@@ -153,14 +159,27 @@ export const createDatasetJobService = (
       return false;
     }
     if (await store.datasetJobs.activeFold(dataset.id)) return true;
+    // A fold that keeps failing backs off (1 min, doubling, at most an hour) instead of
+    // being re-queued on every commit and tick.
+    const failures = await store.datasetJobs.foldFailures(dataset.id);
+    if (failures.count > 0 && failures.last) {
+      const backoffMs = Math.min(60_000 * 2 ** (failures.count - 1), 3_600_000);
+      if (clock.now().getTime() - Date.parse(failures.last) < backoffMs)
+        return false;
+    }
     // Nothing foldable yet (a part still to convert): no job.
     if (!(await store.datasets.foldInput(dataset.id))) return false;
-    await store.datasetJobs.create({
-      workspaceId: dataset.workspace_id,
-      datasetId: dataset.id,
-      op: "fold",
-      maxAttempts: 3,
-    });
+    try {
+      await store.datasetJobs.create({
+        workspaceId: dataset.workspace_id,
+        datasetId: dataset.id,
+        op: "fold",
+        maxAttempts: 3,
+      });
+    } catch (error) {
+      // Another replica queued it first (grad_jobs_one_active_fold).
+      if (!isUniqueViolation(error)) throw error;
+    }
 
     return true;
   };
@@ -213,7 +232,9 @@ export const createDatasetJobService = (
         mode,
         input_bucket_bits: input.base?.bucket_bits ?? 0,
         bucket_bits: bucketBits,
-        base: await files(input.base),
+        // A minor fold rewrites the delta only: it never downloads the base.
+        base: mode === "major" ? await files(input.base) : [],
+        base_records: input.base?.records ?? 0,
         delta: await files(input.delta),
         parts: await Promise.all(input.parts.map(link)),
         max_file_rows: MAX_FILE_ROWS,
@@ -271,13 +292,13 @@ export const createDatasetJobService = (
     tick: async (now) => {
       const settings = foldSettings();
       let requested = 0;
-      const waiting = await store.datasets.unfolded(100);
-      // Oldest first: the first one's age is the backlog's.
+      // The backlog's age: the oldest pending version, fold running or not (a stuck fold
+      // must still show).
+      const oldest = await store.datasets.oldestPending();
       metrics.datasetUnfoldedAge.set(
-        waiting[0]
-          ? Math.max(0, (now.getTime() - Date.parse(waiting[0].since)) / 1000)
-          : 0,
+        oldest ? Math.max(0, (now.getTime() - Date.parse(oldest)) / 1000) : 0,
       );
+      const waiting = await store.datasets.unfolded(100);
       for (const d of waiting) {
         // A dataset with a base folds at most every interval (its delta is rewritten each time).
         const sinceFold = d.last_fold_at

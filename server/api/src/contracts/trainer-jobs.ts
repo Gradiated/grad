@@ -105,7 +105,16 @@ export const DatasetJobSpecSchema = z
     }),
     input_bucket_bits: z.number().int().min(0).max(12),
     bucket_bits: z.number().int().min(0).max(12),
-    base: z.array(FoldInputSchema.extend({ bucket: z.number().int().min(0) })),
+    base: z
+      .array(FoldInputSchema.extend({ bucket: z.number().int().min(0) }))
+      .openapi({
+        description:
+          "The base's files: a major fold's input. A minor fold never reads the base (empty).",
+      }),
+    base_records: z.number().int().min(0).openapi({
+      description:
+        "The base's visible records. A minor fold's count is this plus the new delta's visible records: exact without a base, otherwise approximate (a delta record that replaces a base record counts twice) until the next major fold.",
+    }),
     delta: z.array(FoldInputSchema.extend({ bucket: z.number().int().min(0) })),
     parts: z.array(FoldInputSchema).openapi({
       description: "Ingest segments after the delta, in ingestion order.",
