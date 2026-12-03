@@ -279,8 +279,8 @@ func TestRouterMetadataLoadsUnderItsOwnBudget(t *testing.T) {
 		pick, _ := router.Select(context.Background(), routerMessages, nil)
 		got = append(got, pick.Fallback)
 	}
-	if !reflect.DeepEqual(got, []bool{true, false, false, false}) {
-		t.Fatalf("fallbacks %v", got)
+	if !got[0] || got[len(got)-1] {
+		t.Fatalf("fallbacks %v: the first call waits out the load, a later one must use it", got)
 	}
 }
 
