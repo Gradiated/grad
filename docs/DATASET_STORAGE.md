@@ -126,7 +126,7 @@ corruption.
 - `grad_datasets.ready_version` (on the wire as `Dataset.ready_version`) is the latest ready
   version. `record_count` is exact once ready.
 
-At 1B rows the catalog holds 1,024 buckets of about 1M rows (one base file each) per base fold,
+At 1B rows the catalog holds 1,024 buckets of about 1M rows (4 base files of 256k each) per base fold,
 at most 1,024 delta file rows, and the ingest parts since the last fold. The scale report
 measures this.
 
@@ -211,12 +211,19 @@ read and 928 s, against 301.7 GB and 2,281 s before; peak RSS 1.5 GB.
   memory outside its limit that grew bucket after bucket.
 - a backlog folds in chunks (below).
 
-**Chunks.** One fold takes at most `GRAD_DATASET_FOLD_MAX_ROWS` (16M) pending rows and
-`GRAD_DATASET_FOLD_MAX_PARTS` (1,000) parts, cut at whole versions and always at least one.
+**Chunks.** One fold takes at most `GRAD_DATASET_FOLD_MAX_ROWS` (16M) or the base's size,
+whichever is larger, of pending rows, and at most `GRAD_DATASET_FOLD_MAX_PARTS` (10,000)
+parts. The cut is at whole versions, and always at least one.
 - Each chunk commits its last version as ready, and its completion queues the next chunk at
-  once (a backlog skips the split throttle). Data becomes readable as it goes, and a failed
-  attempt retries one chunk, re-downloading at most one chunk's inputs.
+  once, the last one too (a backlog skips the split throttle). Data becomes readable as it goes,
+  and a failed attempt retries one chunk, re-downloading only that chunk's inputs.
+- Because a chunk is at least the base, the base at least doubles per major fold. A fixed 16M
+  chunk made every chunk a major fold that rewrote the whole base. On the 100M run's fold 2 (a
+  6M base plus 16 versions of 5.9M), that meant 8 folds and 471M rows written; scaled chunks
+  need 4 folds and 224M (derived from the fold policy).
 - A single version bigger than the limits still folds whole.
+- A base file holds at most 256k rows, so a bucket (at most 1M rows) spans a few files sorted
+  by time, and a time-range read skips files by their min/max timestamps.
 
 **Progress.** A fold logs each step: its inputs downloaded, its partition, and its buckets
 (done/total) at most every 30 s. As chunks commit, `grad_dataset_unfolded_age_seconds` falls.
@@ -333,7 +340,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_DATASET_PUSH_WAIT_SECONDS` | `30` | How long a push (or a new filter view) waits for its fold before returning the version as pending. |
 | `GRAD_DATASET_READ_WAIT_SECONDS` | `10` | How long a default-version read of a small dataset (no base) waits for a fold already in flight. |
 | `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A split dataset (a base of 4M rows or more) folds at most this often. |
-| `GRAD_DATASET_FOLD_MAX_ROWS` / `GRAD_DATASET_FOLD_MAX_PARTS` | `16000000` / `1000` | The most pending rows and parts one fold takes (whole versions, at least one). A larger backlog folds in chunks, each making a version readable. |
+| `GRAD_DATASET_FOLD_MAX_ROWS` / `GRAD_DATASET_FOLD_MAX_PARTS` | `16000000` / `10000` | The most pending rows (or the base's size, if larger) and parts one fold takes (whole versions, at least one). A larger backlog folds in chunks, each making a version readable. |
 | `GRAD_DATASET_BASE_MIN_ROWS` | `100000` | Delta rows past which a dataset without a base gets one (one bucket). |
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |

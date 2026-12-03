@@ -341,17 +341,19 @@ def _hash_filter(bits: int, bucket: int) -> str:
 
 
 def _delta_rows(plan: Plan, bucket: int, columns: str, scope: tuple[int, int] | None = None) -> str:
-    """The delta rows of ``bucket`` (``columns`` plus rank and frow), or of the narrower hash
-    range ``scope`` (bits, bucket) inside it."""
+    """The delta rows of ``bucket`` (``columns`` plus rank, fi and frow), or of the narrower
+    hash range ``scope`` (bits, bucket) inside it. ``(fi, frow)`` (the file's index in
+    ``plan.deltas``, the row's position in it) names a row: one input's rows can span several
+    files (a partition rotates its bucket files), so ``(rank, frow)`` alone repeats."""
     where = _hash_filter(*scope) if scope else _hash_filter(plan.bits, bucket)
     parts = [
-        f"SELECT {columns}, {'rank' if plan.ranked else rank} AS rank, file_row_number AS frow "
+        f"SELECT {columns}, {'rank' if plan.ranked else fi} AS rank, {fi} AS fi, file_row_number AS frow "
         f"FROM read_parquet({_lit(uri)}, file_row_number = true) WHERE {where}"
-        for rank, uri in enumerate(plan.deltas)
-        if plan.delta_buckets is None or plan.delta_buckets[rank] == bucket
+        for fi, uri in enumerate(plan.deltas)
+        if plan.delta_buckets is None or plan.delta_buckets[fi] == bucket
     ]
     if not parts:
-        return f"SELECT {columns}, 0 AS rank, 0::BIGINT AS frow FROM ({_EMPTY_DELTA})"
+        return f"SELECT {columns}, 0 AS rank, 0 AS fi, 0::BIGINT AS frow FROM ({_EMPTY_DELTA})"
     return " UNION ALL ".join(parts)
 
 
@@ -392,7 +394,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
         con.execute(f"""
         {verb}
         SELECT id, any_value(id_hash) AS id_hash,
-          arg_max(struct_pack(rank := rank, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS ptr,
+          arg_max(struct_pack(rank := rank, fi := fi, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS ptr,
           max({order}) AS last_ord,
           list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
           arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
@@ -404,7 +406,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
     CREATE OR REPLACE TEMP TABLE grad_delta AS
     SELECT f.id, f.id_hash, struct_pack({content}, rank := f.ptr.rank, frow := f.ptr.frow, seq := f.ptr.seq) AS c,
       f.last_ord, f.d_scores, f.d_expected
-    FROM ({wide}) w JOIN grad_facts f ON w.rank = f.ptr.rank AND w.frow = f.ptr.frow
+    FROM ({wide}) w JOIN grad_facts f ON w.fi = f.ptr.fi AND w.frow = f.ptr.frow
     UNION ALL
     SELECT f.id, f.id_hash, NULL AS c, f.last_ord, f.d_scores, f.d_expected FROM grad_facts f WHERE f.ptr IS NULL
     """)

@@ -64,6 +64,11 @@ export const splitBits = (rows: number): number => {
 };
 /** Rows per file a fold writes. */
 const MAX_FILE_ROWS = 4_000_000;
+/**
+ * A base file's rows: a bucket (at most 1M rows) spans a few files sorted by
+ * time, so a time-range read skips files by their min/max timestamps.
+ */
+const FOLD_FILE_ROWS = 256_000;
 /** Presigned GETs of a fold's inputs outlive any fold's lease renewals. */
 const INPUT_URL_SECONDS = 7 * 24 * 3600;
 
@@ -118,7 +123,7 @@ export const foldSettings = (): FoldSettings => ({
     process.env.GRAD_DATASET_FOLD_INTERVAL_SECONDS ?? 120,
   ),
   maxRows: Number(process.env.GRAD_DATASET_FOLD_MAX_ROWS ?? 16_000_000),
-  maxParts: Number(process.env.GRAD_DATASET_FOLD_MAX_PARTS ?? 1_000),
+  maxParts: Number(process.env.GRAD_DATASET_FOLD_MAX_PARTS ?? 10_000),
 });
 
 /**
@@ -176,6 +181,17 @@ export const throttled = (
   return (now.getTime() - last) / 1000 < settings.intervalSeconds;
 };
 
+/**
+ * Whether a fold may start now: not throttled, or continuing a backlog (the
+ * completion of its previous chunk queues the next, the last one too, at once).
+ */
+export const mayFold = (
+  input: Parameters<typeof throttled>[0],
+  settings: Pick<FoldSettings, "intervalSeconds">,
+  now: Date,
+  continuing = false,
+): boolean => continuing || !throttled(input, settings, now);
+
 type CompleteBody = z.infer<typeof CompleteJobRequestSchema>;
 type UploadBody = z.infer<typeof WorkerUploadRequestSchema>;
 
@@ -184,7 +200,10 @@ export interface DatasetJobService {
    * Queues a fold of the dataset's pending versions unless one is queued or
    * running; whether a fold is now queued or running.
    */
-  requestFold(dataset: { id: string; workspace_id: string }): Promise<boolean>;
+  requestFold(
+    dataset: { id: string; workspace_id: string },
+    options?: { continuing?: boolean },
+  ): Promise<boolean>;
   /** Queues the job that writes a filter view's records (its version 1). */
   requestFilter(input: {
     workspaceId: string;
@@ -258,7 +277,10 @@ export const createDatasetJobService = (
     return job;
   };
 
-  const requestFold: DatasetJobService["requestFold"] = async (dataset) => {
+  const requestFold: DatasetJobService["requestFold"] = async (
+    dataset,
+    options,
+  ) => {
     const current = await store.datasets.getById(
       dataset.workspace_id,
       dataset.id,
@@ -287,7 +309,8 @@ export const createDatasetJobService = (
     const input = await store.datasets.foldInput(dataset.id, settings);
     if (!input) return false;
     // A split dataset that folded recently waits for maintenance's next tick.
-    if (throttled(input, settings, clock.now())) return false;
+    if (!mayFold(input, settings, clock.now(), options?.continuing))
+      return false;
     try {
       await store.datasetJobs.create({
         workspaceId: dataset.workspace_id,
@@ -415,7 +438,7 @@ export const createDatasetJobService = (
         base_rows: input.base?.rows ?? 0,
         delta: await files(input.delta),
         parts: await Promise.all(input.parts.map(link)),
-        max_file_rows: MAX_FILE_ROWS,
+        max_file_rows: FOLD_FILE_ROWS,
       };
 
       return {
@@ -730,10 +753,11 @@ export const createDatasetJobService = (
       // Versions committed while it ran fold next (a no-op commit queues nothing: the
       // next fold would claim the same input).
       if (!applied) return committed;
-      await requestFold({
-        id: job.dataset_id,
-        workspace_id: job.workspace_id,
-      }).catch((error: unknown) =>
+      await requestFold(
+        { id: job.dataset_id, workspace_id: job.workspace_id },
+        // A chunk of a backlog: the rest folds now, not after the split throttle.
+        { continuing: fold.head !== undefined && fold.head > fold.version },
+      ).catch((error: unknown) =>
         log("warn", "next dataset fold not queued", {
           dataset_id: job.dataset_id,
           error: errorMessage(error),

@@ -6,6 +6,7 @@ import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
 import {
   foldPlan,
+  mayFold,
   splitBits,
   throttled,
 } from "../src/services/dataset-jobs.js";
@@ -763,6 +764,63 @@ describe("fold chunks", () => {
     expect(chunkEnd([], 4, { maxRows: 1 })).toBe(4);
   });
 
+  it("folds a 100M backlog in a few base-doubling chunks, not one base rewrite per chunk", () => {
+    // The 100M scale run's fold 2: a 6M base (64 buckets) and 16 pending versions of ~5.9M.
+    const settings = {
+      majorRatio: 0.1,
+      majorRows: 20_000_000,
+      baseMinRows: 100_000,
+      intervalSeconds: 120,
+      maxRows: 16_000_000,
+      maxParts: 10_000,
+    };
+    const simulate = (scaled: boolean) => {
+      let base = 6_000_000;
+      let delta = 0;
+      let version = 1;
+      const versions = Array.from({ length: 16 }, () => 5_875_000);
+      const parts = versions.map((rows, i) => ({
+        version: i + 2,
+        part: { rows },
+      }));
+      let folds = 0;
+      let written = 0;
+      while (version < 17) {
+        const pending = parts.filter((p) => p.version > version);
+        const limit = scaled
+          ? Math.max(settings.maxRows, base)
+          : settings.maxRows;
+        const end = chunkEnd(pending, 17, { maxRows: limit });
+        const chunk = pending.filter((p) => p.version <= end);
+        const plan = foldPlan(
+          {
+            base: { rows: base, bucket_bits: 6 } as never,
+            delta: delta ? ({ rows: delta } as never) : null,
+            parts: chunk.map((p) => p.part) as never,
+          },
+          settings,
+        );
+        const rows = chunk.reduce((n, p) => n + p.part.rows, 0);
+        if (plan.mode === "major") {
+          base += delta + rows;
+          delta = 0;
+          written += base;
+        } else {
+          delta += rows;
+          written += delta;
+        }
+        folds += 1;
+        version = end;
+      }
+      return { folds, written };
+    };
+    const fixed = simulate(false);
+    const scaled = simulate(true);
+    expect(fixed).toEqual({ folds: 8, written: 471_000_000 });
+    expect(scaled.folds).toBeLessThanOrEqual(5);
+    expect(scaled.written).toBeLessThan(fixed.written / 1.8);
+  });
+
   it("lets a chunked backlog's next chunk past the split throttle", () => {
     const base = {
       id: "b",
@@ -783,6 +841,10 @@ describe("fold chunks", () => {
     expect(
       throttled({ base, delta: null, version: 5, head: 9 }, settings, now),
     ).toBe(false);
+    // The last chunk (version = head) is queued by its previous chunk: not throttled either.
+    const last = { base, delta: null, version: 9, head: 9 };
+    expect(mayFold(last, settings, now)).toBe(false);
+    expect(mayFold(last, settings, now, true)).toBe(true);
   });
 });
 

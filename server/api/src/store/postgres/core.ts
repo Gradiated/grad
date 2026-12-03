@@ -642,8 +642,17 @@ export const createDatasetRepository = (
       if (parts.some((p) => p.part.format !== "parquet")) return null;
       // A backlog folds in chunks of whole versions within the limits (at least
       // one version): each chunk commits a ready version, and its completion
-      // queues the next. One fold never takes an unbounded input.
-      const version = chunkEnd(parts, head, limits);
+      // queues the next. One fold never takes an unbounded input. A chunk is at
+      // least the base's size, so the base at least doubles per (major) fold:
+      // a fixed chunk made every chunk rewrite the whole base (~4.7x the rows).
+      const version = chunkEnd(
+        parts,
+        head,
+        limits && {
+          ...limits,
+          maxRows: Math.max(limits.maxRows ?? Infinity, base?.rows ?? 0),
+        },
+      );
 
       return {
         dataset_id: datasetId,
@@ -702,21 +711,23 @@ export const createDatasetRepository = (
             now,
           ],
         );
-        for (const f of all) {
+        // One statement for every file (a base of 1,024 buckets has thousands).
+        if (all.length > 0) {
           await db.query(
             `INSERT INTO grad_dataset_fold_files
                (fold_id, bucket, ordinal, key, rows, records, bytes, min_ts, max_ts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)`,
+             SELECT $1, * FROM unnest($2::int[], $3::int[], $4::text[], $5::bigint[],
+               $6::bigint[], $7::bigint[], $8::timestamptz[], $9::timestamptz[])`,
             [
               id,
-              f.bucket,
-              f.ordinal,
-              f.key,
-              f.rows,
-              f.records,
-              f.bytes,
-              f.min_ts,
-              f.max_ts,
+              all.map((f) => f.bucket),
+              all.map((f) => f.ordinal),
+              all.map((f) => f.key),
+              all.map((f) => f.rows),
+              all.map((f) => f.records),
+              all.map((f) => f.bytes),
+              all.map((f) => f.min_ts),
+              all.map((f) => f.max_ts),
             ],
           );
         }

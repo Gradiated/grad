@@ -317,6 +317,24 @@ class FoldTest(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
         self.assertEqual(self._read(), _as_records(segments.merge_rows(rows)))
 
+    def test_folds_stay_exact_when_one_input_spans_several_bucket_files(self) -> None:
+        """A rotated partition puts one input's rows for a bucket in several files, each
+        numbering its rows from 0: the merge's pointer must name the file, not just the input
+        (with (rank, frow) alone, two content rows joined to one id)."""
+        rng = random.Random(33)
+        first = _random_records(rng, 400, 150)  # one input: records, re-sends and score updates
+        later = _random_records(rng, 400, 150)
+        rows = lambda rs: [segments.record_to_row(r, i) for i, r in enumerate(rs)]  # noqa: E731
+        with mock.patch.object(dataset_sql, "_PARTITION_FILE_GROUPS", 1), mock.patch.object(dataset_sql, "_PARTITION_FLUSH_BYTES", 1), \
+                mock.patch.object(dataset_sql, "_PARTITION_BATCH_ROWS", (64, 64)):
+            out = self._fold([self._part(first)], "minor", 0)
+            self.assertEqual(out["records"], len(segments.merge_rows(rows(first))))
+            self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first))))
+            out = self._fold([self._part(later)], "major", 2)
+            merged = segments.merge_rows(rows(first + later))
+            self.assertEqual(out["records"], len(merged))
+            self.assertEqual(self._read(), _as_records(merged))
+
     def test_more_buckets_than_partition_groups_merge_exactly(self) -> None:
         """Past 2^PARTITION_BITS buckets a fold partitions into groups and each bucket keeps its
         own hash range: a first base, a minor fold, a re-fold and a split, all exact."""
