@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import os
 import random
 import threading
 import shutil
@@ -295,6 +296,25 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(sorted(out["rewritten"]), [0, 1, 2, 3])
         self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first + later + more))))
 
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "needs /proc")
+    def test_a_fold_opens_its_parts_a_few_at_a_time(self) -> None:
+        """Open files don't scale with the part count: 120 parts fold under a limit of ~40 more."""
+        import resource
+
+        rng = random.Random(5)
+        batches = [_random_records(rng, 6, 300) for _ in range(120)]
+        parts = [self._part(b) for b in batches]
+        rows = [segments.record_to_row(r, i) for i, r in enumerate(r for b in batches for r in b)]
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 40, hard))
+        try:
+            with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": "2", "GRAD_DUCKDB_THREADS": "2"}):
+                self._fold(parts[:60], "minor", 0)
+                self._fold(parts[60:], "major", 2)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(self._read(), _as_records(segments.merge_rows(rows)))
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
@@ -309,6 +329,7 @@ class PartitionTest(unittest.TestCase):
     """partition_by_bucket: a fold reads each input once, not once per bucket."""
 
     def test_each_input_is_read_once_into_its_buckets(self) -> None:
+        import pyarrow as pa
         import pyarrow.parquet as pq
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,17 +347,21 @@ class PartitionTest(unittest.TestCase):
                 opened.append(str(path))
                 return real(path, *a, **kw)
 
-            with mock.patch.object(pq, "ParquetFile", counting):
-                out = dataset_sql.partition_by_bucket(inputs, 2, root / "out")
-            self.assertEqual(sorted(opened), sorted(inputs), "one open per input")
-            total = 0
-            for bucket, path in out.items():
-                table = pq.read_table(path)
-                total += table.num_rows
-                self.assertTrue(all(segments.bucket_of(h, 2) == bucket for h in table.column("id_hash").to_pylist()))
-                ranks = table.column("rank").to_pylist()
-                self.assertEqual(ranks, sorted(ranks), "inputs stay in order within a bucket")
-            self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
+            for workers in (1, 2, 3):
+                opened.clear()
+                with mock.patch.object(pq, "ParquetFile", counting):
+                    out = dataset_sql.partition_by_bucket(inputs, 2, root / f"out-{workers}", workers=workers)
+                self.assertEqual(sorted(opened), sorted(inputs), "one open per input")
+                total = 0
+                for bucket, paths in out.items():
+                    self.assertLessEqual(len(paths), workers)
+                    table = pa.concat_tables([pq.read_table(p) for p in paths])
+                    total += table.num_rows
+                    self.assertTrue(all(segments.bucket_of(h, 2) == bucket for h in table.column("id_hash").to_pylist()))
+                    ranks = table.column("rank").to_pylist()
+                    self.assertEqual(ranks, sorted(ranks), "inputs stay in order within a bucket")
+                self.assertEqual(total, sum(pq.ParquetFile(p).metadata.num_rows for p in inputs))
+            self.assertEqual(dataset_sql.partition_by_bucket([], 2, root / "none"), {})
 
 
 class FilterExportTest(FoldTest):
@@ -413,6 +438,20 @@ class FilterExportTest(FoldTest):
                 self.assertNotIn("kind", table.column_names)
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
+
+
+    def test_a_jsonl_exports_compression_error_reaches_the_job(self) -> None:
+        """The gzip thread's error (a full disk) fails the export, and nothing hangs."""
+        pipe = dataset_jobs._GzipPipe(self.dir / "x.jsonl.gz")
+        with mock.patch.object(pipe._file, "write", side_effect=OSError("No space left on device")):
+            for _ in range(10):  # more than the queue holds: the producer never blocks
+                try:
+                    pipe.write(b"{}\n")
+                except OSError:
+                    break
+            with self.assertRaises(OSError):
+                pipe.close()
+        pipe.abort()
 
 
 class _RangeFiles(http.server.BaseHTTPRequestHandler):

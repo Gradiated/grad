@@ -24,11 +24,13 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -119,15 +121,55 @@ def _default_memory() -> str:
     return f"{max(256, min(4096, int(limit * 0.4) >> 20))}MB"
 
 
-#: Rows a bucket's buffer holds before ``partition_by_bucket`` writes it (bounds its memory).
-_PARTITION_FLUSH_BYTES = 4 << 20
+#: Bytes a bucket's buffer holds before ``partition_by_bucket`` writes it (bounds its memory).
+_PARTITION_FLUSH_BYTES = 2 << 20
+_PARTITION_BATCH_ROWS = 16384
+#: A partition worker's memory, about: a decoded batch, plus a flush buffer per bucket.
+_PARTITION_WORKER_BYTES = 64 << 20
 
 
-def partition_by_bucket(paths: Sequence[str], bits: int, out: Path, *, ranked: bool = True) -> dict[int, str]:
-    """Splits segment files into one file per bucket (at ``bits``) in a single streaming pass:
-    each input is read once, a batch at a time, never once per bucket. With ``ranked``, each
-    row keeps its input's position as a ``rank`` column (ingestion order across inputs; read
-    with ``Plan(ranked=True)``). Memory: a batch plus a few MB per bucket."""
+def partition_workers(inputs: int, bits: int) -> int:
+    """Threads for partition_by_bucket: ``GRAD_DATASET_PARTITION_THREADS``, or the CPU quota (at
+    most 8), within a quarter of the container's free memory, and at most one per input."""
+    configured = int(os.environ.get("GRAD_DATASET_PARTITION_THREADS") or 0)
+    n = configured or max(1, min(8, int(limits.cpus())))
+    free = limits.available_memory()
+    if free is not None and not configured:
+        n = min(n, max(1, free // 4 // (_PARTITION_WORKER_BYTES + (1 << bits) * _PARTITION_FLUSH_BYTES)))
+    return max(1, min(n, inputs))
+
+
+def partition_by_bucket(
+    paths: Sequence[str], bits: int, out: Path, *, ranked: bool = True, workers: int | None = None
+) -> dict[int, list[str]]:
+    """Splits segment files into files per bucket (at ``bits``) in one streaming pass: each input
+    is read once, a batch at a time, never once per bucket. Each of ``workers`` threads
+    (partition_workers by default) takes a contiguous run of the inputs and writes its own file
+    per bucket, so a bucket has up to ``workers`` files. With ``ranked``, each row keeps its
+    input's position as a ``rank`` column (ingestion order across inputs and files; read with
+    ``Plan(ranked=True)``). Memory per worker: a batch plus up to 2 MB per bucket."""
+    out.mkdir(parents=True, exist_ok=True)
+    if not paths:
+        return {}
+    n = max(1, min(workers or partition_workers(len(paths), bits), len(paths)))
+    step = -(-len(paths) // n)
+    ranked_paths = list(enumerate(paths))
+    groups = [(g, ranked_paths[i : i + step]) for g, i in enumerate(range(0, len(paths), step))]
+    if len(groups) == 1:
+        found = [_partition_group(groups[0][1], bits, out / "g0", ranked)]
+    else:
+        # pyarrow decodes, encodes and compresses without the GIL: the threads run in parallel.
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            found = list(pool.map(lambda grp: _partition_group(grp[1], bits, out / f"g{grp[0]}", ranked), groups))
+    merged: dict[int, list[str]] = {}
+    for files in found:
+        for bucket, path in files.items():
+            merged.setdefault(bucket, []).append(path)
+    return dict(sorted(merged.items()))
+
+
+def _partition_group(inputs: list[tuple[int, str]], bits: int, out: Path, ranked: bool) -> dict[int, str]:
+    """One worker of partition_by_bucket: (rank, path) inputs into one file per bucket in ``out``."""
     out.mkdir(parents=True, exist_ok=True)
     shift = 64 - bits
     writers: dict[int, pq.ParquetWriter] = {}
@@ -143,26 +185,41 @@ def partition_by_bucket(paths: Sequence[str], bits: int, out: Path, *, ranked: b
             writers[bucket] = pq.ParquetWriter(out / f"bucket-{bucket}.parquet", table.schema, compression="zstd", compression_level=1)
         writers[bucket].write_table(table)
 
-    for rank, path in enumerate(paths):
-        file = pq.ParquetFile(path)
-        for batch in file.iter_batches(batch_size=8192):
-            # Every input (an ingest part, a merged delta, a base file) to the segment schema
-            # (segments.SCHEMA, metadata dropped), so files from different writers mix.
-            table = pa.Table.from_batches([batch]).select(list(segments.COLUMNS)).cast(segments.SCHEMA.remove_metadata())
-            if ranked:
-                table = table.append_column("rank", pa.array([rank] * table.num_rows, pa.int64()))
-            ids = table.column("id_hash")
-            buckets = pc.shift_right(ids, pa.scalar(shift, pa.uint64())) if bits else pa.array([0] * table.num_rows, pa.uint64())
-            for b in pc.unique(buckets).to_pylist():
-                piece = table.filter(pc.equal(buckets, pa.scalar(b, buckets.type)))
-                buffers.setdefault(int(b), []).append(piece)
-                sizes[int(b)] = sizes.get(int(b), 0) + piece.nbytes
-                if sizes[int(b)] >= _PARTITION_FLUSH_BYTES:
-                    flush(int(b))
-    for b in list(buffers):
-        flush(b)
-    for w in writers.values():
-        w.close()
+    def add(table: pa.Table) -> None:
+        if bits:
+            buckets = np.right_shift(table.column("id_hash").to_numpy(), np.uint64(shift))
+            # One stable sort, then a slice per bucket: rows keep their order within a bucket.
+            order = np.argsort(buckets, kind="stable")
+            buckets = buckets[order]
+            table = table.take(pa.array(order))
+            starts = np.flatnonzero(np.r_[True, buckets[1:] != buckets[:-1]])
+            runs = zip(starts.tolist(), np.r_[starts[1:], len(buckets)].tolist())
+            pieces = [(int(buckets[a]), table.slice(a, b - a)) for a, b in runs]
+        else:
+            pieces = [(0, table)]
+        for b, piece in pieces:
+            buffers.setdefault(b, []).append(piece)
+            sizes[b] = sizes.get(b, 0) + piece.nbytes
+            if sizes[b] >= _PARTITION_FLUSH_BYTES:
+                flush(b)
+
+    try:
+        for rank, path in inputs:
+            # One input open at a time, however many there are, its pages streamed: a base file's
+            # row groups (~40 MB of columns each) are never read whole.
+            with pq.ParquetFile(path, buffer_size=1 << 20, pre_buffer=False) as file:
+                for batch in file.iter_batches(batch_size=_PARTITION_BATCH_ROWS, use_threads=False):
+                    # Every input (an ingest part, a merged delta, a base file) to the segment
+                    # schema (segments.SCHEMA, metadata dropped), so files from different writers mix.
+                    table = pa.Table.from_batches([batch]).select(list(segments.COLUMNS)).cast(segments.SCHEMA.remove_metadata())
+                    if ranked:
+                        table = table.append_column("rank", pa.array(np.full(table.num_rows, rank, dtype=np.int64)))
+                    add(table)
+        for b in list(buffers):
+            flush(b)
+    finally:
+        for w in writers.values():
+            w.close()
     return {b: str(out / f"bucket-{b}.parquet") for b in sorted(writers)}
 
 

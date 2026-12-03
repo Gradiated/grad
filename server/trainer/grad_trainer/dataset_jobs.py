@@ -22,8 +22,10 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -137,7 +139,7 @@ def run_fold(
         def plan_of(bucket: int, base_files: list[str]) -> dataset_sql.Plan:
             base_at = [[] for _ in range(1 << bits)]
             base_at[bucket] = base_files
-            own = [by_bucket[bucket]] if bucket in by_bucket else []
+            own = by_bucket.get(bucket, [])
             return dataset_sql.Plan(bits=bits, base=base_at, deltas=own, ranked=True)
 
         if mode == "minor":
@@ -190,7 +192,7 @@ def run_fold(
                     split = dataset_sql.partition_by_bucket(paths, bits, held / "split", ranked=False)
                     for p in paths:
                         Path(p).unlink(missing_ok=True)
-                    base_of = {b: [path] for b, path in split.items()}
+                    base_of = split
                 else:
                     base_of = {parent: paths}
                 for bucket in children:
@@ -207,8 +209,7 @@ def run_fold(
                         records += int(f["records"])
                         ship(f, bucket)
                     rewritten.append(bucket)
-                    changed = by_bucket.get(bucket)
-                    if changed:
+                    for changed in by_bucket.get(bucket, []):
                         Path(changed).unlink(missing_ok=True)
                 shutil.rmtree(held, ignore_errors=True)
             records += _kept_records(spec, touched)
@@ -485,7 +486,7 @@ def _run_export_once(
         if fmt == "parquet":
             state["writer"] = pq.ParquetWriter(path, _EXPORT_SCHEMA, compression="zstd")
         else:
-            state["out"] = gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
+            state["out"] = _GzipPipe(path)
 
     try:
         plan = _plan(spec["plan"], inputs, download, con if remote else None)
@@ -501,8 +502,7 @@ def _run_export_once(
                 if fmt == "parquet":
                     state["writer"].write_table(pa.Table.from_batches([piece]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                 else:
-                    for row in piece.to_pylist():
-                        state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                    state["out"].write(_jsonl(piece))
                 state["rows"] += piece.num_rows
                 if state["rows"] >= max_rows:
                     close_file()
@@ -511,14 +511,62 @@ def _run_export_once(
                     if fmt == "parquet":
                         state["writer"].write_table(pa.Table.from_batches([rest]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                     else:
-                        for row in rest.to_pylist():
-                            state["out"].write(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n")
+                        state["out"].write(_jsonl(rest))
                     state["rows"] += rest.num_rows
         close_file()
     finally:
+        if state["out"] is not None:
+            state["out"].abort()
         con.close()
         shutil.rmtree(inputs, ignore_errors=True)
     return FoldResult(payload={"files": files}, rows_in=sum(f["rows"] for f in files), seconds=time.monotonic() - started)
+
+
+def _jsonl(batch: pa.RecordBatch) -> bytes:
+    """A batch's rows as JSON Lines, one record per line as the API returns them."""
+    return "".join(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n" for row in batch.to_pylist()).encode()
+
+
+class _GzipPipe:
+    """A gzip file written on a thread of its own: zlib runs without the GIL, so compressing
+    one batch overlaps serializing the next (gzip at level 6 was half a JSONL export's time).
+    At most a few batches wait in between."""
+
+    def __init__(self, path: Path) -> None:
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        self._error: BaseException | None = None
+        self._file = gzip.open(path, "wb", compresslevel=6)
+        self._thread = threading.Thread(target=self._run, name="export-gzip", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while (data := self._queue.get()) is not None:
+                if self._error is None:
+                    self._file.write(data)
+        except BaseException as exc:  # noqa: BLE001 - raised again on the caller's thread
+            self._error = exc
+            while self._queue.get() is not None:  # drain, so the producer never blocks
+                pass
+        finally:
+            self._file.close()
+
+    def write(self, data: bytes) -> None:
+        if self._error is not None:
+            raise self._error
+        self._queue.put(data)
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+
+    def abort(self) -> None:
+        """Stops the thread (after an error elsewhere); the file is discarded by the caller."""
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
 
 
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]

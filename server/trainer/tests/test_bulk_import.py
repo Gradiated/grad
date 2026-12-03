@@ -154,6 +154,32 @@ class BulkImportTest(unittest.TestCase):
             with mock.patch.object(limits, "memory_limit", return_value=2 * gb):
                 self.assertEqual(dataset_sql._default_memory(), "819MB")
 
+    def test_partition_threads_fit_the_container(self) -> None:
+        gb = 1 << 30
+        with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": ""}), mock.patch.object(limits, "cpus", return_value=16.0):
+            with mock.patch.object(limits, "available_memory", return_value=2 * gb):
+                # A quarter of 2 GB over (64 MB + 64 buckets x 2 MB) per thread.
+                self.assertEqual(dataset_sql.partition_workers(100, 6), 2)
+            with mock.patch.object(limits, "available_memory", return_value=64 * gb):
+                self.assertEqual(dataset_sql.partition_workers(100, 6), 8, "at most 8")
+                self.assertEqual(dataset_sql.partition_workers(3, 6), 3, "at most one per input")
+        with mock.patch.dict(os.environ, {"GRAD_DATASET_PARTITION_THREADS": "5"}):
+            self.assertEqual(dataset_sql.partition_workers(100, 6), 5)
+
+    def test_the_worker_raises_its_open_file_limit(self) -> None:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1024:
+            self.skipTest("hard limit below 1024")
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+            self.assertEqual(limits.raise_open_files(1024), 1024)
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), (1024, hard))
+            self.assertEqual(limits.raise_open_files(512), 1024, "never lowers it")
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
 
 if __name__ == "__main__":
     unittest.main()

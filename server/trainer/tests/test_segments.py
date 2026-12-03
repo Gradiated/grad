@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import random
 import tempfile
 import unittest
@@ -236,6 +238,44 @@ if __name__ == "__main__":
 
 
 class MergedDatasetTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "ru_maxrss in KB")
+    def test_a_load_keeps_the_split_keys_not_the_rows(self) -> None:
+        """DuckDB's Arrow batches live as long as any column of them: keeping a view of the
+        keys kept every row (10M records held 29.6 GB). In a fresh process, a load of 750 MB
+        of DuckDB rows must not hold them at its peak."""
+        import subprocess
+        import sys
+
+        probe = """
+import resource, sys
+from pathlib import Path
+from unittest import mock
+import duckdb
+from grad_trainer import dataset_sql, records
+
+def peak():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10
+
+def rows(*_a, **_kw):
+    con = duckdb.connect()
+    con.execute("SET threads = 2")
+    sql = ("SELECT 'r' || i AS id, 's' || (i % 7) AS session_id, NULL::VARCHAR AS group_id,"
+           " md5(i::VARCHAR) || repeat(md5((i + 1)::VARCHAR), 80) AS payload FROM range(300000) t(i)")
+    yield from con.execute(sql).to_arrow_reader(8192)
+
+before = peak()
+with mock.patch.object(dataset_sql, "iter_merged", rows):
+    ds = records.MergedDataset.from_plan({"bucket_bits": 0, "base": [], "deltas": []}, Path(sys.argv[1]), lambda u, d: None)
+assert len(ds) == 300000 and ds.heads[9] == {"id": "r9", "session_id": "s2"}, ds.heads[9]
+print((peak() - before) >> 20)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", "")])}
+            out = subprocess.run([sys.executable, "-c", probe, str(Path(tmp) / "job")], env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            held = int(out.stdout.split()[-1])
+            self.assertLess(held, 500, f"peak grew {held} MB loading 750 MB of rows")
+
     def test_a_plan_merges_into_a_local_file_read_a_row_group_at_a_time(self) -> None:
         from grad_trainer import records as records_module
 
