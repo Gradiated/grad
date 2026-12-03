@@ -43,6 +43,8 @@ export TMPDIR="$DATA_DIR/tmp"
 export PATH="$HOME/.local/bin:/usr/local/node/bin:$PATH"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+# A fold opens every input Parquet file; a login shell's 1024 is far below a pod's default.
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
 sudo mkdir -p "$DATA_DIR" && sudo chown "$(id -u):$(id -g)" "$DATA_DIR"
 mkdir -p "$TMPDIR" "$OUT"
