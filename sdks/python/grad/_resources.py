@@ -24,6 +24,7 @@ import httpx
 from . import _helpers as h
 from . import _progress
 from ._errors import (
+    GradError,
     APIConnectionError,
     ArtifactImportFailedError,
     EvalFailedError,
@@ -463,6 +464,8 @@ class Datasets(_Resource):
         created_after: Any = None,
         created_before: Any = None,
         ids: Sequence[str] | None = None,
+        sample: int | None = None,
+        seed: int = 0,
         version: int | None = None,
         name: str | None = None,
     ) -> Dataset:
@@ -472,9 +475,11 @@ class Datasets(_Resource):
         number (``{"resolved": 1}``) or a comparison string using ``>=``, ``>``, ``<=``, ``<``,
         ``==``, or ``!=`` (e.g. ``scores={"resolved": ">=0.8"}``). ``metadata`` matches exact
         values (``{"env": "prod"}``) and ``created_after=``/``created_before=`` bound the record
-        timestamp. A function ``fn(trajectory) -> bool`` runs here: the records stream to this
-        machine once and the matching ids are saved as the view. The same filter on the same
-        version returns the same view.
+        timestamp. ``sample=N`` keeps a deterministic random sample of N of the matches (the same
+        ``seed`` picks the same records). A function ``fn(trajectory) -> bool`` runs here: the
+        records stream to this machine once and the matching ids are saved as the view. The same
+        filter on the same version returns the same view. The filter runs as a dataset job on the
+        server; this waits until the view is readable.
         """
         ds = h.dataset_name(dataset)
         body: dict[str, Any] = {}
@@ -496,11 +501,97 @@ class Datasets(_Resource):
                 body[key] = h.time_bound(value)
         if ids is not None:
             body["ids"] = [str(i) for i in ids]
+        if sample is not None:
+            if isinstance(sample, bool) or not isinstance(sample, int) or sample < 1:
+                raise ValueError(f"sample must be a positive integer, got {sample!r}.")
+            body["sample"] = {"size": sample, "seed": int(seed)}
         if version is not None:
             body["version"] = version
         if name is not None:
             body["name"] = h.check_slug(name, "view name")
-        return Dataset.from_api(self._wire.filter_dataset(ds, body), self._client)
+        view = Dataset.from_api(self._wire.filter_dataset(ds, body), self._client)
+        return self.wait_ready(view)
+
+    def wait_ready(self, dataset: Any, *, timeout: float | None = None, poll_interval: float = 0.5) -> Dataset:
+        """Block until the dataset's current version is readable (``ready_version >= version``).
+
+        A new version is pending until the server's fold job merges it: seconds for a small
+        dataset, a few minutes for a large or constantly syncing one."""
+        ds = dataset if isinstance(dataset, Dataset) else self.get(h.dataset_name(dataset))
+        deadline = self._deadline(timeout)
+        backoff = h.Backoff(poll_interval)
+        while ds.ready_version is not None and ds.ready_version < ds.version:
+            if self._expired(deadline):
+                raise WaitTimeoutError(
+                    f"Dataset '{ds.name}' version {ds.version} is still being folded after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a CPU worker of the import pool running?).",
+                    resource=ds,
+                )
+            self._sleep(backoff.next(), deadline)
+            try:
+                ds = self.get(ds.name)
+            except TRANSIENT:
+                continue
+        return ds
+
+    def download(
+        self,
+        dataset: Any,
+        path: str | os.PathLike[str],
+        *,
+        format: str = "jsonl",
+        version: int | None = None,
+        timeout: float | None = None,
+        poll_interval: float = 1.0,
+    ) -> Path:
+        """Download a dataset version (default: its latest readable one) to ``path``.
+
+        ``format="jsonl"`` (default) writes JSON Lines, one record per line (gzip-compressed when
+        ``path`` ends in ``.gz``). ``format="parquet"`` writes the grad.dataset/2 columns
+        (docs/DATASET_STORAGE.md): one file at ``path`` when the export has one file, else a
+        directory of ``part-*.parquet``. The export runs as a dataset job on the server; this
+        waits for it, then streams its files from storage."""
+        if format not in ("jsonl", "parquet"):
+            raise ValueError(f"format must be 'jsonl' or 'parquet', got {format!r}.")
+        ds = h.dataset_name(dataset)
+        body: dict[str, Any] = {"format": format}
+        if version is not None:
+            body["version"] = version
+        exp = self._wire.create_dataset_export(ds, body)
+        deadline = self._deadline(timeout)
+        backoff = h.Backoff(poll_interval)
+        while exp["status"] in ("queued", "running"):
+            if self._expired(deadline):
+                raise WaitTimeoutError(f"Export {exp['id']} of '{ds}' is still {exp['status']} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s.", resource=exp)
+            self._sleep(backoff.next(), deadline)
+            try:
+                exp = self._wire.get_dataset_export(ds, exp["id"])
+            except TRANSIENT:
+                continue
+        if exp["status"] != "completed":
+            raise GradError(f"Export {exp['id']} of '{ds}' {exp['status']}: {exp.get('error') or 'no detail'}")
+        target = Path(path)
+        files = list(exp.get("files") or [])
+        fetch_timeout = max(self._client._transport.timeout, 300.0)
+        if format == "parquet":
+            if len(files) == 1:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _fetch_to(files[0]["url"], target, fetch_timeout)
+            else:
+                target.mkdir(parents=True, exist_ok=True)
+                for i, f in enumerate(files):
+                    _fetch_to(f["url"], target / f"part-{i:05d}.parquet", fetch_timeout)
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.part")
+        opener = gzip.open if target.suffix == ".gz" else open
+        with opener(tmp, "wb") as out:
+            for f in files:
+                with httpx.stream("GET", f["url"], timeout=fetch_timeout, follow_redirects=True) as resp:
+                    resp.raise_for_status()
+                    decompress = gzip.GzipFile(fileobj=_Chunks(resp.iter_bytes()), mode="rb")
+                    shutil.copyfileobj(decompress, out, 1024 * 1024)
+        tmp.replace(target)
+        return target
 
     def records(
         self,
@@ -827,7 +918,8 @@ class Imports(_Resource):
         return self._page(ImportJob, lambda cursor: self._wire.list_imports(limit=limit, cursor=cursor, status=statuses, dataset=name))
 
     def wait(self, import_id: str, *, timeout: float | None = None, poll_interval: float = 0.5) -> ImportJob:
-        """Block until the import finishes; :class:`grad.ImportFailedError` if it failed."""
+        """Block until the import finishes and its dataset version is readable (its fold ran);
+        :class:`grad.ImportFailedError` if it failed."""
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
         while True:
@@ -838,11 +930,20 @@ class Imports(_Resource):
             if job is not None and job.status in TERMINAL_IMPORT_STATUSES:
                 if job.status == "failed":
                     raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
-                return job
+                if job.dataset_version is None or self._ready(job):
+                    return job
             if self._expired(deadline):
                 status = job.status if job is not None else "unknown"
                 raise WaitTimeoutError(f"Import {import_id} is still {status} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a trainer worker running?).", resource=job)
             self._sleep(backoff.next(), deadline)
+
+    def _ready(self, job: ImportJob) -> bool:
+        """Whether the import's version is readable (its fold ran) yet."""
+        try:
+            ds = self._client.datasets.get(job.dataset)
+        except TRANSIENT:
+            return False
+        return ds.ready_version is None or ds.ready_version >= int(job.dataset_version or 0)
 
 
 # Plan warnings that runs.create already issued as Python warnings, by run id.
@@ -2125,3 +2226,35 @@ class Media(_Resource):
     def get(self, media_id: str) -> MediaObject:
         """Fetch metadata for an uploaded media object by ``med_...`` id."""
         return MediaObject.from_api(self._wire.get_media(media_id), self._client)
+
+
+class _Chunks(io.RawIOBase):
+    """A byte iterator as a readable stream (for gzip over a streamed download)."""
+
+    def __init__(self, chunks: Iterator[bytes]) -> None:
+        self._chunks = chunks
+        self._buf = b""
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        while not self._buf:
+            try:
+                self._buf = next(self._chunks)
+            except StopIteration:
+                return 0
+        n = min(len(b), len(self._buf))
+        b[:n] = self._buf[:n]
+        self._buf = self._buf[n:]
+        return n
+
+
+def _fetch_to(url: str, target: Path, timeout: float) -> None:
+    """Streams a presigned URL to ``target`` (atomically)."""
+    tmp = target.with_name(f".{target.name}.part")
+    with httpx.stream("GET", url, timeout=timeout, follow_redirects=True) as resp, tmp.open("wb") as out:
+        resp.raise_for_status()
+        for chunk in resp.iter_bytes():
+            out.write(chunk)
+    tmp.replace(target)

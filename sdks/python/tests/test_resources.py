@@ -13,7 +13,7 @@ import urllib.parse
 import warnings
 from unittest import mock
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from _fakes import Reply, fixture, fixture_reply, json_reply, make_client, problem, refused
 
@@ -1099,3 +1099,80 @@ class ObjectTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParquetDatasetTests(unittest.TestCase):
+    """Datasets stored as Parquet (docs/DATASET_STORAGE.md): readiness, samples and downloads."""
+
+    def test_filter_samples_and_waits_for_the_view(self) -> None:
+        view = {**DATASET, "name": "logs-f-1", "version": 1, "ready_version": 0}
+        ready = {**view, "ready_version": 1}
+        client, sender, _ = make_client(
+            {
+                "POST /v1/datasets/logs/filter": json_reply(view, 201),
+                "GET /v1/datasets/logs-f-1": json_reply(ready),
+            }
+        )
+        got = client.datasets.filter("logs", metadata={"env": "prod"}, sample=10, seed=4)
+        self.assertEqual((got.name, got.ready_version), ("logs-f-1", 1))
+        self.assertEqual(sender.sent[0].json, {"metadata": {"env": "prod"}, "sample": {"size": 10, "seed": 4}})
+        with self.assertRaises(ValueError):
+            client.datasets.filter("logs", sample=0)
+
+    def test_import_wait_includes_the_fold(self) -> None:
+        job = {"id": "imp_1", "dataset": "logs", "status": "completed", "dataset_version": 2, "source": {}, "connector": "auto"}
+        pending = {**DATASET, "name": "logs", "version": 2, "ready_version": 1}
+        ready = {**pending, "ready_version": 2}
+        replies = iter([json_reply(pending), json_reply(ready)])
+        client, _, _ = make_client(
+            {
+                "GET /v1/imports/imp_1": json_reply(job),
+                "GET /v1/datasets/logs": lambda req: next(replies),
+            }
+        )
+        self.assertEqual(client.imports.wait("imp_1").id, "imp_1")
+
+    def test_download_waits_for_the_export(self) -> None:
+        import gzip as gz
+
+        queued = {"id": "dsj_1", "dataset": "logs", "version": 2, "format": "jsonl", "status": "queued", "files": [], "error": None, "created_at": "x", "finished_at": None}
+        done = {**queued, "status": "completed", "files": [{"url": "https://s3.test/a", "bytes": 3, "rows": 1}, {"url": "https://s3.test/b", "bytes": 3, "rows": 1}]}
+        client, sender, _ = make_client(
+            {
+                "POST /v1/datasets/logs/exports": json_reply(queued, 202),
+                "GET /v1/datasets/logs/exports/dsj_1": json_reply(done),
+            }
+        )
+        bodies = {"https://s3.test/a": gz.compress(b'{"id":"a"}\n'), "https://s3.test/b": gz.compress(b'{"id":"b"}\n'), "https://s3.test/p": b"PAR1"}
+
+        class _Resp:
+            def __init__(self, url: str) -> None:
+                self.body = bodies[url]
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_bytes(self) -> Iterator[bytes]:
+                yield self.body[:5]
+                yield self.body[5:]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("grad._resources.httpx.stream", lambda _m, url, **_: _Resp(url)):
+            out = client.datasets.download("logs", Path(tmp) / "logs.jsonl")
+            self.assertEqual(out.read_text(), '{"id":"a"}\n{"id":"b"}\n')
+            self.assertEqual(sender.sent[0].json, {"format": "jsonl"})
+            gzipped = client.datasets.download("logs", Path(tmp) / "logs.jsonl.gz", version=2)
+            self.assertEqual(gz.decompress(gzipped.read_bytes()), b'{"id":"a"}\n{"id":"b"}\n')
+            many = client.datasets.download("logs", Path(tmp) / "pq", format="parquet")
+            self.assertEqual(sorted(p.name for p in many.iterdir()), ["part-00000.parquet", "part-00001.parquet"])
+            with self.assertRaises(ValueError):
+                client.datasets.download("logs", Path(tmp) / "x", format="csv")
+        failed = {**queued, "status": "failed", "error": "boom"}
+        client, _, _ = make_client({"POST /v1/datasets/logs/exports": json_reply(failed, 202)})
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(grad.GradError):
+            client.datasets.download("logs", Path(tmp) / "x.jsonl")

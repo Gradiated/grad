@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -650,5 +650,59 @@ describe("node file helpers", () => {
     const imports = await grad.artifacts.listImports({ status: ["completed"] }).all();
     expect(imports.map((j) => j.id)).toEqual(["aimp_1"]);
     expect(server.calls[2]!.url.searchParams.get("status")).toBe("completed");
+  });
+});
+
+describe("Parquet datasets: readiness, samples, downloads", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("samples in a filter and waits for the view to be readable", async () => {
+    const base = wire<Record<string, unknown>>("dataset.json");
+    const view = { ...base, name: "logs-f-1", version: 1, ready_version: 0 };
+    const server = new FakeServer()
+      .on("POST", "/v1/datasets/logs/filter", json(view, 201))
+      .on("GET", "/v1/datasets/logs-f-1", json(view), json({ ...view, ready_version: 1 }));
+    const { grad } = makeGrad(server);
+    const got = await grad.datasets.filter("logs", { metadata: { env: "prod" }, sample: 10, seed: 2 });
+    expect(got.readyVersion).toBe(1);
+    expect(server.lastBody("POST", "/v1/datasets/logs/filter")).toEqual({ metadata: { env: "prod" }, sample: { size: 10, seed: 2 } });
+    await expect(grad.datasets.filter("logs", { sample: 0 })).rejects.toThrow(GradUsageError);
+  });
+
+  it("waits for an import's version to fold", async () => {
+    const base = wire<Record<string, unknown>>("dataset.json");
+    const job = { id: "imp_1", dataset: "logs", status: "completed", dataset_version: 2, source: {}, connector: "auto" };
+    const server = new FakeServer()
+      .on("GET", "/v1/imports/imp_1", json(job))
+      .on("GET", "/v1/datasets/logs", json({ ...base, name: "logs", version: 2, ready_version: 1 }), json({ ...base, name: "logs", version: 2, ready_version: 2 }));
+    const { grad } = makeGrad(server);
+    expect((await grad.imports.wait("imp_1")).id).toBe("imp_1");
+    expect(server.calls.filter((c) => c.url.pathname === "/v1/datasets/logs")).toHaveLength(2);
+  });
+
+  it("downloads an export as JSON Lines or Parquet", async () => {
+    const queued = { id: "dsj_1", dataset: "logs", version: 2, format: "jsonl", status: "queued", files: [], error: null, created_at: "x", finished_at: null };
+    const files = [
+      { url: "https://s3.test/a", bytes: 3, rows: 1 },
+      { url: "https://s3.test/b", bytes: 3, rows: 1 },
+    ];
+    const server = new FakeServer()
+      .on("POST", "/v1/datasets/logs/exports", json(queued, 202), json(queued, 202), json({ ...queued, status: "failed", error: "boom" }, 202))
+      .on("GET", "/v1/datasets/logs/exports/dsj_1", json({ ...queued, status: "completed", files }), json({ ...queued, status: "completed", files }));
+    const bodies: Record<string, Uint8Array> = {
+      "https://s3.test/a": gzipSync('{"id":"a"}\n'),
+      "https://s3.test/b": gzipSync('{"id":"b"}\n'),
+    };
+    vi.stubGlobal("fetch", async (url: string) => new Response(Buffer.from(bodies[url] ?? new Uint8Array())));
+    const { grad } = makeGrad(server);
+    const dir = mkdtempSync(path.join(tmpdir(), "grad-dl-"));
+    const out = await grad.datasets.download("logs", path.join(dir, "logs.jsonl"));
+    expect(readFileSync(out, "utf8")).toBe('{"id":"a"}\n{"id":"b"}\n');
+    const parts = await grad.datasets.download("logs", path.join(dir, "pq"), { format: "parquet" });
+    expect(readFileSync(path.join(parts, "part-00001.parquet"))).toEqual(Buffer.from(bodies["https://s3.test/b"] as Uint8Array));
+    await expect(grad.datasets.download("logs", path.join(dir, "x.jsonl"))).rejects.toThrow(/boom/);
+    await expect(grad.datasets.download("logs", path.join(dir, "y"), { format: "csv" as "jsonl" })).rejects.toThrow(GradUsageError);
   });
 });
