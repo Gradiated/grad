@@ -768,6 +768,9 @@ class Run:
             # A deterministic sample as a saved view (filter.sample; a 422 where unsupported).
             ("sample_100k", "sample", {"sample": {"size": min(100_000, max(1, a.rows // 10)), "seed": 1}}),
         ]
+        if a.filters:
+            keep = {f.strip() for f in a.filters.split(",") if f.strip()}
+            cases = [c for c in cases if c[0] in keep]
         out = []
         for label, kind, body in cases:
             name = f"{self.big}-{label.replace('_', '-')}"[:60]
@@ -1054,6 +1057,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--major-ratio", type=float, default=0.015, help="GRAD_DATASET_MAJOR_FOLD_RATIO for a stack started here")
     ap.add_argument("--fold-interval", type=float, default=None, help="GRAD_DATASET_FOLD_INTERVAL_SECONDS for a stack started here")
     ap.add_argument("--pages", type=int, default=50)
+    ap.add_argument("--filters", help="only these filter cases, comma-separated (time_1_day, score_correctness_ge_0_97, "
+                    "env_prod, score_helpfulness_ge_0_2, sample_100k); default all")
     ap.add_argument("--export-formats", default="parquet,jsonl", help="formats the export step exports, comma-separated")
     ap.add_argument("--compression-rows", type=int, default=200_000)
     ap.add_argument("--fold-timeout", type=float, default=7200)
