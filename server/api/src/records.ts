@@ -386,6 +386,9 @@ export interface RecipeUsability {
   discoveredModels?: string[];
 }
 
+/** Questions one decision model answers (recipes/decision.py MAX_QUESTIONS; the runtime's limit). */
+export const DECISION_MAX_QUESTIONS = 64;
+
 type DecisionQuestionType = "choice" | "noul" | "score";
 
 interface DecisionQuestionSpec {
@@ -437,6 +440,17 @@ const parseDecisionQuestions = (
           );
         }
       } else if (kind === "noul") {
+        if (
+          criteria !== undefined &&
+          criteria !== null &&
+          (!isObject(criteria) ||
+            Object.keys(criteria).some((k) => k !== "true" && k !== "false"))
+        ) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Noul question '${name}': criteria must be omitted or an object with only the keys 'true' and 'false'.`,
+          );
+        }
         options = [];
       } else {
         throw invalid(
@@ -455,6 +469,12 @@ const parseDecisionQuestions = (
       questions.set(name, spec);
     }
   });
+  if (questions.size > DECISION_MAX_QUESTIONS) {
+    throw invalid(
+      "invalid_decision_schema",
+      `A decision model answers at most ${DECISION_MAX_QUESTIONS} questions; the records define ${questions.size}.`,
+    );
+  }
 
   return questions;
 };

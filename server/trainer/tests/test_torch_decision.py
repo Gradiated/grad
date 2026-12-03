@@ -60,6 +60,8 @@ class DecisionTests(TorchCase):
         self.assertEqual(out.manifest["questions"]["urgent"], {"type": "noul", "options": ["true", "false"], "instructions": "Immediate?", "criteria": None})
         self.assertEqual(out.manifest["adapter"], {"kind": "frozen_head"})
         self.assertIsNone(out.manifest["serving_revision"])  # a dev model is never served
+        self.assertIs(out.manifest["calibrated"], True)
+        self.assertIs(recorder.checkpoints[0][3]["manifest"]["calibrated"], False)  # publish refuses checkpoints
 
         heads = load_file(str(out.artifact_dir / "decision_head.safetensors"))
         self.assertEqual(tuple(heads["category.fc1.weight"].shape), (256, 32))
@@ -92,6 +94,20 @@ class DecisionTests(TorchCase):
             {k: v["init"] for k, v in json.loads((again.artifact_dir / "decision_config.json").read_text())["heads"].items()},
             {k: v["init"] for k, v in config["heads"].items()},
         )
+
+    def test_question_names_that_are_module_attributes(self) -> None:
+        from safetensors.torch import load_file
+
+        named = {"type": {"type": "noul"}, "to": {"type": "choice", "criteria": ["a", "b"]}, "train": {"type": "noul"}}
+        recs = [
+            {"id": f"n{i}", "state": TICKETS[i % 3], "questions": named,
+             "expected_output": {"type": i % 2 == 0, "to": "ab"[i % 2], "train": i % 3 == 0}}
+            for i in range(24)
+        ]
+        out = run_recipe("decision", CONFIG, recs, self.tmpdir())
+        heads = load_file(str(out.artifact_dir / "decision_head.safetensors"))
+        self.assertEqual({k.split(".")[0] for k in heads}, {"type", "to", "train"})
+        self.assertEqual(tuple(heads["to.fc2.weight"].shape), (2, 256))
 
     def test_choice_criteria_keep_the_trained_order(self) -> None:
         reordered = [{**r, "questions": {**QUESTIONS, "category": {"type": "choice", "criteria": {"other": "Else", "billing": "Charges", "technical": "Broken"}}}} for r in records(12)]
@@ -252,6 +268,56 @@ class HeadTests(TempDirCase):
 
         self.assertEqual(BUILTIN_MODELS["gradiated/linden-1"].revision, decision.LINDEN_REVISION)
 
+    def test_every_record_is_rendered_with_the_full_trained_question_set(self) -> None:
+        from grad_trainer import linden_prompt as lp
+        from grad_trainer.recipes.decision import build_pairs, parse_questions
+
+        class Words:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [hash(w) % 1000 for w in text.split()] or [0]
+
+            def apply_chat_template(self, turns, **kwargs):  # type: ignore[no-untyped-def]
+                return "".join(f"<|{t['role']}|>\n{t['content']}\n" for t in turns) + "<|assistant|>\n"
+
+        renderer = lp.Renderer.__new__(lp.Renderer)
+        renderer.tokenizer, renderer.labels = Words(), ["A", "B", "C"]
+        long = " ".join(["detail"] * 700)
+        trained = {
+            "q1": {"type": "noul", "instructions": "First? " + long},
+            "q2": {"type": "choice", "instructions": "Second? " + long, "criteria": {"x": "X", "y": "Y"}},
+            "q3": {"type": "noul", "instructions": "Third? " + long},
+        }
+        state = " ".join(["word"] * 1200)
+        # One question reads twice (1,900 tokens); all three cross READ_TWICE_MAX_TOKENS (3,300).
+        self.assertTrue(renderer.render(state, {"q2": trained["q2"]}).twice)
+        self.assertFalse(renderer.render(state, trained).twice)
+        records = [
+            {"id": "all", "state": state, "questions": trained, "expected_output": {"q2": "x"}},
+            {"id": "one", "state": state, "questions": {"q2": {**trained["q2"], "criteria": {"y": "Y", "x": "X"}}}, "expected_output": {"q2": "y"}},
+            {"id": "rev", "state": state, "questions": dict(reversed(list(trained.items()))), "expected_output": {"q2": "x"}},
+        ]
+        questions, _ = parse_questions(records)
+        self.assertEqual(list(questions), ["q1", "q2", "q3"])
+        pairs, skipped = build_pairs(records, questions, renderer, 100_000)
+        self.assertEqual(([p["q"] for p in pairs], skipped["unanswered"]), (["q2", "q2", "q2"], 0))
+        self.assertEqual(pairs[0]["ids"], pairs[1]["ids"])
+        self.assertEqual(pairs[0]["ids"], pairs[2]["ids"])
+        self.assertEqual(len(pairs[0]["ids"]), renderer.count(renderer.render(state, trained).prompts["q2"][0]))
+
+    def test_diverged_heads_fail_the_export(self) -> None:
+        from types import SimpleNamespace
+
+        import torch
+
+        from grad_trainer.recipes.decision import DecisionTask
+
+        task = SimpleNamespace(names=["type"])
+        named = DecisionTask._named(task, {"0.alpha": torch.ones(1)})  # type: ignore[arg-type]
+        self.assertEqual(list(named), ["type.alpha"])
+        for bad in (torch.tensor([float("nan")]), torch.tensor([2e4])):
+            with self.assertRaisesRegex(RecipeDataError, "head of question 'type' diverged"):
+                DecisionTask._named(task, {"0.fc2.bias": bad})  # type: ignore[arg-type]
+
     def test_metric_helpers(self) -> None:
         from grad_trainer import decision_heads as dh
 
@@ -286,6 +352,8 @@ class HeadTests(TempDirCase):
             [{"questions": {"q": {"type": "choice", "criteria": ["only"]}}}],
             [{"questions": {"q": {"type": "score", "criteria": {"a": 1}}}}],
             [{"questions": {"q": {"type": "noul", "criteria": ["yes"]}}}],
+            [{"questions": {"q": {"type": "noul", "criteria": {"true": "Yes", "maybe": "?"}}}}],
+            [{"questions": {f"q{i}": {"type": "noul"} for i in range(65)}}],
             [{"questions": {"q": {"type": "essay"}}}],
             [{"questions": {"q": "noul"}}],
             [{"questions": ["q"]}],

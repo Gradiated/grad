@@ -120,7 +120,8 @@ per (record, answered question), then fits the heads on the cached features in s
 `grad_trainer.recipes.decision.train_bundle(records_jsonl, out_dir)` runs the whole recipe without
 a server (it writes `decision.grad.tar.gz` and `eval_report.json`), and `extract_features(records)`
 returns the features for `decision_heads.fit_head`. linden-1 in BF16 is 62 GB of weights, so it
-needs an 80 GB GPU; feature extraction batches `ENCODE_BATCH_TOKENS` padded tokens.
+needs an 80 GB GPU; feature extraction batches `ENCODE_BATCH_TOKENS` (4,096) padded tokens, a longer
+prompt runs alone, and the peak reserved memory is logged (`extract_features` returns it).
 
 Other settings: `GRAD_TRAINER_DEVICE` (default `cuda` when available), `GRAD_TORCH_THREADS`.
 v0 trains on one device.

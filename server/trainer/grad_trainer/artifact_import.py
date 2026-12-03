@@ -464,7 +464,7 @@ def check_decision_v3(root: Path, base: ResolvedModel, config: dict[str, Any]) -
     cfg.update(base_model=base.model_id, base_model_repo=base.repo)
     (root / file).write_text(json.dumps(cfg, indent=2) + "\n")  # choice criteria keep their option order
     # Gradiated Cloud's publish reads these from manifest.json, never the bundle.
-    keys = ("adapter", "questions", "base_model_repo", "base_model_revision", "serving_revision", "prompt_format", "prompt_sha256")
+    keys = ("adapter", "questions", "base_model_repo", "base_model_revision", "serving_revision", "prompt_format", "prompt_sha256", "calibrated")
     return {k: cfg[k] for k in keys}
 
 

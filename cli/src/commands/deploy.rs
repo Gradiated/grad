@@ -176,6 +176,19 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     }
 
     let artifact = resolve(&c, &a.reference).await?;
+    if artifact.format == ArtifactFormat::DecisionBundle
+        && artifact.manifest.get("calibrated") == Some(&Value::Bool(false))
+    {
+        return Err(CliError::new(
+            EXIT_CONFLICT,
+            "artifact_uncalibrated",
+            format!(
+                "{} is uncalibrated (its manifest says calibrated: false): it was promoted from a checkpoint, whose heads have no fitted temperatures, or trained without a held-out selection fold. Gradiated Cloud doesn't serve uncalibrated decision models.",
+                artifact.id
+            ),
+        )
+        .hint("Deploy the run's final artifact (`grad deploy RUN`), or retrain with held-out data (split.eval_fraction > 0)."));
+    }
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
     let cred = c.deployments().credential().await?;
     let deadline = Instant::now() + Duration::from_secs(a.timeout);
