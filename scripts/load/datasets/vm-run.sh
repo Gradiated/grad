@@ -99,6 +99,8 @@ for ROWS in "${SIZES[@]}"; do
   # shellcheck disable=SC2086
   (cd "$SRC" && GRAD_TRAINER_PYTHON="$PY" "$PY" "$HARNESS_DIR/harness.py" "${args[@]}" ${HARNESS_ARGS:-}) \
     > "$DIR/harness.log" 2>&1 || log "harness exited non-zero for $ROWS (see $DIR/harness.log)"
+  # A container restart resets its cgroup's OOM counter: keep the kernel's record of the kills.
+  sudo dmesg -T 2>/dev/null | grep -iE "oom-kill|out of memory" > "$DIR/kernel-oom.log" || true
   if [ "$S3_MODE" = aws ]; then
     log "deleting s3://$DEV_TRAINING_S3_BUCKET/{ws,staging}/$WS/"
     aws s3 rm --recursive --only-show-errors "s3://$DEV_TRAINING_S3_BUCKET/ws/$WS/" || true
