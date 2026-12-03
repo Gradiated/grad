@@ -95,7 +95,7 @@ api:
   replicaCount: 2
   image:
     repository: docker.io/gradiated/grad-server
-    tag: "0.2.0-alpha.17"
+    tag: "0.2.0-alpha.18"
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -292,7 +292,7 @@ workers:
     lowPriority: true
     replicaCount: 1
     image:
-      tag: "0.2.0-alpha.17-gpu"
+      tag: "0.2.0-alpha.18-gpu"
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     # On SIGTERM a worker releases its attempt, which is billed, requeued and
     # resumed from the latest checkpoint. It may first spend up to this minus 30 s
@@ -317,7 +317,7 @@ workers:
     kinds: [import, eval]
     replicaCount: 1
     image:
-      tag: "0.2.0-alpha.17"
+      tag: "0.2.0-alpha.18"
     gpuCount: 0
     terminationGracePeriodSeconds: 60
     env: {}
