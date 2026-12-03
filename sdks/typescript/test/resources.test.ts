@@ -705,4 +705,24 @@ describe("Parquet datasets: readiness, samples, downloads", () => {
     await expect(grad.datasets.download("logs", path.join(dir, "x.jsonl"))).rejects.toThrow(/boom/);
     await expect(grad.datasets.download("logs", path.join(dir, "y"), { format: "csv" as "jsonl" })).rejects.toThrow(GradUsageError);
   });
+
+  it("fetches each file's URL fresh after the first (they last an hour)", async () => {
+    const done = { id: "dsj_1", dataset: "logs", version: 2, format: "jsonl", status: "completed", error: null, created_at: "x", finished_at: "x" };
+    const stale = [{ url: "https://s3.test/a", bytes: 3, rows: 1 }, { url: "https://s3.test/b-expired", bytes: 3, rows: 1 }];
+    const fresh = [{ url: "https://s3.test/a2", bytes: 3, rows: 1 }, { url: "https://s3.test/b", bytes: 3, rows: 1 }];
+    const server = new FakeServer()
+      .on("POST", "/v1/datasets/logs/exports", json({ ...done, files: stale }, 202))
+      .on("GET", "/v1/datasets/logs/exports/dsj_1", json({ ...done, files: fresh }));
+    const fetched: string[] = [];
+    const bodies: Record<string, Uint8Array> = { "https://s3.test/a": gzipSync('{"id":"a"}\n'), "https://s3.test/b": gzipSync('{"id":"b"}\n') };
+    vi.stubGlobal("fetch", async (url: string) => {
+      fetched.push(url);
+      return bodies[url] ? new Response(Buffer.from(bodies[url])) : new Response("expired", { status: 403 });
+    });
+    const { grad } = makeGrad(server);
+    const dir = mkdtempSync(path.join(tmpdir(), "grad-dl-"));
+    const out = await grad.datasets.download("logs", path.join(dir, "logs.jsonl"));
+    expect(readFileSync(out, "utf8")).toBe('{"id":"a"}\n{"id":"b"}\n');
+    expect(fetched).toEqual(["https://s3.test/a", "https://s3.test/b"]);
+  });
 });

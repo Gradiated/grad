@@ -9,9 +9,13 @@ ALTER TABLE grad_dataset_parts
   -- Over the part's record rows (time pruning and statistics).
   ADD COLUMN min_ts TIMESTAMPTZ,
   ADD COLUMN max_ts TIMESTAMPTZ,
-  ADD COLUMN score_names TEXT[] NOT NULL DEFAULT '{}';
+  ADD COLUMN score_names TEXT[] NOT NULL DEFAULT '{}',
+  -- Legacy JSONL parts: failed conversion attempts (after 3, the part converts as empty).
+  ADD COLUMN convert_failures INTEGER NOT NULL DEFAULT 0;
 
-ALTER TABLE grad_dataset_parts ALTER COLUMN format SET DEFAULT 'parquet';
+-- No 'parquet' default: during a rolling upgrade, older pods still write gzip JSONL parts
+-- without naming a format; they land as 'jsonl' and the converter picks them up. New code
+-- always writes `format` explicitly.
 
 CREATE INDEX grad_dataset_parts_jsonl_idx
   ON grad_dataset_parts (dataset_id) WHERE format = 'jsonl' AND key IS NOT NULL;

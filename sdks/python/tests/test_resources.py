@@ -1119,6 +1119,39 @@ class ParquetDatasetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.datasets.filter("logs", sample=0)
 
+    def test_download_refetches_urls_after_the_first_file(self) -> None:
+        import gzip as gz
+
+        stale = {"id": "dsj_1", "dataset": "logs", "version": 2, "format": "jsonl", "status": "completed", "error": None, "created_at": "x", "finished_at": "x",
+                 "files": [{"url": "https://s3.test/a", "bytes": 3, "rows": 1}, {"url": "https://s3.test/b-expired", "bytes": 3, "rows": 1}]}  # fmt: skip
+        fresh = {**stale, "files": [{"url": "https://s3.test/a2", "bytes": 3, "rows": 1}, {"url": "https://s3.test/b", "bytes": 3, "rows": 1}]}
+        client, sender, _ = make_client({"POST /v1/datasets/logs/exports": json_reply(stale, 202), "GET /v1/datasets/logs/exports/dsj_1": json_reply(fresh)})
+        fetched: list[str] = []
+        bodies = {"https://s3.test/a": gz.compress(b'{"id":"a"}\n'), "https://s3.test/b": gz.compress(b'{"id":"b"}\n')}
+
+        class _Resp:
+            def __init__(self, url: str) -> None:
+                fetched.append(url)
+                self.body = bodies[url]
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_bytes(self) -> Iterator[bytes]:
+                yield self.body
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("grad._resources.httpx.stream", lambda _m, url, **_: _Resp(url)):
+            out = client.datasets.download("logs", Path(tmp) / "logs.jsonl")
+            self.assertEqual(out.read_text(), '{"id":"a"}\n{"id":"b"}\n')
+        # An export's URLs last an hour: the second file's comes from a fresh GET.
+        self.assertEqual(fetched, ["https://s3.test/a", "https://s3.test/b"])
+
     def test_import_wait_includes_the_fold(self) -> None:
         job = {"id": "imp_1", "dataset": "logs", "status": "completed", "dataset_version": 2, "source": {}, "connector": "auto"}
         pending = {**DATASET, "name": "logs", "version": 2, "ready_version": 1}

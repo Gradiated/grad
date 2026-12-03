@@ -465,7 +465,8 @@ export const extractInto = async (archive: string, dest: string): Promise<void> 
 };
 
 /** An export's files written to `path`: JSON Lines (gzip when `path` ends in `.gz`), or Parquet (one file, or a directory of parts). */
-export const writeExport = async (urls: string[], path: string, format: "jsonl" | "parquet"): Promise<void> => {
+/** Writes an export's files; `urlOf(i)` gives file i's (fresh) presigned URL. */
+export const writeExport = async (count: number, urlOf: (i: number) => Promise<string>, path: string, format: "jsonl" | "parquet"): Promise<void> => {
   const { createWriteStream } = await import("node:fs");
   const { mkdir, rename } = await import("node:fs/promises");
   const { dirname, join } = await import("node:path");
@@ -479,16 +480,17 @@ export const writeExport = async (urls: string[], path: string, format: "jsonl" 
     const out = createWriteStream(target, { flags: "a" });
     await (transform ? pipeline(body, transform, out) : pipeline(body, out));
   };
-  if (format === "parquet" && urls.length !== 1) {
+  if (format === "parquet" && count !== 1) {
     await mkdir(path, { recursive: true });
-    for (const [i, url] of urls.entries()) await fetchTo(url, join(path, `part-${String(i).padStart(5, "0")}.parquet`));
+    for (let i = 0; i < count; i += 1) await fetchTo(await urlOf(i), join(path, `part-${String(i).padStart(5, "0")}.parquet`));
     return;
   }
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.part`;
   const { rm } = await import("node:fs/promises");
   await rm(tmp, { force: true });
-  for (const url of urls) {
+  for (let i = 0; i < count; i += 1) {
+    const url = await urlOf(i);
     if (format === "parquet") await fetchTo(url, tmp);
     // gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
     else await fetchTo(url, tmp, path.endsWith(".gz") ? undefined : zlib.createGunzip());

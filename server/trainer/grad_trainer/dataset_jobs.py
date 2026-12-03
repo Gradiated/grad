@@ -122,17 +122,14 @@ def run_fold(
                 if written:
                     files.append(written)
                     delta_rows += written["rows"]
-            # A minor fold never reads the base: its count is the base's plus the new delta's
-            # visible records (exact without a base; otherwise approximate until the next
-            # major fold, as docs/DATASET_STORAGE.md describes).
-            read = dataset_sql.Plan(
-                bits=bits,
-                base=[[] for _ in range(1 << bits)],
-                deltas=[f["path"] for f in files],
-                merged=True,
-                delta_buckets=[int(f["bucket"]) for f in files],
-            )
-            records = int(spec.get("base_records") or 0) + dataset_sql.count(con, read)
+            # A minor fold never reads the base, so its count is an upper bound (exact without
+            # a base), exact again at the next major fold: the base's visible records, the
+            # delta's, and as many base rows (hidden by a score filter, or pending) as the
+            # delta has rows that could admit them.
+            visible = sum(int(f["records"]) for f in files)
+            base_records = int(spec.get("base_records") or 0)
+            hidden = max(0, int(spec.get("base_rows") or 0) - base_records)
+            records = base_records + visible + min(delta_rows - visible, hidden)
             kind = "delta"
         else:
             plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)

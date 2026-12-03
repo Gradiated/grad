@@ -23,32 +23,43 @@ const PARTS_PER_TICK = 20;
  * object is already gone (its records were unreadable: 410) becomes an empty
  * segment, so the rest of its dataset folds. Returns the parts converted.
  */
+/** Failed attempts after which an unreadable legacy part converts as empty. */
+const MAX_FAILURES = 3;
+
 export const convertLegacyParts = async (
   deps: Pick<AppDependencies, "store" | "storage">,
   limit = PARTS_PER_TICK,
 ): Promise<number> => {
   const { store, storage } = deps;
   const legacy = await store.datasets.listLegacyParts(limit);
+  const asEmpty = async (old: (typeof legacy)[number], why: string) => {
+    // Its records can't be read: the part becomes an empty segment so the
+    // dataset's other parts fold and read again.
+    log("warn", why, { dataset_id: old.dataset_id, key: old.key });
+    await store.datasets.convertPart(
+      old.key,
+      await writeRecordsPart(
+        storage,
+        (sha) => datasetPartKey(old.workspace_id, old.dataset_id, sha),
+        [],
+      ),
+    );
+  };
   for (const old of legacy) {
+    if (old.failures >= MAX_FAILURES) {
+      await asEmpty(
+        old,
+        `legacy dataset part failed to convert ${old.failures} times; converted as empty`,
+      );
+      continue;
+    }
     let compressed: Uint8Array;
     try {
       compressed = await storage.get(old.key);
     } catch (error) {
       if (!(error instanceof ObjectNotFoundError)) throw error;
-      // Its records were already unreadable (410): the part becomes an
-      // empty segment so the dataset's other parts fold and read again.
-      log("warn", "legacy dataset part missing; converted as empty", {
-        dataset_id: old.dataset_id,
-        key: old.key,
-      });
-      await store.datasets.convertPart(
-        old.key,
-        await writeRecordsPart(
-          storage,
-          (sha) => datasetPartKey(old.workspace_id, old.dataset_id, sha),
-          [],
-        ),
-      );
+      // Its records were already unreadable (410).
+      await asEmpty(old, "legacy dataset part missing; converted as empty");
       continue;
     }
     try {
@@ -94,7 +105,9 @@ export const convertLegacyParts = async (
         rows: part.rows,
       });
     } catch (error) {
-      // A part that can't convert (corrupt gzip) waits for a later tick; the rest convert.
+      // A part that can't convert (corrupt gzip) waits for a later tick, behind the parts
+      // that can; after MAX_FAILURES it converts as empty.
+      await store.datasets.legacyPartFailed(old.key);
       log("error", "legacy dataset part failed to convert", {
         dataset_id: old.dataset_id,
         key: old.key,

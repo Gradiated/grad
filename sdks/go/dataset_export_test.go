@@ -144,6 +144,7 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 
 	// Parquet: several files go into a directory.
 	routes["POST /v1/datasets/logs/exports"] = jsonValue(202, files("parquet", "p0", "p1"))
+	routes["GET /v1/datasets/logs/exports/dse_1"] = jsonValue(200, files("parquet", "p0", "p1"))
 	pq := filepath.Join(dir, "logs-parquet")
 	if _, err := c.Datasets.Download(ctx, "logs", pq, grad.DownloadOptions{Format: grad.DownloadParquet}); err != nil {
 		t.Fatal(err)
@@ -173,4 +174,37 @@ func readyAt(t *testing.T, version int) route {
 	d := wireMap(t, "dataset.json")
 	d["version"], d["ready_version"] = version, version
 	return jsonValue(200, d)
+}
+
+func TestDownloadFetchesEachFilesURLFreshAfterTheFirst(t *testing.T) {
+	ctx := context.Background()
+	var srv string
+	export := func(names ...string) map[string]any {
+		files := []any{}
+		for _, n := range names {
+			files = append(files, map[string]any{"url": srv + "/files/" + n, "bytes": 1, "rows": 1})
+		}
+		return map[string]any{"id": "dse_1", "dataset": "logs", "version": 1, "format": "jsonl", "status": "completed",
+			"files": files, "error": nil, "created_at": "x", "finished_at": "x"}
+	}
+	routes := map[string]route{
+		"GET /files/a": raw(gzipped(t, "{\"id\":\"a\"}\n")),
+		"GET /files/b": raw(gzipped(t, "{\"id\":\"b\"}\n")),
+	}
+	f := newFake(t, routes)
+	srv = f.srv.URL
+	// The export as created lists an expired second URL; a fresh GET lists a live one.
+	routes["POST /v1/datasets/logs/exports"] = jsonValue(202, export("a", "b-expired"))
+	routes["GET /v1/datasets/logs/exports/dse_1"] = jsonValue(200, export("a2", "b"))
+	c, _ := f.client()
+	out := filepath.Join(t.TempDir(), "logs.jsonl")
+	if _, err := c.Datasets.Download(ctx, "logs", out, grad.DownloadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(out); string(b) != "{\"id\":\"a\"}\n{\"id\":\"b\"}\n" {
+		t.Fatalf("jsonl %q", b)
+	}
+	if f.count("GET", "/files/b-expired") != 0 || f.count("GET", "/files/a2") != 0 {
+		t.Fatalf("used a stale or unneeded URL: %v", f.requests())
+	}
 }

@@ -737,14 +737,15 @@ impl Datasets<'_> {
                 export.error.as_deref().unwrap_or("no detail")
             )));
         }
-        let urls: Vec<&str> = export.files.iter().map(|f| f.url.as_str()).collect();
+        let count = export.files.len();
         let parquet = opts.format == DatasetExportFormat::Parquet;
-        if parquet && urls.len() != 1 {
+        if parquet && count != 1 {
             std::fs::create_dir_all(path).map_err(|e| Error::io(path, e))?;
-            for (i, url) in urls.iter().enumerate() {
+            for i in 0..count {
+                let url = self.export_url(name, &export, i).await?;
                 let target = path.join(format!("part-{i:05}.parquet"));
                 let _ = std::fs::remove_file(&target);
-                self.fetch_into(url, &target, false).await?;
+                self.fetch_into(&url, &target, false).await?;
             }
             return Ok(path.to_path_buf());
         }
@@ -757,14 +758,38 @@ impl Datasets<'_> {
         std::fs::File::create(&tmp).map_err(|e| Error::io(&tmp, e))?;
         // gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
         let gunzip = !parquet && path.extension().is_none_or(|e| e != "gz");
-        for url in urls {
-            if let Err(e) = self.fetch_into(url, &tmp, gunzip).await {
+        for i in 0..count {
+            let fetched = match self.export_url(name, &export, i).await {
+                Ok(url) => self.fetch_into(&url, &tmp, gunzip).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = fetched {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
         }
         std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
         Ok(path.to_path_buf())
+    }
+
+    /// File `i`'s URL: the export's own for the first, then a fresh one from
+    /// `GET /exports/{id}` (they last an hour).
+    async fn export_url(&self, name: &str, export: &DatasetExport, i: usize) -> Result<String> {
+        if i == 0 {
+            return Ok(export.files[0].url.clone());
+        }
+        let fresh: DatasetExport = get(
+            self.c,
+            Req::get(format!(
+                "/v1/datasets/{}/exports/{}",
+                seg(name),
+                seg(&export.id)
+            )),
+        )
+        .await?;
+        fresh.files.get(i).map(|f| f.url.clone()).ok_or_else(|| {
+            Error::InvalidInput(format!("export {} lists fewer files now", export.id))
+        })
     }
 
     /// Append a presigned URL's body to `target` (no API key: the URL is signed).

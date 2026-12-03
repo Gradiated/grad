@@ -560,7 +560,9 @@ export class DatasetsResource {
       : await pollUntil(`export ${created.id}`, (signal) => this.core.api.getDatasetExport(ds, created.id, { signal }), finished, wait, this.core.poll);
     if (done.status !== "completed") throw new GradUsageError(`Export ${done.id} of '${ds}' ${done.status}: ${done.error ?? "no detail"}`, "export_failed");
     const { writeExport } = await import("../node/files.js");
-    await writeExport(done.files.map((f) => f.url), path, format);
+    // The URLs last an hour: after the first file, each one is fetched fresh.
+    const urlOf = async (i: number) => (i === 0 ? done.files[0]!.url : (await this.core.api.getDatasetExport(ds, done.id)).files[i]!.url);
+    await writeExport(done.files.length, urlOf, path, format);
     return path;
   }
 

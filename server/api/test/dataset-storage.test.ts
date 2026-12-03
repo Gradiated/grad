@@ -14,6 +14,7 @@ import {
 } from "./fixtures/app.js";
 import { startFoldWorker } from "./fixtures/fold-worker.js";
 import { workerPlan } from "../src/services/dataset-plan.js";
+import { sql } from "./fixtures/postgres.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
 
 describe("dataset storage (Parquet segments)", () => {
@@ -65,6 +66,23 @@ describe("dataset storage (Parquet segments)", () => {
 
     return key;
   };
+
+  it("converts a legacy part that keeps failing as empty, after three tries", async () => {
+    const key = await legacy("corrupt", [{ id: "a", prompt: "p" }], false);
+    await t.deps.storage.put(key, Buffer.from("not gzip at all"));
+    for (let i = 0; i < 3; i += 1) await convertLegacyParts(t.deps);
+    expect((await t.deps.store.datasets.listLegacyParts(10))[0]).toMatchObject({
+      key,
+      failures: 3,
+    });
+    await convertLegacyParts(t.deps);
+    expect(await t.deps.store.datasets.listLegacyParts(10)).toEqual([]);
+    await t.services.datasetJobs.tick(t.clock.now());
+    const page = await t.json<{ data: unknown[] }>(
+      "/v1/datasets/corrupt/records",
+    );
+    expect([page.status, page.body.data]).toEqual([200, []]);
+  });
 
   it("converts a legacy part around a malformed line", async () => {
     await legacy("mixed", [
@@ -187,7 +205,13 @@ describe("dataset storage (Parquet segments)", () => {
       "/v1/datasets/src/filter",
       { body: { name: "picked" } },
     );
-    expect(first.body.version).toBe(0); // its job is still queued
+    // Its job is still queued: version 1 is pending (clients wait), not an empty view.
+    expect(first.body).toMatchObject({ version: 1, ready_version: 0 });
+    const early = await t.json(`/v1/datasets/picked/records`);
+    expect([early.status, early.body.code]).toEqual([
+      409,
+      "dataset_version_pending",
+    ]);
     const job = await t.services.datasetJobs.filterOf(first.body.id);
     expect(job?.status).toBe("queued");
     await t.deps.store.datasetJobs.update(job!.id, {
@@ -203,6 +227,13 @@ describe("dataset storage (Parquet segments)", () => {
         code: "dataset_filter_failed",
       },
     );
+    for (const path of ["/v1/datasets/picked", "/v1/datasets/picked/records"]) {
+      const failed = await t.json(path);
+      expect([failed.status, failed.body.code]).toEqual([
+        409,
+        "dataset_filter_failed",
+      ]);
+    }
 
     // The same filter again: the view is kept and its job queued anew (later).
     t.clock.advanceSeconds(1);
@@ -232,7 +263,12 @@ describe("dataset storage (Parquet segments)", () => {
       body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
     });
     expect(view.status).toBe(201);
-    expect(view.body).toMatchObject({ version: 1, record_count: 10 });
+    // Version 1 (pending at creation), then the job's matches as version 2, ready.
+    expect(view.body).toMatchObject({
+      version: 2,
+      ready_version: 2,
+      record_count: 10,
+    });
     const again = await t.json("/v1/datasets/src/filter", {
       body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
     });
@@ -343,6 +379,51 @@ describe("dataset storage (Parquet segments)", () => {
       409,
       "dataset_version_pending",
     ]);
+  });
+
+  it("heals a rolling upgrade: old pods' parts are legacy, their versions fold", async () => {
+    // A part an older pod writes names no format: it lands as legacy JSONL and converts.
+    const [column] = await sql(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'grad_dataset_parts'
+         AND column_name = 'format'`,
+    );
+    expect(String(column!.column_default)).toContain("jsonl");
+
+    const pushed = await t.json<{ id: string }>("/v1/datasets/rolled/records", {
+      body: { records: sftRecords(3) },
+    });
+    await t.services.datasetJobs.waitReady(pushed.body.id, 1, 10_000);
+    // An older pod committed version 2 without its state row.
+    await sql("UPDATE grad_datasets SET version = 2 WHERE id = $1", [
+      pushed.body.id,
+    ]);
+    const dataset = { id: pushed.body.id, workspace_id: WORKSPACE_A };
+    expect(await t.services.datasetJobs.requestFold(dataset)).toBe(true);
+    expect(
+      await t.services.datasetJobs.waitReady(pushed.body.id, 2, 10_000),
+    ).toBe("ready");
+    // A commit whose version is no longer pending is a no-op, reported as such.
+    expect(
+      await t.deps.store.datasets.commitFold({
+        input: {
+          dataset_id: pushed.body.id,
+          workspace_id: WORKSPACE_A,
+          version: 2,
+          ready_version: 1,
+          base: null,
+          delta: null,
+          parts: [],
+        },
+        jobId: "dsj_stale",
+        kind: "delta",
+        bucketBits: 0,
+        files: [],
+        rewritten: [],
+        rows: 0,
+        records: 0,
+      }),
+    ).toBe(false);
   });
 
   it("queues one fold per dataset, and backs off a fold that keeps failing", async () => {
@@ -617,5 +698,48 @@ describe("filter read plans", () => {
         before: Date.parse("2025-02-02"),
       }),
     ).toEqual(["jan", "feb"]);
+  });
+});
+
+describe("fold throttle", () => {
+  const at = "2026-12-03T00:00:00.000Z";
+  const fold = (kind: "base" | "delta", created_at = at) => ({
+    id: kind,
+    kind,
+    version: 1,
+    bucket_bits: 6,
+    rows: 5_000_000,
+    records: 5_000_000,
+    bytes: 1,
+    files: [],
+    created_at,
+  });
+  const settings = {
+    majorRatio: 0.1,
+    majorRows: 20_000_000,
+    baseMinRows: 100_000,
+    intervalSeconds: 120,
+  };
+
+  it("defers a commit's fold of a dataset with a base that folded within the interval", () => {
+    const soon = new Date(Date.parse(at) + 60_000);
+    const later = new Date(Date.parse(at) + 121_000);
+    expect(
+      throttled({ base: null, delta: fold("delta") }, settings, soon),
+    ).toBe(false);
+    expect(throttled({ base: fold("base"), delta: null }, settings, soon)).toBe(
+      true,
+    );
+    expect(
+      throttled({ base: fold("base"), delta: null }, settings, later),
+    ).toBe(false);
+    // The delta's fold counts too.
+    const recent = fold(
+      "delta",
+      new Date(Date.parse(at) + 100_000).toISOString(),
+    );
+    expect(
+      throttled({ base: fold("base"), delta: recent }, settings, later),
+    ).toBe(true);
   });
 });

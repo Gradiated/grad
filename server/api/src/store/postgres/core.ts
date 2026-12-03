@@ -335,6 +335,24 @@ export const createDatasetRepository = (
       )
     ).map(toPart);
 
+  const pendingCount = async (
+    datasetId: string,
+    version: number,
+  ): Promise<number> => {
+    const [row] = await db.query(
+      `WITH p AS (
+         SELECT count, resets,
+                row_number() OVER (ORDER BY version, settled_at, batch, id) AS n
+         FROM grad_dataset_parts
+         WHERE dataset_id = $1 AND version > 0 AND version <= $2 AND key IS NOT NULL)
+       SELECT coalesce(sum(count), 0) AS added FROM p
+       WHERE n >= coalesce((SELECT max(n) FROM p WHERE resets), 0)`,
+      [datasetId, version],
+    );
+
+    return Number(row?.added ?? 0);
+  };
+
   const repo: DatasetRepository = {
     create: async ({ id, workspaceId, name, metadata, idempotency }) => {
       const ts = nowIso(clock);
@@ -459,10 +477,13 @@ export const createDatasetRepository = (
     listLegacyParts: async (limit) =>
       (
         await db.query(
-          `SELECT DISTINCT ON (p.key) p.dataset_id, d.workspace_id, p.key, p.bytes
-           FROM grad_dataset_parts p JOIN grad_datasets d ON d.id = p.dataset_id
-           WHERE p.format = 'jsonl' AND p.key IS NOT NULL
-           ORDER BY p.key LIMIT $1`,
+          `SELECT * FROM (
+             SELECT DISTINCT ON (p.key) p.dataset_id, d.workspace_id, p.key, p.bytes,
+                    p.convert_failures AS failures
+             FROM grad_dataset_parts p JOIN grad_datasets d ON d.id = p.dataset_id
+             WHERE p.format = 'jsonl' AND p.key IS NOT NULL
+             ORDER BY p.key) l
+           ORDER BY failures, key LIMIT $1`,
           [limit],
         )
       ).map((r) => ({
@@ -470,7 +491,15 @@ export const createDatasetRepository = (
         workspace_id: String(r.workspace_id),
         key: String(r.key),
         bytes: Number(r.bytes),
+        failures: Number(r.failures),
       })),
+    legacyPartFailed: async (key) => {
+      await db.query(
+        `UPDATE grad_dataset_parts SET convert_failures = convert_failures + 1
+         WHERE key = $1 AND format = 'jsonl'`,
+        [key],
+      );
+    },
     convertPart: async (oldKey, part) => {
       await db.query(
         `UPDATE grad_dataset_parts
@@ -500,10 +529,10 @@ export const createDatasetRepository = (
       }
       const state =
         version === 0 ? null : await versionState(datasetId, version);
-      // A folded version has its count; only a pending one tallies its parts.
+      // A folded version has its count; a pending one sums its parts' counts from the
+      // last reset, in SQL (never loading the parts).
       const count =
-        state?.record_count ??
-        tally(await partsBetween(datasetId, 0, version)).added;
+        state?.record_count ?? (await pendingCount(datasetId, version));
 
       return {
         dataset_id: datasetId,
@@ -543,6 +572,16 @@ export const createDatasetRepository = (
       );
       if (!dataset) return null;
       const head = Number(dataset.version);
+      // Versions an older pod committed during a rolling upgrade have no state row:
+      // add them as pending so a fold can make them ready.
+      if (head > 0) {
+        await db.query(
+          `INSERT INTO grad_dataset_versions (dataset_id, version, created_at)
+           SELECT $1, v, $3::timestamptz FROM generate_series(1, $2::int) AS v
+           ON CONFLICT (dataset_id, version) DO NOTHING`,
+          [datasetId, head, nowIso(clock)],
+        );
+      }
       const ready = await repo.latestReady(datasetId);
       if (head === 0 || ready >= head) return null;
       const readyState =
@@ -597,7 +636,7 @@ export const createDatasetRepository = (
             [input.dataset_id, input.version],
           ),
         );
-        if (target?.state !== "pending") return;
+        if (target?.state !== "pending") return false;
         const now = nowIso(clock);
         const id = newId("fld");
         // A base keeps the files of the buckets it didn't rewrite.
@@ -661,15 +700,12 @@ export const createDatasetRepository = (
            WHERE id = $1`,
           [input.dataset_id, input.version, records],
         );
+        return true;
       }),
     unfolded: async (limit) =>
       (
         await db.query(
-          `SELECT v.dataset_id, d.workspace_id, min(v.created_at) AS since,
-                  (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id = v.dataset_id) AS last_fold_at,
-                  coalesce((SELECT f.rows FROM grad_dataset_folds f
-                            WHERE f.dataset_id = v.dataset_id AND f.kind = 'base'
-                            ORDER BY f.version DESC LIMIT 1), 0) AS base_rows
+          `SELECT v.dataset_id, d.workspace_id, min(v.created_at) AS since
            FROM grad_dataset_versions v JOIN grad_datasets d ON d.id = v.dataset_id
            WHERE v.state = 'pending'
              AND NOT EXISTS (
@@ -685,13 +721,15 @@ export const createDatasetRepository = (
         dataset_id: String(r.dataset_id),
         workspace_id: String(r.workspace_id),
         since: iso(r.since),
-        base_rows: Number(r.base_rows),
-        last_fold_at: isoN(r.last_fold_at),
       })),
     partsOf: (datasetId, version) => partsBetween(datasetId, 0, version),
     oldestPending: async () => {
       const [row] = await db.query(
-        "SELECT min(created_at) AS since FROM grad_dataset_versions WHERE state = 'pending'",
+        // A view's empty version 1 waits for its filter job, not a fold.
+        `SELECT min(v.created_at) AS since FROM grad_dataset_versions v
+         WHERE v.state = 'pending' AND EXISTS (
+           SELECT 1 FROM grad_dataset_parts p
+           WHERE p.dataset_id = v.dataset_id AND p.version = v.version)`,
       );
 
       return isoN(row?.since);

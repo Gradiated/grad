@@ -7,7 +7,8 @@ is scanned with filters pushed into it and joined with the delta:
 
 - base rows whose id has no newer content in the delta keep their content and take the delta's
   later scores / expected output;
-- delta content rows take the base's earlier facts.
+- delta content rows are read as the delta has them (readers never look up base rows; a major
+  fold's state, ``state_bucket_sql``, merges both exactly).
 
 The merge rule (``server/api/src/segments/merge.ts``): per-field last write wins in ingestion
 order: the latest ``record`` row's content, per-name latest scores, the latest non-null

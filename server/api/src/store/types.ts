@@ -133,6 +133,8 @@ export interface LegacyPart {
   workspace_id: string;
   key: string;
   bytes: number;
+  /** Failed conversion attempts so far. */
+  failures: number;
 }
 
 /** One file of a fold: a base bucket's (time-sorted) or a delta's (id_hash-sorted). */
@@ -268,6 +270,7 @@ export interface DatasetRepository {
    * count) and the pending versions before it superseded. A base fold keeps
    * the previous base's files of the buckets it didn't rewrite.
    */
+  /** Commits a fold; false (a no-op) when its version is no longer pending. */
   commitFold(input: {
     input: FoldInput;
     jobId: string;
@@ -277,7 +280,7 @@ export interface DatasetRepository {
     rewritten: readonly number[];
     rows: number;
     records: number;
-  }): Promise<void>;
+  }): Promise<boolean>;
   /** Every ingest part up to `version`, in order (maintenance and tests; readers use folds). */
   partsOf(datasetId: string, version: number): Promise<DatasetPart[]>;
   /** When the oldest pending version was committed (null when none): the fold backlog's age. */
@@ -288,12 +291,12 @@ export interface DatasetRepository {
       dataset_id: string;
       workspace_id: string;
       since: string;
-      base_rows: number;
-      last_fold_at: string | null;
     }>
   >;
-  /** Legacy JSONL parts to convert (any datasets), up to `limit`. */
+  /** Legacy JSONL parts to convert (any datasets), fewest failures first, up to `limit`. */
   listLegacyParts(limit: number): Promise<LegacyPart[]>;
+  /** Counts a failed conversion of the legacy part `key`. */
+  legacyPartFailed(key: string): Promise<void>;
   /** Points every row of a legacy part at its Parquet segment. */
   convertPart(oldKey: string, part: DatasetPart): Promise<void>;
   /** Version 0 is the empty dataset; null past the current version. */

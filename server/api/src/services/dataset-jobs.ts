@@ -54,8 +54,9 @@ export interface FoldSettings {
   majorRatio: number;
   /** ...or past this many rows, whichever is smaller. */
   majorRows: number;
-  /** A dataset with a base folds at most this often (seconds). */
+  /** Delta rows past which a dataset without a base gets one (one bucket). */
   baseMinRows: number;
+  /** A split dataset folds at most this often (seconds), on commits and in maintenance. */
   intervalSeconds: number;
 }
 
@@ -144,11 +145,7 @@ export interface DatasetJobService {
    * Queues a fold of the dataset's pending versions unless one is queued or
    * running; whether a fold is now queued or running.
    */
-  requestFold(
-    dataset: { id: string; workspace_id: string },
-    /** Ignore the interval of a split dataset (maintenance already applied it). */
-    force?: boolean,
-  ): Promise<boolean>;
+  requestFold(dataset: { id: string; workspace_id: string }): Promise<boolean>;
   /** Queues the job that writes a filter view's records (its version 1). */
   requestFilter(input: {
     workspaceId: string;
@@ -216,10 +213,7 @@ export const createDatasetJobService = (
     return job;
   };
 
-  const requestFold: DatasetJobService["requestFold"] = async (
-    dataset,
-    force = false,
-  ) => {
+  const requestFold: DatasetJobService["requestFold"] = async (dataset) => {
     const current = await store.datasets.getById(
       dataset.workspace_id,
       dataset.id,
@@ -229,6 +223,12 @@ export const createDatasetJobService = (
       return false;
     }
     if (await store.datasetJobs.activeFold(dataset.id)) return true;
+    // A view folds once its filter job has written its matches, never before (an
+    // empty pending version 1 must not read as an empty view).
+    if (current.metadata?.view !== undefined) {
+      const filter = await store.datasetJobs.filterOf(dataset.id);
+      if (filter && filter.status !== "completed") return false;
+    }
     // A fold that keeps failing backs off (1 min, doubling, at most an hour) instead of
     // being re-queued on every commit and tick.
     const failures = await store.datasetJobs.foldFailures(dataset.id);
@@ -241,7 +241,7 @@ export const createDatasetJobService = (
     const input = await store.datasets.foldInput(dataset.id);
     if (!input) return false;
     // A split dataset that folded recently waits for maintenance's next tick.
-    if (!force && throttled(input, foldSettings(), clock.now())) return false;
+    if (throttled(input, foldSettings(), clock.now())) return false;
     try {
       await store.datasetJobs.create({
         workspaceId: dataset.workspace_id,
@@ -365,6 +365,7 @@ export const createDatasetJobService = (
         // A minor fold rewrites the delta only: it never downloads the base.
         base: mode === "major" ? await files(input.base) : [],
         base_records: input.base?.records ?? 0,
+        base_rows: input.base?.rows ?? 0,
         delta: await files(input.delta),
         parts: await Promise.all(input.parts.map(link)),
         max_file_rows: MAX_FILE_ROWS,
@@ -432,20 +433,17 @@ export const createDatasetJobService = (
       const done = await store.transaction(async () => {
         const closed = await finish(job, { status: "completed", error: null });
         if (!closed) throw leaseLost(job.id);
-        if (parts.length > 0) {
-          await store.datasets.appendVersion({
-            datasetId: job.dataset_id,
-            parts,
-          });
-        }
+        // The matches (none: an empty version) fold into the view's first ready version.
+        await store.datasets.appendVersion({
+          datasetId: job.dataset_id,
+          parts,
+        });
         return closed;
       });
-      if (parts.length > 0) {
-        await requestFold({
-          id: job.dataset_id,
-          workspace_id: job.workspace_id,
-        });
-      }
+      await requestFold({
+        id: job.dataset_id,
+        workspace_id: job.workspace_id,
+      });
       return done;
     }
     const files: Array<{ key: string; bytes: number; rows: number }> = [];
@@ -542,28 +540,20 @@ export const createDatasetJobService = (
     },
 
     tick: async (now) => {
-      const settings = foldSettings();
-      let requested = 0;
       // The backlog's age: the oldest pending version, fold running or not (a stuck fold
       // must still show).
       const oldest = await store.datasets.oldestPending();
       metrics.datasetUnfoldedAge.set(
         oldest ? Math.max(0, (now.getTime() - Date.parse(oldest)) / 1000) : 0,
       );
-      const waiting = await store.datasets.unfolded(100);
-      for (const d of waiting) {
-        // A split dataset folds at most every interval (its delta is rewritten each time).
-        const sinceFold = d.last_fold_at
-          ? (now.getTime() - Date.parse(d.last_fold_at)) / 1000
-          : Number.POSITIVE_INFINITY;
-        if (d.base_rows >= SPLIT_ROWS && sinceFold < settings.intervalSeconds) {
-          continue;
+      let requested = 0;
+      // requestFold applies the interval and the back-off.
+      for (const d of await store.datasets.unfolded(100)) {
+        if (
+          await requestFold({ id: d.dataset_id, workspace_id: d.workspace_id })
+        ) {
+          requested += 1;
         }
-        await requestFold(
-          { id: d.dataset_id, workspace_id: d.workspace_id },
-          true,
-        );
-        requested += 1;
       }
 
       return requested;
@@ -641,10 +631,11 @@ export const createDatasetJobService = (
         });
       }
       const fold = job.fold;
+      let applied = false;
       const committed = await store.transaction(async () => {
         const done = await finish(job, { status: "completed", error: null });
         if (!done) throw leaseLost(id);
-        await store.datasets.commitFold({
+        applied = await store.datasets.commitFold({
           input: fold,
           jobId: id,
           kind: body.fold!.kind,
@@ -656,7 +647,9 @@ export const createDatasetJobService = (
         });
         return done;
       });
-      // Versions committed while it ran fold next.
+      // Versions committed while it ran fold next (a no-op commit queues nothing: the
+      // next fold would claim the same input).
+      if (!applied) return committed;
       await requestFold({
         id: job.dataset_id,
         workspace_id: job.workspace_id,
