@@ -135,7 +135,7 @@ describe("router and decision run pages", () => {
     expect(container.textContent).toContain("skipped 18 no usable score, 4 other models only");
     expect(container.textContent).toContain("141 unscored pairs masked");
     expect(container.querySelector('svg[aria-label="Routed quality against cost saving on held-out prompts"]')).not.toBeNull();
-    expect(container.textContent).not.toContain("Checkpoints");
+    expect(container.textContent).toContain("Checkpoints");
     await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBe(50));
 
     expect(container.textContent).toContain("1.4 pts");

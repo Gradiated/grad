@@ -111,6 +111,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
       {shape ? (
         <>
           <ModelRunView run={run} shape={shape} />
+          <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} />
           <div className="split">
             <div className="stack">
               {run.artifactId && <ArtifactCard id={run.artifactId} />}
