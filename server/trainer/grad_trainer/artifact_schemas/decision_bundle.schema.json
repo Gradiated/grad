@@ -193,7 +193,13 @@
                     "type": [
                       "object",
                       "null"
-                    ]
+                    ],
+                    "propertyNames": {
+                      "enum": [
+                        "true",
+                        "false"
+                      ]
+                    }
                   }
                 }
               }
@@ -233,7 +239,8 @@
               }
             }
           ]
-        }
+        },
+        "maxProperties": 64
       },
       "heads": {
         "type": "object",
@@ -272,7 +279,8 @@
               ]
             }
           }
-        }
+        },
+        "maxProperties": 64
       },
       "calibrated": {
         "type": "boolean"

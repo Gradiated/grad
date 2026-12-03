@@ -109,6 +109,12 @@ def validate_bundle(manifest: dict[str, Any], root: Path) -> None:
 DECISION_HEAD_TENSORS = ("alpha", "norm.weight", "norm.bias", "fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias")
 
 
+#: decision_bundle v3: every head tensor is finite with |x| <= this.
+DECISION_HEAD_MAX_ABS = 1e4
+#: decision_bundle v3: the most questions one model answers.
+DECISION_MAX_QUESTIONS = 64
+
+
 def decision_head_shapes(hidden_size: int, width: int, outputs: int) -> dict[str, list[int]]:
     return {
         "alpha": [1],
@@ -125,6 +131,8 @@ def check_decision_heads(config: dict[str, Any], head_path: Path) -> None:
     """decision_bundle v3: the head file holds exactly each question's F32 tensors at the
     shapes ``decision_config.json`` implies, and the heads match the questions."""
     questions, heads = config["questions"], config["heads"]
+    if len(questions) > DECISION_MAX_QUESTIONS:
+        raise ValueError(f"decision_config.json has {len(questions)} questions; at most {DECISION_MAX_QUESTIONS}.")
     if set(questions) != set(heads):
         raise ValueError(f"decision_config.json heads {sorted(heads)} don't match questions {sorted(questions)}.")
     expected: dict[str, list[int]] = {}
@@ -143,3 +151,8 @@ def check_decision_heads(config: dict[str, Any], head_path: Path) -> None:
             raise ValueError(
                 f"{head_path.name}: {tensor} is {info.get('dtype')} {info.get('shape')}, expected F32 {expected[tensor]}."
             )
+    from safetensors.numpy import load_file
+
+    for tensor, values in load_file(str(head_path)).items():
+        if values.size and not (abs(values) <= DECISION_HEAD_MAX_ABS).all():  # NaN fails the comparison too
+            raise ValueError(f"{head_path.name}: {tensor} has values that are not finite or exceed |{DECISION_HEAD_MAX_ABS:g}|.")
