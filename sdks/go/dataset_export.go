@@ -145,6 +145,14 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 				return err
 			}
 		}
+		// Parts left by an earlier, bigger download.
+		old, _ := filepath.Glob(filepath.Join(path, "part-*.parquet"))
+		for _, p := range old {
+			var n int
+			if _, err := fmt.Sscanf(filepath.Base(p), "part-%05d.parquet", &n); err == nil && n >= count {
+				_ = os.Remove(p)
+			}
+		}
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

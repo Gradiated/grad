@@ -271,6 +271,9 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(signed["n"], 1)
         self.assertEqual(sorted(result.payload["rewritten"]), [0, 1, 2, 3])
         self.assertEqual(result.payload["records"], 400)
+        # A plan signed again must list the same files.
+        with self.assertRaises(RuntimeError):
+            dataset_jobs.run_fold(spec, self.dir / "changed", download=picky, upload=self._upload, resign=lambda: {"base": [], "deltas": []})
         # Without a way to sign again, the 403 stands (the attempt is handed back).
         with self.assertRaises(Expired):
             dataset_jobs.run_fold(spec, self.dir / "unsigned", download=picky, upload=self._upload)

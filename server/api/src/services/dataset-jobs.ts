@@ -26,8 +26,8 @@ import {
   fenceOf,
   holdsLease,
   leaseLost,
-  loadForReader,
   loadForWorker,
+  workerKeyOf,
   RELEASE,
   requeuePatch,
   type JobKindHandler,
@@ -548,8 +548,15 @@ export const createDatasetJobService = (
     },
 
     inputPlan: async (principal, id, attempt) => {
-      await loadForReader(store, principal, id, attempt);
+      // The lease is checked on the record whose inputs are signed.
       const job = await load(id);
+      if (
+        job.attempt !== attempt ||
+        job.worker_id === null ||
+        job.worker_key !== workerKeyOf(principal)
+      ) {
+        throw leaseLost(id);
+      }
       if (job.op !== "fold" || !job.fold) {
         throw conflict("wrong_job_kind", `Job ${id} is not a claimed fold.`);
       }
@@ -567,7 +574,8 @@ export const createDatasetJobService = (
         version: fold.version,
         record_count: fold.base?.records ?? 0,
         bucket_bits: fold.base?.bucket_bits ?? 0,
-        base: await signed(fold.base),
+        // A minor fold never reads the base.
+        base: fold.mode === "major" ? await signed(fold.base) : [],
         deltas: await signed(fold.delta),
       };
     },

@@ -165,10 +165,14 @@ def run_fold(
                     if resign is None or getattr(exc, "status", None) != 403:
                         raise
                     # The base URLs outlived their credentials: sign them again, retry this bucket.
+                    before = sum(1 for r in base_refs if int(r["bucket"]) == parent)
                     base_refs = list(resign().get("base") or [])
+                    after = [r for r in base_refs if int(r["bucket"]) == parent]
+                    if len(after) != before:
+                        raise RuntimeError(f"bucket {parent} lists {len(after)} base files after signing again, not {before}") from exc
                     shutil.rmtree(held, ignore_errors=True)
                     held.mkdir(parents=True, exist_ok=True)
-                    local = _fetch([r for r in base_refs if int(r["bucket"]) == parent], held, download)
+                    local = _fetch(after, held, download)
                 base_by_bucket: list[list[str]] = [[] for _ in range(1 << bits_in)]
                 base_by_bucket[parent] = [f["path"] for f in local]
                 plan = dataset_sql.Plan(bits=bits_in, base=base_by_bucket, deltas=changes)

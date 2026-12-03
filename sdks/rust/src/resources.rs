@@ -747,6 +747,19 @@ impl Datasets<'_> {
                 let _ = std::fs::remove_file(&target);
                 self.fetch_into(&url, &target, false).await?;
             }
+            // Parts left by an earlier, bigger download.
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let index = name
+                        .strip_prefix("part-")
+                        .and_then(|n| n.strip_suffix(".parquet"))
+                        .and_then(|n| n.parse::<usize>().ok());
+                    if index.is_some_and(|i| i >= count) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
             return Ok(path.to_path_buf());
         }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

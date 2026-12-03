@@ -171,7 +171,7 @@ input and output, never the whole base.
 fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
 buckets of about 15.6M rows. At the measured ~30k rows/s per worker (a 2M-row major fold in
 66 s), that is about 9 minutes per bucket and 9–10 hours for all 64 (inferred), every ~20 hours
-at 1M events/hour. Reads stay available throughout, at the last ready version. A fold that
+at 1M events/hour. Reads stay available throughout, at the last ready version. A fold this
 long outlives the credentials that signed its base URLs (EKS Pod Identity: a few hours). On a
 403, the worker asks `GET /v1/trainer-jobs/{id}/dataset` (lease-checked) to sign them again and
 retries only that bucket. Fanning a major

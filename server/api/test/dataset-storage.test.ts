@@ -14,7 +14,9 @@ import {
 } from "./fixtures/app.js";
 import { startFoldWorker } from "./fixtures/fold-worker.js";
 import { workerPlan } from "../src/services/dataset-plan.js";
-import { sql } from "./fixtures/postgres.js";
+import pg from "pg";
+
+import { fileSchemaName, postgresUrl, sql } from "./fixtures/postgres.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
 
 describe("dataset storage (Parquet segments)", () => {
@@ -424,6 +426,33 @@ describe("dataset storage (Parquet segments)", () => {
         records: 0,
       }),
     ).toBe(false);
+  });
+
+  it("looks up a view's latest filter job by index (migration 0029)", async () => {
+    const [index] = await sql(
+      "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'grad_jobs_dataset_filter_idx'",
+    );
+    expect(String(index?.indexdef)).toContain("created_at DESC");
+    const client = new pg.Client({
+      connectionString: postgresUrl(),
+      options: `-c search_path=${await fileSchemaName()}`,
+    });
+    await client.connect();
+    try {
+      // Tiny tables favour a scan; the planner must still be able to use the index.
+      await client.query("SET enable_seqscan = off");
+      const { rows } = await client.query<{ "QUERY PLAN": string }>(
+        `EXPLAIN SELECT j.status FROM grad_jobs j
+         WHERE j.kind = 'dataset' AND j.payload->>'op' = 'filter'
+           AND j.payload->>'dataset_id' = 'ds_x'
+         ORDER BY j.created_at DESC, j.id COLLATE "C" DESC LIMIT 1`,
+      );
+      expect(rows.map((r) => r["QUERY PLAN"]).join("\n")).toContain(
+        "grad_jobs_dataset_filter_idx",
+      );
+    } finally {
+      await client.end();
+    }
   });
 
   it("never lets views whose filter failed starve maintenance's folds", async () => {

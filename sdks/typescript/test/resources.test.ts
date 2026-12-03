@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -701,8 +701,10 @@ describe("Parquet datasets: readiness, samples, downloads", () => {
     const out = await grad.datasets.download("logs", path.join(dir, "logs.jsonl"));
     expect(readFileSync(out, "utf8")).toBe('{"id":"a"}\n{"id":"b"}\n');
     await grad.datasets.download("logs", path.join(dir, "pq"), { format: "parquet" });
-    // A second download replaces the parts, never appends to them.
+    // A second download replaces the parts, never appends to them, and drops stale ones.
+    writeFileSync(path.join(dir, "pq", "part-00007.parquet"), "stale");
     const parts = await grad.datasets.download("logs", path.join(dir, "pq"), { format: "parquet" });
+    expect(existsSync(path.join(parts, "part-00007.parquet"))).toBe(false);
     expect(readFileSync(path.join(parts, "part-00001.parquet"))).toEqual(Buffer.from(bodies["https://s3.test/b"] as Uint8Array));
     await expect(grad.datasets.download("logs", path.join(dir, "x.jsonl"))).rejects.toThrow(/boom/);
     await expect(grad.datasets.download("logs", path.join(dir, "y"), { format: "csv" as "jsonl" })).rejects.toThrow(GradUsageError);
