@@ -41,7 +41,8 @@ import {
   type AttemptRef,
   type WorkerClient,
 } from "./client.js";
-import { openDownloadedVersion } from "./dataset-file.js";
+import { visibleRecord } from "../segments/merge.js";
+import { createPlanReader, planFromWire } from "../segments/read.js";
 
 /**
  * The eval worker (`grad-server worker --kinds eval`): claims eval jobs
@@ -84,12 +85,6 @@ interface EvalWorkerOptions {
    * fails with it as its error. Never counted as an attempt.
    */
   capacityMaxMs?: number;
-  /**
-   * The most temporary disk a dataset version may take (its uncompressed
-   * JSONL; GRAD_EVAL_TMP_MAX_GB): a larger one fails the eval instead of
-   * filling the disk. No limit by default.
-   */
-  tmpMaxBytes?: number | undefined;
 }
 
 export interface EvalWorker {
@@ -198,9 +193,6 @@ const patient = (
     }
   },
 });
-
-/** The attempt halted (a stop, a cancel, a lost lease) while its dataset version downloaded. */
-class Halted extends Error {}
 
 /** The next `n` items of `items` (fewer at its end). */
 const take = async <T>(items: AsyncIterator<T>, n: number): Promise<T[]> => {
@@ -584,8 +576,6 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
       judgeTargets: ev.judge_targets,
     };
 
-    let version: Awaited<ReturnType<typeof openDownloadedVersion>> | null =
-      null;
     try {
       if (ev.mode === "env") {
         // Env eval with judges: judge stored trajectories and write judge scores back.
@@ -670,30 +660,24 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
           cursor = page.next_cursor;
         }
       } else {
-        // The version is read from local disk a page at a time and its tasks
-        // made as they come: memory is bounded by the page, not the dataset.
-        // A halt ends the download (minutes for a large version) at once:
-        // a stopping worker hands its eval back within the pod's grace period.
-        const url = job.dataset!.download_url;
-        const lines = async function* () {
-          for await (const line of client.datasetLines(url)) {
-            if (halted()) throw new Halted();
-            yield line;
+        // The version's segments are read with range requests, bucket by
+        // bucket, and its tasks made as they come: memory is a bucket's delta
+        // heads and a chunk of rows, never the dataset, and nothing goes to
+        // disk. A halt stops reading at once.
+        const plan = await client.datasetPlan(job.dataset!.download_url);
+        const read = planFromWire(plan, `${job.id}:${job.attempt}`);
+        const reader = createPlanReader({ open: client.segment });
+        const records = async function* () {
+          for await (const { row } of reader.rows(read)) {
+            if (halted()) return;
+            yield visibleRecord(row);
           }
         };
-        version = await openDownloadedVersion(lines(), {
-          maxBytes: options.tmpMaxBytes,
-        }).catch((error: unknown) => {
-          if (error instanceof Halted) return null;
-          throw error;
-        });
-        const tasks =
-          version &&
-          evalTasks(
-            version.records(),
-            ev.limit ?? undefined,
-            ev.mode === "score" ? ev.rubric.map((r) => r.name) : null,
-          );
+        const tasks = evalTasks(
+          records(),
+          ev.limit ?? undefined,
+          ev.mode === "score" ? ev.rubric.map((r) => r.name) : null,
+        );
         // Per model: a million done outputs are 21 MB as number sets, 93 as string keys.
         const done = new Map(
           Object.entries(ev.done).map(([model, indices]) => [
@@ -702,7 +686,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
           ]),
         );
 
-        let page = tasks ? await take(tasks, TASK_PAGE) : [];
+        let page = await take(tasks, TASK_PAGE);
         while (page.length > 0) {
           const work: Array<{ task: EvalTask; model: string; sample: number }> =
             [];
@@ -729,7 +713,7 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
             }
           });
           await send();
-          if (halted() || !tasks) break;
+          if (halted()) break;
           page = await take(tasks, TASK_PAGE);
         }
       }
@@ -791,7 +775,6 @@ export const createEvalWorker = (options: EvalWorkerOptions): EvalWorker => {
 
       return error instanceof ServerUnavailable ? "handed_back" : "failed";
     } finally {
-      await version?.close();
       clearInterval(heartbeat);
       halted = () => stopping;
       waiting = null;

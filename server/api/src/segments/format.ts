@@ -306,14 +306,15 @@ const ROW_GROUP_ROWS = 65_536;
  */
 export const encodeSegment = (
   rows: readonly SegmentRow[],
-  options: { sorted?: boolean } = {},
+  options: { sorted?: boolean; rowGroupRows?: number; pageBytes?: number } = {},
 ): Uint8Array => {
   const column = <K extends keyof SegmentRow>(name: K) =>
     rows.map((row) => row[name]);
   const buffer = parquetWriteBuffer({
     schema: SEGMENT_SCHEMA,
     codec: "SNAPPY",
-    rowGroupSize: ROW_GROUP_ROWS,
+    rowGroupSize: options.rowGroupRows ?? ROW_GROUP_ROWS,
+    ...(options.pageBytes ? { pageSize: options.pageBytes } : {}),
     statisticsTruncateLength: 64,
     createdBy: `grad-server ${SEGMENT_FORMAT}`,
     kvMetadata: [
@@ -345,11 +346,20 @@ export const encodeSegment = (
  * arrival order. Segments are content-addressed by it, so pushing the same
  * records again names the same object.
  */
-export const contentSha256 = (records: readonly DatasetRecord[]): string => {
+export const contentSha256 = (records: readonly DatasetRecord[]): string =>
+  contentDigest(records).sha256;
+
+/** `contentSha256`, and the size of the records as JSONL (their logical bytes). */
+export const contentDigest = (
+  records: readonly DatasetRecord[],
+): { sha256: string; bytes: number } => {
   const hash = createHash("sha256");
+  let bytes = 0;
   for (const record of records) {
-    hash.update(`${JSON.stringify(record)}\n`, "utf8");
+    const line = `${JSON.stringify(record)}\n`;
+    hash.update(line, "utf8");
+    bytes += Buffer.byteLength(line);
   }
 
-  return hash.digest("hex");
+  return { sha256: hash.digest("hex"), bytes };
 };

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 from datetime import timedelta
-import gzip
 import io
 import json
 import os
@@ -18,7 +17,7 @@ from unittest import mock
 from pathlib import Path
 from typing import Any
 
-from fixtures.fake_protocol_server import FakeProtocolServer
+from fixtures.fake_protocol_server import FakeProtocolServer, segment_bytes
 from fixtures.stub_runners import StubImporter, StubRunner
 
 from grad_trainer import worker as worker_module
@@ -89,8 +88,8 @@ def import_job(source: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# The job dataset download is gzip-compressed JSONL.
-DATASET = gzip.compress(b'{"messages":[{"role":"user","content":"hi"}]}\n{"messages":[{"role":"user","content":"yo"}]}\n')
+# The job's dataset: two records in one segment.
+DATASET = [{"id": "r1", "messages": [{"role": "user", "content": "hi"}]}, {"id": "r2", "messages": [{"role": "user", "content": "yo"}]}]
 
 
 class WorkerProtocolTests(unittest.TestCase):
@@ -100,7 +99,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def server(self, **kwargs: Any) -> FakeProtocolServer:
         srv = FakeProtocolServer(api_key=KEY, **kwargs)
-        srv.blobs.setdefault("/v1/trainer-jobs/run_1/dataset", DATASET)
+        if "/v1/trainer-jobs/run_1/dataset" not in srv.blobs:
+            srv.serve_dataset([DATASET])
         srv.__enter__()
         self.addCleanup(srv.__exit__)
         return srv
@@ -139,7 +139,7 @@ class WorkerProtocolTests(unittest.TestCase):
             claim,
             {
                 "lease_seconds": 180,
-                "kinds": ["train", "import", "trainer"],
+                "kinds": ["train", "import", "trainer", "dataset"],
                 "recipes": ["sft"],
                 "device": "cpu",
             },
@@ -724,11 +724,12 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_foreign_origin_urls_get_no_authorization(self) -> None:
         storage = self.server()
-        storage.blobs["/data.jsonl"] = DATASET
-        srv = self.server(
-            jobs=[train_job(dataset_url=f"{storage.base_url}/data.jsonl")],
-            upload_origin=storage.base_url,
-        )
+        blob = segment_bytes(DATASET)
+        storage.blobs["/seg.parquet"] = blob
+        srv = self.server(jobs=[train_job()], upload_origin=storage.base_url)
+        plan = {"format": "grad.dataset/2", "version": 1, "record_count": 2, "bucket_bits": 0, "base": [],
+                "deltas": [{"url": f"{storage.base_url}/seg.parquet", "bytes": len(blob), "rows": 2}]}  # fmt: skip
+        srv.blobs["/v1/trainer-jobs/run_1/dataset"] = json.dumps(plan).encode()
         result = self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
         self.assertEqual(result["status"], "completed")
         foreign = [r for r in storage.requests if r.method in ("GET", "PUT")]
@@ -886,40 +887,32 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("auth failed for ***", error)
 
     def test_training_merges_score_updates_into_their_records(self) -> None:
-        storage_lines = [
-            {"id": "t1", "messages": [{"role": "user", "content": "q"}], "scores": {"thumbs": 0.0}},
-            {"id": "t1", "scores": {"thumbs": 1.0}, "metadata": {"score_update": True}},
-        ]
         srv = self.server(jobs=[train_job(dataset_url="/blobs/data")])
-        # One gzip member per stored part, back to back, as grad-server streams them.
-        srv.blobs["/blobs/data"] = b"".join(gzip.compress(f"{json.dumps(r)}\n".encode()) for r in storage_lines)
+        srv.serve_dataset(
+            [
+                [{"id": "t1", "messages": [{"role": "user", "content": "q"}], "scores": {"thumbs": 0.0}}],
+                [{"id": "t1", "scores": {"thumbs": 1.0}, "metadata": {"score_update": True}}],
+            ],
+            url="/blobs/data",
+        )
         runner = StubRunner(checkpoint_at=None)
         self.worker(srv, runner).run_once()
         self.assertEqual(runner.calls[0]["records"], [{"id": "t1", "messages": [{"role": "user", "content": "q"}], "scores": {"thumbs": 1.0}}])
 
-    def test_an_uncompressed_dataset_download_fails_setup(self) -> None:
-        srv = self.server(jobs=[train_job(dataset_url="/blobs/data")])
-        srv.blobs["/blobs/data"] = b'{"messages":[{"role":"user","content":"hi"}]}\n'
-        runner = StubRunner(checkpoint_at=None)
-        result = self.worker(srv, runner).run_once()
-        self.assertEqual(result["status"], "failed")
-        self.assertIn("setup failed", srv.bodies("complete")[0]["error"])
-        self.assertEqual(runner.calls, [])
-
     def test_a_download_cut_short_is_retried(self) -> None:
         # http.client reads a body shorter than its Content-Length as a clean end of stream.
         srv = self.server(jobs=[train_job()])
-        srv.truncate["/v1/trainer-jobs/run_1/dataset"] = 2
+        srv.truncate["/blobs/seg-0"] = 2
         runner = StubRunner(checkpoint_at=None)
         result = self.worker(srv, runner).run_once()
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(runner.calls[0]["records"]), 2)
-        self.assertEqual(len(srv.calls("dataset")), 3)
+        self.assertEqual(len(srv.calls("seg-0")), 3)
 
     def test_a_download_that_keeps_failing_hands_the_attempt_back(self) -> None:
         # A storage outage during setup is not the run's fault: requeue, don't fail.
         srv = self.server(jobs=[train_job()])
-        srv.truncate["/v1/trainer-jobs/run_1/dataset"] = 99
+        srv.truncate["/blobs/seg-0"] = 99
         runner = StubRunner(checkpoint_at=None)
         result = self.worker(srv, runner).run_once()
         self.assertEqual(result["status"], "abandoned")
@@ -930,9 +923,9 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("will be retried", warning[0]["message"])
         self.assertEqual(runner.calls, [])
 
-    def test_a_truncated_gzip_dataset_hands_the_attempt_back(self) -> None:
-        srv = self.server(jobs=[train_job(dataset_url="/blobs/data")])
-        srv.blobs["/blobs/data"] = DATASET[:-12]  # no gzip trailer: the stream ended early
+    def test_a_corrupt_segment_hands_the_attempt_back(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        srv.blobs["/blobs/seg-0"] = srv.blobs["/blobs/seg-0"][:-12]  # no footer: the object ended early
         result = self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
         self.assertEqual(result["status"], "abandoned")
         self.assertIn("truncated or corrupt", srv.bodies("complete")[0]["error"])
@@ -943,7 +936,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
         srv = self.server(jobs=[train_job()])
         full = OSError(errno.ENOSPC, "No space left on device")
-        with mock.patch.object(worker_module.MergedDataset, "from_parts", side_effect=full):
+        with mock.patch.object(worker_module.MergedDataset, "from_plan", side_effect=full):
             result = self.worker(srv, StubRunner(checkpoint_at=None)).run_once()
         self.assertEqual(result["status"], "abandoned")
         self.assertIn("No space left", srv.bodies("complete")[0]["error"])
@@ -1034,10 +1027,10 @@ class WorkerProtocolTests(unittest.TestCase):
         worker = worker_from_env(
             {"GRAD_SERVER_URL": srv.base_url, "TRAINER_API_KEY": KEY, "GRAD_WORKER_KINDS": " import, "}
         )
-        self.assertEqual(worker.kinds, ["import"])
+        self.assertEqual(worker.kinds, ["import", "dataset"])
         self.assertIsNone(worker.claim())
-        self.assertEqual(json.loads(srv.calls("claim")[0].body)["kinds"], ["import"])
-        self.assertEqual(worker_from_env({"GRAD_SERVER_URL": srv.base_url}).kinds, ["train", "import", "trainer"])
+        self.assertEqual(json.loads(srv.calls("claim")[0].body)["kinds"], ["import", "dataset"])
+        self.assertEqual(worker_from_env({"GRAD_SERVER_URL": srv.base_url}).kinds, ["train", "import", "trainer", "dataset"])
         with self.assertRaisesRegex(ValueError, "subset of train, import.*grad-server worker --kinds eval"):
             worker_from_env({"GRAD_WORKER_KINDS": "train,eval"})
 

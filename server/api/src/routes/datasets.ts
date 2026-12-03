@@ -115,7 +115,7 @@ export const registerDatasetRoutes = (
     async (c) =>
       c.json(
         linked(
-          await services.datasets.get(
+          await services.datasets.show(
             workspaceOf(c, "datasets:read"),
             c.req.valid("param").name,
           ),
@@ -181,6 +181,7 @@ export const registerDatasetRoutes = (
                 metadata: input.metadata,
               },
               idempotency,
+              { wait: false },
             )
           : await services.datasets.push(
               workspaceId,
@@ -188,9 +189,15 @@ export const registerDatasetRoutes = (
               input.records ?? [],
               input.metadata,
               idempotency,
+              { wait: false },
             );
 
-      return c.json(replayAware(c, pushed), 200);
+      // The body is handled: free its slot, then wait for the fold (a small
+      // push reads back at once, as before versions were folded).
+      c.get("releaseBody")?.();
+      const readable = await services.datasets.waitReadable(pushed.value);
+
+      return c.json(replayAware(c, { ...pushed, value: readable }), 200);
     },
   );
 
@@ -283,9 +290,12 @@ export const registerDatasetRoutes = (
         workspaceOf(c, "datasets:write"),
         c.req.valid("param").name,
         c.req.valid("json"),
+        { wait: false },
       );
+      c.get("releaseBody")?.();
+      const readable = await services.datasets.waitReadable(dataset);
 
-      return created ? c.json(dataset, 201) : c.json(dataset, 200);
+      return created ? c.json(readable, 201) : c.json(readable, 200);
     },
   );
 

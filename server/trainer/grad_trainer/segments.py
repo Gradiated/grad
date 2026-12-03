@@ -212,15 +212,21 @@ def _row_groups(table: pa.Table) -> Iterator[pa.Table]:
         yield table.slice(start, rows)
 
 
-def encode_records(records: list[dict[str, Any]], path: Path) -> "SegmentInfo":
-    """Writes ``records`` (each with an id) as one ingest segment at ``path``."""
-    rows = [record_to_row(r, i) for i, r in enumerate(records)]
+def encode_rows(rows: list[dict[str, Any]], path: Path) -> "SegmentInfo":
+    """Writes rows (``record_to_row``, in arrival order) as one ingest segment at ``path``: sorted
+    by ``(id_hash, seq)`` past ``SORT_ABOVE_ROWS`` rows. ``sha256`` is left to the caller."""
     info = SegmentInfo.of(rows)
     table = rows_table(rows)
     sort = len(rows) > SORT_ABOVE_ROWS
     if sort:
         table = table.sort_by([("id_hash", "ascending"), ("seq", "ascending")])
     write_table(table, path, sorted_by_hash=sort)
+    return info
+
+
+def encode_records(records: list[dict[str, Any]], path: Path) -> "SegmentInfo":
+    """Writes ``records`` (each with an id) as one ingest segment at ``path``."""
+    info = encode_rows([record_to_row(r, i) for i, r in enumerate(records)], path)
     info.sha256 = content_sha256(records)
     return info
 
@@ -287,6 +293,15 @@ def passes_score_filter(row: dict[str, Any]) -> bool:
             for name, floor in minimum.items()
         )
     return True
+
+
+def provisional_rows(base: Iterable[dict[str, Any]], delta: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reference of what readers show for a base plus a delta (tests): a delta record is read as
+    the delta has it, so an id with a record in the delta drops its base rows; every other id
+    merges exactly. A major fold restores the exact merge (``merge_rows`` of everything)."""
+    later = list(delta)
+    resent = {r["id"] for r in later if r.get("kind", "record") == "record"}
+    return merge_rows([*(r for r in base if r["id"] not in resent), *later])
 
 
 def merge_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -20,6 +20,11 @@ export type AppEnv = {
   Variables: {
     principal: AuthPrincipal;
     requestId: string;
+    /**
+     * Frees the request's large-body slot (http-guards.ts) once its body is
+     * parsed and handled: a push that then waits for its fold holds nothing.
+     */
+    releaseBody?: () => void;
   };
 };
 

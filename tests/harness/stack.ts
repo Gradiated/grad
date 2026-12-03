@@ -300,7 +300,10 @@ const main = async () => {
         gatewayUpstream: inference.baseUrl,
         prices: CLOUD_PRICES,
       });
-      await cloud.addKey(API_KEY, { workspace_id: WORKSPACE_ID, role: "admin" });
+      await cloud.addKey(API_KEY, {
+        workspace_id: WORKSPACE_ID,
+        role: "admin",
+      });
     }
     if (stopping) return;
     const env: Record<string, string> = {
@@ -427,7 +430,27 @@ const main = async () => {
     children.push(evalWorker);
 
     const python = process.env.GRAD_TRAINER_PYTHON ?? "python3";
-    if (args.worker !== "none") {
+    if (args.worker === "none") {
+      // Folds make dataset versions readable (docs/DATASET_STORAGE.md): a
+      // dataset-only worker runs them when the tests bring their own workers.
+      const folds = spawn(python, ["-m", "grad_trainer.worker"], {
+        cwd: trainerDir,
+        env: {
+          ...process.env,
+          PYTHONPATH: ".",
+          GRAD_SERVER_URL: workerUrl,
+          TRAINER_API_KEY: TRAINER_KEY,
+          GRAD_WORKER_KINDS: "dataset",
+          GRAD_WORKER_ID: "harness-fold-worker",
+          GRAD_POLL_INTERVAL_S: "0.2",
+          GRAD_WORKDIR: join(scratch, "fold-worker"),
+          GRAD_TRAINER_BACKEND: "reference",
+          GRAD_WORKER_GPU: "none",
+        },
+        stdio: ["ignore", 2, 2],
+      });
+      children.push(folds);
+    } else {
       if (args.worker === "torch") {
         const tiny = tinyModels(python);
         modelPaths = tiny.paths;

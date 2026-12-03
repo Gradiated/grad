@@ -252,8 +252,6 @@
 ],
 "timestamp": "2025-01-12T07:00:00Z",
 "scores": {
-"b": 0.79,
-"c": 0.141,
 "a": 0.034
 },
 "expected_output": "ref 303"
@@ -272,8 +270,6 @@
 ],
 "timestamp": "2025-09-19T03:00:00Z",
 "scores": {
-"a": 0.366,
-"b": 0.244,
 "c": 0.076
 }
 },
@@ -291,7 +287,6 @@
 ],
 "timestamp": "2025-07-11T09:00:00Z",
 "scores": {
-"c": 0.569,
 "a": 0.444
 },
 "expected_output": "ref 308",
@@ -316,10 +311,9 @@
 ],
 "timestamp": "2025-02-12T05:00:00Z",
 "scores": {
-"a": 0.258,
 "b": 0.497
 },
-"expected_output": "ref 210"
+"expected_output": null
 },
 {
 "id": "r27",
@@ -349,9 +343,6 @@
 ],
 "timestamp": "2025-07-17T00:00:00Z",
 "session_id": "s3",
-"scores": {
-"a": 0.366
-},
 "metadata": {
 "env": "dev"
 }
@@ -369,12 +360,6 @@
 }
 ],
 "timestamp": "2025-06-18T04:00:00Z",
-"scores": {
-"c": 0.389
-},
-"expected_output": {
-"k": 297
-},
 "metadata": {
 "tags": [
 "x",
@@ -396,7 +381,6 @@
 ],
 "timestamp": "2025-03-15T01:00:00Z",
 "scores": {
-"b": 0.479,
 "a": 0.349
 },
 "metadata": {
@@ -447,7 +431,6 @@
 ],
 "timestamp": "2025-05-15T01:00:00Z",
 "scores": {
-"c": 0.208,
 "a": 0.948
 },
 "expected_output": "ref 346",
@@ -468,13 +451,6 @@
 }
 ],
 "timestamp": "2025-04-12T01:00:00Z",
-"scores": {
-"b": 0.05,
-"c": 0.18
-},
-"expected_output": {
-"k": 242
-},
 "metadata": {
 "env": "prod"
 }
@@ -513,11 +489,34 @@
 }
 ],
 "timestamp": "2025-05-19T04:00:00Z",
-"scores": {
-"c": 0.816
-},
 "metadata": {
 "env": "dev"
+}
+},
+{
+"id": "r124",
+"messages": [
+{
+"role": "user",
+"content": "q401"
+},
+{
+"role": "assistant",
+"content": "a401"
+}
+],
+"timestamp": "2025-09-15T08:00:00Z",
+"session_id": "s0",
+"scores": {
+"b": 0.232,
+"c": 0.548
+},
+"expected_output": "ref 401",
+"metadata": {
+"tags": [
+"x",
+"y"
+]
 }
 },
 {
@@ -534,7 +533,6 @@
 ],
 "timestamp": "2025-05-17T09:00:00Z",
 "scores": {
-"b": 0.419,
 "a": 0.632
 },
 "expected_output": {
@@ -542,24 +540,49 @@
 }
 },
 {
-"id": "r76",
+"id": "r110",
 "messages": [
 {
 "role": "user",
-"content": "q499"
+"content": "q420"
 },
 {
 "role": "assistant",
-"content": "a499"
+"content": "a420"
 }
 ],
-"timestamp": "2025-01-14T05:00:00Z",
-"session_id": "s2",
+"timestamp": "2025-09-16T08:00:00Z",
 "scores": {
-"c": 0.763
+"b": 0.353,
+"a": 0.637
+},
+"expected_output": {
+"k": 470
 },
 "metadata": {
-"env": "prod"
+"env": "dev"
+}
+},
+{
+"id": "r4",
+"messages": [
+{
+"role": "user",
+"content": "q423"
+},
+{
+"role": "assistant",
+"content": "a423"
+}
+],
+"timestamp": "2025-03-18T08:00:00Z",
+"scores": {
+"c": 0.482,
+"a": 0.77
+},
+"expected_output": "ref 423",
+"metadata": {
+"env": "dev"
 }
 },
 {
@@ -578,9 +601,94 @@
 "scores": {
 "c": 0.199
 },
-"expected_output": "fix 97",
 "metadata": {
 "env": "prod"
+}
+},
+{
+"id": "r61",
+"messages": [
+{
+"role": "user",
+"content": "q444"
+},
+{
+"role": "assistant",
+"content": "a444"
+}
+],
+"timestamp": "2025-09-14T05:00:00Z",
+"scores": {
+"a": 0.366
+},
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r26",
+"messages": [
+{
+"role": "user",
+"content": "q445"
+},
+{
+"role": "assistant",
+"content": "a445"
+}
+],
+"timestamp": "2025-07-11T05:00:00Z",
+"scores": {
+"c": 0.208
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r129",
+"messages": [
+{
+"role": "user",
+"content": "q447"
+},
+{
+"role": "assistant",
+"content": "a447"
+}
+],
+"timestamp": "2025-08-11T00:00:00Z",
+"scores": {
+"b": 0.26,
+"c": 0.055
+},
+"expected_output": "fix 507",
+"metadata": {
+"env": "prod",
+"tags": [
+"x"
+]
+}
+},
+{
+"id": "r21",
+"messages": [
+{
+"role": "user",
+"content": "q454"
+},
+{
+"role": "assistant",
+"content": "a454"
+}
+],
+"timestamp": "2025-08-18T07:00:00Z",
+"session_id": "s3",
+"scores": {
+"a": 0.179
+},
+"metadata": {
+"env": "dev"
 }
 },
 {
@@ -597,7 +705,6 @@
 ],
 "timestamp": "2025-05-11T08:00:00Z",
 "scores": {
-"c": 0.102,
 "b": 0.626,
 "a": 0.634
 },
@@ -628,90 +735,18 @@
 }
 },
 {
-"id": "r21",
+"id": "r1",
 "messages": [
 {
 "role": "user",
-"content": "q454"
+"content": "q474"
 },
 {
 "role": "assistant",
-"content": "a454"
+"content": "a474"
 }
 ],
-"timestamp": "2025-08-18T07:00:00Z",
-"session_id": "s3",
-"scores": {
-"a": 0.179
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r61",
-"messages": [
-{
-"role": "user",
-"content": "q444"
-},
-{
-"role": "assistant",
-"content": "a444"
-}
-],
-"timestamp": "2025-09-14T05:00:00Z",
-"scores": {
-"b": 0.701,
-"a": 0.366
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r109",
-"messages": [
-{
-"role": "user",
-"content": "q412"
-},
-{
-"role": "assistant",
-"content": "a412"
-}
-],
-"timestamp": "2025-04-12T07:00:00Z",
-"scores": {
-"c": 0.239
-},
-"expected_output": "fix 172",
-"metadata": {
-"env": "prod",
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r4",
-"messages": [
-{
-"role": "user",
-"content": "q423"
-},
-{
-"role": "assistant",
-"content": "a423"
-}
-],
-"timestamp": "2025-03-18T08:00:00Z",
-"scores": {
-"a": 0.77,
-"c": 0.482
-},
-"expected_output": "ref 423",
+"timestamp": "2025-08-15T03:00:00Z",
 "metadata": {
 "env": "dev"
 }
@@ -731,122 +766,29 @@
 "timestamp": "2025-05-12T02:00:00Z",
 "session_id": "s1",
 "scores": {
-"c": 0.043,
-"b": 0.471,
-"a": 0.79
+"b": 0.471
 },
 "expected_output": "ref 482"
 },
 {
-"id": "r124",
+"id": "r76",
 "messages": [
 {
 "role": "user",
-"content": "q401"
+"content": "q499"
 },
 {
 "role": "assistant",
-"content": "a401"
+"content": "a499"
 }
 ],
-"timestamp": "2025-09-15T08:00:00Z",
-"session_id": "s0",
+"timestamp": "2025-01-14T05:00:00Z",
+"session_id": "s2",
 "scores": {
-"b": 0.232,
-"c": 0.548
-},
-"expected_output": "ref 401",
-"metadata": {
-"tags": [
-"x",
-"y"
-]
-}
-},
-{
-"id": "r129",
-"messages": [
-{
-"role": "user",
-"content": "q447"
-},
-{
-"role": "assistant",
-"content": "a447"
-}
-],
-"timestamp": "2025-08-11T00:00:00Z",
-"scores": {
-"b": 0.26,
-"c": 0.055
-},
-"expected_output": "fix 507",
-"metadata": {
-"env": "prod",
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r26",
-"messages": [
-{
-"role": "user",
-"content": "q445"
-},
-{
-"role": "assistant",
-"content": "a445"
-}
-],
-"timestamp": "2025-07-11T05:00:00Z",
-"scores": {
-"c": 0.208
+"c": 0.763
 },
 "metadata": {
 "env": "prod"
-}
-},
-{
-"id": "r110",
-"messages": [
-{
-"role": "user",
-"content": "q420"
-},
-{
-"role": "assistant",
-"content": "a420"
-}
-],
-"timestamp": "2025-09-16T08:00:00Z",
-"scores": {
-"b": 0.353,
-"a": 0.637
-},
-"expected_output": {
-"k": 470
-},
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r1",
-"messages": [
-{
-"role": "user",
-"content": "q474"
-},
-{
-"role": "assistant",
-"content": "a474"
-}
-],
-"timestamp": "2025-08-15T03:00:00Z",
-"metadata": {
-"env": "dev"
 }
 },
 {
@@ -862,10 +804,6 @@
 }
 ],
 "timestamp": "2025-07-10T06:00:00Z",
-"scores": {
-"c": 0.041,
-"a": 0.561
-},
 "metadata": {
 "env": "dev"
 }
@@ -882,10 +820,7 @@
 "content": "a501"
 }
 ],
-"timestamp": "2025-03-18T06:00:00Z",
-"scores": {
-"a": 0.245
-}
+"timestamp": "2025-03-18T06:00:00Z"
 },
 {
 "id": "r85",
@@ -899,12 +834,7 @@
 "content": "a504"
 }
 ],
-"timestamp": "2025-02-11T06:00:00Z",
-"scores": {
-"a": 0.218,
-"c": 0.26
-},
-"expected_output": "ref 206"
+"timestamp": "2025-02-11T06:00:00Z"
 },
 {
 "id": "r11",
@@ -920,7 +850,6 @@
 ],
 "timestamp": "2025-06-15T01:00:00Z",
 "scores": {
-"b": 0.738,
 "a": 0.969
 },
 "expected_output": "fix 318",
@@ -941,7 +870,6 @@
 }
 ],
 "timestamp": "2025-06-13T05:00:00Z",
-"expected_output": "ref 5",
 "metadata": {
 "env": "prod"
 }
@@ -959,10 +887,6 @@
 }
 ],
 "timestamp": "2025-05-13T08:00:00Z",
-"scores": {
-"a": 0.756,
-"c": 0.389
-},
 "expected_output": null,
 "metadata": {
 "env": "dev"
@@ -982,9 +906,6 @@
 ],
 "timestamp": "2025-03-15T02:00:00Z",
 "session_id": "s4",
-"scores": {
-"c": 0.986
-},
 "expected_output": "ref 513",
 "metadata": {
 "tags": [
@@ -1008,9 +929,9 @@
 "timestamp": "2025-07-11T01:00:00Z",
 "session_id": "s3",
 "scores": {
-"b": 0.64,
 "a": 0.862,
-"c": 0.654
+"c": 0.654,
+"b": 0.64
 },
 "expected_output": "ref 344"
 },
@@ -1049,10 +970,8 @@
 ],
 "timestamp": "2025-08-15T08:00:00Z",
 "scores": {
-"c": 0.958,
-"b": 0.35
-},
-"expected_output": "ref 120"
+"c": 0.958
+}
 },
 {
 "id": "r116",
@@ -1109,9 +1028,6 @@
 ],
 "timestamp": "2025-06-17T02:00:00Z",
 "session_id": "s4",
-"scores": {
-"c": 0.917
-},
 "metadata": {
 "env": "prod"
 }
@@ -1131,7 +1047,6 @@
 "timestamp": "2025-02-16T04:00:00Z",
 "session_id": "s1",
 "scores": {
-"c": 0.836,
 "a": 0.95
 },
 "metadata": {
@@ -1155,8 +1070,8 @@
 ],
 "timestamp": "2025-09-14T05:00:00Z",
 "scores": {
-"c": 0.754,
-"b": 0.724
+"b": 0.724,
+"c": 0.754
 }
 },
 {
@@ -1173,8 +1088,8 @@
 ],
 "timestamp": "2025-01-15T04:00:00Z",
 "scores": {
-"b": 0.994,
-"c": 0.256
+"c": 0.256,
+"b": 0.994
 },
 "metadata": {
 "env": "prod",
@@ -1195,10 +1110,7 @@
 "content": "a554"
 }
 ],
-"timestamp": "2025-09-16T04:00:00Z",
-"scores": {
-"c": 0.995
-}
+"timestamp": "2025-09-16T04:00:00Z"
 },
 {
 "id": "r134",
@@ -1215,10 +1127,8 @@
 "timestamp": "2025-07-18T09:00:00Z",
 "session_id": "s0",
 "scores": {
-"c": 0.223,
 "b": 0.3
 },
-"expected_output": "fix 227",
 "metadata": {}
 },
 {
@@ -1258,8 +1168,6 @@
 ],
 "timestamp": "2025-08-14T08:00:00Z",
 "scores": {
-"c": 0.028,
-"b": 0.734,
 "a": 0.523
 },
 "expected_output": "ref 502",
@@ -1281,7 +1189,6 @@
 ],
 "timestamp": "2025-02-10T05:00:00Z",
 "scores": {
-"c": 0.292,
 "b": 0.136
 },
 "metadata": {
@@ -1303,7 +1210,6 @@
 "timestamp": "2025-02-12T07:00:00Z",
 "scores": {
 "a": 0.155,
-"c": 0.606,
 "b": 0.26
 },
 "expected_output": {
@@ -1324,8 +1230,8 @@
 ],
 "timestamp": "2025-07-15T05:00:00Z",
 "scores": {
-"c": 0.68,
-"b": 0.015
+"b": 0.015,
+"c": 0.68
 },
 "expected_output": "ref 578",
 "metadata": {
@@ -1365,11 +1271,6 @@
 }
 ],
 "timestamp": "2025-03-14T08:00:00Z",
-"scores": {
-"b": 0.892,
-"c": 0.508,
-"a": 0.371
-},
 "metadata": {
 "env": "prod"
 }
@@ -1434,8 +1335,8 @@
 ],
 "timestamp": "2025-01-17T09:00:00Z",
 "scores": {
-"a": 0.313,
 "b": 0.525,
+"a": 0.313,
 "c": 0.633
 },
 "expected_output": "fix 350",
@@ -1457,7 +1358,6 @@
 ],
 "timestamp": "2025-07-15T08:00:00Z",
 "scores": {
-"a": 0.769,
 "b": 0.718
 },
 "expected_output": "ref 591",
@@ -1478,29 +1378,24 @@
 }
 ],
 "timestamp": "2025-05-16T08:00:00Z",
-"scores": {
-"b": 0.132
-},
 "expected_output": "ref 505"
 },
 {
-"id": "r25",
+"id": "r139",
 "messages": [
 {
 "role": "user",
-"content": "q595"
+"content": "q596"
 },
 {
 "role": "assistant",
-"content": "a595"
+"content": "a596"
 }
 ],
-"timestamp": "2025-07-16T08:00:00Z",
-"session_id": "s4",
+"timestamp": "2025-02-11T00:00:00Z",
 "scores": {
-"c": 0.023,
-"a": 0.723,
-"b": 0.356
+"b": 0.907,
+"a": 0.563
 },
 "metadata": {
 "env": "prod"
@@ -1760,9 +1655,7 @@
 "scores": {
 "c": 0.045
 },
-"expected_output": {
-"k": 247
-},
+"expected_output": null,
 "metadata": {
 "env": "prod",
 "tags": [
@@ -1785,7 +1678,7 @@
 ],
 "timestamp": "2025-02-17T01:00:00Z",
 "session_id": "s2",
-"expected_output": "ref 108"
+"expected_output": null
 },
 {
 "id": "r102",
@@ -1802,8 +1695,8 @@
 "timestamp": "2025-07-11T06:00:00Z",
 "session_id": "s4",
 "scores": {
-"b": 0.688,
-"c": 0.598
+"c": 0.598,
+"b": 0.688
 },
 "metadata": {
 "env": "prod"
@@ -1823,7 +1716,6 @@
 ],
 "timestamp": "2025-08-18T09:00:00Z",
 "scores": {
-"b": 0.96,
 "c": 0.526
 }
 },
@@ -1862,9 +1754,8 @@
 ],
 "timestamp": "2025-03-16T08:00:00Z",
 "scores": {
-"a": 0.296,
-"c": 0.759,
-"b": 0.001
+"b": 0.001,
+"c": 0.759
 },
 "expected_output": {
 "k": 508
@@ -1891,8 +1782,7 @@
 "timestamp": "2025-02-11T09:00:00Z",
 "session_id": "s1",
 "scores": {
-"b": 0.163,
-"c": 0.029
+"b": 0.163
 },
 "expected_output": "ref 371"
 },
@@ -1911,9 +1801,7 @@
 "timestamp": "2025-06-13T01:00:00Z",
 "session_id": "s1",
 "scores": {
-"a": 0.31,
-"c": 0.042,
-"b": 0.344
+"c": 0.042
 },
 "metadata": {
 "env": "prod",
@@ -1937,11 +1825,9 @@
 ],
 "timestamp": "2025-03-17T01:00:00Z",
 "scores": {
-"b": 0.064,
 "c": 0.079,
 "a": 0.969
 },
-"expected_output": "ref 128",
 "metadata": {
 "env": "prod"
 }
@@ -1962,156 +1848,6 @@
 "session_id": "s3",
 "scores": {
 "a": 0.37
-}
-},
-{
-"id": "r19",
-"messages": [
-{
-"role": "user",
-"content": "q429"
-},
-{
-"role": "assistant",
-"content": "a429"
-}
-],
-"timestamp": "2025-02-14T00:00:00Z",
-"scores": {
-"a": 0.985,
-"b": 0.544
-},
-"expected_output": "ref 429",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r20",
-"messages": [
-{
-"role": "user",
-"content": "q440"
-},
-{
-"role": "assistant",
-"content": "a440"
-}
-],
-"timestamp": "2025-08-11T09:00:00Z",
-"scores": {
-"c": 0.414,
-"a": 0.377,
-"b": 0.395
-},
-"expected_output": "fix 583",
-"metadata": {
-"env": "prod"
-}
-},
-{
-"id": "r58",
-"messages": [
-{
-"role": "user",
-"content": "q498"
-},
-{
-"role": "assistant",
-"content": "a498"
-}
-],
-"timestamp": "2025-07-18T01:00:00Z",
-"scores": {
-"a": 0.998
-},
-"metadata": {
-"env": "prod",
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r112",
-"messages": [
-{
-"role": "user",
-"content": "q492"
-},
-{
-"role": "assistant",
-"content": "a492"
-}
-],
-"timestamp": "2025-04-17T03:00:00Z",
-"session_id": "s0",
-"scores": {
-"b": 0.937
-},
-"expected_output": "ref 492",
-"metadata": {
-"env": "dev"
-}
-},
-{
-"id": "r88",
-"messages": [
-{
-"role": "user",
-"content": "q455"
-},
-{
-"role": "assistant",
-"content": "a455"
-}
-],
-"timestamp": "2025-05-19T07:00:00Z"
-},
-{
-"id": "r22",
-"messages": [
-{
-"role": "user",
-"content": "q473"
-},
-{
-"role": "assistant",
-"content": "a473"
-}
-],
-"timestamp": "2025-03-14T02:00:00Z",
-"scores": {
-"a": 0.335,
-"c": 0.624
-},
-"expected_output": "ref 473",
-"metadata": {
-"env": "prod",
-"tags": [
-"x"
-]
-}
-},
-{
-"id": "r136",
-"messages": [
-{
-"role": "user",
-"content": "q461"
-},
-{
-"role": "assistant",
-"content": "a461"
-}
-],
-"timestamp": "2025-06-15T00:00:00Z",
-"scores": {
-"b": 0.872
-},
-"expected_output": null,
-"metadata": {
-"env": "dev"
 }
 },
 {
@@ -2158,22 +1894,44 @@
 }
 },
 {
-"id": "r32",
+"id": "r19",
 "messages": [
 {
 "role": "user",
-"content": "q487"
+"content": "q429"
 },
 {
 "role": "assistant",
-"content": "a487"
+"content": "a429"
 }
 ],
-"timestamp": "2025-06-13T09:00:00Z",
+"timestamp": "2025-02-14T00:00:00Z",
 "scores": {
-"a": 0.765,
-"c": 0.669
+"a": 0.985
 },
+"expected_output": "ref 429",
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r20",
+"messages": [
+{
+"role": "user",
+"content": "q440"
+},
+{
+"role": "assistant",
+"content": "a440"
+}
+],
+"timestamp": "2025-08-11T09:00:00Z",
+"scores": {
+"a": 0.377,
+"b": 0.395
+},
+"expected_output": "fix 583",
 "metadata": {
 "env": "prod"
 }
@@ -2192,13 +1950,26 @@
 ],
 "timestamp": "2025-06-10T02:00:00Z",
 "scores": {
-"c": 0.84,
 "a": 0.762
 },
 "expected_output": "ref 306",
 "metadata": {
 "env": "prod"
 }
+},
+{
+"id": "r88",
+"messages": [
+{
+"role": "user",
+"content": "q455"
+},
+{
+"role": "assistant",
+"content": "a455"
+}
+],
+"timestamp": "2025-05-19T07:00:00Z"
 },
 {
 "id": "r91",
@@ -2213,28 +1984,7 @@
 }
 ],
 "timestamp": "2025-01-13T00:00:00Z",
-"session_id": "s1",
-"scores": {
-"c": 0.565
-}
-},
-{
-"id": "r12",
-"messages": [
-{
-"role": "user",
-"content": "q465"
-},
-{
-"role": "assistant",
-"content": "a465"
-}
-],
-"timestamp": "2025-02-11T01:00:00Z",
-"scores": {
-"a": 0.742,
-"b": 0.22
-}
+"session_id": "s1"
 },
 {
 "id": "r57",
@@ -2259,6 +2009,69 @@
 }
 },
 {
+"id": "r136",
+"messages": [
+{
+"role": "user",
+"content": "q461"
+},
+{
+"role": "assistant",
+"content": "a461"
+}
+],
+"timestamp": "2025-06-15T00:00:00Z",
+"scores": {
+"b": 0.872
+},
+"expected_output": null,
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r12",
+"messages": [
+{
+"role": "user",
+"content": "q465"
+},
+{
+"role": "assistant",
+"content": "a465"
+}
+],
+"timestamp": "2025-02-11T01:00:00Z",
+"scores": {
+"b": 0.22
+}
+},
+{
+"id": "r22",
+"messages": [
+{
+"role": "user",
+"content": "q473"
+},
+{
+"role": "assistant",
+"content": "a473"
+}
+],
+"timestamp": "2025-03-14T02:00:00Z",
+"scores": {
+"a": 0.335,
+"c": 0.624
+},
+"expected_output": "ref 473",
+"metadata": {
+"env": "prod",
+"tags": [
+"x"
+]
+}
+},
+{
 "id": "r23",
 "messages": [
 {
@@ -2272,12 +2085,77 @@
 ],
 "timestamp": "2025-01-15T02:00:00Z",
 "scores": {
-"a": 0.614,
 "c": 0.591,
+"a": 0.614,
 "b": 0.575
 },
 "metadata": {
 "env": "prod"
+}
+},
+{
+"id": "r32",
+"messages": [
+{
+"role": "user",
+"content": "q487"
+},
+{
+"role": "assistant",
+"content": "a487"
+}
+],
+"timestamp": "2025-06-13T09:00:00Z",
+"scores": {
+"a": 0.765
+},
+"metadata": {
+"env": "prod"
+}
+},
+{
+"id": "r112",
+"messages": [
+{
+"role": "user",
+"content": "q492"
+},
+{
+"role": "assistant",
+"content": "a492"
+}
+],
+"timestamp": "2025-04-17T03:00:00Z",
+"session_id": "s0",
+"scores": {
+"b": 0.937
+},
+"expected_output": "ref 492",
+"metadata": {
+"env": "dev"
+}
+},
+{
+"id": "r58",
+"messages": [
+{
+"role": "user",
+"content": "q498"
+},
+{
+"role": "assistant",
+"content": "a498"
+}
+],
+"timestamp": "2025-07-18T01:00:00Z",
+"scores": {
+"a": 0.998
+},
+"metadata": {
+"env": "prod",
+"tags": [
+"x"
+]
 }
 },
 {
@@ -2294,32 +2172,10 @@
 ],
 "timestamp": "2025-09-19T01:00:00Z",
 "scores": {
-"b": 0.04,
 "a": 0.125,
 "c": 0.374
 },
 "expected_output": "ref 514"
-},
-{
-"id": "r34",
-"messages": [
-{
-"role": "user",
-"content": "q517"
-},
-{
-"role": "assistant",
-"content": "a517"
-}
-],
-"timestamp": "2025-01-13T00:00:00Z",
-"scores": {
-"b": 0.903,
-"a": 0.924
-},
-"metadata": {
-"env": "dev"
-}
 },
 {
 "id": "r8",
@@ -2335,7 +2191,6 @@
 ],
 "timestamp": "2025-01-10T04:00:00Z",
 "scores": {
-"a": 0.367,
 "b": 0.651
 },
 "metadata": {
@@ -2394,7 +2249,6 @@
 ],
 "timestamp": "2025-04-15T00:00:00Z",
 "scores": {
-"a": 0.711,
 "b": 0.261,
 "c": 0.917
 },
@@ -2422,7 +2276,6 @@
 "scores": {
 "a": 0.056
 },
-"expected_output": "ref 230",
 "metadata": {
 "env": "prod"
 }
@@ -2441,9 +2294,6 @@
 ],
 "timestamp": "2025-05-10T08:00:00Z",
 "session_id": "s4",
-"scores": {
-"a": 0.34
-},
 "metadata": {
 "env": "dev"
 }
@@ -2462,10 +2312,8 @@
 ],
 "timestamp": "2025-08-10T05:00:00Z",
 "scores": {
-"a": 0.519,
 "b": 0.553
-},
-"expected_output": "ref 113"
+}
 },
 {
 "id": "r6",
@@ -2482,9 +2330,6 @@
 "timestamp": "2025-07-19T08:00:00Z",
 "scores": {
 "a": 0.16
-},
-"expected_output": {
-"k": 237
 },
 "metadata": {
 "env": "dev"
@@ -2505,7 +2350,6 @@
 "timestamp": "2025-02-11T01:00:00Z",
 "session_id": "s2",
 "scores": {
-"a": 0.523,
 "c": 0.533
 },
 "metadata": {
@@ -2526,7 +2370,6 @@
 ],
 "timestamp": "2025-05-11T07:00:00Z",
 "scores": {
-"a": 0.69,
 "b": 0.051,
 "c": 0.693
 },
@@ -2547,8 +2390,8 @@
 "timestamp": "2025-05-12T06:00:00Z",
 "session_id": "s3",
 "scores": {
-"c": 0.516,
-"a": 0.496
+"a": 0.496,
+"c": 0.516
 },
 "expected_output": "ref 548"
 },
@@ -2585,7 +2428,6 @@
 "timestamp": "2025-09-10T03:00:00Z",
 "scores": {
 "c": 0.759,
-"b": 0.309,
 "a": 0.688
 },
 "expected_output": "ref 559",
@@ -2641,7 +2483,6 @@
 ],
 "timestamp": "2025-08-13T03:00:00Z",
 "scores": {
-"b": 0.899,
 "c": 0.382
 },
 "expected_output": "ref 480"
@@ -2661,8 +2502,8 @@
 "timestamp": "2025-02-14T07:00:00Z",
 "session_id": "s3",
 "scores": {
-"b": 0.004,
-"c": 0.379
+"c": 0.379,
+"b": 0.004
 }
 },
 {
@@ -2681,7 +2522,7 @@
 "scores": {
 "c": 0.507
 },
-"expected_output": "ref 110",
+"expected_output": null,
 "metadata": {
 "tags": [
 "x",
@@ -2703,7 +2544,6 @@
 ],
 "timestamp": "2025-03-17T06:00:00Z",
 "scores": {
-"a": 0.06,
 "b": 0.738
 },
 "expected_output": "ref 579"
@@ -2722,8 +2562,8 @@
 ],
 "timestamp": "2025-09-18T08:00:00Z",
 "scores": {
-"b": 0.577,
 "c": 0.899,
+"b": 0.577,
 "a": 0.753
 },
 "expected_output": "ref 582"
@@ -2763,12 +2603,6 @@
 }
 ],
 "timestamp": "2025-02-18T07:00:00Z",
-"scores": {
-"c": 0.108,
-"b": 0.053,
-"a": 0.078
-},
-"expected_output": "fix 195",
 "metadata": {
 "tags": [
 "x",

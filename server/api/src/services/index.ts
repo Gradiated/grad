@@ -1,3 +1,7 @@
+import {
+  createDatasetJobService,
+  type DatasetJobService,
+} from "./dataset-jobs.js";
 import { createEphemeralRuntime, ReadThroughCache } from "../cache/index.js";
 import type { AppDependencies } from "../deps.js";
 import type { TelemetrySnapshot } from "../store/types.js";
@@ -52,6 +56,7 @@ import {
 
 export interface Services {
   datasets: DatasetService;
+  datasetJobs: DatasetJobService;
   environments: EnvironmentService;
   uploads: UploadService;
   imports: ImportService;
@@ -82,7 +87,8 @@ export interface Services {
 
 export const createServices = (deps: AppDependencies): Services => {
   const uploads = createUploadService(deps);
-  const datasets = createDatasetService(deps, { uploads });
+  const datasetJobs = createDatasetJobService(deps, { uploads });
+  const datasets = createDatasetService(deps, { uploads, datasetJobs });
   const environments = createEnvironmentService(deps, { uploads });
   const usage = createUsageService(deps);
   const secrets = createSecretService(deps);
@@ -95,7 +101,10 @@ export const createServices = (deps: AppDependencies): Services => {
         transaction: (fn) => deps.store.transaction(fn),
       }),
   });
-  const sources = createSourceService(deps, { integrations });
+  const sources = createSourceService(deps, {
+    integrations,
+    requestFold: datasetJobs.requestFold,
+  });
   const artifacts = createArtifactService(deps);
   const checkpoints = createCheckpointService(deps);
   const artifactImports = createArtifactImportService(deps, {
@@ -152,6 +161,7 @@ export const createServices = (deps: AppDependencies): Services => {
     import: imports.handler,
     eval: evals.handler,
     trainer: trainers.handler,
+    dataset: datasetJobs.handler,
   });
   const telemetryCache =
     ephemeral.mode === "redis"
@@ -197,11 +207,13 @@ export const createServices = (deps: AppDependencies): Services => {
     uploads,
     usage,
     sources,
+    datasetJobs,
     secrets,
   });
 
   return {
     datasets,
+    datasetJobs,
     environments,
     uploads,
     imports,

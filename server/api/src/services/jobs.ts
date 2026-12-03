@@ -150,6 +150,7 @@ const COMPLETIONS: Record<JobKind, readonly CompletionStatus[]> = {
   eval: ["completed", "failed", "abandoned"],
   import: ["completed", "failed", "abandoned"],
   trainer: ["completed", "failed", "abandoned"],
+  dataset: ["completed", "failed", "abandoned"],
 };
 
 /** 422 unsupported_completion, before anything changes, for a status the job's kind doesn't have. */

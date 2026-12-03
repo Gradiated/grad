@@ -1,15 +1,15 @@
-"""PartWriter: the gzip JSONL dataset parts an import uploads straight to storage."""
+"""PartWriter: the Parquet dataset parts an import uploads straight to storage."""
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import json
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
+from grad_trainer import segments
 from grad_trainer.parts import Part, PartWriter, record_error
 from grad_trainer.records import RESET_RECORD
 
@@ -17,6 +17,19 @@ MSG = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
 
 
 class PartWriterTests(unittest.TestCase):
+    def test_timestamps_and_a_reset_only_part(self) -> None:
+        w = self.writer()
+        w.write([{"id": "a", "messages": MSG, "timestamp": "2025-01-02T03:04:05Z"}, {"id": "b", "messages": MSG, "timestamp": "2024-06-01"}])
+        w.close()
+        part, _ = self.parts[0]
+        self.assertEqual((part.min_ts, part.max_ts), ("2024-06-01T00:00:00.000Z", "2025-01-02T03:04:05.000Z"))
+        w = self.writer()
+        w.write([dict(RESET_RECORD)])
+        w.close()
+        part, blob = self.parts[1]
+        self.assertEqual((part.records, part.resets), (0, True))
+        self.assertEqual(segments.read_records(io.BytesIO(blob)), [])
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -38,11 +51,11 @@ class PartWriterTests(unittest.TestCase):
         self.assertEqual([(p.seq, p.records, p.count, p.score_updates) for p, _ in self.parts], [(0, 3, 3, 0), (1, 2, 1, 1)])
         self.assertEqual(self.parts[1][0].scores, ["q", "r"])
         part, blob = self.parts[0]
-        jsonl = gzip.decompress(blob)
-        self.assertEqual(hashlib.sha256(jsonl).hexdigest(), part.sha256)
+        records = segments.read_records(io.BytesIO(blob))
+        self.assertEqual(segments.content_sha256(records), part.sha256)
         self.assertEqual(hashlib.sha256(blob).hexdigest(), part.upload_sha256)
         self.assertEqual(len(blob), part.size)
-        self.assertEqual([json.loads(line)["id"] for line in jsonl.splitlines()], ["t0", "t1", "t2"])
+        self.assertEqual([r["id"] for r in records], ["t0", "t1", "t2"])
         self.assertFalse(part.path.exists(), "the local file goes once uploaded")
         small = self.writer(max_bytes=10)
         small.write([{"messages": MSG}, {"messages": MSG}])
@@ -55,7 +68,7 @@ class PartWriterTests(unittest.TestCase):
             w.close()
         (first, a), (second, b) = self.parts
         self.assertEqual((a, first.upload_sha256), (b, second.upload_sha256))
-        ids = [json.loads(line)["id"] for line in gzip.decompress(a).splitlines()]
+        ids = [r["id"] for r in segments.read_records(io.BytesIO(a))]
         self.assertEqual(len(set(ids)), 2)
         self.assertTrue(all(i.startswith("rec_") for i in ids))
 
@@ -63,8 +76,10 @@ class PartWriterTests(unittest.TestCase):
         w = self.writer()
         w.write([{"id": "old", "messages": MSG}, dict(RESET_RECORD), {"id": "new", "messages": MSG}, {"messages": "nope"}, {"foo": 1}])
         w.close()
-        part, _ = self.parts[0]
-        self.assertEqual((part.records, part.count, part.resets), (3, 1, True))
+        part, blob = self.parts[0]
+        # The rows before the reset are dropped; readers start the version at this part.
+        self.assertEqual((part.records, part.count, part.resets), (1, 1, True))
+        self.assertEqual([r["id"] for r in segments.read_records(io.BytesIO(blob))], ["new"])
         self.assertEqual(w.dropped, 2)
         self.assertEqual(len(w.reasons), 2)
         self.assertIn("messages", w.reasons[0])

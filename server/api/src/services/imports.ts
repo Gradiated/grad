@@ -17,7 +17,14 @@ import type {
   WorkerUploadRequestSchema,
 } from "../contracts/trainer-jobs.js";
 import type { AppDependencies } from "../deps.js";
-import { conflict, errorMessage, isTransient, notFound } from "../errors.js";
+import {
+  conflict,
+  errorMessage,
+  invalid,
+  isTransient,
+  notFound,
+} from "../errors.js";
+import type { ObjectStore } from "../storage/types.js";
 import { log } from "../telemetry/log.js";
 import { addSeconds } from "../clock.js";
 import { createOnce, type Created } from "../idempotency.js";
@@ -94,6 +101,25 @@ type CompleteBody = z.infer<typeof CompleteJobRequestSchema>;
 
 const MAX_DROP_REASONS = 101;
 
+/**
+ * An uploaded records part is a Parquet file: it ends with the `PAR1` magic
+ * (one 4-byte range read; the records themselves are never read here).
+ */
+const assertParquet = async (
+  storage: ObjectStore,
+  key: string,
+  size: number,
+): Promise<void> => {
+  const tail =
+    size >= 12 ? await storage.getRange(key, size - 4, size) : new Uint8Array();
+  if (Buffer.from(tail).toString("latin1") !== "PAR1") {
+    throw invalid(
+      "invalid_part",
+      "A records part must be a grad.dataset/2 Parquet segment (docs/DATASET_STORAGE.md).",
+    );
+  }
+};
+
 /** The `source` payload of a sync's import job (no secret: that is added at claim). */
 export interface SyncPayload {
   kind: "provider";
@@ -150,7 +176,7 @@ export interface ImportService {
     workspaceId: string,
     query: PageRequest & ListFilter,
   ): Promise<Page<ImportJob>>;
-  /** A presigned PUT for one gzip JSONL part of the import attempt the worker holds. */
+  /** A presigned PUT for one Parquet part of the import attempt the worker holds. */
   createUpload(
     principal: AuthPrincipal,
     id: string,
@@ -188,7 +214,7 @@ export const createImportService = (
     uploads: UploadService;
     sources: SourceService;
     integrations: IntegrationService;
-    datasets: Pick<DatasetService, "settleCount">;
+    datasets: Pick<DatasetService, "afterCommit">;
     artifactImports: ArtifactImportService;
   },
 ): ImportService => {
@@ -523,7 +549,7 @@ export const createImportService = (
     createUpload: async (principal, id, body) => {
       const job = leased(principal, id, await store.imports.getById(id), body);
       // An artifact import uploads its bundle to the released-artifacts
-      // prefix; a dataset import uploads gzip JSONL parts.
+      // prefix; a dataset import uploads Parquet parts.
       const wants = job.artifact ? "artifact" : "records";
       if (body.kind !== wants) {
         throw conflict(
@@ -550,6 +576,7 @@ export const createImportService = (
       const blob = await uploads.commit(body.upload_id, (sha) =>
         jobBlobKey(job, job.attempt, sha),
       );
+      await assertParquet(deps.storage, blob.key, blob.sizeBytes);
       // Staged once per (job, attempt, batch): a worker retry adds nothing.
       const staged = await store.datasets.stagePart({
         datasetId: job.dataset_id,
@@ -562,6 +589,12 @@ export const createImportService = (
           resets: body.resets,
           sha256: body.sha256,
           bytes: blob.sizeBytes,
+          format: "parquet",
+          rows: body.records,
+          updates: body.score_updates,
+          min_ts: body.min_ts,
+          max_ts: body.max_ts,
+          score_names: [...new Set(body.detected_scores)].sort(),
         },
         dropped: 0,
       });
@@ -751,17 +784,13 @@ export const createImportService = (
       );
       // Parts staged by earlier attempts are never visible: drop them.
       await deleteObjects(orphans);
-      // Synced or imported ids may already be in the dataset (an updated
-      // trace, a re-import). Best effort: the next writer settles it again.
-      if (
-        dataset &&
-        staged.count > 0 &&
-        (dataset.version > 1 || staged.parts.length > 1)
-      ) {
+      // The new version is readable once a fold job folds it (best effort
+      // here: maintenance queues any fold this misses).
+      if (dataset) {
         await collaborators.datasets
-          .settleCount(dataset)
+          .afterCommit(dataset)
           .catch((error: unknown) => {
-            log("warn", "dataset record count not settled", {
+            log("warn", "dataset fold not queued", {
               dataset_id: dataset.id,
               error,
             });

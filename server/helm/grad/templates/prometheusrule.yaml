@@ -129,6 +129,14 @@ spec:
             runbook_url: {{ $runbook }}#gradmaintenancestalled
             summary: grad-server's maintenance loop has not finished a tick for {{ "{{" }} $value | humanizeDuration {{ "}}" }}.
             description: Lease expiry, requeues, source syncs, usage pushes and the queue gauges (and KEDA) are stale. Check the API pods and the database.
+        - alert: GradDatasetFoldBacklog
+          expr: max(grad_dataset_unfolded_age_seconds{ {{- $sel }}}) > 900
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            runbook_url: {{ $runbook }}#graddatasetfoldbacklog
+            summary: A dataset version has waited {{ "{{" }} $value | humanizeDuration {{ "}}" }} for its fold.
+            description: New dataset versions stay pending (reads, runs and evals use the last ready one) until a CPU worker of the import pool runs their fold job. Check that pool and the dataset jobs' errors.
         - alert: GradSourcePaused
           expr: max by (provider) (grad_sources_paused{ {{- $sel }}}) > 0
           for: 5m

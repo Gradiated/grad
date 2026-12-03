@@ -42,7 +42,13 @@ export const LABELS = [
 type LabelName = (typeof LABELS)[number];
 
 /** Metric `kind` label: the job kind, with source syncs split from imports. */
-export type MetricJobKind = "train" | "import" | "sync" | "eval" | "trainer";
+export type MetricJobKind =
+  | "train"
+  | "import"
+  | "sync"
+  | "eval"
+  | "trainer"
+  | "dataset";
 
 export const registry = new Registry();
 
@@ -399,6 +405,10 @@ export const metrics = {
     "Maintenance steps that failed.",
     ["step"],
   ),
+  datasetUnfoldedAge: gauge(
+    "grad_dataset_unfolded_age_seconds",
+    "Age of the oldest dataset version still waiting for its fold (not yet readable); 0 when none waits. Datasets with a base fold at most every GRAD_DATASET_FOLD_INTERVAL_SECONDS.",
+  ),
   maintenanceLastTick: gauge(
     "grad_maintenance_last_tick_timestamp_seconds",
     "Unix time the maintenance loop last finished a tick (lease expiry, requeues, gauges, usage).",
@@ -498,7 +508,7 @@ export const PREEMPTION_LIMIT_MARK = "its GPU was reclaimed";
 
 /** A job's `kind` label: imports a source started are `sync`. */
 export const metricKind = (job: {
-  kind: "train" | "import" | "eval" | "trainer";
+  kind: "train" | "import" | "eval" | "trainer" | "dataset";
   origin?: "api" | "source";
 }): MetricJobKind =>
   job.kind === "import" && job.origin === "source" ? "sync" : job.kind;

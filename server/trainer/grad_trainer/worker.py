@@ -32,7 +32,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -40,7 +39,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence, TypeVar
 
+import duckdb
+import pyarrow as pa
+
 from . import artifact_import
+from . import dataset_jobs
 from . import logs
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
@@ -55,7 +58,7 @@ from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
 from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summary
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
-JOB_KINDS = ("train", "import", "trainer")
+JOB_KINDS = ("train", "import", "trainer", "dataset")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
@@ -127,6 +130,16 @@ class ServerError(Exception):
     @property
     def transient(self) -> bool:
         return self.status == 429 or self.status >= 500
+
+
+class PresignedUrlExpired(ServerError):
+    """Storage refused a read plan's presigned URL (403): it outlived the credentials that
+    signed it (EKS Pod Identity credentials last hours, the URLs up to 7 days). Another
+    attempt claims a fresh plan, so this is transient."""
+
+    @property
+    def transient(self) -> bool:
+        return True
 
 
 class WorkerAuthError(ServerError):
@@ -321,6 +334,15 @@ class ProtocolClient:
     def get_json(self, path: str) -> dict[str, Any]:
         with self._open("GET", path, headers={"Accept": "application/json"}) as resp:
             return json.loads(resp.read())
+
+    def download_planned(self, url: str, dest: Path) -> None:
+        """``download`` for a read plan's presigned URL: a 403 is ``PresignedUrlExpired``."""
+        try:
+            self.download(url, dest)
+        except ServerError as exc:
+            if exc.status == 403 and not isinstance(exc, WorkerAuthError) and not self._same_origin(self.resolve(url)):
+                raise PresignedUrlExpired(exc.status, exc.code, "the read plan's URL expired; another attempt fetches a fresh plan", self.shown(url)) from exc
+            raise
 
     def download(self, url: str, dest: Path, *, attempts: int = 5) -> None:
         """GET ``url`` into ``dest``. A connection that drops mid-body, or a body shorter than
@@ -528,7 +550,9 @@ class TrainerWorker:
             raise ValueError(
                 f"Job kinds must be a non-empty subset of {', '.join(JOB_KINDS)}; got {list(kinds)}.{hint}"
             )
-        self.kinds = [k for k in JOB_KINDS if k in kinds]
+        # Dataset jobs (folds) run where imports run: a CPU worker of the import pool.
+        wanted = {*kinds, *(["dataset"] if "import" in kinds else [])}
+        self.kinds = [k for k in JOB_KINDS if k in wanted]
         self.client = client or ProtocolClient(server_url, api_key)
         # The lease belongs to this process, not to the configured name: a
         # restarted container keeps its GRAD_WORKER_ID (a pod name), and must
@@ -879,6 +903,8 @@ class TrainerWorker:
                 return self._run_artifact_import(job, state, job_dir)
             if job.get("kind") == "import":
                 return self._run_import(job, state, job_dir)
+            if job.get("kind") == "dataset":
+                return self._run_dataset_job(job, state, job_dir)
             if job.get("kind") == "trainer":
                 from .session import serve
 
@@ -1365,19 +1391,18 @@ class TrainerWorker:
         return self._complete(state, payload)
 
     def _load_dataset(self, job: dict[str, Any], job_dir: Path) -> Sequence[dict[str, Any]]:
-        """The job's merged records, kept on disk (``MergedDataset``): only a small head per
-        record stays in memory."""
+        """The job's merged records, kept on disk (``MergedDataset``): its read plan's segments
+        are downloaded and merged into one local Parquet file; only each record's split keys
+        stay in memory."""
         dataset = job.get("dataset")
         if not dataset:
             return []
-        path = job_dir / "dataset.jsonl.gz"
-        self.client.download(str(dataset["download_url"]), path)
+        plan = self.client.get_json(str(dataset["download_url"]))
         try:
-            return MergedDataset.from_parts(path, job_dir / "dataset.jsonl")
-        except (EOFError, zlib.error) as exc:  # a stream cut short that still looked complete
+            return MergedDataset.from_plan(plan, job_dir / "dataset", self.client.download_planned)
+        except (pa.ArrowInvalid, duckdb.IOException, duckdb.InvalidInputException) as exc:
+            # A segment cut short that still looked complete.
             raise ServerUnreachable(f"the dataset download is truncated or corrupt ({exc})") from exc
-        finally:
-            path.unlink(missing_ok=True)
 
     def _load_resume(self, job: dict[str, Any], job_dir: Path) -> ResumeState | None:
         resume = job.get("resume")
@@ -1441,6 +1466,34 @@ class TrainerWorker:
             {"status": "completed", "upload_id": upload_id, "format": spec["format"], "manifest": info.manifest},
         )
 
+    def _run_dataset_job(self, job: dict[str, Any], state: _JobState, job_dir: Path) -> dict[str, Any]:
+        """A fold (``dataset_jobs.run_fold``): its files upload as ``records`` and its result goes
+        to ``/complete``."""
+        spec = dict(job.get("dataset_job") or {})
+
+        def upload(path: Path, sha256: str, size: int) -> str:
+            return self._until_answered("fold upload", lambda: self._upload(state, "records", path, sha256, size))
+
+        try:
+            result = dataset_jobs.run_fold(
+                spec, job_dir / "fold", download=self.client.download_planned, upload=upload, should_stop=state.stop.is_set
+            )
+        except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
+            raise
+        except InterruptedError:
+            if state.lease_lost:
+                raise LeaseLost() from None
+            return self._complete(state, {"status": "abandoned"})
+        except Exception as exc:
+            if _transient(exc):
+                return self._retry_later(state, str(exc))
+            return self._complete(state, {"status": "failed", "error": str(exc)[:4000] or type(exc).__name__})
+        _log(
+            f"folded dataset {spec.get('dataset_id')} to version {spec.get('version')} ({spec.get('mode')}):"
+            f" {result.rows_in} rows in, {len(result.payload['files'])} files, {result.seconds:.1f} s"
+        )
+        return self._complete(state, {"status": "completed", "fold": result.payload})
+
     def _run_import(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
@@ -1484,6 +1537,8 @@ class TrainerWorker:
                     "records": part.records,
                     "score_updates": part.score_updates,
                     "detected_scores": part.scores[:1000],
+                    "min_ts": part.min_ts,
+                    "max_ts": part.max_ts,
                 },
                 attempts=5,
             )
@@ -1597,7 +1652,9 @@ def aws_termination_notice(timeout_s: float = 2.0) -> float | None:
 def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
     """The worker `grad-trainer` runs, configured from the environment.
 
-    GRAD_WORKER_KINDS (comma-separated, default ``train,import,trainer``) picks the jobs it claims:
+    GRAD_WORKER_KINDS (comma-separated, default ``train,import,trainer,dataset``) picks the jobs it
+    claims (a worker that takes ``import`` also takes ``dataset``: the folds that make dataset
+    versions readable):
     GPU pods take ``train``; CPU pods take ``import`` (imports and source syncs, the only
     jobs that carry workspace secrets). GRAD_WORKER_METRICS_PORT serves Prometheus
     metrics (``grad_trainer_*``) on that port.

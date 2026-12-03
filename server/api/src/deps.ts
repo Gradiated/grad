@@ -54,6 +54,12 @@ interface AppSettings {
   jobEventRetentionDays: number;
   /** Unreferenced job blobs older than this are deleted. */
   orphanBlobDays: number;
+  /**
+   * Tests: a read of a dataset's latest version waits for a pending head's
+   * fold, so a test reads what it just wrote. Off in production: reads serve
+   * the last ready version.
+   */
+  waitForFolds?: boolean;
   /** The Prometheus endpoint. */
   metrics: MetricsSettings;
   /** Per-workspace queue caps. */
@@ -99,7 +105,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   orphanBlobDays: 7,
   metrics: { enabled: true },
   queue: {
-    maxRunning: { train: 8, import: 8, eval: 8, trainer: 8 },
+    maxRunning: { train: 8, import: 8, eval: 8, trainer: 8, dataset: 8 },
     maxQueued: 500,
   },
 };

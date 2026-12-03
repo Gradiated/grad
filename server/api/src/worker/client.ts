@@ -1,13 +1,10 @@
-import { createInterface } from "node:readline";
-import { Readable } from "node:stream";
-import type { ReadableStream as WebReadableStream } from "node:stream/web";
-import { createGunzip } from "node:zlib";
-
 import type { z } from "@hono/zod-openapi";
+import type { AsyncBuffer } from "hyparquet";
 
 import type {
   ClaimJobResponseSchema,
   CompleteJobRequestSchema,
+  DatasetReadPlan,
   HeartbeatResponseSchema,
   PostEvalOutputsRequestSchema,
   PostEvalOutputsResponseSchema,
@@ -17,6 +14,7 @@ import type {
   WorkerListEvalOutputsResponseSchema,
 } from "../contracts.js";
 import { errorMessage } from "../errors.js";
+import type { SegmentRef } from "../segments/read.js";
 
 /**
  * The worker side of grad.trainer-protocol/1, for the TypeScript eval
@@ -78,8 +76,10 @@ export interface WorkerClient {
     job: AttemptRef,
     stats?: Record<string, unknown>,
   ): Promise<z.infer<typeof HeartbeatResponseSchema>>;
-  /** The job's pinned dataset version: its stored JSONL lines, in order, before merging. */
-  datasetLines(downloadUrl: string): AsyncGenerator<string>;
+  /** The job's pinned dataset version as a read plan of presigned segment URLs. */
+  datasetPlan(downloadUrl: string): Promise<DatasetReadPlan>;
+  /** Range reads of a plan's segment (`ref.key` is its presigned URL). */
+  segment(ref: SegmentRef): AsyncBuffer;
   postOutputs(
     job: AttemptRef,
     body: OutputsBody,
@@ -194,57 +194,44 @@ export const createWorkerClient = (
         false,
       ),
 
-    datasetLines: async function* (downloadUrl) {
-      // Streamed and gunzipped line by line: a dataset is any number of GB,
-      // and a buffered body or one string of it (V8's ~512 MB string limit)
-      // would not fit. The download is aborted only when it stalls.
-      const stalled = new AbortController();
-      let timer = setTimeout(() => stalled.abort(), timeoutMs);
-      const alive = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => stalled.abort(), timeoutMs);
-      };
-      // A connection that drops (or stalls) mid-body, or a gzip stream cut
-      // short, is grad-server or storage being unavailable: the attempt is
-      // handed back, not failed.
-      const unavailable = (error: unknown) =>
-        new ServerUnavailable(`dataset download: ${errorMessage(error)}`);
-      try {
-        const res = /^https?:\/\//.test(downloadUrl)
-          ? await fetchImpl(downloadUrl, {
-              redirect: "error",
-              signal: stalled.signal,
-            }).catch((error: unknown) => {
-              throw unavailable(error);
-            })
-          : await send(downloadUrl.replace(/^\/?/, "/"), {
-              signal: stalled.signal,
-            });
-        if (!res.ok || !res.body) {
-          const message = `dataset download: HTTP ${res.status}`;
-          throw RETRYABLE.has(res.status)
-            ? new ServerUnavailable(message)
-            : new Error(message);
+    datasetPlan: async (downloadUrl) =>
+      (await (
+        await send(downloadUrl.replace(/^\/?/, "/"), {
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      ).json()) as DatasetReadPlan,
+
+    segment: (ref) => ({
+      byteLength: ref.bytes,
+      // A presigned GET with a Range: storage down, a dropped connection or
+      // an expired URL hands the attempt back (the next one gets fresh URLs).
+      slice: async (start, end) => {
+        const res = await fetchImpl(ref.key, {
+          headers: { Range: `bytes=${start}-${(end ?? ref.bytes) - 1}` },
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+        }).catch((error: unknown) => {
+          throw new ServerUnavailable(
+            `dataset segment read: ${errorMessage(error)}`,
+          );
+        });
+        if (res.status !== 206 && res.status !== 200) {
+          throw new ServerUnavailable(
+            `dataset segment read: HTTP ${res.status}`,
+          );
         }
-        const body = Readable.fromWeb(res.body as WebReadableStream);
-        body.on("data", alive);
-        const gunzip = body.pipe(createGunzip());
-        body.on("error", (error) => gunzip.destroy(error));
-        const lines = createInterface({ input: gunzip, crlfDelay: Infinity });
-        try {
-          for await (const line of lines) {
-            if (line.length > 0) yield line;
-          }
-        } catch (error) {
-          throw unavailable(error);
-        } finally {
-          lines.close();
-          body.destroy();
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-    },
+        const bytes = await res.arrayBuffer().catch((error: unknown) => {
+          throw new ServerUnavailable(
+            `dataset segment read: ${errorMessage(error)}`,
+          );
+        });
+        const want = (end ?? ref.bytes) - start;
+        // A server that ignored the Range sent the whole object.
+        return res.status === 200 && bytes.byteLength > want
+          ? bytes.slice(start, start + want)
+          : bytes;
+      },
+    }),
 
     postOutputs: (job, body) =>
       json(`/v1/trainer-jobs/${job.id}/outputs`, { ...ref(job), ...body }),

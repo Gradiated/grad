@@ -2,6 +2,7 @@ import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
 
 import {
   CheckpointSchema,
+  DatasetReadPlanSchema,
   ClaimJobRequestSchema,
   ClaimJobResponseSchema,
   CompleteJobRequestSchema,
@@ -65,7 +66,7 @@ const UPLOADERS: Readonly<
 > = {
   checkpoint: ["train", "trainer"],
   artifact: ["train", "import", "trainer"],
-  records: ["import"],
+  records: ["import", "dataset"],
 };
 
 export const registerTrainerJobRoutes = (
@@ -236,11 +237,13 @@ export const registerTrainerJobRoutes = (
         "Train jobs upload checkpoints and artifacts; import jobs upload records parts (dataset imports) or their artifact bundle (artifact imports); eval jobs upload nothing.",
       );
       const ticket =
-        kind === "import"
-          ? await services.imports.createUpload(principal, id, input)
-          : kind === "trainer"
-            ? await services.trainers.createUpload(principal, id, input)
-            : await services.runs.createUpload(principal, id, input);
+        kind === "dataset"
+          ? await services.datasetJobs.createUpload(principal, id, input)
+          : kind === "import"
+            ? await services.imports.createUpload(principal, id, input)
+            : kind === "trainer"
+              ? await services.trainers.createUpload(principal, id, input)
+              : await services.runs.createUpload(principal, id, input);
 
       return c.json(ticket, 201);
     },
@@ -447,6 +450,22 @@ export const registerTrainerJobRoutes = (
         );
       }
 
+      if (kind === "dataset") {
+        const done = await services.datasetJobs.complete(principal, id, input);
+
+        return c.json(
+          {
+            job_id: id,
+            kind: "dataset" as const,
+            status: done.status,
+            run: null,
+            artifact: null,
+            import: null,
+          },
+          200,
+        );
+      }
+
       if (kind === "import") {
         const done = await services.imports.complete(principal, id, input);
 
@@ -507,7 +526,7 @@ export const registerTrainerJobRoutes = (
       path: "/v1/trainer-jobs/{id}/dataset",
       operationId: "downloadTrainerDataset",
       summary:
-        "Stream the pinned dataset version of a claimed train or eval job as gzip-compressed JSONL",
+        "The pinned dataset version of a claimed train or eval job as a read plan of Parquet segments",
       tags,
       "x-internal": true,
       request: {
@@ -517,8 +536,10 @@ export const registerTrainerJobRoutes = (
       responses: {
         200: {
           description:
-            "Dataset records as gzip-compressed JSON Lines (the stored parts, concatenated; gunzip yields the records in order, before merging).",
-          content: { "application/gzip": { schema: z.string() } },
+            "Presigned URLs of the version's segments; the worker merges them by id (docs/DATASET_STORAGE.md).",
+          content: {
+            "application/json": { schema: DatasetReadPlanSchema },
+          },
         },
         ...defaultErrors,
       },
@@ -530,15 +551,12 @@ export const registerTrainerJobRoutes = (
       if (kind === "import" || kind === "trainer")
         throw notFound("trainer_job", id);
       const { attempt } = c.req.valid("query");
-      const stream =
+      const plan =
         kind === "eval"
-          ? await services.evals.datasetStream(principal, id, attempt)
-          : await services.runs.datasetStream(principal, id, attempt);
+          ? await services.evals.datasetPlan(principal, id, attempt)
+          : await services.runs.datasetPlan(principal, id, attempt);
 
-      return new Response(stream, {
-        status: 200,
-        headers: { "Content-Type": "application/gzip" },
-      }) as never;
+      return c.json(plan, 200);
     },
   );
 };

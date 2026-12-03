@@ -29,7 +29,7 @@ flowchart TB
 
 ### Storage and state
 - **PostgreSQL 17** is the single source of truth for metadata, the job queue, run event streams, trainer op ordering, and the usage ledger. No ClickHouse, Temporal, or separate broker is required.
-- **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2) stores immutable, content-addressed objects: dataset parts (`ws/.../datasets/`), checkpoints (`ws/.../jobs/`), staged uploads (`uploads/`), and released artifact bundles (`artifacts/<workspace>/<sha256>`).
+- **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2) stores immutable, content-addressed objects: dataset versions as Parquet segments (`ws/.../datasets/`, [DATASET_STORAGE.md](DATASET_STORAGE.md)), checkpoints (`ws/.../jobs/`), staged uploads (`uploads/`), and released artifact bundles (`artifacts/<workspace>/<sha256>`).
 - **Optional Valkey / Redis (`REDIS_URL`)** fans out token-by-token SSE deltas (`GET /v1/trainers/{id}/ops/{op_id}/stream`) across multiple API replicas via Redis Streams. Without `REDIS_URL`, a single replica uses an in-memory stream bus.
 
 ### Workers and fair scheduling

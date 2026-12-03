@@ -1,4 +1,4 @@
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gzipSync } from "node:zlib";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -105,7 +105,7 @@ describe("datasets, uploads and imports", () => {
     expect(bad.body).toMatchObject({ code: "dataset_version_not_found" });
   });
 
-  it("stores parts gzip-compressed, addressed by the uncompressed JSONL", async () => {
+  it("stores parts as Parquet segments, addressed by their records", async () => {
     const records = sftRecords(50).map((r, i) => ({ ...r, id: `r${i}` }));
     await t.json("/v1/datasets/packed/records", { body: { records } });
     // Pushing the same records again is a no-op: no new version.
@@ -116,25 +116,19 @@ describe("datasets, uploads and imports", () => {
     const more = sftRecords(3, "more").map((r, i) => ({ ...r, id: `m${i}` }));
     await t.json("/v1/datasets/packed/records", { body: { records: more } });
     const dataset = await t.deps.store.datasets.get("ws_a", "packed");
-    const version = await t.deps.store.datasets.getVersion(dataset!.id, 2);
-    const [part, second] = version!.parts;
+    const [part, second] = await t.deps.store.datasets.partsOf(dataset!.id, 2);
     expect(part!.key).toBe(
-      `ws/ws_a/datasets/${dataset!.id}/${part!.sha256}.jsonl.gz`,
+      `ws/ws_a/datasets/${dataset!.id}/${part!.sha256}.parquet`,
     );
+    expect(part!.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(part).toMatchObject({ format: "parquet", rows: 50, count: 50 });
     const stored = await t.deps.storage.get(part!.key);
-    const jsonl = gunzipSync(stored);
-    expect(sha256Hex(jsonl)).toBe(part!.sha256);
     expect(part!.bytes).toBe(stored.byteLength);
-    expect(part!.bytes).toBeLessThan(jsonl.byteLength / 2);
-    expect(
-      jsonl
-        .toString("utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line).id),
-    ).toEqual(records.map((r) => r.id));
+    expect(Buffer.from(stored.subarray(-4)).toString("latin1")).toBe("PAR1");
+    expect(second).toMatchObject({ rows: 3, count: 3 });
 
-    // Every reader decompresses: the record listing, and the job download.
+    // The listing pages through the merged version; a job gets a read plan
+    // of presigned segment URLs and merges them itself.
     const listed = await t.json<{ total: number }>(
       "/v1/datasets/packed/records?limit=1",
     );
@@ -151,23 +145,29 @@ describe("datasets, uploads and imports", () => {
     const res = await t.request(job!.dataset!.download_url, {
       token: TRAINER_KEY,
     });
-    expect(res.headers.get("content-type")).toBe("application/gzip");
-    const body = Buffer.from(await res.arrayBuffer());
-    expect(body.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
-    // Two parts streamed as two gzip members; gunzip yields both, in order.
-    const jsonl2 = gunzipSync(await t.deps.storage.get(second!.key));
-    expect(gunzipSync(body).toString("utf8")).toBe(
-      `${jsonl.toString("utf8")}${jsonl2.toString("utf8")}`,
-    );
+    expect(res.headers.get("content-type")).toMatch(/application\/json/);
+    const plan = (await res.clone().json()) as {
+      format: string;
+      deltas: Array<{ rows: number }>;
+    };
+    expect(plan.format).toBe("grad.dataset/2");
+    // One merged delta: the fold of both pushes.
+    expect(plan.deltas.map((d) => d.rows)).toEqual([53]);
+    const read = await worker.downloadDataset(job!);
+    expect(read.map((r) => r.id)).toEqual([
+      ...records.map((r) => r.id),
+      ...more.map((r) => r.id),
+    ]);
   });
 
-  it("refuses a part whose stored bytes are not gzip or fail the checksum", async () => {
+  it("fails on a part whose stored bytes are not Parquet, and 410s on a missing one", async () => {
     await t.json("/v1/datasets/broken/records", {
       body: { records: sftRecords(2) },
     });
     const dataset = await t.deps.store.datasets.get("ws_a", "broken");
     const version = await t.deps.store.datasets.getVersion(dataset!.id, 1);
-    const key = version!.parts[0]!.key;
+    // Readers read the version's fold, not its ingest parts.
+    const key = version!.delta!.files[0]!.key;
     const swap = async (bytes: Uint8Array) => {
       await t.deps.storage.delete(key);
       await t.deps.storage.put(key, bytes);
@@ -308,7 +308,11 @@ describe("datasets, uploads and imports", () => {
     await t.json("/v1/datasets/big/records", { body: { records } });
     // A later score for a record on the second page.
     await t.json("/v1/datasets/big/records", {
-      body: { records: [{ id: "r7001", scores: { ok: 1 } }] },
+      body: {
+        records: [
+          { id: "r7001", scores: { ok: 1 }, metadata: { score_update: true } },
+        ],
+      },
     });
     const { version } = await t.services.datasets.resolve(WORKSPACE_A, "big");
 
@@ -328,9 +332,8 @@ describe("datasets, uploads and imports", () => {
     const some = await t.services.datasets.sample(version, 7_000);
     expect(some.total).toBe(12_000);
     expect(some.records).toHaveLength(7_000);
-    // Two pages, one from each half of the version.
     expect(some.records[0]?.id).toBe("r0");
-    expect(some.records.at(-1)?.id).toBe("r7999");
+    expect(some.records.at(-1)?.id).toBe("r6999");
   });
 
   it("preserves grad.trajectory/1 fields and rejects unknown keys instead of dropping them", async () => {

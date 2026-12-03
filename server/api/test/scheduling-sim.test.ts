@@ -134,7 +134,7 @@ describe("scheduling a mixed fleet (simulation over the claim SQL)", () => {
           now: clock.now(),
           kinds: ["train"],
           gpuMemoryGb: w.gb,
-          maxRunning: { train: 8, import: 8, eval: 8, trainer: 8 },
+          maxRunning: { train: 8, import: 8, eval: 8, trainer: 8, dataset: 8 },
         });
         const job = row ? byId.get(row.id) : undefined;
         if (job) {

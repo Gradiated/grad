@@ -1,10 +1,12 @@
-"""The dataset parts an import writes: gzip JSONL files the worker uploads straight to storage.
+"""The dataset parts an import writes: Parquet segments the worker uploads straight to storage.
 
 An import buffers its records into parts of up to ``PART_RECORDS`` records or ``PART_BYTES``
-of JSONL (``GRAD_IMPORT_PART_RECORDS`` / ``GRAD_IMPORT_PART_BYTES``) and hands each full part
-to ``upload``: the worker PUTs it to a presigned URL (content-addressed key, checksum) and
-registers it with ``/parts``, keyed by (job, attempt, seq). grad-server checks the object and
-never reads the records, so it stays off the data path. A small import is one small part.
+of JSON (``GRAD_IMPORT_PART_RECORDS`` / ``GRAD_IMPORT_PART_BYTES``) and hands each full part
+to ``upload`` as a ``grad.dataset/2`` segment (``segments.py``): the worker PUTs it to a
+presigned URL (content-addressed key, checksum) and registers it with ``/parts``, keyed by
+(job, attempt, seq). grad-server checks the object and never reads the records, so it stays
+off the data path. A small import is one small part. A reset marker (a full source resync)
+drops the part's earlier rows and marks the part ``resets``: readers start the version there.
 
 Before a record is written it is checked against the API's ``DatasetRecord`` schema
 (``record.schema.json``, generated from ``spec/openapi.yaml``), and a record without an id gets
@@ -14,7 +16,6 @@ a deterministic one, so a retried attempt writes the same bytes.
 from __future__ import annotations
 
 import functools
-import gzip
 import hashlib
 import json
 import os
@@ -22,13 +23,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from datetime import datetime, timezone
+
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from .records import is_reset, is_score_update
+from . import segments
+from .records import is_reset
 
-PART_RECORDS = int(os.environ.get("GRAD_IMPORT_PART_RECORDS") or 50_000)
-PART_BYTES = int(os.environ.get("GRAD_IMPORT_PART_BYTES") or 64 * 1024 * 1024)
+PART_RECORDS = int(os.environ.get("GRAD_IMPORT_PART_RECORDS") or 1_000_000)
+PART_BYTES = int(os.environ.get("GRAD_IMPORT_PART_BYTES") or 128 * 1024 * 1024)
 MAX_REASONS = 100
 SCHEMA = Path(__file__).resolve().parent / "record.schema.json"
 
@@ -52,14 +56,22 @@ def record_error(record: Any) -> str | None:
 class Part:
     seq: int
     path: Path
-    sha256: str  # of the uncompressed JSONL: readers verify it
-    upload_sha256: str  # of the gzip file: the upload id and its checksum
+    sha256: str  # content hash: sha256 of the records as JSONL, in arrival order
+    upload_sha256: str  # of the Parquet file: the upload id and its checksum
     size: int
-    records: int
-    count: int  # distinct records after the last reset marker (what the dataset gains)
+    records: int  # rows: records plus score updates
+    count: int  # distinct ids with content (what the dataset gains)
     resets: bool
     score_updates: int
     scores: list[str]
+    min_ts: str | None = None
+    max_ts: str | None = None
+
+
+def _iso(micros: int | None) -> str | None:
+    if micros is None:
+        return None
+    return datetime.fromtimestamp(micros / 1e6, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 @dataclass
@@ -73,76 +85,67 @@ class PartWriter:
     dropped: int = 0
     reasons: list[str] = field(default_factory=list)
     seq: int = 0
-    _file: Any = field(default=None, repr=False)
+    # Rows, not records: the payload is already JSON text (about the record's size).
+    _rows: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    _sha: Any = field(default_factory=hashlib.sha256, repr=False)
+    _bytes: int = 0
+    _resets: bool = False
 
     def write(self, records: Iterable[dict[str, Any]]) -> None:
         for record in records:
             self._add(record)
 
     def close(self) -> None:
-        """Uploads the last, partial part (nothing if it holds no records)."""
+        """Uploads the last, partial part (nothing if it holds no records and no reset)."""
         self._flush()
 
     def _add(self, record: dict[str, Any]) -> None:
+        if is_reset(record):
+            # Everything before a full resync drops out: this part restarts the dataset.
+            self._rows, self._sha, self._bytes, self._resets = [], hashlib.sha256(), 0, True
+            return
         error = record_error(record)
         if error is not None:
             self.dropped += 1
             if len(self.reasons) < MAX_REASONS:
                 self.reasons.append(f"invalid record: {error}")
             return
-        if self._file is None:
-            self._open()
         if not record.get("id"):
-            digest = hashlib.sha256(f"{self.id_prefix}:{self.seq}:{self._records}".encode()).hexdigest()
+            digest = hashlib.sha256(f"{self.id_prefix}:{self.seq}:{len(self._rows)}".encode()).hexdigest()
             record = {**record, "id": f"rec_{digest[:16]}"}
-        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-        self._file.write(line)
-        self._sha.update(line)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        self._sha.update(line.encode())
         self._bytes += len(line)
-        self._records += 1
-        if is_reset(record):
-            self._resets, self._ids = True, set()
-        elif is_score_update(record):
-            self._updates += 1
-        else:
-            self._ids.add(str(record["id"]))
-        self._scores.update(str(k) for k in (record.get("scores") or {}))
-        if self._records >= self.max_records or self._bytes >= self.max_bytes:
+        self._rows.append(segments.record_to_row(record, len(self._rows)))
+        if len(self._rows) >= self.max_records or self._bytes >= self.max_bytes:
             self._flush()
 
-    def _open(self) -> None:
-        self._path = self.workdir / f"part-{self.seq}.jsonl.gz"
-        # mtime=0: the same records always make the same bytes (and upload id).
-        self._file = gzip.GzipFile(self._path, "wb", compresslevel=6, mtime=0)
-        self._sha = hashlib.sha256()
-        self._bytes = self._records = self._updates = 0
-        self._resets = False
-        self._ids: set[str] = set()
-        self._scores: set[str] = set()
-
     def _flush(self) -> None:
-        if self._file is None:
+        if not self._rows and not self._resets:
             return
-        self._file.close()
-        self._file = None
+        path = self.workdir / f"part-{self.seq}.parquet"
+        info = segments.encode_rows(self._rows, path)
         upload_sha = hashlib.sha256()
-        with self._path.open("rb") as fh:
+        with path.open("rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 upload_sha.update(chunk)
         part = Part(
             seq=self.seq,
-            path=self._path,
+            path=path,
             sha256=self._sha.hexdigest(),
             upload_sha256=upload_sha.hexdigest(),
-            size=self._path.stat().st_size,
-            records=self._records,
-            count=len(self._ids),
+            size=path.stat().st_size,
+            records=info.rows,
+            count=info.count,
             resets=self._resets,
-            score_updates=self._updates,
-            scores=sorted(self._scores),
+            score_updates=info.updates,
+            scores=info.scores,
+            min_ts=_iso(info.min_ts),
+            max_ts=_iso(info.max_ts),
         )
+        self._rows, self._sha, self._bytes, self._resets = [], hashlib.sha256(), 0, False
         try:
             self.upload(part)
         finally:
-            self._path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         self.seq += 1

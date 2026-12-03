@@ -12,6 +12,8 @@ import type { TrainerService } from "./trainers.js";
 import type { SecretService } from "./secrets.js";
 import type { SourceService } from "./sources.js";
 import { deleteUnreferencedBlob } from "./artifacts.js";
+import { convertLegacyParts } from "./dataset-convert.js";
+import type { DatasetJobService } from "./dataset-jobs.js";
 import { ARTIFACTS_PREFIX, type UploadService } from "./uploads.js";
 import type { UsageService } from "./usage.js";
 import type { WorkspaceLifecycle } from "./workspaces.js";
@@ -53,6 +55,10 @@ interface MaintenanceReport {
   expiredTrainerResults: number;
   expiredTrainerSamples: number;
   releasedTrainerSnapshots: number;
+  /** Legacy JSONL dataset parts converted to Parquet. */
+  convertedDatasetParts: number;
+  /** Fold jobs queued for datasets with pending versions. */
+  requestedFolds: number;
 }
 
 export interface Maintenance {
@@ -73,6 +79,7 @@ export const createMaintenance = (
     uploads: UploadService;
     usage: UsageService;
     sources: SourceService;
+    datasetJobs: DatasetJobService;
     secrets: SecretService;
     workspaces: WorkspaceLifecycle;
     telemetry: TelemetrySampler;
@@ -230,6 +237,16 @@ export const createMaintenance = (
 
         return result ?? 0;
       }),
+      convertedDatasetParts: await step("convert_dataset_parts", async () => {
+        const result = await leader.tryRun(
+          "maintenance:convert_dataset_parts",
+          lockTtlMs,
+          () => convertLegacyParts(deps),
+          { holdForTtl: true },
+        );
+
+        return result ?? 0;
+      }),
       deletedWorkerTokens: await step("gc_worker_tokens", () =>
         deps.store.workerTokens.deleteExpired(now, 1000),
       ),
@@ -247,6 +264,10 @@ export const createMaintenance = (
       ),
       purgedWorkspaces: await step("purge_workspaces", () =>
         services.workspaces.purgeDue(now),
+      ),
+      // After the syncs: their new versions fold.
+      requestedFolds: await step("fold_datasets", () =>
+        services.datasetJobs.tick(now),
       ),
       // Last: the gauges then reflect this tick's expiries and syncs.
       sampledMetrics: await step("sample_metrics", async () => {

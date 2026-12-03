@@ -282,6 +282,7 @@ CompleteTrainerJobRequest = TypedDict(
         "error": "NotRequired[str]",
         "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable']]",
         "stop_reason": "NotRequired[Literal['budget', 'insufficient_balance']]",
+        "fold": "NotRequired[dict[str, Any]]",
         "import_summary": "NotRequired[dict[str, Any]]",
     },
 )
@@ -444,6 +445,7 @@ Dataset = TypedDict(
         "workspace_id": "str",
         "name": "str",
         "version": "int",
+        "ready_version": "int",
         "record_count": "int",
         "metadata": "dict[str, Any]",
         "created_at": "str",
@@ -460,6 +462,18 @@ DatasetFilter = TypedDict(
         "created_after": "NotRequired[str]",
         "created_before": "NotRequired[str]",
         "ids": "NotRequired[list[str]]",
+    },
+)
+
+DatasetReadPlan = TypedDict(
+    "DatasetReadPlan",
+    {
+        "format": "Literal['grad.dataset/2']",
+        "version": "int",
+        "record_count": "int",
+        "bucket_bits": "int",
+        "base": "list[dict[str, Any]]",
+        "deltas": "list[dict[str, Any]]",
     },
 )
 
@@ -964,7 +978,7 @@ IntegrationUsage = TypedDict(
 
 InterruptionReason: TypeAlias = "Literal['lease_lost', 'compute_reclaimed', 'worker_error', 'oom']"
 
-JobKind: TypeAlias = "Literal['train', 'import', 'eval', 'trainer']"
+JobKind: TypeAlias = "Literal['train', 'import', 'eval', 'trainer', 'dataset']"
 
 KlAnchorLoss = TypedDict(
     "KlAnchorLoss",
@@ -1458,6 +1472,8 @@ RegisterImportPartRequest = TypedDict(
         "records": "int",
         "score_updates": "NotRequired[int]",
         "detected_scores": "NotRequired[list[str]]",
+        "min_ts": "NotRequired[str | None]",
+        "max_ts": "NotRequired[str | None]",
     },
 )
 
@@ -2229,6 +2245,7 @@ TrainerJob = TypedDict(
         "run": "dict[str, Any] | None",
         "import": "dict[str, Any] | None",
         "artifact_import": "NotRequired[dict[str, Any] | None]",
+        "dataset_job": "NotRequired[dict[str, Any] | None]",
         "price_per_million_tokens": "float | None",
         "max_cost_usd": "float | None",
         "dataset": "dict[str, Any] | None",
@@ -2932,7 +2949,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
-    "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
+    "CompleteTrainerJobRequest": frozenset({"attempt", "error", "error_code", "eval_report", "fold", "format", "import_summary", "manifest", "reason", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
@@ -2947,8 +2964,9 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
-    "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "record_count", "updated_at", "version", "workspace_id"}),
+    "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "ready_version", "record_count", "updated_at", "version", "workspace_id"}),
     "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "scores"}),
+    "DatasetReadPlan": frozenset({"base", "bucket_bits", "deltas", "format", "record_count", "version"}),
     "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
     "DecisionHeadReport": frozenset({"accuracy", "brier", "confusion_matrix", "ece", "examples", "macro_f1", "mae", "per_option", "temperature", "type"}),
@@ -3016,7 +3034,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PushDatasetRequest": frozenset({"format", "metadata", "records", "upload_id"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
     "RecipeSpec": frozenset({"adapter", "advantage", "batch_size", "beta", "checkpoint_ttl_days", "clip_high", "clip_low", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "group_size", "kind", "kl_coef", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "max_steps", "max_tokens", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "reduction", "rollout", "rubric", "schedule", "select", "skip_zero_var", "slot_token", "system_prompt", "teacher", "temp", "temperature", "thinking", "train_on", "validator", "validator_pattern", "warmup"}),
-    "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
+    "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "max_ts", "min_ts", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
     "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "thinking", "train_on"}),
@@ -3075,7 +3093,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "TrainerExportRequest": frozenset({"name", "seq"}),
     "TrainerHeartbeatRequest": frozenset({"attempt", "lease_seconds", "stats", "worker_id"}),
     "TrainerHeartbeatResponse": frozenset({"lease_expires_at", "should_stop", "status", "stop_reason"}),
-    "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
+    "TrainerJob": frozenset({"artifact_import", "attempt", "base", "dataset", "dataset_job", "eval", "id", "import", "kind", "lease_expires_at", "lease_seconds", "loggers", "max_cost_usd", "price_per_million_tokens", "resume", "run", "traceparent", "trainer"}),
     "TrainerListEvalOutputsRequest": frozenset({"attempt", "cursor", "limit", "worker_id"}),
     "TrainerListEvalOutputsResponse": frozenset({"data", "next_cursor"}),
     "TrainerLossMetrics": frozenset({"chosen_reward_mean", "clip_fraction", "entropy", "kl_ref", "kl_sample_train", "kl_sample_train_v2", "margin_mean", "or_loss_mean", "preference_accuracy", "ratio_max", "ratio_mean", "ref_diff_max", "rejected_reward_mean", "sample_train_max_diff", "sft_loss_mean", "token_accuracy", "tokens", "trained_tokens", "truncated"}),
@@ -3138,7 +3156,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "IntegrationProvider": ("langfuse", "langsmith", "braintrust", "posthog", "huggingface", "wandb", "mlflow",),
     "IntegrationStatus": ("pending", "active", "failing",),
     "InterruptionReason": ("lease_lost", "compute_reclaimed", "worker_error", "oom",),
-    "JobKind": ("train", "import", "eval", "trainer",),
+    "JobKind": ("train", "import", "eval", "trainer", "dataset",),
     "MediaKind": ("image", "audio",),
     "MediaMime": ("image/png", "image/jpeg", "image/webp", "audio/wav",),
     "Modality": ("text", "image", "audio",),

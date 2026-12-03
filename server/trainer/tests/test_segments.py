@@ -175,11 +175,15 @@ class MergeTest(unittest.TestCase):
         base = self._compact(head, 1)
         self.assertTrue(all(len(files) > 1 for files in base))  # split by max_rows
         tail = dataset_sql.Plan(bits=1, base=base, deltas=plan.deltas[4:])
-        self.assertEqual(_as_records(self._merged(tail)), expected)
-        # Compacting again (growing to 2 bits) composes: the merge is associative.
+        # Read before the next major fold: a record re-sent in the delta is read as the delta has it.
+        rows_in = [segments.record_to_row(r, i) for i, r in enumerate(records)]
+        provisional = _as_records(segments.provisional_rows(rows_in[:800], rows_in[800:]))
+        self.assertEqual(_as_records(self._merged(tail)), provisional)
+        self.assertNotEqual(provisional, expected, "the fixture re-sends records whose base scores differ")
+        # Compacting again (growing to 2 bits) restores the exact merge: it is associative.
         rebase = dataset_sql.Plan(bits=2, base=self._compact(tail, 2), deltas=[])
         self.assertEqual(_as_records(self._merged(rebase)), expected)
-        self.assertEqual(dataset_sql.count(self.con, tail), len(expected))
+        self.assertEqual(dataset_sql.count(self.con, tail), len(provisional))
 
     def test_filters_apply_after_the_merge(self) -> None:
         records = [
@@ -229,3 +233,58 @@ class MergeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergedDatasetTest(unittest.TestCase):
+    def test_a_plan_merges_into_a_local_file_read_a_row_group_at_a_time(self) -> None:
+        from grad_trainer import records as records_module
+
+        rng = random.Random(5)
+        recs = _random_records(rng, 3000, 900)
+        for r in recs:
+            if rng.random() < 0.3 and r.get("metadata", {}).get("score_update") is not True:
+                r["group_id"] = f"g{rng.randrange(9)}"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            deltas = []
+            for i in range(0, 3000, 1000):
+                path = src / f"{i}.parquet"
+                segments.encode_records(recs[i : i + 1000], path)
+                deltas.append({"url": str(path), "bytes": path.stat().st_size, "rows": 1000})
+            plan = {"bucket_bits": 0, "base": [], "deltas": deltas}
+            fetched: list[str] = []
+
+            def download(url: str, dest: Path) -> None:
+                fetched.append(url)
+                dest.write_bytes(Path(url).read_bytes())
+
+            old = records_module._ROW_GROUP
+            records_module._ROW_GROUP = 100
+            try:
+                ds = records_module.MergedDataset.from_plan(plan, Path(tmp) / "job", download)
+            finally:
+                records_module._ROW_GROUP = old
+            expected = records_module.merge_records(recs)
+            self.assertEqual(len(fetched), 3)
+            self.assertEqual(len(ds), len(expected))
+            self.assertEqual(list(ds), expected)
+            self.assertEqual(ds[-1], expected[-1])
+            self.assertEqual(ds[3:5], expected[3:5])
+            with self.assertRaises(IndexError):
+                ds[len(ds)]
+            self.assertEqual(
+                ds.heads[:50],
+                [{k: r[k] for k in ("id", "session_id", "group_id") if k in r} for r in expected[:50]],
+            )
+            picked = ds.select([7, 2, 300])
+            self.assertEqual(list(picked), [expected[7], expected[2], expected[300]])
+            self.assertEqual(len(picked), 3)
+            self.assertFalse((Path(tmp) / "job" / "segments").exists())
+
+    def test_an_empty_plan_is_an_empty_dataset(self) -> None:
+        from grad_trainer.records import MergedDataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = MergedDataset.from_plan({"bucket_bits": 0, "base": [], "deltas": []}, Path(tmp), lambda u, d: None)
+            self.assertEqual((len(ds), list(ds)), (0, []))

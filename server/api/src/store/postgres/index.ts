@@ -21,6 +21,7 @@ import { createEvalRepository } from "./evals.js";
 import { createJobRepository } from "./jobs.js";
 import { createMediaRepository } from "./media.js";
 import { createImportJobRepository, createRunRepository } from "./runs.js";
+import { createDatasetJobRepository } from "./dataset-jobs.js";
 import { createIntegrationRepository } from "./integrations.js";
 import { createSecretRepository, createSourceRepository } from "./sources.js";
 import { createTelemetryRepository } from "./telemetry.js";
@@ -112,6 +113,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
     environments: createEnvironmentRepository(db, clock),
     jobs: createJobRepository(db, clock, workers, notify),
     imports: createImportJobRepository(db, clock, workers, notify),
+    datasetJobs: createDatasetJobRepository(db, clock, workers, notify),
     runs: createRunRepository(db, clock, workers, notify),
     trainers: createTrainerRepository(db, clock, workers, notify),
     media: createMediaRepository(db, clock),
@@ -164,6 +166,7 @@ export const createPostgresStore = (options: PostgresStoreOptions): Store => {
               `SELECT k.key FROM unnest($1::text[]) AS k(key)
                WHERE NOT EXISTS (SELECT 1 FROM grad_artifacts a WHERE a.storage_key = k.key AND a.expired_at IS NULL)
                  AND NOT EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.key = k.key)
+                 AND NOT EXISTS (SELECT 1 FROM grad_dataset_fold_files f WHERE f.key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.request_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_trainer_ops o WHERE o.result_key = k.key)
                  AND NOT EXISTS (SELECT 1 FROM grad_eval_outputs eo WHERE eo.trajectory_key = k.key)

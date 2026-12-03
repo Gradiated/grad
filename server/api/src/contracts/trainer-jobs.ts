@@ -36,11 +36,17 @@ import {
 
 export const TRAINER_PROTOCOL_VERSION = "grad.trainer-protocol/1";
 
-export const JOB_KINDS = ["train", "import", "eval", "trainer"] as const;
+export const JOB_KINDS = [
+  "train",
+  "import",
+  "eval",
+  "trainer",
+  "dataset",
+] as const;
 
 export const JobKindSchema = z.enum(JOB_KINDS).openapi("JobKind", {
   description:
-    "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a key that may claim train jobs may claim them).",
+    "train (GPU trainer workers), import (imports and source syncs, on CPU trainer workers), eval (evals and dataset.score(), on `grad-server worker --kinds eval`), trainer (interactive trainers, on GPU trainer workers: a key that may claim train jobs may claim them), dataset (folds, filters and exports over a dataset's Parquet segments, on CPU trainer workers: a key that may claim import jobs may claim them).",
 });
 export type JobKind = z.infer<typeof JobKindSchema>;
 
@@ -76,6 +82,52 @@ export const ClaimJobRequestSchema = z
     }),
   })
   .openapi("ClaimJobRequest");
+
+const FoldInputSchema = z.object({
+  url: z.string().min(1),
+  bytes: z.number().int().min(0),
+  rows: z.number().int().min(0),
+  /** Visible merged records (base and delta files). */
+  records: z.number().int().min(0).optional(),
+});
+
+export const DatasetJobSpecSchema = z
+  .object({
+    id: z.string().min(1),
+    workspace_id: z.string().min(1),
+    dataset_id: z.string().min(1),
+    op: z.enum(["fold"]),
+    /** The version the fold makes readable. */
+    version: z.number().int().min(1),
+    mode: z.enum(["minor", "major"]).openapi({
+      description:
+        "minor: fold `parts` into the delta; major: fold the delta and `parts` into a new base at `bucket_bits` (rewriting only the buckets they touch).",
+    }),
+    input_bucket_bits: z.number().int().min(0).max(12),
+    bucket_bits: z.number().int().min(0).max(12),
+    base: z
+      .array(FoldInputSchema.extend({ bucket: z.number().int().min(0) }))
+      .openapi({
+        description:
+          "The base's files: a major fold's input. A minor fold never reads the base (empty).",
+      }),
+    base_rows: z.number().int().min(0).openapi({
+      description:
+        "The base's stored rows (visible records plus records hidden by their score filter and pending ids): a minor fold's count bound.",
+    }),
+    base_records: z.number().int().min(0).openapi({
+      description:
+        "The base's visible records. A minor fold's count is this plus the new delta's visible records: exact without a base, otherwise approximate (a delta record that replaces a base record counts twice) until the next major fold.",
+    }),
+    delta: z.array(FoldInputSchema.extend({ bucket: z.number().int().min(0) })),
+    parts: z.array(FoldInputSchema).openapi({
+      description: "Ingest segments after the delta, in ingestion order.",
+    }),
+    max_file_rows: z.number().int().min(1),
+  })
+  .openapi("DatasetJobSpec");
+
+export type DatasetJobSpec = z.infer<typeof DatasetJobSpecSchema>;
 
 export const TrainerJobSchema = z
   .object({
@@ -122,6 +174,10 @@ export const TrainerJobSchema = z
         description:
           "Import jobs that write an artifact (`grad artifacts upload` / `import`): validate the files, bundle them as grad.artifact/1 and complete with the bundle's upload_id and manifest. `import` is null then.",
       }),
+    dataset_job: DatasetJobSpecSchema.nullable().optional().openapi({
+      description:
+        "Dataset jobs: the operation and its input segments (docs/DATASET_STORAGE.md).",
+    }),
     price_per_million_tokens: z.number().positive().nullable(),
     max_cost_usd: z.number().min(0).nullable().openapi({
       description:
@@ -315,7 +371,7 @@ export const WorkerUploadRequestSchema = z
     ...AttemptRefShape,
     kind: z.enum(["checkpoint", "artifact", "records"]).openapi({
       description:
-        "checkpoint or artifact (train jobs), records (import jobs: a gzip JSONL dataset part, registered with /parts).",
+        "checkpoint or artifact (train jobs), records (import jobs: a Parquet dataset part, registered with /parts).",
     }),
     sha256: Sha256HexSchema,
     size_bytes: z.number().int().min(1).max(MAX_UPLOAD_BYTES),
@@ -333,6 +389,44 @@ export const RegisterCheckpointRequestSchema = z
   })
   .openapi("RegisterTrainerCheckpointRequest");
 
+const SegmentLinkShape = {
+  url: z.string().min(1).openapi({
+    description:
+      "Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).",
+  }),
+  bytes: z.number().int().min(0),
+  rows: z.number().int().min(0),
+};
+
+export const DatasetReadPlanSchema = z
+  .object({
+    format: z.literal("grad.dataset/2"),
+    version: z.number().int().min(0),
+    record_count: z.number().int().min(0),
+    bucket_bits: z.number().int().min(0).max(12).openapi({
+      description:
+        "The base's buckets are 2^bucket_bits ranges of the id hash (its top bits).",
+    }),
+    base: z.array(
+      z.object({
+        bucket: z.number().int().min(0),
+        ...SegmentLinkShape,
+      }),
+    ),
+    deltas: z
+      .array(z.object({ bucket: z.number().int().min(0), ...SegmentLinkShape }))
+      .openapi({
+        description:
+          "At most one delta file per bucket (merged, one row per id): a delta record replaces the base record with its id, a delta score update overlays its scores (docs/DATASET_STORAGE.md).",
+      }),
+  })
+  .openapi("DatasetReadPlan", {
+    description:
+      "A dataset version as Parquet segments for a worker to read and merge (docs/DATASET_STORAGE.md).",
+  });
+
+export type DatasetReadPlan = z.infer<typeof DatasetReadPlanSchema>;
+
 export const RegisterImportPartRequestSchema = z
   .object({
     ...AttemptRefShape,
@@ -342,25 +436,31 @@ export const RegisterImportPartRequestSchema = z
     }),
     upload_id: Sha256HexSchema.openapi({
       description:
-        "The uploaded gzip part (its sha256, from a `records` upload ticket).",
+        "The uploaded Parquet segment (`grad.dataset/2`; its sha256, from a `records` upload ticket).",
     }),
     sha256: Sha256HexSchema.openapi({
       description:
-        "sha256 of the part's uncompressed JSONL; every read verifies it.",
+        "The part's content hash: sha256 of its records as JSON Lines, in arrival order.",
     }),
     count: z.number().int().min(0).openapi({
       description:
-        "Distinct records the part adds after its last reset marker (score updates and reset markers add none).",
+        "Distinct record ids with content the part adds (score updates add none).",
     }),
     resets: z.boolean().default(false).openapi({
       description:
-        "The part holds a reset marker (a full source sync): the count restarts.",
+        "The part starts a full source sync: readers drop every earlier part, and the count restarts.",
     }),
-    records: z.number().int().min(1).openapi({
-      description: "Lines in the part (records, score updates and markers).",
+    records: z.number().int().min(0).openapi({
+      description: "Rows in the segment (records plus score updates).",
     }),
     score_updates: z.number().int().min(0).default(0),
     detected_scores: z.array(z.string().max(160)).max(1000).default([]),
+    min_ts: IsoTimestampSchema.nullable().default(null).openapi({
+      description: "Earliest record timestamp in the part, if any.",
+    }),
+    max_ts: IsoTimestampSchema.nullable().default(null).openapi({
+      description: "Latest record timestamp in the part, if any.",
+    }),
   })
   .openapi("RegisterImportPartRequest", {
     description:
@@ -563,6 +663,35 @@ export const CompleteJobRequestSchema = z
       description:
         "With status stopped_budget: why the run stopped. budget = the run's max_cost_usd (the worker's own check or the heartbeat's stop_reason); insufficient_balance = the heartbeat said the workspace ran out of balance (the run becomes stopped_balance).",
     }),
+    fold: z
+      .object({
+        kind: z.enum(["base", "delta"]),
+        bucket_bits: z.number().int().min(0).max(12),
+        files: z
+          .array(
+            z.object({
+              upload_id: Sha256HexSchema,
+              bucket: z.number().int().min(0),
+              ordinal: z.number().int().min(0),
+              rows: z.number().int().min(0),
+              records: z.number().int().min(0),
+              min_ts: IsoTimestampSchema.nullable().default(null),
+              max_ts: IsoTimestampSchema.nullable().default(null),
+            }),
+          )
+          .max(100_000),
+        /** A base fold: buckets it rewrote (the rest keep their files). */
+        rewritten: z.array(z.number().int().min(0)).default([]),
+        /** The delta's rows (a minor fold). */
+        rows: z.number().int().min(0).default(0),
+        /** Visible merged records of the version (exact for a base fold or a dataset without a base). */
+        records: z.number().int().min(0),
+      })
+      .optional()
+      .openapi({
+        description:
+          "Fold jobs: the files written (each uploaded with a `records` ticket) and the version's merged count.",
+      }),
     import_summary: z
       .object({
         dropped_count: z.number().int().min(0).default(0),

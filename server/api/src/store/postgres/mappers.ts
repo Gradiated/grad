@@ -23,7 +23,7 @@ import type {
 import type { Row } from "./db.js";
 
 /** One place for pg → domain coercion (BIGINT strings, Dates, jsonb). */
-const s = (v: unknown): string => String(v);
+export const s = (v: unknown): string => String(v);
 export const sn = (v: unknown): string | null =>
   v === null || v === undefined ? null : String(v);
 export const n = (v: unknown): number => Number(v ?? 0);
@@ -33,7 +33,7 @@ export const iso = (v: unknown): string =>
   v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString();
 export const isoN = (v: unknown): string | null =>
   v === null || v === undefined ? null : iso(v);
-const j = <T>(v: unknown, fallback: T): T =>
+export const j = <T>(v: unknown, fallback: T): T =>
   v === null || v === undefined ? fallback : (v as T);
 
 export const toApiKey = (r: Row): ApiKey => ({
@@ -51,6 +51,7 @@ export const toDataset = (r: Row): Dataset => ({
   workspace_id: s(r.workspace_id),
   name: s(r.name),
   version: n(r.version),
+  ready_version: n(r.ready_version),
   record_count: n(r.record_count),
   metadata: j(r.metadata, {}),
   created_at: iso(r.created_at),
@@ -63,6 +64,12 @@ export const toPart = (r: Row): DatasetPart => ({
   resets: r.resets === true,
   sha256: s(r.sha256),
   bytes: n(r.bytes),
+  format: r.format === "jsonl" ? "jsonl" : "parquet",
+  rows: n(r.rows ?? 0),
+  updates: n(r.updates ?? 0),
+  min_ts: r.min_ts ? iso(r.min_ts) : null,
+  max_ts: r.max_ts ? iso(r.max_ts) : null,
+  score_names: Array.isArray(r.score_names) ? (r.score_names as string[]) : [],
 });
 
 export const toJob = <S extends string>(r: Row): JobFields<S> => ({

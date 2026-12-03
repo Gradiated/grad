@@ -12,6 +12,7 @@ const JOB_ID_PREFIX: Readonly<Record<JobKind, string>> = {
   import: "imp",
   eval: "eval",
   trainer: "trn",
+  dataset: "dsj",
 };
 
 export const newJobId = (kind: JobKind): string => newId(JOB_ID_PREFIX[kind]);

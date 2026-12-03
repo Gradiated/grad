@@ -69,7 +69,9 @@ import type {
   RunRecord,
 } from "../../store/types.js";
 
-import { streamVersionGzip, writeRecordsPart } from "../dataset-records.js";
+import type { DatasetReadPlan } from "../../contracts.js";
+import { writeRecordsPart } from "../dataset-records.js";
+import { workerPlan } from "../dataset-plan.js";
 import { datasetPartKey, type DatasetService } from "../datasets.js";
 import {
   assertCompletion,
@@ -228,12 +230,12 @@ export interface EvalService {
     id: string,
     body: z.infer<typeof CompleteJobRequestSchema>,
   ): Promise<EvalRun>;
-  /** Eval worker: the eval's pinned dataset version as gzip JSONL. */
-  datasetStream(
+  /** Eval worker: the eval's pinned dataset version as a read plan. */
+  datasetPlan(
     principal: AuthPrincipal,
     id: string,
     attempt: number,
-  ): Promise<ReadableStream<Uint8Array>>;
+  ): Promise<DatasetReadPlan>;
   /** The eval kind's hooks in the job queue. */
   handler: JobKindHandler;
   /**
@@ -517,7 +519,25 @@ export const createEvalService = (
         if (!done) throw new LostRace();
         await onFinished(done);
 
-        return done;
+        return { done, scoredVersion };
+      })
+      .then(async (result) => {
+        // The scores become readable once their version folds.
+        if (
+          record.dataset_id &&
+          result.scoredVersion !== null &&
+          result.scoredVersion !== record.dataset_version
+        ) {
+          await datasets
+            .afterCommit({
+              id: record.dataset_id,
+              workspace_id: record.workspace_id,
+              version: result.scoredVersion,
+            })
+            .catch(() => undefined);
+        }
+
+        return result.done;
       })
       .catch((error: unknown) => {
         if (error instanceof LostRace) return null;
@@ -1668,7 +1688,7 @@ export const createEvalService = (
 
     complete,
 
-    datasetStream: async (principal, id, attempt) => {
+    datasetPlan: async (principal, id, attempt) => {
       const row = await loadForReader(store, principal, id, attempt);
       if (row.kind !== "eval") throw notFound("trainer_job", id);
       const record = await load(row.workspace_id, id);
@@ -1681,7 +1701,7 @@ export const createEvalService = (
         record.dataset_version,
       );
 
-      return streamVersionGzip(deps.storage, resolved.version);
+      return workerPlan(deps.storage, resolved.version);
     },
 
     settleAwaitingScores: async (now) => {

@@ -34,10 +34,17 @@ export const largeBodyGate = (
 
     if (free > 0) free -= 1;
     else await new Promise<void>((resolve) => waiting.push(resolve));
+    let held = true;
+    const releaseOnce = () => {
+      if (!held) return;
+      held = false;
+      release();
+    };
+    c.set("releaseBody" as never, releaseOnce as never);
     try {
       await next();
     } finally {
-      release();
+      releaseOnce();
     }
   };
 };
