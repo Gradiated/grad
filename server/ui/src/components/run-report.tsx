@@ -28,6 +28,7 @@ import {
   routerPython,
   routerReportOf,
   routerTypeScript,
+  SHOW_SDK_SNIPPETS,
   type Curves,
   type ModelShape,
 } from "../lib/run-report.js";
@@ -838,10 +839,10 @@ const DeployCard = ({ run, shape }: { run: Run; shape: ModelShape }) => {
   const [lang, setLang] = useState<"python" | "typescript">("python");
   const name = deployName(run);
   const d = decisionReportOf(run.evalReport);
-  const code = shape === "router" ? (lang === "python" ? routerPython(name, routerCandidates(run)) : routerTypeScript(name, routerCandidates(run))) : d ? (lang === "python" ? decisionPython(name, d.questions) : decisionTypeScript(name, d.questions)) : null;
+  const code = !SHOW_SDK_SNIPPETS ? null : shape === "router" ? (lang === "python" ? routerPython(name, routerCandidates(run)) : routerTypeScript(name, routerCandidates(run))) : d ? (lang === "python" ? decisionPython(name, d.questions) : decisionTypeScript(name, d.questions)) : null;
   const ready = run.status === "completed" && !!run.artifactId;
   return (
-    <Card title="Deploy and use" actions={<Segmented label="Language" value={lang} onChange={setLang} options={[{ value: "python", label: "Python" }, { value: "typescript", label: "TypeScript" }]} />}>
+    <Card title="Deploy" actions={SHOW_SDK_SNIPPETS ? <Segmented label="Language" value={lang} onChange={setLang} options={[{ value: "python", label: "Python" }, { value: "typescript", label: "TypeScript" }]} /> : undefined}>
       <div className="stack">
         {ready ? (
           <>
@@ -851,15 +852,13 @@ const DeployCard = ({ run, shape }: { run: Run; shape: ModelShape }) => {
         ) : (
           <p className="small muted">{isTerminalRun(run) ? "This run has no artifact to deploy." : "Deploy becomes available when the run completes."}</p>
         )}
-        {code ? (
+        {code && (
           <div className="code-wrap">
             <pre className="code" tabIndex={0}>
               {code}
             </pre>
             <CopyButton text={code} label="Copy code" />
           </div>
-        ) : (
-          <p className="small muted">The typed snippet appears with the trained questions.</p>
         )}
       </div>
     </Card>

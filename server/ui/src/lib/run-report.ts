@@ -131,6 +131,13 @@ export const QUESTION_TYPE_LABEL: Record<DecisionQuestionReport["type"], string>
 
 // ------------------------------------------------------------ SDK snippets
 
+/**
+ * The typed `router()` / `decision()` snippets call the deployed-model handles
+ * (`client.router(..., candidates=)`, `client.decision(..., schema=)`), which aren't in a
+ * release yet: the run page shows only `grad deploy` until they are.
+ */
+export const SHOW_SDK_SNIPPETS = false;
+
 const pyString = (s: string): string => JSON.stringify(s);
 const PY_KEYWORDS = new Set(
   "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "),
