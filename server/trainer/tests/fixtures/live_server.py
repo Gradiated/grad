@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.request
@@ -51,7 +52,8 @@ class LiveServer:
             self.proc = subprocess.Popen(
                 [str(TSX_BIN), str(STACK), "--auth", "none", "--worker", "none", *extra_args],
                 cwd=str(API_DIR),
-                env=dict(os.environ),
+                # The stack's fold worker runs on this interpreter (it has duckdb and pyarrow).
+                env={"GRAD_TRAINER_PYTHON": sys.executable, **os.environ},
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=log,
