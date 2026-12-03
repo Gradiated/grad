@@ -288,7 +288,9 @@ class ArtifactImportTests(TorchCase):
         }
         (router / "router_config.json").write_text(json.dumps(config))
         save_file({"weight": torch.zeros(2, width), "bias": torch.zeros(2)}, str(router / "router_head.safetensors"))
-        self.assertEqual(self.run_dir(router, "router_bundle").manifest["adapter"], {"kind": "frozen_head"})
+        manifest = self.run_dir(router, "router_bundle").manifest
+        self.assertEqual(manifest["adapter"], {"kind": "frozen_head"})
+        self.assertEqual((manifest["candidates"], manifest["fallback_model"]), (["a", "b"], "b"))
         save_file({"weight": torch.zeros(2, width + 1), "bias": torch.zeros(2)}, str(router / "router_head.safetensors"))
         with self.assertRaises(InvalidArtifact) as ctx:
             self.run_dir(router, "router_bundle")

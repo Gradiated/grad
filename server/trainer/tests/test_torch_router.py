@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 
 from helpers import QWEN_ID, TorchCase, run_recipe
 
@@ -288,6 +289,31 @@ class RoutingMathTests(TorchCase):
         empty_stats = compute_truncation_stats([], max_seq_len=35)
         self.assertIsNone(empty_stats["token_length_p50"])
         self.assertIsNone(empty_stats["token_length_max"])
+
+
+    def test_route_functions_match_the_shared_policy_fixtures(self) -> None:
+        """spec/fixtures/router_policy.json: the recipe's routing agrees with grad.RouterPolicy and Cloud."""
+        from grad_trainer.recipes.router import route, route_utility
+
+        fixtures = Path(__file__).resolve().parents[3] / "spec" / "fixtures" / "router_policy.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8"))["cases"]:
+            cfg = case["config"]
+            if case.get("allowed", cfg["candidates"]) != cfg["candidates"]:
+                continue  # Subsets are a serving-time restriction; the recipe always routes the full set.
+            with self.subTest(case["name"]):
+                temps = cfg.get("temperatures") or {}
+                probs = {
+                    m: 1.0 / (1.0 + math.exp(-z / temps.get(m, cfg["temperature"])))
+                    for m, z in zip(cfg["candidates"], case["logits"])
+                }
+                order, fallback = cfg["route_order"], cfg["fallback_model"]
+                if cfg["policy"] == "utility":
+                    got = route_utility(probs, order, fallback, cfg["pricing"], cfg["lambda"])
+                else:
+                    got = fallback if cfg["threshold"] is None else route(probs, order, fallback, cfg["threshold"])
+                self.assertEqual(got, case["expected"]["choice"])
+                for model, prob in case["expected"]["probabilities"].items():
+                    self.assertAlmostEqual(probs[model], prob, delta=1e-12)
 
 
 class RouterTrainingTests(TorchCase):
