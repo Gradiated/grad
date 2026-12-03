@@ -40,6 +40,8 @@ export interface RouterSelectOptions {
   timeoutMs?: number | undefined;
   /** Throw {@link RouterError} instead of falling back. */
   strict?: boolean | undefined;
+  /** The model to return on a failure for this call (default the router's, or the first of `candidates` when they leave it out). */
+  fallback?: string | undefined;
 }
 
 /**
@@ -102,6 +104,7 @@ export class Router {
     const perCall = options.candidates !== undefined ? candidateList(options.candidates) : undefined;
     const deadline = Date.now() + positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     const fromInfo = perCall === undefined && this.candidates === undefined;
+    const fallback = callFallback(options.fallback, this.fallback, perCall);
     try {
       return await withDeadline(
         (async () => {
@@ -122,8 +125,8 @@ export class Router {
       if (fromInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       const why = reason(error);
       if (options.strict) throw new RouterError(`Router ${this.name} failed: ${why}`, { cause: error });
-      this.#warn(`router ${this.name} failed (${why}); using fallback ${this.fallback}`);
-      return { model: this.fallback, confidence: null, probabilities: {}, decisionId: null, routerVersion: null, fallback: true };
+      this.#warn(`router ${this.name} failed (${why}); using fallback ${fallback}`);
+      return { model: fallback, confidence: null, probabilities: {}, decisionId: null, routerVersion: null, fallback: true };
     }
   }
 
@@ -267,6 +270,17 @@ const messageList = (messages: readonly RouterMessage[]): RouterMessage[] => {
     if (m === null || typeof m !== "object" || Array.isArray(m)) throw new Error("each message must be an object such as { role: 'user', content: '...' }.");
   }
   return [...messages];
+};
+
+/** A fallback this call allows: an explicit one, else the router's, else the first offered candidate. */
+const callFallback = (explicit: string | undefined, fallback: string, offered: readonly string[] | undefined): string => {
+  if (explicit !== undefined) {
+    const name = explicit.trim();
+    if (name === "") throw new Error("fallback must be a model name.");
+    if (offered !== undefined && !offered.includes(name)) throw new Error("fallback must be one of this call's candidates.");
+    return name;
+  }
+  return offered === undefined || offered.includes(fallback) ? fallback : offered[0]!;
 };
 
 const candidateList = (candidates: readonly string[] | undefined): string[] => {

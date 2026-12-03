@@ -87,6 +87,9 @@ pub struct SelectOptions {
     pub timeout: Option<Duration>,
     /// Return [`Error::Router`] instead of falling back.
     pub strict: bool,
+    /// The model to return on a failure for this call (default the router's, or the first of
+    /// `candidates` when they leave it out).
+    pub fallback: Option<String>,
 }
 
 /// The model to call for one prompt.
@@ -172,6 +175,11 @@ impl Router {
         {
             check_candidates(list)?;
         }
+        let fallback = call_fallback(
+            options.fallback.as_deref(),
+            &self.fallback,
+            options.candidates.as_deref(),
+        )?;
         let timeout = options.timeout.unwrap_or(self.timeout);
         let outcome = match tokio::time::timeout(
             timeout,
@@ -203,10 +211,10 @@ impl Router {
                     "router {} failed ({}); using fallback {}",
                     self.name,
                     why,
-                    self.fallback
+                    fallback
                 );
                 Ok(RouterSelection {
-                    model: self.fallback.clone(),
+                    model: fallback,
                     confidence: None,
                     probabilities: BTreeMap::new(),
                     decision_id: None,
@@ -484,6 +492,26 @@ impl Router {
         }
         Ok(info)
     }
+}
+
+/// A fallback this call allows: an explicit one, else the router's, else the first offered candidate.
+fn call_fallback(
+    explicit: Option<&str>,
+    fallback: &str,
+    offered: Option<&[String]>,
+) -> Result<String> {
+    if let Some(name) = explicit.map(str::trim) {
+        if name.is_empty() || offered.is_some_and(|list| !list.iter().any(|m| m == name)) {
+            return Err(Error::InvalidInput(
+                "fallback must be one of this call's candidates".into(),
+            ));
+        }
+        return Ok(name.to_string());
+    }
+    Ok(match offered {
+        Some(list) if !list.iter().any(|m| m == fallback) => list[0].clone(),
+        _ => fallback.to_string(),
+    })
 }
 
 async fn wait(mut load: InfoLoad) -> Result<RouterInfo> {

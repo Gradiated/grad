@@ -147,6 +147,7 @@ class Router:
         candidates: Sequence[str] | None = None,
         timeout: float | None = None,
         strict: bool = False,
+        fallback: str | None = None,
     ) -> RouterSelection:
         """The model to call for ``messages`` (the chat messages exactly as you will send them).
 
@@ -157,10 +158,13 @@ class Router:
         Passing ``candidates`` to the handle makes every call a single round trip. ``timeout``
         (seconds, default the router's) is a hard deadline for the whole call. On any failure it
         returns the router's ``fallback`` with ``fallback=True`` and logs a warning;
-        ``strict=True`` raises :class:`RouterError` instead.
+        ``strict=True`` raises :class:`RouterError` instead. The fallback is always one this call
+        allows: ``fallback`` if given, else the router's, else (when ``candidates`` leaves the
+        router's out, as in a provider outage) the first of ``candidates``.
         """
         state = _messages(messages)
         offered = _candidate_list(candidates) if candidates is not None else None
+        fallback = _call_fallback(fallback, self.fallback, offered)
         deadline = time.monotonic() + _positive(timeout if timeout is not None else self.timeout, "timeout")
         from_info = offered is None and not self.candidates
         try:
@@ -179,8 +183,8 @@ class Router:
             reason = _reason(exc)
             if strict:
                 raise RouterError(f"Router {self.name} failed: {reason}") from exc
-            log.warning("router %s failed (%s); using fallback %s", self.name, reason, self.fallback)
-            return RouterSelection(model=self.fallback, fallback=True)
+            log.warning("router %s failed (%s); using fallback %s", self.name, reason, fallback)
+            return RouterSelection(model=fallback, fallback=True)
 
     def info(self, *, refresh: bool = False, timeout: float | None = None) -> RouterInfo:
         """The production version's candidates and trained fallback (cached for 5 minutes, and dropped
@@ -312,6 +316,16 @@ class Router:
         return transport.http.request(
             method, transport.url(path), headers=headers, content=payload, timeout=httpx.Timeout(remaining)
         )
+
+
+def _call_fallback(explicit: str | None, default: str, offered: Sequence[str] | None) -> str:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise ValueError("fallback must be a model name.")
+        if offered is not None and explicit.strip() not in offered:
+            raise ValueError("fallback must be one of this call's candidates.")
+        return explicit.strip()
+    return default if offered is None or default in offered else offered[0]
 
 
 def _messages(messages: Any) -> list[dict[str, Any]]:

@@ -331,3 +331,26 @@ func TestRouterPinsTheVersionAndSkipsMetadataWithCandidates(t *testing.T) {
 		t.Fatalf("requests %+v", reqs)
 	}
 }
+
+func TestRouterFallsBackToAModelTheCallAllows(t *testing.T) {
+	f := newFake(t, map[string]route{"POST /v1/systemone": jsonValue(503, map[string]any{"error": map[string]any{"message": "down"}})})
+	c, _ := f.client()
+	logger, _ := logs()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: []string{"openai/gpt-5-mini", "openai/gpt-5.5", "anthropic/claude"}, Logger: logger})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		opts *grad.SelectOptions
+		want string
+	}{
+		{&grad.SelectOptions{Candidates: []string{"anthropic/claude"}}, "anthropic/claude"},
+		{&grad.SelectOptions{Candidates: []string{"openai/gpt-5.5", "anthropic/claude"}}, "openai/gpt-5.5"},
+		{&grad.SelectOptions{Fallback: "anthropic/claude"}, "anthropic/claude"},
+	} {
+		if pick, err := router.Select(ctx, routerMessages, tc.opts); err != nil || pick.Model != tc.want {
+			t.Fatalf("%+v: %+v %v", tc.opts, pick, err)
+		}
+	}
+	if _, err := router.Select(ctx, routerMessages, &grad.SelectOptions{Candidates: []string{"anthropic/claude"}, Fallback: "openai/gpt-5.5"}); err == nil {
+		t.Fatal("a fallback outside the call's candidates was accepted")
+	}
+}

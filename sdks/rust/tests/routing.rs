@@ -464,3 +464,42 @@ async fn pins_the_version_and_skips_metadata_with_candidates() {
         json!("acme/support-router")
     );
 }
+
+#[tokio::test]
+async fn a_failure_falls_back_to_a_model_the_call_allows() {
+    let srv = MockServer::start(|_| Reply::json(503, json!({"error": {"message": "down"}})));
+    let router = client(&srv).router(
+        "acme/support-router",
+        RouterOptions::new("openai/gpt-5.5").candidates([
+            "openai/gpt-5-mini",
+            "openai/gpt-5.5",
+            "anthropic/claude",
+        ]),
+    );
+    let call = |candidates: Option<Vec<&str>>, fallback: Option<&str>| SelectOptions {
+        candidates: candidates.map(|c| c.into_iter().map(String::from).collect()),
+        fallback: fallback.map(String::from),
+        ..Default::default()
+    };
+    let pick = |o| async { router.select(&messages(), o).await.map(|p| p.model) };
+    assert_eq!(
+        pick(call(Some(vec!["anthropic/claude"]), None))
+            .await
+            .unwrap(),
+        "anthropic/claude"
+    );
+    assert_eq!(
+        pick(call(Some(vec!["openai/gpt-5.5", "anthropic/claude"]), None))
+            .await
+            .unwrap(),
+        "openai/gpt-5.5"
+    );
+    assert_eq!(
+        pick(call(None, Some("anthropic/claude"))).await.unwrap(),
+        "anthropic/claude"
+    );
+    assert!(matches!(
+        pick(call(Some(vec!["anthropic/claude"]), Some("openai/gpt-5.5"))).await,
+        Err(Error::InvalidInput(_))
+    ));
+}

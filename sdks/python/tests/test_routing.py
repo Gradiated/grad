@@ -233,6 +233,20 @@ class FailOpenTests(unittest.TestCase):
             router.select(MESSAGES, timeout=0)
 
 
+class CallFallbackTests(unittest.TestCase):
+    def test_a_failure_falls_back_to_a_model_the_call_allows(self) -> None:
+        grad, _ = client(lambda r: httpx.Response(503, json={"error": {"message": "down"}}))
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5", "anthropic/claude"])
+        with self.assertLogs("grad.router", "WARNING"):
+            # OpenAI is down: the call excludes the router's fallback, so it falls back inside its own candidates.
+            self.assertEqual(router.select(MESSAGES, candidates=["anthropic/claude"]).model, "anthropic/claude")
+            self.assertEqual(router.select(MESSAGES, candidates=["openai/gpt-5-mini", "anthropic/claude"], fallback="anthropic/claude").model, "anthropic/claude")
+            self.assertEqual(router.select(MESSAGES, candidates=["openai/gpt-5.5", "anthropic/claude"]).model, "openai/gpt-5.5")
+            self.assertEqual(router.select(MESSAGES, fallback="anthropic/claude").model, "anthropic/claude")
+        with self.assertRaises(ValueError):
+            router.select(MESSAGES, candidates=["anthropic/claude"], fallback="openai/gpt-5.5")
+
+
 class DeadlineTests(unittest.TestCase):
     """Metadata loads under its own budget; select's timeout is a hard deadline."""
 

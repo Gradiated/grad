@@ -60,6 +60,9 @@ type SelectOptions struct {
 	Timeout time.Duration
 	// Strict returns a *RouterError instead of falling back.
 	Strict bool
+	// Fallback is the model to return on a failure for this call (default the router's, or the
+	// first of Candidates when they leave it out).
+	Fallback string
 }
 
 // RouterSelection is the model to call for one prompt. Probabilities are each offered candidate's
@@ -154,6 +157,10 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	fallback, err := callFallback(opts.Fallback, r.Fallback, opts.Candidates)
+	if err != nil {
+		return nil, err
+	}
 	sel, err := r.selectOnce(ctx, messages, opts.Candidates)
 	if err == nil {
 		return sel, nil
@@ -168,8 +175,8 @@ func (r *Router) Select(ctx context.Context, messages []map[string]any, opts *Se
 	if opts.Strict {
 		return nil, &RouterError{Message: fmt.Sprintf("grad: router %s failed: %s", r.Name, reason), Cause: err}
 	}
-	r.logger.Warn("grad: router failed; using fallback", "router", r.Name, "reason", reason, "fallback", r.Fallback)
-	return &RouterSelection{Model: r.Fallback, Probabilities: map[string]float64{}, Fallback: true}, nil
+	r.logger.Warn("grad: router failed; using fallback", "router", r.Name, "reason", reason, "fallback", fallback)
+	return &RouterSelection{Model: fallback, Probabilities: map[string]float64{}, Fallback: true}, nil
 }
 
 // Info returns the production version's candidates and trained fallback (cached for RouterInfoTTL
@@ -387,6 +394,21 @@ func (r *Router) do(ctx context.Context, spec generated.RequestSpec, out any, op
 		opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 	}
 	return api.T.DoJSON(ctx, spec, out, opts...)
+}
+
+// callFallback is a fallback this call allows: an explicit one, else the router's, else the
+// first offered candidate.
+func callFallback(explicit, fallback string, offered []string) (string, error) {
+	if explicit = strings.TrimSpace(explicit); explicit != "" {
+		if len(offered) > 0 && !contains(offered, explicit) {
+			return "", &GradError{Code: "invalid_argument", Message: "grad: SelectOptions.Fallback must be one of this call's candidates"}
+		}
+		return explicit, nil
+	}
+	if len(offered) == 0 || contains(offered, fallback) {
+		return fallback, nil
+	}
+	return offered[0], nil
 }
 
 func staleMetadata(err error) bool {

@@ -224,3 +224,15 @@ describe("metadata under its own budget", () => {
     expect(JSON.parse(direct.calls[0]!.body!).model).toBe("acme/support-router");
   });
 });
+
+describe("call fallback", () => {
+  it("falls back to a model the call allows", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { grad } = makeGrad(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "down" } }, 503)));
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: [...CANDIDATES, "anthropic/claude"] });
+    expect((await router.select(MESSAGES, { candidates: ["anthropic/claude"] })).model).toBe("anthropic/claude");
+    expect((await router.select(MESSAGES, { candidates: ["openai/gpt-5.5", "anthropic/claude"] })).model).toBe("openai/gpt-5.5");
+    expect((await router.select(MESSAGES, { fallback: "anthropic/claude" })).model).toBe("anthropic/claude");
+    await expect(router.select(MESSAGES, { candidates: ["anthropic/claude"], fallback: "openai/gpt-5.5" })).rejects.toThrow(/candidates/);
+  });
+});
