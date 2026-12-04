@@ -9,6 +9,7 @@ import {
   detailOf,
   isOk,
   type CloudResponse,
+  type CloudBearer,
 } from "./http.js";
 
 const TracesPageSchema = z.object({
@@ -24,7 +25,7 @@ const TracesPageSchema = z.object({
  */
 export const createCloudTracesAdapter = (options: {
   internalApiBaseUrl: string;
-  serviceToken: string;
+  serviceToken: CloudBearer;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): TracesAdapter => {

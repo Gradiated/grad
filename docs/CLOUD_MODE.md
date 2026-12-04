@@ -11,7 +11,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
-| `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | The OAuth clients (`client_id`) whose user access tokens grad accepts, comma separated. Default: `grad-cli` and `gradiated-console`. A token from any other client, such as a third-party app with the `training` scope, gets 401. |
+| `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | The OAuth clients (`client_id`) whose user access tokens grad accepts, comma separated. Default: `grad-cli` and `gradiated-console`. A token from any other client, such as a third-party app with the `training` scope, gets 401. Helm `cloud.userClients`. |
 | `GRAD_CLOUD_LEGACY_USER_JWTS` | the cut-over | Default `true`: the public API also accepts today's bare training JWTs (`aud` `training`, `sub` `user:<id>`, the `role` claim; ES256, at most 10 minutes) from the console and existing `grad login`s, so grad-server can deploy before the product issues access tokens. Step 1b sets it `false` 10 minutes after the product API stops issuing them. |
 | `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
 | `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets client-credentials tokens there, one scope per request, on the internal resource: `billing:prices`, `billing:check`, `billing:usage` and `integrations:resolve`. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy`; deploy). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
@@ -21,7 +21,8 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `BILLING_MODE=cloud` | billing | Enables balance checks, price list sync, and usage event export. |
 | `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
 | `GRAD_CLOUD_PRICES_URL` | `BILLING_MODE=cloud` | Full URL for the training/inference price list JSON. |
-| `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | Bearer token authenticating `grad-server` to the product's internal API. |
+| `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | Bearer token authenticating `grad-server` to the product's internal API, for every channel not listed in `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. |
+| `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS` | service tokens, one channel at a time | Empty by default: every channel sends `CLOUD_SERVICE_TOKEN`. A comma-separated list of channels that send a client-credentials `grada_` token instead (resource `GRAD_CLOUD_INTERNAL_AUDIENCE`, one scope per channel): `prices` (`billing:prices`), `billing_check` (`billing:check`), `billing_usage` (`billing:usage`), `integrations` (`integrations:resolve`). Traces keep `CLOUD_SERVICE_TOKEN` until the product grants `traces:pull` by client credentials. Removing a channel switches it back on the next start. Needs `GRAD_CLOUD_TOKEN_URL`; an unknown channel stops boot. Helm `cloud.serviceTokenChannels`. |
 | `CLOUD_INTERNAL_API_URL` | gateway evals, the `gradiated` source | Product internal API base URL (`/api/internal/v1/training/...`). |
 | `GRAD_CLOUD_TRACES_ENABLED` | the `gradiated` source | Default `false` (`gradiated` sources return `501 source_unavailable`). Set `true` when the product trace-pull endpoint is live. |
 | `GRAD_CLOUD_GATEWAY_URL` | evals | OpenAI-compatible inference gateway URL. Required on both API and eval workers (mutually exclusive with `GRAD_INFERENCE_BASE_URL` in Cloud billing mode). |
@@ -118,6 +119,25 @@ SELECT seq, idempotency_key, workspace_id, sku, price_version, parked_code, park
 UPDATE grad_usage SET parked_code = NULL, parked_at = NULL, txid = pg_current_xact_id()
  WHERE parked_at IS NOT NULL;
 ```
+
+### Moving a channel to service tokens
+
+Each channel from grad-server to the product moves from `CLOUD_SERVICE_TOKEN` to a client-credentials `grada_` token on its own. The product names the same channels differently, in `TRAINING_INTERNAL_STATIC_CHANNELS` (the channels that still accept the static token):
+
+| grad (`GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`) | product (`TRAINING_INTERNAL_STATIC_CHANNELS`) | route | scope |
+| --- | --- | --- | --- |
+| `prices` | `prices` | `GET /api/internal/v1/billing/prices` | `billing:prices` |
+| `billing_check` | `billing-check` | `POST /api/internal/v1/billing/check` | `billing:check` |
+| `billing_usage` | `usage-events` | `POST /api/internal/v1/billing/usage-events` | `billing:usage` |
+| `integrations` | `integrations` | `/api/internal/v1/training/workspaces/{ws}/integrations…` | `integrations:resolve` |
+
+For each channel, in this order:
+1. Once the product accepts service tokens on the training listener (port 3005), add the channel to grad's `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS` and restart grad-server.
+2. Then remove it from the product's `TRAINING_INTERNAL_STATIC_CHANNELS`. Never the other way round: that would leave grad sending a token the product no longer accepts.
+
+To switch back, add the channel back to the product's list first, then remove it from grad's.
+
+A 401 from a channel drops grad's cached token and retries once with a new one.
 
 ## Gateway evals
 

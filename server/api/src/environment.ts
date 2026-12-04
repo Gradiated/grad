@@ -140,6 +140,14 @@ export const EnvironmentSchema = z.object({
   GRAD_CLOUD_CLIENT_ASSERTION_FILE: optionalString,
   /** Cloud: the product's internal routes' resource URI (default: GRAD_CLOUD_JWT_ISSUER + /internal). */
   GRAD_CLOUD_INTERNAL_AUDIENCE: optionalString,
+  /**
+   * Cloud: the channels to the product that send a service access token
+   * instead of CLOUD_SERVICE_TOKEN (docs/AUTH_TOKENS.md step 4), comma
+   * separated: prices, billing_check, billing_usage, integrations. Each
+   * moves on its own; removing it switches it back. (Traces keep the static
+   * token until the product grants traces:pull.)
+   */
+  GRAD_CLOUD_SERVICE_TOKEN_CHANNELS: optionalString,
   /** BILLING_MODE=cloud: billing's base URL (`/check`, `/usage-events`). */
   GRAD_CLOUD_BILLING_URL: optionalString,
   /** BILLING_MODE=cloud: the versioned price list. */
@@ -258,7 +266,18 @@ export const EnvironmentSchema = z.object({
 
 type RawEnvironment = z.infer<typeof EnvironmentSchema>;
 
+/** grad's channels to the product, and the scope each one's service token carries. */
+export const CLOUD_CHANNEL_SCOPES = {
+  prices: "billing:prices",
+  billing_check: "billing:check",
+  billing_usage: "billing:usage",
+  integrations: "integrations:resolve",
+} as const;
+export type CloudChannel = keyof typeof CLOUD_CHANNEL_SCOPES;
+
 export interface ServerEnvironment extends RawEnvironment {
+  /** GRAD_CLOUD_SERVICE_TOKEN_CHANNELS, parsed. */
+  serviceTokenChannels: ReadonlySet<CloudChannel>;
   /** GRAD_CORS_ORIGINS, split. */
   corsOrigins: string[];
   /** GRAD_CONSOLE_URL, trimmed with no trailing slash (null when unset). */
@@ -482,8 +501,26 @@ export const parseServerEnvironment = (
     }
   }
 
+  const serviceTokenChannels = new Set<CloudChannel>();
+  for (const raw of (env.GRAD_CLOUD_SERVICE_TOKEN_CHANNELS ?? "").split(",")) {
+    const channel = raw.trim();
+    if (!channel) continue;
+    if (!(channel in CLOUD_CHANNEL_SCOPES)) {
+      throw new Error(
+        `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS: unknown channel '${channel}' (one of ${Object.keys(CLOUD_CHANNEL_SCOPES).join(", ")}).`,
+      );
+    }
+    serviceTokenChannels.add(channel as CloudChannel);
+  }
+  if (serviceTokenChannels.size > 0 && !env.GRAD_CLOUD_TOKEN_URL) {
+    throw new Error(
+      "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS needs GRAD_CLOUD_TOKEN_URL and GRAD_CLOUD_CLIENT_ASSERTION_FILE (grad-server's client at the product's token endpoint).",
+    );
+  }
+
   return {
     ...env,
+    serviceTokenChannels,
     corsOrigins,
     consoleUrl,
     trainerKeys,

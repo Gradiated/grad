@@ -538,9 +538,18 @@ jobs:
               --set api.billingMode=cloud \
               --set cloud.internalApiUrl=https://api.gradiated.com \
               --set workers.train.enabled=false
+            echo ---
+            # Cloud with grad-server's token client: a projected service-account token as its assertion.
+            helm template grad "$chart" \
+              --set storage.s3Bucket=cloud-artifacts \
+              --set secrets.databaseUrl="$db" \
+              --set api.authMode=cloud \
+              --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
+              --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \
+              --set cloud.serviceTokenChannels=prices
           } > "$RUNNER_TEMP/rendered.yaml"
           # KEDA's and prometheus-operator's CRDs have no schema in the default catalog.
-          for want in 'GRAD_WORKER_AUTH, value: "static"' 'GRAD_WORKER_AUTH, value: "kubernetes"' 'GRAD_WORKER_AUTH, value: "kubernetes,lease"' 'key: orchestrator-keys-json' 'kind: HorizontalPodAutoscaler' 'rollingUpdate: {maxSurge: 0, maxUnavailable: 1}' 'kind: PriorityClass' 'resources: [tokenreviews]' 'name: PGSSLROOTCERT' 'name: grad-grad-postgres-ca'; do
+          for want in 'GRAD_WORKER_AUTH, value: "static"' 'GRAD_WORKER_AUTH, value: "kubernetes"' 'GRAD_WORKER_AUTH, value: "kubernetes,lease"' 'key: orchestrator-keys-json' 'kind: HorizontalPodAutoscaler' 'rollingUpdate: {maxSurge: 0, maxUnavailable: 1}' 'kind: PriorityClass' 'resources: [tokenreviews]' 'name: PGSSLROOTCERT' 'name: grad-grad-postgres-ca' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"' 'expirationSeconds: 3600' '{name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}' '{name: GRAD_CLOUD_CLIENT_ID, value: "service:grad"}' 'mountPath: /var/run/secrets/gradiated/token-endpoint'; do
             grep -qF "$want" "$RUNNER_TEMP/rendered.yaml" || { echo "rendered charts lack: $want"; exit 1; }
           done
           kubeconform -strict -summary -kubernetes-version 1.37.0 \

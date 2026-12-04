@@ -231,6 +231,23 @@ cloud:
   consoleUrl: ""
   # An AWS KMS key: integration credentials use envelope encryption under it.
   secretsKmsKeyId: ""
+  # grad-server's OAuth client at the product's token endpoint: client
+  # credentials and token exchange (docs/AUTH_TOKENS.md §5). Set tokenUrl to
+  # the product's in-cluster training listener, e.g.
+  # http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token. The
+  # API pods then mount a projected service-account token with
+  # tokenEndpointAudience (lives 1 h; the kubelet rotates it), which grad
+  # sends as its client assertion. Empty: no service tokens, no deploy for logins.
+  tokenUrl: ""
+  clientId: service:grad
+  tokenEndpointAudience: https://api.gradiated.com/api/auth/oauth2/token
+  # Channels to the product that send a service token instead of
+  # cloud-service-token, comma separated (GRAD_CLOUD_SERVICE_TOKEN_CHANNELS):
+  # prices, billing_check, billing_usage, integrations. Needs tokenUrl.
+  serviceTokenChannels: ""
+  # The OAuth clients whose user tokens grad accepts (GRAD_CLOUD_USER_CLIENTS);
+  # empty: grad-cli and gradiated-console.
+  userClients: ""
 
 models:
   # Weights mirror for air-gapped installs: a directory or s3://bucket/prefix

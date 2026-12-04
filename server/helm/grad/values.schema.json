@@ -367,6 +367,21 @@
         },
         "secretsKmsKeyId": {
           "type": "string"
+        },
+        "tokenUrl": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "tokenEndpointAudience": {
+          "type": "string"
+        },
+        "serviceTokenChannels": {
+          "type": "string"
+        },
+        "userClients": {
+          "type": "string"
         }
       }
     },

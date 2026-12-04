@@ -148,6 +148,10 @@ export interface FakeCloudApi {
   serviceAccountToken: string;
   /** Token requests in order, client_assertion included. */
   tokenRequests: Array<Record<string, string>>;
+  /** Which credential each internal channel request carried. */
+  channelCredentials: Array<{ path: string; kind: "static" | "token" }>;
+  /** The next channel request with a service access token gets 401 (calls stack). */
+  refuseNextChannelToken(): void;
   /** The product's internal deploy routes: user id → role (default admin). */
   deployRoles: Map<string, "admin" | "member">;
   /** workspace → model name → the served model and its versions. */
@@ -638,6 +642,50 @@ export const startFakeCloudApi = async (
     return problem(405, "method_not_allowed");
   };
 
+  /** The scope each internal channel's service token must carry (docs/AUTH_TOKENS.md step 4). */
+  const CHANNEL_SCOPES: Record<string, string> = {
+    "/api/internal/v1/billing/prices": "billing:prices",
+    "/api/internal/v1/billing/check": "billing:check",
+    "/api/internal/v1/billing/usage-events": "billing:usage",
+  };
+  const scopeFor = (path: string): string | undefined =>
+    CHANNEL_SCOPES[path] ??
+    (/^\/api\/internal\/v1\/training\/workspaces\/[^/]+\/integrations(\/|$)/.test(
+      path,
+    )
+      ? "integrations:resolve"
+      : undefined);
+  const channelCredentials: FakeCloudApi["channelCredentials"] = [];
+  let refuseTokens = 0;
+
+  /** The static token, or service:grad's access token with the channel's scope (beside it, as the product does). */
+  const channelCredential = (
+    path: string,
+    authorization: string | undefined,
+  ): "static" | "token" | null => {
+    if (authorization === `Bearer ${serviceToken}`) return "static";
+    if (refuseTokens > 0 && authorization?.startsWith("Bearer grada_")) {
+      refuseTokens -= 1;
+      return null;
+    }
+    const bearer = /^Bearer grada_(\S+)$/.exec(authorization ?? "")?.[1];
+    const claims = bearer ? verifiedAccess(bearer) : null;
+    const scope = scopeFor(path);
+    if (
+      !claims ||
+      !scope ||
+      claims.aud !== `${url}/internal` ||
+      claims.sub !== "service:grad" ||
+      claims.act !== undefined ||
+      !String(claims.scope ?? "")
+        .split(" ")
+        .includes(scope)
+    ) {
+      return null;
+    }
+    return "token";
+  };
+
   /** The product's token endpoint, for service:grad only. */
   const tokenEndpoint = (form: Record<string, string>): [number, unknown] => {
     tokenRequests.push(form);
@@ -995,9 +1043,11 @@ export const startFakeCloudApi = async (
           const [status, payload] = await gateway(req, body);
           return send(status, payload);
         }
-        if (req.headers.authorization !== `Bearer ${serviceToken}`) {
+        const credential = channelCredential(path, req.headers.authorization);
+        if (!credential) {
           return send(401, { detail: "invalid service token" });
         }
+        channelCredentials.push({ path, kind: credential });
         if (failure) {
           failure.remaining -= 1;
           return send(failure.status, { detail: "injected failure" });
@@ -1079,6 +1129,10 @@ export const startFakeCloudApi = async (
     serviceAccessToken,
     serviceJwt,
     tokenUrl: `${url}/api/auth/oauth2/token`,
+    channelCredentials,
+    refuseNextChannelToken: () => {
+      refuseTokens += 1;
+    },
     deployRoles,
     deployedModels,
     deployCalls,

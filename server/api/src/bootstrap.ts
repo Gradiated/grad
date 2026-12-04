@@ -28,7 +28,12 @@ import { createEphemeralRuntime } from "./cache/index.js";
 import { createModelCatalog } from "./catalog.js";
 import { createDbAnchoredClock } from "./clock.js";
 import { resolveSettings, type AppDependencies } from "./deps.js";
-import type { ServerEnvironment } from "./environment.js";
+import {
+  CLOUD_CHANNEL_SCOPES,
+  type CloudChannel,
+  type ServerEnvironment,
+} from "./environment.js";
+import type { CloudBearer } from "./cloud/http.js";
 import { assertMigrated } from "./migrations.js";
 import { resolveUiBundle, type UiBundle } from "./ui.js";
 import { S3ObjectStore } from "./storage/s3.js";
@@ -121,6 +126,19 @@ export const buildDependencies = async (
             `${issuer.replace(/\/+$/, "")}/internal`,
         }
       : null;
+  // Each channel to the product sends a service access token once it is
+  // listed in GRAD_CLOUD_SERVICE_TOKEN_CHANNELS, else CLOUD_SERVICE_TOKEN.
+  const channelBearer = (channel: CloudChannel): CloudBearer => {
+    if (cloudTokens && env.serviceTokenChannels.has(channel)) {
+      const scope = CLOUD_CHANNEL_SCOPES[channel];
+      return {
+        token: () =>
+          cloudTokens.client.serviceToken(cloudTokens.internal, scope),
+        refused: (token) => cloudTokens.client.refused(token),
+      };
+    }
+    return env.CLOUD_SERVICE_TOKEN as string;
+  };
   const auth =
     env.AUTH_MODE === "cloud"
       ? createCloudAuth({
@@ -169,7 +187,7 @@ export const buildDependencies = async (
     env.BILLING_MODE === "cloud"
       ? createCloudPrices({
           url: env.GRAD_CLOUD_PRICES_URL as string,
-          token: env.CLOUD_SERVICE_TOKEN as string,
+          token: channelBearer("prices"),
           clock,
         })
       : null;
@@ -198,7 +216,8 @@ export const buildDependencies = async (
     billing: prices
       ? createCloudBilling({
           baseUrl: env.GRAD_CLOUD_BILLING_URL as string,
-          token: env.CLOUD_SERVICE_TOKEN as string,
+          token: channelBearer("billing_check"),
+          usageToken: channelBearer("billing_usage"),
           prices,
           clock,
           cacheBackend: ephemeral.cache,
@@ -241,7 +260,7 @@ export const buildDependencies = async (
         : env.CLOUD_INTERNAL_API_URL && env.CLOUD_SERVICE_TOKEN
           ? createCloudIntegrations({
               internalApiBaseUrl: env.CLOUD_INTERNAL_API_URL,
-              serviceToken: env.CLOUD_SERVICE_TOKEN,
+              serviceToken: channelBearer("integrations"),
             })
           : createUnconfiguredCloudIntegrations(),
     settings: resolveSettings({

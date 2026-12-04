@@ -32,6 +32,8 @@ import { log } from "../telemetry/log.js";
 export interface TokenClient {
   /** A client-credentials token (`grada_…`) for `resource` with `scope`. */
   serviceToken(resource: string, scope: string): Promise<string>;
+  /** A resource refused `token` (401): drop it from the cache. */
+  refused(token: string): void;
   /** A delegated token (`grada_…`) from the user's access token (with or without `grada_`). */
   exchange(
     subjectToken: string,
@@ -138,6 +140,7 @@ export const createTokenClient = (options: TokenClientOptions): TokenClient => {
   });
 
   return {
+    refused: (token) => tokens.refused(token),
     serviceToken: (resource, scope) =>
       tokens.token(resource, scope).catch((error: unknown) => {
         throw mapped(error, false);
