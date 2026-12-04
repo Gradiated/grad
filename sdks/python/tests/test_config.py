@@ -11,7 +11,18 @@ from pathlib import Path
 import _fakes  # noqa: F401  (puts the SDK on sys.path)
 
 import grad
-from grad._config import DEFAULT_BASE_URL, default_config_path, is_loopback, normalize_base_url, resolve_config
+from _fakes import FakeClock, FakeSender, problem
+from grad._config import DEFAULT_BASE_URL, default_config_path, is_loopback, missing_key_message, normalize_base_url, resolve_config
+
+# What `grad login` saves for the CLI: an OAuth session, no API key.
+OAUTH_ONLY = {
+    "access_token": "eyJ_secret_access_token",
+    "refresh_token": "rt_secret_refresh_token",
+    "expires_at": "2099-01-01T00:00:00Z",
+    "token_endpoint": "https://auth.example/oauth/token",
+    "oauth_client_id": "grad-cli",
+    "oauth_scope": "training offline_access",
+}
 
 
 class ConfigTests(unittest.TestCase):
@@ -38,7 +49,8 @@ class ConfigTests(unittest.TestCase):
             resolve_config(env=self.env)
         text = str(ctx.exception)
         self.assertIn("GRADIATED_API_KEY", text)
-        self.assertIn("grad login", text)
+        self.assertIn("api_key=", text)
+        self.assertNotIn("grad login", text)
         self.assertIn(DEFAULT_BASE_URL, text)
 
     def test_loopback_and_explicit_empty_key_need_no_key(self) -> None:
@@ -102,9 +114,62 @@ class ConfigTests(unittest.TestCase):
             resolve_config(env=self.env)
         self.assertEqual(
             str(ctx.exception),
-            "No API key for https://api.gradiated.com: run `grad login`, set GRADIATED_API_KEY, "
+            "No API key for https://api.gradiated.com: pass api_key=, set GRADIATED_API_KEY, "
             "or export GRADIATED_PROFILE=local to use a `grad local up` stack.",
         )
+
+    def test_oauth_only_profile_has_no_key(self) -> None:
+        self.write({"profiles": {"default": {"base_url": "https://cloud.example", **OAUTH_ONLY}, "cloud": {"base_url": "https://cloud.example", **OAUTH_ONLY}}})
+        for kwargs in ({}, {"profile": "cloud"}):
+            with self.subTest(**kwargs), self.assertRaises(grad.GradConfigError) as ctx:
+                resolve_config(env=self.env, **kwargs)
+            self.assertEqual(str(ctx.exception), missing_key_message("https://cloud.example"))
+            self.assertNotIn("secret", str(ctx.exception))
+        # The client fails before sending anything.
+        sender = FakeSender({})
+        with self.assertRaises(grad.GradConfigError):
+            grad.Grad(_env=self.env, _http_transport=sender, _clock=FakeClock())
+        self.assertEqual(sender.sent, [])
+        # No profile-ownership note either: there is no saved key to withhold.
+        with self.assertRaises(grad.GradConfigError) as ctx:
+            resolve_config(env={**self.env, "GRADIATED_BASE_URL": "https://other.example"})
+        self.assertNotIn("belongs to", str(ctx.exception))
+
+    def test_oauth_only_profile_never_sends_its_token(self) -> None:
+        self.write({"profiles": {"local": {"base_url": "http://127.0.0.1:18787", **OAUTH_ONLY}}})
+        env = {**self.env, "GRADIATED_PROFILE": "local"}
+        cfg = resolve_config(env=env)
+        self.assertIsNone(cfg.api_key)
+        self.assertNotIn("api_key", cfg.sources)
+        self.assertNotIn("secret", repr(cfg))
+        sender = FakeSender({"GET /v1/base-models": {"data": []}})
+        with grad.Grad(_env=env, _http_transport=sender, _clock=FakeClock()) as client:
+            self.assertEqual(client.models.list(), [])
+        self.assertEqual(len(sender.sent), 1)
+        self.assertIsNone(sender.sent[0].header("authorization"))
+        self.assertFalse(any("secret" in v for s in sender.sent for v in s.headers.values()))
+
+    def test_api_keys_work_next_to_an_oauth_profile(self) -> None:
+        self.write({"profiles": {"default": {"base_url": "https://cloud.example", **OAUTH_ONLY}}})
+        cfg = resolve_config(api_key="grad_arg", env=self.env)
+        self.assertEqual((cfg.base_url, cfg.api_key, cfg.sources["api_key"]), ("https://cloud.example", "grad_arg", "argument"))
+        env = {**self.env, "GRADIATED_API_KEY": "grad_env"}
+        cfg = resolve_config(env=env)
+        self.assertEqual((cfg.base_url, cfg.api_key, cfg.sources["api_key"]), ("https://cloud.example", "grad_env", "env:GRADIATED_API_KEY"))
+        cfg = resolve_config(profile="default", env={**self.env, "GRAD_API_KEY": "grad_alt"})
+        self.assertEqual((cfg.api_key, cfg.sources["api_key"]), ("grad_alt", "env:GRAD_API_KEY"))
+        # A profile with both an API key and an OAuth session uses the API key.
+        self.write({"profiles": {"default": {"base_url": "https://cloud.example", "api_key": "grad_saved", **OAUTH_ONLY}}})
+        self.assertEqual(resolve_config(env=self.env).api_key, "grad_saved")
+
+        # The key is what goes on the wire, and a 401 is final: no refresh, no retry.
+        sender = FakeSender({"GET /v1/base-models": [{"data": []}, problem(401, "unauthorized")]})
+        with grad.Grad(_env=env, _http_transport=sender, _clock=FakeClock()) as client:
+            self.assertEqual(client.models.list(), [])
+            with self.assertRaises(grad.AuthenticationError):
+                client.models.list()
+        self.assertEqual([s.url for s in sender.sent], ["https://cloud.example/v1/base-models"] * 2)
+        self.assertEqual({s.header("authorization") for s in sender.sent}, {"Bearer grad_env"})
 
     def test_trailing_v1_is_dropped(self) -> None:
         with self.assertWarns(UserWarning):

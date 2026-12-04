@@ -625,9 +625,7 @@ class DeployedModel:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
-            headers = transport._headers(
-                accept="application/json", content_type="application/json", extra=None, auth=True, bearer=transport._resolve_bearer_token()
-            )
+            headers = transport._headers(accept="application/json", content_type="application/json", extra=None, auth=True)
 
             try:
                 resp, deadline = timed_request(
