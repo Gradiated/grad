@@ -397,7 +397,10 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
       const kind = classifyToken(token).kind;
       if (kind === "refresh") throw refreshTokenAsBearer();
       if (kind === "invalid") return null;
-      if (kind === "access") return accessToken(token);
+      // An access token exactly as sent (grad_ keys keep today's trimming).
+      if (kind === "access") {
+        return token === bearerToken ? accessToken(token) : null;
+      }
       // A bare JWT from the product never goes to the worker authenticators
       // (a Kubernetes TokenReview per request): today's training JWTs during
       // the cut-over, refused once they are retired.
