@@ -26,9 +26,10 @@ All four SDKs and the CLI follow identical rules so switching between them has z
   1. Explicit constructor/flag arguments (`api_key`, `base_url`)
   2. Selected profile (`profile` argument or `GRADIATED_PROFILE`, e.g. `local` after `grad local up`)
   3. Environment variables (`GRADIATED_API_KEY`, `GRADIATED_BASE_URL`)
-  4. The `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json` (written by `grad login` via OAuth 2.1 or API key)
+  4. The `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
   5. `https://api.gradiated.com`
-- **Credential safety:** A saved profile token is only sent to that profile's base URL, redirects leaving the API origin are refused, and missing credentials for a non-loopback server fail fast before sending any network request.
+- **API keys only (SDKs):** an SDK's credential is an API key: the `api_key` argument, `GRADIATED_API_KEY`, or a profile's `api_key` (`grad login --api-key`). The OAuth session `grad login` saves is the CLI's alone; the SDKs ignore it.
+- **Credential safety:** A saved profile key is only sent to that profile's base URL, redirects leaving the API origin are refused, and missing credentials for a non-loopback server fail fast before sending any network request.
 - **Idempotent retries:** Requests time out after 60 s per attempt (uploads, downloads, and SSE streams use connect/idle timeouts instead) and retry twice with jittered exponential backoff (0.5 s doubling to 8 s) on `408`, `429`, and `5xx`. Every `POST` reuses one `Idempotency-Key` across retries (or accepts a caller-supplied key on creates). A `Retry-After` over 60 s or a `429 queue_limit` fails immediately without blocking.
 - **Verified downloads:** Every artifact download checks the bundle's SHA-256 and each extracted file against its manifest before succeeding.
 - **Typed errors & waits:** Every HTTP problem maps to a typed error carrying `status`, `code`, `detail`, and `request_id`. Calling `wait()` on a run raises on any unsuccessful terminal status (`failed`, `cancelled`, `stopped_budget`, `stopped_balance`).
