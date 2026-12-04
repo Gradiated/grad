@@ -127,6 +127,11 @@ describe("run-report model", () => {
     expect(py).toContain('needs_escalation_2: bool = Field(alias="needs_escalation", description="Escalate?")');
     expect(decisionTypeScript("123-triage", { escalate: q } as never)).toContain("const Model123Triage = z.object({");
     expect(decisionPydantic("none", { escalate: q } as never)).toContain("class ModelNone(BaseModel):");
+    expect(decisionPydantic("grad", { escalate: q } as never)).toContain("class ModelGrad(BaseModel):");
+    expect(decisionTypeScript("grad", { escalate: q } as never)).toContain("const ModelGrad = z.object({");
+    expect(pyField("_class")).toEqual({ attr: "class_", alias: "_class" });
+    expect(pyField("model_config")).toEqual({ attr: "q_model_config", alias: "model_config" });
+    expect(pyField("json")).toEqual({ attr: "q_json", alias: "json" });
     expect(decisionZod("t", JSON.parse(`{"__proto__": ${JSON.stringify(q)}}`))).toContain('["__proto__"]: z.boolean()');
     const sparse = { type: "score" as const, text: "Rate", options: ["1", "3", "5"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
     expect(scoreScale(sparse as never)).toEqual({ kind: "ints", values: [1, 3, 5] });

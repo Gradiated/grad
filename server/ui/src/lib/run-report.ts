@@ -144,11 +144,6 @@ const PY_KEYWORDS = new Set(
 );
 
 /**
- * A question's Pydantic field: its name when that is a Python identifier, else a cleaned
- * attribute with `alias=` carrying the trained name, so the schema (and the deployed
- * version's check) still sees `needs-escalation`.
- */
-/**
  * Every question's Pydantic field, with attributes kept unique: names that clean to the same
  * attribute (`needs-escalation`, `needs_escalation`) get `_2`, `_3` ... and the trained name as alias.
  */
@@ -165,16 +160,33 @@ export const pyFields = (names: string[]): Map<string, { attr: string; alias: st
   return out;
 };
 
+/**
+ * BaseModel members a field can't shadow (Pydantic v2: `model_*` is its
+ * namespace; the rest are its v1-compatible methods).
+ */
+const PYDANTIC_RESERVED = new Set(["copy", "dict", "json", "schema", "schema_json", "validate", "construct", "parse_obj", "parse_raw", "parse_file", "from_orm", "update_forward_refs"]);
+
+const pyUsable = (attr: string) => /^[A-Za-z][A-Za-z0-9_]*$/.test(attr) && !PY_KEYWORDS.has(attr) && !PYDANTIC_RESERVED.has(attr) && !attr.startsWith("model_");
+
+/**
+ * A question's Pydantic field: its name when that is a usable attribute (an
+ * identifier that is not a keyword, private-looking, or a BaseModel member),
+ * else a cleaned attribute with `alias=` carrying the trained name, so the
+ * schema (and the deployed version's check) still sees it.
+ */
 export const pyField = (name: string): { attr: string; alias: string | null } => {
-  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(name) && !PY_KEYWORDS.has(name)) return { attr: name, alias: null };
+  if (pyUsable(name)) return { attr: name, alias: null };
   // Pydantic keeps leading-underscore names private: an attribute never starts with one.
-  const stripped = name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+/, "");
-  const cleaned =
-    (!stripped || /^[0-9]/.test(stripped) ? `q_${stripped}` : stripped) +
-    (PY_KEYWORDS.has(name) ? "_" : "");
-  return { attr: cleaned, alias: name };
+  let attr = name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+/, "");
+  if (!attr || /^[0-9]/.test(attr) || attr.startsWith("model_") || PYDANTIC_RESERVED.has(attr)) attr = `q_${attr}`;
+  if (PY_KEYWORDS.has(attr)) attr = `${attr}_`;
+  return { attr, alias: name };
 };
-/** The schema's class name: a run name in PascalCase, prefixed when it starts with a digit. */
+
+/** Names the snippets import or declare: a schema class or const can't take one. */
+const SNIPPET_NAMES = new Set(["Grad", "BaseModel", "Field", "Literal", "Annotated", "Models"]);
+
+/** The schema's class name: a run name in PascalCase, prefixed when it would start with a digit, be a keyword or shadow a snippet name. */
 const pascal = (name: string): string => {
   const joined =
     name
@@ -182,7 +194,7 @@ const pascal = (name: string): string => {
       .filter(Boolean)
       .map((w) => w[0]!.toUpperCase() + w.slice(1))
       .join("") || "Decision";
-  return /^[0-9]/.test(joined) || PY_KEYWORDS.has(joined) ? `Model${joined}` : joined;
+  return /^[0-9]/.test(joined) || PY_KEYWORDS.has(joined) || SNIPPET_NAMES.has(joined) ? `Model${joined}` : joined;
 };
 
 /** `router.select()` in Python, typed with this run's candidates. */
