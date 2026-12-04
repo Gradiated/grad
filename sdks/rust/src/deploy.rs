@@ -1,6 +1,10 @@
 //! Gradiated Cloud deployments: publish a grad artifact as a version of a served model, and
 //! promote a version to production. These are the routes the console's Deploy uses; they exist
 //! on Gradiated Cloud only (a self-hosted server has no serving). `grad deploy` drives them.
+//!
+//! The SDK calls them with an API key. The `grad` CLI with a `grad login` session calls
+//! grad-server's `/v1/deployments/*` instead (same bodies and answers), because its
+//! access token is for grad only: [`Client::deployments_via_grad_server`].
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -16,11 +20,18 @@ use crate::Client;
 #[serde(default)]
 pub struct CloudCredential {
     pub workspace_id: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub workspace_name: String,
+    #[serde(deserialize_with = "null_as_empty")]
     pub organization_name: String,
     /// Prefixes the organization's model names: `<slug>/<model>` serves its production version,
     /// `<slug>/<model>/<version>` one version.
     pub organization_slug: String,
+}
+
+/// grad-server's identity route answers `null` for a name the product doesn't know.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 /// The serving check a publish ran: `passed` (loaded and tested on serving capacity),
@@ -75,15 +86,19 @@ pub struct Published {
 #[derive(Clone, Copy)]
 pub struct Deployments<'a> {
     pub(crate) c: &'a Client,
+    /// grad-server's `/v1/deployments/*` (the CLI's login) instead of the Cloud API's routes.
+    pub(crate) via_grad: bool,
 }
 
 impl Deployments<'_> {
     /// `GET /api/v1/credentials/current`.
     pub async fn credential(&self) -> Result<CloudCredential> {
-        self.c
-            .t()
-            .json(Req::get("/api/v1/credentials/current"))
-            .await
+        let path = if self.via_grad {
+            "/v1/deployments/identity"
+        } else {
+            "/api/v1/credentials/current"
+        };
+        self.c.t().json(Req::get(path)).await
     }
 
     /// `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions`: publish `artifact`
@@ -101,11 +116,16 @@ impl Deployments<'_> {
         if let Some(name) = version {
             body["name"] = json!(name);
         }
-        let path = format!(
-            "/api/v1/workspaces/{}/tasks/{}/versions",
-            seg(workspace_id),
-            seg(model)
-        );
+        let path = if self.via_grad {
+            // The workspace is the login's own.
+            format!("/v1/deployments/models/{}/versions", seg(model))
+        } else {
+            format!(
+                "/api/v1/workspaces/{}/tasks/{}/versions",
+                seg(workspace_id),
+                seg(model)
+            )
+        };
         let resp = self
             .c
             .t()
@@ -133,11 +153,15 @@ impl Deployments<'_> {
         model: &str,
         version: &str,
     ) -> Result<ServedModel> {
-        let path = format!(
-            "/api/v1/workspaces/{}/tasks/{}/production",
-            seg(workspace_id),
-            seg(model)
-        );
+        let path = if self.via_grad {
+            format!("/v1/deployments/models/{}/production", seg(model))
+        } else {
+            format!(
+                "/api/v1/workspaces/{}/tasks/{}/production",
+                seg(workspace_id),
+                seg(model)
+            )
+        };
         self.c
             .t()
             .json(Req::new(Method::PUT, path).json(json!({ "version_id": version })))
@@ -148,6 +172,20 @@ impl Deployments<'_> {
 impl Client {
     /// Gradiated Cloud deployments: publish artifacts as served model versions and promote them.
     pub fn deployments(&self) -> Deployments<'_> {
-        Deployments { c: self }
+        Deployments {
+            c: self,
+            via_grad: false,
+        }
+    }
+
+    /// The `grad` CLI's deployments with a `grad login` session: grad-server's
+    /// `/v1/deployments/*`, which exchange the login for the product. Not for SDK users,
+    /// whose API keys call the Cloud API directly ([`Client::deployments`]).
+    #[doc(hidden)]
+    pub fn deployments_via_grad_server(&self) -> Deployments<'_> {
+        Deployments {
+            c: self,
+            via_grad: true,
+        }
     }
 }

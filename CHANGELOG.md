@@ -12,6 +12,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - **The SDKs take API keys only (breaking for SDK users who relied on `grad login`).** The TypeScript, Python, Go and Rust SDKs no longer send or refresh the OAuth tokens that `grad login` saves. A credential is an API key: the `api_key` argument, `GRADIATED_API_KEY`, or a profile's `api_key` (`grad login --api-key`). A profile holding only a login now fails fast with the missing-key error and sends nothing. Removed: the SDKs' OAuth refresh, token persistence and config locks; Go `generated.Config.TokenProvider`/`OnUnauthorized`; TypeScript `ResolvedConfig.oauth`. The `grad` CLI is the only user token client and sends its login itself.
 
+- **`grad login` on Gradiated Cloud uses the device flow with the CLI's own client (`grad-cli`), and `grad deploy` with a login goes through grad-server.**
+  - `grad login` asks for the training resource with `training offline_access`, and opens the device code's page in your browser on a desktop (`--no-browser` prints it).
+  - It no longer registers a client dynamically. Gradiated Cloud's tokens for grad come only from `grad-cli` and the console, and grad-server refuses any other client's.
+  - The login's `gradr_` refresh token rotates under the CLI's config lock.
+  - `grad deploy` with a login calls grad-server's `/v1/deployments/*`, which exchanges the login for the product. With an API key it calls the Cloud API directly, as before.
+
 ## [0.2.0-alpha.22] - 2026-12-04
 
 Router calls get a 3 s default deadline and stay on warm connections: one slow call no longer makes every later call fall back, in all four SDKs. Zero new database migrations.
