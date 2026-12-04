@@ -286,7 +286,8 @@ export interface ServiceTokens {
 export const createServiceTokens = (
   options: ServiceTokensOptions,
 ): ServiceTokens => {
-  const now = options.now ?? Date.now;
+  // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+  const now = options.now ?? (() => Date.now());
   const leeway = options.leewaySeconds ?? 60;
   const maxExchanged = options.maxExchanged ?? 1_000;
   const cache = new Map<string, { token: string; until: number }>();

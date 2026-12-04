@@ -7,6 +7,7 @@ import {
   createJwksCache,
   createVerifier,
   parseJwks,
+  staticJwks,
   type Jwks,
 } from "../src/index.js";
 
@@ -316,6 +317,37 @@ describe("the JWKS cache", () => {
       });
     } finally {
       globalThis.fetch = original;
+    }
+  });
+});
+
+describe("the default clock", () => {
+  it("is read late: a clock faked after the verifier was built applies", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { vi } = await import("vitest");
+    const read = (file: string) =>
+      JSON.parse(
+        readFileSync(
+          new URL(`../vectors/auth/${file}`, import.meta.url),
+          "utf8",
+        ),
+      );
+    const tokens = read("tokens.json");
+    const valid = tokens.cases.find(
+      (c: { expect: { valid: boolean } }) => c.expect.valid,
+    );
+    const verifier = createVerifier({
+      issuer: tokens.issuer,
+      audience: tokens.audiences[valid.audience],
+      jwks: staticJwks(read("jwks.json").trusted),
+    });
+    vi.useFakeTimers({ now: valid.now * 1000 });
+    try {
+      await expect(verifier.verify(valid.token)).resolves.toMatchObject({
+        exp: valid.expect.principal.exp,
+      });
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -93,7 +93,8 @@ const readCapped = async (res) => {
     }
 };
 export const createJwksCache = (options) => {
-    const now = options.now ?? Date.now;
+    // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+    const now = options.now ?? (() => Date.now());
     const refreshMs = options.refreshMs ?? 600_000;
     const retryMs = options.retryMs ?? 30_000;
     const fetchFn = options.fetch ?? globalThis.fetch;

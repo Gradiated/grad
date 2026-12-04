@@ -197,7 +197,8 @@ const principalOf = (claims: Record<string, unknown>): Principal => {
  * policy (users, services, `act`), scopes and membership are the caller's.
  */
 export const createVerifier = (options: VerifierOptions): Verifier => {
-  const now = options.now ?? Date.now;
+  // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+  const now = options.now ?? (() => Date.now());
   const skew = options.skewSeconds ?? 60;
   const maxLifetime = options.maxLifetimeSeconds ?? 600;
   const keys =

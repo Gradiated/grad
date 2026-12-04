@@ -162,7 +162,8 @@ export const tokenExp = (accessToken) => {
  * callers share one request. Failures are not cached.
  */
 export const createServiceTokens = (options) => {
-    const now = options.now ?? Date.now;
+    // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+    const now = options.now ?? (() => Date.now());
     const leeway = options.leewaySeconds ?? 60;
     const maxExchanged = options.maxExchanged ?? 1_000;
     const cache = new Map();

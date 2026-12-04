@@ -18,7 +18,8 @@ export class LoginRequired extends Error {
  *   `LoginRequired`.
  */
 export const createLoginSession = (options) => {
-    const now = options.now ?? Date.now;
+    // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+    const now = options.now ?? (() => Date.now());
     const leeway = options.leewaySeconds ?? 60;
     const memory = new Map();
     const inFlight = new Map();

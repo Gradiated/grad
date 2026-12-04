@@ -68,7 +68,8 @@ export interface LoginSession {
 export const createLoginSession = (
   options: LoginSessionOptions,
 ): LoginSession => {
-  const now = options.now ?? Date.now;
+  // Late-bound: a clock faked after creation (vi.useFakeTimers) still applies.
+  const now = options.now ?? (() => Date.now());
   const leeway = options.leewaySeconds ?? 60;
   const memory = new Map<string, StoredAccess>();
   const inFlight = new Map<string, Promise<string>>();
