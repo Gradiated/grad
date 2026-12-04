@@ -387,5 +387,186 @@
         "reason": "malformed_token"
       }
     }
+  ],
+  "classify": [
+    {
+      "name": "access",
+      "token": "grada_abc.def.ghi",
+      "expect": {
+        "kind": "access",
+        "secret": "abc.def.ghi"
+      }
+    },
+    {
+      "name": "refresh",
+      "token": "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK",
+      "expect": {
+        "kind": "refresh",
+        "secret": "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK"
+      }
+    },
+    {
+      "name": "api_key",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      }
+    },
+    {
+      "name": "unknown",
+      "token": "wkr_0123",
+      "expect": {
+        "kind": "unknown",
+        "secret": "wkr_0123"
+      }
+    },
+    {
+      "name": "empty",
+      "token": "",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "access_prefix_only",
+      "token": "grada_",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "refresh_prefix_only",
+      "token": "gradr_",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "space",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw x",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "tab",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\t",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "newline",
+      "token": "grada_abc\n",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "carriage_return",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\r",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "vertical_tab",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\u000b",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "form_feed",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\f",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "nul",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\u0000",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "unit_separator",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw\u001f",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "delete",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "comma",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw,",
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "no_break_space",
+      "description": "Not ASCII: part of the token.",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw ",
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw "
+      }
+    },
+    {
+      "name": "next_line",
+      "description": "U+0085 is a C1 control, not ASCII: part of the token.",
+      "token": "gradr_abc",
+      "expect": {
+        "kind": "refresh",
+        "secret": "gradr_abc"
+      }
+    },
+    {
+      "name": "line_separator",
+      "token": "grada_abc ",
+      "expect": {
+        "kind": "access",
+        "secret": "abc "
+      }
+    },
+    {
+      "name": "byte_order_mark",
+      "description": "A leading BOM hides the prefix.",
+      "token": "﻿grada_abc",
+      "expect": {
+        "kind": "unknown",
+        "secret": "﻿grada_abc"
+      }
+    },
+    {
+      "name": "ideographic_space",
+      "token": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw　",
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw　"
+      }
+    }
   ]
 }

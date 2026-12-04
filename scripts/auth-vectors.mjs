@@ -389,6 +389,33 @@ const bearerCases = [
   { name: "token_with_comma", description: "A comma never belongs to a token (a joined repeated header).", headers: { "x-api-key": "KEY," }, expect: { kind: "invalid", reason: "malformed_token" } },
 ].map((c) => JSON.parse(JSON.stringify(c).replaceAll("KEY", "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw")));
 
+// classify_token on a bare token (no header rules): only ASCII counts as
+// whitespace or control; any other character is part of the token.
+const classifyCases = [
+  { name: "access", token: "grada_abc.def.ghi", expect: { kind: "access", secret: "abc.def.ghi" } },
+  { name: "refresh", token: "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK", expect: { kind: "refresh", secret: "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK" } },
+  { name: "api_key", token: "KEY", expect: { kind: "api_key", secret: "KEY" } },
+  { name: "unknown", token: "wkr_0123", expect: { kind: "unknown", secret: "wkr_0123" } },
+  { name: "empty", token: "", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "access_prefix_only", token: "grada_", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "refresh_prefix_only", token: "gradr_", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "space", token: "KEY x", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "tab", token: "KEY\t", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "newline", token: "grada_abc\n", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "carriage_return", token: "KEY\r", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "vertical_tab", token: "KEY\u000b", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "form_feed", token: "KEY\u000c", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "nul", token: "KEY\u0000", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "unit_separator", token: "KEY\u001f", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "delete", token: "KEY\u007f", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "comma", token: "KEY,", expect: { kind: "invalid", reason: "malformed_token" } },
+  { name: "no_break_space", description: "Not ASCII: part of the token.", token: "KEY\u00a0", expect: { kind: "api_key", secret: "KEY\u00a0" } },
+  { name: "next_line", description: "U+0085 is a C1 control, not ASCII: part of the token.", token: "gradr_abc\u0085", expect: { kind: "refresh", secret: "gradr_abc\u0085" } },
+  { name: "line_separator", token: "grada_abc\u2028", expect: { kind: "access", secret: "abc\u2028" } },
+  { name: "byte_order_mark", description: "A leading BOM hides the prefix.", token: "\ufeffgrada_abc", expect: { kind: "unknown", secret: "\ufeffgrada_abc" } },
+  { name: "ideographic_space", token: "KEY\u3000", expect: { kind: "api_key", secret: "KEY\u3000" } },
+].map((c) => JSON.parse(JSON.stringify(c).replaceAll("KEY", "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw")));
+
 const redactionCases = [
   { name: "access", text: `token=grada_${good} done`, expect: "token=grada_*** done" },
   { name: "refresh", text: "refresh gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK used", expect: "refresh gradr_*** used" },
@@ -470,7 +497,7 @@ write("tokens.json", {
   max_lifetime_seconds: 600,
   cases: tokenCases,
 });
-write("bearer.json", { cases: bearerCases });
+write("bearer.json", { cases: bearerCases, classify: classifyCases });
 write("redaction.json", { cases: redactionCases, timing: timingCases });
 console.log(
   `wrote ${tokenCases.length} token, ${bearerCases.length} bearer and ${redactionCases.length} redaction vectors to ${OUT}`,
