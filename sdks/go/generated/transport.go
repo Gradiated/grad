@@ -26,7 +26,7 @@ import (
 )
 
 // SDKVersion is the version reported in the User-Agent header.
-const SDKVersion = "0.2.0-alpha.20"
+const SDKVersion = "0.2.0-alpha.21"
 
 // Defaults for the transport.
 const (
