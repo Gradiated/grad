@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -153,7 +153,8 @@ const fileStore = (file: string): LoginStore => ({
     }
   },
   save: async (login) => {
-    await writeFile(file, JSON.stringify(login));
+    await writeFile(`${file}.tmp`, JSON.stringify(login));
+    await rename(`${file}.tmp`, file);
   },
   lock: (fn) => withFileLock(`${file}.lock`, fn),
 });

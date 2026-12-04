@@ -19,7 +19,8 @@ export interface StoredLogin {
  * Where a login lives (the CLI's config file, say). `lock` runs `fn` holding
  * the store's cross-process lock, so processes sharing the login don't spend
  * each other's refresh tokens; `load` inside it re-reads what another
- * process may have written.
+ * process may have written. `save` must replace the login atomically
+ * (write a temporary file, then rename it): `load` runs outside the lock too.
  */
 export interface LoginStore {
   load(): Promise<StoredLogin | null>;
