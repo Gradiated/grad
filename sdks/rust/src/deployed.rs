@@ -133,6 +133,73 @@ pub(crate) fn typed(err: Error, what: &str) -> Error {
     model_error(kind, &code, message, Some(err))
 }
 
+/// How long a request may run past its caller's deadline to finish, so its connection goes back
+/// to the pool instead of being torn down: a new connection's TCP and TLS handshakes can take
+/// longer than a whole router deadline, so tearing one down could make every later call time
+/// out too.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Requests per handle that may run past their deadline at once; the rest stop at it.
+pub const MAX_DRAINING: usize = 8;
+
+/// A handle's places for requests that may outlive their caller (shared by its clones).
+pub(crate) type Drain = Arc<tokio::sync::Semaphore>;
+
+pub(crate) fn drain() -> Drain {
+    Arc::new(tokio::sync::Semaphore::new(MAX_DRAINING))
+}
+
+/// Run `request` (one request that reads its whole body) for a caller that may stop waiting at
+/// its deadline. With a free place in `drain` it runs as its own task: when the caller gives up,
+/// it may finish for [`DRAIN_GRACE`] more, so its connection returns to the pool warm, and is
+/// stopped after that. Without one it runs in the caller's future and stops with it.
+pub(crate) async fn outliving<T: Send + 'static>(
+    drain: &Drain,
+    request: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let Ok(place) = drain.clone().try_acquire_owned() else {
+        return request.await;
+    };
+    let mut task = Detached(Some(tokio::spawn(async move {
+        let _place = place;
+        request.await
+    })));
+    let joined = task.0.as_mut().expect("the task is set").await;
+    task.0 = None;
+    match joined {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(Error::Connection {
+            method: "POST".into(),
+            url: String::new(),
+            cause: err.to_string(),
+        }),
+    }
+}
+
+/// A request task whose caller may stop waiting for it (dropped before it finished).
+struct Detached<T: Send + 'static>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T: Send + 'static> Drop for Detached<T> {
+    fn drop(&mut self) {
+        let Some(task) = self.0.take() else { return };
+        if task.is_finished() {
+            return;
+        }
+        let abort = task.abort_handle();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if tokio::time::timeout(DRAIN_GRACE, task).await.is_err() {
+                        abort.abort();
+                    }
+                });
+            }
+            Err(_) => abort.abort(),
+        }
+    }
+}
+
 /// A model deployed on Gradiated Cloud. [`crate::Client::model`] returns one for discovery; the
 /// shape handles build on it. Creating one makes no network call.
 #[derive(Clone)]
@@ -143,6 +210,7 @@ pub struct DeployedModel {
     pub(crate) shape: Option<&'static str>,
     transport: Transport,
     state: Arc<Mutex<State>>,
+    drain: Drain,
 }
 
 #[derive(Default)]
@@ -177,6 +245,7 @@ impl DeployedModel {
             shape,
             transport,
             state: Arc::default(),
+            drain: drain(),
         })
     }
 
@@ -413,25 +482,31 @@ impl DeployedModel {
     pub(crate) async fn post(&self, path: &str, body: Value) -> Result<(Value, Option<String>)> {
         let mut attempt = 0;
         loop {
-            let result = self
-                .transport
-                .send(&Req::new(Method::POST, path).json(body.clone()))
-                .await;
+            let transport = self.transport.clone();
+            let req = Req::new(Method::POST, path).json(body.clone());
+            let result = outliving(&self.drain, async move {
+                let resp = transport.send(&req).await?;
+                let id = resp
+                    .headers()
+                    .get(GENERATION_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                // The whole body is read, so the connection goes back to the pool.
+                Ok((id, resp.bytes().await.ok()))
+            })
+            .await;
             let err = match result {
-                Ok(resp) => {
-                    let id = resp
-                        .headers()
-                        .get(GENERATION_ID_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let data = resp.json::<Value>().await.map_err(|_| {
-                        model_error(
-                            ModelErrorKind::Unavailable,
-                            "invalid_response",
-                            format!("{} answered with invalid JSON", self.reference),
-                            None,
-                        )
-                    })?;
+                Ok((id, body)) => {
+                    let data = body
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .ok_or_else(|| {
+                            model_error(
+                                ModelErrorKind::Unavailable,
+                                "invalid_response",
+                                format!("{} answered with invalid JSON", self.reference),
+                                None,
+                            )
+                        })?;
                     return Ok((data, id));
                 }
                 Err(err) => err,

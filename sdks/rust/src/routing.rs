@@ -218,6 +218,7 @@ pub struct Router<M = String> {
     transport: Transport,
     info: Arc<Mutex<InfoState>>,
     identity: Arc<Mutex<Option<crate::deployed::Identity>>>,
+    drain: crate::deployed::Drain,
     _m: PhantomData<fn() -> M>,
 }
 
@@ -232,6 +233,7 @@ impl<M> Clone for Router<M> {
             transport: self.transport.clone(),
             info: self.info.clone(),
             identity: self.identity.clone(),
+            drain: self.drain.clone(),
             _m: PhantomData,
         }
     }
@@ -273,6 +275,7 @@ impl<M: Candidate> Router<M> {
             transport,
             info: Arc::new(Mutex::new(InfoState::default())),
             identity: Arc::default(),
+            drain: crate::deployed::drain(),
             _m: PhantomData,
         })
     }
@@ -572,20 +575,25 @@ impl<M: Candidate> Router<M> {
         });
         let fail = |e: Error| (e, used_info);
         let req = Req::new(Method::POST, "/v1/systemone").json(body);
-        let resp = match self.transport.send(&req).await {
-            Ok(resp) => resp,
+        let transport = self.transport.clone();
+        let sent = crate::deployed::outliving(&self.drain, async move {
+            let resp = transport.send(&req).await?;
+            let id = resp
+                .headers()
+                .get(GENERATION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            // The whole body is read, so the connection goes back to the pool.
+            Ok((id, resp.bytes().await.ok()))
+        });
+        let (decision_id, body) = match sent.await {
+            Ok(sent) => sent,
             Err(Error::NotFound(_)) => return Err(fail(Error::Router("HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only)".into()))),
             Err(err) => return Err(fail(err)),
         };
-        let decision_id = resp
-            .headers()
-            .get(GENERATION_ID_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|_| fail(Error::Router("invalid JSON from /v1/systemone".into())))?;
+        let data: Value = body
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| fail(Error::Router("invalid JSON from /v1/systemone".into())))?;
         let answer = data
             .get("answers")
             .and_then(|a| a.get(QUESTION))

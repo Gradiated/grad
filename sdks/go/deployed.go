@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
@@ -176,6 +177,8 @@ type DeployedModel struct {
 	at      time.Time
 	loading *contractLoad
 	checked string
+	// draining counts this handle's requests running past their deadline (see drained).
+	draining atomic.Int32
 }
 
 type contractLoad struct {
@@ -403,11 +406,13 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 	}
 	for attempt := 0; ; attempt++ {
 		var id string
-		opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) { id = info.Header.Get(generationIDHeader) })}
-		if deadline, ok := ctx.Deadline(); ok {
-			opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
-		}
-		err := api.T.DoJSON(ctx, generated.RequestSpec{Method: "POST", Path: path, Body: body}, out, opts...)
+		err := drained(ctx, &m.draining, "POST", path, func(ctx context.Context) error {
+			opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) { id = info.Header.Get(generationIDHeader) })}
+			if deadline, ok := ctx.Deadline(); ok {
+				opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
+			}
+			return api.T.DoJSON(ctx, generated.RequestSpec{Method: "POST", Path: path, Body: body}, out, opts...)
+		})
 		if err == nil {
 			return id, nil
 		}
@@ -443,6 +448,44 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 			return "", modelError(ErrDeadlineExceeded, "timeout", fmt.Sprintf("grad: %s didn't answer within the timeout", m.Ref), ctx.Err())
 		}
 		return "", typedModelError(err, m.Ref.String())
+	}
+}
+
+// DrainGrace is how long a deployed-model request may keep running after its caller's deadline,
+// so that it finishes and its connection goes back to the pool instead of being closed: from far
+// away a new connection's TCP and TLS handshakes can take longer than a whole router deadline, so
+// closing it at every timeout could make every later call time out too.
+const DrainGrace = 2 * time.Second
+
+// maxDraining bounds a handle's requests running past their deadline at once.
+const maxDraining = 8
+
+// drained runs one request, do, for a caller whose ctx has a deadline. While fewer than
+// maxDraining of the handle's requests are running past theirs, do gets its own goroutine and
+// DrainGrace more time: the caller still returns at its deadline (with the error the transport
+// gives a cancelled request), and the request finishes in the background, its body read, so its
+// connection is reused. Otherwise do runs under ctx and stops at the deadline, as before.
+func drained(ctx context.Context, draining *atomic.Int32, method, path string, do func(context.Context) error) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return do(ctx)
+	}
+	if draining.Add(1) > maxDraining {
+		draining.Add(-1)
+		return do(ctx)
+	}
+	background, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(DrainGrace))
+	done := make(chan error, 1)
+	go func() {
+		defer draining.Add(-1)
+		defer cancel()
+		done <- do(background)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, path, ctx.Err()), Cause: ctx.Err()}
 	}
 }
 

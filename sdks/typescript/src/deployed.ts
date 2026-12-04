@@ -12,6 +12,14 @@ export const CONTRACT_TTL_MS = 300_000;
 /** Milliseconds a background contract load may take (a first load also gets the caller's deadline). */
 export const CONTRACT_LOAD_TIMEOUT_MS = 10_000;
 export const DEFAULT_CONCURRENCY = 8;
+/**
+ * Milliseconds a request may run past its caller's deadline to finish, so its connection goes back
+ * to the pool instead of being torn down: a new connection's TCP and TLS handshakes can take longer
+ * than a whole router deadline, so tearing one down could make every later call time out too.
+ */
+export const DRAIN_GRACE_MS = 2_000;
+/** Requests per handle that may run past their deadline at once; the rest stop at it. */
+export const MAX_DRAINING = 8;
 const GENERATION_ID_HEADER = "x-gradiated-generation-id";
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const MAX_RETRY_AFTER_MS = 60_000;
@@ -119,12 +127,45 @@ export interface DeployedModelOptions {
   maxRetries?: number | undefined;
 }
 
+/**
+ * A handle's places for requests allowed to outlive their caller's deadline. The caller still
+ * settles at its deadline (`withDeadline`); up to {@link MAX_DRAINING} requests then finish in the
+ * background for at most {@link DRAIN_GRACE_MS} more, so their connection returns to the pool warm
+ * (aborting a request mid-flight closes its connection). The rest are aborted at the deadline.
+ */
+export class Drains {
+  #draining = 0;
+
+  /** `send` with a timeout of `left` ms, plus the grace while a place is free. */
+  run<T>(left: number, send: (timeoutMs: number) => Promise<T>): Promise<T> {
+    if (this.#draining >= MAX_DRAINING) return send(left);
+    this.#draining++;
+    let work: Promise<T>;
+    try {
+      work = send(left + DRAIN_GRACE_MS);
+    } catch (error) {
+      this.#draining--;
+      throw error;
+    }
+    const done = (): void => {
+      this.#draining--;
+    };
+    work.then(done, done);
+    return work;
+  }
+
+  get draining(): number {
+    return this.#draining;
+  }
+}
+
 /** A model deployed on Gradiated Cloud. Creating a handle makes no network call; `grad.model(name)` returns one for discovery. */
 export class DeployedModel {
   readonly ref: ModelRef;
   readonly timeoutMs: number;
   readonly maxRetries: number;
   protected readonly core: Core;
+  protected readonly drains = new Drains();
   protected shape: string | undefined;
   #contract: { contract: Contract; at: number } | undefined;
   #loading: Promise<Contract> | undefined;
@@ -280,9 +321,11 @@ export class DeployedModel {
       let id: string | null = null;
       try {
         const data = await withDeadline(
-          this.core.transport.json(
-            { method: "POST", path, json: body },
-            { timeoutMs: remaining(deadline), maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },
+          this.drains.run(remaining(deadline), (timeoutMs) =>
+            this.core.transport.json(
+              { method: "POST", path, json: body },
+              { timeoutMs, maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },
+            ),
           ),
           deadline,
           () => new DeadlineExceeded(`${refString(this.ref)} didn't answer within the timeout.`, { code: "timeout" }),

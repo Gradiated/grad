@@ -74,6 +74,15 @@ MAX_IN_FLIGHT = 64
 for a slot, and that wait doesn't count against their timeout."""
 
 
+DRAIN_GRACE = 2.0
+"""Seconds a request may run past its caller's deadline to finish, so its connection goes back to
+the pool instead of being torn down: a new connection's TCP and TLS handshakes can take longer
+than a whole router deadline, so tearing one down could make every later call time out too."""
+
+MAX_DRAINING = 8
+"""Requests per handle that may run past their deadline at once; the rest stop at it."""
+
+
 class Slots:
     """Bounds a handle's request threads. A slot is held by the thread doing the request until it
     really ends, so threads abandoned at a deadline still count until they unwind."""
@@ -82,6 +91,7 @@ class Slots:
         self._cond = threading.Condition()
         self._limit = limit
         self._used = 0
+        self._draining = 0
 
     def at_least(self, limit: int) -> None:
         with self._cond:
@@ -103,6 +113,19 @@ class Slots:
             self._used -= 1
             self._cond.notify()
 
+    def try_drain(self) -> bool:
+        """Take one of the :data:`MAX_DRAINING` places for a request allowed to outlive its
+        deadline; ``False`` when they're all taken."""
+        with self._cond:
+            if self._draining >= MAX_DRAINING:
+                return False
+            self._draining += 1
+            return True
+
+    def end_drain(self) -> None:
+        with self._cond:
+            self._draining -= 1
+
     @property
     def in_use(self) -> int:
         with self._cond:
@@ -117,17 +140,26 @@ def timed_request(
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
-    waiting at the deadline, and the thread reads the body in chunks, stopping at the deadline
-    or when the caller gives up (it also shuts the socket down so a blocked read returns at once).
-    At most one read timeout (the time left when it started) outlives the deadline."""
+    waiting at the deadline, and the thread reads the body in chunks.
+
+    The caller always gets its answer or ``TimeoutError`` by the deadline. Up to
+    :data:`MAX_DRAINING` requests per handle may then finish in the background, for at most
+    :data:`DRAIN_GRACE` more seconds, so their connection returns to the pool warm: closing it
+    would make the next call pay a new TCP and TLS handshake, which from far away doesn't fit in
+    a router's deadline, so one slow call would make every later one time out. The other
+    requests stop at the deadline (the caller shuts their socket down so a blocked read returns
+    at once). Either way the thread ends: at most one phase timeout (the time left when it
+    started) outlives its limit."""
     deadline += slots.acquire()
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
     state: dict[str, Any] = {"abandoned": False, "response": None}
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if deadline - time.monotonic() <= 0:
         slots.release()
         raise TimeoutError("timed out")
+    drain = slots.try_drain()
+    limit = deadline + DRAIN_GRACE if drain else deadline
+    remaining = limit - time.monotonic()
 
     def run() -> None:
         try:
@@ -142,23 +174,27 @@ def timed_request(
                 body = bytearray()
                 for chunk in resp.iter_raw():
                     body += chunk
-                    if state["abandoned"] or time.monotonic() >= deadline:
+                    if (state["abandoned"] and not drain) or time.monotonic() >= limit:
                         raise TimeoutError("timed out")
                 # Raw bytes with the original headers: the copy decodes any content encoding.
                 outcome["value"] = httpx.Response(
                     resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
                 )
             finally:
-                resp.close()
+                resp.close()  # Fully read, the connection goes back to the pool.
         except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
             outcome["error"] = exc
         finally:
+            if drain:
+                slots.end_drain()
             slots.release()
 
     worker = threading.Thread(target=run, name="grad-call", daemon=True)
     try:
         worker.start()
     except BaseException:
+        if drain:
+            slots.end_drain()
         slots.release()
         raise
     worker.join(max(0.0, deadline - time.monotonic()))
@@ -166,7 +202,7 @@ def timed_request(
         with lock:
             state["abandoned"] = True
             resp = state["response"]
-        if resp is not None:
+        if resp is not None and not drain:
             _shutdown(resp)
         raise TimeoutError("timed out")
     if "error" in outcome:

@@ -1,6 +1,6 @@
 import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contractFromVersion } from "./contracts.js";
 import type { Core } from "./core.js";
-import { cloudIdentity, type ModelRef, parseModelRef } from "./deployed.js";
+import { cloudIdentity, Drains, type ModelRef, parseModelRef } from "./deployed.js";
 import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
@@ -95,6 +95,7 @@ export class Router<M extends string = string> {
   readonly timeoutMs: number;
   readonly #core: Core;
   readonly #warn: Logger;
+  readonly #drains = new Drains();
   #info: RouterInfo | undefined;
   #contract: Contract | undefined;
   #infoAt = 0;
@@ -239,13 +240,16 @@ export class Router<M extends string = string> {
     let decisionId: string | null = null;
     let data: unknown;
     try {
-      data = await this.#core.transport.json(
-        {
-          method: "POST",
-          path: "/v1/systemone",
-          json: { model, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
-        },
-        { ...remaining(deadline), onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
+      // Past the deadline the caller has its fallback; the request may still finish to keep its connection warm.
+      data = await this.#drains.run(remaining(deadline).timeoutMs, (timeoutMs) =>
+        this.#core.transport.json(
+          {
+            method: "POST",
+            path: "/v1/systemone",
+            json: { model, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
+          },
+          { timeoutMs, maxRetries: 0, onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
+        ),
       );
     } catch (error) {
       if (error instanceof NotFoundError) {

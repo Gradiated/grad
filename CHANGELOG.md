@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **One slow router or decision call no longer makes every later call time out.** Measured in prod on 2026-12-04 with grad-sdk 0.2.0-alpha.20, from a client about 93 ms from the routers: after one `select` passed the 300 ms deadline, every later call on that handle timed out at about 300 ms, although the gateway answered each one (p50 140 ms). With the default `strict=False`, every call silently returned the fallback. The timeout closed the connection, and the next call's new TCP and TLS handshakes (a cold call took 424 ms there) can't fit in 300 ms. Now the caller still gets its answer or a timeout by the deadline, but up to 8 requests per handle may keep running for up to 2 s more, so their connection goes back to the pool warm. The other requests still stop at the deadline. This applies to router `select` and decision-model calls in all four SDKs: Python `DRAIN_GRACE`/`MAX_DRAINING` in `grad.deployed`, TypeScript `DRAIN_GRACE_MS`/`MAX_DRAINING`, Go `DrainGrace`, Rust `DRAIN_GRACE`/`MAX_DRAINING`. The 300 ms router default is unchanged. A call that has to open a new connection, such as the first call or the first after the idle connection expired (4 s in Python, Rust and Node's fetch), still costs a full handshake, so from 93 ms away it can't finish within 300 ms.
+
 ## [0.2.0-alpha.21] - 2026-12-04
 
 Dataset folds stay within a 2 GiB worker at any size and fold large backlogs in readable chunks, and run page snippets handle every run and question name. Zero new database migrations.

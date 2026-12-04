@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
@@ -117,6 +118,8 @@ type RouterHandle[M ~string] struct {
 	// failed and failedAt: the last metadata load's error, while backing off.
 	failed   error
 	failedAt time.Time
+	// draining counts this handle's selects running past their deadline (see drained).
+	draining atomic.Int32
 }
 
 // infoLoad is one background metadata load that every waiting caller shares.
@@ -422,8 +425,10 @@ func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]
 		Answers map[string]json.RawMessage `json:"answers"`
 	}
 	var decisionID string
-	err := r.do(ctx, generated.RequestSpec{Method: "POST", Path: "/v1/systemone", Body: body}, &out,
-		generated.WithResponseInfo(func(info generated.ResponseInfo) { decisionID = info.Header.Get(routerGenerationIDHeader) }))
+	err := drained(ctx, &r.draining, "POST", "/v1/systemone", func(ctx context.Context) error {
+		return r.do(ctx, generated.RequestSpec{Method: "POST", Path: "/v1/systemone", Body: body}, &out,
+			generated.WithResponseInfo(func(info generated.ResponseInfo) { decisionID = info.Header.Get(routerGenerationIDHeader) }))
+	})
 	if err != nil {
 		var notFound *NotFoundError
 		if errors.As(err, &notFound) {
