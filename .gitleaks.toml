@@ -12,6 +12,7 @@ paths = [
   '''^server/ui/test/''',
   # Auth test vectors: tokens signed by throwaway keys, and their packaged copies.
   '''^spec/fixtures/auth/''',
+  '''^scripts/auth-vectors\.mjs$''',
   '''^auth/[a-z]+/vectors/auth/''',
 ]
 # Fake keys in tests spell out 0123456789 (sk-test-0123456789, wandb-live-0123456789).
