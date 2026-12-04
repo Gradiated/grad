@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -197,6 +198,98 @@ func TestRouterCallersKeepTheirDeadlineWhenEveryAnswerIsSlow(t *testing.T) {
 	wg.Wait()
 	if elapsed := time.Since(start); elapsed > 350*time.Millisecond {
 		t.Fatalf("callers waited %v", elapsed)
+	}
+}
+
+// A decide cancelled long before its deadline stops after DrainGrace, not at deadline+DrainGrace.
+func TestDecisionCancelledEarlyStopsAfterTheGrace(t *testing.T) {
+	routes := decisionRoutes(nil)
+	served := make(chan time.Duration, 1)
+	var start atomic.Value
+	routes["POST /v1/systemone"] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+		select {
+		case <-r.Context().Done(): // The client gave up on the request.
+		case <-time.After(10 * time.Second):
+		}
+		served <- time.Since(start.Load().(time.Time))
+	}
+	srv, _ := warmServer(t, routes, nil)
+	c, _ := warmClient(srv)
+	triage, err := grad.Decision[Triage](c, "support-triage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := triage.Contract(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	start.Store(time.Now())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	if _, err := triage.Decide(ctx, "x", nil); err == nil { // The handle's 30 s timeout.
+		t.Fatal("a cancelled decide succeeded")
+	}
+	select {
+	case d := <-served:
+		if d < grad.DrainGrace || d > grad.DrainGrace+time.Second {
+			t.Fatalf("the request ran %v after the decide started; want about 100 ms + %v", d, grad.DrainGrace)
+		}
+	case <-time.After(grad.DrainGrace + 3*time.Second):
+		t.Fatal("the cancelled request still runs")
+	}
+}
+
+// More than maxDraining calls in flight must not take every place: a place is taken when the
+// caller stops waiting, so slow calls that start while many fast ones are in flight still keep
+// their connections.
+func TestRouterSlowCallsUnderLoadKeepTheirConnections(t *testing.T) {
+	routes := cloudRoutes()
+	answer := routes["POST /v1/systemone"]
+	routes["POST /v1/systemone"] = func(w http.ResponseWriter, r *http.Request, b []byte) {
+		if strings.Contains(string(b), "slow") {
+			time.Sleep(500 * time.Millisecond)
+		} else {
+			time.Sleep(150 * time.Millisecond)
+		}
+		answer(w, r, b)
+	}
+	srv, opened := warmServer(t, routes, nil)
+	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
+	c := grad.NewClient(grad.WithBaseURL(srv.URL), grad.WithAPIKey("grad_test_key"), grad.WithEnv(noEnv), grad.WithHTTPClient(hc))
+	logger, _ := logs()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates, Timeout: 300 * time.Millisecond, Logger: logger})
+	slow := []map[string]any{{"role": "user", "content": "slow"}}
+	burst := func(n int, messages []map[string]any) *sync.WaitGroup {
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = router.Select(context.Background(), messages, nil)
+			}()
+		}
+		return &wg
+	}
+	fast := burst(12, routerMessages)
+	time.Sleep(50 * time.Millisecond) // The 12 fast calls are in flight.
+	slowCalls := burst(4, slow)
+	fast.Wait()
+	slowCalls.Wait()
+	time.Sleep(600 * time.Millisecond) // The slow calls finish in the background.
+	before := opened.Load()
+	var failed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := router.Select(context.Background(), routerMessages, &grad.SelectOptions{Strict: true}); err != nil {
+				failed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := opened.Load() - before; n != 0 || failed.Load() != 0 {
+		t.Fatalf("the burst opened %d new connections (of %d), %d calls failed", n, before, failed.Load())
 	}
 }
 

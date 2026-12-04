@@ -146,49 +146,65 @@ def timed_request(
     trickling body could outlast them: the request runs on its own thread, the caller stops
     waiting at the deadline, and the thread reads the body in chunks.
 
-    The caller always gets its answer or ``TimeoutError`` by the deadline. Up to
-    :data:`MAX_DRAINING` requests per handle may then finish in the background, for at most
-    :data:`DRAIN_GRACE` more seconds, so their connection returns to the pool warm: closing it
-    would make the next call pay a new TCP and TLS handshake, which from far away doesn't fit in
-    a router's deadline, so one slow call would make every later one time out. The other
-    requests stop at the deadline (the caller shuts their socket down so a blocked read returns
-    at once). Either way the thread ends: at most one phase timeout (the time left when it
-    started) outlives its limit.
+    The caller always gets its answer or ``TimeoutError`` by the deadline. The request itself
+    may run until ``deadline + DRAIN_GRACE``: at the deadline it takes one of the handle's
+    :data:`MAX_DRAINING` drain places if one is free and finishes in the background, so its
+    connection returns to the pool warm (closing it would make the next call pay a new TCP and
+    TLS handshake, which from far away needn't fit in a router's deadline). Without a place it
+    is stopped at once. Either way its socket is shut down when its time is up, so the thread
+    ends; only a connection still being opened can't be stopped early, and its connect times
+    out by the same limit.
 
-    A request sent on a reused connection that the server had closed (it fails before any
-    answer) is sent once more at once, on a new connection, while time is left: inference
-    requests are idempotent, and httpx retries no POST itself."""
+    A request sent on a reused connection that fails before any answer (the server, a NAT or a
+    load balancer had dropped it) is sent once more at once, on a new connection, while the
+    caller still waits: inference requests are idempotent, and httpx retries no POST itself.
+    The server may have read the request before dropping the connection, so this can, rarely,
+    run it twice."""
     deadline += slots.acquire()
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
-    state: dict[str, Any] = {"abandoned": False, "response": None}
+    state: dict[str, Any] = {
+        "abandoned": False, "killed": False, "closing": False, "done": False,
+        "drain": False, "timer": None, "response": None, "extensions": None,
+    }
     if deadline - time.monotonic() <= 0:
         slots.release()
         raise TimeoutError("timed out")
-    drain = slots.try_drain()
-    limit = deadline + DRAIN_GRACE if drain else deadline
+    limit = deadline + DRAIN_GRACE
+
+    def kill() -> None:
+        """Stop the request: shut its connection's socket down, which unblocks any read or write."""
+        with lock:
+            state["killed"] = True
+            if state["closing"] or state["done"]:
+                return  # The connection is back in the pool, or about to be: not ours to close.
+            resp, extensions = state["response"], state["extensions"]
+            stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, extensions)
+            _shutdown_stream(stream)
 
     def send() -> httpx.Response:
         """Send the request; once more, at once, if a reused connection turns out to have been
-        closed by the server (it answers nothing; the request is idempotent)."""
+        dropped before any answer."""
         for attempt in range(2):
             used = {"traced": False, "connected": False}
 
             def trace(event: str, info: Mapping[str, Any]) -> None:
                 used["traced"] = True
-                used["connected"] |= event.startswith("connection.connect_")
+                used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
 
             left = limit - time.monotonic()
-            if left <= 0:
+            if left <= 0 or state["killed"]:
                 raise TimeoutError("timed out")
             request = http.build_request(
                 method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
             )
+            with lock:
+                state["extensions"] = request.extensions
             try:
                 return http.send(request, stream=True)
             except STALE_CONNECTION_ERRORS:
                 reused = used["traced"] and not used["connected"]
-                if attempt or not reused or (state["abandoned"] and not drain):
+                if attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
                     raise
         raise AssertionError("unreachable")
 
@@ -204,18 +220,25 @@ def timed_request(
                 body = bytearray()
                 for chunk in resp.iter_raw():
                     body += chunk
-                    if (state["abandoned"] and not drain) or time.monotonic() >= limit:
+                    if state["killed"] or time.monotonic() >= limit:
                         raise TimeoutError("timed out")
                 # Raw bytes with the original headers: the copy decodes any content encoding.
                 outcome["value"] = httpx.Response(
                     resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
                 )
             finally:
+                with lock:
+                    state["closing"] = True
                 resp.close()  # Fully read, the connection goes back to the pool.
         except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
             outcome["error"] = exc
         finally:
-            if drain:
+            with lock:
+                state["done"] = True
+                drained, timer = state["drain"], state["timer"]
+            if timer is not None:
+                timer.cancel()
+            if drained:
                 slots.end_drain()
             slots.release()
 
@@ -223,27 +246,48 @@ def timed_request(
     try:
         worker.start()
     except BaseException:
-        if drain:
-            slots.end_drain()
         slots.release()
         raise
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
+        # The caller gives up now; the request drains if a place is free, else it stops.
         with lock:
             state["abandoned"] = True
-            resp = state["response"]
-        if resp is not None and not drain:
-            _shutdown(resp)
+            drain = not state["done"] and slots.try_drain()
+            state["drain"] = drain
+            if drain:
+                state["timer"] = timer = threading.Timer(max(0.0, limit - time.monotonic()), kill)
+                timer.daemon = True
+        if drain:
+            timer.start()
+        else:
+            kill()
         raise TimeoutError("timed out")
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"], deadline
 
 
-def _shutdown(resp: httpx.Response) -> None:
-    """Unblock a read in progress on ``resp``'s connection (closing a socket another thread is
-    reading from doesn't wake it; shutting it down does)."""
-    stream = resp.extensions.get("network_stream")
+def _pending_stream(http: httpx.Client, extensions: Any) -> Any:
+    """The network stream of the pooled connection carrying the request whose extensions are
+    ``extensions`` before its response arrives (httpcore internals; ``None`` when it can't be
+    found: another transport, or no connection yet)."""
+    if extensions is None:
+        return None
+    try:
+        pool = http._transport._pool  # type: ignore[attr-defined]
+        for pending in list(pool._requests):
+            if pending.request.extensions is extensions:
+                connection = getattr(pending.connection, "_connection", None)
+                return getattr(connection, "_network_stream", None)
+    except Exception:  # noqa: BLE001 - best effort: the phase timeouts still bound the request
+        return None
+    return None
+
+
+def _shutdown_stream(stream: Any) -> None:
+    """Unblock a read or write in progress on ``stream``'s socket (closing a socket another
+    thread is reading from doesn't wake it; shutting it down does)."""
     sock = stream.get_extra_info("socket") if stream is not None else None
     if sock is not None:
         try:

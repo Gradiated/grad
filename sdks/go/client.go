@@ -101,11 +101,18 @@ func WithConfigFile(path string) Option { return func(s *settings) { s.configFil
 // balancer's 660 s, so a pooled connection is rarely one the network has already forgotten.
 const cloudIdleTimeout = 235 * time.Second
 
+// cloudMaxIdleConnsPerHost is how many idle connections to Gradiated Cloud stay pooled.
+const cloudMaxIdleConnsPerHost = 64
+
 // cloudHTTPClient is shared by every client of Gradiated Cloud that brings no *http.Client:
-// http.DefaultTransport's settings with idle connections kept for cloudIdleTimeout.
+// http.DefaultTransport's settings with up to cloudMaxIdleConnsPerHost idle connections kept
+// for cloudIdleTimeout.
 var cloudHTTPClient = sync.OnceValue(func() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.IdleConnTimeout = cloudIdleTimeout
+	// DefaultTransport keeps only 2 idle connections per host: a service making concurrent
+	// router calls would close the rest after each burst and pay new handshakes on the next.
+	transport.MaxIdleConnsPerHost = cloudMaxIdleConnsPerHost
 	return &http.Client{Transport: transport}
 })
 

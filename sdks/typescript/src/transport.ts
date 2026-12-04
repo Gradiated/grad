@@ -143,6 +143,11 @@ export class InferenceUnavailableError extends FeatureUnavailableError {}
 
 /** The request never produced an HTTP response (DNS, refused, reset, TLS). */
 export class APIConnectionError extends GradError {}
+/**
+ * `APIConnectionError.code` when the connection broke after the response started (reading its
+ * body): the server got the request, so sending it again could repeat it.
+ */
+export const RESPONSE_INTERRUPTED = "response_interrupted";
 /** The per-request timeout elapsed before a response (or a stream went idle). */
 export class APITimeoutError extends APIConnectionError {}
 /** The caller's AbortSignal fired. */
@@ -510,8 +515,7 @@ export const defaultSleep: Sleep = (ms, signal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
-/** Every `code` on `error` and its causes (undici puts the socket error under `cause`). */
-export const errorCodes = (error: unknown, depth = 0): string[] => {
+const errorCodes = (error: unknown, depth = 0): string[] => {
   if (!isObject(error) && !(error instanceof Error)) return [];
   if (depth > 4) return [];
   const e = error as { code?: unknown; cause?: unknown; errors?: unknown };
@@ -818,7 +822,7 @@ export class Transport implements TransportLike {
         throw new APITimeoutError(`${method} ${redactURL(url)} timed out reading the response body.`, { code: "timeout", cause: error });
       }
       throw new APIConnectionError(`${method} ${redactURL(url)} failed while reading the response: ${describeCause(error)}`, {
-        code: "connection_error",
+        code: RESPONSE_INTERRUPTED,
         cause: error,
       });
     } finally {

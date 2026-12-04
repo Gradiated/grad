@@ -583,7 +583,8 @@ impl<M: Candidate> Router<M> {
             .json(body)
             .retry_lost_connection(deadline);
         let transport = self.transport.clone();
-        let sent = crate::deployed::outliving(&self.drain, async move {
+        let url = transport.shown_url(&req);
+        let sent = crate::deployed::outliving(&self.drain, &Method::POST, url, async move {
             let resp = transport.send(&req).await?;
             let id = resp
                 .headers()

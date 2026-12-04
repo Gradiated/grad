@@ -64,8 +64,8 @@ pub(crate) struct Req {
     pub auth: bool,
     /// `Idempotency-Key` sent with every attempt of this request.
     pub idempotency_key: Option<String>,
-    /// Resend once, at once, if the connection is lost before the answer (see
-    /// [`lost_connection`]) and this instant hasn't passed.
+    /// Resend once, at once, if writing the request failed on a connection the server had closed
+    /// (see [`lost_while_writing`]) and this instant hasn't passed.
     pub retry_lost_until: Option<Instant>,
 }
 
@@ -110,10 +110,9 @@ impl Req {
         self.idempotency_key.is_some() || idempotent(&self.method)
     }
 
-    /// Resend once, immediately, when a reused connection is lost before the answer (the server
-    /// closed or reset an idle keep-alive connection as the request went out), while `deadline`
-    /// hasn't passed. For idempotent requests whose callers retry nothing else at once (deployed
-    /// models' inference calls).
+    /// Resend once, immediately, when writing the request failed because the server had already
+    /// closed or reset the connection (an idle keep-alive connection it timed out as the request
+    /// went out), while `deadline` hasn't passed. For deployed models' inference calls.
     pub fn retry_lost_connection(mut self, deadline: Instant) -> Self {
         self.retry_lost_until = Some(deadline);
         self
@@ -160,30 +159,38 @@ pub(crate) struct Transport {
     pub no_auth: bool,
 }
 
-/// Whether `err` is a connection lost after it was established and before the answer: the server
-/// closed it (`connection closed before message completed`) or reset it. Not a connect error and
-/// not a timeout. hyper-util already resends, by itself, a request whose pooled connection closed
-/// before the request was written (`retry_canceled_requests`); once the request is written it
-/// can't know whether resending is safe, so it returns this error.
-pub(crate) fn lost_connection(err: &reqwest::Error) -> bool {
+/// Whether `err` is writing the request failing on a connection the server had already closed or
+/// reset (a broken pipe, or a reset while writing): the server can't have read the request, so
+/// resending it is safe. Not a connect error or a timeout, and not a server that read the request
+/// and closed without answering (`IncompleteMessage`, or a reset while reading the answer): it may
+/// have acted on it.
+///
+/// hyper-util already resends, by itself, a request whose pooled connection was seen closed before
+/// the request was written (`retry_canceled_requests`). hyper has no public predicate for a write
+/// failure: it reports one as its `BodyWrite` kind, displayed as "error writing a body to
+/// connection" (head and body alike), with the io error as its cause.
+pub(crate) fn lost_while_writing(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
     if err.is_connect() || err.is_timeout() {
         return false;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = source {
         if let Some(h) = e.downcast_ref::<hyper::Error>() {
-            if h.is_incomplete_message() || h.is_canceled() || h.is_closed() {
-                return true;
+            if !h.to_string().starts_with("error writing") {
+                return false;
             }
-        }
-        if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            use std::io::ErrorKind::*;
-            if matches!(
-                io.kind(),
-                ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof
-            ) {
-                return true;
+            let mut cause = h.source();
+            while let Some(c) = cause {
+                if let Some(io) = c.downcast_ref::<std::io::Error>() {
+                    return matches!(
+                        io.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    );
+                }
+                cause = c.source();
             }
+            return false;
         }
         source = e.source();
     }
@@ -317,6 +324,14 @@ impl Transport {
             }
         }
         Ok(url)
+    }
+
+    /// `req`'s URL as errors show it.
+    pub(crate) fn shown_url(&self, req: &Req) -> String {
+        match self.url_for(req) {
+            Ok(url) => Self::display_url(&url),
+            Err(_) => req.path.clone(),
+        }
     }
 
     fn display_url(url: &Url) -> String {
@@ -593,7 +608,7 @@ impl Transport {
                         && req
                             .retry_lost_until
                             .is_some_and(|until| Instant::now() < until)
-                        && lost_connection(&e)
+                        && lost_while_writing(&e)
                     {
                         resent_lost = true;
                         continue;

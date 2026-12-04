@@ -149,53 +149,62 @@ pub(crate) fn drain() -> Drain {
     Arc::new(tokio::sync::Semaphore::new(MAX_DRAINING))
 }
 
-/// Run `request` (one request that reads its whole body) for a caller that may stop waiting at
-/// its deadline. With a free place in `drain` it runs as its own task: when the caller gives up,
-/// it may finish for [`DRAIN_GRACE`] more, so its connection returns to the pool warm, and is
-/// stopped after that. Without one it runs in the caller's future and stops with it.
+/// Run `request` (one request that reads its whole body; `method` and `url` describe it) as its
+/// own task, for a caller that may stop waiting at its deadline. When the caller gives up, the
+/// request may finish for [`DRAIN_GRACE`] more if one of the handle's [`MAX_DRAINING`] places is
+/// free then, so its connection returns to the pool warm, and is stopped after that; without a
+/// place it's stopped at once.
 pub(crate) async fn outliving<T: Send + 'static>(
     drain: &Drain,
+    method: &Method,
+    url: String,
     request: impl std::future::Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    let Ok(place) = drain.clone().try_acquire_owned() else {
-        return request.await;
+    let mut task = Detached {
+        task: Some(tokio::spawn(request)),
+        drain: drain.clone(),
     };
-    let mut task = Detached(Some(tokio::spawn(async move {
-        let _place = place;
-        request.await
-    })));
-    let joined = task.0.as_mut().expect("the task is set").await;
-    task.0 = None;
+    let joined = task.task.as_mut().expect("the task is set").await;
+    task.task = None;
     match joined {
         Ok(result) => result,
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(err) => Err(Error::Connection {
-            method: "POST".into(),
-            url: String::new(),
+            method: method.to_string(),
+            url,
             cause: err.to_string(),
         }),
     }
 }
 
 /// A request task whose caller may stop waiting for it (dropped before it finished).
-struct Detached<T: Send + 'static>(Option<tokio::task::JoinHandle<T>>);
+struct Detached<T: Send + 'static> {
+    task: Option<tokio::task::JoinHandle<T>>,
+    drain: Drain,
+}
 
 impl<T: Send + 'static> Drop for Detached<T> {
     fn drop(&mut self) {
-        let Some(task) = self.0.take() else { return };
+        let Some(task) = self.task.take() else { return };
         if task.is_finished() {
             return;
         }
+        // The caller gave up: a place is taken now, not at the start, so calls that finished in
+        // time never keep a slow one from draining.
         let abort = task.abort_handle();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
+        match (
+            self.drain.clone().try_acquire_owned(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            (Ok(place), Ok(runtime)) => {
                 runtime.spawn(async move {
+                    let _place = place;
                     if tokio::time::timeout(DRAIN_GRACE, task).await.is_err() {
                         abort.abort();
                     }
                 });
             }
-            Err(_) => abort.abort(),
+            _ => abort.abort(),
         }
     }
 }
@@ -491,7 +500,8 @@ impl DeployedModel {
             let req = Req::new(Method::POST, path)
                 .json(body.clone())
                 .retry_lost_connection(deadline);
-            let result = outliving(&self.drain, async move {
+            let url = transport.shown_url(&req);
+            let result = outliving(&self.drain, &Method::POST, url, async move {
                 let resp = transport.send(&req).await?;
                 let id = resp
                     .headers()

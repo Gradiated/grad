@@ -241,16 +241,16 @@ export class Router<M extends string = string> {
     let data: unknown;
     try {
       // Past the deadline the caller has its fallback; the request may still finish to keep its
-      // connection warm. A request on a connection the server had closed is sent again once.
+      // connection warm. Never resent: the server may already have answered it.
       remaining(deadline);
-      data = await this.#drains.run(deadline, (timeoutMs) =>
+      data = await this.#drains.run(deadline, (timeoutMs, signal) =>
         this.#core.transport.json(
           {
             method: "POST",
             path: "/v1/systemone",
             json: { model, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
           },
-          { timeoutMs, maxRetries: 0, onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
+          { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
         ),
       );
     } catch (error) {

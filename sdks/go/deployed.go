@@ -452,35 +452,59 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 	}
 }
 
-// DrainGrace is how long a deployed-model request may keep running after its caller's deadline,
+// DrainGrace is how long a deployed-model request may keep running after its caller stops waiting
+// (its deadline passes or it is cancelled),
 // so that it finishes and its connection goes back to the pool instead of being closed: from far
 // away a new connection's TCP and TLS handshakes can take longer than a whole router deadline, so
 // closing it at every timeout could make every later call time out too.
 const DrainGrace = 2 * time.Second
 
-// maxDraining bounds a handle's requests running past their deadline at once.
+// maxDraining bounds a handle's requests running on after their caller stopped waiting.
 const maxDraining = 8
 
-// drained runs one request, do, for a caller whose ctx has a deadline. While fewer than
-// maxDraining of the handle's requests are running past theirs, do gets its own goroutine and
-// DrainGrace more time: the caller still returns at its deadline (with the error the transport
-// gives a cancelled request), and the request finishes in the background, its body read, so its
-// connection is reused. Otherwise do runs under ctx and stops at the deadline, as before. Either
-// way a request lost on a stale pooled connection is retried once (see retryStale).
+// drained runs one request, do, for a caller whose ctx has a deadline, on its own goroutine and
+// context, so that a request the caller stops waiting for can finish and leave its connection in
+// the pool instead of closing it. The caller still returns when its ctx is done (with the error
+// the transport gives a cancelled request). Only then is the request's fate decided: while fewer
+// than maxDraining of the handle's requests are running on after their caller, it gets DrainGrace
+// more time from that moment and holds a place until it ends; otherwise it is cancelled at once.
+// It never runs past the caller's deadline plus DrainGrace. A request lost on a stale pooled
+// connection is retried once while the caller waits (see retryStale).
 func drained(ctx context.Context, draining *atomic.Int32, method, path string, do func(context.Context) error) error {
 	deadline, ok := ctx.Deadline()
-	if !ok || draining.Add(1) > maxDraining {
-		if ok {
-			draining.Add(-1)
-		}
+	if !ok {
 		return retryStale(ctx, ctx, do)
 	}
-	background, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(DrainGrace))
+	run, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(DrainGrace))
+	var mu sync.Mutex
+	ended, placed := false, false
+	var grace *time.Timer
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case ended:
+		case draining.Add(1) <= maxDraining:
+			placed = true
+			grace = time.AfterFunc(DrainGrace, cancel)
+		default:
+			draining.Add(-1)
+			cancel()
+		}
+	})
 	done := make(chan error, 1)
 	go func() {
-		defer draining.Add(-1)
-		defer cancel()
-		done <- retryStale(background, ctx, do)
+		err := retryStale(run, ctx, do)
+		stop()
+		cancel()
+		mu.Lock()
+		ended = true
+		if placed {
+			grace.Stop()
+			draining.Add(-1)
+		}
+		mu.Unlock()
+		done <- err
 	}()
 	select {
 	case err := <-done:

@@ -1,6 +1,6 @@
 import { type Contract, contractFromVersion, contractJson, ContractMismatch, type ContractCheck, DeployedModelError } from "./contracts.js";
 import type { Core } from "./core.js";
-import { APIConnectionError, APIError, APITimeoutError, errorCodes, GradError, NotFoundError } from "./transport.js";
+import { APIConnectionError, APIError, APITimeoutError, GradError, NotFoundError, RESPONSE_INTERRUPTED } from "./transport.js";
 
 /**
  * The base every deployed-model handle shares (docs/MODEL_CONTRACTS.md): name and version
@@ -52,7 +52,11 @@ export const usageFrom = (raw: unknown): Usage => {
 export const typedError = (error: unknown, what: string): GradError => {
   if (error instanceof DeployedModelError) return error;
   if (error instanceof APITimeoutError) return new DeadlineExceeded(`${what} didn't answer within the timeout.`, { code: "timeout", cause: error });
-  if (error instanceof APIConnectionError) return new Unavailable(`${what} is unreachable: ${error.message}`, { code: "connection_error", cause: error });
+  if (error instanceof APIConnectionError) {
+    return error.code === RESPONSE_INTERRUPTED
+      ? new Unavailable(`${what}'s answer broke off: ${error.message}`, { code: RESPONSE_INTERRUPTED, cause: error })
+      : new Unavailable(`${what} is unreachable: ${error.message}`, { code: "connection_error", cause: error });
+  }
   if (!(error instanceof APIError)) return error instanceof GradError ? error : new Unavailable(`${what} failed: ${String(error)}`, { code: "error", cause: error });
   const init = { code: error.code, status: error.status, requestId: error.requestId, cause: error };
   const detail = error.detail || error.title;
@@ -127,46 +131,45 @@ export interface DeployedModelOptions {
   maxRetries?: number | undefined;
 }
 
-/** Errors meaning the request's socket died (a pooled connection the server had closed), not a refusal, DNS failure or timeout. */
-const SOCKET_DIED_CODES = new Set(["UND_ERR_SOCKET", "UND_ERR_CLOSED", "ECONNRESET", "EPIPE"]);
-
-const socketDied = (error: unknown): boolean =>
-  error instanceof APIConnectionError && !(error instanceof APITimeoutError) && errorCodes(error).some((code) => SOCKET_DIED_CODES.has(code));
-
 /**
- * How a handle sends one inference request. The caller still settles at its deadline
- * (`withDeadline`); up to {@link MAX_DRAINING} requests per handle then finish in the background
- * for at most {@link DRAIN_GRACE_MS} more, so their connection returns to the pool warm (aborting
- * a request mid-flight closes its connection). The rest are aborted at the deadline. A request
- * whose socket died (the server closed a pooled connection; fetch doesn't retry a POST) is sent
- * again at once, on a new connection, while the deadline has time left.
+ * How a handle sends one inference request. Every request may run {@link DRAIN_GRACE_MS} past its
+ * deadline; the caller still settles at the deadline (`withDeadline`). At the deadline an
+ * unsettled request takes one of the handle's {@link MAX_DRAINING} places and finishes in the
+ * background, so its connection returns to the pool warm (aborting a request mid-flight closes
+ * its connection); with no place free it is aborted then. Places are taken at the deadline, not
+ * at the start, so fast calls in flight never leave a slow one without a place.
  */
 export class Drains {
   #draining = 0;
 
-  /** `send` with a timeout of the time left to `deadline`, plus the grace while a place is free. */
-  run<T>(deadline: number, send: (timeoutMs: number) => Promise<T>): Promise<T> {
-    const drain = this.#draining < MAX_DRAINING;
-    const grace = drain ? DRAIN_GRACE_MS : 0;
-    const once = (): Promise<T> => send(deadline - Date.now() + grace);
-    if (drain) this.#draining++;
-    let work: Promise<T>;
-    try {
-      work = once().catch((error: unknown) => {
-        if (!socketDied(error) || deadline - Date.now() <= 0) throw error;
-        return once();
-      });
-    } catch (error) {
-      if (drain) this.#draining--;
-      throw error;
-    }
-    if (drain) {
-      const done = (): void => {
+  /** `send` with a timeout of the time left to `deadline` plus the grace, and a signal that aborts it at the deadline if no place is free. */
+  run<T>(deadline: number, send: (timeoutMs: number, signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const work = send(deadline - Date.now() + DRAIN_GRACE_MS, controller.signal);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = (): void => {
+      settled = true;
+      clearTimeout(timer);
+    };
+    work.then(done, done);
+    timer = setTimeout(() => {
+      if (settled) return;
+      if (this.#draining >= MAX_DRAINING) {
+        controller.abort();
+        return;
+      }
+      this.#draining++;
+      const release = (): void => {
         this.#draining--;
       };
-      work.then(done, done);
-    }
-    return work;
+      work.then(release, release);
+    }, Math.max(0, deadline - Date.now()));
+    // Aborted at the deadline: the caller sees the timeout, not the abort.
+    return work.catch((error: unknown) => {
+      if (controller.signal.aborted) throw new APITimeoutError("timed out", { code: "timeout", cause: error });
+      throw error;
+    });
   }
 
   get draining(): number {
@@ -337,10 +340,10 @@ export class DeployedModel {
       try {
         remaining(deadline);
         const data = await withDeadline(
-          this.drains.run(deadline, (timeoutMs) =>
+          this.drains.run(deadline, (timeoutMs, signal) =>
             this.core.transport.json(
               { method: "POST", path, json: body },
-              { timeoutMs, maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },
+              { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },
             ),
           ),
           deadline,
@@ -349,7 +352,11 @@ export class DeployedModel {
         return { data, id };
       } catch (error) {
         const status = error instanceof APIError ? error.status : undefined;
-        const transient = status === undefined ? error instanceof APIConnectionError && !(error instanceof APITimeoutError) : RETRY_STATUSES.has(status);
+        // Never resent once the server started answering: the body broke off mid-read.
+        const transient =
+          status === undefined
+            ? error instanceof APIConnectionError && !(error instanceof APITimeoutError) && error.code !== RESPONSE_INTERRUPTED
+            : RETRY_STATUSES.has(status);
         if (transient && attempt < this.maxRetries) {
           const wait = (error instanceof APIError ? error.retryAfterMs : undefined) ?? Math.min(8_000, 500 * 2 ** attempt) * (0.5 + Math.random() / 2);
           if (wait <= MAX_RETRY_AFTER_MS && Date.now() + wait < deadline) {
