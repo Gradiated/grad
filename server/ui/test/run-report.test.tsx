@@ -104,7 +104,8 @@ describe("run-report model", () => {
     expect(pyField("escalate")).toEqual({ attr: "escalate", alias: null });
     expect(pyField("needs-escalation")).toEqual({ attr: "needs_escalation", alias: "needs-escalation" });
     expect(pyField("class")).toEqual({ attr: "class_", alias: "class" });
-    expect(pyField("2fa")).toEqual({ attr: "_2fa", alias: "2fa" });
+    expect(pyField("2fa")).toEqual({ attr: "q_2fa", alias: "2fa" });
+    expect(pyField("_hidden")).toEqual({ attr: "hidden", alias: "_hidden" }); // Pydantic keeps _names private
     const q = { type: "noul" as const, text: "Escalate?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
     const py = decisionPython("triage", { "needs-escalation": q });
     expect(py).toContain('needs_escalation: bool = Field(alias="needs-escalation", description="Escalate?")');
@@ -125,6 +126,10 @@ describe("run-report model", () => {
     expect(py).toContain("class Model123Triage(BaseModel):");
     expect(py).toContain('needs_escalation_2: bool = Field(alias="needs_escalation", description="Escalate?")');
     expect(decisionTypeScript("123-triage", { escalate: q } as never)).toContain("const Model123Triage = z.object({");
+    expect(decisionPydantic("none", { escalate: q } as never)).toContain("class ModelNone(BaseModel):");
+    expect(decisionZod("t", JSON.parse(`{"__proto__": ${JSON.stringify(q)}}`))).toContain('["__proto__"]: z.boolean()');
+    const sparse = { type: "score" as const, text: "Rate", options: ["1", "3", "5"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
+    expect(scoreScale(sparse as never)).toEqual({ kind: "ints", values: [1, 3, 5] });
   });
 
   it("gives score fields the trained scale", () => {

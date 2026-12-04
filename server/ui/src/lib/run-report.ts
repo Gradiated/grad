@@ -166,8 +166,12 @@ export const pyFields = (names: string[]): Map<string, { attr: string; alias: st
 };
 
 export const pyField = (name: string): { attr: string; alias: string | null } => {
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !PY_KEYWORDS.has(name)) return { attr: name, alias: null };
-  const cleaned = (name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "field") + (PY_KEYWORDS.has(name) ? "_" : "");
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(name) && !PY_KEYWORDS.has(name)) return { attr: name, alias: null };
+  // Pydantic keeps leading-underscore names private: an attribute never starts with one.
+  const stripped = name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+/, "");
+  const cleaned =
+    (!stripped || /^[0-9]/.test(stripped) ? `q_${stripped}` : stripped) +
+    (PY_KEYWORDS.has(name) ? "_" : "");
   return { attr: cleaned, alias: name };
 };
 /** The schema's class name: a run name in PascalCase, prefixed when it starts with a digit. */
@@ -178,7 +182,7 @@ const pascal = (name: string): string => {
       .filter(Boolean)
       .map((w) => w[0]!.toUpperCase() + w.slice(1))
       .join("") || "Decision";
-  return /^[0-9]/.test(joined) ? `Model${joined}` : joined;
+  return /^[0-9]/.test(joined) || PY_KEYWORDS.has(joined) ? `Model${joined}` : joined;
 };
 
 /** `router.select()` in Python, typed with this run's candidates. */
@@ -243,6 +247,8 @@ export const scoreScale = (q: DecisionQuestionReport): ScoreScale => {
   if (numbers.every((n): n is number => n !== null)) {
     const range = consecutive(numbers);
     if (range) return range;
+    // Sparse numbers ("1", "3", "5") are those ints, ascending as the SDKs read an int enum.
+    if (numbers.every((n, i) => Number.isInteger(n) && (i === 0 || n > numbers[i - 1]!))) return { kind: "ints", values: numbers };
   }
   if (Object.keys(text).length === 0) return { kind: "ordinal", names: q.options };
   return { kind: "range", lo: 0, hi: q.options.length - 1 };
@@ -282,7 +288,8 @@ const tsAccess = (field: string): string => (tsIdentifier.test(field) ? `.${fiel
 export const decisionZod = (name: string, questions: Record<string, DecisionQuestionReport>): string => {
   const lines = [`const ${pascal(name)} = z.object({`];
   for (const [field, q] of Object.entries(questions)) {
-    const key = tsIdentifier.test(field) ? field : JSON.stringify(field);
+    // `__proto__:` (quoted or not) would set the prototype, not a field: compute it.
+    const key = field === "__proto__" ? `[${JSON.stringify(field)}]` : tsIdentifier.test(field) ? field : JSON.stringify(field);
     const desc = `.describe(${JSON.stringify(describe(field, q))})`;
     if (q.type === "noul") lines.push(`  ${key}: z.boolean()${desc},`);
     else if (q.type === "choice") lines.push(`  ${key}: z.enum([${options(q).map((o) => JSON.stringify(o)).join(", ")}])${desc},`);
