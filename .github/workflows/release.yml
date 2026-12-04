@@ -212,15 +212,36 @@ jobs:
           pnpm -C sdks/typescript build
 
       # npm 11.5.1+ publishes with Trusted Publishing (OIDC); provenance comes from publishConfig.
-      # A package npm doesn't know yet (@gradiated/auth's first release) needs NPM_TOKEN once.
+      # Re-runnable: a version npm already has is skipped. Trusted Publishing can't be set up
+      # for a package npm doesn't know yet, so a first publish (@gradiated/auth's) uses
+      # NPM_TOKEN, or is done by hand beforehand and skipped here. Each package is tried
+      # even when another fails; the job fails if any did.
       - name: Publish
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           npm install -g npm@11.21.3
-          if [ -n "$NPM_TOKEN" ]; then
-            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
-          fi
-          (cd auth/typescript && npm publish --tag "$DIST_TAG")
-          (cd sdks/typescript && npm publish --tag "$DIST_TAG")
+          token_config="$RUNNER_TEMP/npm-bootstrap.npmrc"
+          publish() {
+            local dir=$1 name
+            name=$(node -p "require('./$dir/package.json').name")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "$name@$VERSION is already on npm: skipped."
+            elif npm view "$name" name >/dev/null 2>&1; then
+              (cd "$dir" && npm publish --tag "$DIST_TAG")
+            elif [ -n "$NPM_TOKEN" ]; then
+              echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$token_config"
+              (cd "$dir" && npm publish --tag "$DIST_TAG" --userconfig "$token_config")
+              rm -f "$token_config"
+            else
+              echo "::error::$name is new to npm: publish $name@$VERSION by hand once, or set the NPM_TOKEN secret, then re-run this job."
+              return 1
+            fi
+          }
+          status=0
+          publish auth/typescript || status=1
+          publish sdks/typescript || status=1
+          exit $status
 
   crates:
     name: Publish grad-sdk and grad-cli to crates.io
