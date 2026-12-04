@@ -144,21 +144,58 @@ const PY_KEYWORDS = new Set(
 );
 
 /**
- * A question's Pydantic field: its name when that is a Python identifier, else a cleaned
- * attribute with `alias=` carrying the trained name, so the schema (and the deployed
- * version's check) still sees `needs-escalation`.
+ * Every question's Pydantic field, with attributes kept unique: names that clean to the same
+ * attribute (`needs-escalation`, `needs_escalation`) get `_2`, `_3` ... and the trained name as alias.
+ */
+export const pyFields = (names: string[]): Map<string, { attr: string; alias: string | null }> => {
+  const used = new Set<string>();
+  const out = new Map<string, { attr: string; alias: string | null }>();
+  for (const name of names) {
+    const field = pyField(name);
+    let attr = field.attr;
+    for (let i = 2; used.has(attr); i++) attr = `${field.attr}_${i}`;
+    used.add(attr);
+    out.set(name, { attr, alias: attr === name ? null : name });
+  }
+  return out;
+};
+
+/**
+ * BaseModel members a field can't shadow (Pydantic v2: `model_*` is its
+ * namespace; the rest are its v1-compatible methods).
+ */
+const PYDANTIC_RESERVED = new Set(["copy", "dict", "json", "schema", "schema_json", "validate", "construct", "parse_obj", "parse_raw", "parse_file", "from_orm", "update_forward_refs"]);
+
+const pyUsable = (attr: string) => /^[A-Za-z][A-Za-z0-9_]*$/.test(attr) && !PY_KEYWORDS.has(attr) && !PYDANTIC_RESERVED.has(attr) && !attr.startsWith("model_");
+
+/**
+ * A question's Pydantic field: its name when that is a usable attribute (an
+ * identifier that is not a keyword, private-looking, or a BaseModel member),
+ * else a cleaned attribute with `alias=` carrying the trained name, so the
+ * schema (and the deployed version's check) still sees it.
  */
 export const pyField = (name: string): { attr: string; alias: string | null } => {
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !PY_KEYWORDS.has(name)) return { attr: name, alias: null };
-  const cleaned = (name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "field") + (PY_KEYWORDS.has(name) ? "_" : "");
-  return { attr: cleaned, alias: name };
+  if (pyUsable(name)) return { attr: name, alias: null };
+  // Pydantic keeps leading-underscore names private: an attribute never starts with one.
+  let attr = name.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+/, "");
+  if (!attr || /^[0-9]/.test(attr) || attr.startsWith("model_") || PYDANTIC_RESERVED.has(attr)) attr = `q_${attr}`;
+  if (PY_KEYWORDS.has(attr)) attr = `${attr}_`;
+  return { attr, alias: name };
 };
-const pascal = (name: string): string =>
-  name
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean)
-    .map((w) => w[0]!.toUpperCase() + w.slice(1))
-    .join("") || "Decision";
+
+/** Names the snippets import or declare: a schema class or const can't take one. */
+const SNIPPET_NAMES = new Set(["Grad", "BaseModel", "Field", "Literal", "Annotated", "Models"]);
+
+/** The schema's class name: a run name in PascalCase, prefixed when it would start with a digit, be a keyword or shadow a snippet name. */
+const pascal = (name: string): string => {
+  const joined =
+    name
+      .split(/[^A-Za-z0-9]+/)
+      .filter(Boolean)
+      .map((w) => w[0]!.toUpperCase() + w.slice(1))
+      .join("") || "Decision";
+  return /^[0-9]/.test(joined) || PY_KEYWORDS.has(joined) || SNIPPET_NAMES.has(joined) ? `Model${joined}` : joined;
+};
 
 /** `router.select()` in Python, typed with this run's candidates. */
 export const routerPython = (model: string, candidates: string[]): string =>
@@ -222,6 +259,8 @@ export const scoreScale = (q: DecisionQuestionReport): ScoreScale => {
   if (numbers.every((n): n is number => n !== null)) {
     const range = consecutive(numbers);
     if (range) return range;
+    // Sparse numbers ("1", "3", "5") are those ints, ascending as the SDKs read an int enum.
+    if (numbers.every((n, i) => Number.isInteger(n) && (i === 0 || n > numbers[i - 1]!))) return { kind: "ints", values: numbers };
   }
   if (Object.keys(text).length === 0) return { kind: "ordinal", names: q.options };
   return { kind: "range", lo: 0, hi: q.options.length - 1 };
@@ -234,8 +273,9 @@ export const decisionPydantic = (name: string, questions: Record<string, Decisio
   const cls = pascal(name);
   const body: string[] = [];
   let ordinal = false;
+  const fields = pyFields(Object.keys(questions));
   for (const [field, q] of Object.entries(questions)) {
-    const { attr, alias } = pyField(field);
+    const { attr, alias } = fields.get(field)!;
     const args = (...extra: string[]) => [...(alias ? [`alias=${pyString(alias)}`] : []), ...extra, `description=${pyString(describe(field, q))}`].join(", ");
     if (q.type === "noul") body.push(`    ${attr}: bool = Field(${args()})`);
     else if (q.type === "choice") body.push(`    ${attr}: Literal[${options(q).map(pyString).join(", ")}] = Field(${args()})`);
@@ -260,7 +300,8 @@ const tsAccess = (field: string): string => (tsIdentifier.test(field) ? `.${fiel
 export const decisionZod = (name: string, questions: Record<string, DecisionQuestionReport>): string => {
   const lines = [`const ${pascal(name)} = z.object({`];
   for (const [field, q] of Object.entries(questions)) {
-    const key = tsIdentifier.test(field) ? field : JSON.stringify(field);
+    // `__proto__:` (quoted or not) would set the prototype, not a field: compute it.
+    const key = field === "__proto__" ? `[${JSON.stringify(field)}]` : tsIdentifier.test(field) ? field : JSON.stringify(field);
     const desc = `.describe(${JSON.stringify(describe(field, q))})`;
     if (q.type === "noul") lines.push(`  ${key}: z.boolean()${desc},`);
     else if (q.type === "choice") lines.push(`  ${key}: z.enum([${options(q).map((o) => JSON.stringify(o)).join(", ")}])${desc},`);
@@ -286,7 +327,7 @@ export const decisionPython = (model: string, questions: Record<string, Decision
     "client = grad.Grad()",
     `decision = client.decision(${pyString(model)}, schema=${cls})`,
     "r = decision.decide(state)   # a string, a dict or chat messages",
-    ...(first ? [`r.${pyField(first).attr}`, pyField(first).alias ? `r.answers[${pyString(first)}].confidence` : `r.answers.${first}.confidence`] : []),
+    ...(first ? [`r.${pyFields(Object.keys(questions)).get(first)!.attr}`, pyFields(Object.keys(questions)).get(first)!.alias ? `r.answers[${pyString(first)}].confidence` : `r.answers.${first}.confidence`] : []),
   ].join("\n");
 };
 
