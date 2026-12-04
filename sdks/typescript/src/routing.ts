@@ -1,4 +1,6 @@
+import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contractFromVersion } from "./contracts.js";
 import type { Core } from "./core.js";
+import { cloudIdentity, type ModelRef, parseModelRef } from "./deployed.js";
 import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
@@ -8,6 +10,9 @@ export const DEFAULT_ROUTER_TIMEOUT_MS = 300;
 export const ROUTER_INFO_TTL_MS = 300_000;
 /** Milliseconds a background metadata load may take; it never counts against a select's own timeout. */
 export const ROUTER_INFO_LOAD_TIMEOUT_MS = 5_000;
+
+/** After a failed metadata load, calls fall back at once for this long before another load is tried. */
+export const ROUTER_INFO_FAILURE_BACKOFF_MS = 30_000;
 
 const QUESTION = "model";
 // A promoted version can change the candidates: these answers drop the cached metadata.
@@ -24,24 +29,27 @@ export class RouterError extends GradError {
 /** A chat message as you will send it to the LLM. Sent to the router unmodified. */
 export type RouterMessage = Record<string, unknown>;
 
-export interface RouterOptions {
-  /** The model `select` returns when the router cannot answer; required so failing open needs no network call. */
-  fallback: string;
-  /** The candidates to offer (default: the router's trained candidates, read once from the API). */
-  candidates?: readonly string[] | undefined;
+/** Router candidates: an `as const` array or a Zod/Standard Schema enum of model IDs. */
+export type Candidates<M extends string> = readonly M[] | { readonly options: readonly M[] } | { readonly "~standard": { readonly types?: { readonly output: M } | undefined } };
+
+export interface RouterOptions<M extends string = string> {
+  /** The model `select` returns when the router cannot answer (default: the router's trained fallback, once its metadata has loaded). */
+  fallback?: NoInfer<M> | undefined;
+  /** The candidates to offer and type `pick.model` with: an `as const` array or `z.enum([...])` (default: the router's trained candidates). Checked against the deployed router's. */
+  candidates?: Candidates<M> | undefined;
   /** How long `select` waits before falling back (default 300 ms). */
   timeoutMs?: number | undefined;
 }
 
-export interface RouterSelectOptions {
+export interface RouterSelectOptions<M extends string = string> {
   /** Restrict this call to some trained candidates (e.g. while a provider is down). */
-  candidates?: readonly string[] | undefined;
+  candidates?: readonly M[] | undefined;
   /** Bounds the whole call (default the router's `timeoutMs`). */
   timeoutMs?: number | undefined;
   /** Throw {@link RouterError} instead of falling back. */
   strict?: boolean | undefined;
   /** The model to return on a failure for this call (default the router's, or the first of `candidates` when they leave it out). */
-  fallback?: string | undefined;
+  fallback?: M | undefined;
 }
 
 /**
@@ -50,11 +58,17 @@ export interface RouterSelectOptions {
  * and `routerVersion` can tag your LLM call's metadata to join decisions to traces. On a fallback,
  * `fallback` is true and the other fields are empty.
  */
-export interface RouterSelection {
-  model: string;
+export interface RouterSelection<M extends string = string> {
+  model: M;
   confidence: number | null;
   probabilities: Record<string, number>;
+  /** The decision ID (the gateway's generation ID). */
+  id: string | null;
+  /** The router version that answered (its name). */
+  version: string | null;
+  /** Same as `id`. */
   decisionId: string | null;
+  /** `org/name/version` of the router that answered. */
   routerVersion: string | null;
   fallback: boolean;
 }
@@ -66,91 +80,155 @@ export interface RouterInfo {
   versionName: string;
   candidates: string[];
   fallbackModel: string;
+  /** The deployed version's contract fingerprint (docs/MODEL_CONTRACTS.md). */
+  fingerprint: string;
 }
 
 type Logger = (message: string) => void;
 
-/** A router published on Gradiated Cloud. Creating one makes no network call; see `grad.router()`. */
-export class Router {
+/** A router deployed on Gradiated Cloud. Creating one makes no network call; see `grad.router()`. */
+export class Router<M extends string = string> {
   readonly name: string;
-  readonly fallback: string;
-  readonly candidates: readonly string[] | undefined;
+  readonly ref: ModelRef;
+  readonly fallback: M | undefined;
+  readonly candidates: readonly M[] | undefined;
   readonly timeoutMs: number;
   readonly #core: Core;
   readonly #warn: Logger;
   #info: RouterInfo | undefined;
+  #contract: Contract | undefined;
   #infoAt = 0;
   #loading: Promise<RouterInfo> | undefined;
+  #failed: { reason: string; at: number } | undefined;
 
-  constructor(core: Core, name: string, options: RouterOptions, warn: Logger = (m) => console.warn(m)) {
-    if (typeof name !== "string" || name.trim() === "") throw new Error("router name is required, e.g. 'acme/support-router'.");
-    if (typeof options?.fallback !== "string" || options.fallback.trim() === "") {
-      throw new Error("fallback is required: the model select() returns when the router cannot answer.");
-    }
+  constructor(core: Core, name: string, options: RouterOptions<M> = {}, warn: Logger = (m) => console.warn(m)) {
+    if (typeof name !== "string" || name.trim() === "") throw new Error("router name is required, e.g. 'support-router' or 'support-router@v3'.");
+    if (options?.fallback !== undefined && (typeof options.fallback !== "string" || options.fallback.trim() === "")) throw new Error("fallback must be a model name.");
     this.#core = core;
     this.#warn = warn;
     this.name = name.trim();
-    this.fallback = options.fallback.trim();
-    this.candidates = options.candidates !== undefined ? candidateList(options.candidates) : undefined;
-    this.timeoutMs = positive(options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS, "timeoutMs");
+    this.ref = parseModelRef(this.name);
+    this.candidates = options?.candidates !== undefined ? (candidateList(nativeCandidates(options.candidates)) as M[]) : undefined;
+    this.fallback = options?.fallback?.trim() as M | undefined;
+    if (this.fallback !== undefined && this.candidates !== undefined && !this.candidates.includes(this.fallback)) throw new Error("fallback must be one of the router's candidates.");
+    this.timeoutMs = positive(options?.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS, "timeoutMs");
   }
 
   /**
    * The model to call for `messages` (exactly as you will send them). Never throws on a router
    * failure: it returns the fallback with `fallback: true` and logs a warning, unless `strict`.
    */
-  async select(messages: readonly RouterMessage[], options: RouterSelectOptions = {}): Promise<RouterSelection> {
+  async select(messages: readonly RouterMessage[], options: RouterSelectOptions<M> = {}): Promise<RouterSelection<M>> {
     const state = messageList(messages);
-    const perCall = options.candidates !== undefined ? candidateList(options.candidates) : undefined;
-    const deadline = Date.now() + positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
-    const fromInfo = perCall === undefined && this.candidates === undefined;
-    const fallback = callFallback(options.fallback, this.fallback, perCall);
+    const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
+    const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
+    let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
+    if (chosen === undefined && this.#info === undefined) {
+      // No fallback known yet: the first metadata load (the trained fallback) gets its own budget
+      // before selecting, so failing open never has nothing to fall back to.
+      await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
+    }
+    const deadline = Date.now() + budget;
+    let usedInfo = false;
+    let offered: readonly string[] | undefined = perCall ?? this.candidates;
     try {
       return await withDeadline(
         (async () => {
-          let offered = perCall ?? this.candidates;
-          let model = this.name;
-          if (offered === undefined) {
+          let model = this.#direct();
+          if (offered === undefined || model === undefined) {
+            usedInfo = true;
             // Cached metadata (stale too, while a refresh runs), else the load; it keeps going if this call gives up.
             const info = this.#info ?? (await this.#refresh());
             if (this.#info !== undefined) void this.#refresh().catch(() => undefined);
-            offered = info.candidates;
+            offered ??= info.candidates;
             model = this.#pinned(info);
+          } else if (this.candidates !== undefined) {
+            void this.#refresh().catch(() => undefined); // Load the contract in the background to check the candidates.
           }
-          return this.#select(state, offered, model, deadline);
+          await this.#checkCached();
+          return (await this.#select(state, offered, model, deadline)) as RouterSelection<M>;
         })(),
         deadline,
       );
     } catch (error) {
-      if (fromInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
+      if (usedInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
+      if (options.strict && error instanceof ContractMismatch) throw error;
       const why = reason(error);
       if (options.strict) throw new RouterError(`Router ${this.name} failed: ${why}`, { cause: error });
-      this.#warn(`router ${this.name} failed (${why}); using fallback ${fallback}`);
-      return { model: fallback, confidence: null, probabilities: {}, decisionId: null, routerVersion: null, fallback: true };
+      chosen ??= this.#trainedFallback(offered);
+      if (chosen === undefined) throw new RouterError(`Router ${this.name} failed (${why}) before its trained fallback was known: pass fallback to fail open.`, { cause: error });
+      this.#warn(`router ${this.name} failed (${why}); using fallback ${chosen}`);
+      return { model: chosen as M, confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null, fallback: true };
     }
+  }
+
+  /** Compare this handle's candidates with the deployed router's (what `grad check` runs). */
+  async check(): Promise<ContractCheck> {
+    await this.info();
+    return checkRouter(this.candidates, this.#contract!, this.fallback);
   }
 
   /** The production version's candidates and trained fallback (cached for 5 minutes and dropped after the router rejects a request; `refresh` re-reads). */
   async info(options: { refresh?: boolean; timeoutMs?: number } = {}): Promise<RouterInfo> {
     if (options.refresh) this.#info = undefined;
     const fresh = this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS;
-    return fresh ? this.#info! : withDeadline(this.#refresh(), Date.now() + (options.timeoutMs ?? ROUTER_INFO_LOAD_TIMEOUT_MS + 1_000));
+    return fresh ? this.#info! : withDeadline(this.#refresh(true), Date.now() + (options.timeoutMs ?? ROUTER_INFO_LOAD_TIMEOUT_MS + 1_000));
   }
 
   /** `org/name/version`: the version whose candidates are offered (a production alias moves). */
-  #pinned(info: RouterInfo): string {
-    return this.name.split("/").length === 2 && info.versionName !== "" ? `${this.name}/${info.versionName}` : this.name;
+  #pinned(_info: RouterInfo): string {
+    return this.#contract?.servedAs ?? this.name;
   }
 
-  /** One background metadata load at a time, under its own budget; resolves with fresh or newly loaded metadata. */
-  #refresh(): Promise<RouterInfo> {
+  /** The model to send without reading metadata, when the name gives the organization. */
+  #direct(): string | undefined {
+    if (this.ref.org === undefined) return undefined;
+    return `${this.ref.org}/${this.ref.model}${this.ref.version ? `/${this.ref.version}` : ""}`;
+  }
+
+  subset(candidates: readonly M[]): M[] {
+    const names = candidateList(candidates) as M[];
+    const unknown = this.candidates === undefined ? [] : names.filter((n) => !this.candidates!.includes(n));
+    if (unknown.length) throw new Error(`candidates ${JSON.stringify(unknown)} aren't among the router's candidates ${JSON.stringify(this.candidates)}.`);
+    return names;
+  }
+
+  async #checkCached(): Promise<void> {
+    if (this.candidates === undefined || this.#contract === undefined || this.#info === undefined) return;
+    const check = await checkRouter(this.candidates, this.#contract, this.fallback);
+    if (!check.ok) throw new ContractMismatch(check);
+  }
+
+  #trainedFallback(offered: readonly string[] | undefined): string | undefined {
+    const trained = this.#info?.fallbackModel;
+    if (!trained) return offered?.[0];
+    return callFallback(undefined, trained, offered);
+  }
+
+  /**
+   * One background metadata load at a time, under its own budget; resolves with fresh or newly
+   * loaded metadata. Within ROUTER_INFO_FAILURE_BACKOFF_MS of a failed load it rejects at once
+   * (the call falls back) instead of loading again; `force` ignores the backoff.
+   */
+  #refresh(force = false): Promise<RouterInfo> {
     if (this.#info !== undefined && Date.now() - this.#infoAt < ROUTER_INFO_TTL_MS) return Promise.resolve(this.#info);
+    const failed = this.#failed;
+    if (this.#loading === undefined && !force && failed !== undefined && Date.now() - failed.at < ROUTER_INFO_FAILURE_BACKOFF_MS) {
+      return Promise.reject(new RouterError(failed.reason));
+    }
     this.#loading ??= this.#fetchInfo(Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)
-      .then((info) => {
-        this.#info = info;
-        this.#infoAt = Date.now();
-        return info;
-      })
+      .then(
+        (info) => {
+          this.#info = info;
+          this.#infoAt = Date.now();
+          this.#failed = undefined;
+          return info;
+        },
+        (error: unknown) => {
+          this.#failed = { reason: reason(error), at: Date.now() };
+          throw error;
+        },
+      )
       .finally(() => {
         this.#loading = undefined;
       });
@@ -189,53 +267,64 @@ export class Router {
       throw new RouterError("the router's probabilities are invalid");
     }
     if (!isProbability(confidence)) throw new RouterError("the router's confidence is invalid");
+    const routerVersion = typeof body.model === "string" ? body.model : null;
     return {
       model: choice,
       confidence,
       probabilities: probs as Record<string, number>,
+      id: decisionId,
+      version: routerVersion !== null && routerVersion.split("/").length === 3 ? routerVersion.split("/")[2]! : null,
       decisionId,
-      routerVersion: typeof body.model === "string" ? body.model : null,
+      routerVersion,
       fallback: false,
     };
   }
 
   async #fetchInfo(deadline: number): Promise<RouterInfo> {
-    const parts = this.name.split("/");
-    if ((parts.length !== 2 && parts.length !== 3) || parts.some((p) => p === "")) {
-      throw new RouterError(`router name '${this.name}' must be 'org/name' or 'org/name/version'`);
-    }
-    const get = async (path: string): Promise<Record<string, unknown>> =>
-      record(await this.#core.transport.json({ method: "GET", path }, remaining(deadline)));
-
-    const whoami = await get("/v1/whoami");
-    if (whoami.deployment_mode === "self-hosted") throw new RouterError("routers are served on Gradiated Cloud only");
-    const workspace = whoami.workspace_id;
-    if (typeof workspace !== "string" || workspace === "") throw new RouterError("could not resolve the workspace for this API key");
-
-    const base = `/api/v1/workspaces/${encodeURIComponent(workspace)}/tasks/${encodeURIComponent(parts[1]!)}`;
-    let reference = parts[2];
+    const get = async (path: string, until: number): Promise<Record<string, unknown>> =>
+      record(await this.#core.transport.json({ method: "GET", path }, remaining(until)));
+    const identity = await cloudIdentity(this.#core, get, deadline);
+    if (this.ref.org !== undefined && this.ref.org !== identity.org) throw new RouterError(`router ${this.name} belongs to another organization than this API key (${identity.org})`);
+    const base = `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/tasks/${encodeURIComponent(this.ref.model)}`;
+    let reference = this.ref.version;
     if (reference === undefined) {
-      const production = (await get(base)).production_version_id;
+      const production = (await get(base, deadline)).production_version_id;
       if (typeof production !== "string" || production === "") throw new RouterError(`router ${this.name} has no production version`);
       reference = production;
     }
-    const version = await get(`${base}/versions/${encodeURIComponent(reference)}`);
-    const adapter = record(version.adapter);
-    if (adapter.format !== "router_bundle") throw new RouterError(`${this.name} is not a router`);
-
+    const version = await get(`${base}/versions/${encodeURIComponent(reference)}`, deadline);
+    if (record(version.adapter).format !== "router_bundle" && record(version.contract).kind !== "router") throw new RouterError(`${this.name} is not a router`);
+    const contract = await contractFromVersion(this.ref.model, identity.org, version);
+    candidateList(contract.candidates);
+    this.#contract = contract;
     const info: RouterInfo = {
       name: this.name,
-      versionId: String(version.id ?? ""),
-      versionName: String(version.name ?? ""),
-      candidates: [...candidateList(adapter.candidates as readonly string[])],
-      fallbackModel: String(adapter.fallback_model ?? ""),
+      versionId: contract.versionId,
+      versionName: contract.version,
+      candidates: contract.candidates,
+      fallbackModel: contract.fallback ?? "",
+      fingerprint: contract.fingerprint,
     };
-    if (info.fallbackModel !== this.fallback) {
+    if (this.fallback !== undefined && info.fallbackModel !== this.fallback) {
       this.#warn(`router ${this.name} was trained with fallback ${info.fallbackModel}; this handle falls back to ${this.fallback}`);
+    }
+    if (this.candidates !== undefined) {
+      for (const w of (await checkRouter(this.candidates, contract, this.fallback)).warnings) this.#warn(`router ${this.name}: ${w}`);
     }
     return info;
   }
 }
+
+/** Candidates from an array, a Zod enum (`.options`) or a Standard Schema enum's JSON Schema. */
+export const nativeCandidates = (candidates: unknown): string[] => {
+  if (typeof candidates === "string") throw new Error("candidates must be an array of model IDs or an enum schema, not one string.");
+  if (Array.isArray(candidates)) return candidates.map(String);
+  const c = candidates as { options?: unknown; "~standard"?: { jsonSchema?: { output?: (o: object) => unknown } } };
+  if (Array.isArray(c?.options)) return c.options.map(String);
+  const js = c?.["~standard"]?.jsonSchema?.output?.call(c["~standard"]!.jsonSchema, { target: "draft-2020-12" });
+  if (Array.isArray(record(js).enum)) return (record(js).enum as unknown[]).map(String);
+  throw new Error("candidates must be an array of model IDs (as const) or an enum schema such as z.enum([...]).");
+};
 
 // No retries: a router answer is only useful before the LLM call it precedes.
 const remaining = (deadline: number): { timeoutMs: number; maxRetries: number } => {
@@ -273,13 +362,14 @@ const messageList = (messages: readonly RouterMessage[]): RouterMessage[] => {
 };
 
 /** A fallback this call allows: an explicit one, else the router's, else the first offered candidate. */
-const callFallback = (explicit: string | undefined, fallback: string, offered: readonly string[] | undefined): string => {
+const callFallback = (explicit: string | undefined, fallback: string | undefined, offered: readonly string[] | undefined): string => {
   if (explicit !== undefined) {
     const name = explicit.trim();
     if (name === "") throw new Error("fallback must be a model name.");
     if (offered !== undefined && !offered.includes(name)) throw new Error("fallback must be one of this call's candidates.");
     return name;
   }
+  if (fallback === undefined) throw new Error("no fallback");
   return offered === undefined || offered.includes(fallback) ? fallback : offered[0]!;
 };
 

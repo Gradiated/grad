@@ -7094,6 +7094,15 @@ fn decision_artifact() -> Value {
            "created_at": "2026-12-03T10:00:42.000Z"})
 }
 
+fn router_artifact() -> Value {
+    json!({"id": "support-router@2026-12-03-1", "name": "support-router", "version": "2026-12-03-1",
+           "format": "router_bundle", "base_model": "qwen/qwen3.5-2b", "recipe_kind": "router",
+           "sha256": "cd".repeat(32), "size_bytes": 4096, "run_id": "run_3",
+           "manifest": {"format_version": 3, "candidates": ["deepseek/deepseek-v4.1-flash", "anthropic/claude-sonnet-5.5"],
+                        "fallback_model": "anthropic/claude-sonnet-5.5"},
+           "created_at": "2026-12-03T10:00:42.000Z"})
+}
+
 fn cloud_version(qualification: &str, production: bool) -> Value {
     json!({"id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1", "task": "ticket-triage",
            "training_run_id": null, "base_model_id": "gradiated/linden-1", "status": "available",
@@ -7133,6 +7142,7 @@ fn deploy_api(
             a["manifest"]["calibrated"] = json!(false);
             Reply::json(200, a)
         }
+        ("GET", "/v1/artifacts/support-router%40latest") => Reply::json(200, router_artifact()),
         ("GET", "/v1/runs/run_1") => {
             let mut run = run_obj("run_1", "ticket-triage", "completed");
             run["artifact_id"] = json!("ticket-triage@2026-12-03-1");
@@ -7142,7 +7152,8 @@ fn deploy_api(
         ("GET", "/v1/runs/ticket-triage") => Reply::problem(404, "run_not_found", "Run not found."),
         ("POST", p)
             if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS)
-                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS) =>
+                || p == format!("/api/v1/workspaces/{}/tasks/triage/versions", WS)
+                || p == format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS) =>
         {
             let n = publishes.fetch_add(1, Ordering::SeqCst);
             let q = if n < pending_publishes {
@@ -7152,7 +7163,10 @@ fn deploy_api(
             };
             Reply::json(if n == 0 { 201 } else { 200 }, cloud_version(q, false))
         }
-        ("PUT", p) if p.ends_with("/tasks/ticket-triage/production") => {
+        ("PUT", p)
+            if p.ends_with("/tasks/ticket-triage/production")
+                || p.ends_with("/tasks/support-router/production") =>
+        {
             if promotes.fetch_add(1, Ordering::SeqCst) < busy_promotes {
                 Reply::problem(
                     503,
@@ -7241,6 +7255,44 @@ fn deploy_publishes_waits_promotes_and_prints_how_to_call_it() {
 }
 
 #[test]
+fn deploy_publishes_a_router_and_prints_how_to_select_with_it() {
+    // A router_bundle deploys the same way; the snippets ask its `model` question over the
+    // trained candidates, as router.select() does, and fall back to the trained fallback.
+    let srv = deploy_api(true, 0, 0, "passed");
+    let sb = Sandbox::new("deploy-router");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["deploy", "support-router", "--json"],
+    );
+    expect(&r, 0);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["model"], "acme/support-router");
+    assert_eq!(v["data"]["status"], "production");
+    let curl = v["data"]["call"]["curl"].as_str().unwrap();
+    assert!(curl.contains("/v1/systemone"), "{}", curl);
+    assert!(curl.contains("\"model\": {"), "{}", curl);
+    assert!(curl.contains("deepseek/deepseek-v4.1-flash"), "{}", curl);
+    let python = v["data"]["call"]["python"].as_str().unwrap();
+    assert!(
+        python.contains(
+            "Models = Literal[\"deepseek/deepseek-v4.1-flash\", \"anthropic/claude-sonnet-5.5\"]"
+        ),
+        "{}",
+        python
+    );
+    assert!(
+        python.contains(
+            "client.router(\"acme/support-router\", candidates=Models, fallback=\"anthropic/claude-sonnet-5.5\")"
+        ),
+        "{}",
+        python
+    );
+    assert!(python.contains("from grad import Grad"), "{}", python);
+    let publish = format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS);
+    assert_eq!(srv.count("POST", &publish), 1);
+}
+
+#[test]
 fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
     let sb = Sandbox::new("deploy-fail");
     // --no-wait: one publish and one promote; still untested is not an error.
@@ -7291,4 +7343,100 @@ fn deploy_reports_pending_rejected_timeouts_and_self_hosted_servers() {
     expect(&r, 6);
     assert!(r.stderr.contains("Gradiated Cloud only"), "{}", r.stderr);
     assert_eq!(srv.count("GET", "/api/v1/credentials/current"), 0);
+}
+
+/// Gradiated Cloud for `grad check`: a decision model version and a router version.
+fn check_api() -> MockServer {
+    MockServer::start(move |r| {
+        let task = |name: &str| format!("/api/v1/workspaces/{}/tasks/{}", WS, name);
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/whoami") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {"inference_evals": true}}),
+            ),
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "organization_slug": "acme"}),
+            ),
+            ("GET", p) if p == task("triage") || p == task("router") => {
+                Reply::json(200, json!({"id": WS, "production_version_id": "v1"}))
+            }
+            ("GET", p) if p == format!("{}/versions/v1", task("triage")) => Reply::json(
+                200,
+                json!({"id": "v1", "name": "v1", "adapter": {"format": "decision_bundle", "questions": {
+                    "escalate": {"type": "noul", "options": ["true", "false"], "instructions": "Escalate?", "criteria": null},
+                    "category": {"type": "choice", "options": ["billing", "technical"], "instructions": "Team?", "criteria": {"billing": null, "technical": null}},
+                }}}),
+            ),
+            ("GET", p) if p == format!("{}/versions/v1", task("router")) => Reply::json(
+                200,
+                json!({"id": "v1", "name": "v1", "adapter": {"format": "router_bundle", "candidates": ["a/m", "b/m"], "fallback_model": "b/m"}}),
+            ),
+            _ => Reply::problem(404, "not_found", "no route"),
+        }
+    })
+}
+
+#[test]
+fn check_compares_a_schema_or_candidates_with_the_deployed_version() {
+    let srv = check_api();
+    let sb = Sandbox::new("check");
+    let good = sb.dir.join("good.json");
+    std::fs::write(
+        &good,
+        json!({"type": "object", "properties": {
+            "escalate": {"type": "boolean", "description": "Escalate?"},
+            "category": {"type": "string", "enum": ["billing", "technical"], "description": "Team?"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "triage", "--schema", good.to_str().unwrap()],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("✓ triage@v1 (decision"), "{}", r.stdout);
+
+    let bad = sb.dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        json!({"type": "object", "properties": {"category": {"type": "string", "enum": ["billing", "refunds"], "description": "Team?"}}}).to_string(),
+    )
+    .unwrap();
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "check",
+            "triage",
+            "--schema",
+            bad.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    expect(&r, 5);
+    let v = r.err_json();
+    assert_eq!(
+        v["error"]["code"], "contract_mismatch",
+        "{} / {}",
+        r.stderr, r.stdout
+    );
+    let errors = v["error"]["details"]["errors"].to_string();
+    assert!(errors.contains("'refunds' is not an option"), "{}", errors);
+
+    let r = run(sb.grad(Some(&srv.url)), &["check", "triage"]);
+    expect(&r, 2);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "router", "--candidates", "a/m,b/m", "--json"],
+    );
+    expect(&r, 0);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["data"]["kind"], "router");
+    assert_eq!(v["data"]["fingerprint"], v["data"]["local_fingerprint"]);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["check", "router", "--candidates", "a/m,c/m"],
+    );
+    expect(&r, 5);
 }

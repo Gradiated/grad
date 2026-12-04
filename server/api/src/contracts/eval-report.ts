@@ -177,6 +177,13 @@ export const DecisionQuestionReportSchema = z
     text: z.string().nullable(),
     options: z.array(z.string()),
     option_text: z.record(z.string(), z.string()).optional(),
+    levels: z
+      .array(z.union([z.string(), z.number()]))
+      .optional()
+      .openapi({
+        description:
+          "Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's scale against).",
+      }),
     examples: z.object({ train: count, selection: count, report: count }),
     labels: z.object({
       train: z.record(z.string(), count),

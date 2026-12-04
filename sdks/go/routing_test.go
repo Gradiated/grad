@@ -40,7 +40,8 @@ func routerAnswer(choice string, probs map[string]float64) route {
 
 func cloudRoutes() map[string]route {
 	return map[string]route{
-		"GET /v1/whoami": jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": map[string]any{}}),
+		"GET /v1/whoami":                  jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": map[string]any{}}),
+		"GET /api/v1/credentials/current": jsonValue(200, map[string]any{"workspace_id": routerWS, "organization_slug": "acme"}),
 		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router": jsonValue(200, map[string]any{"id": "t", "name": "support-router", "production_version_id": routerVersion}),
 		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router/versions/" + routerVersion: jsonValue(200, map[string]any{
 			"id": routerVersion, "name": "2026-12-03-1",
@@ -64,16 +65,17 @@ func TestRouterSelectSendsAChoiceQuestionAndReturnsTheDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf := 0.91
-	want := &grad.RouterSelection{
+	want := &grad.RouterSelection[string]{
 		Model: "openai/gpt-5-mini", Confidence: &conf,
 		Probabilities: map[string]float64{"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97},
-		DecisionID:    routerGeneration, RouterVersion: "acme/support-router/2026-12-03-1",
+		ID:            routerGeneration, Version: "2026-12-03-1",
+		DecisionID: routerGeneration, RouterVersion: "acme/support-router/2026-12-03-1",
 	}
 	if !reflect.DeepEqual(pick, want) {
 		t.Fatalf("got %+v, want %+v", pick, want)
 	}
-	if n := len(f.requests()); n != 1 {
-		t.Fatalf("%d requests, want 1", n)
+	if n := f.count("POST", "/v1/systemone"); n != 1 {
+		t.Fatalf("%d router requests, want 1", n)
 	}
 	req := f.last("POST", "/v1/systemone")
 	if req.Header.Get("Authorization") != "Bearer grad_test_key" {
@@ -164,7 +166,7 @@ func TestRouterSelectFailsOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := &grad.RouterSelection{Model: "openai/gpt-5.5", Probabilities: map[string]float64{}, Fallback: true}
+			want := &grad.RouterSelection[string]{Model: "openai/gpt-5.5", Probabilities: map[string]float64{}, Fallback: true}
 			if !reflect.DeepEqual(pick, want) {
 				t.Fatalf("pick %+v", pick)
 			}
@@ -195,10 +197,10 @@ func TestRouterRejectsInvalidArguments(t *testing.T) {
 	}
 	defer func() {
 		if recover() == nil {
-			t.Fatal("missing fallback accepted")
+			t.Fatal("malformed name accepted")
 		}
 	}()
-	c.Router("acme/support-router", grad.RouterOptions{})
+	c.Router("acme//support-router", grad.RouterOptions{})
 }
 
 func TestRouterRefreshesCandidatesAfterARejectedRequest(t *testing.T) {
@@ -327,8 +329,8 @@ func TestRouterPinsTheVersionAndSkipsMetadataWithCandidates(t *testing.T) {
 	if _, err := c2.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates}).Select(context.Background(), routerMessages, nil); err != nil {
 		t.Fatal(err)
 	}
-	if reqs := g.requests(); len(reqs) != 1 || reqs[0].Path != "/v1/systemone" {
-		t.Fatalf("requests %+v", reqs)
+	if n := g.count("POST", "/v1/systemone"); n != 1 || g.last("POST", "/v1/systemone").JSON(t)["model"] != "acme/support-router" {
+		t.Fatalf("requests %+v", g.requests())
 	}
 }
 

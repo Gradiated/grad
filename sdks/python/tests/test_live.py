@@ -158,6 +158,22 @@ class SelfHostedLiveTests(_LiveCase):
             compile(block, "README.md", "exec")
         self.assertTrue((self.tmp / "sql-helper-bundle.grad.tar.gz").is_file())
 
+    def test_deployed_models_are_cloud_only(self) -> None:
+        # A self-hosted server trains but doesn't serve: deploy, decide and check say so; a router fails open.
+        client = Grad()
+        with self.assertRaises(grad.DeployError) as deploy_error:
+            client.deploy("sql-helper@latest")
+        self.assertEqual(deploy_error.exception.code, "deploy_unavailable")
+        schema = {"type": "object", "properties": {"escalate": {"type": "boolean", "description": "Escalate?"}}}
+        with self.assertRaises(grad.ModelNotFound) as decide_error:
+            client.decision("support-triage", schema=schema).decide("hello")
+        self.assertEqual(decide_error.exception.code, "cloud_only")
+        with self.assertRaises(grad.ModelNotFound):
+            grad.check(schema, "support-triage", client=client)
+        with self.assertLogs("grad.router", "WARNING"):
+            pick = client.router("support-router", fallback="openai/gpt-5.5").select([{"role": "user", "content": "hi"}], timeout=5)
+        self.assertTrue(pick.fallback)
+
     def test_import_file_render_and_records(self) -> None:
         # docs: training/index.mdx "import your traces", trajectories.mdx render
         client = Grad()

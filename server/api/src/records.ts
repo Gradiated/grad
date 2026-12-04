@@ -293,13 +293,30 @@ export const grpoReferenceText = (record: DatasetRecord): string | null => {
 interface RouterLabelOptions {
   /** Score name that measures quality (`scores[rubric]`). */
   rubric?: string | undefined;
+  /** The [min, max] the scores use (recipe.score_range); they are rescaled to [0, 1]. */
+  scoreRange?: readonly number[] | undefined;
   /** A labeling eval scores the prompts first: records only need a prompt. */
   labelled?: boolean | undefined;
   /** Explicit candidate models (lowercase ids). */
   candidates?: readonly string[] | undefined;
   /** GRPO only: built-in validator name (some validators don't require a reference). */
   validator?: string | undefined;
+  /** Decision only: recipe.questions, asked of records without their own questions. */
+  decisionQuestions?: Record<string, unknown> | undefined;
 }
+
+/**
+ * A router score on [0, 1]: `(value - min) / (max - min)` with recipe.score_range
+ * (recipes/router.py rescale_score), else the value itself.
+ */
+export const rescaleRouterScore = (
+  value: number,
+  range: readonly number[] | undefined,
+): number => {
+  const [min = 0, max = 1] = range ?? [];
+
+  return (value - min) / (max - min);
+};
 
 const looksLikeModelId = (key: string): boolean =>
   key.includes("/") || key.includes("@");
@@ -307,7 +324,8 @@ const looksLikeModelId = (key: string): boolean =>
 /**
  * Models a router record scores, mirroring the trainer (recipes/router.py):
  * one response per record (`metadata.model` + its score) or one prompt per
- * record with `scores` keyed by model id. Scores must be in [0, 1].
+ * record with `scores` keyed by model id. Scores must be in [0, 1], or in
+ * `scoreRange` (recipe.score_range), which rescales them to [0, 1].
  */
 export const routerObservations = (
   r: DatasetRecord,
@@ -349,11 +367,15 @@ export const routerObservations = (
     });
   }
 
-  const outOfRange = observed.find(([, v]) => v < 0 || v > 1);
+  const outOfRange = observed.find(([, v]) => {
+    const scaled = rescaleRouterScore(v, options.scoreRange);
+    return !(scaled >= 0 && scaled <= 1);
+  });
   if (outOfRange) {
+    const [min = 0, max = 1] = options.scoreRange ?? [];
     throw invalid(
       "router_score_out_of_range",
-      `Router scores must be in [0, 1]; record '${r.id ?? "(no id)"}' has ${outOfRange[1]} for '${outOfRange[0]}'.`,
+      `Router scores must be in [${min}, ${max}]${options.scoreRange ? " (recipe.score_range; true/false scores are stored as 1 and 0, so don't combine them with it)" : "; pass recipe.score_range for another scale, such as [1, 5]"}; record '${r.id ?? "(no id)"}' has ${outOfRange[1]} for '${outOfRange[0]}'.`,
     );
   }
   if (observed.length === 0) {
@@ -397,20 +419,114 @@ export const DECISION_MAX_WORDING_BYTES = 256 * 1024;
 
 type DecisionQuestionType = "choice" | "noul" | "score";
 
-interface DecisionQuestionSpec {
+export interface DecisionQuestionSpec {
   type: DecisionQuestionType;
   options: string[];
+  /** score from recipe.questions: each level's native value (labels map by value). */
+  levels?: (string | number)[] | undefined;
+  /** Score questions only: numeric answers are min..max, level `answer - min`. */
+  score_range?: [number, number];
 }
 
-const parseDecisionQuestions = (
+/** A score question's `score_range` as [min, max] integers with min < max (at most 101 levels). */
+const parseScoreRange = (
+  raw: unknown,
+  name: string,
+): [number, number] | undefined => {
+  if (raw === undefined || raw === null) return undefined;
+  const ok =
+    Array.isArray(raw) &&
+    raw.length === 2 &&
+    raw.every((v) => typeof v === "number" && Number.isInteger(v)) &&
+    (raw[0] as number) < (raw[1] as number) &&
+    (raw[1] as number) - (raw[0] as number) <= 100;
+  if (!ok) {
+    throw invalid(
+      "invalid_decision_schema",
+      `Score question '${name}' has score_range ${JSON.stringify(raw)}; it must be [min, max] integers with min < max (at most 101 levels).`,
+    );
+  }
+
+  return [raw[0] as number, raw[1] as number];
+};
+
+/**
+ * A level name that reads as a number ("1", "2.5", "-3e2"): numeric answers then name levels,
+ * not indexes. Stricter than Number() ("0x1") and Python's float() ("1_0"), so the server and
+ * the trainer (recipes/decision.py NUMERIC_NAME) agree.
+ */
+const NUMERIC_NAME = /^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/;
+
+export const isNumericName = (option: string): boolean =>
+  NUMERIC_NAME.test(option);
+
+/**
+ * A level value compared by value (a score's `levels`, DecisionModelRecipe(schema=...)): a number
+ * and a numeric name are equal ("3" is 3), text as written; NaN and infinities are no level.
+ * recipes/decision.py `_level_key` is the same rule.
+ */
+const levelKey = (value: unknown): string | undefined => {
+  if (typeof value === "boolean") return `b:${value}`;
+  if (typeof value === "number")
+    return Number.isFinite(value) ? `n:${value}` : undefined;
+  if (typeof value === "string")
+    return isNumericName(value) ? `n:${Number(value)}` : `s:${value}`;
+  return undefined;
+};
+
+/** `levels` of a score question: `count` distinct strings or finite numbers, one per level. */
+export const checkLevels = (
+  levels: unknown,
+  count: number,
+  name: string,
+  where: "recipe" | "record" = "recipe",
+): (string | number)[] => {
+  const ok =
+    Array.isArray(levels) &&
+    levels.length === count &&
+    levels.every(
+      (v) =>
+        (typeof v === "string" || typeof v === "number") &&
+        levelKey(v) !== undefined,
+    ) &&
+    new Set(levels.map(levelKey)).size === levels.length;
+  if (!ok) {
+    const message = `score question '${name}': levels must be ${count} distinct strings or numbers, one per level.`;
+    throw where === "recipe"
+      ? invalid("recipe_param_invalid", `recipe.questions: ${message}`)
+      : invalid("invalid_decision_schema", `S${message.slice(1)}`);
+  }
+
+  return levels as (string | number)[];
+};
+
+/** With `levels`, the level a label names by value (no index, no level name), else -1 (recipes/decision.py `level_index`). */
+export const levelIndex = (
+  levels: readonly (string | number)[],
+  answer: unknown,
+): number => {
+  const key = levelKey(answer);
+  return key === undefined ? -1 : levels.findIndex((l) => levelKey(l) === key);
+};
+
+export const parseDecisionQuestions = (
   records: readonly DatasetRecord[],
+  schema?: Record<string, unknown>,
 ): Map<string, DecisionQuestionSpec> => {
   const questions = new Map<string, DecisionQuestionSpec>();
   // The first wording of each question: what the trained model carries (recipes/decision.py).
   const wording: Record<string, unknown> = {};
-  records.forEach((r, index) => {
-    const rawQuestions = r.questions;
-    if (!rawQuestions) return;
+  // recipe.questions (a DecisionModelRecipe schema) come first: records without their
+  // own questions are asked these.
+  const sources: { questions: unknown; label: string }[] = [
+    ...(schema ? [{ questions: schema, label: "recipe.questions" }] : []),
+    ...records.map((r, index) => ({
+      questions: r.questions,
+      label: recordLabel(r, index),
+    })),
+  ];
+  sources.forEach(({ questions: rawQuestions, label }) => {
+    if (!isObject(rawQuestions)) return;
     for (const [name, raw] of Object.entries(rawQuestions)) {
       if (!name || name.includes(".")) {
         throw invalid(
@@ -421,12 +537,13 @@ const parseDecisionQuestions = (
       if (!isObject(raw)) {
         throw invalid(
           "invalid_decision_schema",
-          `Record '${recordLabel(r, index)}': question '${name}' must be an object.`,
+          `Record '${label}': question '${name}' must be an object.`,
         );
       }
       const kind = String(raw.type ?? raw.kind ?? "").toLowerCase();
       const criteria = raw.criteria;
       let options: string[];
+      let scoreRange: [number, number] | undefined;
       if (kind === "choice") {
         options = Array.isArray(criteria)
           ? criteria.map(String)
@@ -441,12 +558,27 @@ const parseDecisionQuestions = (
         }
       } else if (kind === "score") {
         options = Array.isArray(criteria) ? criteria.map(String) : [];
+        const range = parseScoreRange(raw.score_range, name);
+        if (range) {
+          const levels = range[1] - range[0] + 1;
+          if (options.length === 0) {
+            options = Array.from({ length: levels }, (_, i) =>
+              String(range[0] + i),
+            );
+          } else if (options.length !== levels) {
+            throw invalid(
+              "invalid_decision_schema",
+              `Score question '${name}' has ${options.length} criteria for score_range [${range[0]}, ${range[1]}] (${levels} levels).`,
+            );
+          }
+        }
         if (options.length < 2) {
           throw invalid(
             "invalid_decision_schema",
-            `Score question '${name}' needs an ordered list of at least two criteria.`,
+            `Score question '${name}' needs an ordered list of at least two criteria, or score_range [min, max].`,
           );
         }
+        scoreRange = range;
       } else if (kind === "noul") {
         if (
           criteria !== undefined &&
@@ -466,15 +598,43 @@ const parseDecisionQuestions = (
           `Question '${name}' has unknown type '${kind}' (expected choice, noul, or score).`,
         );
       }
-      const spec: DecisionQuestionSpec = { type: kind, options };
+      const spec: DecisionQuestionSpec = scoreRange
+        ? { type: kind, options, score_range: scoreRange }
+        : { type: kind, options };
       const existing = questions.get(name);
-      if (existing && sortedJson(existing) !== sortedJson(spec)) {
+      // levels are compared below, once this record's are checked.
+      const { levels: _existingLevels, ...existingShape } = existing ?? {};
+      if (existing && sortedJson(existingShape) !== sortedJson(spec)) {
         throw invalid(
           "invalid_decision_schema",
           `Question '${name}' is defined differently across records.`,
         );
       }
-      questions.set(name, spec);
+      if (raw.levels !== undefined && raw.levels !== null) {
+        if (kind !== "score") {
+          throw invalid(
+            "invalid_decision_schema",
+            `Question '${name}': levels apply to score questions only.`,
+          );
+        }
+        if (scoreRange) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Score question '${name}': give levels or score_range, not both.`,
+          );
+        }
+        spec.levels = checkLevels(raw.levels, options.length, name, "record");
+        if (
+          existing?.levels !== undefined &&
+          sortedJson(existing.levels) !== sortedJson(spec.levels)
+        ) {
+          throw invalid(
+            "invalid_decision_schema",
+            `Question '${name}' is defined differently across records.`,
+          );
+        }
+      }
+      if (!existing) questions.set(name, spec);
       if (!(name in wording)) {
         wording[name] = {
           instructions: raw.instructions ?? null,
@@ -500,7 +660,48 @@ const parseDecisionQuestions = (
   return questions;
 };
 
-const validateDecisionAnswer = (
+/**
+ * A number answering a score question (recipes/decision.py encode_answer): a
+ * level of score_range; else the level of that name ("3" for 3); else, when no
+ * level name is a number, the level at that index. A number that is neither is
+ * rejected rather than guessed.
+ */
+export const validateScoreNumber = (
+  question: DecisionQuestionSpec,
+  answer: number,
+  name: string,
+): true => {
+  const range = question.score_range;
+  if (range) {
+    if (Number.isInteger(answer) && answer >= range[0] && answer <= range[1]) {
+      return true;
+    }
+    throw invalid(
+      "invalid_decision_schema",
+      `Answer ${answer} for score question '${name}' is not an integer in its score_range [${range[0]}, ${range[1]}].`,
+    );
+  }
+  if (question.options.includes(String(answer))) return true;
+  if (question.options.some(isNumericName)) {
+    throw invalid(
+      "invalid_decision_schema",
+      `Answer ${answer} for score question '${name}' names no level of [${question.options.join(", ")}]. Those levels are numbers, so a number is read as a level name, not an index; answer with a level, or set score_range.`,
+    );
+  }
+  if (
+    Number.isInteger(answer) &&
+    answer >= 0 &&
+    answer < question.options.length
+  ) {
+    return true;
+  }
+  throw invalid(
+    "invalid_decision_schema",
+    `Answer ${answer} for score question '${name}' is neither a level of [${question.options.join(", ")}] nor a level index (0-${question.options.length - 1}).`,
+  );
+};
+
+export const validateDecisionAnswer = (
   question: DecisionQuestionSpec,
   answer: unknown,
   name: string,
@@ -521,14 +722,15 @@ const validateDecisionAnswer = (
       `Answer for noul question '${name}' must be in [0, 1], got ${JSON.stringify(answer)}.`,
     );
   }
-  if (
-    question.type === "score" &&
-    typeof answer === "number" &&
-    Number.isInteger(answer) &&
-    answer >= 0 &&
-    answer < question.options.length
-  ) {
-    return true;
+  if (question.type === "score" && question.levels !== undefined) {
+    if (levelIndex(question.levels, answer) >= 0) return true;
+    throw invalid(
+      "invalid_decision_schema",
+      `Answer ${JSON.stringify(answer)} for question '${name}' is not one of its levels ${JSON.stringify(question.levels)}.`,
+    );
+  }
+  if (question.type === "score" && typeof answer === "number") {
+    return validateScoreNumber(question, answer, name);
   }
   if (question.options.includes(String(answer))) return true;
   throw invalid(
@@ -547,7 +749,7 @@ const SHAPE_HELP: Record<string, string> = {
   router:
     'Router training needs scored responses: one record per response with {"messages": [...], "metadata": {"model": "qwen/qwen3-8b"}, "scores": {"resolved": 1.0}} (pass recipe.rubric when records carry several scores), or one record per prompt with "scores" keyed by model id, e.g. {"qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9}.',
   decision:
-    'Decision models need a state, a question schema, and answers: {"state": {...} | "messages": [...], "questions": {"name": {"type": "choice" | "noul" | "score", "criteria": [...]}}, "expected_output": {"name": answer}}.',
+    'Decision models need a state, a question schema, and answers: {"state": {...} | "messages": [...], "questions": {"name": {"type": "choice" | "noul" | "score", "criteria": [...], "score_range"?: [min, max]}}, "expected_output": {"name": answer}}.',
   embedding:
     'Embedding training needs {"query": ..., "positive": ..., "negatives"?: [...]}.',
   grpo: 'GRPO needs prompts with a verifiable target: {"prompt": ..., "expected_output": ...} or {"messages": [{"role": "user", ...}], "expected_output": ...} (json, non_empty and regex validators only need a prompt).',
@@ -640,7 +842,10 @@ export const assessRecipeUsability = (
   }
 
   if (kind === "decision") {
-    const questions = parseDecisionQuestions(records);
+    const questions = parseDecisionQuestions(
+      records,
+      routerOptions.decisionQuestions,
+    );
     let usable = 0;
     records.forEach((r, index) => {
       if (questions.size === 0) {

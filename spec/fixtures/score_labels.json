@@ -1,0 +1,27 @@
+{
+  "description": "Score-question labels: the trainer (server/trainer/grad_trainer/recipes/decision.py encode_answer) and the planner (server/api/src/records.ts validateDecisionAnswer) accept and reject the same answers. index is the trained level, null a rejected label.",
+  "cases": [
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": 3, "index": 2 },
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": "5", "index": 4 },
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": 0, "index": null },
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": 6, "index": null },
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": 2.5, "index": null },
+    { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": true, "index": null },
+    { "question": { "type": "score", "criteria": ["low", "mid", "high"] }, "answer": 2, "index": 2 },
+    { "question": { "type": "score", "criteria": ["low", "mid", "high"] }, "answer": "mid", "index": 1 },
+    { "question": { "type": "score", "criteria": ["low", "mid", "high"] }, "answer": 3, "index": null },
+    { "question": { "type": "score", "criteria": ["0x1", "0x2", "0x3"] }, "answer": 1, "index": 1 },
+    { "question": { "type": "score", "score_range": [1, 10] }, "answer": 7, "index": 6 },
+    { "question": { "type": "score", "score_range": [1, 10] }, "answer": "7", "index": 6 },
+    { "question": { "type": "score", "score_range": [1, 10] }, "answer": 11, "index": null },
+    { "question": { "type": "score", "score_range": [1, 10] }, "answer": 7.5, "index": null },
+    { "question": { "type": "score", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3] }, "answer": 3, "index": 2 },
+    { "question": { "type": "score", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3] }, "answer": "3", "index": 2 },
+    { "question": { "type": "score", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3] }, "answer": 0, "index": null },
+    { "question": { "type": "score", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3] }, "answer": "urgent", "index": null },
+    { "question": { "type": "score", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3] }, "answer": true, "index": null },
+    { "question": { "type": "score", "criteria": ["Not at all", "mid", "high"], "levels": ["low", "mid", "high"] }, "answer": "low", "index": 0 },
+    { "question": { "type": "score", "criteria": ["Not at all", "mid", "high"], "levels": ["low", "mid", "high"] }, "answer": "Not at all", "index": null },
+    { "question": { "type": "score", "criteria": ["Not at all", "mid", "high"], "levels": ["low", "mid", "high"] }, "answer": 0, "index": null }
+  ]
+}

@@ -3,6 +3,8 @@ import { isNodeRuntime } from "./core.js";
 import { GradUsageError } from "./errors.js";
 import { toRubric, type RubricInput } from "./rubrics.js";
 import { integrationName, type IntegrationLike } from "./resources/integrations.js";
+import { type Candidates, nativeCandidates } from "./routing.js";
+import { decisionQuestions, jsonSchemaOf, recipeQuestionJson } from "./schemas.js";
 
 /** A catalog model id, or an Artifact (`name@version`) to keep training its adapter (SFT and DPO). */
 export type ModelRef = string | { name: string; version: string };
@@ -211,21 +213,25 @@ export class Recipe {
   readonly kind: RecipeKind;
   private readonly fields: Partial<RecipeSpec>;
   private readonly context: Context | undefined;
+  private readonly deferred: (() => Promise<Partial<RecipeSpec>>) | undefined;
 
   constructor(
     kind: RecipeKind,
     fields: Partial<RecipeSpec>,
     context?: Context,
+    deferred?: () => Promise<Partial<RecipeSpec>>,
   ) {
     this.kind = kind;
     this.fields = fields;
     this.context = context;
+    this.deferred = deferred;
   }
 
   /** The wire RecipeSpec (only the fields you set; the server applies documented defaults). */
   async toSpec(): Promise<RecipeSpec> {
     const extra = this.context ? await this.context.toSpec() : {};
-    return { kind: this.kind, ...this.fields, ...extra };
+    const later = this.deferred ? await this.deferred() : {};
+    return { kind: this.kind, ...this.fields, ...extra, ...later };
   }
 }
 
@@ -287,9 +293,11 @@ export const recipes = {
     const fields = build("dpo", options, ["beta", "loss"]);
     return new Recipe("dpo", { ...fields, ...set("beta", fromLoss("dpo", "beta", options.beta, options.loss?.beta)) });
   },
-  /** Learned router across candidate models (default backbone qwen/qwen3-0.6b). */
+  /** Learned router across candidate models: frozen qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts. */
   router: (
     options: CommonRecipeOptions & {
+      /** Candidate models: an `as const` array or `z.enum([...])` of model IDs (what `grad.router(name, { candidates })` checks against the trained router). `models` is an alias. */
+      candidates?: Candidates<string>;
       models?: ModelRef[];
       maxQualityDrop?: number;
       /** A score name on your records, or Judge/validator items (the server labels your prompts with an eval first). */
@@ -297,33 +305,63 @@ export const recipes = {
       /** USD per request for each candidate. */
       pricing?: Record<string, number>;
       fallback?: ModelRef;
+      /** The [min, max] your scores use, such as [1, 5]; they are rescaled to [0, 1] (default [0, 1]; booleans count as 1 and 0). */
+      scoreRange?: [number, number];
+      /** Prompt tokens the router reads, keeping the last ones (server default 8192). */
+      maxSeqLen?: number;
     } = {},
   ): Recipe => {
-    const fields = build("router", options, ["models", "maxQualityDrop", "rubric", "pricing", "fallback"]);
+    const fields = build("router", options, ["candidates", "models", "maxQualityDrop", "rubric", "pricing", "fallback", "scoreRange", "maxSeqLen"]);
+    let models = options.models?.map(modelId);
+    if (options.candidates !== undefined) {
+      const listed = nativeCandidates(options.candidates);
+      if (models !== undefined && JSON.stringify(models) !== JSON.stringify(listed)) {
+        throw usage("recipes.router() takes candidates (or its alias models), not two different lists.");
+      }
+      models = listed;
+    }
+    if (options.scoreRange !== undefined) {
+      const [min, max] = options.scoreRange;
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !(min < max)) throw usage("recipes.router({ scoreRange }) must be [min, max] with min < max.");
+      if (options.rubric !== undefined && typeof options.rubric !== "string") throw usage("recipes.router({ scoreRange }) rescales scores on your records; a Judge rubric labels them in [0, 1].");
+    }
     let rubric: RecipeSpec["rubric"];
     if (typeof options.rubric === "string") rubric = options.rubric;
     else if (options.rubric !== undefined) {
       const { wire, local } = toRubric(options.rubric);
       if (local.size > 0) throw usage("recipes.router({ rubric }) cannot run local scorer functions (that needs a sandbox, post-v0); use a Judge or validators.");
-      if (options.models === undefined) throw usage("recipes.router({ rubric: Judge }) replays your prompts against the candidates: pass models.");
+      if (models === undefined) throw usage("recipes.router({ rubric: Judge }) replays your prompts against the candidates: pass candidates.");
       rubric = wire;
     }
     return new Recipe("router", {
       ...fields,
-      ...set("models", options.models?.map(modelId)),
+      ...set("models", models),
       ...set("maxQualityDrop", options.maxQualityDrop),
       ...set("rubric", rubric),
       ...set("pricing", options.pricing),
       ...set("fallback", options.fallback === undefined ? undefined : modelId(options.fallback)),
+      ...set("scoreRange", options.scoreRange),
+      ...set("maxSeqLen", options.maxSeqLen),
     });
   },
   /**
    * Decision model: one head per question on frozen gradiated/linden-1 (the only backbone; omit
    * `model`). `maxSeqLen`: maximum tokens of one question's prompt (default 8192); longer records
-   * are skipped.
+   * are skipped. `schema`: the questions to train, as the Zod/Standard Schema you'll call the
+   * deployed model with (`grad.decision(name, { schema })`); records then need only a state and
+   * `expected_output` keyed by field name, checked against the schema at plan time.
    */
-  decisionModel: (options: CommonRecipeOptions & { maxSeqLen?: number } = {}): Recipe =>
-    new Recipe("decision", { ...build("decisionModel", options, ["maxSeqLen"]), ...set("maxSeqLen", options.maxSeqLen) }),
+  decisionModel: (options: CommonRecipeOptions & { maxSeqLen?: number; schema?: unknown } = {}): Recipe =>
+    new Recipe(
+      "decision",
+      { ...build("decisionModel", options, ["maxSeqLen", "schema"]), ...set("maxSeqLen", options.maxSeqLen) },
+      undefined,
+      options.schema === undefined
+        ? undefined
+        : async () => ({
+            questions: Object.fromEntries(decisionQuestions(await jsonSchemaOf(options.schema)).map((q) => [q.name, recipeQuestionJson(q)])) as RecipeSpec["questions"],
+          }),
+    ),
   /** Context cartridge: compress a document into trainable prefix KV tokens. */
   cartridge: (
     options: CommonRecipeOptions & { context: Context; numTokens?: number; teacher?: ModelRef; loss?: LossSpec; maxNewTokens?: number },

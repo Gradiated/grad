@@ -21,6 +21,7 @@ import type { DatasetService } from "./datasets.js";
 import { assertNonEmptyPlan, planEvalRequest } from "./evals/planner.js";
 import type { EvalService } from "./evals/service.js";
 import type { IntegrationService } from "./integrations.js";
+import { withRouterCandidates } from "../recipe-params.js";
 import { labelingEvalRequest, toLabelingPlan } from "./router-labels.js";
 
 /**
@@ -84,7 +85,8 @@ export const createRunPlanner = (
   const { store, catalog, clock } = deps;
   const { datasets, evals, integrations } = collaborators;
 
-  const planFor = async (workspaceId: string, request: PlanRunRequest) => {
+  const planFor = async (workspaceId: string, sent: PlanRunRequest) => {
+    const request = withRouterCandidates(sent);
     const resolved = await datasets.resolve(workspaceId, request.dataset);
     assertFitsTrainer(request.dataset, resolved.version);
     // A bounded sample of a big version: the plan never holds it all.

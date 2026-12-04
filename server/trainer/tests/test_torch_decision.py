@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import unittest
 
 from helpers import QWEN_ID, Recorder, TempDirCase, TorchCase, run_recipe
 
@@ -56,6 +57,45 @@ class DecisionTests(TorchCase):
         self.assertIn("mae", report["heads"]["effort"])
         self.assertIsNotNone(report["ece"])
         self.assertTrue(any("placeholder" in w for w in report["warnings"]))  # the tiny tokenizer's labels
+        # Run report contract v1 (docs/RUN_REPORTS.md): what was trained, curves, labels, calibration.
+        section = report["decision"]
+        self.assertEqual((section["version"], section["backbone"]["model"], section["backbone"]["frozen"]), (1, QWEN_ID, True))
+        self.assertEqual(section["head"], {"kind": "residual_mlp", "hidden": 256})
+        self.assertEqual(section["data"], {"records": 48, "skipped": {"unanswered": 0, "too_long": 0}})
+        self.assertEqual(list(section["questions"]), ["category", "urgent", "effort"])
+        cat = section["questions"]["category"]
+        self.assertEqual((cat["type"], cat["options"]), ("choice", ["billing", "technical", "other"]))
+        self.assertEqual(cat["option_text"], {"billing": "Charges", "technical": "Broken", "other": "Else"})
+        self.assertEqual(cat["examples"]["train"] + cat["examples"]["selection"] + cat["examples"]["report"], 48)
+        self.assertEqual(sum(cat["labels"]["report"].values()), cat["examples"]["report"])
+        self.assertEqual(section["questions"]["urgent"]["text"], "Immediate?")
+        self.assertEqual(set(section["questions"]["urgent"]["labels"]["train"]), {"true", "false"})
+        self.assertEqual(section["questions"]["effort"]["options"], ["Can wait", "Today", "Now"])
+        training = cat["training"]
+        self.assertEqual(len(training["curves"]), 4)  # residual and cold, two LRs each
+        kept = next(c for c in training["curves"] if (c["init"], c["lr"]) == (training["init"], training["lr"]))
+        self.assertEqual(kept["epochs"][0]["epoch"], 0)
+        self.assertEqual(len(kept["epochs"]), training["epochs_run"] + 1)
+        self.assertIn(training["best_epoch"], [p["epoch"] for p in kept["epochs"]])
+        best = next(p for p in kept["epochs"] if p["epoch"] == training["best_epoch"])
+        self.assertAlmostEqual(best["selection_loss"], training["selection_loss"], places=3)
+        self.assertEqual(sum(b["count"] for b in cat["calibration"]), cat["examples"]["report"])
+        self.assertLessEqual(len(json.dumps(section)), 64 * 1024)
+        # Held-out examples: the report fold first, each answered question's label and answer.
+        examples = out.examples
+        self.assertGreater(len(examples), 0)
+        self.assertEqual(examples[0]["fold"], "report")
+        self.assertEqual(sum(e["fold"] == "report" for e in examples), report["eval_examples"])
+        first = examples[0]
+        self.assertTrue(first["messages"][0]["content"].startswith('{"ticket": '))
+        self.assertEqual(set(first["decision"]["answers"]), {"category", "urgent", "effort"})
+        urgent = first["decision"]["answers"]["urgent"]
+        self.assertIsInstance(urgent["gold"], bool)
+        self.assertAlmostEqual(urgent["probabilities"]["true"] + urgent["probabilities"]["false"], 1.0, places=3)
+        effort = first["decision"]["answers"]["effort"]
+        self.assertIn(effort["gold"], ["Can wait", "Today", "Now"])
+        self.assertIn("expected", effort)
+        self.assertEqual(effort["correct"], effort["gold"] == effort["predicted"])
         # Gradiated Cloud's publish reads only manifest.json: the backbone, revisions and questions.
         self.assertEqual(out.manifest["questions"]["urgent"], {"type": "noul", "options": ["true", "false"], "instructions": "Immediate?", "criteria": None})
         self.assertEqual(out.manifest["adapter"], {"kind": "frozen_head"})
@@ -119,12 +159,40 @@ class DecisionTests(TorchCase):
         out = run_recipe("decision", CONFIG, records(36) + reworded, self.tmpdir())
         self.assertTrue(any("'urgent' is worded differently" in w for w in out.eval_report["warnings"]))
 
+    def test_recipe_questions_train_records_without_their_own(self) -> None:
+        # DecisionModelRecipe(schema=...): the questions travel in recipe_params, records carry answers only.
+        bare = [{k: v for k, v in r.items() if k != "questions"} for r in records(24)]
+        config = {**CONFIG, "recipe_params": {"questions": QUESTIONS}}
+        out = run_recipe("decision", config, bare, self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        trained = json.loads((out.artifact_dir / "decision_config.json").read_text())["questions"]
+        self.assertEqual(list(trained), list(QUESTIONS))
+        self.assertEqual(trained["urgent"]["instructions"], "Immediate?")
+
+        # Review blocker: a described int scale (levels [1, 2, 3]) trains labels by value and
+        # keeps the levels in the bundle, so the contract can carry them.
+        described = {"effort": {"type": "score", "criteria": ["Can wait", "Today", "Now"], "levels": [1, 2, 3]}}
+        rated = [{**r, "expected_output": {"effort": r["expected_output"]["effort"] + 1}} for r in bare]
+        out = run_recipe("decision", {**CONFIG, "recipe_params": {"questions": described}}, rated, self.tmpdir())
+        self.assertEqual(out.status, "completed")
+        config = json.loads((out.artifact_dir / "decision_config.json").read_text())
+        self.assertEqual(config["questions"]["effort"]["levels"], [1, 2, 3])
+        self.assertEqual(out.manifest["questions"]["effort"]["levels"], [1, 2, 3])
+        # The run report carries them too: the run page's typed snippet gives the field this scale.
+        report = out.eval_report["decision"]["questions"]["effort"]
+        self.assertEqual((report["levels"], report["options"]), ([1, 2, 3], ["Can wait", "Today", "Now"]))
+
     def test_without_held_out_data_heads_are_uncalibrated(self) -> None:
         out = run_recipe("decision", {**CONFIG, "split": {"eval_fraction": 0.0}}, records(12), self.tmpdir())
         self.assertEqual(out.eval_report["eval_examples"], 0)
         self.assertIsNone(out.eval_report["ece"])
         self.assertIsNone(out.eval_report["eval_loss"])
         self.assertEqual(out.eval_report["heads"], {name: None for name in QUESTIONS})
+        section = out.eval_report["decision"]
+        curves = section["questions"]["category"]["training"]["curves"]
+        self.assertEqual([(c["init"], c["epochs"][1]["selection_loss"]) for c in curves], [("residual", None)])
+        self.assertIsNone(section["questions"]["category"]["calibration"])
+        self.assertEqual(out.examples, [])
         self.assertTrue(any("not early-stopped" in w for w in out.eval_report["warnings"]))
         config = json.loads((out.artifact_dir / "decision_config.json").read_text())
         self.assertFalse(config["calibrated"])
@@ -147,6 +215,13 @@ class DecisionTests(TorchCase):
         self.assertTrue(any("no answers" in w for w in warnings), warnings)
         self.assertTrue(any("over max_seq_len (1500 tokens)" in w for w in warnings), warnings)
         self.assertTrue(any("'never' has no training answers" in w for w in warnings), warnings)
+        section = out.eval_report["decision"]
+        self.assertEqual(section["data"]["skipped"], {"unanswered": 1, "too_long": 1})
+        self.assertIsNone(section["questions"]["never"]["training"])  # zero-shot: nothing trained
+        self.assertEqual(section["questions"]["never"]["examples"], {"train": 0, "selection": 0, "report": 0})
+        for example in out.examples:
+            self.assertEqual(example["messages"][0]["role"], "user")  # a chat state stays a chat
+            self.assertEqual(set(example["decision"]["answers"]), {"urgent"})
         config = json.loads((out.artifact_dir / "decision_config.json").read_text())
         self.assertEqual(config["max_seq_len"], 1500)
         self.assertEqual(config["questions"]["never"]["criteria"], {"a": None, "b": None})
@@ -199,6 +274,13 @@ class HeadTests(TempDirCase):
         train, select = dh.Fold(h[:80], informative[:80] * 0, y[:80]), dh.Fold(h[80:], informative[80:] * 0, y[80:])
         fit = dh.fit_head("choice", 3, train, select, seed=0)
         self.assertEqual(set(fit.epochs), {"residual@0.0003", "residual@0.001", "cold@0.0003", "cold@0.001"})
+        self.assertEqual([(c["init"], c["lr"]) for c in fit.curves], [("residual", 3e-4), ("residual", 1e-3), ("cold", 3e-4), ("cold", 1e-3)])
+        for curve in fit.curves:
+            self.assertEqual([p["epoch"] for p in curve["epochs"]], list(range(fit.epochs[f"{curve['init']}@{curve['lr']:g}"] + 1)))
+        kept = next(c for c in fit.curves if (c["init"], c["lr"]) == (fit.init, fit.lr))
+        self.assertEqual(min(p["selection_loss"] for p in kept["epochs"]), fit.select_loss)
+        self.assertEqual(kept["epochs"][fit.best_epoch]["selection_loss"], fit.select_loss)
+        self.assertEqual(fit.epochs_run, len(kept["epochs"]) - 1)
         self.assertGreater(float((dh.head_logits(fit.head, "choice", select, 3).argmax(1) == y[80:]).float().mean()), 0.9)
 
         # linden-1 already right: the residual start (zero-shot) is a candidate and can't lose.
@@ -371,6 +453,29 @@ class HeadTests(TempDirCase):
             with self.subTest(bad), self.assertRaises(RecipeDataError):
                 parse_questions(bad)
 
+        # A number names the level of that name (a 1-5 rating); an index only without numeric names.
+        rating = {"type": "score", "options": ["0", "1", "2", "3", "4"], "criteria": ["1", "2", "3", "4", "5"]}
+        self.assertEqual((encode_answer(rating, 3, "q"), encode_answer(rating, 5, "q"), encode_answer(rating, 3.0, "q")), (2, 4, 2))
+        with self.assertRaises(RecipeDataError):
+            encode_answer(rating, 0, "q")
+
+        # recipe questions (DecisionModelRecipe(schema=...)) come first and fill records without their own.
+        from grad_trainer.recipes.decision import with_schema
+
+        schema = {"urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"]}, "escalate": {"type": "noul"}}
+        records = with_schema([{"state": "a", "expected_output": {"urgency": 2}}, {"state": "b", "questions": {"escalate": {"type": "noul", "instructions": "Escalate now?"}}}], schema)
+        self.assertEqual(records[0]["questions"], schema)
+        questions, warnings = parse_questions(records, schema)
+        self.assertEqual(list(questions), ["urgency", "escalate"])
+        self.assertEqual(questions["urgency"]["instructions"], "How urgent?")
+        self.assertEqual(len(warnings), 1)  # the second record words 'escalate' its own way
+        self.assertEqual(with_schema(records, None), records)
+        for bad_schema in ({"q": {"type": "essay"}}, {f"q{i}": {"type": "noul"} for i in range(65)}):
+            with self.assertRaises(RecipeDataError):
+                parse_questions([{}], bad_schema)
+        with self.assertRaises(RecipeDataError):
+            parse_questions([{"questions": {"urgency": {"type": "noul"}}}], schema)
+
         class Letters:
             """A tokenizer that spells every letter: no single-token 'AA' labels."""
 
@@ -446,3 +551,63 @@ class LindenPromptTests(TempDirCase):
         plain = renderer.render("word " * 40000, questions)
         self.assertNotIn(lp.HEADER, plain.prompts["q"][0])
         self.assertTrue(plain.prompts["q"][0].endswith(lp.ANSWER))
+
+
+class ScoreLevelTests(unittest.TestCase):
+    """Score answers given as numbers: a rating of score_range, else a level name, else (only when
+    no level name is a number) an index. server/api/src/records.ts validateScoreNumber agrees."""
+
+    def test_numbers_name_levels_before_indexes(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.recipes.decision import encode_answer, is_numeric_name, number_name, parse_questions, score_number
+
+        def question(**raw):  # type: ignore[no-untyped-def]
+            return parse_questions([{"questions": {"q": {"type": "score", **raw}}}])[0]["q"]
+
+        stars = question(criteria=["1", "2", "3", "4", "5"])
+        self.assertEqual(stars["options"], ["0", "1", "2", "3", "4"])  # decision_bundle v3: indexes
+        self.assertEqual([encode_answer(stars, a, "q") for a in (3, 3.0, "5")], [2, 2, 4])
+        self.assertEqual(score_number(stars, 4, "q"), 3)
+        for answer in (0, 6, 2.5, True):
+            with self.subTest(answer=answer), self.assertRaises(RecipeDataError):
+                encode_answer(stars, answer, "q")
+        with self.assertRaisesRegex(RecipeDataError, "read as a level name, not an index"):
+            encode_answer(stars, 0, "q")
+        words = question(criteria=["low", "mid", "high"])
+        self.assertEqual((encode_answer(words, 2, "q"), encode_answer(words, "mid", "q")), (2, 1))
+        hex_levels = question(criteria=["0x1", "0x2", "0x3"])
+        self.assertEqual(encode_answer(hex_levels, 1, "q"), 1)  # not numeric names: an index
+        for name, numeric in (("1", True), (" 2.5 ", True), ("-3e2", True), (".5", True), ("0x1", False), ("1_0", False), ("inf", False), ("nan", False), ("", False), ("one", False)):
+            self.assertEqual(is_numeric_name(name), numeric, name)
+        self.assertEqual((number_name(3.0), number_name(2.5)), ("3", "2.5"))
+
+    def test_score_range(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.recipes.decision import bundle_questions, encode_answer, parse_questions
+
+        questions, _ = parse_questions([{"questions": {"q": {"type": "score", "score_range": [1, 10]}}}])
+        ten = questions["q"]
+        # The levels are the ratings: linden-1 is asked them, and the bundle stays decision_bundle v3.
+        self.assertEqual((ten["criteria"][0], ten["criteria"][-1], len(ten["options"]), ten["score_range"]), ("1", "10", 10, [1, 10]))
+        self.assertNotIn("score_range", bundle_questions(questions)["q"])
+        self.assertEqual([encode_answer(ten, a, "q") for a in (1, 7, 10.0, "7")], [0, 6, 9, 6])
+        for answer in (0, 11, 7.5):
+            with self.subTest(answer=answer), self.assertRaisesRegex(RecipeDataError, "score_range"):
+                encode_answer(ten, answer, "q")
+        named = parse_questions([{"questions": {"q": {"type": "score", "criteria": ["bad", "ok", "good"], "score_range": [0, 2]}}}])[0]["q"]
+        self.assertEqual((encode_answer(named, 2, "q"), encode_answer(named, "ok", "q")), (2, 1))
+        for bad in (
+            {"type": "score", "criteria": ["a", "b"], "score_range": [1, 5]},
+            {"type": "score", "score_range": [5, 1]},
+            {"type": "score", "score_range": [1.5, 3]},
+            {"type": "score", "score_range": [0, 1000]},
+        ):
+            with self.subTest(bad), self.assertRaises(RecipeDataError):
+                parse_questions([{"questions": {"q": bad}}])
+        with self.assertRaisesRegex(RecipeDataError, "defined differently"):
+            parse_questions(
+                [
+                    {"questions": {"q": {"type": "score", "score_range": [1, 3]}}},
+                    {"questions": {"q": {"type": "score", "criteria": ["1", "2", "3"]}}},
+                ]
+            )

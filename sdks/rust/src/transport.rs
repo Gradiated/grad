@@ -372,10 +372,27 @@ impl Transport {
         let text = resp.text().await.unwrap_or_default();
         let parsed: Option<Value> = serde_json::from_str(&text).ok();
         let obj = parsed.as_ref().and_then(Value::as_object);
+        // Gradiated Cloud's inference gateway answers OpenAI-style {"error": {"code", "message"}}.
+        let nested = obj
+            .filter(|o| !o.contains_key("detail"))
+            .and_then(|o| o.get("error"))
+            .and_then(Value::as_object);
         let field = |k: &str| {
             obj.and_then(|o| o.get(k))
                 .and_then(Value::as_str)
                 .map(str::to_string)
+                .or_else(|| {
+                    let nested_key = match k {
+                        "detail" => "message",
+                        "code" => "code",
+                        _ => return None,
+                    };
+                    nested
+                        .and_then(|n| n.get(nested_key))
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                })
         };
         let reason = StatusCode::from_u16(status)
             .ok()

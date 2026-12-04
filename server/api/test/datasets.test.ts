@@ -361,6 +361,29 @@ describe("datasets, uploads and imports", () => {
     );
   });
 
+  it("stores boolean scores as 1 and 0", async () => {
+    const pushed = await t.json("/v1/datasets/flags/records", {
+      body: {
+        records: [
+          {
+            id: "f1",
+            messages: [{ role: "user", content: "hi" }],
+            scores: { "cheap/m": true, "strong/m": false, q: 0.5 },
+          },
+        ],
+      },
+    });
+    expect(pushed.status).toBeLessThan(300);
+    const page = await t.json<{ data: Array<Record<string, unknown>> }>(
+      "/v1/datasets/flags/records",
+    );
+    expect(page.body.data[0]?.scores).toEqual({
+      "cheap/m": 1,
+      "strong/m": 0,
+      q: 0.5,
+    });
+  });
+
   it("plans the documented DPO trajectory-group format and rejects shapes a recipe cannot train", async () => {
     await t.json("/v1/datasets/prefs/records", {
       body: {

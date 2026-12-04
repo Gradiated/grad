@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
 )
@@ -319,11 +320,14 @@ func (r DPORecipe) RecipeSpec() (RecipeSpec, error) {
 	return s, err
 }
 
-// RouterRecipe trains a router that picks the cheapest model meeting the quality bar.
+// RouterRecipe trains a router that picks the cheapest model meeting the quality bar: frozen
+// qwen/qwen3.5-2b cut after layer 12 with a trained head, the only backbone the server accepts.
 type RouterRecipe struct {
 	Common
-	// Models are the candidate models (default: those found in the records).
-	Models []string
+	// Candidates are the candidate models (default: those found in the records). Models is an
+	// alias; CandidatesOf[M]() lists a string type's Values().
+	Candidates []string
+	Models     []string
 	// MaxQualityDrop is how much quality the router may trade for cost (default 0.02).
 	MaxQualityDrop float64
 	// Rubric is a score name on the records (string), or a Judge, validator or
@@ -333,6 +337,11 @@ type RouterRecipe struct {
 	Pricing map[string]float64
 	// Fallback gets every request the router does not offload (default: the best candidate).
 	Fallback string
+	// MaxSeqLen is the prompt tokens the router reads, keeping the last ones (0: the server's 8192).
+	MaxSeqLen int
+	// ScoreRange is the [min, max] the scores use, such as {1, 5}; they are rescaled to
+	// [0, 1]. Nil means [0, 1] (booleans count as 1 and 0).
+	ScoreRange *[2]float64
 }
 
 // RecipeSpec implements Recipe.
@@ -341,10 +350,24 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 	if err != nil {
 		return s, err
 	}
-	s.Models = r.Models
+	models := r.Models
+	if len(r.Candidates) > 0 {
+		if len(models) > 0 && !sameStrings(models, r.Candidates) {
+			return s, fmt.Errorf("grad: RouterRecipe takes Candidates (or its alias Models), not two different lists")
+		}
+		models = r.Candidates
+	}
+	s.Models = models
 	s.MaxQualityDrop = optFloat(r.MaxQualityDrop)
 	s.Pricing = r.Pricing
 	s.Fallback = optString(r.Fallback)
+	s.MaxSeqLen = optInt(r.MaxSeqLen)
+	if r.ScoreRange != nil {
+		if !(r.ScoreRange[0] < r.ScoreRange[1]) {
+			return s, fmt.Errorf("grad: RouterRecipe.ScoreRange must be [min, max] with min < max, got %v", *r.ScoreRange)
+		}
+		s.ScoreRange = r.ScoreRange[:]
+	}
 	switch rubric := r.Rubric.(type) {
 	case nil:
 	case string:
@@ -365,8 +388,8 @@ func (r RouterRecipe) RecipeSpec() (RecipeSpec, error) {
 		if len(local) > 0 {
 			return s, fmt.Errorf("grad: RouterRecipe.Rubric cannot run local scorer functions (that needs a sandbox, post-v0); use a Judge or validators")
 		}
-		if len(r.Models) == 0 {
-			return s, fmt.Errorf("grad: RouterRecipe.Rubric replays your prompts against the candidates: set Models")
+		if len(models) == 0 {
+			return s, fmt.Errorf("grad: RouterRecipe.Rubric replays your prompts against the candidates: set Candidates")
 		}
 		s.Rubric = wire
 	}
@@ -380,6 +403,29 @@ type DecisionModelRecipe struct {
 	// MaxSeqLen is the maximum tokens of one question's prompt (default 8192); longer records
 	// are skipped.
 	MaxSeqLen int
+	// Schema is the questions to train: Schema[T]() of the struct you'll call the deployed
+	// model with (grad.Decision[T]). Records then need only a state and expected_output keyed
+	// by field name, checked against the schema at plan time.
+	Schema []LocalQuestion
+}
+
+// Schema is T's decision questions, for DecisionModelRecipe.Schema; it panics on a field that
+// can't be a question (a programming error; DecisionQuestionsOf returns it instead).
+func Schema[T any]() []LocalQuestion {
+	questions, err := DecisionQuestionsOf[T]()
+	if err != nil {
+		panic(err.Error())
+	}
+	return questions
+}
+
+// CandidatesOf lists M's candidates (its Values() method), for RouterRecipe.Candidates.
+func CandidatesOf[M ~string]() []string {
+	out := []string{}
+	for _, v := range valuesOf(reflect.TypeOf(*new(M))) {
+		out = append(out, fmt.Sprint(v))
+	}
+	return out
 }
 
 // RecipeSpec implements Recipe.
@@ -389,6 +435,19 @@ func (r DecisionModelRecipe) RecipeSpec() (RecipeSpec, error) {
 		return s, err
 	}
 	s.MaxSeqLen = optInt(r.MaxSeqLen)
+	if len(r.Schema) > 0 {
+		s.Questions = map[string]generated.RecipeSpecQuestionsValue{}
+		for _, q := range r.Schema {
+			value := generated.RecipeSpecQuestionsValue{Type: generated.RecipeSpecQuestionsValueType(q.Type), Instructions: q.Instructions}
+			if q.Criteria != nil {
+				value.Criteria = q.Criteria
+			}
+			if q.Type == "score" {
+				value.Levels = q.Values // each level's native value: labels map by value
+			}
+			s.Questions[q.Name] = value
+		}
+	}
 	return s, nil
 }
 

@@ -26,7 +26,7 @@ import (
 )
 
 // SDKVersion is the version reported in the User-Agent header.
-const SDKVersion = "0.2.0-alpha.19"
+const SDKVersion = "0.2.0-alpha.20"
 
 // Defaults for the transport.
 const (
@@ -223,6 +223,17 @@ const CloudTrainingUnavailable = "Gradiated Cloud training isn't available yet; 
 func NewAPIError(status int, header http.Header, body []byte, method, rawURL string, apiKeyConfigured bool) error {
 	problem := map[string]any{}
 	_ = json.Unmarshal(body, &problem)
+	// Gradiated Cloud's inference gateway answers OpenAI-style {"error": {"code", "message"}}.
+	if nested, ok := problem["error"].(map[string]any); ok {
+		if _, hasDetail := problem["detail"]; !hasDetail {
+			if c, ok := nested["code"].(string); ok && c != "" && problem["code"] == nil {
+				problem["code"] = c
+			}
+			if m, ok := nested["message"].(string); ok && m != "" {
+				problem["detail"] = m
+			}
+		}
+	}
 	str := func(key string) string {
 		v, _ := problem[key].(string)
 		return v

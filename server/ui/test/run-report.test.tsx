@@ -4,7 +4,7 @@ import type { Run } from "@sdk/generated/models.js";
 
 import { App } from "../src/app.js";
 import { CODEC, convertKeys } from "../src/lib/api.js";
-import { decisionPydantic, decisionPython, decisionZod, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
+import { decisionPydantic, decisionPython, decisionTypeScript, decisionZod, scoreScale, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, pyFields, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
 import { decisionEvalReport, decisionExamples, examplesPage, ROUTER_FALLBACK, routerEvalReport, routerExamples } from "../stories/run-report-fixtures.js";
 
 vi.mock("uplot", () => ({
@@ -104,12 +104,54 @@ describe("run-report model", () => {
     expect(pyField("escalate")).toEqual({ attr: "escalate", alias: null });
     expect(pyField("needs-escalation")).toEqual({ attr: "needs_escalation", alias: "needs-escalation" });
     expect(pyField("class")).toEqual({ attr: "class_", alias: "class" });
-    expect(pyField("2fa")).toEqual({ attr: "_2fa", alias: "2fa" });
+    expect(pyField("2fa")).toEqual({ attr: "q_2fa", alias: "2fa" });
+    expect(pyField("_hidden")).toEqual({ attr: "hidden", alias: "_hidden" }); // Pydantic keeps _names private
     const q = { type: "noul" as const, text: "Escalate?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
     const py = decisionPython("triage", { "needs-escalation": q });
     expect(py).toContain('needs_escalation: bool = Field(alias="needs-escalation", description="Escalate?")');
     expect(py).toContain('r.answers["needs-escalation"].confidence');
     expect(decisionZod("triage", { "needs-escalation": q })).toContain('"needs-escalation": z.boolean()');
+    expect(decisionTypeScript("triage", { "needs-escalation": q })).toContain('r["needs-escalation"]; // and r.answers["needs-escalation"]?.confidence');
+    expect(decisionPython("triage", { escalate: { ...q, text: null } })).toContain('escalate: bool = Field(description="escalate")'); // a field needs a description
+  });
+
+  it("keeps Python attributes unique and class names valid", () => {
+    expect([...pyFields(["needs-escalation", "needs_escalation", "class"])]).toEqual([
+      ["needs-escalation", { attr: "needs_escalation", alias: "needs-escalation" }],
+      ["needs_escalation", { attr: "needs_escalation_2", alias: "needs_escalation" }],
+      ["class", { attr: "class_", alias: "class" }],
+    ]);
+    const q = { type: "noul" as const, text: "Escalate?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
+    const py = decisionPydantic("123-triage", { "needs-escalation": q, needs_escalation: q } as never);
+    expect(py).toContain("class Model123Triage(BaseModel):");
+    expect(py).toContain('needs_escalation_2: bool = Field(alias="needs_escalation", description="Escalate?")');
+    expect(decisionTypeScript("123-triage", { escalate: q } as never)).toContain("const Model123Triage = z.object({");
+    expect(decisionPydantic("none", { escalate: q } as never)).toContain("class ModelNone(BaseModel):");
+    expect(decisionPydantic("grad", { escalate: q } as never)).toContain("class ModelGrad(BaseModel):");
+    expect(decisionTypeScript("grad", { escalate: q } as never)).toContain("const ModelGrad = z.object({");
+    expect(pyField("_class")).toEqual({ attr: "class_", alias: "_class" });
+    expect(pyField("model_config")).toEqual({ attr: "q_model_config", alias: "model_config" });
+    expect(pyField("json")).toEqual({ attr: "q_json", alias: "json" });
+    expect(decisionZod("t", JSON.parse(`{"__proto__": ${JSON.stringify(q)}}`))).toContain('["__proto__"]: z.boolean()');
+    const sparse = { type: "score" as const, text: "Rate", options: ["1", "3", "5"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
+    expect(scoreScale(sparse as never)).toEqual({ kind: "ints", values: [1, 3, 5] });
+  });
+
+  it("gives score fields the trained scale", () => {
+    const q = (options: string[], extra: Record<string, unknown> = {}) => ({ type: "score" as const, text: "How urgent?", options, examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null, ...extra });
+    expect(scoreScale(q(["1", "2", "3"], { levels: [1, 2, 3] }) as never)).toEqual({ kind: "range", lo: 1, hi: 3 });
+    expect(scoreScale(q(["1", "2", "3"], { levels: [1, 3, 5] }) as never)).toEqual({ kind: "ints", values: [1, 3, 5] });
+    expect(scoreScale(q(["low", "mid", "high"], { levels: ["low", "mid", "high"] }) as never)).toEqual({ kind: "ordinal", names: ["low", "mid", "high"] });
+    expect(scoreScale(q(["low", "mid", "high"]) as never)).toEqual({ kind: "ordinal", names: ["low", "mid", "high"] });
+    expect(scoreScale(q(["0", "1", "2"]) as never)).toEqual({ kind: "range", lo: 0, hi: 2 });
+    expect(scoreScale(q(["1", "2"], { optionText: { "1": "1 - calm, nothing is on fire", "2": "2 - urgent, a customer is blocked right now" } }) as never)).toEqual({ kind: "range", lo: 1, hi: 2 });
+    expect(scoreScale(q(["1", "2"], { optionText: { "1": "Nothing is on fire at all right now", "2": "A customer is blocked and waiting on us" } }) as never)).toEqual({ kind: "range", lo: 0, hi: 1 });
+    const ordinal = { level: q(["low", "mid", "high"], { levels: ["low", "mid", "high"] }) } as never;
+    expect(decisionPydantic("t", ordinal)).toContain('level: Annotated[Literal["low", "mid", "high"], grad.ordinal] = Field(description="How urgent?")');
+    expect(decisionPython("t", ordinal).match(/^import grad$/gm)).toHaveLength(1);
+    expect(decisionTypeScript("t", ordinal)).toContain('import { Grad, grad } from "@gradiated/grad";');
+    expect(decisionZod("t", ordinal)).toContain('level: grad.ordinal(z.enum(["low", "mid", "high"])).describe("How urgent?")');
+    expect(decisionZod("t", { level: q(["1", "2", "3"], { levels: [1, 3, 5] }) } as never)).toContain("level: z.literal([1, 3, 5])");
   });
 
   it("renders typed snippets from the run's candidates and trained questions", () => {
@@ -120,8 +162,9 @@ describe("run-report model", () => {
     expect(py).toContain("class SupportTriage(BaseModel):");
     expect(py).toContain('escalate: bool = Field(description="Does this ticket need a human right now?")');
     expect(py).toContain('category: Literal["billing", "technical", "account"]');
-    expect(py).toContain("urgency: int = Field(ge=0, le=4");
-    expect(decisionZod("support-triage", questions as never)).toContain('urgency: z.number().int().min(0).max(4).describe("How urgent is it?")');
+    expect(py).toContain('urgency: int = Field(ge=1, le=5, description="How urgent is it?")'); // levels named 1..5
+    expect(decisionZod("support-triage", questions as never)).toContain('urgency: z.number().int().min(1).max(5).describe("How urgent is it?")');
+    expect(decisionTypeScript("support-triage", questions as never)).toContain("const decision = client.decision(\"support-triage\", { schema: SupportTriage });");
     expect(deployCommand({ id: "run_1", name: "chat router!" })).toBe("grad deploy run_1 --model chat-router");
   });
 });
@@ -173,6 +216,7 @@ describe("router and decision run pages", () => {
     select.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => expect(server.calls.some((c) => c.path.includes("question=category"))).toBe(true));
     expect(container.textContent).toContain("class SupportTriage(BaseModel)");
+    expect(container.textContent).toContain(`grad deploy ${DECISION.id} --model support-triage`);
   });
 
   it("says examples and curves come later while a router trains", async () => {

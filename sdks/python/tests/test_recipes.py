@@ -106,9 +106,23 @@ class RecipeTests(unittest.TestCase):
     def test_router(self) -> None:
         self.assertEqual(RouterRecipe().to_spec(), {"kind": "router"})
         artifact = grad.Artifact.from_api({"id": "x@1", "name": "x", "version": "1"})
-        spec = RouterRecipe(model="qwen/qwen3-0.6b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05).to_spec()
-        self.assertEqual(spec, {"kind": "router", "model": "qwen/qwen3-0.6b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05})
+        spec = RouterRecipe(model="qwen/qwen3.5-4b", models=["qwen/qwen3-8b", artifact], max_quality_drop=0.05, max_seq_len=4096).to_spec()
+        self.assertEqual(
+            spec,
+            {"kind": "router", "model": "qwen/qwen3.5-4b", "models": ["qwen/qwen3-8b", "x@1"], "max_quality_drop": 0.05, "max_seq_len": 4096},
+        )
         self.assert_contract(spec)
+        stars = RouterRecipe(rubric="stars", score_range=(1, 5)).to_spec()
+        self.assertEqual(stars, {"kind": "router", "rubric": "stars", "score_range": [1.0, 5.0]})
+        self.assert_contract(stars)
+        for bad in ((5, 1), (1,), (0, "x"), (True, 2)):
+            with self.assertRaisesRegex(ValueError, "score_range"):
+                RouterRecipe(score_range=bad)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "score_range"):
+            RouterRecipe(models=["a/b", "c/d"], rubric=grad.Judge(model="m/judge", name="ok"), score_range=(1, 5))
+        for bad in (8, 40000, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "max_seq_len"):
+                RouterRecipe(max_seq_len=bad)  # type: ignore[arg-type]
         labelled = RouterRecipe(rubric="resolved", pricing={"cheap/m": 0.001, "strong/m": 1}, fallback="strong/m").to_spec()
         self.assertEqual(labelled, {"kind": "router", "rubric": "resolved", "pricing": {"cheap/m": 0.001, "strong/m": 1.0}, "fallback": "strong/m"})
         self.assert_contract(labelled)
@@ -126,6 +140,35 @@ class RecipeTests(unittest.TestCase):
             RouterRecipe(models=["one"])
         with self.assertRaises(ValueError):
             RouterRecipe(max_quality_drop=0.9)
+
+    def test_router_candidates_and_decision_schema(self) -> None:
+        from typing import Literal
+
+        Models = Literal["cheap/m", "strong/m"]
+        self.assertEqual(RouterRecipe(candidates=Models).to_spec()["models"], ["cheap/m", "strong/m"])
+        self.assertEqual(RouterRecipe(candidates=["cheap/m", "strong/m"], models=["cheap/m", "strong/m"]).to_spec()["models"], ["cheap/m", "strong/m"])
+        with self.assertRaises(ValueError):
+            RouterRecipe(candidates=Models, models=["a/b", "c/d"])
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "escalate": {"type": "boolean", "description": "Escalate?"},
+                "urgency": {"type": "integer", "minimum": 1, "maximum": 3, "description": "How urgent?"},
+            },
+        }
+        spec = DecisionModelRecipe(schema=schema, max_seq_len=1024).to_spec()
+        self.assertEqual(
+            spec["questions"],
+            {"escalate": {"type": "noul", "instructions": "Escalate?"}, "urgency": {"type": "score", "instructions": "How urgent?", "criteria": ["1", "2", "3"], "levels": [1, 2, 3]}},
+        )
+        self.assertEqual(spec["max_seq_len"], 1024)
+        # A described scale keeps its values: labels 1..3 map by value, not to "calm"/"mild"/"urgent".
+        described = {"type": "object", "properties": {"u": {"type": "integer", "minimum": 1, "maximum": 3, "description": "U", "x-grad-options": {"1": "calm", "2": "mild", "3": "urgent"}}}}
+        self.assertEqual(DecisionModelRecipe(schema=described).to_spec()["questions"]["u"], {"type": "score", "instructions": "U", "criteria": ["calm", "mild", "urgent"], "levels": [1, 2, 3]})
+        self.assertNotIn("questions", DecisionModelRecipe().to_spec())
+        with self.assertRaises(grad.DecisionSchemaError):
+            DecisionModelRecipe(schema={"type": "object", "properties": {"note": {"type": "string", "description": "x"}}}).to_spec()
 
     def test_decision_split_goes_to_the_run(self) -> None:
         recipe = DecisionModelRecipe(model="gradiated/linden-1", split=splits.BySession(eval_fraction=0.15))

@@ -170,6 +170,16 @@
                 "null"
               ],
               "description": "The question's SystemOne criteria as trained: choice keys in options order."
+            },
+            "levels": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "number"
+                ]
+              },
+              "description": "score trained from a schema: each level's native value in level order; labels were mapped to levels by value. Not part of the fingerprint."
             }
           },
           "allOf": [

@@ -783,9 +783,10 @@ type DatasetRecord struct {
 	State          any                  `json:"state,omitempty"`
 	Questions      map[string]any       `json:"questions,omitempty"`
 	ExpectedOutput any                  `json:"expected_output,omitempty"`
-	Scores         map[string]float64   `json:"scores,omitempty"`
-	Metrics        map[string]float64   `json:"metrics,omitempty"`
-	Metadata       map[string]any       `json:"metadata,omitempty"`
+	// Scores Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0.
+	Scores   map[string]float64 `json:"scores,omitempty"`
+	Metrics  map[string]float64 `json:"metrics,omitempty"`
+	Metadata map[string]any     `json:"metadata,omitempty"`
 }
 
 // DatasetRecordRole is an enumeration of allowed values.
@@ -978,13 +979,15 @@ const (
 
 // DecisionQuestionReport is generated from the OpenAPI schema.
 type DecisionQuestionReport struct {
-	Type       DecisionQuestionReportType      `json:"type"`
-	Text       *string                         `json:"text"`
-	Options    []string                        `json:"options"`
-	OptionText map[string]string               `json:"option_text,omitempty"`
-	Examples   DecisionQuestionReportExamples  `json:"examples"`
-	Labels     DecisionQuestionReportLabels    `json:"labels"`
-	Training   *DecisionQuestionReportTraining `json:"training"`
+	Type       DecisionQuestionReportType `json:"type"`
+	Text       *string                    `json:"text"`
+	Options    []string                   `json:"options"`
+	OptionText map[string]string          `json:"option_text,omitempty"`
+	// Levels Score questions trained from a schema: each level's native value, in order (what the SDKs check a schema's scale against).
+	Levels   []any                           `json:"levels,omitzero"`
+	Examples DecisionQuestionReportExamples  `json:"examples"`
+	Labels   DecisionQuestionReportLabels    `json:"labels"`
+	Training *DecisionQuestionReportTraining `json:"training"`
 	// Calibration Reliability bins on the report fold: equal-width bins of predicted probability, with the mean observed outcome in each.
 	Calibration []DecisionQuestionReportCalibrationItem `json:"calibration"`
 	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
@@ -996,6 +999,7 @@ var knownDecisionQuestionReportFields = map[string]bool{
 	"text":        true,
 	"options":     true,
 	"option_text": true,
+	"levels":      true,
 	"examples":    true,
 	"labels":      true,
 	"training":    true,
@@ -3354,11 +3358,16 @@ type RecipeSpec struct {
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
 	CheckpointTTLDays *int                 `json:"checkpoint_ttl_days,omitempty"`
 	Beta              *float64             `json:"beta,omitempty"`
-	Models            []string             `json:"models,omitzero"`
-	MaxQualityDrop    *float64             `json:"max_quality_drop,omitempty"`
-	ContextText       *string              `json:"context_text,omitempty"`
-	NumTokens         *int                 `json:"num_tokens,omitempty"`
-	Temp              *float64             `json:"temp,omitempty"`
+	// Candidates RouterRecipe: the candidate models the router chooses between (default: those scored in your records).
+	Candidates []string `json:"candidates,omitzero"`
+	// Models RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).
+	Models         []string `json:"models,omitzero"`
+	MaxQualityDrop *float64 `json:"max_quality_drop,omitempty"`
+	// ScoreRange RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1].
+	ScoreRange  []float64 `json:"score_range,omitzero"`
+	ContextText *string   `json:"context_text,omitempty"`
+	NumTokens   *int      `json:"num_tokens,omitempty"`
+	Temp        *float64  `json:"temp,omitempty"`
 	// Teacher CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy.
 	Teacher   *string        `json:"teacher,omitempty"`
 	Rollout   *RolloutSpec   `json:"rollout,omitempty"`
@@ -3373,7 +3382,9 @@ type RecipeSpec struct {
 	QueryPrefix *string `json:"query_prefix,omitempty"`
 	// DocPrefix EmbeddingRecipe: text prepended to every positive and negative document before tokenization.
 	DocPrefix *string `json:"doc_prefix,omitempty"`
-	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
+	// Questions DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.
+	Questions map[string]RecipeSpecQuestionsValue `json:"questions,omitempty"`
+	// MaxSeqLen EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.
 	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 	// Rubric RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs.
 	Rubric any `json:"rubric,omitempty"`
@@ -3423,6 +3434,25 @@ const (
 	RecipeSpecAdvantageGroupStd RecipeSpecAdvantage = "group_std"
 	RecipeSpecAdvantageDrGrpo   RecipeSpecAdvantage = "dr_grpo"
 	RecipeSpecAdvantageRloo     RecipeSpecAdvantage = "rloo"
+)
+
+// RecipeSpecQuestionsValue is generated from the OpenAPI schema.
+type RecipeSpecQuestionsValue struct {
+	Type         RecipeSpecQuestionsValueType `json:"type"`
+	Instructions any                          `json:"instructions,omitempty"`
+	Criteria     any                          `json:"criteria,omitempty"`
+	// Levels score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back.
+	Levels []any `json:"levels,omitzero"`
+}
+
+// RecipeSpecQuestionsValueType is an enumeration of allowed values.
+type RecipeSpecQuestionsValueType string
+
+// Values of RecipeSpecQuestionsValueType.
+const (
+	RecipeSpecQuestionsValueTypeChoice RecipeSpecQuestionsValueType = "choice"
+	RecipeSpecQuestionsValueTypeNoul   RecipeSpecQuestionsValueType = "noul"
+	RecipeSpecQuestionsValueTypeScore  RecipeSpecQuestionsValueType = "score"
 )
 
 // RecipeSpecReduction Default per_example (LLM recipes only).

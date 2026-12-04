@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 
 import { Console } from "./console.js";
 import { json, liveSse, run, runEvents, workspace, type Handler, type Routes } from "./fake.js";
+import tinyDecision from "./decision-run-tiny.json";
 import { decisionEvalReport, decisionExamples, examplesPage, ROUTER_CANDIDATES, ROUTER_FALLBACK, routerEvalReport, routerExamples } from "./run-report-fixtures.js";
 
 type Wire = Record<string, unknown>;
@@ -111,4 +112,12 @@ export const DecisionFailed: Story = {
 export const DecisionExampleOpen: Story = {
   name: "Decision · Example Open",
   args: { path: `/runs/${String(DECISION_DONE.id)}`, routes: routesFor(DECISION_DONE, decisionExamples(90)), openButton: "I was charged twice for the November invoice. Please refund the duplicate." },
+};
+
+// The report and examples of a real decision run on the tiny CI model (server/trainer
+// tests/test_torch_decision.py records), as the recipe writes them.
+const D_TINY = decisionRun("run_d3c1s10a2b3c4d5e6f7a8ba0", "completed", { eval_report: tinyDecision.report as Wire });
+export const DecisionTinyRealRun: Story = {
+  name: "Decision · Tiny Real Run",
+  args: { path: `/runs/${String(D_TINY.id)}`, routes: routesFor(D_TINY, tinyDecision.examples as Wire[]) },
 };

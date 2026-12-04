@@ -5,6 +5,16 @@ Records carry ``state`` (text, JSON or a chat; ``messages`` also works), ``quest
 and ``expected_output`` (``{name: answer}``). Only the state and the questions reach the model,
 so labels can't leak.
 
+A ``score`` question's levels are its ``criteria``; it may give ``score_range: [min, max]``
+instead (its levels are then the ratings ``"min"`` to ``"max"``) or with them (one level per
+rating). A numeric answer is a rating of ``score_range``; without one, the level of that name
+(``3`` is level ``"3"``), else, only when no level name is a number, the level at that index.
+Anything else is rejected rather than guessed (``score_number``; ``server/api/src/records.ts``
+``validateScoreNumber`` applies the same rule). A score trained from a schema
+(``DecisionModelRecipe(schema=...)``) carries ``levels`` instead, each level's native value: a
+label is then the level with that value (``level_index``; ``records.ts`` ``levelIndex``). ``noul`` answers are numbers in [0, 1] or
+booleans.
+
 Each record is rendered exactly as a SystemOne request carrying that record's questions is
 rendered for linden-1 (``linden_prompt.Renderer``, a byte-identical copy of linden-1's own
 ``prompt.py``), each question's criteria first reordered to the trained option order. Each
@@ -33,6 +43,8 @@ import hashlib
 import itertools
 import json
 import logging
+import math
+import re
 import string
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -41,6 +53,7 @@ import torch
 from safetensors.torch import save_file
 
 from .. import decision_heads as dh
+from .. import decision_report as dr
 from .. import linden_prompt
 from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FORMAT_VERSIONS
 from ..backends import torch_common as tc
@@ -49,6 +62,7 @@ from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..splits import two_folds
 from ..trainer import EvalResult
+from ..run_examples import MAX_EXAMPLES, bound_messages
 from .base import RecipeRunner
 from .data import record_id
 
@@ -82,6 +96,10 @@ MAX_WORDING_BYTES = 256 * 1024
 #: Every head tensor is finite with |x| <= HEAD_MAX_ABS (artifact_formats checks bundles too).
 HEAD_MAX_ABS = DECISION_HEAD_MAX_ABS
 HEAD_FILE = "decision_head.safetensors"
+#: Held-out records whose input the run report keeps for its examples, and the characters kept
+#: per message (bounded at the split: the records themselves are released after it).
+REPORT_INPUT_RECORDS = 1500
+REPORT_INPUT_CHARS = 2000
 CONFIG_FILE = "decision_config.json"
 
 DECISION_BACKBONE = f"per-question heads on frozen {DECISION_BASE_MODEL} (adapter '{DECISION_ADAPTER_KIND}')"
@@ -123,9 +141,25 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
             raise RecipeDataError(f"Choice question '{name}' needs 2 to {linden_prompt.MAX_OPTIONS} criteria.")
         options = [str(key) for key in criteria]
     elif kind == "score":
+        scale = _score_range(raw.get("score_range"), name)
+        if scale is not None:
+            ratings = [str(v) for v in range(scale[0], scale[1] + 1)]
+            if criteria is None:
+                criteria = ratings
+            elif not isinstance(criteria, list) or len(criteria) != len(ratings):
+                raise RecipeDataError(
+                    f"Score question '{name}' has score_range [{scale[0]}, {scale[1]}] ({len(ratings)} levels) but "
+                    f"criteria {criteria!r}: give one level per rating, or omit criteria."
+                )
         if not isinstance(criteria, list) or not 2 <= len(criteria) <= linden_prompt.MAX_OPTIONS:
-            raise RecipeDataError(f"Score question '{name}' needs an ordered list of 2 to {linden_prompt.MAX_OPTIONS} levels.")
+            raise RecipeDataError(
+                f"Score question '{name}' needs an ordered list of 2 to {linden_prompt.MAX_OPTIONS} levels, or score_range [min, max]."
+            )
         options = [str(i) for i in range(len(criteria))]
+        if scale is not None:
+            if raw.get("levels") is not None:
+                raise RecipeDataError(f"Score question '{name}': give levels or score_range, not both.")
+            return {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria, "score_range": list(scale)}
     elif kind == "noul":
         if criteria is not None and (not isinstance(criteria, dict) or not set(criteria) <= {"true", "false"}):
             raise RecipeDataError(
@@ -135,7 +169,12 @@ def _question(name: str, raw: Any, where: str) -> dict[str, Any]:
         options = ["true", "false"]
     else:
         raise RecipeDataError(f"Question '{name}' has unknown type '{kind}' (choice, noul or score).")
-    return {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria}
+    out = {"type": kind, "options": options, "instructions": raw.get("instructions"), "criteria": criteria}
+    if raw.get("levels") is not None:
+        if kind != "score":
+            raise RecipeDataError(f"Question '{name}': levels apply to score questions only.")
+        out["levels"] = check_levels(raw["levels"], len(options), name)
+    return out
 
 
 def reorder(question: dict[str, Any], options: Sequence[str]) -> dict[str, Any]:
@@ -148,12 +187,28 @@ def reorder(question: dict[str, Any], options: Sequence[str]) -> dict[str, Any]:
     return asked
 
 
-def parse_questions(records: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """The trained questions (the first definition of each name, criteria in its option order)
-    and warnings. A name must keep its type and option set (choice keys in any order, the score
-    level count) across records; differing wording is allowed and the first is kept."""
+def with_schema(records: Sequence[dict[str, Any]], schema: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """``records`` with ``recipe_params.questions`` (a ``DecisionModelRecipe(schema=...)``) as the
+    questions of every record that has none of its own."""
+    if not schema:
+        return list(records)
+    return [rec if rec.get("questions") else {**rec, "questions": schema} for rec in records]
+
+
+def parse_questions(
+    records: Sequence[dict[str, Any]], schema: dict[str, Any] | None = None
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """The trained questions (the schema's first, in its order, then the first definition of each
+    other name, criteria in its option order) and warnings. A name must keep its type and option
+    set (choice keys in any order, the score level count) across records; differing wording is
+    allowed and the first is kept."""
     questions: dict[str, dict[str, Any]] = {}
     reworded: set[str] = set()
+    if schema:
+        if not isinstance(schema, dict) or len(schema) > MAX_QUESTIONS:
+            raise RecipeDataError(f"recipe questions must map 1 to {MAX_QUESTIONS} names to questions.")
+        for name, value in schema.items():
+            questions[name] = _question(name, value, "recipe questions")
     for index, rec in enumerate(records):
         raw = rec.get("questions") or {}
         if not isinstance(raw, dict):
@@ -161,7 +216,12 @@ def parse_questions(records: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[s
         for name, value in raw.items():
             q = _question(name, value, f"Record '{record_id(rec, index)}'")
             first = questions.setdefault(name, q)
-            if first["type"] != q["type"] or sorted(first["options"]) != sorted(q["options"]):
+            if (
+                first["type"] != q["type"]
+                or sorted(first["options"]) != sorted(q["options"])
+                or first.get("score_range") != q.get("score_range")
+                or ("levels" in q and [_level_key(v) for v in first.get("levels") or []] != [_level_key(v) for v in q["levels"]])
+            ):
                 raise RecipeDataError(
                     f"Question '{name}' is defined differently across records: {first['type']} {first['options']} "
                     f"vs {q['type']} {q['options']}. A name keeps its type and options."
@@ -193,6 +253,107 @@ def parse_questions(records: Sequence[dict[str, Any]]) -> tuple[dict[str, dict[s
     return questions, warnings
 
 
+#: A level name that reads as a number: decimal digits, an optional sign, fraction and exponent,
+#: surrounded by optional whitespace. Stricter than both float() ("1_0") and JavaScript's Number()
+#: ("0x1"), so the server (records.ts NUMERIC_NAME) and the trainer agree.
+NUMERIC_NAME = re.compile(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*")
+#: The most levels a score_range may span (as the server allows).
+MAX_SCORE_RANGE_LEVELS = 101
+
+
+def _score_range(raw: Any, name: str) -> tuple[int, int] | None:
+    """A score question's ``score_range`` as (min, max) integers with min < max, or None."""
+    if raw is None:
+        return None
+    ok = isinstance(raw, (list, tuple)) and len(raw) == 2
+    ok = ok and all(isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() for v in raw)
+    if not ok or not raw[0] < raw[1] or raw[1] - raw[0] + 1 > MAX_SCORE_RANGE_LEVELS:
+        raise RecipeDataError(
+            f"Score question '{name}' has score_range {raw!r}; it must be [min, max] integers with min < max "
+            f"(at most {MAX_SCORE_RANGE_LEVELS} levels)."
+        )
+    return int(raw[0]), int(raw[1])
+
+
+def number_name(value: float | int) -> str:
+    """How a number reads as a level name, as JavaScript's String(): 3.0 -> "3"."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
+def is_numeric_name(option: str) -> bool:
+    """Whether a score level is named by a number: then numeric answers name levels, never indexes."""
+    return NUMERIC_NAME.fullmatch(option) is not None
+
+
+def score_levels(question: dict[str, Any]) -> list[str]:
+    """A score question's level names: its criteria as text (an object as sorted JSON)."""
+    return [lvl if isinstance(lvl, str) else json.dumps(lvl, sort_keys=True) for lvl in question["criteria"]]
+
+
+def score_number(question: dict[str, Any], answer: float | int, name: str) -> int:
+    """The level index a number answers for a score question (the rule ``records.ts``
+    ``validateScoreNumber`` applies too): a rating of ``score_range``; else the level of that name;
+    else, only when no level name is a number, the level at that index. Anything else raises."""
+    levels = score_levels(question)
+    scale = question.get("score_range")
+    if scale is not None:
+        if math.isfinite(answer) and float(answer).is_integer() and scale[0] <= answer <= scale[1]:
+            return int(answer) - scale[0]
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' is not an integer in its score_range [{scale[0]}, {scale[1]}]."
+        )
+    if math.isfinite(answer) and number_name(answer) in levels:
+        return levels.index(number_name(answer))
+    if any(is_numeric_name(level) for level in levels):
+        raise RecipeDataError(
+            f"Answer {answer!r} for score question '{name}' names no level of {levels}. Those levels are numbers, so a "
+            "number is read as a level name, not an index; answer with a level, or set score_range."
+        )
+    if math.isfinite(answer) and float(answer).is_integer() and 0 <= answer < len(levels):
+        return int(answer)
+    raise RecipeDataError(
+        f"Answer {answer!r} for score question '{name}' is neither a level of {levels} nor a level index "
+        f"(0-{len(levels) - 1})."
+    )
+
+
+def _level_key(value: Any) -> tuple[str, Any] | None:
+    """A level value compared by value: a number and a numeric name are equal ("3" is 3), text
+    as written; NaN and infinities are no level (``None``)."""
+    if isinstance(value, bool):
+        return ("b", value)
+    if isinstance(value, (int, float)):
+        return ("n", float(value)) if math.isfinite(value) else None
+    if isinstance(value, str):
+        return ("n", float(value)) if is_numeric_name(value) else ("s", value)
+    return None
+
+
+def check_levels(levels: Any, count: int, name: str) -> list[Any]:
+    """A score question's ``levels`` (``DecisionModelRecipe(schema=...)``): ``count`` distinct
+    strings or finite numbers, each level's native value in level order."""
+    keys = [_level_key(v) for v in levels] if isinstance(levels, list) else []
+    if (
+        not isinstance(levels, list)
+        or len(levels) != count
+        or any(isinstance(v, bool) or not isinstance(v, (str, int, float)) or k is None for v, k in zip(levels, keys))
+        or len(set(keys)) != len(keys)
+    ):
+        raise RecipeDataError(f"Score question '{name}': levels must be {count} distinct strings or numbers, one per level.")
+    return list(levels)
+
+
+def level_index(question: dict[str, Any], answer: Any, name: str) -> int:
+    """With ``levels``, a label is the level with that value (``3`` or ``"3"`` is the level whose
+    value is 3, ``"low"`` the level ``"low"``), whatever the levels' descriptions. Nothing else is
+    guessed: no indexes, no level names (``records.ts`` ``levelIndex`` applies the same rule)."""
+    key = _level_key(answer)
+    for index, level in enumerate(question["levels"]):
+        if key is not None and _level_key(level) == key:
+            return index
+    raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not one of its levels {list(question['levels'])}.")
+
+
 def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | int | None:
     """The training label: an option index (choice, score) or P(true) in [0, 1] (noul)."""
     if answer is None:
@@ -205,14 +366,20 @@ def encode_answer(question: dict[str, Any], answer: Any, name: str) -> float | i
             return float(answer)
         raise RecipeDataError(f"Answer for noul question '{name}' must be in [0, 1], got {answer!r}.")
     options = question["options"]
+    number = isinstance(answer, (int, float)) and not isinstance(answer, bool)
     if kind == "score":
-        if isinstance(answer, int) and not isinstance(answer, bool) and 0 <= answer < len(options):
-            return answer
-        levels = [lvl if isinstance(lvl, str) else json.dumps(lvl, sort_keys=True) for lvl in question["criteria"]]
+        if question.get("levels") is not None:
+            return level_index(question, answer, name)
+        if isinstance(answer, bool):
+            raise RecipeDataError(f"Answer {answer!r} for score question '{name}' is not a level or a rating.")
+        if number:
+            return score_number(question, answer, name)
+        levels = score_levels(question)
         if isinstance(answer, str) and answer in levels:
             return levels.index(answer)
-    if str(answer) in options:
-        return options.index(str(answer))
+    text = number_name(answer) if number and math.isfinite(answer) else str(answer)
+    if text in options:
+        return options.index(text)
     raise RecipeDataError(f"Answer {answer!r} for question '{name}' is not one of {options}.")
 
 
@@ -394,6 +561,19 @@ def question_fold(pairs: Sequence[dict[str, Any]], name: str) -> dh.Fold:
     )
 
 
+def held_out_inputs(records: Sequence[dict[str, Any]], *, offset: int) -> dict[str, tuple[list[dict[str, str]], bool]]:
+    """What linden-1 read for each held-out record (the first REPORT_INPUT_RECORDS), as bounded chat
+    messages for the run report's examples; records without a state are left out."""
+    inputs: dict[str, tuple[list[dict[str, str]], bool]] = {}
+    for index, rec in enumerate(records[:REPORT_INPUT_RECORDS]):
+        try:
+            state = record_state(rec, index + offset)
+        except RecipeDataError:
+            continue
+        inputs[record_id(rec, index + offset)] = bound_messages(dr.state_messages(state), REPORT_INPUT_CHARS)
+    return inputs
+
+
 def bundle_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """``decision_config.json`` questions: type, trained option order, and the SystemOne wording."""
     return {
@@ -402,6 +582,7 @@ def bundle_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str
             "options": q["options"],
             "instructions": q["instructions"],
             "criteria": reorder(q, q["options"])["criteria"],
+            **({"levels": q["levels"]} if q.get("levels") is not None else {}),
         }
         for name, q in questions.items()
     }
@@ -419,7 +600,9 @@ class DecisionTask(TorchTask):
     def __init__(self, spec: TrainSpec, train: Sequence[dict[str, Any]], held_out: Sequence[dict[str, Any]], workdir: Path) -> None:
         check_decision_spec(spec.model, spec.adapter)
         super().__init__(spec, workdir)
-        self.questions, warnings = parse_questions([*train, *held_out])
+        schema = spec.params.get("questions")
+        train, held_out = with_schema(train, schema), with_schema(held_out, schema)
+        self.questions, warnings = parse_questions([*train, *held_out], schema)
         self.warnings.extend(warnings)
         self.resolved = self.resolve(spec.model, "causal_lm")
         self.tokenizer = tc.load_tokenizer(self.resolved)
@@ -437,6 +620,9 @@ class DecisionTask(TorchTask):
         if not self.train:
             raise RecipeDataError("DecisionModelRecipe needs training records with expected_output answers.")
         self.select_fold, self.report_fold = two_folds(held, [p["key"] for p in held], spec.split.seed)
+        self.record_count = len(train) + len(held_out)
+        self.skipped = {k: skipped[k] + held_skipped[k] for k in skipped}
+        self.example_inputs = held_out_inputs(held_out, offset=len(train))
         if skipped["unanswered"] + held_skipped["unanswered"]:
             self.warnings.append(
                 f"{skipped['unanswered'] + held_skipped['unanswered']} records had no answers for any question and were skipped."
@@ -511,6 +697,8 @@ class DecisionTask(TorchTask):
                 self.fits[name] = {
                     "init": fit.init, "lr": fit.lr, "select_loss": fit.select_loss,
                     "zero_shot_select_loss": fit.zero_shot_loss, "epochs": fit.epochs,
+                    "best_epoch": fit.best_epoch, "epochs_run": fit.epochs_run,
+                    "early_stopped": fit.early_stopped, "curves": fit.curves,
                 }
         return {"loss": self._loss(self.train), "grad_norm": 0.0}
 
@@ -593,7 +781,15 @@ class DecisionTask(TorchTask):
         else:
             warnings.append("The held-out report fold is empty: decision metrics are null.")
         eces = [h["ece"] for h in heads.values() if h and h.get("ece") is not None]
+        decision: dict[str, Any] | None = None
+        try:
+            decision, note = dr.fit_section(self._decision_section())
+            if note:
+                warnings.append(note)
+        except Exception:  # noqa: BLE001 - optional report data never fails a run that trained
+            log.warning("the decision run report section failed; the run completes without it", exc_info=True)
         return {
+            **({"decision": decision} if decision is not None else {}),
             "eval_examples": len({p["record"] for p in self.report_fold}),
             "selection_examples": len({p["record"] for p in self.select_fold}),
             "eval_loss": self._loss(self.report_fold) if self.report_fold else None,
@@ -601,6 +797,101 @@ class DecisionTask(TorchTask):
             "heads": heads or {name: None for name in self.questions},
             "warnings": warnings,
         }
+
+    def _decision_section(self) -> dict[str, Any]:
+        """``eval_report.decision`` (run report contract v1, docs/RUN_REPORTS.md)."""
+        revision, serving = self._revisions()
+        questions: dict[str, Any] = {}
+        for name, q in self.questions.items():
+            options, option_text = dr.display_options(q)
+            ys = {
+                fold: [p["y"] for p in pairs if p["q"] == name]
+                for fold, pairs in (("train", self.train), ("selection", self.select_fold), ("report", self.report_fold))
+            }
+            fit = self.fits.get(name) or {}
+            training = None
+            if fit.get("curves"):
+                training = {
+                    "init": fit.get("init", "residual"),
+                    "lr": fit.get("lr"),
+                    "best_epoch": fit.get("best_epoch"),
+                    "epochs_run": int(fit.get("epochs_run") or 0),
+                    "patience": dh.PATIENCE,
+                    "early_stopped": bool(fit.get("early_stopped")),
+                    "zero_shot_selection_loss": dr._round(fit.get("zero_shot_select_loss")),
+                    "selection_loss": dr._round(fit.get("select_loss")),
+                    "curves": [
+                        {"init": c["init"], "lr": c["lr"], "epochs": dr.curve_points(c["epochs"])} for c in fit["curves"]
+                    ],
+                }
+            calibration = None
+            if ys["report"]:
+                logits, data = self._logits(self.report_fold, name)
+                probs = dh.probabilities(q["type"], logits, self.temperatures[name])
+                calibration = dr.calibration_bins(q["type"], probs, data.y.tolist())
+            questions[name] = {
+                "type": q["type"],
+                "text": dr._text(q.get("instructions"), dr.MAX_TEXT_CHARS),
+                "options": options,
+                **({"option_text": option_text} if option_text else {}),
+                # A schema-trained score's native level values (#68): the SDK checks a schema's scale against them.
+                **({"levels": list(q["levels"])} if q.get("levels") is not None else {}),
+                "examples": {fold: len(v) for fold, v in ys.items()},
+                "labels": {fold: dr.label_counts(q["type"], options, ys[fold]) for fold in ("train", "report")},
+                "training": training,
+                "calibration": calibration,
+            }
+        return {
+            "version": 1,
+            "backbone": {
+                "model": self.resolved.model_id,
+                "revision": revision,
+                "serving_revision": serving,
+                "frozen": True,
+                "max_seq_len": self.max_len,
+            },
+            "head": {"kind": "residual_mlp", "hidden": dh.HIDDEN},
+            "data": {"records": self.record_count, "skipped": dict(self.skipped)},
+            "questions": questions,
+        }
+
+    def report_examples(self) -> list[dict[str, Any]]:
+        """Held-out records with every answered question's label and the model's answer: the
+        report fold first, then the selection fold, at most MAX_EXAMPLES records."""
+        picked: list[tuple[str, str, str]] = []
+        for fold, pairs in (("report", self.report_fold), ("selection", self.select_fold)):
+            keys = {p["record"]: p["key"] for p in pairs}
+            picked.extend((fold, rid, key) for rid, key in keys.items())
+        picked = picked[:MAX_EXAMPLES]
+        wanted = {rid for _, rid, _ in picked}
+        answers: dict[str, dict[str, Any]] = {rid: {} for rid in wanted}
+        for pairs in (self.report_fold, self.select_fold):
+            for name, q in self.questions.items():
+                rows = [p for p in pairs if p["q"] == name]
+                if not rows or not any(p["record"] in wanted for p in rows):
+                    continue
+                logits, _ = self._logits(pairs, name)
+                probs = dh.probabilities(q["type"], logits, self.temperatures[name])
+                options, _ = dr.display_options(q)
+                for p, row in zip(rows, probs):
+                    if p["record"] in wanted:
+                        answers[p["record"]][name] = dr.answer(q["type"], options, row, float(p["y"]))
+        out = []
+        for i, (fold, rid, key) in enumerate(picked):
+            messages, truncated = self.example_inputs.get(rid, ([], True))
+            out.append(
+                {
+                    "id": f"d{i}",
+                    "record_id": rid,
+                    "session_id": key if key != rid else None,
+                    "fold": fold,
+                    "messages": messages,
+                    "truncated": truncated,
+                    "router": None,
+                    "decision": {"answers": answers[rid]},
+                }
+            )
+        return out
 
     def _head_report(self, name: str) -> dict[str, Any] | None:
         q = self.questions[name]
@@ -706,6 +997,7 @@ def extract_features(
     max_seq_len: int = DECISION_MAX_SEQ_LEN,
     batch_tokens: int = ENCODE_BATCH_TOKENS,
     batch_rows: int = ENCODE_BATCH_ROWS,
+    schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The recipe's features for ``records`` with ``model`` (on the GPU when there is one).
 
@@ -716,7 +1008,8 @@ def extract_features(
     from ..models import resolve_model
 
     check_decision_spec(model, {})
-    questions, warnings = parse_questions(records)
+    records = with_schema(records, schema)
+    questions, warnings = parse_questions(records, schema)
     resolved = resolve_model(model)
     device = tc.pick_device()
     tokenizer = tc.load_tokenizer(resolved)
@@ -748,6 +1041,7 @@ def train_bundle(
     eval_fraction: float = 0.15,
     seed: int = 42,
     max_seq_len: int | None = None,
+    questions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train the recipe on ``records`` (a JSONL path or a list) and write ``decision.grad.tar.gz``
     and ``eval_report.json`` to ``out_dir``: the worker's code path, without a server."""
@@ -760,7 +1054,10 @@ def train_bundle(
         "model": model,
         "adapter": {"kind": DECISION_ADAPTER_KIND},
         "split": {"eval_fraction": eval_fraction, "seed": seed},
-        "recipe_params": {} if max_seq_len is None else {"max_seq_len": max_seq_len},
+        "recipe_params": {
+            **({} if max_seq_len is None else {"max_seq_len": max_seq_len}),
+            **({} if questions is None else {"questions": questions}),
+        },
     }
     result = DecisionRunner().run(config, data, budget=Budget(None, 0.0), workdir=out / "work")
     bundle = out / "decision.grad.tar.gz"

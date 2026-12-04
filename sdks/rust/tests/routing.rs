@@ -1,4 +1,4 @@
-//! `client.router(...).select()`: SystemOne request shape, fail-open fallback, strict mode and info().
+//! `client.router::<String>(...).unwrap().select()`: SystemOne request shape, fail-open fallback, strict mode and info().
 
 mod support;
 
@@ -40,6 +40,10 @@ fn cloud(r: &Recorded) -> Reply {
             200,
             json!({"workspace_id": WS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {}}),
         ),
+        ("GET", "/api/v1/credentials/current") => Reply::json(
+            200,
+            json!({"workspace_id": WS, "organization_slug": "acme"}),
+        ),
         ("GET", p) if p == task => Reply::json(
             200,
             json!({"id": "t", "name": "support-router", "production_version_id": VERSION}),
@@ -70,10 +74,12 @@ fn client(srv: &MockServer) -> Client {
 #[tokio::test]
 async fn select_sends_a_choice_question_and_returns_the_decision() {
     let srv = MockServer::start(cloud);
-    let router = client(&srv).router(
-        "acme/support-router",
-        RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
-    );
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
+        )
+        .unwrap();
     let pick = router
         .select(&messages(), SelectOptions::default())
         .await
@@ -87,12 +93,14 @@ async fn select_sends_a_choice_question_and_returns_the_decision() {
                 ("openai/gpt-5-mini".into(), 0.91),
                 ("openai/gpt-5.5".into(), 0.97)
             ]),
+            id: Some(GENERATION.into()),
+            version: Some("2026-12-03-1".into()),
             decision_id: Some(GENERATION.into()),
             router_version: Some("acme/support-router/2026-12-03-1".into()),
             fallback: false,
         }
     );
-    assert_eq!(srv.requests().len(), 1);
+    assert_eq!(srv.count("POST", "/v1/systemone"), 1);
     let req = srv.last("POST", "/v1/systemone").unwrap();
     assert_eq!(req.header("authorization"), Some("Bearer grad_test_key"));
     assert_eq!(
@@ -108,7 +116,9 @@ async fn select_sends_a_choice_question_and_returns_the_decision() {
 #[tokio::test]
 async fn default_candidates_are_read_once_and_per_call_candidates_restrict() {
     let srv = MockServer::start(cloud);
-    let router = client(&srv).router("acme/support-router", RouterOptions::new("openai/gpt-5.5"));
+    let router = client(&srv)
+        .router::<String>("acme/support-router", RouterOptions::new("openai/gpt-5.5"))
+        .unwrap();
     for _ in 0..2 {
         router
             .select(
@@ -136,8 +146,12 @@ async fn default_candidates_are_read_once_and_per_call_candidates_restrict() {
             version_name: "2026-12-03-1".into(),
             candidates: CANDIDATES.iter().map(|s| s.to_string()).collect(),
             fallback_model: "openai/gpt-5.5".into(),
+            fingerprint: info.fingerprint.clone(),
+            contract: info.contract.clone(),
         }
     );
+    assert_eq!(info.fingerprint.len(), 64);
+    assert_eq!(info.contract.served_as, "acme/support-router/2026-12-03-1");
 
     let options = SelectOptions {
         candidates: Some(vec!["openai/gpt-5-mini".into()]),
@@ -161,7 +175,9 @@ async fn check_falls_back(
     if candidates {
         options = options.candidates(CANDIDATES);
     }
-    let router = client(&srv).router("acme/support-router", options);
+    let router = client(&srv)
+        .router::<String>("acme/support-router", options)
+        .unwrap();
     let pick = router
         .select(&messages(), SelectOptions::default())
         .await
@@ -172,6 +188,8 @@ async fn check_falls_back(
             model: "openai/gpt-5.5".into(),
             confidence: None,
             probabilities: BTreeMap::new(),
+            id: None,
+            version: None,
             decision_id: None,
             router_version: None,
             fallback: true,
@@ -270,12 +288,12 @@ async fn invalid_arguments_are_errors() {
     let srv = MockServer::start(cloud);
     let c = client(&srv);
     let err = c
-        .router("acme/support-router", RouterOptions::new(""))
-        .select(&messages(), SelectOptions::default())
-        .await
+        .router::<String>("acme//support-router", RouterOptions::new("m"))
         .unwrap_err();
     assert!(matches!(err, Error::InvalidInput(_)));
-    let router = c.router("acme/support-router", RouterOptions::new("m"));
+    let router = c
+        .router::<String>("acme/support-router", RouterOptions::new("m"))
+        .unwrap();
     assert!(matches!(
         router.select(&[], SelectOptions::default()).await,
         Err(Error::InvalidInput(_))
@@ -328,7 +346,9 @@ async fn a_rejected_request_drops_the_cached_candidates() {
         }
         cloud(r)
     });
-    let router = client(&srv).router("acme/support-router", RouterOptions::new("openai/gpt-5.5"));
+    let router = client(&srv)
+        .router::<String>("acme/support-router", RouterOptions::new("openai/gpt-5.5"))
+        .unwrap();
     assert!(
         !router
             .select(&messages(), SelectOptions::default())
@@ -366,10 +386,12 @@ fn slow_cloud(delay: Duration) -> impl Fn(&Recorded) -> Reply + Send + Sync + 's
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metadata_loads_under_its_own_budget() {
     let srv = MockServer::start(slow_cloud(Duration::from_millis(110)));
-    let router = client(&srv).router(
-        "acme/support-router",
-        RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
-    );
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
+        )
+        .unwrap();
     let mut fallbacks = vec![];
     for _ in 0..4 {
         fallbacks.push(
@@ -386,10 +408,12 @@ async fn metadata_loads_under_its_own_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_callers_share_one_load_and_keep_their_deadlines() {
     let srv = MockServer::start(slow_cloud(Duration::from_secs(2)));
-    let router = client(&srv).router(
-        "acme/support-router",
-        RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
-    );
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_millis(300)),
+        )
+        .unwrap();
     let started = std::time::Instant::now();
     let msgs = messages();
     let picks = futures_join(&router, &msgs).await;
@@ -424,7 +448,9 @@ async fn futures_join(router: &Router, msgs: &[Value]) -> Vec<bool> {
 #[tokio::test]
 async fn pins_the_version_and_skips_metadata_with_candidates() {
     let srv = MockServer::start(cloud);
-    let router = client(&srv).router("acme/support-router", RouterOptions::new("openai/gpt-5.5"));
+    let router = client(&srv)
+        .router::<String>("acme/support-router", RouterOptions::new("openai/gpt-5.5"))
+        .unwrap();
     let pick = router
         .select(
             &messages(),
@@ -446,10 +472,11 @@ async fn pins_the_version_and_skips_metadata_with_candidates() {
 
     let direct = MockServer::start(cloud);
     client(&direct)
-        .router(
+        .router::<String>(
             "acme/support-router",
             RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
         )
+        .unwrap()
         .select(&messages(), SelectOptions::default())
         .await
         .unwrap();
@@ -458,7 +485,8 @@ async fn pins_the_version_and_skips_metadata_with_candidates() {
         .iter()
         .map(|r| r.path().to_string())
         .collect();
-    assert_eq!(paths, vec!["/v1/systemone".to_string()]);
+    assert_eq!(direct.count("POST", "/v1/systemone"), 1);
+    assert!(paths.contains(&"/v1/systemone".to_string()));
     assert_eq!(
         direct.last("POST", "/v1/systemone").unwrap().json()["model"],
         json!("acme/support-router")
@@ -468,14 +496,16 @@ async fn pins_the_version_and_skips_metadata_with_candidates() {
 #[tokio::test]
 async fn a_failure_falls_back_to_a_model_the_call_allows() {
     let srv = MockServer::start(|_| Reply::json(503, json!({"error": {"message": "down"}})));
-    let router = client(&srv).router(
-        "acme/support-router",
-        RouterOptions::new("openai/gpt-5.5").candidates([
-            "openai/gpt-5-mini",
-            "openai/gpt-5.5",
-            "anthropic/claude",
-        ]),
-    );
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").candidates([
+                "openai/gpt-5-mini",
+                "openai/gpt-5.5",
+                "anthropic/claude",
+            ]),
+        )
+        .unwrap();
     let call = |candidates: Option<Vec<&str>>, fallback: Option<&str>| SelectOptions {
         candidates: candidates.map(|c| c.into_iter().map(String::from).collect()),
         fallback: fallback.map(String::from),
@@ -502,4 +532,61 @@ async fn a_failure_falls_back_to_a_model_the_call_allows() {
         pick(call(Some(vec!["anthropic/claude"]), Some("openai/gpt-5.5"))).await,
         Err(Error::InvalidInput(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_metadata_load_falls_back_at_once_until_the_backoff_passes() {
+    let task = format!("/api/v1/workspaces/{WS}/tasks/support-router");
+    let down = task.clone();
+    let srv = MockServer::start(move |r: &Recorded| {
+        if r.method == "GET" && r.path() == down {
+            return Reply::problem(503, "unavailable", "down");
+        }
+        cloud(r)
+    });
+    let c = client(&srv);
+    let router = c
+        .router::<String>(
+            "support-router",
+            RouterOptions::new("openai/gpt-5.5").timeout(Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert!(
+        router
+            .select(&messages(), SelectOptions::default())
+            .await
+            .unwrap()
+            .fallback
+    );
+    let loads = srv.count("GET", &task);
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        assert!(
+            router
+                .select(&messages(), SelectOptions::default())
+                .await
+                .unwrap()
+                .fallback
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(srv.count("GET", &task), loads);
+    // A cold handle with no fallback doesn't wait for a load per call either.
+    let cold = c
+        .router::<String>("support-router", RouterOptions::default())
+        .unwrap();
+    assert!(cold
+        .select(&messages(), SelectOptions::default())
+        .await
+        .is_err());
+    let started = std::time::Instant::now();
+    assert!(cold
+        .select(&messages(), SelectOptions::default())
+        .await
+        .is_err());
+    assert!(started.elapsed() < Duration::from_millis(100));
 }

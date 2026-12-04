@@ -90,6 +90,16 @@ class PartWriterTests(unittest.TestCase):
         self.assertIsNotNone(record_error({"unknown_field": 1}))
         self.assertIsNotNone(record_error([]))
 
+    def test_boolean_scores_are_stored_as_numbers(self) -> None:
+        """As the API's DatasetRecord.scores: true / false become 1.0 / 0.0, other scores untouched."""
+        from grad_trainer.parts import numeric_scores
+
+        record = {"id": "x", "messages": MSG, "scores": {"ok": True, "bad": False, "q": 0.5}}
+        self.assertEqual(numeric_scores(record)["scores"], {"ok": 1.0, "bad": 0.0, "q": 0.5})
+        self.assertIsNone(record_error(numeric_scores(record)))
+        plain = {"id": "y", "scores": {"q": 1}}
+        self.assertIs(numeric_scores(plain), plain)
+
 
 if __name__ == "__main__":
     unittest.main()

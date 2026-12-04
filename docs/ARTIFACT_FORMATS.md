@@ -18,7 +18,7 @@ Every `grad` training run, trainer export, upload, or Hugging Face import produc
 ## Versioning
 
 - `schema: "grad.artifact/1"` versions the tar layout, `manifest.json`, and checksum rules.
-- `format_version` (currently `2`; `decision_bundle` `3`) versions each format's payload files and config. Readers accept `1` and `2` (version 2 adds required `provenance` to final manifests; version 1 manifests imply `source: "run"`), `decision_bundle` also `3` (per-question heads on frozen linden-1), and must reject unknown versions.
+- `format_version` (currently `2`; `router_bundle` and `decision_bundle` `3`) versions each format's payload files and config. Readers accept `1` and `2` (version 2 adds required `provenance` to final manifests; version 1 manifests imply `source: "run"`), `router_bundle` also `3` (an MLP head on a truncated frozen backbone) and `decision_bundle` also `3` (per-question heads on frozen linden-1), and must reject unknown versions.
 - Additive fields keep the same `format_version`; breaking changes to filenames, tensor names/shapes, or inference math increment it.
 
 ## Bundle envelope (`grad.artifact/1`)
@@ -38,7 +38,7 @@ When unpacking untrusted bundles in your own serving stack:
 | `kind` | `"final"` \| `"checkpoint"` | Exported release or intermediate checkpoint. |
 | `step` | integer | Checkpoints only: optimizer step. |
 | `format` | string | Format name from the table above. |
-| `format_version` | integer | Format version (`1` or `2`; `decision_bundle` also `3`). |
+| `format_version` | integer | Format version (`1` or `2`; `router_bundle` and `decision_bundle` also `3`). |
 | `recipe_kind` | string | `sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, or `reward`. |
 | `base_model` | string | `grad` catalog ID (e.g. `qwen/qwen3-8b`). |
 | `base_model_repo` | string | Hugging Face repo or local path (e.g. `Qwen/Qwen3-8B`). |
@@ -69,7 +69,7 @@ FORMAT_VERSIONS = {
     "merged_safetensors": (1, 2),
     "cartridge": (1, 2),
     "encoder_safetensors": (1, 2),
-    "router_bundle": (1, 2),
+    "router_bundle": (1, 2, 3),
     "decision_bundle": (1, 2, 3),
     "reward_bundle": (1, 2),
 }
@@ -302,6 +302,8 @@ class Encoder:
 
 `router_bundle`, `reward_bundle`, and `decision_bundle` versions 1 and 2 share one backbone: the base causal LM (with optional LoRA when `adapter.kind == "lora"`), pooling the final hidden state of the prompt's last token (left-truncated to `max_seq_len`) into float32 linear heads.
 
+A config with `layer` (router bundles from the router recipe) runs only the text decoder's first `layer` layers and reads the last token's residual stream after them, without the final norm: Hugging Face's `hidden_states[layer]`, where `hidden_states[0]` is the embeddings. Only those layers' weights are loaded. Prompts are right-padded in a batch, and the feature is read at the last real token.
+
 ```python
 # loader: backbone
 import torch
@@ -310,10 +312,33 @@ from peft import PeftModel
 
 def load_backbone(bundle_dir, config, dtype):
     """The base model's tokenizer and transformer (LoRA applied when the bundle has one), without the LM head."""
+    if "layer" in config:
+        return load_text_prefix(config, dtype)
     tokenizer, model = load_base(config, dtype)
     if config["adapter"]["kind"] == "lora":
         model = PeftModel.from_pretrained(model, str(bundle_dir)).eval().get_base_model()
     return tokenizer, model.get_decoder()
+
+
+def load_text_prefix(config, dtype):
+    """The text decoder's first config["layer"] layers, with the final norm an identity (frozen heads only)."""
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    repo = config["base_model_repo"]
+    pin = {"revision": config["base_model_revision"]} if config["base_model_revision"] else {}
+    tokenizer = AutoTokenizer.from_pretrained(repo, **pin)
+    base = AutoConfig.from_pretrained(repo, **pin)
+    text = base.get_text_config()
+    text.num_hidden_layers = config["layer"]
+    if getattr(text, "layer_types", None):
+        text.layer_types = text.layer_types[: config["layer"]]
+    arch = (base.architectures or [""])[0]
+    cls = getattr(transformers, arch) if arch.endswith("ForConditionalGeneration") else AutoModelForCausalLM
+    model = cls.from_pretrained(repo, config=base, dtype=dtype, **pin)
+    decoder = model.model.language_model if cls is not AutoModelForCausalLM else model.model
+    decoder.norm = torch.nn.Identity()
+    return tokenizer, decoder.eval()
 
 
 def prompt_ids(tokenizer, config, messages):
@@ -324,7 +349,7 @@ def prompt_ids(tokenizer, config, messages):
 
 @torch.no_grad()
 def pooled_state(tokenizer, backbone, config, messages):
-    """The float32 feature the heads read: the last prompt token's final hidden state."""
+    """The float32 feature the heads read: the last prompt token's final hidden state (after `layer`, when set)."""
     ids = torch.tensor([prompt_ids(tokenizer, config, messages)], device=backbone.device)
     return backbone(input_ids=ids).last_hidden_state[0, -1].float().cpu()
 ```
@@ -333,7 +358,8 @@ def pooled_state(tokenizer, backbone, config, messages):
 
 Predicts each candidate model's calibrated success probability (`sigmoid((weight @ h + bias) / temperatures[m])`, falling back to `temperature` on legacy bundles). When `policy == "utility"` (default whenever per-candidate `pricing` is present), routes to `argmax_m (p[m] - lambda * pricing[m])` over `route_order + [fallback_model]` (tie-break: cheaper cost, `fallback_model`, then `route_order`; `lambda: null` never offloads). When `policy == "threshold"` (or omitted in legacy bundles), selects the first model in `route_order` with `p >= threshold`, falling back to `fallback_model`.
 
-- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)), `router_head.safetensors` (`weight` F32 `[C, hidden_size]`, `bias` F32 `[C]`), plus optional LoRA files.
+- **Files:** `router_config.json` ([`router_bundle.schema.json`](../spec/artifacts/router_bundle.schema.json)) and `router_head.safetensors`, F32 tensors applied to the raw pooled feature. Version 3 (the router recipe's) has `head: {"kind": "mlp", "hidden": H, "activation": "gelu_erf", "layer_norm_eps": 1e-5}`: `LayerNorm(hidden_size, eps) -> Linear(hidden_size, H) -> GELU (erf) -> Linear(H, C)` with `norm.weight`/`norm.bias` `[hidden_size]`, `fc1.weight` `[H, hidden_size]`, `fc1.bias` `[H]`, `fc2.weight` `[C, H]`, `fc2.bias` `[C]` (decision_bundle v3's names without the question prefix; training dropout isn't applied at inference). Versions 1 and 2 have a linear head: `weight` `[C, hidden_size]`, `bias` `[C]`.
+- **Version 3 backbone and render:** `base_model_revision` is the commit the features were read with, and `serving_revision` the one Gradiated Cloud serves the heads on (the same BF16 weights; `null` only for `test/*` dev models). `render_sha256` fingerprints the prompt format: the SHA-256 of `RENDER_PROBE`'s conversations (`server/trainer/grad_trainer/recipes/router.py`) rendered with `template_revision` and `chat_template_kwargs`, each text followed by U+001E. A server renders the same probe and refuses a bundle whose hash isn't its own. `fingerprint` is the router's contract fingerprint, which the SDKs compare with a typed `candidates` list: the SHA-256 of the canonical JSON `{"candidates": sorted(candidates), "fallback": fallback_model}` (keys sorted, no whitespace, UTF-8, as Python's `json.dumps(x, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`). The router recipe trains only this head, on frozen `Qwen/Qwen3.5-2B` at a pinned `base_model_revision`, cut after `layer: 12` (`adapter.kind == "frozen_head"`, `pooling: "last_token"`, `max_seq_len` 8192 by default), so every router served on Cloud shares one truncated stock backbone. Its head is the MLP above (`hidden: 256`), trained with AdamW and early stopping on the selection fold. `head.kind` names the head; another kind would add its own tensors and fields under the same files and `format_version`, and a loader refuses a kind it doesn't know. `layer` and `head` are in `manifest.json` too. Older router bundles have no `layer` (the whole model, final norm included); those trained with `adapter.kind == "lora"` also carry LoRA files, and the loaders still read them.
 - **Input:** conversation up to the last non-assistant turn (drop trailing assistant turns).
 - **Shared policy cases:** [`spec/fixtures/router_policy.json`](../spec/fixtures/router_policy.json) holds the routing cases `RouterPolicy` (Python and TypeScript), the router recipe and Gradiated Cloud's router runtime all pass. `RouterPolicy.decide(logits, allowed=...)` applies the policy over a subset of candidates: the pool is `route_order` restricted to the subset, and when `fallback_model` is not offered the fallback is the offered candidate with the highest probability (ties: lower price, then candidate order).
 - **Gradiated Cloud:** a published router is called with `client.router(name, fallback=...).select(messages)` in every SDK. The runtime applies this policy server-side.
@@ -341,7 +367,24 @@ Predicts each candidate model's calibrated success probability (`sigmoid((weight
 ```python
 # loader: router_bundle
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file
+
+
+def load_router_head(path, head):
+    """The head as a function of the float32 pooled state: the MLP of `head`, or a legacy linear head."""
+    t = load_file(str(path))
+    if head is None:
+        return lambda h: t["weight"] @ h + t["bias"]
+    if head["kind"] != "mlp" or head["activation"] != "gelu_erf":
+        raise ValueError(f"router head {head!r} is not supported by this loader")
+
+    def mlp(h):
+        x = F.layer_norm(h, h.shape[-1:], t["norm.weight"], t["norm.bias"], eps=head["layer_norm_eps"])
+        x = F.gelu(F.linear(x, t["fc1.weight"], t["fc1.bias"]))  # exact (erf) GELU; dropout is train-only
+        return F.linear(x, t["fc2.weight"], t["fc2.bias"])
+
+    return mlp
 
 
 class Router:
@@ -349,16 +392,15 @@ class Router:
         bundle_dir = Path(bundle_dir)
         self.config = json.loads((bundle_dir / "router_config.json").read_text())
         self.tokenizer, self.backbone = load_backbone(bundle_dir, self.config, dtype)
-        head = load_file(str(bundle_dir / self.config["head_file"]))
-        self.weight, self.bias = head["weight"].double(), head["bias"].double()
+        self.head_logits = load_router_head(bundle_dir / self.config["head_file"], self.config.get("head"))
 
     def probabilities(self, messages):
         """Calibrated probability of a good answer, per candidate."""
-        h = pooled_state(self.tokenizer, self.backbone, self.config, messages).double()
+        h = pooled_state(self.tokenizer, self.backbone, self.config, messages)
         temps = self.config.get("temperatures") or {}
         default_t = self.config["temperature"]
         scale = torch.tensor([temps.get(m, default_t) for m in self.config["candidates"]], dtype=torch.float64)
-        probs = torch.sigmoid((self.weight @ h + self.bias) / scale)
+        probs = torch.sigmoid(self.head_logits(h).double() / scale)
         return dict(zip(self.config["candidates"], probs.tolist()))
 
     def route(self, messages):
@@ -403,7 +445,8 @@ Calibrated answers to named questions (`choice`, `noul`, or ordinal `score`) abo
 - **Answer:** `logits = alpha * base + fc2(gelu_erf(fc1(layer_norm(h, eps=head.layer_norm_eps))))` with `base = z[:K]` (`choice`, `score`) or `z[0] - z[1]` (`noul`), then the question's `heads[<name>].temperature`: `choice` and `score` take `p = softmax(logits / T)`; `noul` is `sigmoid(logits[0] / T)`. The answer has linden-1's fields: `choice` (the most probable option), `confidence` (one minus the normalized entropy of `p`) and `probabilities` by option key; `noul`; `score` (`sum(i * p_i)`), `legend` (level index to its text), `confidence` and `probabilities`. Serving must match this loader to 1e-5.
 - **`heads[<name>]`:** `init` (`residual`: trained from zero-shot linden-1, `alpha` starting at 1 and `fc2` at zero; `cold`: `alpha` fixed at 0), `temperature`, `outputs` (`K`) and `loss` (`cross_entropy`, `bce_with_logits`, or `ce_emd`: cross-entropy plus half the squared earth mover's distance between the CDFs).
 - **`calibrated`** (also in `manifest.json`): `false` for checkpoints and runs without a held-out selection fold (temperatures 1.0). Gradiated Cloud serves calibrated decision models only.
-- **`questions[<name>]`:** `type`, `options` (the trained order: `choice` keys, `["true", "false"]`, or `"0"` to `"K-1"`), and the `instructions` and `criteria` the run trained on, as SystemOne takes them (`noul` criteria: only the keys `true` and `false`). A request may send any subset of the questions, with any wording: the type must match, `choice` criteria must have exactly the trained keys (in any order) and `score` the trained number of levels.
+- **`questions[<name>]`:** `type`, `options` (the trained order: `choice` keys, `["true", "false"]`, or `"0"` to `"K-1"`), and the `instructions` and `criteria` the run trained on, as SystemOne takes them (`noul` criteria: only the keys `true` and `false`). A request may send any subset of the questions, with any wording: the type must match, `choice` criteria must have exactly the trained keys (in any order) and `score` the trained number of levels. A `score` trained from a schema (`DecisionModelRecipe(schema=...)`) also has `levels`: each level's native value in level order (`[1, 2, 3]`, `["low", "mid", "high"]`), which labels were mapped to by value; serving ignores it and the SDKs use it to check and map answers (docs/MODEL_CONTRACTS.md). It isn't part of the fingerprint.
+- **Score questions:** a question's levels are its `criteria`. Training data may give `score_range: [min, max]` instead, or with them (one level per rating). The levels are then the ratings, and numeric answers are ratings. With `levels` (a schema-trained score), a label is the level with that value. Otherwise, without `score_range`, a numeric answer is the level of that name (`3` is level `"3"`), or the level at that index only when no level name is a number. Any other number is rejected. `options` stay `"0"` to `"K-1"`, and the bundle doesn't record `score_range`.
 
 ```python
 # loader: decision_bundle

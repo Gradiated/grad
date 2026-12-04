@@ -1,0 +1,710 @@
+{
+  "comment": "JSON Schema to decision questions, as every SDK converts it (docs/MODEL_CONTRACTS.md). error_field: the conversion fails naming that field (null: the schema as a whole).",
+  "cases": [
+    {
+      "name": "triage",
+      "json_schema": {
+        "title": "Triage",
+        "type": "object",
+        "properties": {
+          "escalate": {
+            "type": "boolean",
+            "description": "Does this ticket need a human right now?"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "billing",
+              "technical",
+              "account"
+            ],
+            "description": "Which team should handle it?",
+            "x-grad-options": {
+              "billing": "Charges, refunds, invoices"
+            }
+          },
+          "urgency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "How urgent is it?"
+          }
+        },
+        "required": [
+          "escalate",
+          "category",
+          "urgency"
+        ]
+      },
+      "questions": [
+        {
+          "name": "escalate",
+          "kind": "yes_no",
+          "type": "noul",
+          "options": [
+            "true",
+            "false"
+          ],
+          "instructions": "Does this ticket need a human right now?",
+          "criteria": null,
+          "values": [
+            true,
+            false
+          ]
+        },
+        {
+          "name": "category",
+          "kind": "choice",
+          "type": "choice",
+          "options": [
+            "billing",
+            "technical",
+            "account"
+          ],
+          "instructions": "Which team should handle it?",
+          "criteria": {
+            "billing": "Charges, refunds, invoices",
+            "technical": null,
+            "account": null
+          },
+          "values": [
+            "billing",
+            "technical",
+            "account"
+          ]
+        },
+        {
+          "name": "urgency",
+          "kind": "score",
+          "type": "score",
+          "options": [
+            "0",
+            "1",
+            "2",
+            "3",
+            "4"
+          ],
+          "instructions": "How urgent is it?",
+          "criteria": [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5"
+          ],
+          "values": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      ],
+      "fingerprint": "83f8d8d10b24b41f43773e84a1853c2836bfe98d0a60e94b481a356ef31a5beb"
+    },
+    {
+      "name": "refs",
+      "json_schema": {
+        "title": "Refs",
+        "type": "object",
+        "$defs": {
+          "Team": {
+            "enum": [
+              "billing",
+              "technical"
+            ],
+            "type": "string",
+            "title": "Team"
+          },
+          "Severity": {
+            "enum": [
+              3,
+              1,
+              2
+            ],
+            "type": "integer",
+            "title": "Severity"
+          }
+        },
+        "properties": {
+          "team": {
+            "$ref": "#/$defs/Team",
+            "description": "Which team?"
+          },
+          "severity": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/Severity"
+              }
+            ],
+            "description": "How severe?",
+            "x-grad-options": {
+              "1": "minor"
+            }
+          },
+          "mood": {
+            "anyOf": [
+              {
+                "enum": [
+                  "calm",
+                  "annoyed",
+                  "furious"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Mood?",
+            "x-grad-ordinal": true
+          },
+          "refund": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Refund asked?",
+            "x-grad-options": {
+              "true": "asks for money back"
+            }
+          },
+          "level": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 4,
+            "description": "Level?"
+          }
+        }
+      },
+      "questions": [
+        {
+          "name": "team",
+          "kind": "choice",
+          "type": "choice",
+          "options": [
+            "billing",
+            "technical"
+          ],
+          "instructions": "Which team?",
+          "criteria": {
+            "billing": null,
+            "technical": null
+          },
+          "values": [
+            "billing",
+            "technical"
+          ]
+        },
+        {
+          "name": "severity",
+          "kind": "score",
+          "type": "score",
+          "options": [
+            "0",
+            "1",
+            "2"
+          ],
+          "instructions": "How severe?",
+          "criteria": [
+            "minor",
+            "2",
+            "3"
+          ],
+          "values": [
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "name": "mood",
+          "kind": "score",
+          "type": "score",
+          "options": [
+            "0",
+            "1",
+            "2"
+          ],
+          "instructions": "Mood?",
+          "criteria": [
+            "calm",
+            "annoyed",
+            "furious"
+          ],
+          "values": [
+            "calm",
+            "annoyed",
+            "furious"
+          ]
+        },
+        {
+          "name": "refund",
+          "kind": "yes_no",
+          "type": "noul",
+          "options": [
+            "true",
+            "false"
+          ],
+          "instructions": "Refund asked?",
+          "criteria": {
+            "true": "asks for money back"
+          },
+          "values": [
+            true,
+            false
+          ]
+        },
+        {
+          "name": "level",
+          "kind": "score",
+          "type": "score",
+          "options": [
+            "0",
+            "1",
+            "2"
+          ],
+          "instructions": "Level?",
+          "criteria": [
+            "1",
+            "2",
+            "3"
+          ],
+          "values": [
+            1,
+            2,
+            3
+          ]
+        }
+      ],
+      "fingerprint": "f6b054b04f844fd6fcb326308e5e5d2453b112d2f80e36ac4c241783a0bde448"
+    },
+    {
+      "name": "free_text",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "Notes"
+          }
+        }
+      },
+      "error_field": "note"
+    },
+    {
+      "name": "unbounded_int",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "N"
+          }
+        }
+      },
+      "error_field": "n"
+    },
+    {
+      "name": "number",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "X"
+          }
+        }
+      },
+      "error_field": "x"
+    },
+    {
+      "name": "nested",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "o": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "boolean"
+              }
+            },
+            "description": "O"
+          }
+        }
+      },
+      "error_field": "o"
+    },
+    {
+      "name": "no_description",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "b": {
+            "type": "boolean"
+          }
+        }
+      },
+      "error_field": "b"
+    },
+    {
+      "name": "one_option",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "c": {
+            "type": "string",
+            "enum": [
+              "a"
+            ],
+            "description": "C"
+          }
+        }
+      },
+      "error_field": "c"
+    },
+    {
+      "name": "dotted_name",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "a.b": {
+            "type": "boolean",
+            "description": "AB"
+          }
+        }
+      },
+      "error_field": "a.b"
+    },
+    {
+      "name": "unknown_option_description",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "c": {
+            "type": "string",
+            "enum": [
+              "a",
+              "b"
+            ],
+            "description": "C",
+            "x-grad-options": {
+              "z": "?"
+            }
+          }
+        }
+      },
+      "error_field": "c"
+    },
+    {
+      "name": "too_many",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "q0": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q1": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q2": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q3": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q4": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q5": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q6": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q7": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q8": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q9": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q10": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q11": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q12": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q13": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q14": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q15": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q16": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q17": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q18": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q19": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q20": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q21": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q22": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q23": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q24": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q25": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q26": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q27": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q28": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q29": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q30": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q31": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q32": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q33": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q34": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q35": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q36": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q37": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q38": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q39": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q40": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q41": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q42": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q43": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q44": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q45": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q46": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q47": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q48": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q49": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q50": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q51": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q52": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q53": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q54": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q55": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q56": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q57": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q58": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q59": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q60": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q61": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q62": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q63": {
+            "type": "boolean",
+            "description": "Q"
+          },
+          "q64": {
+            "type": "boolean",
+            "description": "Q"
+          }
+        }
+      },
+      "error_field": null
+    },
+    {
+      "name": "empty",
+      "json_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "error_field": null
+    },
+    {
+      "name": "reserved_name",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "boolean",
+            "description": "Shadowed"
+          }
+        }
+      },
+      "error_field": "version"
+    },
+    {
+      "name": "unbounded_range",
+      "json_schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "description": "N"
+          }
+        }
+      },
+      "error_field": "n"
+    }
+  ]
+}
