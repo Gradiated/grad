@@ -172,9 +172,8 @@ fn precedence_and_file_handling() {
     let raw = std::fs::read_to_string(base.join("gradiated").join("config.json")).unwrap();
     assert!(raw.contains("trainer_key") && raw.contains("\"version\": 1"));
 
-    // OAuth profile fields: access_token used as bearer token, Debug redacts secrets,
-    // GRAD_API_KEY / GRADIATED_API_KEY and explicit --api-key beat OAuth tokens, and
-    // access_token is bound to its base_url.
+    // OAuth profile fields (the grad CLI's login) round-trip and Debug redacts
+    // them, but the SDK never sends them: API keys only.
     let mut oauth_cfg = ConfigFile::default();
     oauth_cfg.profiles.insert(
         "cloud".into(),
@@ -209,21 +208,18 @@ fn precedence_and_file_handling() {
         ignore_file: false,
     };
     let r = config::resolve(&oauth_inputs(None, None)).unwrap();
-    assert_eq!(r.api_key.as_deref(), Some("eyJ_oauth_access_secret"));
-    assert_eq!(r.api_key_source, Source::Profile("cloud".into()));
-
-    // Bound to profile's base_url: never leaked to another host.
+    assert_eq!(r.api_key, None, "an OAuth-only profile has no API key");
+    assert_eq!(r.api_key_source, Source::Unset);
     let r = config::resolve(&oauth_inputs(Some("https://other.example"), None)).unwrap();
     assert_eq!(r.api_key, None);
-    assert!(r.note.as_deref().unwrap().contains("belongs to"));
 
-    // GRAD_API_KEY beats OAuth profile tokens.
+    // GRAD_API_KEY works with an OAuth-only profile.
     std::env::set_var("GRAD_API_KEY", "grad_alt_env_key");
     let r = config::resolve(&oauth_inputs(None, None)).unwrap();
     assert_eq!(r.api_key.as_deref(), Some("grad_alt_env_key"));
     assert_eq!(r.api_key_source, Source::Environment);
 
-    // GRADIATED_API_KEY beats GRAD_API_KEY and OAuth profile tokens.
+    // GRADIATED_API_KEY beats GRAD_API_KEY.
     std::env::set_var("GRADIATED_API_KEY", "grad_primary_env_key");
     let r = config::resolve(&oauth_inputs(None, None)).unwrap();
     assert_eq!(r.api_key.as_deref(), Some("grad_primary_env_key"));

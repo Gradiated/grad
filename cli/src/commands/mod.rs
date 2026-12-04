@@ -65,6 +65,12 @@ impl Ctx {
         if let Some(p) = &self.global.profile {
             b = b.profile(p);
         }
+        // The SDK sends API keys only; a `grad login` session is the CLI's to send.
+        if self.global.api_key.is_none() {
+            if let Some(token) = self.login_token()? {
+                b = b.api_key(token);
+            }
+        }
         // Test-only knob: shortens retry backoff in the CLI suite.
         if let Some(ms) = std::env::var("GRAD_RETRY_BASE_MS")
             .ok()
@@ -73,6 +79,38 @@ impl Ctx {
             b = b.retry_base_delay(std::time::Duration::from_millis(ms));
         }
         b.build().map_err(CliError::from)
+    }
+
+    /// The access token of the selected profile's `grad login` session, when
+    /// no API key applies (flag, profile key or environment) and the profile
+    /// belongs to the server being called; never sent anywhere else.
+    pub fn login_token(&self) -> CliResult<Option<String>> {
+        let resolved = grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
+            base_url: self.global.base_url.clone(),
+            profile: self.global.profile.clone(),
+            ..Default::default()
+        })?;
+        if resolved.api_key.is_some() {
+            return Ok(None);
+        }
+        let Some(path) = resolved.config_path.as_ref() else {
+            return Ok(None);
+        };
+        let file = grad_sdk::ConfigFile::load(path)?;
+        let Some(profile) = file.profiles.get(&resolved.profile) else {
+            return Ok(None);
+        };
+        let owner = grad_sdk::config::normalize_base_url(
+            profile
+                .base_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(grad_sdk::config::DEFAULT_BASE_URL),
+        );
+        Ok(profile
+            .access_token
+            .clone()
+            .filter(|t| !t.trim().is_empty() && owner == resolved.base_url))
     }
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.

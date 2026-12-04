@@ -682,7 +682,7 @@ fn usage_errors_exit_2_and_json_mode_wraps_them() {
     expect(&r, 2);
     assert!(
         r.stderr.contains(
-            "No API key for https://grad.example.invalid: run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local"
+            "No API key for https://grad.example.invalid: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local"
         ),
         "{}",
         r.stderr

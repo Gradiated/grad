@@ -87,6 +87,11 @@ fn build_doctor_client(ctx: &Ctx) -> Result<Client, SdkError> {
     if let Some(p) = &ctx.global.profile {
         b = b.profile(p);
     }
+    if ctx.global.api_key.is_none() {
+        if let Ok(Some(token)) = ctx.login_token() {
+            b = b.api_key(token);
+        }
+    }
     b.build()
 }
 
@@ -98,7 +103,9 @@ fn oauth_profile_for(cfg: &config::ResolvedConfig) -> Option<Profile> {
             .and_then(|p| ConfigFile::load(p).ok())
             .and_then(|f| f.profiles.get(pname).cloned())
             .filter(|p| p.api_key.is_none() && p.has_oauth()),
-        Source::Unset => cfg
+        // Unset: no token yet (it will refresh); Argument: the login's token,
+        // which the CLI passes itself (the SDK sends API keys only).
+        Source::Unset | Source::Argument => cfg
             .config_path
             .as_deref()
             .and_then(|p| ConfigFile::load(p).ok())
@@ -106,7 +113,8 @@ fn oauth_profile_for(cfg: &config::ResolvedConfig) -> Option<Profile> {
             .filter(|p| {
                 let owner =
                     config::normalize_base_url(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-                p.api_key.is_none() && p.has_oauth() && owner == cfg.base_url
+                let ours = cfg.api_key.is_none() || cfg.api_key == p.access_token;
+                p.api_key.is_none() && p.has_oauth() && owner == cfg.base_url && ours
             }),
         _ => None,
     }

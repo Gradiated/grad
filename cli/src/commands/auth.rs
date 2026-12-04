@@ -463,7 +463,9 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
                     .and_then(|p| ConfigFile::load(p).ok())
                     .and_then(|f| f.profiles.get(pname).cloned())
                     .filter(|p| p.api_key.is_none() && p.has_oauth()),
-                Source::Unset => r
+                // Unset: no token yet (it will refresh); Argument: the
+                // login's token, which the CLI passes itself.
+                Source::Unset | Source::Argument => r
                     .config_path
                     .as_deref()
                     .and_then(|p| ConfigFile::load(p).ok())
@@ -472,7 +474,8 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
                         let owner = config::normalize_base_url(
                             p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL),
                         );
-                        p.api_key.is_none() && p.has_oauth() && owner == r.base_url
+                        let ours = r.api_key.is_none() || r.api_key == p.access_token;
+                        p.api_key.is_none() && p.has_oauth() && owner == r.base_url && ours
                     }),
                 _ => None,
             };
