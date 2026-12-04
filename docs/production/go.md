@@ -75,7 +75,7 @@ router := grad.Router[Model](client, "support-router", grad.RouterOptions{Fallba
 pick, _ := router.Select(ctx, messages, nil) // pick.Model is a Model; never fails unless Strict
 ```
 
-`client.Router(name, opts)` is the untyped (`string`) form. Candidates come from `M`'s `Values()` method or `RouterOptions.Candidates`, and are checked against the deployed router's; `SelectAmong(ctx, messages, []Model{Full}, nil)` restricts one call. `Select` returns the fallback (yours, else the trained one) with `Fallback` set on a timeout, an error or a candidate mismatch, unless `Strict`.
+`client.Router(name, opts)` is the untyped (`string`) form. Candidates come from `M`'s `Values()` method or `RouterOptions.Candidates`, and are checked against the deployed router's; `SelectAmong(ctx, messages, []Model{Full}, nil)` restricts one call. `Select` returns the fallback (yours, else the trained one) with `Fallback` set on a timeout, an error or a candidate mismatch, unless `Strict`. `Select`'s timeout defaults to 3 s (`RouterOptions.Timeout`).
 
 ## Check in CI
 

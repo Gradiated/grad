@@ -10,13 +10,15 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
 )
 
-// DefaultRouterTimeout is how long Select waits for the router before falling back.
-const DefaultRouterTimeout = 300 * time.Millisecond
+// DefaultRouterTimeout is how long Select waits for the router before falling back: long enough
+// for a new connection's TCP and TLS handshakes from far away, so a cold call still answers.
+const DefaultRouterTimeout = 3 * time.Second
 
 // RouterInfoTTL is how long a router's metadata (its production version's candidates) is reused.
 const RouterInfoTTL = 5 * time.Minute
@@ -52,7 +54,7 @@ type RouterOptions struct {
 	// Candidates to offer (default: M's Values() when M has that method, else the router's trained
 	// candidates). Checked against the deployed router's.
 	Candidates []string
-	// Timeout bounds each Select (default DefaultRouterTimeout).
+	// Timeout bounds each Select (default DefaultRouterTimeout, 3 s).
 	Timeout time.Duration
 	// Logger receives one warning per fallback (default slog.Default()).
 	Logger *slog.Logger
@@ -117,6 +119,8 @@ type RouterHandle[M ~string] struct {
 	// failed and failedAt: the last metadata load's error, while backing off.
 	failed   error
 	failedAt time.Time
+	// draining counts this handle's selects running past their deadline (see drained).
+	draining atomic.Int32
 }
 
 // infoLoad is one background metadata load that every waiting caller shares.
@@ -422,8 +426,10 @@ func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]
 		Answers map[string]json.RawMessage `json:"answers"`
 	}
 	var decisionID string
-	err := r.do(ctx, generated.RequestSpec{Method: "POST", Path: "/v1/systemone", Body: body}, &out,
-		generated.WithResponseInfo(func(info generated.ResponseInfo) { decisionID = info.Header.Get(routerGenerationIDHeader) }))
+	err := drained(ctx, &r.draining, "POST", "/v1/systemone", func(ctx context.Context) error {
+		return r.do(ctx, generated.RequestSpec{Method: "POST", Path: "/v1/systemone", Body: body}, &out,
+			generated.WithResponseInfo(func(info generated.ResponseInfo) { decisionID = info.Header.Get(routerGenerationIDHeader) }))
+	})
 	if err != nil {
 		var notFound *NotFoundError
 		if errors.As(err, &notFound) {

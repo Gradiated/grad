@@ -75,12 +75,12 @@ from typing import Literal
 Models = Literal["openai/gpt-5-mini", "openai/gpt-5.5"]
 router = client.router("support-router", candidates=Models, fallback="openai/gpt-5.5")
 
-pick = router.select(messages)              # 300 ms default timeout
+pick = router.select(messages)              # 3 s default timeout
 reply = openai.chat.completions.create(model=pick.model, messages=messages)
 pick.confidence, pick.probabilities, pick.id, pick.version, pick.fallback
 ```
 
-`candidates` is optional: a `Literal` or `Enum` of model IDs types `pick.model` (an `Enum` returns its members), restricts what the router chooses between, and is checked against the deployed router's candidates; `select(messages, candidates=[...])` restricts one call. `select` never raises by default: a timeout, an error or a candidate mismatch returns the fallback (yours, else the router's trained one) with `pick.fallback` set and a logged warning; `strict=True` raises instead.
+`candidates` is optional: a `Literal` or `Enum` of model IDs types `pick.model` (an `Enum` returns its members), restricts what the router chooses between, and is checked against the deployed router's candidates; `select(messages, candidates=[...])` restricts one call. `select` never raises by default: a timeout, an error or a candidate mismatch returns the fallback (yours, else the router's trained one) with `pick.fallback` set and a logged warning; `strict=True` raises instead. `timeout` (seconds, default 3) bounds each call. It leaves room for a call that has to open a new connection: the first call, or one after the connection idled out. Idle connections to Gradiated Cloud stay open for 235 s.
 
 ## Check in CI
 

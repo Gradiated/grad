@@ -138,6 +138,25 @@ def _chunks(fileobj: IO[bytes]) -> Iterator[bytes]:
         yield block
 
 
+CLOUD_HOST = "api.gradiated.com"
+
+SELF_HOSTED_KEEPALIVE = 4.0
+"""Seconds an idle connection to a self-hosted server stays pooled: below grad-server's (Node's)
+5 s keep-alive, so a pooled connection is never reused just as the server closes it."""
+
+CLOUD_KEEPALIVE = 235.0
+"""Seconds an idle connection to Gradiated Cloud stays pooled, so a router called now and then
+keeps a warm connection instead of paying a new TLS handshake. Cloud's load balancer closes idle
+connections after 660 s; this stays below the shortest common idle timeout on the client's own
+path too (Azure's NAT and load balancers drop idle flows after 4 minutes, silently)."""
+
+
+def idle_keepalive(base_url: str) -> float:
+    """How long idle connections to ``base_url`` stay pooled."""
+    host = urllib.parse.urlsplit(base_url).hostname
+    return CLOUD_KEEPALIVE if host == CLOUD_HOST else SELF_HOSTED_KEEPALIVE
+
+
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -167,12 +186,10 @@ class Transport:
         self._oauth_resource: str | None = oauth.oauth_resource if oauth else None
         self._oauth_profile: str = oauth.profile if oauth else config.profile
         self._oauth_config_path: Path | None = oauth.config_path if oauth else None
-        # Idle connections close after 4 s, below the 5 s keep-alive of grad-server (Node),
-        # so a pooled connection is never reused just as the server closes it.
         self.http = httpx.Client(
             transport=http_transport,
             follow_redirects=False,
-            limits=httpx.Limits(keepalive_expiry=4.0),
+            limits=httpx.Limits(keepalive_expiry=idle_keepalive(self.base_url)),
         )
 
     def close(self) -> None:

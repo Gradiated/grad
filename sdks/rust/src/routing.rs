@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 use crate::transport::{Req, Transport};
 
 /// How long `select` waits for the router before falling back.
-pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_millis(300);
+pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a router's metadata (its production version's candidates) is reused.
 pub const ROUTER_INFO_TTL: Duration = Duration::from_secs(300);
@@ -218,6 +218,7 @@ pub struct Router<M = String> {
     transport: Transport,
     info: Arc<Mutex<InfoState>>,
     identity: Arc<Mutex<Option<crate::deployed::Identity>>>,
+    drain: crate::deployed::Drain,
     _m: PhantomData<fn() -> M>,
 }
 
@@ -232,6 +233,7 @@ impl<M> Clone for Router<M> {
             transport: self.transport.clone(),
             info: self.info.clone(),
             identity: self.identity.clone(),
+            drain: self.drain.clone(),
             _m: PhantomData,
         }
     }
@@ -273,6 +275,7 @@ impl<M: Candidate> Router<M> {
             transport,
             info: Arc::new(Mutex::new(InfoState::default())),
             identity: Arc::default(),
+            drain: crate::deployed::drain(),
             _m: PhantomData,
         })
     }
@@ -369,7 +372,11 @@ impl<M: Candidate> Router<M> {
         let timeout = options.timeout.unwrap_or(self.timeout);
         let outcome = match tokio::time::timeout(
             timeout,
-            self.select_once(messages, options.candidates.as_deref()),
+            self.select_once(
+                messages,
+                options.candidates.as_deref(),
+                Instant::now() + timeout,
+            ),
         )
         .await
         {
@@ -546,6 +553,7 @@ impl<M: Candidate> Router<M> {
         &self,
         messages: &[Value],
         per_call: Option<&[String]>,
+        deadline: Instant,
     ) -> std::result::Result<RouterSelection<M>, (Error, bool)> {
         let mut offered = per_call
             .or(self.candidates.as_deref())
@@ -571,21 +579,29 @@ impl<M: Candidate> Router<M> {
             "questions": {QUESTION: {"type": "choice", "criteria": offered}},
         });
         let fail = |e: Error| (e, used_info);
-        let req = Req::new(Method::POST, "/v1/systemone").json(body);
-        let resp = match self.transport.send(&req).await {
-            Ok(resp) => resp,
+        let req = Req::new(Method::POST, "/v1/systemone")
+            .json(body)
+            .retry_lost_connection(deadline);
+        let transport = self.transport.clone();
+        let url = transport.shown_url(&req);
+        let sent = crate::deployed::outliving(&self.drain, &Method::POST, url, async move {
+            let resp = transport.send(&req).await?;
+            let id = resp
+                .headers()
+                .get(GENERATION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            // The whole body is read, so the connection goes back to the pool.
+            Ok((id, resp.bytes().await.ok()))
+        });
+        let (decision_id, body) = match sent.await {
+            Ok(sent) => sent,
             Err(Error::NotFound(_)) => return Err(fail(Error::Router("HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only)".into()))),
             Err(err) => return Err(fail(err)),
         };
-        let decision_id = resp
-            .headers()
-            .get(GENERATION_ID_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|_| fail(Error::Router("invalid JSON from /v1/systemone".into())))?;
+        let data: Value = body
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or_else(|| fail(Error::Router("invalid JSON from /v1/systemone".into())))?;
         let answer = data
             .get("answers")
             .and_then(|a| a.get(QUESTION))

@@ -497,5 +497,87 @@ class MetadataBackoffTests(unittest.TestCase):
         self.assertIsNone(router._failed)
 
 
+class WarmConnectionTests(unittest.TestCase):
+    """Prod 2026-12-04: from ~93 ms away, one select past the 300 ms deadline made every later one
+    time out, because the timeout closed the connection and a new TLS handshake doesn't fit."""
+
+    def test_one_slow_select_does_not_make_the_next_ones_time_out(self) -> None:
+        import http.server
+        import threading
+        import time
+
+        state = {"connections": 0, "selects": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self) -> None:
+                super().setup()
+                self.first = True
+
+            def _answer(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                request = httpx.Request(self.command, f"https://api.test{self.path}", content=body)
+                delay = 0.4 if self.first else 0.0  # A new connection costs a far-away handshake.
+                self.first = False
+                if request.url.path == "/v1/systemone":
+                    state["selects"] += 1
+                    if state["selects"] == 2:
+                        delay = 0.4  # One slow answer on a warm connection.
+                time.sleep(delay)
+                resp = cloud(request)
+                resp.read()
+                self.send_response(resp.status_code)
+                for name in ("content-type", "x-gradiated-generation-id"):
+                    if name in resp.headers:
+                        self.send_header(name, resp.headers[name])
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.end_headers()
+                self.wfile.write(resp.content)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                state["connections"] += 1
+                super().process_request(request, client_address)
+
+        server = Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        grad = Grad(api_key="grad_test", base_url=f"http://127.0.0.1:{server.server_port}", _env={})
+        self.addCleanup(grad.close)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        router.info()  # Opens the connection (the slow first request) and caches the candidates.
+        results = []
+        for _ in range(5):
+            try:
+                results.append(router.select(MESSAGES, strict=True, timeout=0.3).model)
+            except RouterError:
+                results.append("timeout")
+            time.sleep(0.2)  # Long enough for the slow call to finish in the background.
+        self.assertEqual(results, ["openai/gpt-5-mini", "timeout", "openai/gpt-5-mini", "openai/gpt-5-mini", "openai/gpt-5-mini"])
+        self.assertEqual(state["connections"], 1)
+
+
+class DefaultsTests(unittest.TestCase):
+    def test_the_default_timeout_is_3_seconds(self) -> None:
+        grad, _ = client(cloud)
+        self.assertEqual(grad.router("acme/support-router").timeout, 3.0)
+
+    def test_idle_connections_to_cloud_stay_pooled_longer(self) -> None:
+        from grad._transport import idle_keepalive
+
+        self.assertEqual(idle_keepalive("https://api.gradiated.com"), 235.0)
+        self.assertEqual(idle_keepalive("https://grad.example.com"), 4.0)
+        self.assertEqual(idle_keepalive("http://127.0.0.1:8787"), 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

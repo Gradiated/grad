@@ -183,6 +183,7 @@ impl ClientBuilder {
         let http = transport::build_http(
             self.connect_timeout.unwrap_or(Duration::from_secs(10)),
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
+            transport::pool_idle_timeout(&resolved.base_url),
         );
         Ok(Client {
             transport: transport::Transport {
@@ -224,7 +225,11 @@ impl Client {
     fn broken(msg: String) -> Self {
         Client {
             transport: transport::Transport {
-                http: transport::build_http(Duration::from_secs(10), Duration::from_secs(120)),
+                http: transport::build_http(
+                    Duration::from_secs(10),
+                    Duration::from_secs(120),
+                    transport::pool_idle_timeout(config::DEFAULT_BASE_URL),
+                ),
                 base: None,
                 base_url: config::DEFAULT_BASE_URL.into(),
                 api_key: None,

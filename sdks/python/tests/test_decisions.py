@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Any, Callable
 
 import _fakes  # noqa: F401  (puts the SDK on sys.path)
@@ -572,6 +573,226 @@ def _call_threads() -> int:
     return sum(t.name == "grad-call" for t in threading.enumerate())
 
 
+def _keepalive_server(delay: Callable[[int, int, bytes], float]) -> tuple[Any, str, list[int]]:
+    """A local HTTP/1.1 keep-alive server; ``delay(connection, request, body)`` (both counted
+    from 0) is how long it waits before answering, or (negative) that it closes the connection
+    instead of answering. Returns the socket, its URL and [connections opened]."""
+    import socket
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    opened = [0]
+
+    def serve(conn: Any, index: int) -> None:
+        reader = conn.makefile("rb")
+        try:
+            for request in range(1_000):
+                length = 0
+                line = reader.readline()
+                if not line:
+                    return
+                while line not in (b"\r\n", b"\n", b""):
+                    name, _, value = line.decode("latin-1").partition(":")
+                    if name.strip().lower() == "content-length":
+                        length = int(value)
+                    line = reader.readline()
+                body = reader.read(length)
+                wait = delay(index, request, body)
+                if wait < 0:
+                    return
+                time.sleep(wait)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+        except OSError:
+            pass
+        finally:
+            reader.close()
+            conn.close()
+
+    def accept() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            opened[0] += 1
+            threading.Thread(target=serve, args=(conn, opened[0] - 1), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.getsockname()[1]}/", opened
+
+
+class WarmPoolTests(unittest.TestCase):
+    """A call past its deadline must not cost the next call a new connection (prod 2026-12-04: a
+    client ~93 ms from the routers timed out on every select after one slow one, because each
+    timeout closed the connection and a new TLS handshake doesn't fit in 300 ms)."""
+
+    def _settle(self, slots: Any) -> None:
+        until = time.monotonic() + 3
+        while slots.in_use and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(slots.in_use, 0)
+
+    def _call(self, http: httpx.Client, url: str, slots: Any, timeout: float) -> int:
+        from grad.deployed import timed_request
+
+        return timed_request(http, "POST", url, headers={}, content=b"{}", deadline=time.monotonic() + timeout, slots=slots)[0].status_code
+
+    def test_a_slow_call_keeps_its_connection_for_the_next(self) -> None:
+        from grad.deployed import Slots
+
+        # The second request (the first after warming up) is slow; the rest are fast.
+        srv, url, opened = _keepalive_server(lambda conn, req, body: 0.4 if (conn, req) == (0, 1) else 0.0)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        self.assertEqual(self._call(http, url, slots, 0.2), 200)
+        with self.assertRaises(TimeoutError):
+            self._call(http, url, slots, 0.2)
+        self._settle(slots)
+        for _ in range(3):
+            self.assertEqual(self._call(http, url, slots, 0.2), 200)
+        self.assertEqual(opened[0], 1)
+
+    def test_a_cold_call_past_the_deadline_warms_the_pool(self) -> None:
+        from grad.deployed import Slots
+
+        # A new connection's first answer costs 0.4 s (a far-away TLS handshake), longer than the
+        # 0.2 s deadline; answers on a warm connection are fast.
+        srv, url, opened = _keepalive_server(lambda conn, req, body: 0.4 if req == 0 else 0.0)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        with self.assertRaises(TimeoutError):
+            self._call(http, url, slots, 0.2)
+        self._settle(slots)
+        for _ in range(3):
+            self.assertEqual(self._call(http, url, slots, 0.2), 200)
+        self.assertEqual(opened[0], 1)
+
+    def test_a_reused_connection_the_server_closed_is_retried_once_on_a_new_one(self) -> None:
+        from grad.deployed import Slots
+
+        # The server closes the first connection on its second request instead of answering.
+        srv, url, opened = _keepalive_server(lambda conn, req, body: -1 if (conn, req) == (0, 1) else 0.0)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        self.assertEqual(self._call(http, url, slots, 1.0), 200)
+        self.assertEqual(self._call(http, url, slots, 1.0), 200)
+        self.assertEqual(opened[0], 2)
+
+    def test_a_new_connection_that_fails_is_not_retried(self) -> None:
+        from grad.deployed import Slots
+
+        srv, url, opened = _keepalive_server(lambda conn, req, body: -1)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        with self.assertRaises(httpx.RemoteProtocolError):
+            self._call(http, url, Slots(), 1.0)
+        self.assertEqual(opened[0], 1)
+
+    def test_calls_in_flight_dont_use_up_the_drain_places(self) -> None:
+        from grad.deployed import Slots, timed_request
+
+        # 12 calls answered in time are in flight when 4 slow ones start: the slow ones must
+        # still drain (places are taken at the deadline, not when a request starts).
+        srv, url, opened = _keepalive_server(lambda conn, req, body: {b"busy": 0.15, b"slow": 0.5}.get(body, 0.0))
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        results: list[Any] = []
+
+        def call(content: bytes, timeout: float) -> None:
+            try:
+                results.append(timed_request(http, "POST", url, headers={}, content=content, deadline=time.monotonic() + timeout, slots=slots)[0].status_code)
+            except TimeoutError:
+                results.append("timeout")
+
+        busy = [threading.Thread(target=call, args=(b"busy", 0.3)) for _ in range(12)]
+        slow = [threading.Thread(target=call, args=(b"slow", 0.3)) for _ in range(4)]
+        for t in busy:
+            t.start()
+        time.sleep(0.05)
+        for t in slow:
+            t.start()
+        for t in busy + slow:
+            t.join(5)
+        self.assertEqual(sorted(results, key=str), [200] * 12 + ["timeout"] * 4)
+        self._settle(slots)
+        before = opened[0]
+        results.clear()
+        burst = [threading.Thread(target=call, args=(b"busy", 1.0)) for _ in range(16)]  # Overlapping: 16 connections.
+        for t in burst:
+            t.start()
+        for t in burst:
+            t.join(5)
+        self.assertEqual(results, [200] * 16)
+        self.assertEqual(opened[0], before, "every connection stayed warm")
+
+    def test_a_draining_request_stops_at_its_grace_even_on_a_trickling_body(self) -> None:
+        import socket as socket_module
+
+        from grad.deployed import Slots, timed_request
+
+        srv = socket_module.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        self.addCleanup(srv.close)
+
+        def serve() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                time.sleep(0.4)
+                conn.sendall(b" ")  # One byte, then nothing: each read could wait its whole timeout.
+                time.sleep(3)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        started = time.monotonic()
+        with mock.patch("grad.deployed.DRAIN_GRACE", 0.3), self.assertRaises(TimeoutError):
+            timed_request(http, "POST", f"http://127.0.0.1:{srv.getsockname()[1]}/", headers={}, content=b"{}", deadline=started + 0.2, slots=slots)
+        while slots.in_use and time.monotonic() < started + 3:
+            time.sleep(0.01)
+        self.assertLess(time.monotonic() - started, 0.75, "stopped at deadline + grace (0.5 s), not a read timeout later")
+
+    def test_only_a_few_requests_per_handle_run_past_the_deadline(self) -> None:
+        from grad.deployed import MAX_DRAINING, Slots, timed_request
+
+        srv, url, opened = _keepalive_server(lambda conn, req, body: 1.0)
+        self.addCleanup(srv.close)
+        http = httpx.Client(limits=httpx.Limits(max_connections=None))
+        self.addCleanup(http.close)
+        slots = Slots()
+        callers = [
+            threading.Thread(target=lambda: self.assertRaises(TimeoutError, timed_request, http, "POST", url, headers={}, content=b"{}", deadline=time.monotonic() + 0.2, slots=slots))
+            for _ in range(MAX_DRAINING + 4)
+        ]
+        for t in callers:
+            t.start()
+        for t in callers:
+            t.join(5)
+        # The four without a place stopped at the deadline; the rest finish in the background.
+        until = time.monotonic() + 0.3
+        while slots.in_use > MAX_DRAINING and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(slots.in_use, MAX_DRAINING)
+        self._settle(slots)
+
+
 class RecheckRegressionTests(unittest.TestCase):
     """Regressions from the #67 re-check (each test names its item)."""
 
@@ -628,9 +849,11 @@ class RecheckRegressionTests(unittest.TestCase):
                 self.addCleanup(http.close)
                 slots = Slots()
                 baseline = _call_threads()
-                for _ in range(10):
-                    with self.assertRaises((TimeoutError, httpx.TimeoutException)):
-                        timed_request(http, "POST", f"http://127.0.0.1:{port}/", headers={}, content=b"{}", deadline=time.monotonic() + 0.2, slots=slots)
+                # Calls past the deadline may finish in the background for DRAIN_GRACE (short here).
+                with mock.patch("grad.deployed.DRAIN_GRACE", 0.1):
+                    for _ in range(10):
+                        with self.assertRaises((TimeoutError, httpx.TimeoutException)):
+                            timed_request(http, "POST", f"http://127.0.0.1:{port}/", headers={}, content=b"{}", deadline=time.monotonic() + 0.2, slots=slots)
                 until = time.monotonic() + 1.5
                 while _call_threads() > baseline and time.monotonic() < until:
                     time.sleep(0.02)

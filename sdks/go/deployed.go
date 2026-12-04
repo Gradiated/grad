@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
@@ -176,6 +178,8 @@ type DeployedModel struct {
 	at      time.Time
 	loading *contractLoad
 	checked string
+	// draining counts this handle's requests running past their deadline (see drained).
+	draining atomic.Int32
 }
 
 type contractLoad struct {
@@ -403,11 +407,13 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 	}
 	for attempt := 0; ; attempt++ {
 		var id string
-		opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) { id = info.Header.Get(generationIDHeader) })}
-		if deadline, ok := ctx.Deadline(); ok {
-			opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
-		}
-		err := api.T.DoJSON(ctx, generated.RequestSpec{Method: "POST", Path: path, Body: body}, out, opts...)
+		err := drained(ctx, &m.draining, "POST", path, func(ctx context.Context) error {
+			opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) { id = info.Header.Get(generationIDHeader) })}
+			if deadline, ok := ctx.Deadline(); ok {
+				opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
+			}
+			return api.T.DoJSON(ctx, generated.RequestSpec{Method: "POST", Path: path, Body: body}, out, opts...)
+		})
 		if err == nil {
 			return id, nil
 		}
@@ -444,6 +450,94 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 		}
 		return "", typedModelError(err, m.Ref.String())
 	}
+}
+
+// DrainGrace is how long a deployed-model request may keep running after its caller stops waiting
+// (its deadline passes or it is cancelled),
+// so that it finishes and its connection goes back to the pool instead of being closed: from far
+// away a new connection's TCP and TLS handshakes can take longer than a whole router deadline, so
+// closing it at every timeout could make every later call time out too.
+const DrainGrace = 2 * time.Second
+
+// maxDraining bounds a handle's requests running on after their caller stopped waiting.
+const maxDraining = 8
+
+// drained runs one request, do, for a caller whose ctx has a deadline, on its own goroutine and
+// context, so that a request the caller stops waiting for can finish and leave its connection in
+// the pool instead of closing it. The caller still returns when its ctx is done (with the error
+// the transport gives a cancelled request). Only then is the request's fate decided: while fewer
+// than maxDraining of the handle's requests are running on after their caller, it gets DrainGrace
+// more time from that moment and holds a place until it ends; otherwise it is cancelled at once.
+// It never runs past the caller's deadline plus DrainGrace. A request lost on a stale pooled
+// connection is retried once while the caller waits (see retryStale).
+func drained(ctx context.Context, draining *atomic.Int32, method, path string, do func(context.Context) error) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return retryStale(ctx, ctx, do)
+	}
+	run, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(DrainGrace))
+	var mu sync.Mutex
+	ended, placed := false, false
+	var grace *time.Timer
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case ended:
+		case draining.Add(1) <= maxDraining:
+			placed = true
+			grace = time.AfterFunc(DrainGrace, cancel)
+		default:
+			draining.Add(-1)
+			cancel()
+		}
+	})
+	done := make(chan error, 1)
+	go func() {
+		err := retryStale(run, ctx, do)
+		stop()
+		cancel()
+		mu.Lock()
+		ended = true
+		if placed {
+			grace.Stop()
+			draining.Add(-1)
+		}
+		mu.Unlock()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, path, ctx.Err()), Cause: ctx.Err()}
+	}
+}
+
+// retryStale runs do on ctx and, once and at once, again when the first attempt failed on a
+// reused keep-alive connection with a connection error before any response byte (not a timeout)
+// while the caller (whose ctx is caller) is still waiting: the server, a NAT or a load balancer
+// had dropped the idle connection, so the request never reached the model.
+//
+// net/http retries a POST on a reused connection by itself only when none of it was written
+// (nothingWrittenError, with a GetBody to rewind the body), or when it is replayable (an
+// Idempotency-Key header) and the read of the first response byte failed or found the connection
+// closed (errServerClosedIdle). Deployed-model POSTs carry no Idempotency-Key, so a request
+// written to a connection the far side has already dropped fails with EOF instead.
+func retryStale(ctx, caller context.Context, do func(context.Context) error) error {
+	var reused, answered atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:              func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+		GotFirstResponseByte: func() { answered.Store(true) },
+	})
+	err := do(traced)
+	var conn *ConnectionError
+	var timeout *TimeoutError
+	if err == nil || !reused.Load() || answered.Load() || caller.Err() != nil || ctx.Err() != nil ||
+		!errors.As(err, &conn) || errors.As(err, &timeout) {
+		return err
+	}
+	return do(ctx)
 }
 
 func (m *DeployedModel) withTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

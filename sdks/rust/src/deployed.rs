@@ -133,6 +133,82 @@ pub(crate) fn typed(err: Error, what: &str) -> Error {
     model_error(kind, &code, message, Some(err))
 }
 
+/// How long a request may run past its caller's deadline to finish, so its connection goes back
+/// to the pool instead of being torn down: a new connection's TCP and TLS handshakes can take
+/// longer than a whole router deadline, so tearing one down could make every later call time
+/// out too.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Requests per handle that may run past their deadline at once; the rest stop at it.
+pub const MAX_DRAINING: usize = 8;
+
+/// A handle's places for requests that may outlive their caller (shared by its clones).
+pub(crate) type Drain = Arc<tokio::sync::Semaphore>;
+
+pub(crate) fn drain() -> Drain {
+    Arc::new(tokio::sync::Semaphore::new(MAX_DRAINING))
+}
+
+/// Run `request` (one request that reads its whole body; `method` and `url` describe it) as its
+/// own task, for a caller that may stop waiting at its deadline. When the caller gives up, the
+/// request may finish for [`DRAIN_GRACE`] more if one of the handle's [`MAX_DRAINING`] places is
+/// free then, so its connection returns to the pool warm, and is stopped after that; without a
+/// place it's stopped at once.
+pub(crate) async fn outliving<T: Send + 'static>(
+    drain: &Drain,
+    method: &Method,
+    url: String,
+    request: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut task = Detached {
+        task: Some(tokio::spawn(request)),
+        drain: drain.clone(),
+    };
+    let joined = task.task.as_mut().expect("the task is set").await;
+    task.task = None;
+    match joined {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(Error::Connection {
+            method: method.to_string(),
+            url,
+            cause: err.to_string(),
+        }),
+    }
+}
+
+/// A request task whose caller may stop waiting for it (dropped before it finished).
+struct Detached<T: Send + 'static> {
+    task: Option<tokio::task::JoinHandle<T>>,
+    drain: Drain,
+}
+
+impl<T: Send + 'static> Drop for Detached<T> {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else { return };
+        if task.is_finished() {
+            return;
+        }
+        // The caller gave up: a place is taken now, not at the start, so calls that finished in
+        // time never keep a slow one from draining.
+        let abort = task.abort_handle();
+        match (
+            self.drain.clone().try_acquire_owned(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            (Ok(place), Ok(runtime)) => {
+                runtime.spawn(async move {
+                    let _place = place;
+                    if tokio::time::timeout(DRAIN_GRACE, task).await.is_err() {
+                        abort.abort();
+                    }
+                });
+            }
+            _ => abort.abort(),
+        }
+    }
+}
+
 /// A model deployed on Gradiated Cloud. [`crate::Client::model`] returns one for discovery; the
 /// shape handles build on it. Creating one makes no network call.
 #[derive(Clone)]
@@ -143,6 +219,7 @@ pub struct DeployedModel {
     pub(crate) shape: Option<&'static str>,
     transport: Transport,
     state: Arc<Mutex<State>>,
+    drain: Drain,
 }
 
 #[derive(Default)]
@@ -177,6 +254,7 @@ impl DeployedModel {
             shape,
             transport,
             state: Arc::default(),
+            drain: drain(),
         })
     }
 
@@ -410,28 +488,42 @@ impl DeployedModel {
 
     /// One inference request (idempotent): transient failures are retried with backoff (the
     /// caller's timeout bounds them); failures are typed. A 4xx drops the cached contract.
-    pub(crate) async fn post(&self, path: &str, body: Value) -> Result<(Value, Option<String>)> {
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: Value,
+        deadline: Instant,
+    ) -> Result<(Value, Option<String>)> {
         let mut attempt = 0;
         loop {
-            let result = self
-                .transport
-                .send(&Req::new(Method::POST, path).json(body.clone()))
-                .await;
+            let transport = self.transport.clone();
+            let req = Req::new(Method::POST, path)
+                .json(body.clone())
+                .retry_lost_connection(deadline);
+            let url = transport.shown_url(&req);
+            let result = outliving(&self.drain, &Method::POST, url, async move {
+                let resp = transport.send(&req).await?;
+                let id = resp
+                    .headers()
+                    .get(GENERATION_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                // The whole body is read, so the connection goes back to the pool.
+                Ok((id, resp.bytes().await.ok()))
+            })
+            .await;
             let err = match result {
-                Ok(resp) => {
-                    let id = resp
-                        .headers()
-                        .get(GENERATION_ID_HEADER)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let data = resp.json::<Value>().await.map_err(|_| {
-                        model_error(
-                            ModelErrorKind::Unavailable,
-                            "invalid_response",
-                            format!("{} answered with invalid JSON", self.reference),
-                            None,
-                        )
-                    })?;
+                Ok((id, body)) => {
+                    let data = body
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .ok_or_else(|| {
+                            model_error(
+                                ModelErrorKind::Unavailable,
+                                "invalid_response",
+                                format!("{} answered with invalid JSON", self.reference),
+                                None,
+                            )
+                        })?;
                     return Ok((data, id));
                 }
                 Err(err) => err,

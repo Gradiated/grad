@@ -74,7 +74,7 @@ let router = client.router::<Model>("support-router", grad::RouterOptions::new("
 let pick = router.select(&messages, grad::SelectOptions::default()).await?; // pick.model: Model
 ```
 
-`client.router::<String>(...)` is the untyped form. An enum's variants are the candidates, checked against the deployed router's; `router.select_among(&messages, &[Model::Full], ...)` restricts one call, and `SelectOptions<Model>` types its `candidates` and `fallback`. `select` returns the fallback (yours, else the trained one) with `fallback: true` on a timeout, an error or a candidate mismatch, unless `strict`.
+`client.router::<String>(...)` is the untyped form. An enum's variants are the candidates, checked against the deployed router's; `router.select_among(&messages, &[Model::Full], ...)` restricts one call, and `SelectOptions<Model>` types its `candidates` and `fallback`. `select` returns the fallback (yours, else the trained one) with `fallback: true` on a timeout, an error or a candidate mismatch, unless `strict`. Its timeout defaults to 3 s (`RouterOptions::timeout` or `SelectOptions::timeout` to change it).
 
 ## Check in CI
 

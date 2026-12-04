@@ -21,7 +21,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{ApiErrorBody, Error, Result};
 use crate::util;
@@ -64,6 +64,9 @@ pub(crate) struct Req {
     pub auth: bool,
     /// `Idempotency-Key` sent with every attempt of this request.
     pub idempotency_key: Option<String>,
+    /// Resend once, at once, if writing the request failed on a connection the server had closed
+    /// (see [`lost_while_writing`]) and this instant hasn't passed.
+    pub retry_lost_until: Option<Instant>,
 }
 
 impl Req {
@@ -79,6 +82,7 @@ impl Req {
             deadline: Deadline::Default,
             auth: true,
             idempotency_key: None,
+            retry_lost_until: None,
         }
     }
 
@@ -104,6 +108,14 @@ impl Req {
 
     fn retry_safe(&self) -> bool {
         self.idempotency_key.is_some() || idempotent(&self.method)
+    }
+
+    /// Resend once, immediately, when writing the request failed because the server had already
+    /// closed or reset the connection (an idle keep-alive connection it timed out as the request
+    /// went out), while `deadline` hasn't passed. For deployed models' inference calls.
+    pub fn retry_lost_connection(mut self, deadline: Instant) -> Self {
+        self.retry_lost_until = Some(deadline);
+        self
     }
 
     pub fn json(mut self, body: Value) -> Self {
@@ -147,13 +159,72 @@ pub(crate) struct Transport {
     pub no_auth: bool,
 }
 
-pub(crate) fn build_http(connect_timeout: Duration, read_timeout: Duration) -> reqwest::Client {
+/// Whether `err` is writing the request failing on a connection the server had already closed or
+/// reset (a broken pipe, or a reset while writing): the server can't have read the request, so
+/// resending it is safe. Not a connect error or a timeout, and not a server that read the request
+/// and closed without answering (`IncompleteMessage`, or a reset while reading the answer): it may
+/// have acted on it.
+///
+/// hyper-util already resends, by itself, a request whose pooled connection was seen closed before
+/// the request was written (`retry_canceled_requests`). hyper has no public predicate for a write
+/// failure: it reports one as its `BodyWrite` kind, displayed as "error writing a body to
+/// connection" (head and body alike), with the io error as its cause.
+pub(crate) fn lost_while_writing(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    if err.is_connect() || err.is_timeout() {
+        return false;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = source {
+        if let Some(h) = e.downcast_ref::<hyper::Error>() {
+            if !h.to_string().starts_with("error writing") {
+                return false;
+            }
+            let mut cause = h.source();
+            while let Some(c) = cause {
+                if let Some(io) = c.downcast_ref::<std::io::Error>() {
+                    return matches!(
+                        io.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    );
+                }
+                cause = c.source();
+            }
+            return false;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// How long an idle pooled connection is kept for a self-hosted server: below grad-server's
+/// (Node) 5 s keep-alive, so a pooled connection is never reused just as the server closes it.
+pub(crate) const POOL_IDLE_SELF_HOSTED: Duration = Duration::from_secs(4);
+
+/// How long an idle pooled connection is kept for Gradiated Cloud: below the most common
+/// client-side NAT idle timeout (Azure's 4 min) and well under the public load balancer's 660 s
+/// idle timeout, so calls a few minutes apart reuse a warm connection instead of paying a new
+/// TCP and TLS handshake.
+pub(crate) const POOL_IDLE_CLOUD: Duration = Duration::from_secs(235);
+
+/// The idle keep-alive for connections to `base_url`.
+pub(crate) fn pool_idle_timeout(base_url: &str) -> Duration {
+    match Url::parse(base_url) {
+        Ok(url) if url.host_str() == Some("api.gradiated.com") => POOL_IDLE_CLOUD,
+        _ => POOL_IDLE_SELF_HOSTED,
+    }
+}
+
+pub(crate) fn build_http(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    pool_idle: Duration,
+) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
-        // Below grad-server's 5 s keep-alive, so a pooled connection is never reused as the server closes it.
-        .pool_idle_timeout(Duration::from_secs(4))
+        .pool_idle_timeout(pool_idle)
         .user_agent(concat!("grad-sdk-rust/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("reqwest client with rustls builds")
@@ -253,6 +324,14 @@ impl Transport {
             }
         }
         Ok(url)
+    }
+
+    /// `req`'s URL as errors show it.
+    pub(crate) fn shown_url(&self, req: &Req) -> String {
+        match self.url_for(req) {
+            Ok(url) => Self::display_url(&url),
+            Err(_) => req.path.clone(),
+        }
     }
 
     fn display_url(url: &Url) -> String {
@@ -470,6 +549,7 @@ impl Transport {
         let method = req.method.clone();
         let mut attempt: u32 = 0;
         let mut redirects = 0usize;
+        let mut resent_lost = false;
         loop {
             let rb = self.build(req, &url, &method).await?;
             let outcome = rb.send().await;
@@ -524,6 +604,15 @@ impl Transport {
                     }
                 }
                 Err(e) => {
+                    if !resent_lost
+                        && req
+                            .retry_lost_until
+                            .is_some_and(|until| Instant::now() < until)
+                        && lost_while_writing(&e)
+                    {
+                        resent_lost = true;
+                        continue;
+                    }
                     let never_sent = e.is_connect();
                     let retry = attempt < self.max_retries
                         && (never_sent || (req.retry_safe() && (e.is_timeout() || e.is_request())));

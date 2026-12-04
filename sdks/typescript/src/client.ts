@@ -558,7 +558,7 @@ export class Grad {
    * A router deployed on Gradiated Cloud (`name`, `name@version`, or `org/name[/version]`).
    * `candidates` (optional: an `as const` array or `z.enum([...])` of model IDs) types `pick.model`
    * and is checked against the deployed router's. `fallback` is what `select()` returns when the
-   * router can't answer in `timeoutMs` (default 300), fails or doesn't match your candidates
+   * router can't answer in `timeoutMs` (default 3 s), fails or doesn't match your candidates
    * (default: the trained fallback). Makes no network call.
    *
    * ```ts

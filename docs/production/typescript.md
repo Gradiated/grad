@@ -77,7 +77,7 @@ const pick = await router.select(messages); // pick.model: "openai/gpt-5-mini" |
 await openai.chat.completions.create({ model: pick.model, messages });
 ```
 
-`candidates` is optional (without it `pick.model` is a `string`), checked against the deployed router's candidates; `select(messages, { candidates: [...] })` restricts one call and is type-checked. `select` never throws by default: a timeout, an error or a candidate mismatch returns the fallback (yours, else the trained one) with `pick.fallback` and a warning; `{ strict: true }` throws.
+`candidates` is optional (without it `pick.model` is a `string`), checked against the deployed router's candidates; `select(messages, { candidates: [...] })` restricts one call and is type-checked. `select` never throws by default: a timeout, an error or a candidate mismatch returns the fallback (yours, else the trained one) with `pick.fallback` and a warning; `{ strict: true }` throws. `select`'s timeout defaults to 3 s (`timeoutMs`, on the handle or per call). Node's `fetch` closes idle connections after about 4 s, so after a quiet spell a far-away router pays a new TCP and TLS handshake; to keep it warm between infrequent calls, pass a `fetch` bound to an undici `Agent` with a longer `keepAliveTimeout` (under 235 s).
 
 ## Check in CI
 

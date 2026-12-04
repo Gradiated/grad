@@ -1,0 +1,115 @@
+package grad
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestCloudClientsKeepIdleConnectionsLonger(t *testing.T) {
+	for _, base := range []string{DefaultBaseURL, "https://API.gradiated.com/", "https://api.gradiated.com:443"} {
+		c := NewClient(WithBaseURL(base), WithAPIKey("grad_test_key"), WithEnv(func(string) string { return "" }))
+		transport, ok := c.httpClient.Transport.(*http.Transport)
+		if !ok || transport.IdleConnTimeout != cloudIdleTimeout || transport.MaxIdleConnsPerHost != 64 {
+			t.Fatalf("%s: transport %#v", base, c.httpClient.Transport)
+		}
+	}
+	if d := http.DefaultTransport.(*http.Transport); d.IdleConnTimeout == cloudIdleTimeout || d.MaxIdleConnsPerHost == 64 {
+		t.Fatal("http.DefaultTransport was changed")
+	}
+	for _, base := range []string{"http://127.0.0.1:8080", "https://grad.example.com", "https://api.gradiated.com.example.org"} {
+		if c := NewClient(WithBaseURL(base), WithAPIKey("grad_test_key"), WithEnv(func(string) string { return "" })); c.httpClient != http.DefaultClient {
+			t.Fatalf("%s: a self-hosted server keeps http.DefaultClient", base)
+		}
+	}
+	mine := &http.Client{}
+	if c := NewClient(WithAPIKey("grad_test_key"), WithEnv(func(string) string { return "" }), WithHTTPClient(mine)); c.httpClient != mine {
+		t.Fatal("WithHTTPClient is used as given")
+	}
+}
+
+// A request whose caller is cancelled early gets DrainGrace from the cancellation, not from its
+// deadline, and holds a place only that long; past maxDraining the rest are cancelled at once.
+func TestDrainedCountsTheGraceFromTheCancellation(t *testing.T) {
+	var draining atomic.Int32
+	const calls = maxDraining + 2
+	var mu sync.Mutex
+	var ended []time.Duration
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	start := time.Now()
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := drained(ctx, &draining, "POST", "/v1/systemone", func(run context.Context) error {
+				<-run.Done()
+				mu.Lock()
+				ended = append(ended, time.Since(start))
+				mu.Unlock()
+				return run.Err()
+			})
+			if err == nil {
+				t.Error("a cancelled caller got no error")
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	wg.Wait() // Callers return at once.
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("callers returned after %v", elapsed)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := draining.Load(); n != maxDraining {
+		t.Fatalf("%d places taken, want %d", n, maxDraining)
+	}
+	until := time.Now().Add(DrainGrace + time.Second)
+	for draining.Load() > 0 && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := draining.Load(); n != 0 {
+		t.Fatalf("%d places still taken %v after the cancellation", n, DrainGrace+time.Second)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ended) != calls {
+		t.Fatalf("%d of %d requests ended", len(ended), calls)
+	}
+	early, graced := 0, 0
+	for _, d := range ended {
+		switch {
+		case d < 200*time.Millisecond:
+			early++
+		case d >= 50*time.Millisecond+DrainGrace-100*time.Millisecond && d < 50*time.Millisecond+DrainGrace+500*time.Millisecond:
+			graced++
+		default:
+			t.Errorf("a request ended at %v", d)
+		}
+	}
+	if early != calls-maxDraining || graced != maxDraining {
+		t.Fatalf("%d cancelled at once, %d after the grace; want %d and %d", early, graced, calls-maxDraining, maxDraining)
+	}
+}
+
+type wrappedTransport struct{ http.RoundTripper }
+
+func TestCloudHTTPClientKeepsAWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = wrappedTransport{original}
+	defer func() { http.DefaultTransport = original }()
+	if got := newCloudHTTPClient(); got != http.DefaultClient {
+		t.Fatalf("a wrapped DefaultTransport must fall back to http.DefaultClient, got %#v", got)
+	}
+}
+
+func TestCloudHTTPClientTunesTheDefaultTransport(t *testing.T) {
+	transport, ok := newCloudHTTPClient().Transport.(*http.Transport)
+	if !ok || transport.IdleConnTimeout != cloudIdleTimeout || transport.MaxIdleConnsPerHost != cloudMaxIdleConnsPerHost {
+		t.Fatalf("unexpected cloud transport %#v", transport)
+	}
+}

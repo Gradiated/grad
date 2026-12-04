@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
@@ -124,7 +124,14 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
         }
         let result = self
             .base
-            .with_timeout(options.timeout, self.decide_once(state, &asked))
+            .with_timeout(
+                options.timeout,
+                self.decide_once(
+                    state,
+                    &asked,
+                    Instant::now() + options.timeout.unwrap_or(self.base.timeout),
+                ),
+            )
             .await;
         match (result, options.default) {
             // Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
@@ -229,6 +236,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
         &self,
         state: &Value,
         asked: &[LocalQuestion],
+        deadline: Instant,
     ) -> Result<DecisionResult<T>> {
         let contract = self
             .base
@@ -263,6 +271,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             .post(
                 "/v1/systemone",
                 json!({"model": contract.served_as, "state": state, "questions": questions}),
+                deadline,
             )
             .await?;
         let answers = data
