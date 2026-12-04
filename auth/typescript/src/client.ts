@@ -251,6 +251,12 @@ export interface ServiceTokens {
     resource: string,
     scope: string,
   ): Promise<string>;
+  /**
+   * Drops `token` from the cache when a resource refused it (a 401), so the
+   * next call for its resource and scope gets a new one. Another token
+   * cached meanwhile stays.
+   */
+  refused(token: string): void;
 }
 
 /**
@@ -301,6 +307,11 @@ export const createServiceTokens = (
   };
 
   return {
+    refused: (token) => {
+      for (const [key, hit] of cache) {
+        if (hit.token === token) cache.delete(key);
+      }
+    },
     token: (resource, scope) =>
       cached(`cc ${resource} ${scope}`, () =>
         options.endpoint.clientCredentials(resource, scope),

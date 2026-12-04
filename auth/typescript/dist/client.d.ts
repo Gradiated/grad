@@ -71,6 +71,12 @@ export interface ServiceTokens {
     token(resource: string, scope: string): Promise<string>;
     /** A delegated token (`grada_…`) for the user's access token. */
     exchange(subjectToken: string, resource: string, scope: string): Promise<string>;
+    /**
+     * Drops `token` from the cache when a resource refused it (a 401), so the
+     * next call for its resource and scope gets a new one. Another token
+     * cached meanwhile stays.
+     */
+    refused(token: string): void;
 }
 /**
  * Caches a service's tokens per resource and scope (and per subject token

@@ -185,6 +185,12 @@ export const createServiceTokens = (options) => {
         return next;
     };
     return {
+        refused: (token) => {
+            for (const [key, hit] of cache) {
+                if (hit.token === token)
+                    cache.delete(key);
+            }
+        },
         token: (resource, scope) => cached(`cc ${resource} ${scope}`, () => options.endpoint.clientCredentials(resource, scope)),
         exchange: (subjectToken, resource, scope) => {
             const subject = subjectToken.startsWith(ACCESS_TOKEN_PREFIX)

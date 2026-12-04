@@ -249,6 +249,32 @@ describe("service tokens", () => {
     expect(fake.requests).toHaveLength(4);
   });
 
+  it("drops a refused token, so the next call gets a new one; other tokens stay", async () => {
+    const clock = clockAt();
+    const fake = fakeEndpoint(clock);
+    const tokens = createServiceTokens({
+      endpoint: createTokenEndpoint({
+        url: "https://t",
+        auth: kubernetesServiceAccount(
+          "service:grad",
+          "/f",
+          async () => "sa-token",
+        ),
+        fetch: fake.fetch,
+      }),
+      now: clock.now,
+    });
+    const check = await tokens.token(INTERNAL, "billing:check");
+    const usage = await tokens.token(INTERNAL, "billing:usage");
+    clock.advance(1);
+    tokens.refused(check);
+    tokens.refused("grada_unknown");
+    const renewed = await tokens.token(INTERNAL, "billing:check");
+    expect(renewed).not.toBe(check);
+    expect(await tokens.token(INTERNAL, "billing:usage")).toBe(usage);
+    expect(fake.requests).toHaveLength(3);
+  });
+
   it("caches a delegated token per subject, never past its own exp", async () => {
     const clock = clockAt();
     const fake = fakeEndpoint(clock);
