@@ -119,6 +119,10 @@ describe("run examples", () => {
     expect(await ids("filter=cheap")).toEqual(["e0", "e2"]);
     expect(await ids("filter=strong")).toEqual(["e1"]);
     expect(await ids("filter=quality_lost")).toEqual(["e2"]);
+    expect(await ids("pick=small")).toEqual(["e0", "e2"]);
+    expect(await ids("pick=big")).toEqual(["e1"]);
+    expect(await ids("pick=small&filter=disagree")).toEqual(["e2"]);
+    expect(await ids("pick=other")).toEqual([]);
     expect(await ids("q=invoice")).toEqual(["e2"]);
   });
 

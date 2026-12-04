@@ -185,6 +185,9 @@ export const filterExamples = (
 
   return examples.filter((example) => {
     if (needle && !mentions(example, needle)) return false;
+    if (query.pick !== undefined && example.router?.pick !== query.pick) {
+      return false;
+    }
     if (decisionQuery) return matchesDecision(example, query);
     if (query.filter) return matchesRouter(example, query.filter, fallback);
 

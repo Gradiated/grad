@@ -2596,6 +2596,8 @@ type ListRunExamplesParams struct {
 	Q *string
 	// Filter Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts.
 	Filter *ListRunExamplesParamsFilter
+	// Pick Router runs: only examples the router sent to this model. Combines with `filter`.
+	Pick *string
 	// Question Decision runs: only examples answering this question.
 	Question *string
 	// Class With `question`: only examples whose label is this option.

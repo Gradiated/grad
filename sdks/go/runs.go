@@ -31,12 +31,14 @@ type (
 
 // ExamplesOptions narrows Runs.Examples: Filter is disagree, cheap, strong, quality_lost
 // (router) or wrong, low_confidence (decision); Question and Class narrow a decision run to
-// one question and label; Q searches the messages.
+// one question and label; Pick keeps a router run's examples sent to one model; Q searches
+// the messages.
 type ExamplesOptions struct {
 	Filter   string
 	Q        string
 	Question string
 	Class    string
+	Pick     string
 }
 
 // Run statuses.
@@ -313,6 +315,9 @@ func (s *RunsService) Examples(ctx context.Context, id string, opts ExamplesOpti
 	}
 	if opts.Class != "" {
 		params.Class = &opts.Class
+	}
+	if opts.Pick != "" {
+		params.Pick = &opts.Pick
 	}
 	return Collect(paginate(ctx, func(ctx context.Context, cursor *string) ([]*RunExample, *string, error) {
 		api, err := s.c.api()

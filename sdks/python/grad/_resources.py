@@ -1050,16 +1050,18 @@ class Runs(_Resource):
         q: str | None = None,
         question: str | None = None,
         cls: str | None = None,
+        pick: str | None = None,
     ) -> builtins.list[RunExample]:
         """A finished router or decision run's held-out examples with predictions (at most 500).
 
         ``filter``: ``disagree``, ``cheap``, ``strong``, ``quality_lost`` (router) or ``wrong``,
         ``low_confidence`` (decision); ``question`` and ``cls`` narrow a decision run to one
-        question and label; ``q`` searches messages. Empty for runs that recorded none."""
+        question and label; ``pick`` keeps a router run's examples sent to one model; ``q`` searches
+        messages. Empty for runs that recorded none."""
         page = self._page(
             RunExample,
             lambda cursor: self._wire.list_run_examples(
-                run_id, limit=500, cursor=cursor, q=q, filter=cast(Any, filter), question=question, class_=cls
+                run_id, limit=500, cursor=cursor, q=q, filter=cast(Any, filter), question=question, class_=cls, pick=pick
             ),
         )
         return page.to_list()

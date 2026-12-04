@@ -1248,6 +1248,9 @@ func (c *Client) ListRunExamples(ctx context.Context, id string, params *ListRun
 		if params.Filter != nil {
 			q.Add("filter", FormatScalar(*params.Filter))
 		}
+		if params.Pick != nil {
+			q.Add("pick", FormatScalar(*params.Pick))
+		}
 		if params.Question != nil {
 			q.Add("question", FormatScalar(*params.Question))
 		}

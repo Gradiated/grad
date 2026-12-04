@@ -3739,9 +3739,9 @@ class GeneratedApiClient:
         headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
         return self._t.stream("GET", f"/v1/runs/{quote_path_param(id, 'id')}/events", query={"cursor": cursor, "limit": limit}, accept="text/event-stream", headers=headers, timeout=timeout)
 
-    def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence'] | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
+    def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence'] | None = None, pick: str | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
         """Held-out examples with the trained model's predictions."""
-        return cast("RunExamplesPage", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/examples", query={"limit": limit, "cursor": cursor, "q": q, "filter": filter, "question": question, "class": class_}, timeout=timeout))
+        return cast("RunExamplesPage", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/examples", query={"limit": limit, "cursor": cursor, "q": q, "filter": filter, "pick": pick, "question": question, "class": class_}, timeout=timeout))
 
     def list_run_metrics(self, id: str, *, cursor: str | None = None, after_step: int | None = None, limit: int | None = None, max_points: int | None = None, timeout: float | None = None) -> MetricsPage:
         """Training step metrics as JSON pages."""

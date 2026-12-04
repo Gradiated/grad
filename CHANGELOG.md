@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **`pick` filters a router run's examples to those sent to one model**, for routers over any number of models (`filter=cheap`/`strong` name a model only when there are two). It combines with `filter` and `q`: `GET /v1/runs/{id}/examples?pick=claude-sonnet-5-5&filter=disagree`. In the SDKs: Python `run.examples(pick=...)`, TypeScript `run.examples({ pick })`, Go `ExamplesOptions.Pick`, Rust `ExamplesFilter::pick`.
+
 ## [0.2.0-alpha.22] - 2026-12-04
 
 Router calls get a 3 s default deadline and stay on warm connections: one slow call no longer makes every later call fall back, in all four SDKs. Zero new database migrations.
