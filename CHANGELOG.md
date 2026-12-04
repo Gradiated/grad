@@ -19,8 +19,6 @@ Dataset folds stay within a 2 GiB worker at any size and fold large backlogs in 
 - **Known cost:** a fold reads 10–16× and writes 9–17× the compressed data it downloads (measured), mostly in DuckDB spill from carrying full payloads through each bucket's merge (inferred). A 2-CPU worker folds about 6–7k rows/s, so a 100M backlog takes about 10 h, readable chunk by chunk.
 - **Run page snippets compile for every name.** A run named with a leading digit or a reserved word gets a `Model` prefix (`Model123Triage`, `ModelNone`). Question names that clean to the same Python attribute stay distinct (`needs_escalation`, `needs_escalation_2`) and keep the trained name as `alias=`. `_hidden` becomes `hidden` with `alias="_hidden"`, `2fa` becomes `q_2fa`, a `__proto__` question is a computed key, and sparse numeric levels (`1, 3, 5`) are `Literal[1, 3, 5]` / `z.literal([1, 3, 5])`.
 
-## [0.2.0-alpha.21] - 2026-12-04
-
 ## [0.2.0-alpha.20] - 2026-12-04
 
 Routers train on frozen Qwen3.5-2B cut after layer 12 with an MLP head, decision models train from the schema you call them with, and every SDK gets typed handles for deployed routers and decision models. Zero new database migrations.
