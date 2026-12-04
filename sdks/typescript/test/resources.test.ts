@@ -84,12 +84,63 @@ describe("configuration", () => {
     const grad = new Grad({ configPath: file, fetch: (async (u: string) => { calls.push(u); return new Response("{}"); }) as typeof fetch });
     expect(await grad.config()).toEqual({ baseURL: "https://other.example", apiKeySource: "none" });
     await expect(grad.models.list()).rejects.toThrow(
-      "No API key for https://other.example: run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
+      "No API key for https://other.example: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
     );
     expect(calls).toEqual([]);
     delete process.env.GRADIATED_BASE_URL;
     const none = new Grad({ configPath: path.join(scratch(), "missing.json") });
     await expect(none.models.list()).rejects.toMatchObject({ code: "missing_api_key" });
+  });
+
+  it("ignores OAuth tokens saved by `grad login`: an OAuth-only profile has no key", async () => {
+    for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_BASE_URL", "GRADIATED_PROFILE"]) delete process.env[key];
+    const oauthOnly = {
+      base_url: "https://api.test",
+      access_token: "at_secret_access",
+      refresh_token: "rt_secret_refresh",
+      expires_at: "2099-01-01T00:00:00Z",
+      token_endpoint: "https://auth.test/oauth/token",
+      oauth_client_id: "grad-cli",
+    };
+    const { file } = configFile({ default: oauthOnly, cloud: oauthOnly });
+    const seen: { url: string; auth: string | null }[] = [];
+    const fetchSpy = (async (u: string, init?: RequestInit) => {
+      seen.push({ url: String(u), auth: new Headers(init?.headers).get("authorization") });
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const missing =
+      "No API key for https://api.test: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack.";
+
+    // Selected by name, or picked up as the default profile: no key, so nothing is sent.
+    for (const grad of [new Grad({ configPath: file, profile: "cloud", fetch: fetchSpy }), new Grad({ configPath: file, fetch: fetchSpy })]) {
+      expect(await grad.config()).toEqual({ baseURL: "https://api.test", apiKeySource: "none" });
+      const error = await grad.models.list().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(GradUsageError);
+      expect(error).toMatchObject({ code: "missing_api_key", message: missing });
+      expect(String((error as Error).message)).not.toMatch(/grad login|at_secret|rt_secret/);
+    }
+    expect(seen).toEqual([]);
+
+    // An explicit `apiKey` works and the access token is never sent.
+    await new Grad({ configPath: file, profile: "cloud", apiKey: "grad_opt_key", fetch: fetchSpy }).models.list();
+    // GRADIATED_API_KEY (and GRAD_API_KEY) still work against the profile's server.
+    process.env.GRAD_API_KEY = "grad_alt_env";
+    await new Grad({ configPath: file, profile: "cloud", fetch: fetchSpy }).models.list();
+    process.env.GRADIATED_API_KEY = "grad_primary_env";
+    const viaEnv = new Grad({ configPath: file, profile: "cloud", fetch: fetchSpy });
+    await viaEnv.models.list();
+    expect(await viaEnv.config()).toEqual({ baseURL: "https://api.test", apiKeySource: "env" });
+    expect(seen.map((c) => c.auth)).toEqual(["Bearer grad_opt_key", "Bearer grad_alt_env", "Bearer grad_primary_env"]);
+    expect(seen.every((c) => c.url.startsWith("https://api.test/v1/"))).toBe(true);
+
+    // On a loopback server the OAuth-only profile still runs without auth, and sends no token.
+    delete process.env.GRADIATED_API_KEY;
+    delete process.env.GRAD_API_KEY;
+    const local = configFile({ local: { ...oauthOnly, base_url: "http://localhost:18787" } }).file;
+    const loopback = new Grad({ configPath: local, profile: "local", fetch: fetchSpy });
+    await loopback.models.list();
+    expect(seen.at(-1)).toEqual({ url: "http://localhost:18787/v1/base-models", auth: null });
+    expect(JSON.stringify(seen)).not.toMatch(/at_secret|rt_secret/);
   });
 
   it("drops a trailing /v1 and rejects unknown options", async () => {

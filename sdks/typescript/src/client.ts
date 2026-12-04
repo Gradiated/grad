@@ -1,11 +1,8 @@
 import { ApiClient } from "./generated/client.js";
 import type { WhoamiResponse } from "./generated/models.js";
 import {
-  APIConnectionError,
-  AuthenticationError,
   FileBody,
   readEnv,
-  ResponseDecodeError,
   Transport,
   type RawResponse,
   type RequestOptions,
@@ -18,16 +15,12 @@ import {
 } from "./transport.js";
 import {
   DEFAULT_BASE_URL,
-  DEFAULT_OAUTH_CLIENT_ID,
   defaultConfigPath,
   isLoopback,
   loadProfile,
   missingKeyMessage,
   normalizeBaseURL,
-  oauthNeedsRefresh,
-  saveOAuthTokens,
   validateBaseURL,
-  withOAuthConfigLock,
 } from "./config.js";
 import { GradUsageError } from "./errors.js";
 import type { Core } from "./core.js";
@@ -71,27 +64,12 @@ export interface GradOptions {
   random?: (() => number) | undefined;
 }
 
-interface ResolvedOAuth {
-  accessToken?: string | undefined;
-  refreshToken?: string | undefined;
-  expiresAt?: string | undefined;
-  tokenEndpoint?: string | undefined;
-  revocationEndpoint?: string | undefined;
-  oauthClientId?: string | undefined;
-  oauthResource?: string | undefined;
-  oauthScope?: string | undefined;
-  profile: string;
-  configPath?: string | undefined;
-}
-
 export interface ResolvedConfig {
   baseURL: string;
   apiKey: string | undefined;
   apiKeySource: "option" | "env" | "config" | "none";
   /** Set when no key is configured for a non-loopback server: every request fails with it. */
   missingKey?: string | undefined;
-  /** @internal OAuth session metadata when credentials come from an OAuth-only profile. */
-  oauth?: ResolvedOAuth | undefined;
 }
 
 const OPTION_KEYS = new Set<string>([
@@ -114,9 +92,10 @@ const checkOptions = (options: GradOptions): void => {
 /**
  * Resolves configuration once, with the precedence every SDK and the CLI share:
  * options, then the selected profile's `api_key` (`profile` or GRADIATED_PROFILE), then
- * GRADIATED_API_KEY / GRAD_API_KEY and GRADIATED_BASE_URL, then the profile's `api_key`
- * or OAuth `access_token`, then https://api.gradiated.com. A key or OAuth token saved in
- * a profile is only sent to that profile's own base URL.
+ * GRADIATED_API_KEY / GRAD_API_KEY and GRADIATED_BASE_URL, then the profile's `api_key`,
+ * then https://api.gradiated.com. A key saved in a profile is only sent to that profile's
+ * own base URL. The only credential is an API key: OAuth tokens saved by `grad login`
+ * are never read or sent.
  */
 const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   const explicit = options.profile ?? readEnv("GRADIATED_PROFILE");
@@ -135,261 +114,28 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   const raw =
     options.baseURL ?? (explicit !== undefined ? profile?.baseURL : undefined) ?? envURL ?? profile?.baseURL ?? DEFAULT_BASE_URL;
   const baseURL = normalizeBaseURL(raw);
-  // A saved key or OAuth session belongs to its profile's server: never send it anywhere else.
+  // A saved key belongs to its profile's server: never send it anywhere else.
   const owner = profile?.baseURL !== undefined ? normalizeBaseURL(profile.baseURL, false) : DEFAULT_BASE_URL;
   const sameOwner = owner === baseURL;
   const fileKey = profile?.apiKey !== undefined && sameOwner ? profile.apiKey : undefined;
-  const hasFileOAuth = Boolean(profile?.accessToken || profile?.refreshToken);
-  const usableOAuth: ResolvedOAuth | undefined =
-    profile !== undefined && hasFileOAuth && sameOwner && profile.apiKey === undefined
-      ? {
-          accessToken: profile.accessToken,
-          refreshToken: profile.refreshToken,
-          expiresAt: profile.expiresAt,
-          tokenEndpoint: profile.tokenEndpoint,
-          revocationEndpoint: profile.revocationEndpoint,
-          oauthClientId: profile.oauthClientId,
-          oauthResource: profile.oauthResource,
-          oauthScope: profile.oauthScope,
-          profile: name,
-          configPath: path,
-        }
-      : undefined;
 
   let apiKey: string | undefined;
   let apiKeySource: ResolvedConfig["apiKeySource"] = "none";
-  let oauth: ResolvedOAuth | undefined;
   if (options.apiKey !== undefined) [apiKey, apiKeySource] = [options.apiKey, "option"];
   else if (explicit !== undefined && fileKey !== undefined) [apiKey, apiKeySource] = [fileKey, "config"];
   else if (envKey !== undefined) [apiKey, apiKeySource] = [envKey, "env"];
   else if (fileKey !== undefined) [apiKey, apiKeySource] = [fileKey, "config"];
-  else if (usableOAuth !== undefined) {
-    oauth = usableOAuth;
-    apiKey = usableOAuth.accessToken;
-    apiKeySource = "config";
-  }
 
-  const canRefreshOAuth = Boolean(oauth?.refreshToken && oauth?.tokenEndpoint);
   let missingKey: string | undefined;
-  if (apiKey === undefined && !canRefreshOAuth && !isLoopback(baseURL)) {
+  if (apiKey === undefined && !isLoopback(baseURL)) {
     const note =
-      (profile?.apiKey !== undefined || hasFileOAuth) && !sameOwner
+      profile?.apiKey !== undefined && !sameOwner
         ? ` (the key saved in profile '${name}' belongs to ${owner}, so it was not sent)`
         : "";
     missingKey = missingKeyMessage(baseURL) + note;
   }
-  return { baseURL, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey, oauth };
+  return { baseURL, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
 };
-
-/** Single-flight OAuth 2.1 access-token refresh manager with atomic config persistence. */
-class OAuthTokenManager {
-  #accessToken: string | undefined;
-  #refreshToken: string | undefined;
-  #expiresAt: string | undefined;
-  readonly #tokenEndpoint: string | undefined;
-  readonly #clientId: string;
-  readonly #resource: string | undefined;
-  readonly #profile: string;
-  readonly #configPath: string | undefined;
-  readonly #fetchImpl: typeof fetch;
-  readonly #now: () => number;
-  #inFlight: Promise<string> | undefined;
-
-  constructor(oauth: ResolvedOAuth, fetchImpl: typeof fetch, now: () => number) {
-    this.#accessToken = oauth.accessToken;
-    this.#refreshToken = oauth.refreshToken;
-    this.#expiresAt = oauth.expiresAt;
-    this.#tokenEndpoint = oauth.tokenEndpoint;
-    this.#clientId = oauth.oauthClientId ?? DEFAULT_OAUTH_CLIENT_ID;
-    this.#resource = oauth.oauthResource;
-    this.#profile = oauth.profile;
-    this.#configPath = oauth.configPath;
-    this.#fetchImpl = fetchImpl;
-    this.#now = now;
-  }
-
-  canRefresh(): boolean {
-    return Boolean(this.#refreshToken && this.#tokenEndpoint);
-  }
-
-  async getToken(): Promise<string | undefined> {
-    if (this.canRefresh() && oauthNeedsRefresh(this.#accessToken, this.#expiresAt, this.#now())) {
-      return this.refresh(undefined);
-    }
-    return this.#accessToken;
-  }
-
-  async refresh(failedToken: string | undefined): Promise<string> {
-    if (
-      failedToken !== undefined &&
-      this.#accessToken !== undefined &&
-      this.#accessToken !== failedToken &&
-      !oauthNeedsRefresh(this.#accessToken, this.#expiresAt, this.#now())
-    ) {
-      return this.#accessToken;
-    }
-    if (this.#inFlight !== undefined) return this.#inFlight;
-    const promise = this.#doRefresh(failedToken).finally(() => {
-      if (this.#inFlight === promise) this.#inFlight = undefined;
-    });
-    this.#inFlight = promise;
-    return promise;
-  }
-
-  async #doRefresh(failedToken: string | undefined): Promise<string> {
-    return withOAuthConfigLock(this.#configPath, async () => {
-      if (this.#configPath !== undefined) {
-        const disk = await loadProfile(this.#configPath, this.#profile).catch(() => undefined);
-        if (disk !== undefined) {
-          const diskAt = disk.accessToken;
-          const diskRt = disk.refreshToken;
-          const diskExp = disk.expiresAt;
-          const nowMs = this.#now();
-          if (diskAt !== undefined && (failedToken === undefined || diskAt !== failedToken)) {
-            const diskFresh = !oauthNeedsRefresh(diskAt, diskExp, nowMs);
-            const diskExpMs = diskExp !== undefined ? Date.parse(diskExp) : Number.NaN;
-            const diskRotatedUsable =
-              diskRt !== undefined &&
-              diskRt !== this.#refreshToken &&
-              (Number.isNaN(diskExpMs) || diskExpMs > nowMs);
-            if (diskFresh || diskRotatedUsable) {
-              this.#accessToken = diskAt;
-              if (diskRt !== undefined) this.#refreshToken = diskRt;
-              this.#expiresAt = diskExp;
-              return diskAt;
-            }
-          }
-          if (diskRt !== undefined && diskRt !== this.#refreshToken) {
-            this.#refreshToken = diskRt;
-            if (diskAt !== undefined) this.#accessToken = diskAt;
-            this.#expiresAt = diskExp;
-          }
-        }
-      }
-
-      const endpoint = this.#tokenEndpoint;
-      const refreshToken = this.#refreshToken;
-      if (!endpoint || !refreshToken) {
-        throw new AuthenticationError("OAuth session cannot be refreshed (missing refresh_token or token_endpoint). Run `grad login` to sign in again.", {
-          status: 401,
-          code: "oauth_refresh_failed",
-          title: "OAuth refresh failed",
-          detail: "OAuth session cannot be refreshed.",
-          type: "about:blank",
-          requestId: undefined,
-          method: "POST",
-          url: endpoint ?? "",
-          headers: new Headers(),
-          body: undefined,
-          fieldErrors: [],
-          retryAfterMs: undefined,
-        });
-      }
-
-      const params = new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: this.#clientId,
-      });
-      if (this.#resource) params.set("resource", this.#resource);
-
-      let response: Response;
-      try {
-        response = await this.#fetchImpl(endpoint, {
-          method: "POST",
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: params.toString(),
-        });
-      } catch (error) {
-        throw new APIConnectionError(`OAuth token refresh failed contacting ${endpoint}: ${(error as Error).message}`, {
-          code: "oauth_refresh_failed",
-          cause: error,
-        });
-      }
-
-      const text = await response.text().catch(() => "");
-      let parsed: Record<string, unknown> | undefined;
-      try {
-        const json = text.trim() === "" ? undefined : (JSON.parse(text.replace(/^\uFEFF/, "")) as unknown);
-        if (typeof json === "object" && json !== null && !Array.isArray(json)) {
-          parsed = json as Record<string, unknown>;
-        }
-      } catch {
-        parsed = undefined;
-      }
-
-      if (!response.ok) {
-        const oauthErr = typeof parsed?.error === "string" && parsed.error !== "" ? parsed.error : "oauth_refresh_failed";
-        const oauthDesc = typeof parsed?.error_description === "string" && parsed.error_description !== "" ? parsed.error_description : undefined;
-        const detail = oauthDesc ? `OAuth token refresh rejected (${oauthErr}: ${oauthDesc})` : `OAuth token refresh rejected (${oauthErr})`;
-        throw new AuthenticationError(`${detail}. Session expired or revoked. Run \`grad login\` to sign in again.`, {
-          status: response.status,
-          code: oauthErr,
-          title: "OAuth refresh failed",
-          detail,
-          type: "about:blank",
-          requestId: response.headers.get("x-request-id") ?? undefined,
-          method: "POST",
-          url: endpoint,
-          headers: response.headers,
-          body: parsed ?? text,
-          fieldErrors: [],
-          retryAfterMs: undefined,
-        });
-      }
-
-      if (parsed === undefined) {
-        throw new ResponseDecodeError(`OAuth token refresh at ${endpoint} returned invalid JSON.`, {
-          status: response.status,
-          code: "invalid_json",
-          requestId: response.headers.get("x-request-id") ?? undefined,
-        });
-      }
-
-      const access = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
-      if (access === "") {
-        throw new AuthenticationError("OAuth server returned an empty access_token during refresh. Run `grad login` to sign in again.", {
-          status: response.status,
-          code: "oauth_refresh_failed",
-          title: "OAuth refresh failed",
-          detail: "OAuth server returned an empty access_token during refresh.",
-          type: "about:blank",
-          requestId: response.headers.get("x-request-id") ?? undefined,
-          method: "POST",
-          url: endpoint,
-          headers: response.headers,
-          body: parsed,
-          fieldErrors: [],
-          retryAfterMs: undefined,
-        });
-      }
-
-      const rotated = typeof parsed.refresh_token === "string" && parsed.refresh_token.trim() !== "" ? parsed.refresh_token.trim() : undefined;
-      if (rotated !== undefined) this.#refreshToken = rotated;
-
-      const expiresIn = parsed.expires_in;
-      const newExpiresAt =
-        typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
-          ? new Date(this.#now() + expiresIn * 1000).toISOString().replace(/\.\d{3}Z$/, "Z")
-          : undefined;
-
-      const scope = typeof parsed.scope === "string" && parsed.scope.trim() !== "" ? parsed.scope.trim() : undefined;
-
-      this.#accessToken = access;
-      this.#expiresAt = newExpiresAt;
-      await saveOAuthTokens(this.#configPath, this.#profile, {
-        accessToken: access,
-        refreshToken: rotated,
-        expiresAt: newExpiresAt,
-        oauthScope: scope,
-      });
-      return access;
-    });
-  }
-}
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 
@@ -403,26 +149,20 @@ class LazyTransport implements TransportLike {
   }
 
   resolve(): Promise<{ transport: Transport; config: ResolvedConfig }> {
-    this.#pending ??= resolveConfig(this.#options).then((config) => {
-      const fetchImpl = this.#options.fetch ?? globalThis.fetch;
-      const now = this.#options.now ?? (() => Date.now());
-      const oauthManager = config.oauth !== undefined ? new OAuthTokenManager(config.oauth, fetchImpl, now) : undefined;
-      return {
-        config,
-        transport: new Transport({
-          baseURL: config.baseURL,
-          apiKey: oauthManager !== undefined ? () => oauthManager.getToken() : config.apiKey,
-          onUnauthorized: oauthManager?.canRefresh() ? (failed) => oauthManager.refresh(failed) : undefined,
-          timeoutMs: this.#options.timeoutMs,
-          maxRetries: this.#options.maxRetries,
-          fetch: this.#options.fetch,
-          defaultHeaders: this.#options.defaultHeaders,
-          userAgent: this.#options.userAgent,
-          sleep: this.#options.sleep,
-          random: this.#options.random,
-        }),
-      };
-    });
+    this.#pending ??= resolveConfig(this.#options).then((config) => ({
+      config,
+      transport: new Transport({
+        baseURL: config.baseURL,
+        apiKey: config.apiKey,
+        timeoutMs: this.#options.timeoutMs,
+        maxRetries: this.#options.maxRetries,
+        fetch: this.#options.fetch,
+        defaultHeaders: this.#options.defaultHeaders,
+        userAgent: this.#options.userAgent,
+        sleep: this.#options.sleep,
+        random: this.#options.random,
+      }),
+    }));
     return this.#pending;
   }
 
@@ -495,7 +235,7 @@ class LazyTransport implements TransportLike {
  * The Gradiated training and serving client.
  *
  * ```ts
- * const grad = new Grad(); // GRADIATED_API_KEY, GRADIATED_BASE_URL, or `grad login`
+ * const grad = new Grad(); // `apiKey`, GRADIATED_API_KEY, or a profile's `api_key`
  * const run = await grad.runs.create({ dataset, name: "support-router", recipe: recipes.router() }).wait();
  * ```
  */
