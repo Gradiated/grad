@@ -129,10 +129,14 @@ spec:
             {{- with .Values.cloud.internalApiUrl }}
             - {name: CLOUD_INTERNAL_API_URL, value: {{ . | quote }}}
             {{- end }}
-            {{- range $name, $value := dict "GRAD_CLOUD_JWKS_URL" .Values.cloud.jwksUrl "GRAD_CLOUD_JWT_ISSUER" .Values.cloud.jwtIssuer "GRAD_CLOUD_BILLING_URL" .Values.cloud.billingUrl "GRAD_CLOUD_PRICES_URL" .Values.cloud.pricesUrl "GRAD_CLOUD_GATEWAY_URL" .Values.cloud.gatewayUrl "GRAD_CORS_ORIGINS" .Values.cloud.corsOrigins "GRAD_CONSOLE_URL" .Values.cloud.consoleUrl "GRAD_SECRETS_KMS_KEY_ID" .Values.cloud.secretsKmsKeyId }}
+            {{- range $name, $value := dict "GRAD_CLOUD_JWKS_URL" .Values.cloud.jwksUrl "GRAD_CLOUD_JWT_ISSUER" .Values.cloud.jwtIssuer "GRAD_CLOUD_BILLING_URL" .Values.cloud.billingUrl "GRAD_CLOUD_PRICES_URL" .Values.cloud.pricesUrl "GRAD_CLOUD_GATEWAY_URL" .Values.cloud.gatewayUrl "GRAD_CORS_ORIGINS" .Values.cloud.corsOrigins "GRAD_CONSOLE_URL" .Values.cloud.consoleUrl "GRAD_SECRETS_KMS_KEY_ID" .Values.cloud.secretsKmsKeyId "GRAD_CLOUD_TOKEN_URL" .Values.cloud.tokenUrl "GRAD_CLOUD_CLIENT_ID" .Values.cloud.clientId }}
             {{- with $value }}
             - {name: {{ $name }}, value: {{ . | quote }}}
             {{- end }}
+            {{- end }}
+            {{- if .Values.cloud.tokenEndpointAudience }}
+            # The client assertion at the token endpoint: a projected service-account token.
+            - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_CLOUD_AUTH_DATABASE_URL" "cloud-auth-database-url" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
@@ -200,6 +204,9 @@ spec:
             {{- if $ca }}
             - {name: postgres-ca, mountPath: /etc/grad/postgres-ca, readOnly: true}
             {{- end }}
+            {{- if .Values.cloud.tokenEndpointAudience }}
+            - {name: token-endpoint, mountPath: /var/run/secrets/gradiated/token-endpoint, readOnly: true}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -208,4 +215,13 @@ spec:
           configMap:
             name: {{ $ca }}
             items: [{key: {{ include "grad.postgresCaKey" . }}, path: ca.pem}]
+        {{- end }}
+        {{- with .Values.cloud.tokenEndpointAudience }}
+        - name: token-endpoint
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ . | quote }}
+                  expirationSeconds: 3600
+                  path: token
         {{- end }}

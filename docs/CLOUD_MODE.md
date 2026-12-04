@@ -14,6 +14,9 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
 | `GRAD_CLOUD_PRICES_URL` | `BILLING_MODE=cloud` | Full URL for the training/inference price list JSON. |
 | `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | Bearer token authenticating `grad-server` to the product's internal API. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product's OAuth token endpoint (Helm `cloud.tokenUrl`; Gradiated Cloud: `http://api.gradiated.svc:3001/api/auth/oauth2/token`). grad-server gets its client-credentials and delegated (token-exchange) tokens there. |
+| `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client ID at the token endpoint (Helm `cloud.clientId`; Gradiated Cloud: `service:grad`). |
+| `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | A file holding grad-server's client assertion, a Kubernetes projected service-account token, re-read on each request because the kubelet rotates it. Helm sets it to `/var/run/secrets/gradiated/token-endpoint/token` when `cloud.tokenEndpointAudience` is set (Gradiated Cloud: `https://api.gradiated.com/api/auth/oauth2/token`), and mounts the token (1 hour) on the API pods only. |
 | `CLOUD_INTERNAL_API_URL` | gateway evals, the `gradiated` source | Product internal API base URL (`/api/internal/v1/training/...`). |
 | `GRAD_CLOUD_TRACES_ENABLED` | the `gradiated` source | Default `false` (`gradiated` sources return `501 source_unavailable`). Set `true` when the product trace-pull endpoint is live. |
 | `GRAD_CLOUD_GATEWAY_URL` | evals | OpenAI-compatible inference gateway URL. Required on both API and eval workers (mutually exclusive with `GRAD_INFERENCE_BASE_URL` in Cloud billing mode). |
