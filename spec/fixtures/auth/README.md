@@ -73,7 +73,7 @@ A refused token yields `expect.reason`. A library must refuse every invalid case
 | --- | --- | --- |
 | 1 | `gradr_…`: refresh tokens are never bearers | `refresh_token` |
 | 2 | anything not starting `grada_`: a bare JWT, `grad_`, `grado_` | `missing_prefix` |
-| 3 | three base64url segments, a JSON-object header and payload, no `crit` | `malformed` |
+| 3 | three base64url segments (the signature may be empty), a JSON-object header and payload, no `crit` | `malformed` |
 | 4 | header `alg` exactly `ES256` | `alg` |
 | 5 | header `typ` exactly `at+jwt` | `typ` |
 | 6 | header `kid` a string | `kid` |
