@@ -272,7 +272,7 @@ export interface DatasetRepository {
    */
   foldInput(
     datasetId: string,
-    limits?: { maxRows?: number; maxParts?: number },
+    limits?: { maxRows?: number; maxParts?: number; maxChunkRows?: number },
   ): Promise<FoldInput | null>;
   /**
    * Commits a fold: the fold and its files, `version` ready (with its merged

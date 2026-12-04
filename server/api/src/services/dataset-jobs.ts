@@ -89,6 +89,11 @@ export interface FoldSettings {
    */
   maxRows: number;
   maxParts: number;
+  /**
+   * The most pending rows any one fold takes, however big the base: a fold's
+   * worker holds its change inputs on disk (~450 bytes a row of Parquet).
+   */
+  maxChunkRows: number;
 }
 
 /** Postgres unique_violation (a constraint rejected a duplicate). */
@@ -124,6 +129,9 @@ export const foldSettings = (): FoldSettings => ({
   ),
   maxRows: Number(process.env.GRAD_DATASET_FOLD_MAX_ROWS ?? 16_000_000),
   maxParts: Number(process.env.GRAD_DATASET_FOLD_MAX_PARTS ?? 10_000),
+  maxChunkRows: Number(
+    process.env.GRAD_DATASET_FOLD_MAX_CHUNK_ROWS ?? 128_000_000,
+  ),
 });
 
 /**

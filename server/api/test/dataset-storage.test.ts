@@ -6,6 +6,7 @@ import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
 import {
   foldPlan,
+  foldSettings,
   mayFold,
   splitBits,
   throttled,
@@ -510,6 +511,100 @@ describe("dataset storage (Parquet segments)", () => {
     expect(next?.status).toBe("queued");
   });
 
+  it("folds the 100M run's backlog through foldInput in base-doubling chunks", async () => {
+    // The scale run's fold 2 in the catalog only (rows, no files): a 6M base in 64
+    // buckets, then 16 versions of 5.875M. Each fold takes foldInput's chunk.
+    const store = t.deps.store.datasets;
+    const settings = foldSettings();
+    const run = async (name: string, maxChunkRows: number) => {
+      const ds = await store.getOrCreate({
+        workspaceId: WORKSPACE_A,
+        name,
+        metadata: {},
+      });
+      const part = (rows: number, i: number) => ({
+        key: `${name}/p${i}`,
+        count: rows,
+        resets: false,
+        sha256: `${name}-${i}`,
+        bytes: 1,
+        format: "parquet" as const,
+        rows,
+        updates: 0,
+        min_ts: null,
+        max_ts: null,
+        score_names: [],
+      });
+      let n = 0;
+      let written = 0;
+      const fold = async (limits: Parameters<typeof store.foldInput>[1]) => {
+        const input = await store.foldInput(ds.id, limits);
+        if (!input) return false;
+        const plan = foldPlan(input, settings);
+        const changes =
+          (input.delta?.rows ?? 0) +
+          input.parts.reduce((r, p) => r + p.rows, 0);
+        const rows =
+          plan.mode === "major" ? (input.base?.rows ?? 0) + changes : changes;
+        n += 1;
+        written += rows;
+        const file = {
+          bucket: 0,
+          ordinal: 0,
+          key: `${name}/f${n}`,
+          rows,
+          records: rows,
+          bytes: 1,
+          min_ts: null,
+          max_ts: null,
+        };
+        await store.commitFold({
+          input,
+          jobId: `${name}-${n}`,
+          kind: plan.mode === "major" ? "base" : "delta",
+          bucketBits: plan.bucketBits,
+          files: [file],
+          rewritten: [0],
+          rows: plan.mode === "major" ? 0 : rows,
+          records: rows,
+        });
+        return true;
+      };
+      await store.appendVersion({
+        datasetId: ds.id,
+        parts: [part(6_000_000, 0)],
+      });
+      await fold(undefined);
+      [n, written] = [0, 0];
+      for (let i = 1; i <= 16; i++) {
+        await store.appendVersion({
+          datasetId: ds.id,
+          parts: [part(5_875_000, i)],
+        });
+      }
+      while (
+        await fold({
+          maxRows: settings.maxRows,
+          maxParts: settings.maxParts,
+          maxChunkRows,
+        })
+      ) {
+        if (n > 40) throw new Error("no progress");
+      }
+      return { folds: n, written };
+    };
+    // Base-scaled chunks: 16M (2 versions), 17.6M (3), 35.3M (6), the rest (5).
+    expect(await run("bl-100m", 128_000_000)).toEqual({
+      folds: 4,
+      written: 223_750_000,
+    });
+    // An 18M chunk cap: 16M, then 18M chunks (2, 3, 3, 3, 3, 2 versions), each a major fold.
+    expect(await run("bl-100m-capped", 18_000_000)).toEqual({
+      folds: 6,
+      written: 365_000_000,
+    });
+  });
+
   it("reads the head a fold made ready between the read's two looks", async () => {
     // The read loads the dataset (head pending), then asks whether a fold is
     // running. A fold that finishes in between is neither running nor in the
@@ -846,63 +941,6 @@ describe("fold chunks", () => {
     expect(chunkEnd([], 4, { maxRows: 1 })).toBe(4);
   });
 
-  it("folds a 100M backlog in a few base-doubling chunks, not one base rewrite per chunk", () => {
-    // The 100M scale run's fold 2: a 6M base (64 buckets) and 16 pending versions of ~5.9M.
-    const settings = {
-      majorRatio: 0.1,
-      majorRows: 20_000_000,
-      baseMinRows: 100_000,
-      intervalSeconds: 120,
-      maxRows: 16_000_000,
-      maxParts: 10_000,
-    };
-    const simulate = (scaled: boolean) => {
-      let base = 6_000_000;
-      let delta = 0;
-      let version = 1;
-      const versions = Array.from({ length: 16 }, () => 5_875_000);
-      const parts = versions.map((rows, i) => ({
-        version: i + 2,
-        part: { rows },
-      }));
-      let folds = 0;
-      let written = 0;
-      while (version < 17) {
-        const pending = parts.filter((p) => p.version > version);
-        const limit = scaled
-          ? Math.max(settings.maxRows, base)
-          : settings.maxRows;
-        const end = chunkEnd(pending, 17, { maxRows: limit });
-        const chunk = pending.filter((p) => p.version <= end);
-        const plan = foldPlan(
-          {
-            base: { rows: base, bucket_bits: 6 } as never,
-            delta: delta ? ({ rows: delta } as never) : null,
-            parts: chunk.map((p) => p.part) as never,
-          },
-          settings,
-        );
-        const rows = chunk.reduce((n, p) => n + p.part.rows, 0);
-        if (plan.mode === "major") {
-          base += delta + rows;
-          delta = 0;
-          written += base;
-        } else {
-          delta += rows;
-          written += delta;
-        }
-        folds += 1;
-        version = end;
-      }
-      return { folds, written };
-    };
-    const fixed = simulate(false);
-    const scaled = simulate(true);
-    expect(fixed).toEqual({ folds: 8, written: 471_000_000 });
-    expect(scaled.folds).toBeLessThanOrEqual(5);
-    expect(scaled.written).toBeLessThan(fixed.written / 1.8);
-  });
-
   it("lets a chunked backlog's next chunk past the split throttle", () => {
     const base = {
       id: "b",
@@ -937,7 +975,8 @@ describe("fold policy", () => {
     baseMinRows: 100_000,
     intervalSeconds: 120,
     maxRows: 16_000_000,
-    maxParts: 1_000,
+    maxParts: 10_000,
+    maxChunkRows: 128_000_000,
   };
   const at = "2026-12-03T00:00:00.000Z";
   const fold = (kind: "base" | "delta", rows: number, bits = 0) => ({
@@ -1102,7 +1141,8 @@ describe("fold throttle", () => {
     baseMinRows: 100_000,
     intervalSeconds: 120,
     maxRows: 16_000_000,
-    maxParts: 1_000,
+    maxParts: 10_000,
+    maxChunkRows: 128_000_000,
   };
 
   it("defers a commit's fold of a dataset with a base that folded within the interval", () => {
