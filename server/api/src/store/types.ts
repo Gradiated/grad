@@ -185,10 +185,15 @@ export interface DatasetVersion {
 export interface FoldInput {
   dataset_id: string;
   workspace_id: string;
-  /** The version the fold makes ready (the head when it is claimed). */
+  /**
+   * The version the fold makes ready: the head when it is claimed, or, when
+   * the pending parts pass the fold limits, the last whole version within them.
+   */
   version: number;
   /** The ready version it builds on (0: none, or a reset since). */
   ready_version: number;
+  /** The dataset's head when the input was taken: past `version` while a backlog folds in chunks. */
+  head?: number;
   base: DatasetFold | null;
   delta: DatasetFold | null;
   parts: DatasetPart[];
@@ -265,7 +270,10 @@ export interface DatasetRepository {
    * The input of a fold to the head version, or null when there is nothing
    * to fold (the head is ready) or a part still waits for its conversion.
    */
-  foldInput(datasetId: string): Promise<FoldInput | null>;
+  foldInput(
+    datasetId: string,
+    limits?: { maxRows?: number; maxParts?: number },
+  ): Promise<FoldInput | null>;
   /**
    * Commits a fold: the fold and its files, `version` ready (with its merged
    * count) and the pending versions before it superseded. A base fold keeps

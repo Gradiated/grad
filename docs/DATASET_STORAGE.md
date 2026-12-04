@@ -126,9 +126,9 @@ corruption.
 - `grad_datasets.ready_version` (on the wire as `Dataset.ready_version`) is the latest ready
   version. `record_count` is exact once ready.
 
-At 1B rows the catalog holds about 64 buckets × (1B / 64 / 4M ≈ 4 files) ≈ 260 base file rows
-per base fold, at most 64 delta file rows, and the ingest parts since the last fold. The scale
-report measures this.
+At 1B rows the catalog holds 1,024 buckets of about 1M rows (4 base files of 256k each) per base fold,
+at most 1,024 delta file rows, and the ingest parts since the last fold. The scale report
+measures this.
 
 ## Folds
 
@@ -142,7 +142,12 @@ mode, and writes:
   `min(GRAD_DATASET_MAJOR_FOLD_RATIO × base rows, GRAD_DATASET_MAJOR_FOLD_ROWS)` (defaults 0.1
   and 20M rows). A dataset without a base gets a one-bucket base once its delta passes
   `GRAD_DATASET_BASE_MIN_ROWS` (100k), so later folds rewrite the delta, not the whole dataset.
-  A major fold whose result passes 4M rows splits the dataset into 64 buckets.
+  A major fold whose result passes 4M rows splits the dataset into 64 buckets. Past that the
+  bucket count grows with the data, two bits (4×) at a time, so a bucket keeps at most 1M rows:
+  64 buckets to 64M rows, 256 to 256M, 1,024 to 1B, at most 4,096. A bucket's merge then stays
+  bounded. Measured in a 2 GiB worker with DuckDB at 820 MB: a 2M-row bucket peaked at 1.4 GB,
+  and a 4M-row bucket ran DuckDB out of memory. A fold partitions its inputs into at most 64
+  groups of buckets, and each bucket keeps its own hash range of its group's files.
 - Measured before the base floor (scale smoke, 350k rows): every fold rewrote the whole delta,
   so a 2,905-row late-score push into it took about 13 s and wrote 144 MB.
 - The absolute cap keeps every minor fold bounded: at 1B rows the delta never grows past 20M
@@ -197,6 +202,31 @@ threads, one input open at a time). Each bucket's merge then reads only its own 
 never scans an input once per bucket, and open files don't grow with the part count. Measured,
 the 1→64 split of 10M trace rows (a 4M base plus 114 parts) in a 2 GiB / 2 CPU worker: 75.9 GB
 read and 928 s, against 301.7 GB and 2,281 s before; peak RSS 1.5 GB.
+
+**Bounded at any input size.** Three things kept a fold's memory independent of its input:
+- the partition's bucket files carry no statistics, and each bucket starts a new file every 128
+  row groups. An open writer keeps every row group's metadata until it closes. Without the cap
+  that grew about 20 MB per million rows, and a 94M-row fold passed 2 GiB.
+- each bucket merges on a fresh DuckDB connection. One connection kept across buckets held
+  memory outside its limit that grew bucket after bucket.
+- a backlog folds in chunks (below).
+
+**Chunks.** One fold takes at most `GRAD_DATASET_FOLD_MAX_ROWS` (16M) or the base's size,
+whichever is larger, of pending rows, and at most `GRAD_DATASET_FOLD_MAX_PARTS` (10,000)
+parts. The cut is at whole versions, and always at least one.
+- Each chunk commits its last version as ready, and its completion queues the next chunk at
+  once, the last one too (a backlog skips the split throttle). Data becomes readable as it goes,
+  and a failed attempt retries one chunk, re-downloading only that chunk's inputs.
+- Because a chunk is at least the base, the base at least doubles per major fold. A fixed 16M
+  chunk made every chunk a major fold that rewrote the whole base. On the 100M run's fold 2 (a
+  6M base plus 16 versions of 5.9M), that meant 8 folds and 471M rows written; scaled chunks
+  need 4 folds and 224M (derived from the fold policy).
+- A single version bigger than the limits still folds whole.
+- A base file holds at most 256k rows, so a bucket (at most 1M rows) spans a few files sorted
+  by time, and a time-range read skips files by their min/max timestamps.
+
+**Progress.** A fold logs each step: its inputs downloaded, its partition, and its buckets
+(done/total) at most every 30 s. As chunks commit, `grad_dataset_unfolded_age_seconds` falls.
 
 Measured on this design (trace-shaped rows, `GRAD_DUCKDB_MEMORY_LIMIT=1GB`, 16 threads): a
 minor or major fold of 2M rows (1M ids) peaks at about 2.4 GB RSS, the same as at 1M. Before
@@ -310,6 +340,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_DATASET_PUSH_WAIT_SECONDS` | `30` | How long a push (or a new filter view) waits for its fold before returning the version as pending. |
 | `GRAD_DATASET_READ_WAIT_SECONDS` | `10` | How long a default-version read of a small dataset (no base) waits for a fold already in flight. |
 | `GRAD_DATASET_FOLD_INTERVAL_SECONDS` | `120` | A split dataset (a base of 4M rows or more) folds at most this often. |
+| `GRAD_DATASET_FOLD_MAX_ROWS` / `GRAD_DATASET_FOLD_MAX_PARTS` | `16000000` / `10000` | The most pending rows (or the base's size, if larger) and parts one fold takes (whole versions, at least one). A larger backlog folds in chunks, each making a version readable. |
 | `GRAD_DATASET_BASE_MIN_ROWS` | `100000` | Delta rows past which a dataset without a base gets one (one bucket). |
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
@@ -382,7 +413,6 @@ keeps a JSONL path.
   datasets is future work; the scale report measures the storage amplification.
 - **Fan-out.** A broad dataset job could be split into bucket ranges across workers. Buckets
   are independent, so this needs no format change. v1 runs one job per op.
-- **More than 64 buckets.** Raising `k` later splits each bucket in place (top bits).
 
 ## Why not…
 

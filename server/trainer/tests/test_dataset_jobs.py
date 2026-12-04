@@ -73,7 +73,8 @@ class FoldTest(unittest.TestCase):
         }
         work = self.dir / f"job-{self.n}"
         self.n += 1
-        result = dataset_jobs.run_fold(spec, work, download=self._download, upload=self._upload)
+        self.events: list[dict[str, Any]] = []
+        result = dataset_jobs.run_fold(spec, work, download=self._download, upload=self._upload, progress=self.events.append)
         files = [
             {"bucket": f["bucket"], "url": str(self.uploads[f["upload_id"]]), "rows": f["rows"], "records": f["records"], "bytes": 1}
             for f in result.payload["files"]
@@ -316,6 +317,53 @@ class FoldTest(unittest.TestCase):
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
         self.assertEqual(self._read(), _as_records(segments.merge_rows(rows)))
 
+    def test_folds_stay_exact_when_one_input_spans_several_bucket_files(self) -> None:
+        """A rotated partition puts one input's rows for a bucket in several files, each
+        numbering its rows from 0: the merge's pointer must name the file, not just the input
+        (with (rank, frow) alone, two content rows joined to one id)."""
+        rng = random.Random(33)
+        first = _random_records(rng, 400, 150)  # one input: records, re-sends and score updates
+        later = _random_records(rng, 400, 150)
+        rows = lambda rs: [segments.record_to_row(r, i) for i, r in enumerate(rs)]  # noqa: E731
+        with mock.patch.object(dataset_sql, "_PARTITION_FILE_GROUPS", 1), mock.patch.object(dataset_sql, "_PARTITION_FLUSH_BYTES", 1), \
+                mock.patch.object(dataset_sql, "_PARTITION_BATCH_ROWS", (64, 64)):
+            out = self._fold([self._part(first)], "minor", 0)
+            self.assertEqual(out["records"], len(segments.merge_rows(rows(first))))
+            self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(first))))
+            out = self._fold([self._part(later)], "major", 2)
+            merged = segments.merge_rows(rows(first + later))
+            self.assertEqual(out["records"], len(merged))
+            self.assertEqual(self._read(), _as_records(merged))
+
+    def test_more_buckets_than_partition_groups_merge_exactly(self) -> None:
+        """Past 2^PARTITION_BITS buckets a fold partitions into groups and each bucket keeps its
+        own hash range: a first base, a minor fold, a re-fold and a split, all exact."""
+        rng = random.Random(21)
+        batches = [_random_records(rng, 250, 150) for _ in range(4)]
+        rows = lambda rs: [segments.record_to_row(r, i) for i, r in enumerate(rs)]  # noqa: E731
+        with mock.patch.object(dataset_jobs, "PARTITION_BITS", 1):
+            out = self._fold([self._part(batches[0])], "major", 3)
+            self.assertEqual(sorted(out["rewritten"]), list(range(8)))
+            self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(batches[0]))))
+            self._fold([self._part(batches[1])], "minor", 3)
+            # A minor fold's reads are provisional (a re-sent record reads as the delta has it).
+            every = rows(batches[0] + batches[1])
+            self.assertEqual(self._read(), _as_records(segments.provisional_rows(every[:250], every[250:])))
+            self._fold([self._part(batches[2])], "major", 3)
+            self.assertEqual(self._read(), _as_records(segments.merge_rows(rows(batches[0] + batches[1] + batches[2]))))
+            out = self._fold([self._part(batches[3])], "major", 5)
+            self.assertEqual(sorted(out["rewritten"]), list(range(32)))
+            self.assertEqual(self._read(), _as_records(segments.merge_rows(rows([r for b in batches for r in b]))))
+
+    def test_a_fold_reports_its_progress(self) -> None:
+        rng = random.Random(9)
+        self._fold([self._part(_random_records(rng, 300, 200)), self._part(_random_records(rng, 300, 200))], "major", 2)
+        steps = [e["step"] for e in self.events]
+        self.assertEqual(steps[:2], ["downloaded", "partitioned"])
+        buckets = [e for e in self.events if e["step"] == "bucket"]
+        self.assertEqual([(e["done"], e["total"]) for e in buckets], [(1, 4), (2, 4), (3, 4), (4, 4)])
+        self.assertEqual(self.events[0]["inputs"], 2)
+
     def test_a_major_fold_rewrites_only_touched_buckets(self) -> None:
         records = [{"id": f"r{i}", "prompt": "p", "timestamp": f"2025-01-{1 + i % 28:02d}"} for i in range(400)]
         self._fold([self._part(records)], "major", 2)
@@ -395,6 +443,31 @@ class PartitionTest(unittest.TestCase):
             # A zero-row part alone makes no bucket file.
             (root / "e").mkdir()
             self.assertEqual(dataset_sql.partition_by_bucket(self._inputs(root / "e", [0]), 0, root / "none"), {})
+
+    def test_bucket_files_rotate_keep_order_and_carry_no_statistics(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = self._inputs(root, [300, 300, 300])
+            # Every batch flushes and every 2 row groups start a file: an open writer's
+            # metadata stays bounded however big the input.
+            with mock.patch.object(dataset_sql, "_PARTITION_FILE_GROUPS", 2), mock.patch.object(dataset_sql, "_PARTITION_FLUSH_BYTES", 1), \
+                    mock.patch.object(dataset_sql, "_PARTITION_BATCH_ROWS", (64, 64)):
+                out = dataset_sql.partition_by_bucket(inputs, 1, root / "out", workers=1)
+            total = 0
+            for bucket, paths in out.items():
+                self.assertGreater(len(paths), 1, "a bucket spans several files")
+                for path in paths:
+                    meta = pq.ParquetFile(path).metadata
+                    self.assertLessEqual(meta.num_row_groups, 2)
+                    self.assertIsNone(meta.row_group(0).column(0).statistics)
+                table = pa.concat_tables([pq.read_table(p) for p in paths])
+                total += table.num_rows
+                ranks = table.column("rank").to_pylist()
+                self.assertEqual(ranks, sorted(ranks), "files listed in order keep ingestion order")
+            self.assertEqual(total, 900)
 
     def test_a_stop_is_checked_between_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

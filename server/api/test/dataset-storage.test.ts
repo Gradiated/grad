@@ -4,7 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { encodeSegment, recordToRow } from "../src/segments/format.js";
 import { convertLegacyParts } from "../src/services/dataset-convert.js";
-import { foldPlan, throttled } from "../src/services/dataset-jobs.js";
+import {
+  foldPlan,
+  mayFold,
+  splitBits,
+  throttled,
+} from "../src/services/dataset-jobs.js";
+import { chunkEnd } from "../src/store/postgres/core.js";
 import { ServerUnavailable, createWorkerClient } from "../src/worker/client.js";
 import {
   makeTestApp,
@@ -381,6 +387,45 @@ describe("dataset storage (Parquet segments)", () => {
       409,
       "dataset_version_pending",
     ]);
+  });
+
+  it("folds a backlog in chunks of whole versions, each one readable", async () => {
+    await t.close();
+    vi.stubEnv("GRAD_DATASET_PUSH_WAIT_SECONDS", "0");
+    vi.stubEnv("GRAD_DATASET_FOLD_MAX_ROWS", "4");
+    t = await makeTestApp({ foldWorker: false });
+    // Three versions of three rows wait with no worker: one fold would take 9 rows.
+    let id = "";
+    for (const prefix of ["a", "b", "c"]) {
+      const pushed = await t.json<{ id: string; ready_version: number }>(
+        "/v1/datasets/backlog/records",
+        { body: { records: sftRecords(3, prefix) } },
+      );
+      expect(pushed.body.ready_version).toBe(0);
+      id = pushed.body.id;
+    }
+    const input = await t.deps.store.datasets.foldInput(id, { maxRows: 4 });
+    expect([input?.version, input?.head, input?.parts.length]).toEqual([
+      1, 3, 1,
+    ]);
+    const worker = startFoldWorker({
+      request: t.request,
+      token: TRAINER_KEY,
+      queued: () => t.deps.store.datasetJobs.anyQueued(),
+    });
+    try {
+      await t.services.datasetJobs.waitReady(id, 3, 10_000);
+    } finally {
+      await worker.stop();
+    }
+    // Each chunk made its own version ready (one fold would supersede 1 and 2).
+    for (const v of [1, 2, 3]) {
+      expect(await t.deps.store.datasets.versionStateOf(id, v)).toBe("ready");
+    }
+    const read = await t.json<{ total: number }>(
+      "/v1/datasets/backlog/records",
+    );
+    expect(read.body.total).toBe(9);
   });
 
   it("queues a version committed during a fold before that fold's completion commits", async () => {
@@ -776,12 +821,123 @@ describe("eval worker segment reads", () => {
   });
 });
 
+describe("fold chunks", () => {
+  const p = (version: number, rows: number) => ({ version, part: { rows } });
+
+  it("grows a dataset's buckets with it, keeping each at or under 1M rows", () => {
+    expect(splitBits(4_000_000)).toBe(0);
+    expect(splitBits(4_000_001)).toBe(6);
+    expect(splitBits(64_000_000)).toBe(6);
+    expect(splitBits(64_000_001)).toBe(8);
+    expect(splitBits(100_000_000)).toBe(8);
+    expect(splitBits(1_000_000_000)).toBe(10);
+    expect(splitBits(1e13)).toBe(12);
+  });
+
+  it("cuts a backlog at the last whole version within the limits", () => {
+    const parts = [p(1, 3), p(1, 3), p(2, 3), p(3, 3), p(3, 3)];
+    expect(chunkEnd(parts, 3)).toBe(3);
+    expect(chunkEnd(parts, 3, { maxRows: 9 })).toBe(2);
+    expect(chunkEnd(parts, 3, { maxRows: 100, maxParts: 4 })).toBe(2);
+    // One version past the limits still folds: never less than one version.
+    expect(chunkEnd(parts, 3, { maxRows: 1 })).toBe(1);
+    // Empty versions after the last part fold with it.
+    expect(chunkEnd(parts, 5)).toBe(5);
+    expect(chunkEnd([], 4, { maxRows: 1 })).toBe(4);
+  });
+
+  it("folds a 100M backlog in a few base-doubling chunks, not one base rewrite per chunk", () => {
+    // The 100M scale run's fold 2: a 6M base (64 buckets) and 16 pending versions of ~5.9M.
+    const settings = {
+      majorRatio: 0.1,
+      majorRows: 20_000_000,
+      baseMinRows: 100_000,
+      intervalSeconds: 120,
+      maxRows: 16_000_000,
+      maxParts: 10_000,
+    };
+    const simulate = (scaled: boolean) => {
+      let base = 6_000_000;
+      let delta = 0;
+      let version = 1;
+      const versions = Array.from({ length: 16 }, () => 5_875_000);
+      const parts = versions.map((rows, i) => ({
+        version: i + 2,
+        part: { rows },
+      }));
+      let folds = 0;
+      let written = 0;
+      while (version < 17) {
+        const pending = parts.filter((p) => p.version > version);
+        const limit = scaled
+          ? Math.max(settings.maxRows, base)
+          : settings.maxRows;
+        const end = chunkEnd(pending, 17, { maxRows: limit });
+        const chunk = pending.filter((p) => p.version <= end);
+        const plan = foldPlan(
+          {
+            base: { rows: base, bucket_bits: 6 } as never,
+            delta: delta ? ({ rows: delta } as never) : null,
+            parts: chunk.map((p) => p.part) as never,
+          },
+          settings,
+        );
+        const rows = chunk.reduce((n, p) => n + p.part.rows, 0);
+        if (plan.mode === "major") {
+          base += delta + rows;
+          delta = 0;
+          written += base;
+        } else {
+          delta += rows;
+          written += delta;
+        }
+        folds += 1;
+        version = end;
+      }
+      return { folds, written };
+    };
+    const fixed = simulate(false);
+    const scaled = simulate(true);
+    expect(fixed).toEqual({ folds: 8, written: 471_000_000 });
+    expect(scaled.folds).toBeLessThanOrEqual(5);
+    expect(scaled.written).toBeLessThan(fixed.written / 1.8);
+  });
+
+  it("lets a chunked backlog's next chunk past the split throttle", () => {
+    const base = {
+      id: "b",
+      kind: "base" as const,
+      version: 1,
+      bucket_bits: 6,
+      rows: 50_000_000,
+      records: 50_000_000,
+      bytes: 1,
+      created_at: "2026-12-03T00:00:00.000Z",
+      files: [],
+    };
+    const now = new Date("2026-12-03T00:00:10.000Z");
+    const settings = { intervalSeconds: 120 };
+    expect(
+      throttled({ base, delta: null, version: 5, head: 5 }, settings, now),
+    ).toBe(true);
+    expect(
+      throttled({ base, delta: null, version: 5, head: 9 }, settings, now),
+    ).toBe(false);
+    // The last chunk (version = head) is queued by its previous chunk: not throttled either.
+    const last = { base, delta: null, version: 9, head: 9 };
+    expect(mayFold(last, settings, now)).toBe(false);
+    expect(mayFold(last, settings, now, true)).toBe(true);
+  });
+});
+
 describe("fold policy", () => {
   const settings = {
     majorRatio: 0.1,
     majorRows: 20_000_000,
     baseMinRows: 100_000,
     intervalSeconds: 120,
+    maxRows: 16_000_000,
+    maxParts: 1_000,
   };
   const at = "2026-12-03T00:00:00.000Z";
   const fold = (kind: "base" | "delta", rows: number, bits = 0) => ({
@@ -842,9 +998,10 @@ describe("fold policy", () => {
       mode: "minor",
       bucketBits: 6,
     });
+    // A major fold grows the buckets with the data: 521M rows in 1,024 buckets of ~0.5M.
     expect(plan(fold("base", 500_000_000, 6), 19_000_000, 2_000_000)).toEqual({
       mode: "major",
-      bucketBits: 6,
+      bucketBits: 10,
     });
   });
 
@@ -944,6 +1101,8 @@ describe("fold throttle", () => {
     majorRows: 20_000_000,
     baseMinRows: 100_000,
     intervalSeconds: 120,
+    maxRows: 16_000_000,
+    maxParts: 1_000,
   };
 
   it("defers a commit's fold of a dataset with a base that folded within the interval", () => {

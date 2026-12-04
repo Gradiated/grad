@@ -305,15 +305,20 @@ export const planFromWire = (
     rows: f.rows,
   });
 
-  return {
-    key,
-    bits: wire.bucket_bits,
-    base: Array.from({ length: buckets }, (_, b) =>
-      wire.base.filter((f) => f.bucket === b).map(ref),
-    ),
-    delta: Array.from({ length: buckets }, (_, b) => {
-      const d = wire.deltas.find((f) => f.bucket === b);
-      return d ? ref(d) : null;
-    }),
-  };
+  // One pass over the files, not one per bucket (1,024 buckets x thousands of files).
+  const base: Array<Array<ReturnType<typeof ref>>> = Array.from(
+    { length: buckets },
+    () => [],
+  );
+  for (const f of wire.base) base[f.bucket]?.push(ref(f));
+  const delta: Array<ReturnType<typeof ref> | null> = Array.from(
+    { length: buckets },
+    () => null,
+  );
+  for (const f of wire.deltas) {
+    if (f.bucket < buckets && delta[f.bucket] === null)
+      delta[f.bucket] = ref(f);
+  }
+
+  return { key, bits: wire.bucket_bits, base, delta };
 };
