@@ -934,9 +934,13 @@ class Run(APIObject):
         self._update_from(self._need_client().runs.resume(self.id, max_cost_usd=max_cost_usd))
         return self
 
-    def examples(self, *, filter: str | None = None, q: str | None = None, question: str | None = None, cls: str | None = None) -> list[RunExample]:
+    def examples(
+        self, *, filter: str | None = None, q: str | None = None, question: str | None = None, cls: str | None = None, pick: str | None = None
+    ) -> list[RunExample]:
         """Held-out examples with predictions (router and decision runs; see ``client.runs.examples``)."""
-        examples: list[RunExample] = self._need_client().runs.examples(self.id, filter=filter, q=q, question=question, cls=cls)
+        examples: list[RunExample] = self._need_client().runs.examples(
+            self.id, filter=filter, q=q, question=question, cls=cls, pick=pick
+        )
         return examples
 
     def checkpoints(self) -> list[Checkpoint]:

@@ -113,6 +113,10 @@ export const RunExamplesQuerySchema = z.object({
     description:
       "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts.",
   }),
+  pick: z.string().min(1).max(200).optional().openapi({
+    description:
+      "Router runs: only examples the router sent to this model. Combines with `filter`.",
+  }),
   question: z.string().min(1).max(200).optional().openapi({
     description: "Decision runs: only examples answering this question.",
   }),

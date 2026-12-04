@@ -223,6 +223,8 @@ pub struct ExamplesFilter {
     pub search: Option<String>,
     pub question: Option<String>,
     pub class: Option<String>,
+    /// A router run's examples sent to this model.
+    pub pick: Option<String>,
 }
 
 impl ExamplesFilter {
@@ -234,6 +236,7 @@ impl ExamplesFilter {
                 ("q", &self.search),
                 ("question", &self.question),
                 ("class", &self.class),
+                ("pick", &self.pick),
             ],
         )
     }

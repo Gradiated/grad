@@ -756,10 +756,11 @@ class RunTests(unittest.TestCase):
             json_reply({"run_id": RUN_ID, "available": True, "total": 2, "data": [{**example, "id": "e1"}], "next_cursor": None}),
         ]
         client, sender, _ = make_client({f"GET /v1/runs/{RUN_ID}/examples": pages})
-        examples = grad.Run.from_api(RUN_Q, client).examples(filter="disagree", q="hi")
+        examples = grad.Run.from_api(RUN_Q, client).examples(filter="disagree", q="hi", pick="a")
         self.assertEqual([e.id for e in examples], ["e0", "e1"])
         self.assertEqual(examples[0].router.pick, "a")
         self.assertEqual(sender.sent[0].query["filter"], ["disagree"])
+        self.assertEqual(sender.sent[0].query["pick"], ["a"])
         self.assertEqual(sender.sent[0].query["limit"], ["500"])
         self.assertEqual(sender.sent[1].query["cursor"], ["c2"])
 
