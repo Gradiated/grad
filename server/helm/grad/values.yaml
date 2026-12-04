@@ -231,6 +231,17 @@ cloud:
   consoleUrl: ""
   # An AWS KMS key: integration credentials use envelope encryption under it.
   secretsKmsKeyId: ""
+  # Client authentication at the product's OAuth token endpoint (client
+  # credentials and token exchange; docs/CLOUD_MODE.md). The API pods mount a
+  # Kubernetes projected service-account token with this audience (1 hour, the
+  # kubelet rotates it) at /var/run/secrets/gradiated/token-endpoint/token and
+  # send it as the client assertion. Empty: off, nothing mounted. Set
+  # tokenEndpointAudience, tokenUrl and clientId together.
+  tokenEndpointAudience: ""
+  # The token endpoint (GRAD_CLOUD_TOKEN_URL) and grad's OAuth client ID there
+  # (GRAD_CLOUD_CLIENT_ID).
+  tokenUrl: ""
+  clientId: ""
 
 models:
   # Weights mirror for air-gapped installs: a directory or s3://bucket/prefix

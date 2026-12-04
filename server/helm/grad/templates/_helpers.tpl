@@ -148,6 +148,11 @@ capabilities:
 {{- if and (or .Values.metrics.serviceMonitor.enabled .Values.metrics.prometheusRule.enabled) (not .Values.metrics.enabled) -}}
 {{- fail "metrics.serviceMonitor and metrics.prometheusRule need metrics.enabled." -}}
 {{- end -}}
+{{- with .Values.cloud -}}
+{{- if and (or .tokenEndpointAudience .tokenUrl .clientId) (not (and .tokenEndpointAudience .tokenUrl .clientId)) -}}
+{{- fail "cloud: set tokenEndpointAudience, tokenUrl and clientId together (grad-server's client authentication at the product's token endpoint)." -}}
+{{- end -}}
+{{- end -}}
 {{- $modes := splitList "," (include "grad.workerAuthModes" .) -}}
 {{- if and (has "lease" $modes) (eq (int .Values.api.internalPort) 0) -}}
 {{- fail "workers.auth with lease needs api.internalPort: orchestrators mint lease tokens on the internal listener (Gradiated Cloud uses 8788)." -}}

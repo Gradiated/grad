@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Helm: grad-server can authenticate to Gradiated Cloud's OAuth token endpoint with a projected service-account token.** Set `cloud.tokenEndpointAudience`, `cloud.tokenUrl` and `cloud.clientId` together, and the API pods mount a 1-hour Kubernetes service-account token with that audience at `/var/run/secrets/gradiated/token-endpoint/token`, with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`, `GRAD_CLOUD_TOKEN_URL` and `GRAD_CLOUD_CLIENT_ID` set. Off by default; self-hosted installs are unchanged.
+
 ## [0.2.0-alpha.22] - 2026-12-04
 
 Router calls get a 3 s default deadline and stay on warm connections: one slow call no longer makes every later call fall back, in all four SDKs. Zero new database migrations.
