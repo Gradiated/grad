@@ -14,13 +14,9 @@ The package has no runtime dependencies and needs Node 20 or later.
   "@gradiated/auth": "github:Gradiated/grad#<full commit sha>&path:auth/typescript"
   ```
 
-  pnpm builds a git-hosted package through its `prepare` script (`tsc`). It installs the package's devDependencies for that, then installs `dist/`. With pnpm 10, allow the build once in the consuming workspace:
+  `dist/` is committed and checked against a fresh build in CI, so the dependency needs no build step, no `onlyBuiltDependencies` entry, and no devDependencies at install. `pnpm install --frozen-lockfile` works the same in CI and Docker builds. Move the pin by changing the sha; the lockfile records the commit, so builds are reproducible.
 
-  ```json
-  "pnpm": { "onlyBuiltDependencies": ["@gradiated/auth"] }
-  ```
-
-  After that, `pnpm install --frozen-lockfile` works the same in CI and in Docker builds. Move the pin by changing the sha. The lockfile records the commit, so the build is reproducible.
+  After changing `src/`, run `pnpm -C auth/typescript build` and commit `dist/` with it.
 
 The SDKs carry the client half (login, refresh, the config lock, the token endpoint) themselves. `@gradiated/grad` contains a checked copy of `client.ts`, `login.ts` and `lock.ts`, so SDK users never install this package.
 

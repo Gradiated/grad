@@ -268,7 +268,7 @@ jobs:
           pnpm -C auth/typescript install --frozen-lockfile
           pnpm -C auth/typescript vectors:check
           pnpm -C auth/typescript check
-          pnpm -C auth/typescript build
+          pnpm -C auth/typescript dist:check
 
       - name: Type-check, unit test with coverage (>= 90% lines), and build the TypeScript SDK
         run: |

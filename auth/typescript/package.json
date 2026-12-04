@@ -1,7 +1,7 @@
 {
   "name": "@gradiated/auth",
   "version": "0.0.0",
-  "description": "Gradiated access tokens, internal to Gradiated's services (not published): bearer parsing, ES256 verification against a JWKS, redaction, and the OAuth clients grad-server uses. Consumed in this repository by path and elsewhere by a git dependency pinned to a commit (README.md).",
+  "description": "Gradiated access tokens, internal to Gradiated's services (not published): bearer parsing, ES256 verification against a JWKS, redaction, and the OAuth clients grad-server uses. Consumed in this repository by path and elsewhere by a git dependency pinned to a commit; dist/ is committed, so neither builds it (README.md).",
   "license": "MIT",
   "homepage": "https://github.com/Gradiated/grad/tree/main/auth/typescript",
   "repository": {
@@ -34,7 +34,7 @@
     "test": "vitest run",
     "vectors:check": "node scripts/sync-vectors.mjs --check",
     "vectors:sync": "node scripts/sync-vectors.mjs",
-    "prepare": "tsc -p tsconfig.build.json"
+    "dist:check": "node scripts/check-dist.mjs"
   },
   "devDependencies": {
     "@types/node": "22.15.3",
