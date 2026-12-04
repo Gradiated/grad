@@ -52,14 +52,13 @@ type Client struct {
 	// Trainers start LoRAs you drive op by op (custom training loops).
 	Trainers *TrainersService
 
-	baseURL     string
-	apiKey      string
-	oauthActive bool
-	httpClient  *http.Client
-	configErr   error
-	sleep       func(ctx context.Context, d time.Duration) error
-	rand        func() float64
-	now         func() time.Time
+	baseURL    string
+	apiKey     string
+	httpClient *http.Client
+	configErr  error
+	sleep      func(ctx context.Context, d time.Duration) error
+	rand       func() float64
+	now        func() time.Time
 
 	// identity caches the credential's Cloud workspace and organization (deployed models).
 	identityMu sync.Mutex
@@ -163,10 +162,16 @@ type configFile struct {
 	Profiles map[string]configProfile `json:"profiles"`
 }
 
-// MissingKeyMessage is the error every SDK and the CLI give when no API key is configured
-// for a remote server.
+// configProfile is the part of a config profile the SDK reads: an API key and its server.
+// OAuth tokens that `grad login` saves are for the CLI only; the SDK ignores them.
+type configProfile struct {
+	BaseURL string `json:"base_url"`
+	APIKey  string `json:"api_key"`
+}
+
+// MissingKeyMessage is the error the SDK gives when no API key is configured for a remote server.
 func MissingKeyMessage(baseURL string) string {
-	return "No API key for " + baseURL + ": run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+	return "No API key for " + baseURL + ": use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
 }
 
 func normalizeBaseURL(raw string) string {
@@ -192,7 +197,7 @@ func isLoopback(baseURL string) bool {
 }
 
 // DefaultConfigPath is $XDG_CONFIG_HOME/gradiated/config.json (default ~/.config/gradiated/config.json),
-// the file `grad login` writes.
+// the config file the grad CLI writes.
 func DefaultConfigPath(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -243,8 +248,9 @@ func readProfile(path, profile string, explicit bool) (configProfile, error) {
 
 // NewClient builds a client. Every SDK and the CLI share one precedence for each setting:
 // the option, then the selected profile (WithProfile or GRADIATED_PROFILE), then
-// GRADIATED_API_KEY / GRADIATED_BASE_URL, then the default profile of the config file written
-// by `grad login`, then https://api.gradiated.com. A key saved in a profile is only sent to that
+// GRADIATED_API_KEY / GRADIATED_BASE_URL, then the default profile of the config file, then
+// https://api.gradiated.com. The credential is always an API key: a profile's api_key counts,
+// and OAuth tokens saved by `grad login` do not. A key saved in a profile is only sent to that
 // profile's base URL, and a trailing /v1 on the base URL is dropped. Configuration errors (bad
 // URL, unreadable config file, no API key for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
@@ -303,9 +309,6 @@ func NewClient(opts ...Option) *Client {
 	}
 	fileBase := strings.TrimSpace(fileProf.BaseURL)
 	fileKey := strings.TrimSpace(fileProf.APIKey)
-	fileAccessToken := strings.TrimSpace(fileProf.AccessToken)
-	fileRefreshToken := strings.TrimSpace(fileProf.RefreshToken)
-	hasFileOAuth := fileAccessToken != "" || fileRefreshToken != ""
 
 	// Shared precedence: option > selected profile > GRADIATED_* / GRAD_API_KEY > default profile > Cloud.
 	var baseURL string
@@ -322,7 +325,7 @@ func NewClient(opts ...Option) *Client {
 		baseURL = DefaultBaseURL
 	}
 	baseURL = normalizeBaseURL(baseURL)
-	// A saved key or OAuth session belongs to its profile's server: never send it anywhere else.
+	// A saved key belongs to its profile's server: never send it anywhere else.
 	owner := DefaultBaseURL
 	if fileBase != "" {
 		owner = normalizeBaseURL(fileBase)
@@ -333,7 +336,6 @@ func NewClient(opts ...Option) *Client {
 		usableFileKey = fileKey
 	}
 	var apiKey string
-	var oauthMgr *oauthTokenManager
 	switch {
 	case s.apiKey != nil:
 		apiKey = *s.apiKey
@@ -343,22 +345,17 @@ func NewClient(opts ...Option) *Client {
 		apiKey = envKey
 	case usableFileKey != "":
 		apiKey = usableFileKey
-	case hasFileOAuth && sameOwner && fileKey == "":
-		apiKey = fileAccessToken
-		oauthMgr = newOAuthTokenManager(fileProf, profile, path, s.httpClient, c.now)
 	}
-	canRefreshOAuth := oauthMgr != nil && oauthMgr.canRefresh()
 	var missingKey error
-	if s.apiKey == nil && apiKey == "" && !canRefreshOAuth && !isLoopback(baseURL) {
+	if s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
-		if (fileKey != "" || hasFileOAuth) && !sameOwner {
+		if fileKey != "" && !sameOwner {
 			msg += fmt.Sprintf(" (the key saved in profile '%s' belongs to %s, so it was not sent)", profile, owner)
 		}
 		missingKey = &GradError{Code: "missing_api_key", Message: msg}
 	}
 	c.baseURL = strings.TrimRight(baseURL, "/")
 	c.apiKey = apiKey
-	c.oauthActive = oauthMgr != nil
 	c.httpClient = s.httpClient
 	if c.httpClient == nil {
 		c.httpClient = defaultHTTPClient(baseURL)
@@ -374,12 +371,6 @@ func NewClient(opts ...Option) *Client {
 			UserAgent:  s.userAgent,
 			Sleep:      s.sleep,
 			Rand:       s.rand,
-		}
-		if oauthMgr != nil {
-			tcfg.TokenProvider = oauthMgr.Token
-			if oauthMgr.canRefresh() {
-				tcfg.OnUnauthorized = oauthMgr.RefreshOn401
-			}
 		}
 		t, err := generated.NewTransport(tcfg)
 		if err != nil {
@@ -413,12 +404,12 @@ func NewClient(opts ...Option) *Client {
 func (c *Client) BaseURL() string { return c.baseURL }
 
 // APIKeyConfigured reports whether requests carry a bearer token.
-func (c *Client) APIKeyConfigured() bool { return c.apiKey != "" || c.oauthActive }
+func (c *Client) APIKeyConfigured() bool { return c.apiKey != "" }
 
 // String returns a redacted representation so fmt printing never leaks the API key.
 func (c *Client) String() string {
 	key := "none"
-	if c.apiKey != "" || c.oauthActive {
+	if c.apiKey != "" {
 		key = "[REDACTED]"
 	}
 	return fmt.Sprintf("grad.Client{baseURL:%q, apiKey:%s}", c.baseURL, key)

@@ -451,7 +451,7 @@ func TestConfigResolution(t *testing.T) {
 		err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) {
 		t.Fatalf("missing key: %v", err)
 	}
-	if grad.MissingKeyMessage("https://x") != "No API key for https://x: run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack." {
+	if grad.MissingKeyMessage("https://x") != "No API key for https://x: use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack." {
 		t.Fatal("shared message drifted")
 	}
 	if _, err := grad.NewClient(env(nil), grad.WithBaseURL("https://other.example"), grad.WithAPIKey("")).Models.List(ctx); err != nil && errors.As(err, &gerr) && gerr.Code == "missing_api_key" {
@@ -463,7 +463,7 @@ func TestConfigResolution(t *testing.T) {
 
 	unauth := newFake(t, map[string]route{"GET /v1/base-models": problem(401, "unauthorized")})
 	_, err := grad.NewClient(grad.WithBaseURL(unauth.srv.URL), env(map[string]string{"HOME": t.TempDir()})).Models.List(ctx)
-	if err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") || !strings.Contains(err.Error(), "grad login") {
+	if err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") || !strings.Contains(err.Error(), "grad.WithAPIKey") || strings.Contains(err.Error(), "grad login") {
 		t.Fatalf("401 without key should explain how to configure one: %v", err)
 	}
 }
@@ -491,6 +491,132 @@ func TestUserAgentAndCancellation(t *testing.T) {
 	c3, _ := f.client(grad.WithHTTPClient(hc))
 	if _, err := c3.Models.List(context.Background()); err != nil || c3.API == nil {
 		t.Fatalf("custom http client: %v", err)
+	}
+}
+
+// The SDK takes API keys only: OAuth tokens that `grad login` saves in a profile are never
+// read, refreshed or sent, so a profile holding only them counts as having no key.
+func TestOAuthOnlyProfileHasNoKey(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t, map[string]route{
+		"GET /v1/base-models": jsonBody(200, wire(t, "models.json")),
+		"POST /oauth/token":   jsonValue(200, map[string]any{"access_token": "at_refreshed_secret", "expires_in": 3600}),
+	})
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	oauthOnly := map[string]any{
+		"base_url":        f.srv.URL,
+		"access_token":    "at_saved_secret",
+		"refresh_token":   "rt_saved_secret",
+		"expires_at":      "2000-01-01T00:00:00Z",
+		"token_endpoint":  f.srv.URL + "/oauth/token",
+		"oauth_client_id": "grad-cli",
+		"oauth_resource":  f.srv.URL,
+		"oauth_scope":     "training offline_access",
+	}
+	raw, err := json.Marshal(map[string]any{"version": 1, "profiles": map[string]any{"default": oauthOnly, "cloud": oauthOnly}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(vals map[string]string) grad.Option {
+		return grad.WithEnv(func(k string) string { return vals[k] })
+	}
+
+	// The fake server is on loopback, so a client without a key still sends requests: prove that
+	// no OAuth token is ever attached and no refresh is attempted.
+	for _, c := range []*grad.Client{
+		grad.NewClient(grad.WithConfigFile(cfgPath), env(nil)),
+		grad.NewClient(grad.WithConfigFile(cfgPath), grad.WithProfile("cloud"), env(nil)),
+		grad.NewClient(grad.WithConfigFile(cfgPath), env(map[string]string{"GRADIATED_PROFILE": "cloud"})),
+	} {
+		if c.APIKeyConfigured() || c.BaseURL() != f.srv.URL {
+			t.Fatalf("OAuth-only profile: APIKeyConfigured=%v base=%s", c.APIKeyConfigured(), c.BaseURL())
+		}
+		if got := fmt.Sprintf("%v %#v", c, c); strings.Contains(got, "secret") || !strings.Contains(got, "apiKey:none") {
+			t.Fatalf("formatted client: %s", got)
+		}
+		if _, err := c.Models.List(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.last("GET", "/v1/base-models").Header.Get("Authorization"); got != "" {
+			t.Fatalf("OAuth-only profile sent Authorization %q", got)
+		}
+	}
+	if n := f.count("POST", "/oauth/token"); n != 0 {
+		t.Fatalf("the SDK refreshed an OAuth token %d times", n)
+	}
+	after, err := os.ReadFile(cfgPath)
+	if err != nil || string(after) != string(raw) {
+		t.Fatalf("the config file was rewritten: %s %v", after, err)
+	}
+	if _, err := os.Stat(cfgPath + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("the SDK created a config lock file: %v", err)
+	}
+
+	// On a remote server the OAuth-only profile yields the missing-key error before anything is sent.
+	remote := grad.NewClient(grad.WithConfigFile(cfgPath), grad.WithBaseURL("https://remote.example"), env(nil))
+	var gerr *grad.GradError
+	if _, err := remote.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "missing_api_key" ||
+		err.Error() != grad.MissingKeyMessage("https://remote.example") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("OAuth-only profile on a remote server: %v", err)
+	}
+	cloudDir := t.TempDir()
+	cloudCfg := filepath.Join(cloudDir, "gradiated", "config.json")
+	if err := os.MkdirAll(filepath.Dir(cloudCfg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cloudOnly := map[string]any{"access_token": "at_cloud_secret", "refresh_token": "rt_cloud_secret", "expires_at": "2099-01-01T00:00:00Z"}
+	raw, _ = json.Marshal(map[string]any{"profiles": map[string]any{"default": cloudOnly}})
+	if err := os.WriteFile(cloudCfg, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*grad.Client{
+		grad.NewClient(grad.WithConfigFile(cloudCfg), env(nil)),
+		grad.NewClient(env(map[string]string{"XDG_CONFIG_HOME": cloudDir})),
+	} {
+		if _, err := c.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "missing_api_key" ||
+			err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) || strings.Contains(err.Error(), "grad login") {
+			t.Fatalf("OAuth-only Cloud profile: %v", err)
+		}
+	}
+
+	// An API key from WithAPIKey, GRADIATED_API_KEY or GRAD_API_KEY still works next to the OAuth profile.
+	for want, c := range map[string]*grad.Client{
+		"grad_option_key": grad.NewClient(grad.WithConfigFile(cfgPath), grad.WithAPIKey("grad_option_key"), env(map[string]string{"GRADIATED_API_KEY": "grad_env_key"})),
+		"grad_env_key":    grad.NewClient(grad.WithConfigFile(cfgPath), env(map[string]string{"GRADIATED_API_KEY": "grad_env_key", "GRAD_API_KEY": "grad_alt_key"})),
+		"grad_alt_key":    grad.NewClient(grad.WithConfigFile(cfgPath), env(map[string]string{"GRAD_API_KEY": "grad_alt_key"})),
+		"grad_cloud_env":  grad.NewClient(grad.WithConfigFile(cfgPath), grad.WithProfile("cloud"), env(map[string]string{"GRADIATED_API_KEY": "grad_cloud_env"})),
+	} {
+		if !c.APIKeyConfigured() {
+			t.Fatalf("%s: no key configured", want)
+		}
+		if _, err := c.Models.List(ctx); err != nil {
+			t.Fatalf("%s: %v", want, err)
+		}
+		if got := f.last("GET", "/v1/base-models").Header.Get("Authorization"); got != "Bearer "+want {
+			t.Fatalf("got Authorization %q, want Bearer %s", got, want)
+		}
+	}
+	// GRADIATED_API_KEY with a remote server works where the OAuth-only profile would not.
+	if c := grad.NewClient(grad.WithConfigFile(cloudCfg), env(map[string]string{"GRADIATED_API_KEY": "grad_env_key"})); !c.APIKeyConfigured() || c.BaseURL() != grad.DefaultBaseURL {
+		t.Fatalf("GRADIATED_API_KEY for Cloud: %v %s", c.APIKeyConfigured(), c.BaseURL())
+	}
+	if n := f.count("POST", "/oauth/token"); n != 0 {
+		t.Fatalf("the SDK refreshed an OAuth token %d times", n)
+	}
+
+	// A saved API key is never sent to another server: the missing-key error says whose it is.
+	keyCfg := filepath.Join(t.TempDir(), "config.json")
+	raw, _ = json.Marshal(map[string]any{"profiles": map[string]any{"default": map[string]any{"base_url": f.srv.URL, "api_key": "grad_saved_secret"}}})
+	if err := os.WriteFile(keyCfg, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := grad.NewClient(grad.WithConfigFile(keyCfg), grad.WithBaseURL("https://other.example"), env(nil))
+	if _, err := other.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "missing_api_key" ||
+		!strings.Contains(err.Error(), "belongs to "+f.srv.URL) || strings.Contains(err.Error(), "grad_saved_secret") {
+		t.Fatalf("saved key for another server: %v", err)
 	}
 }
 

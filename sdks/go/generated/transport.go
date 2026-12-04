@@ -268,7 +268,7 @@ func NewAPIError(status int, header http.Header, body []byte, method, rawURL str
 	}
 	hint := ""
 	if status == http.StatusUnauthorized && !apiKeyConfigured {
-		hint = " No API key is configured: set GRADIATED_API_KEY, use grad.WithAPIKey, or run `grad login`."
+		hint = " No API key is configured: set GRADIATED_API_KEY or use grad.WithAPIKey."
 	}
 	msg := fmt.Sprintf("%s %s returned %d %s", method, rawURL, status, code)
 	if detail != "" {
@@ -334,10 +334,6 @@ type Config struct {
 	BaseURL string
 	// APIKey is sent as a bearer token when non-empty.
 	APIKey string
-	// TokenProvider optionally resolves the bearer token before each authenticated request (for example OAuth auto-refresh).
-	TokenProvider func(ctx context.Context) (string, error)
-	// OnUnauthorized is optionally called once on HTTP 401 to obtain a refreshed bearer token and retry the request.
-	OnUnauthorized func(ctx context.Context, failedToken string) (string, error)
 	// HTTPClient is cloned; its CheckRedirect is replaced so redirects are handled by the transport.
 	HTTPClient *http.Client
 	// Timeout bounds each attempt until the response headers (and, for JSON, the body). Default 60 s.
@@ -357,18 +353,16 @@ type Config struct {
 // Transport sends requests with retries, backoff, Retry-After, timeouts and same-origin-only redirects.
 // Operations that accept an Idempotency-Key send one (reused by every retry) and retry like GETs.
 type Transport struct {
-	baseURL        string
-	origin         string
-	apiKey         string
-	tokenProvider  func(ctx context.Context) (string, error)
-	onUnauthorized func(ctx context.Context, failedToken string) (string, error)
-	httpClient     *http.Client
-	timeout        time.Duration
-	maxRetries     int
-	userAgent      string
-	header         http.Header
-	sleep          func(ctx context.Context, d time.Duration) error
-	rand           func() float64
+	baseURL    string
+	origin     string
+	apiKey     string
+	httpClient *http.Client
+	timeout    time.Duration
+	maxRetries int
+	userAgent  string
+	header     http.Header
+	sleep      func(ctx context.Context, d time.Duration) error
+	rand       func() float64
 }
 
 // NewTransport validates the base URL and builds a transport.
@@ -385,18 +379,16 @@ func NewTransport(cfg Config) (*Transport, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Timeout = 0
 	t := &Transport{
-		baseURL:        strings.TrimRight(cfg.BaseURL, "/"),
-		origin:         parsed.Scheme + "://" + parsed.Host,
-		apiKey:         cfg.APIKey,
-		tokenProvider:  cfg.TokenProvider,
-		onUnauthorized: cfg.OnUnauthorized,
-		httpClient:     &client,
-		timeout:        cfg.Timeout,
-		maxRetries:     DefaultMaxRetries,
-		userAgent:      cfg.UserAgent,
-		header:         cfg.Header.Clone(),
-		sleep:          cfg.Sleep,
-		rand:           cfg.Rand,
+		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
+		origin:     parsed.Scheme + "://" + parsed.Host,
+		apiKey:     cfg.APIKey,
+		httpClient: &client,
+		timeout:    cfg.Timeout,
+		maxRetries: DefaultMaxRetries,
+		userAgent:  cfg.UserAgent,
+		header:     cfg.Header.Clone(),
+		sleep:      cfg.Sleep,
+		rand:       cfg.Rand,
 	}
 	if t.timeout <= 0 {
 		t.timeout = DefaultTimeout
@@ -426,7 +418,7 @@ func NewTransport(cfg Config) (*Transport, error) {
 func (t *Transport) BaseURL() string { return t.baseURL }
 
 // APIKeyConfigured reports whether requests carry a bearer token.
-func (t *Transport) APIKeyConfigured() bool { return t.apiKey != "" || t.tokenProvider != nil }
+func (t *Transport) APIKeyConfigured() bool { return t.apiKey != "" }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
@@ -621,15 +613,6 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	keyed := idemKey != "" || o.header.Get("Idempotency-Key") != ""
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
-	currentToken := t.apiKey
-	if authed && t.tokenProvider != nil {
-		tok, err := t.tokenProvider(ctx)
-		if err != nil {
-			return nil, err
-		}
-		currentToken = tok
-	}
-	refreshed401 := false
 
 	for try := 0; ; try++ {
 		if err := ctx.Err(); err != nil {
@@ -671,8 +654,8 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			accept = "application/json"
 		}
 		req.Header.Set("Accept", accept)
-		if currentToken != "" && authed {
-			req.Header.Set("Authorization", "Bearer "+currentToken)
+		if t.apiKey != "" && authed {
+			req.Header.Set("Authorization", "Bearer "+t.apiKey)
 		}
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -736,19 +719,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			resp.Body.Close()
 			timer.Stop()
 			cancel(nil)
-			if resp.StatusCode == http.StatusUnauthorized && authed && !refreshed401 && t.onUnauthorized != nil {
-				refreshed401 = true
-				nextToken, rerr := t.onUnauthorized(ctx, currentToken)
-				if rerr != nil {
-					return nil, rerr
-				}
-				if nextToken != "" {
-					currentToken = nextToken
-					try--
-					continue
-				}
-			}
-			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, currentToken != "" || t.apiKey != "")
+			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, t.apiKey != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
 			// 409 + Retry-After on a keyed request: the first attempt is still running server-side.
 			inProgress := resp.StatusCode == http.StatusConflict && keyed && hinted

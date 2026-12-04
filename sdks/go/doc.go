@@ -1,8 +1,11 @@
 // Package grad is the Go SDK for the Gradiated training and serving platform.
 //
-// Create a client; it reads GRADIATED_API_KEY and GRADIATED_BASE_URL, then the
-// profile `grad login` wrote to $XDG_CONFIG_HOME/gradiated/config.json, and
-// defaults to https://api.gradiated.com:
+// Create a client; it authenticates with an API key only: grad.WithAPIKey, a
+// profile selected by WithProfile or GRADIATED_PROFILE, GRADIATED_API_KEY (and
+// GRADIATED_BASE_URL), then the default profile's api_key in
+// $XDG_CONFIG_HOME/gradiated/config.json, and defaults to
+// https://api.gradiated.com. OAuth tokens that `grad login` saves for the CLI
+// are never used:
 //
 //	ctx := context.Background()
 //	client := grad.NewClient()
