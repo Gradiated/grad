@@ -329,11 +329,22 @@ jobs:
       - name: Install the reference worker's one dependency
         run: scripts/install-jsonschema.sh
 
-      - name: Lint Rust workspace (grad-sdk + grad CLI)
+      - name: Lint Rust workspace (gradiated-auth + grad-sdk + grad CLI)
         run: |
           rustup component add rustfmt clippy
-          cargo fmt --check --package grad-cli
+          cargo fmt --check --package grad-cli --package gradiated-auth
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p gradiated-auth --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p gradiated-auth --all-targets --no-default-features -- -D warnings
+
+      # Every vector (and the shipped copy against spec/fixtures/auth) and the JWKS
+      # cache on paused time.
+      # rust-version is the toolchain mise installs (1.97), so this build is the MSRV check.
+      # The timing vectors' absolute bound (1 MiB in 50 ms) holds in an optimized build.
+      - name: "gradiated-auth: vectors and JWKS cache; redaction timing in release"
+        run: |
+          cargo test --locked -p gradiated-auth --all-features
+          cargo test --locked --release -p gradiated-auth --all-features --test vectors
 
       # Unit + mock-server tests, CLI integration tests (assert_cmd) and the live
       # quickstart against tests/harness/stack.ts (server/api deps are installed

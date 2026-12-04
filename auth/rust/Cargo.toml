@@ -1,0 +1,36 @@
+[package]
+name = "gradiated-auth"
+# Internal to Gradiated's services, never published: services use a git dependency pinned to a
+# grad commit (README.md). The Rust client side lives in grad-sdk.
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT"
+description = "Gradiated access tokens: bearer classification, redaction, and ES256 verification against a shared JWKS cache"
+rust-version = "1.97"
+repository = "https://github.com/Gradiated/grad"
+
+[lib]
+name = "gradiated_auth"
+
+[features]
+default = ["verify"]
+# Verifying access tokens: the JWKS cache and the verifier (aws-lc-rs). Without it the crate is
+# bearer classification and redaction, with no crypto.
+verify = ["dep:aws-lc-rs", "dep:uuid"]
+# HttpJwksSource: fetch the JWKS with reqwest (TLS features come from the caller's reqwest).
+http = ["verify", "dep:reqwest"]
+
+[dependencies]
+# The gateway's tree already has it through rustls; no ring, no openssl.
+aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["aws-lc-sys", "alloc"], optional = true }
+base64 = "0.22.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+uuid = { version = "1", optional = true }
+# Any 0.12: the gateway pins =0.12.15, grad-sdk 0.12.28; one copy either way.
+reqwest = { version = "0.12", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs", "test-util"] }
