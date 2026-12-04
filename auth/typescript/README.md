@@ -8,13 +8,19 @@ The package has no runtime dependencies and needs Node 20 or later.
 
 `@gradiated/auth` isn't on npm (`"private": true`), because it is internal to Gradiated's services.
 - **In this repository**, grad-server uses it by path: `"@gradiated/auth": "link:../../auth/typescript"`.
-- **Elsewhere** (the product API, MCP), add a git dependency pinned to a full grad commit. grad is public, so no token is needed:
+- **Elsewhere** (the product API, MCP), vendor the `pnpm pack` tarball of a pinned grad commit and depend on it with `file:`. grad is public, so no token is needed:
 
-  ```json
-  "@gradiated/auth": "github:Gradiated/grad#<full commit sha>&path:auth/typescript"
+  ```sh
+  git -C grad checkout <full commit sha>
+  pnpm -C grad/auth/typescript pack --pack-destination vendor/   # gradiated-auth-0.0.0.tgz
   ```
 
-  `dist/` is committed and checked against a fresh build in CI, so the dependency needs no build step, no `onlyBuiltDependencies` entry, and no devDependencies at install. `pnpm install --frozen-lockfile` works the same in CI and Docker builds. Move the pin by changing the sha; the lockfile records the commit, so builds are reproducible.
+  ```json
+  "@gradiated/auth": "file:vendor/gradiated-auth-<grad sha>.tgz"
+  ```
+
+  `dist/` is committed and checked against a fresh build in CI, so the tarball holds the build, and installing needs no build step and no devDependencies. The tarball is reproducible: it holds only `package.json`, `README.md`, `dist/` and `vectors/`, so CI can repack the pinned commit and compare the bytes.
+  - Don't use a git dependency with a subdirectory (`github:Gradiated/grad#<sha>&path:auth/typescript`). pnpm 10.34 drops `&path:` from the lockfile's resolution. A frozen install from a clean store then extracts the whole repository, without the package's `dist/`.
 
   After changing `src/`, run `pnpm -C auth/typescript build` and commit `dist/` with it.
 
