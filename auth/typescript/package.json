@@ -1,0 +1,50 @@
+{
+  "name": "@gradiated/auth",
+  "version": "0.2.0-alpha.22",
+  "description": "Gradiated access tokens: bearer parsing, ES256 verification against a JWKS, and OAuth clients (refresh, client credentials, token exchange)",
+  "license": "MIT",
+  "homepage": "https://github.com/Gradiated/grad/tree/main/auth/typescript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gradiated/grad.git",
+    "directory": "auth/typescript"
+  },
+  "keywords": ["gradiated", "oauth", "jwt", "es256", "auth"],
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./vectors/auth/*.json": "./vectors/auth/*.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "dist",
+    "vectors",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit && vitest run --coverage",
+    "test": "vitest run",
+    "vectors:check": "node scripts/sync-vectors.mjs --check",
+    "vectors:sync": "node scripts/sync-vectors.mjs",
+    "prepublishOnly": "node scripts/sync-vectors.mjs --check && tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "@vitest/coverage-v8": "4.1.12",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

@@ -263,6 +263,13 @@ jobs:
           flags: sdk-python
           files: sdks/python/coverage.xml
 
+      - name: "@gradiated/auth: the shipped vectors match spec/fixtures/auth; type-check, test with coverage, build"
+        run: |
+          pnpm -C auth/typescript install --frozen-lockfile
+          pnpm -C auth/typescript vectors:check
+          pnpm -C auth/typescript check
+          pnpm -C auth/typescript build
+
       - name: Type-check, unit test with coverage (>= 90% lines), and build the TypeScript SDK
         run: |
           pnpm -C sdks/typescript install --frozen-lockfile

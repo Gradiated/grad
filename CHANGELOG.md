@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **New package `@gradiated/auth` (npm), Gradiated's access tokens for services and clients.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, `iss` and `aud` exact, lifetime checked as `exp - iat`, against a shared JWKS cache. It also provides the OAuth clients: refresh-token rotation under a lock with a token per resource, client credentials with Kubernetes service-account client authentication, and token exchange. It passes the shared test vectors in `spec/fixtures/auth/` and ships them in `vectors/auth/`. The product API, MCP, the gateway and grad-server import it, or its Rust twin `gradiated-auth`.
+
 ## [0.2.0-alpha.22] - 2026-12-04
 
 Router calls get a 3 s default deadline and stay on warm connections: one slow call no longer makes every later call fall back, in all four SDKs. Zero new database migrations.

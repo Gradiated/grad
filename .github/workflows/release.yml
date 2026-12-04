@@ -173,7 +173,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   npm:
-    name: Publish @gradiated/grad to npm
+    name: Publish @gradiated/auth and @gradiated/grad to npm
     needs: [prepare, python-build, cli-build]
     runs-on: ubuntu-latest
     environment:
@@ -199,21 +199,28 @@ jobs:
           # No shared cache in jobs that hold publish credentials.
           cache: false
 
+      # @gradiated/auth ships the test vectors it was built against (vectors/auth),
+      # checked against spec/fixtures/auth.
       - name: Build
         run: |
+          cp LICENSE auth/typescript/
+          pnpm -C auth/typescript install --frozen-lockfile
+          pnpm -C auth/typescript vectors:check
+          pnpm -C auth/typescript build
           cp LICENSE sdks/typescript/
           pnpm -C sdks/typescript install --frozen-lockfile
           pnpm -C sdks/typescript build
 
       # npm 11.5.1+ publishes with Trusted Publishing (OIDC); provenance comes from publishConfig.
+      # A package npm doesn't know yet (@gradiated/auth's first release) needs NPM_TOKEN once.
       - name: Publish
-        working-directory: sdks/typescript
         run: |
           npm install -g npm@11.21.3
           if [ -n "$NPM_TOKEN" ]; then
             echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
           fi
-          npm publish --tag "$DIST_TAG"
+          (cd auth/typescript && npm publish --tag "$DIST_TAG")
+          (cd sdks/typescript && npm publish --tag "$DIST_TAG")
 
   crates:
     name: Publish grad-sdk and grad-cli to crates.io

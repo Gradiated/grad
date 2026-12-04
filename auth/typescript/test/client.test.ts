@@ -1,0 +1,561 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import {
+  createLoginSession,
+  createServiceTokens,
+  createTokenEndpoint,
+  expiresAt,
+  KUBERNETES_ASSERTION_TYPE,
+  kubernetesServiceAccount,
+  LoginRequired,
+  OAuthError,
+  publicClient,
+  TOKEN_EXCHANGE_GRANT,
+  tokenExp,
+  withFileLock,
+  type LoginStore,
+  type StoredLogin,
+} from "../src/index.js";
+
+const TRAINING = "https://api.gradiated.com";
+const INFERENCE = "https://api.gradiated.com/inference";
+const INTERNAL = "https://api.gradiated.com/internal";
+
+const b64 = (v: unknown) =>
+  Buffer.from(JSON.stringify(v)).toString("base64url");
+/** An unsigned access token: clients never verify, they read `exp` only. */
+const accessToken = (claims: Record<string, unknown>) =>
+  `grada_${b64({ alg: "ES256", typ: "at+jwt", kid: "k" })}.${b64(claims)}.c2ln`;
+
+/**
+ * The product's token endpoint for the tests: rotating refresh tokens with
+ * a 30 s reuse window (a replay inside it gets the same answer; outside it
+ * revokes the login's every refresh token), client credentials and exchange.
+ */
+const fakeEndpoint = (clock: { now: () => number }) => {
+  let counter = 0;
+  const refresh = new Map<
+    string,
+    {
+      family: string;
+      usedAt: number | null;
+      response: Record<string, unknown> | null;
+    }
+  >();
+  const revoked = new Set<string>();
+  const requests: Array<Record<string, string>> = [];
+  const state = { down: 0, ttl: 600 };
+
+  const issue = (family: string, resource: string) => {
+    counter += 1;
+    const next = `gradr_rt${counter}_${"x".repeat(24)}`;
+    refresh.set(next, { family, usedAt: null, response: null });
+    const iat = Math.floor(clock.now() / 1000);
+    return {
+      access_token: accessToken({
+        aud: resource,
+        iat,
+        exp: iat + state.ttl,
+        n: counter,
+      }),
+      token_type: "Bearer",
+      expires_in: state.ttl,
+      refresh_token: next,
+      scope: "training inference",
+    };
+  };
+
+  const login = () => {
+    const family = `f${counter}`;
+    return issue(family, TRAINING);
+  };
+
+  const fetch: typeof globalThis.fetch = (async (
+    _url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const form = Object.fromEntries(new URLSearchParams(String(init?.body)));
+    requests.push(form);
+    if (state.down > 0) {
+      state.down -= 1;
+      return new Response("busy", { status: 503 });
+    }
+    const error = (code: string, status = 400) =>
+      Response.json(
+        { error: code, error_description: `fake ${code}` },
+        { status },
+      );
+    if (form.grant_type === "refresh_token") {
+      const entry = refresh.get(form.refresh_token ?? "");
+      if (!entry || revoked.has(entry.family)) return error("invalid_grant");
+      const nowMs = clock.now();
+      if (entry.usedAt !== null) {
+        if (nowMs - entry.usedAt <= 30_000 && entry.response) {
+          return Response.json(entry.response);
+        }
+        revoked.add(entry.family);
+        return error("invalid_grant");
+      }
+      const response = issue(entry.family, form.resource ?? "");
+      entry.usedAt = nowMs;
+      entry.response = response;
+      return Response.json(response);
+    }
+    if (form.grant_type === "client_credentials") {
+      if (form.client_assertion !== "sa-token")
+        return error("invalid_client", 401);
+      const iat = Math.floor(clock.now() / 1000);
+      return Response.json({
+        access_token: accessToken({
+          aud: form.resource,
+          scope: form.scope,
+          iat,
+          exp: iat + 600,
+        }),
+        expires_in: 600,
+      });
+    }
+    if (form.grant_type === TOKEN_EXCHANGE_GRANT) {
+      if (form.subject_token === "expired") return error("invalid_grant");
+      const iat = Math.floor(clock.now() / 1000);
+      return Response.json({
+        access_token: accessToken({
+          aud: form.resource,
+          act: { sub: "service:grad" },
+          iat,
+          exp: iat + 300,
+        }),
+        expires_in: 300,
+      });
+    }
+    return error("unsupported_grant_type");
+  }) as typeof globalThis.fetch;
+
+  return { fetch, requests, state, login, revoked };
+};
+
+const clockAt = () => {
+  let ms = 1_764_849_060_000;
+  return { now: () => ms, advance: (s: number) => (ms += s * 1000) };
+};
+
+/** A login kept in a JSON file, locked with withFileLock. */
+const fileStore = (file: string): LoginStore => ({
+  load: async () => {
+    try {
+      return JSON.parse(await readFile(file, "utf8")) as StoredLogin;
+    } catch {
+      return null;
+    }
+  },
+  save: async (login) => {
+    await writeFile(file, JSON.stringify(login));
+  },
+  lock: (fn) => withFileLock(`${file}.lock`, fn),
+});
+
+describe("the token endpoint", () => {
+  it("sends client credentials with the Kubernetes service-account token, re-read on every request", async () => {
+    const clock = clockAt();
+    const fake = fakeEndpoint(clock);
+    let assertion = "sa-token";
+    const endpoint = createTokenEndpoint({
+      url: "https://api.gradiated.com/api/auth/oauth2/token",
+      auth: kubernetesServiceAccount(
+        "service:grad",
+        "/sa/token",
+        async () => `${assertion}\n`,
+      ),
+      fetch: fake.fetch,
+    });
+    const response = await endpoint.clientCredentials(
+      INTERNAL,
+      "billing:check",
+    );
+    expect(response.accessToken).toMatch(/^grada_/);
+    expect(response.expiresIn).toBe(600);
+    expect(fake.requests[0]).toEqual({
+      grant_type: "client_credentials",
+      resource: INTERNAL,
+      scope: "billing:check",
+      client_id: "service:grad",
+      client_assertion_type: KUBERNETES_ASSERTION_TYPE,
+      client_assertion: "sa-token",
+    });
+    assertion = "rotated";
+    const error = await endpoint
+      .clientCredentials(INTERNAL, "billing:check")
+      .catch((e: unknown) => e);
+    expect(fake.requests[1]?.client_assertion).toBe("rotated");
+    expect(error).toBeInstanceOf(OAuthError);
+    expect(error).toMatchObject({
+      error: "invalid_client",
+      status: 401,
+      transient: false,
+    });
+
+    assertion = "  ";
+    await expect(
+      endpoint.clientCredentials(INTERNAL, "x"),
+    ).rejects.toMatchObject({
+      error: "invalid_client",
+    });
+    expect(fake.requests).toHaveLength(2);
+  });
+
+  it("exchanges a subject token without its prefix", async () => {
+    const fake = fakeEndpoint(clockAt());
+    const endpoint = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("service:grad"),
+      fetch: fake.fetch,
+    });
+    await endpoint.exchange("grada_subject.jwt.sig", INTERNAL, "models:deploy");
+    expect(fake.requests[0]).toEqual({
+      grant_type: TOKEN_EXCHANGE_GRANT,
+      subject_token: "subject.jwt.sig",
+      subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+      resource: INTERNAL,
+      scope: "models:deploy",
+      client_id: "service:grad",
+    });
+  });
+
+  it("maps failures: unreachable and 5xx are transient, refusals are not, a bare token is a server error", async () => {
+    const unreachable = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("c"),
+      fetch: async () => {
+        throw new TypeError("fetch failed");
+      },
+    });
+    await expect(
+      unreachable.clientCredentials(INTERNAL, "s"),
+    ).rejects.toMatchObject({
+      status: 0,
+      transient: true,
+    });
+    const busy = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("c"),
+      fetch: async () => new Response("<html>", { status: 502 }),
+    });
+    await expect(busy.clientCredentials(INTERNAL, "s")).rejects.toMatchObject({
+      error: "server_error",
+      transient: true,
+    });
+    const bare = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("c"),
+      fetch: async () =>
+        Response.json({ access_token: "eyJ.a.b", expires_in: 60 }),
+    });
+    const error = await bare
+      .clientCredentials(INTERNAL, "s")
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ error: "server_error" });
+    expect((error as Error).message).not.toContain("eyJ.a.b");
+  });
+
+  it("reads exp to refresh early, bounded by expires_in", () => {
+    const now = 1_764_849_060_000;
+    const token = accessToken({ exp: 1_764_849_360 });
+    expect(tokenExp(token)).toBe(1_764_849_360);
+    expect(tokenExp("grada_garbage")).toBeNull();
+    expect(
+      expiresAt(
+        { accessToken: token, refreshToken: null, expiresIn: 600, scope: null },
+        now,
+      ),
+    ).toBe(1_764_849_360);
+    expect(
+      expiresAt(
+        { accessToken: token, refreshToken: null, expiresIn: 60, scope: null },
+        now,
+      ),
+    ).toBe(1_764_849_120);
+    expect(
+      expiresAt(
+        {
+          accessToken: "grada_x",
+          refreshToken: null,
+          expiresIn: null,
+          scope: null,
+        },
+        now,
+      ),
+    ).toBe(1_764_849_060);
+  });
+});
+
+describe("service tokens", () => {
+  it("caches per resource and scope until a minute before exp; concurrent callers share one request; failures are not cached", async () => {
+    const clock = clockAt();
+    const fake = fakeEndpoint(clock);
+    const tokens = createServiceTokens({
+      endpoint: createTokenEndpoint({
+        url: "https://t",
+        auth: kubernetesServiceAccount(
+          "service:grad",
+          "/f",
+          async () => "sa-token",
+        ),
+        fetch: fake.fetch,
+      }),
+      now: clock.now,
+    });
+    const first = await Promise.all([
+      tokens.token(INTERNAL, "billing:check"),
+      tokens.token(INTERNAL, "billing:check"),
+    ]);
+    expect(first[0]).toBe(first[1]);
+    expect(fake.requests).toHaveLength(1);
+    await tokens.token(INFERENCE, "inference:eval");
+    expect(fake.requests).toHaveLength(2);
+    clock.advance(539);
+    expect(await tokens.token(INTERNAL, "billing:check")).toBe(first[0]);
+    clock.advance(1);
+    fake.state.down = 1;
+    await expect(
+      tokens.token(INTERNAL, "billing:check"),
+    ).rejects.toBeInstanceOf(OAuthError);
+    expect(await tokens.token(INTERNAL, "billing:check")).not.toBe(first[0]);
+    expect(fake.requests).toHaveLength(4);
+  });
+
+  it("caches a delegated token per subject, never past its own exp", async () => {
+    const clock = clockAt();
+    const fake = fakeEndpoint(clock);
+    const tokens = createServiceTokens({
+      endpoint: createTokenEndpoint({
+        url: "https://t",
+        auth: publicClient("service:grad"),
+        fetch: fake.fetch,
+      }),
+      now: clock.now,
+    });
+    const a = await tokens.exchange("grada_a.b.c", INTERNAL, "models:deploy");
+    expect(await tokens.exchange("a.b.c", INTERNAL, "models:deploy")).toBe(a);
+    await tokens.exchange("grada_d.e.f", INTERNAL, "models:deploy");
+    expect(fake.requests).toHaveLength(2);
+    clock.advance(240);
+    await tokens.exchange("grada_a.b.c", INTERNAL, "models:deploy");
+    expect(fake.requests).toHaveLength(3);
+    await expect(
+      tokens.exchange("expired", INTERNAL, "models:deploy"),
+    ).rejects.toMatchObject({
+      error: "invalid_grant",
+    });
+  });
+});
+
+describe("the login session", () => {
+  let dir: string;
+  let file: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(
+      path.join(process.env.TMPDIR ?? tmpdir(), "auth-login-"),
+    );
+    file = path.join(dir, "config.json");
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const setup = async () => {
+    const clock = clockAt();
+    const fake = fakeEndpoint(clock);
+    const first = fake.login();
+    await writeFile(
+      file,
+      JSON.stringify({ refreshToken: first.refresh_token, access: {} }),
+    );
+    const endpoint = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("grad-cli"),
+      fetch: fake.fetch,
+    });
+    const session = () =>
+      createLoginSession({ store: fileStore(file), endpoint, now: clock.now });
+    return { clock, fake, endpoint, session, first };
+  };
+
+  it("refreshes per resource, saves the rotated refresh token, and reuses tokens until a minute before exp", async () => {
+    const { clock, fake, session, first } = await setup();
+    const s = session();
+    const training = await s.accessToken(TRAINING);
+    const stored = JSON.parse(await readFile(file, "utf8")) as StoredLogin;
+    expect(stored.refreshToken).not.toBe(first.refresh_token);
+    expect(stored.access[TRAINING]?.token).toBe(training);
+    expect(fake.requests[0]).toMatchObject({
+      grant_type: "refresh_token",
+      refresh_token: first.refresh_token,
+      resource: TRAINING,
+      client_id: "grad-cli",
+    });
+
+    const inference = await s.accessToken(INFERENCE);
+    expect(inference).not.toBe(training);
+    expect(fake.requests).toHaveLength(2);
+    expect(fake.requests[1]?.refresh_token).toBe(stored.refreshToken);
+
+    clock.advance(539);
+    expect(await s.accessToken(TRAINING)).toBe(training);
+    clock.advance(1);
+    expect(await s.accessToken(TRAINING)).not.toBe(training);
+    expect(fake.requests).toHaveLength(3);
+  });
+
+  it("serves another process's fresh token from the store without refreshing", async () => {
+    const { fake, session } = await setup();
+    const token = await session().accessToken(TRAINING);
+    expect(await session().accessToken(TRAINING)).toBe(token);
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it("lock contention: ten sessions sharing the file refresh exactly once", async () => {
+    const { fake, session } = await setup();
+    const tokens = await Promise.all(
+      Array.from({ length: 10 }, () => session().accessToken(TRAINING)),
+    );
+    expect(new Set(tokens).size).toBe(1);
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.revoked.size).toBe(0);
+  });
+
+  it("a refresh token another process spent within the reuse window gets the same answer", async () => {
+    const { fake, endpoint, first } = await setup();
+    const a = await endpoint.refresh(first.refresh_token as string, TRAINING);
+    const b = await endpoint.refresh(first.refresh_token as string, TRAINING);
+    expect(b).toEqual(a);
+    expect(fake.revoked.size).toBe(0);
+  });
+
+  it("a token another process spent outside the reuse window revokes the login: LoginRequired, even after the retry", async () => {
+    const { clock, fake, endpoint, first } = await setup();
+    // Another process (no shared lock) spent the token 31 s ago and saved its rotation.
+    const theirs = await endpoint.refresh(
+      first.refresh_token as string,
+      INFERENCE,
+    );
+    clock.advance(31);
+    // The session read the old token before the other process saved.
+    const store = fileStore(file);
+    let loads = 0;
+    const racing: LoginStore = {
+      ...store,
+      load: async () => {
+        loads += 1;
+        if (loads <= 2) {
+          return { refreshToken: first.refresh_token as string, access: {} };
+        }
+        return { refreshToken: theirs.refreshToken as string, access: {} };
+      },
+    };
+    const raced = createLoginSession({
+      store: racing,
+      endpoint,
+      now: clock.now,
+    });
+    // The replay of the spent token is outside the window: the fake revokes
+    // the family, as better-auth does; the retry with the stored token fails too.
+    await expect(raced.accessToken(TRAINING)).rejects.toBeInstanceOf(
+      LoginRequired,
+    );
+    expect(fake.revoked.size).toBe(1);
+  });
+
+  it("retries with a rotated token when the replay is refused but the family survives", async () => {
+    const { clock, endpoint, first } = await setup();
+    const theirs = await endpoint.refresh(
+      first.refresh_token as string,
+      INFERENCE,
+    );
+    let loads = 0;
+    const store: LoginStore = {
+      load: async () => {
+        loads += 1;
+        return loads <= 2
+          ? { refreshToken: "gradr_unknown_xxxxxxxxxxxxxxxxxxxxxx", access: {} }
+          : { refreshToken: theirs.refreshToken as string, access: {} };
+      },
+      save: async () => undefined,
+      lock: (fn) => fn(),
+    };
+    const session = createLoginSession({ store, endpoint, now: clock.now });
+    expect(await session.accessToken(TRAINING)).toMatch(/^grada_/);
+  });
+
+  it("a revoked or missing login is LoginRequired; endpoint outages are not", async () => {
+    const { fake, session } = await setup();
+    fake.state.down = 1;
+    await expect(session().accessToken(TRAINING)).rejects.toMatchObject({
+      transient: true,
+    });
+    expect(await session().accessToken(TRAINING)).toMatch(/^grada_/);
+
+    await writeFile(
+      file,
+      JSON.stringify({
+        refreshToken: "gradr_revoked_xxxxxxxxxxxxxxxxxxxx",
+        access: {},
+      }),
+    );
+    await expect(session().accessToken(INFERENCE)).rejects.toBeInstanceOf(
+      LoginRequired,
+    );
+    await rm(file);
+    await expect(session().accessToken(TRAINING)).rejects.toMatchObject({
+      code: "login_required",
+    });
+  });
+
+  it("forget drops the cached token: the next call reads the store", async () => {
+    const { session } = await setup();
+    const s = session();
+    const token = await s.accessToken(TRAINING);
+    s.forget(TRAINING);
+    expect(await s.accessToken(TRAINING)).toBe(token);
+  });
+});
+
+describe("the file lock", () => {
+  it("excludes concurrent holders, and takes over a lock left by a dead process", async () => {
+    const dir = await mkdtemp(
+      path.join(process.env.TMPDIR ?? tmpdir(), "auth-lock-"),
+    );
+    const lock = path.join(dir, "config.json.lock");
+    try {
+      let inside = 0;
+      let most = 0;
+      await Promise.all(
+        Array.from({ length: 8 }, () =>
+          withFileLock(lock, async () => {
+            inside += 1;
+            most = Math.max(most, inside);
+            await new Promise((r) => setTimeout(r, 5));
+            inside -= 1;
+          }),
+        ),
+      );
+      expect(most).toBe(1);
+
+      await writeFile(lock, "999999999\n");
+      expect(await withFileLock(lock, async () => "taken over")).toBe(
+        "taken over",
+      );
+
+      await writeFile(lock, `${process.pid}\n`);
+      await expect(
+        withFileLock(lock, async () => "never", { timeoutMs: 100 }),
+      ).rejects.toThrow(/timed out/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

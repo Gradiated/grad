@@ -20,6 +20,7 @@ SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
 FIELDS = [
     ("sdks/python/grad/_version.py", rf'^(__version__ = ")({SEMVER})(")'),
     ("sdks/typescript/package.json", rf'\A(\{{\s*"name": "@gradiated/grad",\s*"version": ")({SEMVER})(")'),
+    ("auth/typescript/package.json", rf'\A(\{{\s*"name": "@gradiated/auth",\s*"version": ")({SEMVER})(")'),
     ("sdks/typescript/src/transport.ts", rf'^(export const SDK_VERSION = ")({SEMVER})(";)'),
     ("sdks/go/generated/transport.go", rf'^(const SDKVersion = ")({SEMVER})(")'),
     ("sdks/rust/Cargo.toml", rf'\A(\[package\]\nname = "grad-sdk"\nversion = ")({SEMVER})(")'),
