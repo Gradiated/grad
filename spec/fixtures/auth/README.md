@@ -15,6 +15,22 @@ Every file has `version` (now `1`) and `description`. A breaking change to the f
 
 All keys are ES256 (P-256), `use: "sig"`.
 
+`documents` are JWKS documents a key set must parse to `expect.kids` (the usable keys, in any order) or refuse whole with `expect.error`:
+
+- `malformed`: not an object with a `keys` array.
+- `too_large`: over `max_document_bytes` (262144), or more than 32 keys.
+- `duplicate_kid`: two keys with one `kid`, whatever their types.
+- `no_signing_key`: no usable key, which includes an empty set.
+
+A key is usable when:
+- `kid` is a non-empty string;
+- `kty` is `EC` and `crv` is `P-256`;
+- `alg` is absent or exactly `ES256`, and `use` is absent or exactly `sig`;
+- it has no `d`;
+- `x` and `y` are 32-byte base64url values that form a point on the curve.
+
+Other keys are skipped. A cache that fetches a refused document keeps its last good set.
+
 ## `tokens.json`: verifying an access token
 
 ```json
@@ -73,30 +89,35 @@ A refused token yields `expect.reason`. A library must refuse every invalid case
 | --- | --- | --- |
 | 1 | `gradr_…`: refresh tokens are never bearers | `refresh_token` |
 | 2 | anything not starting `grada_`: a bare JWT, `grad_`, `grado_` | `missing_prefix` |
-| 3 | three base64url segments (the signature may be empty), a JSON-object header and payload, no `crit` | `malformed` |
+| 3 | at most 8192 bytes; three canonical unpadded base64url segments (the signature may be empty); header and payload are JSON objects in valid UTF-8 with no lone surrogate, no non-finite number and at most 32 levels of nesting (the object itself is level 1); no `crit` | `malformed` |
 | 4 | header `alg` exactly `ES256` | `alg` |
 | 5 | header `typ` exactly `at+jwt` | `typ` |
-| 6 | header `kid` a string | `kid` |
+| 6 | header `kid` a non-empty string | `kid` |
 | 7 | `kid` in the key set, after at most one refetch | `unknown_key` |
 | 8 | the ES256 signature (JOSE `r‖s`, 64 bytes) | `signature` |
 | 9 | `iss` exactly the issuer | `iss` |
 | 10 | `aud` exactly the audience, or a one-element array of it | `aud` |
-| 11 | `exp` and `iat` numbers, `nbf` a number if present | `claims` |
+| 11 | `exp` and `iat` whole numbers from 0 to 2^53 - 1, and `nbf` the same if present (`null` is present) | `claims` |
 | 12 | `exp + skew > now` | `expired` |
 | 13 | `iat - skew <= now`, and `nbf - skew <= now` if present | `not_yet_valid` |
 | 14 | `iat < exp` and `exp - iat <= max_lifetime` (never `exp - now`) | `lifetime` |
 | 15 | the subject (below) | `claims` |
 | 16 | `act` (below) | `act` |
 
-Step 15, the subject:
+Step 15, the subject. UUIDs are canonical: 36 characters, lower-case, hyphenated. Upper-case, unhyphenated, braced and `urn:uuid:` forms are refused.
 
 - `sub` is a UUID: a user. The token needs UUID `ws` and `org`.
 - `sub` is `service:<name>`, where the name matches `[a-z][a-z0-9-]{0,62}`: a service. The token must carry no `ws` and no `org`; a service names the workspace per request.
 - Anything else is refused, `user:<id>` included.
 - `scope`, if present, is a string.
-- `client_id`, if present, is a string.
+- `client_id`, if present, is a string (`null` is refused).
+- `jti` is reported only when it is a string.
 
-Step 16, `act`: when present, only on a user token, an object whose `sub` is `service:<name>` and which has no nested `act`.
+Step 16, `act`: when present, only on a user token, an object whose `sub` is `service:<name>` and which has no nested `act`. Other fields in `act` are ignored.
+
+ECDSA signatures are malleable: the high-S form `(r, n - s)` of a valid signature verifies too (`signature_high_s`). Never key anything (a cache, a replay check) on a token's raw text; use `jti` or the claims.
+
+Duplicate JSON keys resolve last-wins (`user_aud_duplicate_key_last_wins`). The token is signed, so this is harmless.
 
 What the library doesn't decide: whether a route takes users, services or delegated tokens, which scope it needs, and whether the user is still a member of `ws` (§4 step 6, at most 15 s cached). Services decide those on the principal.
 
@@ -108,13 +129,18 @@ A key-set outage isn't a vector, because no set was ever fetched. It is a separa
 {"name": "authorization_wins_over_x_api_key", "headers": {"authorization": "Bearer grada_eyJ…", "x-api-key": "grad_…"}, "expect": {"kind": "access", "secret": "eyJ…"}}
 ```
 
-Header names are case-insensitive. The rules:
+Header names are case-insensitive. A header value in a vector is a string, or an array for a header sent several times. The rules:
 
-1. If an `Authorization` header is present, even an empty one, it is the credential.
-   - It must be `Bearer <token>`: a case-insensitive scheme, one token, surrounding spaces ignored. Anything else is `{"kind": "invalid", "reason": "malformed_authorization"}`.
-   - `x-api-key` is then ignored.
-2. Without `Authorization`, a non-blank `x-api-key` (trimmed) is the credential.
+1. If an `Authorization` header is present, even an empty one, it is the credential, and no other header is read.
+   - Sent more than once, holding a byte outside visible ASCII, space and tab, or not `Bearer <token>` is `{"kind": "invalid", "reason": "malformed_authorization"}`. The scheme is case-insensitive and is separated from the token by spaces or tabs. Surrounding spaces and tabs are ignored, and nothing else (not a BOM).
+   - A present but unreadable `Authorization` never falls back to another header.
+2. Without `Authorization`, `x-api-key` and the gateway's `x-gradiated-api-key` are read the same way.
+   - Each one, if present, must be sent once and hold only visible ASCII, spaces and tabs; otherwise the result is `malformed_authorization`.
+   - Each is trimmed of spaces and tabs, and a blank one counts as absent.
+   - If both are present with different values, the result is `{"kind": "invalid", "reason": "conflicting_credentials"}`. Otherwise the present one is the credential.
 3. Neither: `{"kind": "none"}`.
+
+A token with whitespace inside it is `malformed_token`. The gateway's own extraction of `grad_` keys refuses any conflict among all three headers. It is stricter, and it is unchanged; these rules are what the libraries apply.
 
 The token's prefix decides the kind:
 
@@ -125,7 +151,7 @@ The token's prefix decides the kind:
 | `grad_` | `api_key` | the whole token, unchanged: it is hashed as is |
 | anything else | `unknown` | the whole token. The standard answers 401; a service with other credentials (grad's workers) may check them |
 
-`grada_` or `gradr_` with nothing after the prefix is `{"kind": "invalid", "reason": "malformed_token"}`.
+`grada_` or `gradr_` with nothing after the prefix is `{"kind": "invalid", "reason": "malformed_token"}`. Prefixes are case-sensitive: `GRADA_…` is `unknown`.
 
 ## `redaction.json`: masking credentials in logs
 
@@ -133,6 +159,14 @@ The token's prefix decides the kind:
 {"name": "access", "text": "token=grada_eyJ… done", "expect": "token=grada_*** done"}
 ```
 
-- Mask `grada_…`, `gradr_…` and `grado_…` wherever they appear, keeping the prefix.
-- Mask `grad_` API keys: 48 hex characters (self-hosted) or 43 base64url characters with at least one upper-case letter or digit (Cloud). Metric and table names like `grad_job_oldest_queued_age_seconds` stay.
-- Mask bare JWTs as `jwt_***`.
+Scan left to right; it runs in linear time. A failed candidate is skipped past its first run, so no character is examined more than a few times.
+
+- `grada_`, `gradr_` or `grado_` **anywhere** (no word boundary: `%20grada_…` and `\ngradr_…` are masked), followed by at least 20 of `[A-Za-z0-9._-]`: the run becomes `***`, and the prefix is kept.
+- `grad_` anywhere (when not one of those prefixes), followed by a run of `[A-Za-z0-9_-]`. The whole run becomes `***` when either:
+  - the run's first 48 characters are lower-case hex (a self-hosted key); or
+  - its first 43 characters include an upper-case letter (a Cloud key: 43 random base64url characters).
+
+  Metric and table names like `grad_job_oldest_queued_age_seconds` stay.
+- A bare JWT: `eyJ` not preceded by `[A-Za-z0-9_-]`, then at least 8 base64url characters, a `.`, `eyJ` and at least 8 more, a `.`, and at least 8 more. All three segments become `jwt_***`.
+
+`timing` cases repeat `repeat` up to `bytes` (1 MiB) of text, which must be masked within `max_ms` (50 ms in an optimized build). That pins linear time against adversarial input.

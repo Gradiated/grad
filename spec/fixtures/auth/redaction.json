@@ -4,7 +4,7 @@
   "cases": [
     {
       "name": "access",
-      "text": "token=grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og done",
+      "text": "token=grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A done",
       "expect": "token=grada_*** done"
     },
     {
@@ -24,7 +24,7 @@
     },
     {
       "name": "bare_jwt",
-      "text": "jwt eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og",
+      "text": "jwt eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A",
       "expect": "jwt jwt_***"
     },
     {
@@ -41,6 +41,67 @@
       "name": "short_identifier",
       "text": "grad_server grad_auth_reader",
       "expect": "grad_server grad_auth_reader"
+    },
+    {
+      "name": "url_encoded",
+      "text": "q=%20grada_eyJhbGciOiJFUzI1NiJ9.e30.c2ln and %3Dgradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK",
+      "expect": "q=%20grada_*** and %3Dgradr_***"
+    },
+    {
+      "name": "json_escaped",
+      "text": "line\\ngradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK",
+      "expect": "line\\ngradr_***"
+    },
+    {
+      "name": "after_word_character",
+      "text": "xgrad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+      "expect": "xgrad_***"
+    },
+    {
+      "name": "key_followed_by_dash",
+      "text": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw-suffix ok",
+      "expect": "grad_*** ok"
+    },
+    {
+      "name": "key_followed_by_underscore",
+      "text": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw_x ok",
+      "expect": "grad_*** ok"
+    },
+    {
+      "name": "metric_with_digits",
+      "text": "grad_http_request_duration_seconds_bucket_le_0_5_9",
+      "expect": "grad_http_request_duration_seconds_bucket_le_0_5_9"
+    },
+    {
+      "name": "short_access_token_kept",
+      "text": "grada_short",
+      "expect": "grada_short"
+    }
+  ],
+  "timing": [
+    {
+      "name": "jwt_lookalikes",
+      "repeat": "-eyJaaaaaaaa",
+      "bytes": 1048576,
+      "max_ms": 50
+    },
+    {
+      "name": "key_prefixes",
+      "repeat": "-grad_",
+      "bytes": 1048576,
+      "max_ms": 50
+    },
+    {
+      "name": "token_prefixes",
+      "repeat": "xgrada_a.",
+      "bytes": 1048576,
+      "max_ms": 50
+    },
+    {
+      "name": "jwt_two_segments",
+      "repeat": "eyJaaaaaaaaa.eyJbbbbbbbbb-",
+      "bytes": 1048576,
+      "max_ms": 50
     }
   ]
 }

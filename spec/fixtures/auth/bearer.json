@@ -5,11 +5,11 @@
     {
       "name": "authorization_access",
       "headers": {
-        "authorization": "Bearer grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "authorization": "Bearer grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       },
       "expect": {
         "kind": "access",
-        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       }
     },
     {
@@ -48,11 +48,11 @@
       "name": "authorization_unknown",
       "description": "Any other bearer: the service decides (the standard says 401; grad-server also has worker tokens).",
       "headers": {
-        "authorization": "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "authorization": "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       },
       "expect": {
         "kind": "unknown",
-        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       }
     },
     {
@@ -89,12 +89,12 @@
       "name": "authorization_wins_over_x_api_key",
       "description": "Authorization first, whatever x-api-key says (the PR #202 finding).",
       "headers": {
-        "authorization": "Bearer grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og",
+        "authorization": "Bearer grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A",
         "x-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
       },
       "expect": {
         "kind": "access",
-        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       }
     },
     {
@@ -165,11 +165,11 @@
       "name": "x_api_key_access",
       "description": "The prefix decides the kind, whichever header carried it.",
       "headers": {
-        "x-api-key": "grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "x-api-key": "grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       },
       "expect": {
         "kind": "access",
-        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.bk3ME0Yz3bWyPYgtOsmFEtgooliiCiovEHn5IPyFTwGWxFRhxCKi5n1xgEYtt4sFgQQS-hWedOzp0g5w9CL9Og"
+        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       }
     },
     {
@@ -216,6 +216,164 @@
       "expect": {
         "kind": "invalid",
         "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "bearer_alone",
+      "headers": {
+        "authorization": "Bearer"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_authorization"
+      }
+    },
+    {
+      "name": "bearer_tab",
+      "headers": {
+        "authorization": "Bearer\tgrad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      }
+    },
+    {
+      "name": "authorization_twice",
+      "description": "Several Authorization values are refused, whatever they hold.",
+      "headers": {
+        "authorization": [
+          "Bearer grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+          "Bearer grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+        ]
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_authorization"
+      }
+    },
+    {
+      "name": "authorization_non_ascii",
+      "description": "A byte outside visible ASCII, space and tab: refused, never a fall back to x-api-key.",
+      "headers": {
+        "authorization": "Bearer grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXwé",
+        "x-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_authorization"
+      }
+    },
+    {
+      "name": "authorization_bom",
+      "description": "Only spaces and tabs are trimmed.",
+      "headers": {
+        "authorization": "﻿Bearer grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_authorization"
+      }
+    },
+    {
+      "name": "x_api_key_refresh",
+      "headers": {
+        "x-api-key": "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK"
+      },
+      "expect": {
+        "kind": "refresh",
+        "secret": "gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK"
+      }
+    },
+    {
+      "name": "x_api_key_access_prefix_only",
+      "headers": {
+        "x-api-key": "grada_"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "x_api_key_with_scheme",
+      "description": "x-api-key holds a bare token: whitespace inside it is malformed.",
+      "headers": {
+        "x-api-key": "Bearer grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_token"
+      }
+    },
+    {
+      "name": "x_api_key_twice",
+      "headers": {
+        "x-api-key": [
+          "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+          "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+        ]
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "malformed_authorization"
+      }
+    },
+    {
+      "name": "prefix_upper_case",
+      "description": "Prefixes are case-sensitive.",
+      "headers": {
+        "authorization": "Bearer GRADA_abc"
+      },
+      "expect": {
+        "kind": "unknown",
+        "secret": "GRADA_abc"
+      }
+    },
+    {
+      "name": "x_gradiated_api_key_alone",
+      "description": "The gateway's x-gradiated-api-key reads as x-api-key does.",
+      "headers": {
+        "x-gradiated-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      }
+    },
+    {
+      "name": "x_gradiated_api_key_same_as_x_api_key",
+      "headers": {
+        "x-gradiated-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+        "x-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "api_key",
+        "secret": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      }
+    },
+    {
+      "name": "x_gradiated_api_key_conflict",
+      "description": "x-api-key and x-gradiated-api-key with different values are refused.",
+      "headers": {
+        "x-gradiated-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+        "x-api-key": "grad_other"
+      },
+      "expect": {
+        "kind": "invalid",
+        "reason": "conflicting_credentials"
+      }
+    },
+    {
+      "name": "authorization_wins_over_x_gradiated_api_key",
+      "description": "Authorization first; the others are not read (the gateway's own grad_ extraction, which refuses any conflict among the three, is stricter and unchanged).",
+      "headers": {
+        "authorization": "Bearer grada_eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A",
+        "x-gradiated-api-key": "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw"
+      },
+      "expect": {
+        "kind": "access",
+        "secret": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCIsImtpZCI6InZlYy1jdXJyZW50In0.eyJpc3MiOiJodHRwczovL2FwaS5ncmFkaWF0ZWQuY29tIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZ3JhZGlhdGVkLmNvbSIsImlhdCI6MTc2NDg0OTAwMCwiZXhwIjoxNzY0ODQ5NjAwLCJqdGkiOiJqdGktdmVjdG9yIiwic3ViIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk1IiwiY2xpZW50X2lkIjoiZ3JhZC1jbGkiLCJhenAiOiJncmFkLWNsaSIsIm9yZyI6IjAxOThhZTVhLTI1MjktN2MxYS04MDFiLWRjOWQ1Zjg3NmE5MyIsIndzIjoiMDE5OGFlNWEtMjUyOS03YzFhLTgwMWItZGM5ZDVmODc2YTk0Iiwic2NvcGUiOiJ0cmFpbmluZyBvZmZsaW5lX2FjY2VzcyIsInNpZCI6InNpZC12ZWN0b3IifQ.Oy9uAicZq8uXNIQqshVYknw04tRBxfxAceVm6JL1hA6yhXcUO3ZdrR5QgXspB_40-N-czJZq0wcPXr2Lufo87A"
       }
     }
   ]
