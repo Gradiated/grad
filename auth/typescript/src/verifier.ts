@@ -31,7 +31,7 @@ export interface Principal {
   ws: string | null;
   org: string | null;
   scopes: string[];
-  clientId: string | null;
+  clientId: string;
   act: { sub: string } | null;
   jti: string | null;
   /** Unix seconds. */
@@ -75,7 +75,8 @@ const decode = (segment: string, allowEmpty = false): Buffer | null => {
   return bytes.toString("base64url") === segment ? bytes : null;
 };
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM keeps a leading BOM, which then fails JSON as it does elsewhere.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Whether JSON `text` nests (objects and arrays) deeper than `limit`. */
 const tooDeep = (text: string, limit: number): boolean => {
@@ -144,9 +145,8 @@ const principalOf = (claims: Record<string, unknown>): Principal => {
   const { sub, ws, org, scope, client_id: clientId, act, jti } = claims;
   if (typeof sub !== "string") return fail("claims");
   if (scope !== undefined && typeof scope !== "string") return fail("claims");
-  if (clientId !== undefined && typeof clientId !== "string") {
-    return fail("claims");
-  }
+  // Every token names the client that obtained it (usage events need it).
+  if (typeof clientId !== "string" || clientId === "") return fail("claims");
   let kind: Principal["kind"];
   if (UUID.test(sub)) {
     if (typeof ws !== "string" || !UUID.test(ws)) return fail("claims");
@@ -182,7 +182,7 @@ const principalOf = (claims: Record<string, unknown>): Principal => {
     ws: kind === "user" ? (ws as string) : null,
     org: kind === "user" ? (org as string) : null,
     scopes: typeof scope === "string" ? scope.split(" ").filter(Boolean) : [],
-    clientId: typeof clientId === "string" ? clientId : null,
+    clientId,
     act: actor,
     jti: typeof jti === "string" ? jti : null,
     iat: claims.iat as number,

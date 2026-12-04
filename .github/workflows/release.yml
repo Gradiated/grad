@@ -231,8 +231,10 @@ jobs:
               (cd "$dir" && npm publish --tag "$DIST_TAG")
             elif [ -n "$NPM_TOKEN" ]; then
               echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$token_config"
-              (cd "$dir" && npm publish --tag "$DIST_TAG" --userconfig "$token_config")
+              local rc=0
+              (cd "$dir" && npm publish --tag "$DIST_TAG" --userconfig "$token_config") || rc=$?
               rm -f "$token_config"
+              return $rc
             else
               echo "::error::$name is new to npm: publish $name@$VERSION by hand once, or set the NPM_TOKEN secret, then re-run this job."
               return 1

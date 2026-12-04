@@ -39,6 +39,7 @@ const token = (k: { kid: string; privateKey: KeyObject }, nowS: number) => {
     sub: USER,
     ws: WS,
     org: WS,
+    client_id: "grad-cli",
     iat: nowS,
     exp: nowS + 600,
   })}`;

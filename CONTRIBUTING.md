@@ -174,6 +174,13 @@ These are configured on GitHub, not in this repository:
   `grad-cli` with the same workflow and environment, then delete both secrets. The crates.io
   job tries Trusted Publishing first and falls back to `CARGO_REGISTRY_TOKEN`, which needs the
   `publish-update` scope for every release after the first.
+- **A new package's first release** (`@gradiated/auth` and `gradiated-auth`, first published with
+  0.2.0-alpha.23). Either keep `NPM_TOKEN` and `CARGO_REGISTRY_TOKEN` in the `release`
+  environment for that release, or publish both by hand beforehand; the jobs skip versions
+  already published. **Then, once, configure trusted publishing for `@gradiated/auth` (npm) and
+  `gradiated-auth` (crates.io)** with the same workflow and environment. Until then a release
+  with no fallback token can't publish them: the jobs say so, and still publish the rest. A
+  re-run after a partial publish skips what is already published.
 - Docker Hub: the `gradiated` organization's public repositories `grad-server` and
   `grad-trainer`, and the repository secrets `DOCKERHUB_USERNAME` (`gradiated`, the
   organization name, for an organization access token) and `DOCKERHUB_TOKEN` (an organization

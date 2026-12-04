@@ -26,7 +26,7 @@ switch (bearer.kind) {
   case "access": {
     try {
       const principal = await verifier.verify(`grada_${bearer.secret}`);
-      // principal.kind "user" | "service", sub, ws, org, scopes, act, clientId, jti, iat, exp.
+      // principal.kind "user" | "service", sub, ws, org, scopes, act, clientId (always set), jti, iat, exp.
       // Yours: the route's policy (users, services, act.sub), its scope
       // (hasScope), and the membership of a user in ws, cached at most 15 s.
     } catch (error) {
@@ -91,13 +91,16 @@ When the token is about to expire, the session first re-reads the store, because
 
 If the refresh is refused (`invalid_grant`) but the stored token changed meanwhile, the session retries once with the stored token. Otherwise it throws `LoginRequired`, and the user runs `grad login`.
 
-`save` must replace the login atomically (write a temporary file, then rename it), because `load` also runs outside the lock. `forget(resource)` marks the last token handed out as refused, so the next call refreshes instead of reusing it.
+`save` must replace the login atomically (write a temporary file, then rename it), because `load` also runs outside the lock. If `save` fails after a refresh, the session keeps the rotated login in memory, uses it, and saves it with the next refresh. `forget(resource)` marks the last token handed out as refused, so the next call refreshes instead of reusing it.
 
 `withLockDir(configLockDir(configPath), fn)` is the cross-process lock that every Gradiated client takes around a refresh: the CLI, and the TypeScript, Python, Go and Rust libraries.
-- **Acquire:** atomically `mkdir <config>.lock.d`, then write `owner` with a random nonce, the pid and the time.
-- **Stale locks:** a lock older than 120 s is taken over by renaming it aside, so only one waiter wins.
+- **Acquire:** atomically `mkdir <config>.lock.d`, write `owner` (a random nonce, the pid, the host), and read it back. A missing or foreign owner is a lost race: try again.
+- **Stale locks:** the owner is of this host and its process is gone, or the lock is older than 60 s.
+  - A waiter takes one over only while holding `<config>.lock.d.break` (a second `mkdir`).
+  - Under it, the waiter re-checks that the same owner still holds the lock, then renames it aside.
+  - A `.break` older than 10 s was left by a crashed taker and is removed.
 - **Release:** remove the directory only while `owner` still holds your own nonce.
-- **Wait:** give up after 30 s.
+- **Wait:** every path checks the deadline and sleeps. Give up after 90 s, which is past the stale age.
 
 The token endpoint's 30 s reuse window still covers a race with a client that doesn't take the lock.
 

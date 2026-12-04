@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   rename,
@@ -7,7 +8,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 
@@ -526,6 +527,30 @@ describe("the login session", () => {
     });
   });
 
+  it("keeps a rotated login in memory when the store fails to save it, and saves it with the next refresh", async () => {
+    const { clock, fake, endpoint } = await setup();
+    const store = fileStore(file);
+    let failing = true;
+    const flaky: LoginStore = {
+      ...store,
+      save: async (login) => {
+        if (failing) throw new Error("disk full");
+        await store.save(login);
+      },
+    };
+    const s = createLoginSession({ store: flaky, endpoint, now: clock.now });
+    expect(await s.accessToken(TRAINING)).toMatch(/^grada_/);
+    failing = false;
+    // The next refresh spends the rotated token kept in memory, not the spent one.
+    await s.accessToken(INFERENCE);
+    expect(fake.revoked.size).toBe(0);
+    const saved = (await store.load()) as StoredLogin;
+    expect(saved.access[INFERENCE]).toBeDefined();
+    expect(fake.requests[1]?.refresh_token).not.toBe(
+      fake.requests[0]?.refresh_token,
+    );
+  });
+
   it("forget marks the token refused: the next call refreshes instead of reusing it from the store", async () => {
     const { fake, session } = await setup();
     const s = session();
@@ -604,6 +629,51 @@ describe("the lock directory", () => {
     await expect(stat(lock)).rejects.toThrow();
   });
 
+  it("N waiters on a stale lock, released together: one holder at a time, every one gets it", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    for (let round = 0; round < 10; round += 1) {
+      // A lock left by a crashed holder of this host (its pid is gone).
+      await mkdir(lock, { mode: 0o700 });
+      await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
+      let inside = 0;
+      let most = 0;
+      let done = 0;
+      await Promise.all(
+        Array.from({ length: 16 }, () =>
+          withLockDir(lock, async () => {
+            inside += 1;
+            most = Math.max(most, inside);
+            await new Promise((r) => setTimeout(r, 1));
+            inside -= 1;
+            done += 1;
+          }),
+        ),
+      );
+      expect(most).toBe(1);
+      expect(done).toBe(16);
+      await expect(stat(lock)).rejects.toThrow();
+    }
+  });
+
+  it("takes a crashed holder's lock at once, and waits for a live one", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
+    const started = Date.now();
+    await withLockDir(lock, async () => undefined);
+    expect(Date.now() - started).toBeLessThan(1_000);
+
+    // A live holder of another host: only age makes it stale.
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(`${lock}/owner`, `live\n1\nother-host\n0\n`);
+    await expect(
+      withLockDir(lock, async () => "never", { timeoutMs: 150 }),
+    ).rejects.toThrow(/timed out/);
+    expect(await withLockDir(lock, async () => "aged", { staleMs: 0 })).toBe(
+      "aged",
+    );
+  });
+
   it("excludes separate processes", async () => {
     const out = path.join(dir, "dist");
     execFileSync(
@@ -619,6 +689,9 @@ describe("the lock directory", () => {
     );
     const lock = configLockDir(path.join(dir, "config.json"));
     const log = path.join(dir, "log");
+    // They all start on a lock its crashed holder left.
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
     const script = `
       import { appendFileSync } from "node:fs";
       import { withLockDir } from ${JSON.stringify(path.join(out, "index.js"))};

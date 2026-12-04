@@ -1,11 +1,10 @@
 /**
- * Masking credentials in logs (spec/fixtures/auth/redaction.json), in one
- * left-to-right pass without regular expressions: every candidate is
- * decided from its runs once and then skipped, so hostile text costs linear
- * time.
+ * Masking credentials in logs (spec/fixtures/auth/redaction.json). Every
+ * position is a candidate start and overlapping matches mask their union,
+ * so a credential inside another candidate's run is still found. Linear
+ * time: the end of each character run is computed in one backward pass, so
+ * each position is tested in constant time.
  */
-
-const TOKEN_PREFIXES = ["grada_", "gradr_", "grado_"] as const;
 
 const isTokenChar = (c: number): boolean =>
   (c >= 48 && c <= 57) || // 0-9
@@ -16,80 +15,82 @@ const isTokenChar = (c: number): boolean =>
   c === 45; // -
 
 const isB64url = (c: number): boolean => c !== 46 && isTokenChar(c);
-const isUpper = (c: number): boolean => c >= 65 && c <= 90;
 const isLowerHex = (c: number): boolean =>
   (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+const isUpper = (c: number): boolean => c >= 65 && c <= 90;
 
-/** The end of the run of `accept` characters starting at `from`. */
-const runEnd = (
-  text: string,
-  from: number,
-  accept: (c: number) => boolean,
-): number => {
-  let at = from;
-  while (at < text.length && accept(text.charCodeAt(at))) at += 1;
-  return at;
-};
+const TOKEN_PREFIXES = ["grada_", "gradr_", "grado_"] as const;
 
 /** `text` with every Gradiated credential masked, its prefix kept (`grada_***`; a bare JWT becomes `jwt_***`). */
 export const redactCredentials = (text: string): string => {
-  let out = "";
-  let copied = 0;
-  let at = 0;
+  const n = text.length;
+  // runEnd[i]: where the run of such characters starting at i ends (i when
+  // text[i] is not one); nextUpper[i]: the first upper-case letter at or after i.
+  const tokenEnd = new Int32Array(n + 1);
+  const b64End = new Int32Array(n + 1);
+  const hexEnd = new Int32Array(n + 1);
+  const nextUpper = new Int32Array(n + 1);
+  tokenEnd[n] = b64End[n] = hexEnd[n] = nextUpper[n] = n;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const c = text.charCodeAt(i);
+    tokenEnd[i] = isTokenChar(c) ? (tokenEnd[i + 1] as number) : i;
+    b64End[i] = isB64url(c) ? (b64End[i + 1] as number) : i;
+    hexEnd[i] = isLowerHex(c) ? (hexEnd[i + 1] as number) : i;
+    nextUpper[i] = isUpper(c) ? i : (nextUpper[i + 1] as number);
+  }
 
-  const mask = (start: number, end: number, replacement: string) => {
-    out += text.slice(copied, start) + replacement;
-    copied = end;
-    at = end;
-  };
-
-  while (at < text.length) {
+  /** The masked span starting at `at` and its replacement, or null. */
+  const matchAt = (at: number): [number, string] | null => {
     const c = text.charCodeAt(at);
     if (c === 103 && text.startsWith("grad", at)) {
       const prefix = TOKEN_PREFIXES.find((p) => text.startsWith(p, at));
       if (prefix) {
-        const end = runEnd(text, at + prefix.length, isTokenChar);
-        if (end - (at + prefix.length) >= 20) mask(at, end, `${prefix}***`);
-        else at = Math.max(end, at + 1);
-        continue;
+        const end = tokenEnd[at + prefix.length] as number;
+        return end - at - prefix.length >= 20 ? [end, `${prefix}***`] : null;
       }
       if (text.startsWith("grad_", at)) {
         const from = at + 5;
-        const end = runEnd(text, from, isB64url);
-        let hex = end - from >= 48;
-        for (let i = from; hex && i < from + 48; i += 1) {
-          hex = isLowerHex(text.charCodeAt(i));
-        }
-        let upper = false;
-        if (!hex && end - from >= 43) {
-          for (let i = from; !upper && i < from + 43; i += 1) {
-            upper = isUpper(text.charCodeAt(i));
-          }
-        }
-        if (hex || upper) mask(at, end, "grad_***");
-        else at = Math.max(end, at + 1);
-        continue;
+        const end = b64End[from] as number;
+        const hex = (hexEnd[from] as number) - from >= 48;
+        const cloud =
+          end - from >= 43 && (nextUpper[from] as number) < from + 43;
+        return hex || cloud ? [end, "grad_***"] : null;
       }
+      return null;
     }
-    if (
-      c === 101 &&
-      text.startsWith("eyJ", at) &&
-      (at === 0 || !isB64url(text.charCodeAt(at - 1)))
-    ) {
-      const first = runEnd(text, at + 3, isB64url);
-      let end = -1;
-      if (first - at - 3 >= 8 && text.startsWith(".eyJ", first)) {
-        const second = runEnd(text, first + 4, isB64url);
-        if (second - first - 4 >= 8 && text.charCodeAt(second) === 46) {
-          const third = runEnd(text, second + 1, isB64url);
-          if (third - second - 1 >= 8) end = third;
-        }
-      }
-      if (end > 0) mask(at, end, "jwt_***");
-      else at = first;
+    if (c === 101 && text.startsWith("eyJ", at)) {
+      const first = b64End[at + 3] as number;
+      if (first - at - 3 < 8 || !text.startsWith(".eyJ", first)) return null;
+      const second = b64End[first + 4] as number;
+      if (second - first - 4 < 8 || text.charCodeAt(second) !== 46) return null;
+      const third = b64End[second + 1] as number;
+      return third - second - 1 >= 8 ? [third, "jwt_***"] : null;
+    }
+    return null;
+  };
+
+  let out = "";
+  let copied = 0;
+  /** The span being masked: its start, end and replacement. */
+  let start = -1;
+  let end = -1;
+  let label = "";
+  for (let at = 0; at < n; at += 1) {
+    const match = matchAt(at);
+    if (!match) continue;
+    if (start >= 0 && at < end) {
+      end = Math.max(end, match[0]);
       continue;
     }
-    at += 1;
+    if (start >= 0) {
+      out += text.slice(copied, start) + label;
+      copied = end;
+    }
+    [start, end, label] = [at, match[0], match[1]];
+  }
+  if (start >= 0) {
+    out += text.slice(copied, start) + label;
+    copied = end;
   }
 
   return out + text.slice(copied);

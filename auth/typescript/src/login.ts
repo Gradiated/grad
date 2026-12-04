@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import {
   mkdir,
   readFile,
@@ -86,6 +87,9 @@ export const createLoginSession = (
   const inFlight = new Map<string, Promise<string>>();
   /** Tokens forgotten per resource: refused by a service, never reused. */
   const forgotten = new Map<string, string>();
+  /** A rotated login the store failed to save: used (and saved again) until it is saved. */
+  let unsaved: StoredLogin | null = null;
+  const load = async () => unsaved ?? (await options.store.load());
 
   const usableFor =
     (resource: string) =>
@@ -101,7 +105,7 @@ export const createLoginSession = (
 
   const refreshed = async (resource: string): Promise<string> => {
     const usable = usableFor(resource);
-    const outside = await options.store.load();
+    const outside = await load();
     if (!outside) throw required();
     const stored = outside.access[resource];
     if (usable(stored)) {
@@ -110,7 +114,7 @@ export const createLoginSession = (
     }
 
     return options.store.lock(async () => {
-      let login = await options.store.load();
+      let login = await load();
       if (!login) throw required();
       const current = login.access[resource];
       if (usable(current)) {
@@ -125,7 +129,7 @@ export const createLoginSession = (
         if (!(error instanceof OAuthError) || error.error !== "invalid_grant") {
           throw error;
         }
-        const again = await options.store.load();
+        const again = await load();
         if (!again || again.refreshToken === login.refreshToken) {
           throw required();
         }
@@ -155,12 +159,18 @@ export const createLoginSession = (
         token: response.accessToken,
         expiresAt: expiresAt(response, now()),
       };
-      await options.store.save(
-        quiet({
-          refreshToken: response.refreshToken ?? login.refreshToken,
-          access: { ...login.access, [resource]: access },
-        }),
-      );
+      const next = quiet({
+        refreshToken: response.refreshToken ?? login.refreshToken,
+        access: { ...login.access, [resource]: access },
+      });
+      try {
+        await options.store.save(next);
+        unsaved = null;
+      } catch {
+        // The refresh token is spent: keep its rotation in memory and save
+        // it again with the next refresh, rather than lose the login.
+        unsaved = next;
+      }
       memory.set(resource, access);
 
       return access.token;
@@ -187,9 +197,9 @@ export const createLoginSession = (
 };
 
 export interface LockOptions {
-  /** A lock older than this is taken over (default 120 s, past any token request). */
+  /** A lock older than this is taken over (default 60 s, past any token request). */
   staleMs?: number;
-  /** How long to wait for the lock (default 30 s). */
+  /** How long to wait for the lock (default 90 s, past the stale age). */
   timeoutMs?: number;
 }
 
@@ -197,16 +207,50 @@ export interface LockOptions {
 export const configLockDir = (configPath: string): string =>
   `${configPath}.lock.d`;
 
+/** A takeover marker older than this was left by a crashed taker. */
+const BREAK_STALE_MS = 10_000;
+
+interface Owner {
+  nonce: string;
+  pid: number;
+  host: string;
+}
+
+const readOwner = async (lockDir: string): Promise<Owner | null> => {
+  const text = await readFile(`${lockDir}/owner`, "utf8").catch(() => null);
+  const [nonce, pid, host] = (text ?? "").split("\n");
+  return nonce && pid && host !== undefined
+    ? { nonce, pid: Number(pid), host }
+    : null;
+};
+
+/** Whether a process of this host with `pid` is gone (EPERM: it exists, not ours). */
+const processGone = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+};
+
 /**
  * Runs `fn` holding the lock directory `lockDir`: the cross-process lock
- * every Gradiated client takes (the CLI, and the TypeScript, Python, Go and
- * Rust libraries) around a refresh, portable and the same everywhere:
+ * every Gradiated client takes around a refresh (the CLI, and the
+ * TypeScript, Python, Go and Rust libraries), portable and the same
+ * everywhere (spec/fixtures/auth/README.md):
  *
- * - acquire: `mkdir` (atomic; mode 0700), then write `owner` (a random
- *   nonce, the pid and the time);
- * - wait: retry every 25-75 ms until `timeoutMs`;
- * - a lock older than `staleMs` (by the directory's mtime) is taken over by
- *   renaming it aside first (only one taker wins the rename) and removing it;
+ * - acquire: `mkdir` (atomic, mode 0700), write `owner` (nonce, pid, host)
+ *   and read it back; a missing or foreign owner means another waiter took
+ *   the lock over meanwhile: try again;
+ * - stale: an owner of this host whose process is gone, or a lock older
+ *   than `staleMs` (by the directory's mtime);
+ * - take over a stale lock only while holding `<lockDir>.break` (a second
+ *   `mkdir`), re-checking under it that the same owner still holds it, by
+ *   renaming it aside and removing it; a `.break` older than 10 s is left
+ *   from a crashed taker and removed;
+ * - every wait checks the deadline and sleeps 25-75 ms;
  * - release: remove `owner` and the directory, only while `owner` still
  *   holds this holder's nonce.
  */
@@ -215,32 +259,72 @@ export const withLockDir = async <T>(
   fn: () => Promise<T>,
   options: LockOptions = {},
 ): Promise<T> => {
-  const staleMs = options.staleMs ?? 120_000;
-  const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+  const staleMs = options.staleMs ?? 60_000;
+  const deadline = Date.now() + (options.timeoutMs ?? 90_000);
   const nonce = randomBytes(16).toString("hex");
-  const owner = `${lockDir}/owner`;
+  const host = hostname();
+  const breakDir = `${lockDir}.break`;
 
-  for (;;) {
+  const stale = async (): Promise<Owner | "unowned" | null> => {
+    const info = await stat(lockDir).catch(() => null);
+    if (!info) return null;
+    const owner = await readOwner(lockDir);
+    if (owner && owner.host === host && processGone(owner.pid)) return owner;
+    if (Date.now() - info.mtimeMs < staleMs) return null;
+    return owner ?? "unowned";
+  };
+
+  const takeOver = async (seen: Owner | "unowned"): Promise<void> => {
     try {
-      await mkdir(lockDir, { mode: 0o700 });
-      await writeFile(owner, `${nonce}\n${process.pid}\n${Date.now()}\n`, {
-        mode: 0o600,
-      });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      await mkdir(breakDir, { mode: 0o700 });
+    } catch {
+      const info = await stat(breakDir).catch(() => null);
+      if (info && Date.now() - info.mtimeMs >= BREAK_STALE_MS) {
+        await rmdir(breakDir).catch(() => undefined);
+      }
+      return;
     }
     try {
-      const info = await stat(lockDir);
-      if (Date.now() - info.mtimeMs >= staleMs) {
+      // Still the lock we judged stale? A new holder may have replaced it.
+      const owner = await readOwner(lockDir);
+      const same =
+        seen === "unowned" ? owner === null : owner?.nonce === seen.nonce;
+      if (same && (await stale()) !== null) {
         const aside = `${lockDir}.stale-${nonce}`;
         await rename(lockDir, aside);
         await rm(aside, { recursive: true, force: true });
-        continue;
       }
     } catch {
-      // Released, or another waiter took it over: try again.
-      continue;
+      // Gone already, or not ours to move: wait again.
+    } finally {
+      await rmdir(breakDir).catch(() => undefined);
+    }
+  };
+
+  for (;;) {
+    let created = false;
+    try {
+      await mkdir(lockDir, { mode: 0o700 });
+      created = true;
+      await writeFile(
+        `${lockDir}/owner`,
+        `${nonce}\n${process.pid}\n${host}\n${Date.now()}\n`,
+        { mode: 0o600 },
+      );
+      if ((await readOwner(lockDir))?.nonce === nonce) break;
+    } catch (error) {
+      if (!created && (error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw error;
+      }
+      if (created) {
+        // Our directory was moved away mid-write, or the write failed.
+        const owner = await readOwner(lockDir);
+        if (!owner) await rmdir(lockDir).catch(() => undefined);
+      }
+    }
+    if (!created) {
+      const seen = await stale();
+      if (seen !== null) await takeOver(seen);
     }
     if (Date.now() >= deadline) {
       throw new Error(`timed out waiting for the lock ${lockDir}`);
@@ -253,9 +337,8 @@ export const withLockDir = async <T>(
   try {
     return await fn();
   } finally {
-    const held = await readFile(owner, "utf8").catch(() => "");
-    if (held.startsWith(`${nonce}\n`)) {
-      await unlink(owner).catch(() => undefined);
+    if ((await readOwner(lockDir))?.nonce === nonce) {
+      await unlink(`${lockDir}/owner`).catch(() => undefined);
       await rmdir(lockDir).catch(() => undefined);
     }
   }

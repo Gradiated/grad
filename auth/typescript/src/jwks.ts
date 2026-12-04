@@ -91,10 +91,11 @@ export const parseJwks = (jwks: unknown): Map<string, KeyObject> => {
     if (jwk.kty !== "EC" || jwk.crv !== "P-256" || "d" in jwk) continue;
     if (jwk.alg !== undefined && jwk.alg !== "ES256") continue;
     if (jwk.use !== undefined && jwk.use !== "sig") continue;
+    // 32 bytes in canonical base64url (no set trailing bits), as Rust reads them.
     const coordinate = (value: unknown) =>
       typeof value === "string" &&
       /^[A-Za-z0-9_-]{43}$/.test(value) &&
-      Buffer.from(value, "base64url").length === 32;
+      Buffer.from(value, "base64url").toString("base64url") === value;
     if (!coordinate(jwk.x) || !coordinate(jwk.y)) continue;
     try {
       keys.set(
