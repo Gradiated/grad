@@ -132,6 +132,14 @@ export const EnvironmentSchema = z.object({
    * console). Another client's token, a third-party app's, is refused.
    */
   GRAD_CLOUD_USER_CLIENTS: optionalString,
+  /** Cloud: the product API's OAuth token endpoint (client credentials, token exchange). */
+  GRAD_CLOUD_TOKEN_URL: optionalString,
+  /** Cloud: grad-server's OAuth client at the token endpoint. */
+  GRAD_CLOUD_CLIENT_ID: z.string().trim().min(1).default("service:grad"),
+  /** Cloud: the projected service-account token grad-server authenticates with (re-read per request). */
+  GRAD_CLOUD_CLIENT_ASSERTION_FILE: optionalString,
+  /** Cloud: the product's internal routes' resource URI (default: GRAD_CLOUD_JWT_ISSUER + /internal). */
+  GRAD_CLOUD_INTERNAL_AUDIENCE: optionalString,
   /** BILLING_MODE=cloud: billing's base URL (`/check`, `/usage-events`). */
   GRAD_CLOUD_BILLING_URL: optionalString,
   /** BILLING_MODE=cloud: the versioned price list. */
@@ -329,7 +337,21 @@ export const parseServerEnvironment = (
       "CLOUD_SERVICE_TOKEN",
     ]);
   }
+  if (
+    Boolean(env.GRAD_CLOUD_TOKEN_URL) !==
+    Boolean(env.GRAD_CLOUD_CLIENT_ASSERTION_FILE)
+  ) {
+    throw new Error(
+      "Set GRAD_CLOUD_TOKEN_URL and GRAD_CLOUD_CLIENT_ASSERTION_FILE together (grad-server's client at the product's token endpoint).",
+    );
+  }
+  if (env.GRAD_CLOUD_TOKEN_URL && !env.GRAD_CLOUD_JWT_ISSUER) {
+    throw new Error(
+      "GRAD_CLOUD_TOKEN_URL needs GRAD_CLOUD_JWT_ISSUER (the resource URIs derive from it).",
+    );
+  }
   for (const name of [
+    "GRAD_CLOUD_TOKEN_URL",
     "CLOUD_INTERNAL_API_URL",
     "GRAD_CLOUD_JWKS_URL",
     "GRAD_CLOUD_BILLING_URL",

@@ -5,6 +5,14 @@ import type { EvalModelResolver } from "./cloud/gateway.js";
 import type { Verifier } from "@gradiated/auth";
 
 import type { LegacyServiceVerifier } from "./cloud/jwt.js";
+import type { TokenClient } from "./cloud/token-client.js";
+
+/** grad-server's token client and the resource URIs of docs/AUTH_TOKENS.md §2. */
+export interface CloudTokens {
+  client: TokenClient;
+  /** The product's internal routes. */
+  internal: string;
+}
 import type { CloudPrices } from "./cloud/prices.js";
 import type { ModelCatalog } from "./catalog.js";
 import type { Clock } from "./clock.js";
@@ -186,6 +194,8 @@ export interface AppDependencies {
   evalModels?: EvalModelResolver | null | undefined;
   /** Cloud only: verifies `grada_` access tokens for grad (the training audience). */
   jwt?: Verifier | null | undefined;
+  /** Cloud only: grad-server's tokens from the product's token endpoint, and the resources it asks for. */
+  cloudTokens?: CloudTokens | null | undefined;
   /** Cloud only: today's bare service JWTs on the internal listener, until they are retired. */
   legacyServiceJwt?: LegacyServiceVerifier | null | undefined;
   /** Cloud only: the versioned price list (polled by the maintenance tick). */

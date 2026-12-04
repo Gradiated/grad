@@ -16,6 +16,7 @@ import {
   createLegacyVerifier,
 } from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
+import { createTokenClient } from "./cloud/token-client.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
 import {
   createCloudIntegrations,
@@ -105,6 +106,20 @@ export const buildDependencies = async (
     jwks && env.GRAD_CLOUD_LEGACY_SERVICE_JWTS
       ? createLegacyServiceVerifier({ keys: jwks, issuer, clock })
       : null;
+  const cloudTokens =
+    env.GRAD_CLOUD_TOKEN_URL && env.GRAD_CLOUD_CLIENT_ASSERTION_FILE
+      ? {
+          client: createTokenClient({
+            tokenUrl: env.GRAD_CLOUD_TOKEN_URL,
+            clientId: env.GRAD_CLOUD_CLIENT_ID,
+            assertionFile: env.GRAD_CLOUD_CLIENT_ASSERTION_FILE,
+            clock,
+          }),
+          internal:
+            env.GRAD_CLOUD_INTERNAL_AUDIENCE ??
+            `${issuer.replace(/\/+$/, "")}/internal`,
+        }
+      : null;
   const auth =
     env.AUTH_MODE === "cloud"
       ? createCloudAuth({
@@ -169,6 +184,7 @@ export const buildDependencies = async (
     auth,
     jwt,
     legacyServiceJwt,
+    cloudTokens,
     prices,
     billing: prices
       ? createCloudBilling({

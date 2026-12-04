@@ -3,7 +3,9 @@ import {
   generateKeyPairSync,
   randomBytes,
   randomUUID,
+  createPublicKey,
   sign as signWith,
+  verify as verifyWith,
   type KeyObject,
 } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -25,7 +27,10 @@ import pg from "pg";
  *   check and usage-event ingest (deduplicated by event_id, amounts checked);
  * - the inference gateway's chat completions (eval lane headers recorded,
  *   proxied to an OpenAI-compatible upstream) and eval-only Versions;
- * - `training/traces:pull` for the `gradiated` source.
+ * - `training/traces:pull` for the `gradiated` source;
+ * - the token endpoint (`/api/auth/oauth2/token`) for `service:grad`:
+ *   client credentials and RFC 8693 token exchange, the client
+ *   authenticated by its service-account token (`serviceAccountToken`).
  *
  * `/_control/*` routes drive it from any language (keys, tokens, balances,
  * gateway records).
@@ -128,6 +133,12 @@ export interface FakeCloudApi {
   ): string;
   /** Today's bare service JWT for grad's internal listener. */
   serviceJwt(workspace: string, scopes: string[]): string;
+  /** GRAD_CLOUD_TOKEN_URL. */
+  tokenUrl: string;
+  /** The projected service-account token the token endpoint accepts for service:grad. */
+  serviceAccountToken: string;
+  /** Token requests in order, client_assertion included. */
+  tokenRequests: Array<Record<string, string>>;
   /** Adds a signing key (the JWKS keeps the previous one); returns its kid. */
   rotateSigningKey(): string;
   /** workspace → remaining balance in nano-USD; missing: unlimited. */
@@ -184,6 +195,11 @@ const readJson = async (
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
   const text = Buffer.concat(chunks).toString("utf8");
+  if (
+    req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")
+  ) {
+    return Object.fromEntries(new URLSearchParams(text));
+  }
 
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 };
@@ -433,6 +449,144 @@ export const startFakeCloudApi = async (
   const serviceJwt = (workspace: string, scopes: string[]) =>
     signJwt({ sub: "service:inference", ws: workspace, org: ORG_ID, scopes });
 
+  /** The claims of one of our access tokens (without grada_), or null. */
+  const verifiedAccess = (token: string): Record<string, unknown> | null => {
+    const [head, body, signature] = token.split(".");
+    if (!head || !body || !signature) return null;
+    const header = JSON.parse(
+      Buffer.from(head, "base64url").toString(),
+    ) as Record<string, unknown>;
+    const key = signingKeys.find((k) => k.kid === header.kid);
+    if (!key || header.alg !== "ES256" || header.typ !== "at+jwt") return null;
+    const ok = verifyWith(
+      "sha256",
+      Buffer.from(`${head}.${body}`),
+      {
+        key: createPublicKey(key.key),
+        dsaEncoding: "ieee-p1363",
+      },
+      Buffer.from(signature, "base64url"),
+    );
+    if (!ok) return null;
+    const claims = JSON.parse(
+      Buffer.from(body, "base64url").toString(),
+    ) as Record<string, unknown>;
+
+    return claims.iss === url && Number(claims.exp) > nowSeconds()
+      ? claims
+      : null;
+  };
+
+  const tokenRequests: Array<Record<string, string>> = [];
+  const SA_TOKEN = "k8s-projected-sa-token-for-grad-server";
+  // service:grad's client-credentials scopes, one per request, on the
+  // internal resource only. models:* come only by token exchange; there is no
+  // inference resource and no traces:pull yet.
+  const SERVICE_SCOPES: Record<string, string[]> = {
+    internal: [
+      "billing:check",
+      "billing:usage",
+      "billing:prices",
+      "integrations:resolve",
+    ],
+  };
+  // Only first-party clients' user tokens are exchanged.
+  const FIRST_PARTY = ["grad-cli", "gradiated-console"];
+  const DELEGATED_SCOPES = ["models:deploy", "models:read"];
+
+  /** The product's token endpoint, for service:grad only. */
+  const tokenEndpoint = (form: Record<string, string>): [number, unknown] => {
+    tokenRequests.push(form);
+    const oauthError = (error: string, status = 400): [number, unknown] => [
+      status,
+      { error, error_description: `fake: ${error}` },
+    ];
+    if (
+      form.client_id !== "service:grad" ||
+      form.client_assertion_type !==
+        "urn:gradiated:params:oauth:client-assertion-type:kubernetes-service-account" ||
+      form.client_assertion !== SA_TOKEN
+    ) {
+      return oauthError("invalid_client", 401);
+    }
+    const audience = form.resource === `${url}/internal` ? "internal" : null;
+    if (!audience) return oauthError("invalid_target");
+    const scopes = (form.scope ?? "").split(" ").filter(Boolean);
+    const now = nowSeconds();
+
+    if (form.grant_type === "client_credentials") {
+      if (
+        scopes.length !== 1 ||
+        !scopes.every((s) => SERVICE_SCOPES[audience]?.includes(s))
+      ) {
+        return oauthError("invalid_scope");
+      }
+      return [
+        200,
+        {
+          access_token: serviceAccessToken(
+            scopes,
+            {
+              aud: form.resource,
+            },
+            "service:grad",
+          ),
+          token_type: "Bearer",
+          expires_in: 600,
+          scope: scopes.join(" "),
+        },
+      ];
+    }
+    if (form.grant_type === "urn:ietf:params:oauth:grant-type:token-exchange") {
+      if (
+        form.subject_token_type !==
+        "urn:ietf:params:oauth:token-type:access_token"
+      ) {
+        return oauthError("invalid_request");
+      }
+      const subject = verifiedAccess(form.subject_token ?? "");
+      if (
+        !subject ||
+        subject.aud !== url ||
+        typeof subject.ws !== "string" ||
+        subject.act !== undefined ||
+        !FIRST_PARTY.includes(String(subject.client_id))
+      ) {
+        return oauthError("invalid_grant");
+      }
+      if (
+        audience !== "internal" ||
+        scopes.length === 0 ||
+        !scopes.every((s) => DELEGATED_SCOPES.includes(s))
+      ) {
+        return oauthError("invalid_scope");
+      }
+      const exp = Math.min(Number(subject.exp), now + 300);
+      return [
+        200,
+        {
+          access_token: accessToken({
+            sub: subject.sub,
+            org: subject.org,
+            ws: subject.ws,
+            act: { sub: "service:grad" },
+            client_id: "service:grad",
+            azp: "service:grad",
+            aud: form.resource,
+            scope: scopes.join(" "),
+            iat: now,
+            exp,
+          }),
+          token_type: "Bearer",
+          expires_in: exp - now,
+          issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          scope: scopes.join(" "),
+        },
+      ];
+    }
+    return oauthError("unsupported_grant_type");
+  };
+
   const ingest = (body: Record<string, unknown>): [number, unknown] => {
     const events = (
       Array.isArray(body.events) ? body.events : []
@@ -662,6 +816,16 @@ export const startFakeCloudApi = async (
           }
           return send(200, { keys: signingKeys.map((k) => k.jwk) });
         }
+        if (path === "/api/auth/oauth2/token" && method === "POST") {
+          if (failure?.path === path) {
+            failure.remaining -= 1;
+            return send(failure.status, { error: "server_error" });
+          }
+          const [status, payload] = tokenEndpoint(
+            body as Record<string, string>,
+          );
+          return send(status, payload);
+        }
         if (path.startsWith("/_control/")) {
           const [status, payload] = await control(path, body);
           return send(status, payload);
@@ -753,6 +917,9 @@ export const startFakeCloudApi = async (
     consoleToken,
     serviceAccessToken,
     serviceJwt,
+    tokenUrl: `${url}/api/auth/oauth2/token`,
+    serviceAccountToken: SA_TOKEN,
+    tokenRequests,
     rotateSigningKey,
     balances,
     suspended,
