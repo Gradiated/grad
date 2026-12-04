@@ -1,8 +1,28 @@
 # @gradiated/auth
 
-Gradiated access tokens for services and clients: finding the credential in a request, verifying `grada_` access tokens against the product API's JWKS, and the OAuth clients (refresh-token rotation, client credentials, token exchange). The standard is [`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) in Gradiated/gradiated. The Rust crate `gradiated-auth` has the same API.
+Gradiated access tokens for services and clients: finding the credential in a request, verifying `grada_` access tokens against the product API's JWKS, and the OAuth clients (refresh-token rotation, client credentials, token exchange). The standard is [`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) in Gradiated/gradiated. The Rust crate `gradiated-auth` (`auth/rust`) has the same verifying API.
 
-The package has no dependencies and needs Node 20 or later. Versions move in lockstep with grad releases. Pin an exact version (`"@gradiated/auth": "0.2.0-alpha.23"`).
+The package has no runtime dependencies and needs Node 20 or later.
+
+## Installing: internal, not published
+
+`@gradiated/auth` isn't on npm (`"private": true`), because it is internal to Gradiated's services.
+- **In this repository**, grad-server uses it by path: `"@gradiated/auth": "link:../../auth/typescript"`.
+- **Elsewhere** (the product API, MCP), add a git dependency pinned to a full grad commit. grad is public, so no token is needed:
+
+  ```json
+  "@gradiated/auth": "github:Gradiated/grad#<full commit sha>&path:auth/typescript"
+  ```
+
+  pnpm builds a git-hosted package through its `prepare` script (`tsc`). It installs the package's devDependencies for that, then installs `dist/`. With pnpm 10, allow the build once in the consuming workspace:
+
+  ```json
+  "pnpm": { "onlyBuiltDependencies": ["@gradiated/auth"] }
+  ```
+
+  After that, `pnpm install --frozen-lockfile` works the same in CI and in Docker builds. Move the pin by changing the sha. The lockfile records the commit, so the build is reproducible.
+
+The SDKs carry the client half (login, refresh, the config lock, the token endpoint) themselves. `@gradiated/grad` contains a checked copy of `client.ts`, `login.ts` and `lock.ts`, so SDK users never install this package.
 
 ## Services: verify a request
 
@@ -93,14 +113,11 @@ If the refresh is refused (`invalid_grant`) but the stored token changed meanwhi
 
 `save` must replace the login atomically (write a temporary file, then rename it), because `load` also runs outside the lock. If `save` fails after a refresh, the session keeps the rotated login in memory, uses it, and saves it with the next refresh. `forget(resource)` marks the last token handed out as refused, so the next call refreshes instead of reusing it.
 
-`withLockDir(configLockDir(configPath), fn)` is the cross-process lock that every Gradiated client takes around a refresh: the CLI, and the TypeScript, Python, Go and Rust libraries.
-- **Acquire:** atomically `mkdir <config>.lock.d`, write `owner` (a random nonce, the pid, the host), and read it back. A missing or foreign owner is a lost race: try again.
-- **Stale locks:** the owner is of this host and its process is gone, or the lock is older than 60 s.
-  - A waiter takes one over only while holding `<config>.lock.d.break` (a second `mkdir`).
-  - Under it, the waiter re-checks that the same owner still holds the lock, then renames it aside.
-  - A `.break` older than 10 s was left by a crashed taker and is removed.
-- **Release:** remove the directory only while `owner` still holds your own nonce.
-- **Wait:** every path checks the deadline and sleeps. Give up after 90 s, which is past the stale age.
+`withLockDir(configLockDir(configPath), fn)` is the cross-process lock that every Gradiated client takes around a refresh: the CLI and the TypeScript, Python, Go and Rust SDKs. The protocol is written down once, in [`spec/fixtures/auth/README.md`](../../spec/fixtures/auth/README.md#the-config-lock-one-protocol-for-every-client):
+- `mkdir <config>.lock.d`, then an owner file (nonce, pid, host with its PID namespace) created exclusively and read back.
+- A crashed holder's lock is taken over at once. That requires its pid to be gone, on the same host, in the same PID namespace. Any lock or `.break` 60 s old is taken over too.
+- A takeover holds `.break`, which has an owner of its own. Removing a lock or a `.break` moves it aside, checks that it is still the one judged stale, and puts it back if it isn't. Release works the same way, so a paused taker or a late holder never removes someone else's lock.
+- A waiter gives up after 90 s.
 
 The token endpoint's 30 s reuse window still covers a race with a client that doesn't take the lock.
 

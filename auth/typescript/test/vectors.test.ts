@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   AuthError,
+  classifyToken,
   createVerifier,
   parseBearer,
   parseJwks,
@@ -55,6 +56,11 @@ const bearer = load<{
   cases: Array<{
     name: string;
     headers: Record<string, string | string[]>;
+    expect: Record<string, string>;
+  }>;
+  classify: Array<{
+    name: string;
+    token: string;
     expect: Record<string, string>;
   }>;
 }>("bearer.json");
@@ -132,6 +138,17 @@ describe("spec/fixtures/auth vectors", () => {
         const secret = c.token.slice(6, 30);
         if (secret) expect((error as Error).message).not.toContain(secret);
       }
+    },
+  );
+
+  it("has classify vectors", () => {
+    expect(bearer.classify.length).toBeGreaterThan(15);
+  });
+
+  it.each(bearer.classify.map((c) => [c.name, c] as const))(
+    "classify: %s",
+    (_name, c) => {
+      expect(classifyToken(c.token)).toEqual(c.expect);
     },
   );
 

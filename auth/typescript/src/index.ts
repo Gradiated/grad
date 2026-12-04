@@ -58,10 +58,15 @@ export {
 } from "./jwks.js";
 export {
   configLockDir,
-  createLoginSession,
-  LoginRequired,
+  LOCK_STALE_MS,
+  LOCK_TIMEOUT_MS,
+  lockHost,
   withLockDir,
   type LockOptions,
+} from "./lock.js";
+export {
+  createLoginSession,
+  LoginRequired,
   type LoginSession,
   type LoginSessionOptions,
   type LoginStore,

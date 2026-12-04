@@ -23,6 +23,8 @@ const TOKEN_PREFIXES = ["grada_", "gradr_", "grado_"] as const;
 
 /** `text` with every Gradiated credential masked, its prefix kept (`grada_***`; a bare JWT becomes `jwt_***`). */
 export const redactCredentials = (text: string): string => {
+  // Every credential starts with "grad" or "eyJ": nothing to scan (or allocate) otherwise.
+  if (!text.includes("grad") && !text.includes("eyJ")) return text;
   const n = text.length;
   // runEnd[i]: where the run of such characters starting at i ends (i when
   // text[i] is not one); nextUpper[i]: the first upper-case letter at or after i.

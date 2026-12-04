@@ -40,7 +40,8 @@ export type HeaderSource =
   | ((name: string) => string | readonly string[] | null | undefined);
 
 /** Whitespace, a control character or a comma (a joined repeated header) inside a token. */
-const NOT_TOKEN = /[\s\u0000-\u001f\u007f,]/;
+/** ASCII space and controls, DEL and a comma: never part of a token (only ASCII counts). */
+const NOT_TOKEN = /[\u0000-\u0020\u007f,]/;
 
 /**
  * Classifies one token by its prefix and imposes nothing else: a `grad_` key

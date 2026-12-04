@@ -2,6 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rename,
   rm,
@@ -28,6 +29,7 @@ import {
   tokenExp,
   withLockDir,
   configLockDir,
+  lockHost,
   type LoginStore,
   type StoredLogin,
 } from "../src/index.js";
@@ -634,7 +636,7 @@ describe("the lock directory", () => {
     for (let round = 0; round < 10; round += 1) {
       // A lock left by a crashed holder of this host (its pid is gone).
       await mkdir(lock, { mode: 0o700 });
-      await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
+      await writeFile(`${lock}/owner`, `dead\n999999999\n${lockHost()}\n0\n`);
       let inside = 0;
       let most = 0;
       let done = 0;
@@ -658,7 +660,7 @@ describe("the lock directory", () => {
   it("takes a crashed holder's lock at once, and waits for a live one", async () => {
     const lock = configLockDir(path.join(dir, "config.json"));
     await mkdir(lock, { mode: 0o700 });
-    await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${lockHost()}\n0\n`);
     const started = Date.now();
     await withLockDir(lock, async () => undefined);
     expect(Date.now() - started).toBeLessThan(1_000);
@@ -672,6 +674,126 @@ describe("the lock directory", () => {
     expect(await withLockDir(lock, async () => "aged", { staleMs: 0 })).toBe(
       "aged",
     );
+  });
+
+  it("a paused taker never removes the lock another waiter took meanwhile", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    // A crashed holder's lock: both A and B judge it stale.
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${lockHost()}\n0\n`);
+    let inside = 0;
+    let most = 0;
+    const enter = async (hold: Promise<void>) => {
+      inside += 1;
+      most = Math.max(most, inside);
+      await hold;
+      inside -= 1;
+    };
+    let resumeA!: () => void;
+    let aPaused!: () => void;
+    const aIsPaused = new Promise<void>((r) => (aPaused = r));
+    let aEntered = false;
+    // A pauses between its re-check and its move, holding `.break`.
+    const a = withLockDir(
+      lock,
+      async () => {
+        aEntered = true;
+        await enter(Promise.resolve());
+      },
+      {
+        beforeTakeoverMove: () =>
+          new Promise<void>((resolve) => {
+            aPaused();
+            resumeA = resolve;
+          }),
+      },
+    );
+    await aIsPaused;
+    // B ages A's `.break` out, takes the crashed lock over and holds it.
+    let bHolds!: () => void;
+    const bHolding = new Promise<void>((r) => (bHolds = r));
+    let releaseB!: () => void;
+    const b = withLockDir(
+      lock,
+      () =>
+        enter(
+          new Promise<void>((resolve) => {
+            bHolds();
+            releaseB = resolve;
+          }),
+        ),
+      { staleMs: 100 },
+    );
+    await bHolding;
+    const bOwner = await readFile(`${lock}/owner`, "utf8");
+    // A wakes and moves "the stale lock": it is B's, so it goes back.
+    resumeA();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(aEntered).toBe(false);
+    expect(await readFile(`${lock}/owner`, "utf8")).toBe(bOwner);
+    releaseB();
+    await Promise.all([a, b]);
+    expect(aEntered).toBe(true);
+    expect(most).toBe(1);
+    await expect(stat(lock)).rejects.toThrow();
+    expect(
+      (await readdir(dir)).filter((f) => f.startsWith("config.json.lock")),
+    ).toEqual([]);
+  });
+
+  it("leaves a live taker's .break alone and removes a crashed taker's at once", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    await mkdir(lock, { mode: 0o700 });
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${lockHost()}\n0\n`);
+    // A live taker (this process) holds .break: no takeover meanwhile.
+    await mkdir(`${lock}.break`, { mode: 0o700 });
+    await writeFile(
+      `${lock}.break/owner`,
+      `taker\n${process.pid}\n${lockHost()}\n0\n`,
+    );
+    await expect(
+      withLockDir(lock, async () => "never", { timeoutMs: 300 }),
+    ).rejects.toThrow(/timed out/);
+    expect(await readFile(`${lock}.break/owner`, "utf8")).toContain("taker");
+    // A crashed taker's .break: removed, then the lock is taken over.
+    await writeFile(
+      `${lock}.break/owner`,
+      `taker\n999999999\n${lockHost()}\n0\n`,
+    );
+    const started = Date.now();
+    expect(await withLockDir(lock, async () => "ok")).toBe("ok");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await expect(stat(`${lock}.break`)).rejects.toThrow();
+  });
+
+  it.runIf(process.platform === "linux")(
+    "trusts a pid only in its own PID namespace (same host name, another namespace: age only)",
+    async () => {
+      expect(lockHost()).toMatch(/#pidns=\d+$/);
+      const lock = configLockDir(path.join(dir, "config.json"));
+      await mkdir(lock, { mode: 0o700 });
+      await writeFile(
+        `${lock}/owner`,
+        `other-ns\n999999999\n${hostname()}#pidns=1\n0\n`,
+      );
+      await expect(
+        withLockDir(lock, async () => "never", { timeoutMs: 200 }),
+      ).rejects.toThrow(/timed out/);
+      expect(await withLockDir(lock, async () => "aged", { staleMs: 0 })).toBe(
+        "aged",
+      );
+    },
+  );
+
+  it("a holder's owner file is never overwritten by a writer whose directory was replaced", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    await withLockDir(lock, async () => {
+      const owner = await readFile(`${lock}/owner`, "utf8");
+      await expect(
+        writeFile(`${lock}/owner`, "late\n1\nh\n0\n", { flag: "wx" }),
+      ).rejects.toThrow();
+      expect(await readFile(`${lock}/owner`, "utf8")).toBe(owner);
+    });
   });
 
   it("excludes separate processes", async () => {
@@ -691,7 +813,7 @@ describe("the lock directory", () => {
     const log = path.join(dir, "log");
     // They all start on a lock its crashed holder left.
     await mkdir(lock, { mode: 0o700 });
-    await writeFile(`${lock}/owner`, `dead\n999999999\n${hostname()}\n0\n`);
+    await writeFile(`${lock}/owner`, `dead\n999999999\n${lockHost()}\n0\n`);
     const script = `
       import { appendFileSync } from "node:fs";
       import { withLockDir } from ${JSON.stringify(path.join(out, "index.js"))};
