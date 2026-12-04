@@ -640,6 +640,34 @@ export interface DeleteEnvironmentResponse {
   deleted: boolean;
 }
 
+/** A served model (the Cloud API's task record). */
+export interface DeployedModel {
+  id: string;
+  name: string;
+  productionVersionId?: string | null | undefined;
+  [key: string]: unknown;
+}
+
+/** A version of a served model (the Cloud API's version record: status, adapter, qualification, contract). */
+export interface DeployedModelVersion {
+  id: string;
+  name: string;
+  [key: string]: unknown;
+}
+
+export interface DeploymentIdentity {
+  userId: string;
+  /** `admin` or `member`. */
+  role: string;
+  workspaceId: string;
+  workspaceName?: string | null | undefined;
+  organizationId: string;
+  organizationName?: string | null | undefined;
+  /** The organization's slug: served models are `<slug>/<model>`. */
+  organizationSlug: string;
+  [key: string]: unknown;
+}
+
 /** Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`). */
 export type DeploymentMode = "cloud" | "self-hosted";
 
@@ -1600,6 +1628,18 @@ export interface PpoLoss {
 }
 
 export interface PromoteCheckpointRequest {
+  name?: string | undefined;
+}
+
+export interface PromoteModelVersion {
+  /** The version's name or id. */
+  versionId: string;
+}
+
+export interface PublishModelVersion {
+  /** The grad artifact to publish: `name@version`. */
+  artifact: string;
+  /** Version name. Defaults to the artifact's. */
   name?: string | undefined;
 }
 

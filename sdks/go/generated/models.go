@@ -1299,6 +1299,125 @@ type DeleteEnvironmentResponse struct {
 	Deleted bool   `json:"deleted"`
 }
 
+// DeployedModel A served model (the Cloud API's task record).
+type DeployedModel struct {
+	ID                  string  `json:"id"`
+	Name                string  `json:"name"`
+	ProductionVersionID *string `json:"production_version_id,omitempty"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDeployedModelFields = map[string]bool{
+	"id":                    true,
+	"name":                  true,
+	"production_version_id": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DeployedModel) MarshalJSON() ([]byte, error) {
+	type plain DeployedModel
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DeployedModel) UnmarshalJSON(data []byte) error {
+	type plain DeployedModel
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDeployedModelFields)
+	if err != nil {
+		return err
+	}
+	*m = DeployedModel(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DeployedModelVersion A version of a served model (the Cloud API's version record: status, adapter, qualification, contract).
+type DeployedModelVersion struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDeployedModelVersionFields = map[string]bool{
+	"id":   true,
+	"name": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DeployedModelVersion) MarshalJSON() ([]byte, error) {
+	type plain DeployedModelVersion
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DeployedModelVersion) UnmarshalJSON(data []byte) error {
+	type plain DeployedModelVersion
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDeployedModelVersionFields)
+	if err != nil {
+		return err
+	}
+	*m = DeployedModelVersion(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
+// DeploymentIdentity is generated from the OpenAPI schema.
+type DeploymentIdentity struct {
+	UserID string `json:"user_id"`
+	// Role `admin` or `member`.
+	Role             string  `json:"role"`
+	WorkspaceID      string  `json:"workspace_id"`
+	WorkspaceName    *string `json:"workspace_name,omitempty"`
+	OrganizationID   string  `json:"organization_id"`
+	OrganizationName *string `json:"organization_name,omitempty"`
+	// OrganizationSlug The organization's slug: served models are `<slug>/<model>`.
+	OrganizationSlug string `json:"organization_slug"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDeploymentIdentityFields = map[string]bool{
+	"user_id":           true,
+	"role":              true,
+	"workspace_id":      true,
+	"workspace_name":    true,
+	"organization_id":   true,
+	"organization_name": true,
+	"organization_slug": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DeploymentIdentity) MarshalJSON() ([]byte, error) {
+	type plain DeploymentIdentity
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DeploymentIdentity) UnmarshalJSON(data []byte) error {
+	type plain DeploymentIdentity
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDeploymentIdentityFields)
+	if err != nil {
+		return err
+	}
+	*m = DeploymentIdentity(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
 // DeploymentMode Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).
 type DeploymentMode string
 
@@ -3282,6 +3401,20 @@ const (
 
 // PromoteCheckpointRequest is generated from the OpenAPI schema.
 type PromoteCheckpointRequest struct {
+	Name *string `json:"name,omitempty"`
+}
+
+// PromoteModelVersion is generated from the OpenAPI schema.
+type PromoteModelVersion struct {
+	// VersionID The version's name or id.
+	VersionID string `json:"version_id"`
+}
+
+// PublishModelVersion is generated from the OpenAPI schema.
+type PublishModelVersion struct {
+	// Artifact The grad artifact to publish: `name@version`.
+	Artifact string `json:"artifact"`
+	// Name Version name. Defaults to the artifact's.
 	Name *string `json:"name,omitempty"`
 }
 

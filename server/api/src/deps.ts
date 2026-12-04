@@ -5,6 +5,7 @@ import type { EvalModelResolver } from "./cloud/gateway.js";
 import type { Verifier } from "@gradiated/auth";
 
 import type { LegacyServiceVerifier } from "./cloud/jwt.js";
+import type { DeployBridge } from "./cloud/deployments.js";
 import type { TokenClient } from "./cloud/token-client.js";
 
 /** grad-server's token client and the resource URIs of docs/AUTH_TOKENS.md §2. */
@@ -196,6 +197,8 @@ export interface AppDependencies {
   jwt?: Verifier | null | undefined;
   /** Cloud only: grad-server's tokens from the product's token endpoint, and the resources it asks for. */
   cloudTokens?: CloudTokens | null | undefined;
+  /** Cloud only: deploy and model reads for logins, through the product's internal routes. */
+  deployBridge?: DeployBridge | null | undefined;
   /** Cloud only: today's bare service JWTs on the internal listener, until they are retired. */
   legacyServiceJwt?: LegacyServiceVerifier | null | undefined;
   /** Cloud only: the versioned price list (polled by the maintenance tick). */

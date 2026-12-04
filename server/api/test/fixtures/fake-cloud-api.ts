@@ -55,6 +55,15 @@ export interface FakeMember {
   status?: "active" | "suspended";
 }
 
+export interface FakeDeployedModel {
+  id: string;
+  name: string;
+  production_version_id: string | null;
+  versions: Array<
+    Record<string, unknown> & { id: string; name: string; artifact: string }
+  >;
+}
+
 export interface FakeUsageEvent {
   event_id: string;
   workspace_id: string;
@@ -139,6 +148,18 @@ export interface FakeCloudApi {
   serviceAccountToken: string;
   /** Token requests in order, client_assertion included. */
   tokenRequests: Array<Record<string, string>>;
+  /** The product's internal deploy routes: user id → role (default admin). */
+  deployRoles: Map<string, "admin" | "member">;
+  /** workspace → model name → the served model and its versions. */
+  deployedModels: Map<string, Map<string, FakeDeployedModel>>;
+  /** The claims of each delegated token the deploy routes accepted, in order. */
+  deployCalls: Array<{
+    method: string;
+    path: string;
+    claims: Record<string, unknown>;
+  }>;
+  /** The next publish's qualification outcome (default passed). */
+  setQualification(outcome: "passed" | "pending" | "rejected"): void;
   /** Adds a signing key (the JWKS keeps the previous one); returns its kid. */
   rotateSigningKey(): string;
   /** workspace → remaining balance in nano-USD; missing: unlimited. */
@@ -494,6 +515,129 @@ export const startFakeCloudApi = async (
   const FIRST_PARTY = ["grad-cli", "gradiated-console"];
   const DELEGATED_SCOPES = ["models:deploy", "models:read"];
 
+  const deployRoles = new Map<string, "admin" | "member">();
+  const deployedModels = new Map<string, Map<string, FakeDeployedModel>>();
+  const deployCalls: FakeCloudApi["deployCalls"] = [];
+  let qualification: "passed" | "pending" | "rejected" = "passed";
+  const DEPLOY_ROUTE =
+    /^\/api\/internal\/v1\/training\/workspaces\/([^/]+)\/(member|tasks\/([^/]+)(?:\/(versions|production)(?:\/([^/]+))?)?)$/;
+
+  /** The product's internal deploy routes: delegated tokens from service:grad only (docs/AUTH_TOKENS.md step 2). */
+  const deployRoute = (
+    method: string,
+    path: string,
+    authorization: string | undefined,
+    body: Record<string, unknown>,
+  ): [number, unknown] | null => {
+    const match = DEPLOY_ROUTE.exec(path);
+    if (!match) return null;
+    const problem = (status: number, code: string): [number, unknown] => [
+      status,
+      {
+        type: `https://gradiated.com/problems/${code}`,
+        title: code,
+        status,
+        detail: `fake: ${code}`,
+        code,
+      },
+    ];
+    const bearer = /^Bearer (grada_\S+)$/.exec(authorization ?? "")?.[1];
+    const claims = bearer ? verifiedAccess(bearer.slice(6)) : null;
+    if (!claims || claims.aud !== `${url}/internal`) {
+      return problem(401, "unauthenticated");
+    }
+    const act = claims.act as { sub?: unknown; act?: unknown } | undefined;
+    if (!act || act.sub !== "service:grad" || act.act !== undefined) {
+      return problem(403, "forbidden");
+    }
+    const ws = decodeURIComponent(match[1] ?? "");
+    if (claims.ws !== ws) return problem(404, "not_found");
+    const scopes = String(claims.scope ?? "").split(" ");
+    const write = method !== "GET";
+    if (!scopes.includes(write ? "models:deploy" : "models:read")) {
+      return problem(403, "insufficient_scope");
+    }
+    deployCalls.push({ method, path, claims });
+    const role = deployRoles.get(String(claims.sub)) ?? "admin";
+    if (match[2] === "member") {
+      return [
+        200,
+        {
+          user_id: claims.sub,
+          role,
+          workspace_id: ws,
+          workspace_name: "Fake workspace",
+          organization_id: ORG_ID,
+          organization_name: "Acme",
+          organization_slug: FAKE_ORG_SLUG,
+        },
+      ];
+    }
+    if (write && role !== "admin") return problem(403, "forbidden");
+    const models =
+      deployedModels.get(ws) ?? new Map<string, FakeDeployedModel>();
+    deployedModels.set(ws, models);
+    const name = decodeURIComponent(match[3] ?? "");
+    const model = models.get(name);
+    const kind = match[4];
+    const once = canned.get(path)?.shift();
+    if (once) return [once.status, once.body];
+
+    if (method === "GET" && !kind) {
+      if (!model) return problem(404, "not_found");
+      const { versions: _versions, ...task } = model;
+      return [200, task];
+    }
+    if (method === "GET" && kind === "versions" && match[5]) {
+      const ref = decodeURIComponent(match[5]);
+      const version = model?.versions.find(
+        (v) => v.id === ref || v.name === ref,
+      );
+      return version ? [200, version] : problem(404, "not_found");
+    }
+    if (method === "POST" && kind === "versions" && !match[5]) {
+      const artifact = String(body.artifact ?? "");
+      if (!/^[^@]+@[^@]+$/.test(artifact))
+        return problem(422, "validation_error");
+      const served = model ?? {
+        id: randomUUID(),
+        name,
+        production_version_id: null,
+        versions: [],
+      };
+      models.set(name, served);
+      const existing = served.versions.find((v) => v.artifact === artifact);
+      if (existing) return [200, existing];
+      const version = {
+        id: randomUUID(),
+        name:
+          typeof body.name === "string"
+            ? body.name
+            : (artifact.split("@")[1] as string),
+        task: name,
+        artifact,
+        status: qualification === "passed" ? "available" : "pending",
+        is_production: false,
+        adapter: { format: "lora", source: { artifact_id: artifact } },
+        qualification: { outcome: qualification },
+      };
+      served.versions.push(version);
+      return [201, version];
+    }
+    if (method === "PUT" && kind === "production" && !match[5]) {
+      if (!model) return problem(404, "not_found");
+      const ref = String(body.version_id ?? "");
+      const version = model.versions.find(
+        (v) => v.id === ref || v.name === ref,
+      );
+      if (!version) return problem(404, "not_found");
+      model.production_version_id = version.id;
+      const { versions: _versions, ...task } = model;
+      return [200, task];
+    }
+    return problem(405, "method_not_allowed");
+  };
+
   /** The product's token endpoint, for service:grad only. */
   const tokenEndpoint = (form: Record<string, string>): [number, unknown] => {
     tokenRequests.push(form);
@@ -826,6 +970,23 @@ export const startFakeCloudApi = async (
           );
           return send(status, payload);
         }
+        const deploy = deployRoute(
+          method,
+          path,
+          req.headers.authorization,
+          body,
+        );
+        if (deploy) {
+          if (failure?.path === path) {
+            failure.remaining -= 1;
+            return send(
+              failure.status,
+              { detail: "injected failure" },
+              failure.status === 503 ? { "Retry-After": "7" } : {},
+            );
+          }
+          return send(deploy[0], deploy[1]);
+        }
         if (path.startsWith("/_control/")) {
           const [status, payload] = await control(path, body);
           return send(status, payload);
@@ -918,6 +1079,12 @@ export const startFakeCloudApi = async (
     serviceAccessToken,
     serviceJwt,
     tokenUrl: `${url}/api/auth/oauth2/token`,
+    deployRoles,
+    deployedModels,
+    deployCalls,
+    setQualification: (outcome) => {
+      qualification = outcome;
+    },
     serviceAccountToken: SA_TOKEN,
     tokenRequests,
     rotateSigningKey,

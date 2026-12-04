@@ -34,6 +34,7 @@ import {
 } from "./routes/trainer-endpoint.js";
 import { registerTrainerRoutes } from "./routes/trainers.js";
 import { registerUsageRoutes } from "./routes/usage.js";
+import { registerDeploymentRoutes } from "./routes/deployments.js";
 import { registerWhoamiRoutes } from "./routes/whoami.js";
 import { createServices, type Services } from "./services/index.js";
 import { registerMetricsEndpoints } from "./telemetry/endpoint.js";
@@ -401,6 +402,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
 
   registerBaseModelRoutes(app, deps);
   registerWhoamiRoutes(app, deps);
+  registerDeploymentRoutes(app, deps);
   registerKeyRoutes(app, deps);
   registerDatasetRoutes(app, services, deps.settings.consoleUrl);
   registerEnvironmentRoutes(app, services);

@@ -16,6 +16,7 @@ import {
   createLegacyVerifier,
 } from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
+import { createDeployBridge } from "./cloud/deployments.js";
 import { createTokenClient } from "./cloud/token-client.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
 import {
@@ -185,6 +186,14 @@ export const buildDependencies = async (
     jwt,
     legacyServiceJwt,
     cloudTokens,
+    deployBridge:
+      env.AUTH_MODE === "cloud" && cloudTokens && env.CLOUD_INTERNAL_API_URL
+        ? createDeployBridge({
+            internalApiBaseUrl: env.CLOUD_INTERNAL_API_URL,
+            tokens: cloudTokens.client,
+            resource: cloudTokens.internal,
+          })
+        : null,
     prices,
     billing: prices
       ? createCloudBilling({

@@ -36,6 +36,9 @@ import type {
   DatasetExport,
   DatasetRecordsPage,
   DeleteEnvironmentResponse,
+  DeployedModel,
+  DeployedModelVersion,
+  DeploymentIdentity,
   Environment,
   EvalOutput,
   EvalRun,
@@ -58,6 +61,8 @@ import type {
   PostEvalScoresRequest,
   PostEvalScoresResponse,
   PromoteCheckpointRequest,
+  PromoteModelVersion,
+  PublishModelVersion,
   PushDatasetRequest,
   RenderDatasetRequest,
   RenderDatasetResponse,
@@ -130,6 +135,8 @@ export const CODEC: CodecTable = {
   "DecisionHeadReport": { o: [["zeroShot", "zero_shot", 0], ["macroF1", "macro_f1", 0], ["perOption", "per_option", 0], ["confusionMatrix", "confusion_matrix", 0]] },
   "DecisionQuestionReport": { o: [["optionText", "option_text", 0], ["training", "training", { o: [["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["earlyStopped", "early_stopped", 0], ["zeroShotSelectionLoss", "zero_shot_selection_loss", 0], ["selectionLoss", "selection_loss", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }]] },
   "DecisionReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["questions", "questions", { m: "DecisionQuestionReport" }]] },
+  "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
+  "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0]] },
@@ -175,6 +182,7 @@ export const CODEC: CodecTable = {
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
   "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
+  "PromoteModelVersion": { o: [["versionId", "version_id", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }], ["uploadId", "upload_id", 0]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["scoreRange", "score_range", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["matryoshkaDims", "matryoshka_dims", 0], ["queryPrefix", "query_prefix", 0], ["docPrefix", "doc_prefix", 0], ["maxSeqLen", "max_seq_len", 0], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["validatorPattern", "validator_pattern", 0], ["systemPrompt", "system_prompt", 0], ["groupSize", "group_size", 0], ["maxTokens", "max_tokens", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["skipZeroVar", "skip_zero_var", 0], ["maxSteps", "max_steps", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
   "RenderDatasetRequest": { o: [["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0]] },
@@ -956,6 +964,36 @@ export class ApiClient {
   }
 
   /**
+   * Get a served model
+   *
+   * `GET /v1/deployments/models/{model}`
+   */
+  async getDeployedModel(model: string, options?: RequestOptions): Promise<DeployedModel> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/deployments/models/${encodePathParam(model, "model")}` }, options);
+    return convertKeys(CODEC, "DeployedModel", data, "decode") as DeployedModel;
+  }
+
+  /**
+   * Get a version of a served model
+   *
+   * `GET /v1/deployments/models/{model}/versions/{version}`
+   */
+  async getDeployedModelVersion(model: string, version: string, options?: RequestOptions): Promise<DeployedModelVersion> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/deployments/models/${encodePathParam(model, "model")}/versions/${encodePathParam(version, "version")}` }, options);
+    return data as DeployedModelVersion;
+  }
+
+  /**
+   * Identify the signed-in user's Cloud workspace and organization
+   *
+   * `GET /v1/deployments/identity`
+   */
+  async getDeploymentIdentity(options?: RequestOptions): Promise<DeploymentIdentity> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/deployments/identity` }, options);
+    return convertKeys(CODEC, "DeploymentIdentity", data, "decode") as DeploymentIdentity;
+  }
+
+  /**
    * Get an environment by id (`env_...`) or `name@version` / `name@latest`
    *
    * `GET /v1/environments/{id}`
@@ -1370,6 +1408,26 @@ export class ApiClient {
   async promoteCheckpoint(id: string, body?: PromoteCheckpointRequest, options?: RequestOptions): Promise<Artifact> {
     const data = await this.transport.json({ method: "POST", path: `/v1/checkpoints/${encodePathParam(id, "id")}/promote`, json: body, idempotent: true }, options);
     return convertKeys(CODEC, "Artifact", data, "decode") as Artifact;
+  }
+
+  /**
+   * Promote a version of a served model to production
+   *
+   * `PUT /v1/deployments/models/{model}/production`
+   */
+  async promoteDeployedModelVersion(model: string, body: PromoteModelVersion, options?: RequestOptions): Promise<DeployedModel> {
+    const data = await this.transport.json({ method: "PUT", path: `/v1/deployments/models/${encodePathParam(model, "model")}/production`, json: convertKeys(CODEC, "PromoteModelVersion", body, "encode") }, options);
+    return convertKeys(CODEC, "DeployedModel", data, "decode") as DeployedModel;
+  }
+
+  /**
+   * Publish an artifact as a version of a served model
+   *
+   * `POST /v1/deployments/models/{model}/versions`
+   */
+  async publishDeployedModelVersion(model: string, body: PublishModelVersion, options?: RequestOptions): Promise<DeployedModelVersion> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/deployments/models/${encodePathParam(model, "model")}/versions`, json: body, idempotent: true }, options);
+    return data as DeployedModelVersion;
   }
 
   /**

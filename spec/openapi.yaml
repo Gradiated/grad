@@ -257,6 +257,92 @@ components:
           description: Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
       required:
         - inference_evals
+    DeploymentIdentity:
+      type: object
+      properties:
+        user_id:
+          type: string
+        role:
+          type: string
+          description: "`admin` or `member`."
+        workspace_id:
+          type: string
+        workspace_name:
+          type:
+            - string
+            - "null"
+        organization_id:
+          type: string
+        organization_name:
+          type:
+            - string
+            - "null"
+        organization_slug:
+          type: string
+          description: "The organization's slug: served models are `<slug>/<model>`."
+      required:
+        - user_id
+        - role
+        - workspace_id
+        - organization_id
+        - organization_slug
+      additionalProperties: {}
+    DeployedModel:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        production_version_id:
+          type:
+            - string
+            - "null"
+      required:
+        - id
+        - name
+      additionalProperties: {}
+      description: A served model (the Cloud API's task record).
+    DeployedModelVersion:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required:
+        - id
+        - name
+      additionalProperties: {}
+      description: "A version of a served model (the Cloud API's version record: status, adapter, qualification, contract)."
+    PublishModelVersion:
+      type: object
+      properties:
+        artifact:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: "The grad artifact to publish: `name@version`."
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: ^[a-zA-Z0-9][a-zA-Z0-9._-]*$
+          description: Version name. Defaults to the artifact's.
+      required:
+        - artifact
+      additionalProperties: false
+    PromoteModelVersion:
+      type: object
+      properties:
+        version_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: The version's name or id.
+      required:
+        - version_id
+      additionalProperties: false
     CreatedApiKey:
       type: object
       properties:
@@ -11233,6 +11319,386 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WhoamiResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/identity:
+    get:
+      operationId: getDeploymentIdentity
+      summary: Identify the signed-in user's Cloud workspace and organization
+      description: "Gradiated Cloud with a `grad login` session: the user's membership of the session's workspace, from the
+        Cloud API. API keys use `GET /api/v1/credentials/current` instead (403 `api_key_deploys_direct` here); a
+        self-hosted server answers 404 `deploy_unavailable`."
+      tags:
+        - Deployments
+      responses:
+        "200":
+          description: The user, workspace and organization.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentIdentity"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/models/{model}:
+    get:
+      operationId: getDeployedModel
+      summary: Get a served model
+      description: "Gradiated Cloud with a `grad login` session: the model's record (its production version). API keys use the
+        Cloud API directly."
+      tags:
+        - Deployments
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            example: support-triage
+          required: true
+          name: model
+          in: path
+      responses:
+        "200":
+          description: The served model.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeployedModel"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/models/{model}/versions/{version}:
+    get:
+      operationId: getDeployedModelVersion
+      summary: Get a version of a served model
+      description: "Gradiated Cloud with a `grad login` session: the version's record and contract. API keys use the Cloud API
+        directly."
+      tags:
+        - Deployments
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            example: support-triage
+          required: true
+          name: model
+          in: path
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+            example: v3
+          required: true
+          name: version
+          in: path
+      responses:
+        "200":
+          description: The version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeployedModelVersion"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/models/{model}/versions:
+    post:
+      operationId: publishDeployedModelVersion
+      summary: Publish an artifact as a version of a served model
+      description: "Gradiated Cloud with a `grad login` session (workspace admins): the Cloud API's publish. The version is
+        tested on serving capacity and not promoted; the same artifact again returns its version (200). API keys use the
+        Cloud API directly."
+      tags:
+        - Deployments
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            example: support-triage
+          required: true
+          name: model
+          in: path
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishModelVersion"
+      responses:
+        "200":
+          description: The artifact's version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeployedModelVersion"
+        "201":
+          description: The new version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeployedModelVersion"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/models/{model}/production:
+    put:
+      operationId: promoteDeployedModelVersion
+      summary: Promote a version of a served model to production
+      description: "Gradiated Cloud with a `grad login` session (workspace admins): the Cloud API's promote. 409: serving
+        rejected the version; 503: no capacity could test it yet. API keys use the Cloud API directly."
+      tags:
+        - Deployments
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            example: support-triage
+          required: true
+          name: model
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PromoteModelVersion"
+      responses:
+        "200":
+          description: The model, promoted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeployedModel"
         "400":
           description: Malformed request.
           content:
