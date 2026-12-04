@@ -2,7 +2,9 @@ import type { IntegrationsAdapter } from "./integrations/adapter.js";
 import type { AuthAdapter, BillingAdapter, TracesAdapter } from "./adapters.js";
 import type { EphemeralRuntime } from "./cache/index.js";
 import type { EvalModelResolver } from "./cloud/gateway.js";
-import type { JwtVerifier } from "./cloud/jwt.js";
+import type { Verifier } from "@gradiated/auth";
+
+import type { LegacyServiceVerifier } from "./cloud/jwt.js";
 import type { CloudPrices } from "./cloud/prices.js";
 import type { ModelCatalog } from "./catalog.js";
 import type { Clock } from "./clock.js";
@@ -182,8 +184,10 @@ export interface AppDependencies {
   secrets?: SecretsCipher | null | undefined;
   /** Cloud only: the gateway names of artifacts under evaluation (eval-only Versions). */
   evalModels?: EvalModelResolver | null | undefined;
-  /** Cloud only: verifies control-plane JWTs (the internal listener's service tokens). */
-  jwt?: JwtVerifier | null | undefined;
+  /** Cloud only: verifies `grada_` access tokens for grad (the training audience). */
+  jwt?: Verifier | null | undefined;
+  /** Cloud only: today's bare service JWTs on the internal listener, until they are retired. */
+  legacyServiceJwt?: LegacyServiceVerifier | null | undefined;
   /** Cloud only: the versioned price list (polled by the maintenance tick). */
   prices?: CloudPrices | null | undefined;
   /** Cloud only: gateway traces for the `gradiated` source. */

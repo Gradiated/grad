@@ -1,16 +1,20 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { createStaticWorkerAuth, hashApiKey } from "../src/adapters.js";
 import { createCloudAuth } from "../src/cloud/auth.js";
 import { createAuthView, type AuthView } from "../src/cloud/auth-view.js";
-import { createJwtVerifier, looksLikeJwt } from "../src/cloud/jwt.js";
+import { createJwksCache } from "@gradiated/auth";
+
+import { createLegacyVerifier, looksLikeJwt } from "../src/cloud/jwt.js";
+import { accessVerifier } from "./fixtures/cloud-verifier.js";
 import { scopesFor } from "../src/cloud/roles.js";
 import { ApiError } from "../src/errors.js";
 import { makeTestApp } from "./fixtures/app.js";
 import { ManualClock } from "./fixtures/clock.js";
 import {
+  FAKE_ORG_ID,
   startFakeCloudApi,
   type FakeCloudApi,
 } from "./fixtures/fake-cloud-api.js";
@@ -64,6 +68,7 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
   let clock: ManualClock;
   let view: AuthView;
   let lookups: number;
+  let memberLookups: number;
 
   beforeAll(async () => {
     clock = new ManualClock(new Date());
@@ -74,6 +79,10 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
         lookups += 1;
         return real.find(digest);
       },
+      member: async (userId, workspaceId) => {
+        memberLookups += 1;
+        return real.member(userId, workspaceId);
+      },
       close: () => real.close(),
     };
   });
@@ -83,17 +92,19 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
   });
   beforeEach(() => {
     lookups = 0;
+    memberLookups = 0;
   });
 
   const auth = (options: { maxEntries?: number } = {}) =>
     createCloudAuth({
       view,
-      jwt: createJwtVerifier({
+      verifier: accessVerifier({
         jwksUrl: cloud.jwksUrl,
         issuer: cloud.issuer,
-        audience: "training",
+        audience: cloud.issuer,
         clock,
       }),
+      issuer: cloud.issuer,
       workers: createStaticWorkerAuth([
         { label: "cpu", sha256: hashApiKey(WORKER_KEY), kinds: ["import"] },
       ]),
@@ -203,12 +214,13 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
     const dead = createAuthView("postgres://grad:x@127.0.0.1:9/product");
     const a = createCloudAuth({
       view: dead,
-      jwt: createJwtVerifier({
+      verifier: accessVerifier({
         jwksUrl: cloud.jwksUrl,
         issuer: cloud.issuer,
-        audience: "training",
+        audience: cloud.issuer,
         clock,
       }),
+      issuer: cloud.issuer,
       workers: createStaticWorkerAuth([
         { label: "cpu", sha256: hashApiKey(WORKER_KEY), kinds: ["import"] },
       ]),
@@ -220,149 +232,134 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
       kind: "worker",
       workerKinds: ["import"],
     });
-    // Console JWTs are verified locally: no database involved.
-    expect(await a.authenticate(cloud.consoleToken(WS))).toMatchObject({
-      workspaceId: WS,
-    });
+    // An access token's membership is read from the view on every request.
+    await expectApiError(
+      a.authenticate(await cloud.consoleToken(WS)),
+      503,
+      "auth_unavailable",
+    );
     await dead.close();
   });
 
-  it("verifies console JWTs: claims to a principal, bad tokens to null", async () => {
+  it("maps an access token to its member's role, read from auth_members_v1", async () => {
     const a = auth();
-    const member = cloud.consoleToken(WS, "member");
-    expect(looksLikeJwt(member)).toBe(true);
+    const member = await cloud.consoleToken(WS, "member");
+    expect(member.startsWith("grada_")).toBe(true);
     expect(await a.authenticate(member)).toMatchObject({
       kind: "workspace",
       workspaceId: WS,
-      actor: expect.stringMatching(/^user:/),
+      authKind: "session",
+      actor: expect.stringMatching(/^user:[0-9a-f-]{36}$/),
       scopes: expect.arrayContaining(["runs:write", "datasets:write"]),
     });
+    expect(await a.authenticate(await cloud.consoleToken(WS))).toMatchObject({
+      scopes: ["admin"],
+    });
+    // A role claim is ignored: the view says member.
     expect(
       await a.authenticate(
-        cloud.consoleToken(WS, "admin", { scopes: ["runs:read"] }),
+        await cloud.consoleToken(WS, "member", { role: "admin" }),
       ),
-    ).toMatchObject({ scopes: ["runs:read"] });
+    ).toMatchObject({ scopes: expect.not.arrayContaining(["admin"]) });
+    // The prefix is required: the same JWT bare is refused, and never goes
+    // to the worker authenticators.
+    expect(await a.authenticate(member.slice("grada_".length))).toBeNull();
+    expect(looksLikeJwt(member.slice("grada_".length))).toBe(true);
+  });
 
+  it("refuses a gradr_ refresh token as a bearer before any lookup", async () => {
+    const a = auth();
+    await expectApiError(
+      a.authenticate("gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK"),
+      401,
+      "invalid_token",
+    );
+    expect(lookups + memberLookups).toBe(0);
+  });
+
+  it("takes today's training JWTs during the cut-over, by their own role, and refuses them once retired", async () => {
+    const userId = await cloud.addMember({ workspace_id: WS });
+    const claims = { sub: `user:${userId}`, ws: WS, org: FAKE_ORG_ID };
+    const legacy = cloud.signJwt({ ...claims, role: "member" });
+    const cutOver = createCloudAuth({
+      view,
+      verifier: accessVerifier({
+        jwksUrl: cloud.jwksUrl,
+        issuer: cloud.issuer,
+        clock,
+      }),
+      issuer: cloud.issuer,
+      legacyUserJwt: createLegacyVerifier({
+        keys: createJwksCache({
+          url: cloud.jwksUrl,
+          now: () => clock.now().getTime(),
+        }),
+        issuer: cloud.issuer,
+        clock,
+      }),
+      workers: createStaticWorkerAuth([]),
+      clock,
+    });
+    expect(await cutOver.authenticate(legacy)).toMatchObject({
+      workspaceId: WS,
+      actor: `user:${userId}`,
+      scopes: expect.not.arrayContaining(["admin"]),
+    });
+    // The legacy rules: aud training, ES256, at most 10 minutes, user:<id>, a role.
     const now = Math.floor(clock.now().getTime() / 1000);
-    const claims = { sub: "user:u1", ws: WS, org: "o1", role: "admin" };
-    const bad = [
-      cloud.signJwt({ ...claims, exp: now - 61 }),
-      cloud.signJwt({ ...claims, nbf: now + 120 }),
-      cloud.signJwt({ ...claims, aud: "inference" }),
-      cloud.signJwt({ ...claims, iss: "https://evil.example" }),
-      cloud.signJwt({ ...claims, ws: undefined }),
-      cloud.signJwt({ ...claims, ws: "../other" }),
+    for (const bad of [
       cloud.signJwt({ ...claims, role: "owner" }),
-      cloud.signJwt({ ...claims, org: undefined }),
-      // A service token is for the internal listener, not the public API.
-      cloud.signJwt({ ...claims, sub: "service:inference" }),
-      // Console tokens live 10 minutes: a year-long one is mis-issued or forged.
-      cloud.signJwt({ ...claims, exp: now + 365 * 86_400 }),
-      cloud.signJwt({ ...claims, exp: now + 3600 + 61 }),
-    ];
-    for (const token of bad) expect(await a.authenticate(token)).toBeNull();
-    // Within the 60 s skew.
-    expect(
-      await a.authenticate(cloud.signJwt({ ...claims, exp: now - 30 })),
-    ).not.toBeNull();
-
-    const [head, body] = member.split(".");
-    const forged = `${head}.${body}.${Buffer.alloc(64).toString("base64url")}`;
-    expect(await a.authenticate(forged)).toBeNull();
-    const none = `${Buffer.from(JSON.stringify({ alg: "none", kid: "k" })).toString("base64url")}.${body}.x`;
-    expect(await a.authenticate(none)).toBeNull();
-    const hs = `${Buffer.from(JSON.stringify({ alg: "HS256", kid: "k" })).toString("base64url")}.${body}.eA`;
-    expect(await a.authenticate(hs)).toBeNull();
+      cloud.signJwt({ ...claims, role: "admin", aud: cloud.issuer }),
+      cloud.signJwt({ ...claims, role: "admin", iat: now, exp: now + 3600 }),
+      cloud.signJwt({ ...claims, role: "admin", sub: "service:inference" }),
+      cloud.signJwt({ ...claims, role: "admin" }, undefined, { alg: "EdDSA" }),
+    ]) {
+      expect(await cutOver.authenticate(bad)).toBeNull();
+    }
+    // Step 1b: retired.
+    expect(await auth().authenticate(legacy)).toBeNull();
+    expect(await auth().authenticate(`grada_${legacy}`)).toBeNull();
+    expect(memberLookups).toBe(0);
   });
 
   it("refetches the JWKS on an unknown kid, at most once per 30 s", async () => {
     const a = auth();
-    expect(await a.authenticate(cloud.consoleToken(WS))).not.toBeNull();
+    expect(await a.authenticate(await cloud.consoleToken(WS))).not.toBeNull();
     const fetches = () => cloud.callsTo("/api/auth/jwks").length;
     const before = fetches();
 
     cloud.rotateSigningKey();
     clock.advanceSeconds(31);
-    expect(await a.authenticate(cloud.consoleToken(WS))).not.toBeNull();
+    expect(await a.authenticate(await cloud.consoleToken(WS))).not.toBeNull();
     expect(fetches()).toBe(before + 1);
 
     // A burst of unknown kids does not hammer the endpoint.
-    const unknown = cloud.signJwt(
-      { sub: "user:u", ws: WS, org: "o", role: "admin" },
-      "nope",
+    const unknown = cloud.accessToken(
+      { sub: randomUUID(), ws: WS, org: FAKE_ORG_ID },
+      { kid: "nope" },
     );
     expect(await a.authenticate(unknown)).toBeNull();
     expect(await a.authenticate(unknown)).toBeNull();
     expect(fetches()).toBe(before + 1);
   });
 
-  it("answers 503 when the JWKS cannot be fetched and none is cached", async () => {
-    const a = createJwtVerifier({
-      jwksUrl: "http://127.0.0.1:9/jwks.json",
+  it("answers 503 auth_unavailable when the JWKS cannot be fetched and none is cached", async () => {
+    const a = createCloudAuth({
+      view,
+      verifier: accessVerifier({
+        jwksUrl: "http://127.0.0.1:9/jwks.json",
+        issuer: cloud.issuer,
+        clock,
+      }),
       issuer: cloud.issuer,
-      audience: "training",
+      workers: createStaticWorkerAuth([]),
       clock,
-      timeoutMs: 500,
     });
     await expectApiError(
-      a.verify(cloud.consoleToken(WS)),
+      a.authenticate(await cloud.consoleToken(WS)),
       503,
       "auth_unavailable",
     );
-  });
-
-  it("accepts ES256 and RS256 keys, and only for the algorithm their key type allows", async () => {
-    const ec = generateKeyPairSync("ec", { namedCurve: "P-256" });
-    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
-    const jwks = {
-      keys: [
-        { ...ec.publicKey.export({ format: "jwk" }), kid: "ec", alg: "ES256" },
-        { ...rsa.publicKey.export({ format: "jwk" }), kid: "rsa" },
-      ],
-    };
-    const verifier = createJwtVerifier({
-      jwksUrl: "https://cloud.example/jwks.json",
-      issuer: "https://cloud.example",
-      audience: "training",
-      clock,
-      fetchImpl: async () =>
-        new Response(JSON.stringify(jwks), {
-          headers: { "Content-Type": "application/json" },
-        }),
-    });
-    const now = Math.floor(clock.now().getTime() / 1000);
-    const token = (
-      alg: string,
-      kid: string,
-      signer: (data: Buffer) => Buffer,
-    ) => {
-      const head = Buffer.from(JSON.stringify({ alg, kid })).toString(
-        "base64url",
-      );
-      const body = Buffer.from(
-        JSON.stringify({
-          iss: "https://cloud.example",
-          aud: ["training"],
-          sub: "user:u",
-          exp: now + 60,
-        }),
-      ).toString("base64url");
-
-      return `${head}.${body}.${signer(Buffer.from(`${head}.${body}`)).toString("base64url")}`;
-    };
-    const es = (data: Buffer) =>
-      sign("sha256", data, { key: ec.privateKey, dsaEncoding: "ieee-p1363" });
-    const rs = (data: Buffer) => sign("sha256", data, rsa.privateKey);
-
-    expect(await verifier.verify(token("ES256", "ec", es))).toMatchObject({
-      sub: "user:u",
-    });
-    expect(await verifier.verify(token("RS256", "rsa", rs))).toMatchObject({
-      sub: "user:u",
-    });
-    // The header's alg must be the key's.
-    expect(await verifier.verify(token("RS256", "ec", es))).toBeNull();
-    expect(await verifier.verify(token("ES256", "rsa", rs))).toBeNull();
   });
 
   it("authenticates the public API in AUTH_MODE=cloud, by scope", async () => {
@@ -376,8 +373,11 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
         (await t.json("/v1/runs", { token: "grad_member_http" })).status,
       ).toBe(200);
       expect(
-        (await t.json("/v1/runs", { token: cloud.consoleToken(WS, "member") }))
-          .status,
+        (
+          await t.json("/v1/runs", {
+            token: await cloud.consoleToken(WS, "member"),
+          })
+        ).status,
       ).toBe(200);
       const integrations = await t.json("/v1/integrations", {
         token: "grad_member_http",

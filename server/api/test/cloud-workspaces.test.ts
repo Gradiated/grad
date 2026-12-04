@@ -1,14 +1,15 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
-import { createJwtVerifier } from "../src/cloud/jwt.js";
+import { accessVerifier, legacyVerifier } from "./fixtures/cloud-verifier.js";
 import { createInternalApp } from "../src/routes/internal.js";
 import { SUSPENDED_STOPPED } from "../src/services/runs.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { ManualClock } from "./fixtures/clock.js";
 import {
+  FAKE_ORG_ID,
   startFakeCloudApi,
   type FakeCloudApi,
 } from "./fixtures/fake-cloud-api.js";
@@ -46,10 +47,14 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
       clock,
       orchestratorKeys: [],
       cloud: {
-        jwt: createJwtVerifier({
+        jwt: accessVerifier({
           jwksUrl: cloud.jwksUrl,
           issuer: cloud.issuer,
-          audience: "training",
+          clock,
+        }),
+        legacyJwt: legacyVerifier({
+          jwksUrl: cloud.jwksUrl,
+          issuer: cloud.issuer,
           clock,
         }),
         deps: t.deps,
@@ -65,7 +70,59 @@ describe("Cloud workspace lifecycle on the internal listener", () => {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
     expect((await resolve()).status).toBe(401);
-    expect((await resolve(cloud.consoleToken(WORKSPACE_A))).status).toBe(401);
+    // A user's access token, today's console token, a refresh token: 401.
+    const user = { sub: randomUUID(), ws: WORKSPACE_A, org: FAKE_ORG_ID };
+    expect((await resolve(cloud.accessToken(user))).status).toBe(401);
+    expect(
+      (await resolve(cloud.signJwt({ ...user, sub: `user:${user.sub}` })))
+        .status,
+    ).toBe(401);
+    expect(
+      (await resolve("gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK")).status,
+    ).toBe(401);
+    // A client-credentials access token: the path names the workspace.
+    expect(
+      (await resolve(cloud.serviceAccessToken(["artifacts:read"]))).status,
+    ).toBe(404);
+    expect(
+      (await resolve(cloud.serviceAccessToken(["artifacts:pin"]))).status,
+    ).toBe(404);
+    expect(
+      (await resolve(cloud.serviceAccessToken(["workspaces:admin"]))).status,
+    ).toBe(403);
+    // One that names another workspace, a delegation, another audience, a bare one.
+    expect(
+      (
+        await resolve(
+          cloud.serviceAccessToken(["artifacts:read"], { ws: randomUUID() }),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await resolve(
+          cloud.serviceAccessToken(["artifacts:read"], {
+            act: { sub: "service:grad" },
+          }),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await resolve(
+          cloud.serviceAccessToken(["artifacts:read"], {
+            aud: `${cloud.issuer}/inference`,
+          }),
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await resolve(
+          cloud.serviceAccessToken(["artifacts:read"]).slice("grada_".length),
+        )
+      ).status,
+    ).toBe(401);
     expect(
       (await resolve(cloud.serviceJwt("ws_other", ["artifacts:read"]))).status,
     ).toBe(403);

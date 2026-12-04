@@ -3,7 +3,7 @@ import {
   generateKeyPairSync,
   randomBytes,
   randomUUID,
-  sign,
+  sign as signWith,
   type KeyObject,
 } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -17,7 +17,10 @@ import pg from "pg";
  *
  * - the auth view: `auth_principals_v1` in a throwaway Postgres schema
  *   (`authDatabaseUrl`), filled with `addKey`;
- * - the control plane's JWKS (Ed25519) and signed console and service JWTs;
+ * - the membership view `auth_members_v1` (filled with `addMember`);
+ * - the product API's JWKS (ES256) and its tokens: `grada_` access tokens
+ *   for users and services (docs/AUTH_TOKENS.md §4) and today's bare
+ *   service JWTs (`aud` training) for grad's internal listener;
  * - billing on the internal listener: the price list (ETag), the balance
  *   check and usage-event ingest (deduplicated by event_id, amounts checked);
  * - the inference gateway's chat completions (eval lane headers recorded,
@@ -35,6 +38,16 @@ export interface FakeKey {
   scopes?: string[] | null;
   organization_slug?: string;
   expires_at?: Date | null;
+}
+
+export interface FakeMember {
+  workspace_id: string;
+  user_id?: string;
+  organization_id?: string;
+  organization_slug?: string;
+  workspace_name?: string | null;
+  role?: string;
+  status?: "active" | "suspended";
 }
 
 export interface FakeUsageEvent {
@@ -82,15 +95,38 @@ export interface FakeCloudApi {
   addKey(token: string, key: FakeKey): Promise<void>;
   /** Removes it from the view (revoked, member removed, org suspended...). */
   removeKey(token: string): Promise<void>;
-  /** Signs a JWT with the current signing key (EdDSA). */
-  signJwt(claims: Record<string, unknown>, kid?: string): string;
-  /** A console token: a member of `workspace` with `role`. */
+  /** Adds (or replaces) a membership in `auth_members_v1`; returns the user id. */
+  addMember(member: FakeMember): Promise<string>;
+  /** Removes the user from the workspace. */
+  removeMember(userId: string, workspaceId: string): Promise<void>;
+  /**
+   * Signs a bare JWT (ES256) with the current signing key: legacy claims
+   * (`aud` training, 5 minutes) under `claims`; `header` overrides the JOSE
+   * header (`alg`, `typ`, `kid`).
+   */
+  signJwt(
+    claims: Record<string, unknown>,
+    kid?: string,
+    header?: Record<string, unknown>,
+  ): string;
+  /** `grada_` + an access token (`typ: at+jwt`, the training audience, 10 minutes) with `claims` on top. */
+  accessToken(
+    claims: Record<string, unknown>,
+    header?: Record<string, unknown>,
+  ): string;
+  /** A new member of `workspace` with `role` and their access token for grad. */
   consoleToken(
     workspace: string,
     role?: "admin" | "member",
     extra?: Record<string, unknown>,
+  ): Promise<string>;
+  /** A client-credentials access token of `service` (no user, no workspace). */
+  serviceAccessToken(
+    scopes: string[],
+    extra?: Record<string, unknown>,
+    service?: string,
   ): string;
-  /** A service token for grad's internal listener. */
+  /** Today's bare service JWT for grad's internal listener. */
   serviceJwt(workspace: string, scopes: string[]): string;
   /** Adds a signing key (the JWKS keeps the previous one); returns its kid. */
   rotateSigningKey(): string;
@@ -138,7 +174,8 @@ export interface FakeCloudOptions {
   clock?: { now(): Date };
 }
 
-const ORG_ID = "00000000-0000-4000-8000-00000000000a";
+export const FAKE_ORG_ID = "00000000-0000-4000-8000-00000000000a";
+const ORG_ID = FAKE_ORG_ID;
 export const FAKE_ORG_SLUG = "acme";
 
 const readJson = async (
@@ -175,6 +212,18 @@ const createAuthSchema = async (databaseUrl: string) => {
        org_slug text NOT NULL, workspace_id text NOT NULL, user_id uuid NOT NULL,
        role text NOT NULL, status text NOT NULL, scopes text[], expires_at timestamptz)`,
   );
+  await pool.query(
+    `CREATE TABLE ${schema}.members (
+       user_id uuid NOT NULL, workspace_id uuid NOT NULL, organization_id uuid NOT NULL,
+       organization_slug text NOT NULL, workspace_name text, role text NOT NULL,
+       status text NOT NULL, PRIMARY KEY (user_id, workspace_id))`,
+  );
+  await pool.query(
+    `CREATE VIEW ${schema}.auth_members_v1 WITH (security_barrier) AS
+       SELECT user_id, workspace_id, organization_id, organization_slug,
+              workspace_name, role, status
+         FROM ${schema}.members`,
+  );
   // The product's view: only usable principals (here: every row).
   await pool.query(
     `CREATE VIEW ${schema}.auth_principals_v1 WITH (security_barrier) AS
@@ -205,6 +254,32 @@ const createAuthSchema = async (databaseUrl: string) => {
         ],
       );
     },
+    addMember: async (member: FakeMember): Promise<string> => {
+      const userId = member.user_id ?? randomUUID();
+      await pool.query(
+        `INSERT INTO ${schema}.members VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (user_id, workspace_id) DO UPDATE SET
+           organization_id = EXCLUDED.organization_id, role = EXCLUDED.role,
+           status = EXCLUDED.status, workspace_name = EXCLUDED.workspace_name`,
+        [
+          userId,
+          member.workspace_id,
+          member.organization_id ?? ORG_ID,
+          member.organization_slug ?? FAKE_ORG_SLUG,
+          member.workspace_name ?? null,
+          member.role ?? "admin",
+          member.status ?? "active",
+        ],
+      );
+
+      return userId;
+    },
+    removeMember: async (userId: string, workspaceId: string) => {
+      await pool.query(
+        `DELETE FROM ${schema}.members WHERE user_id = $1 AND workspace_id = $2`,
+        [userId, workspaceId],
+      );
+    },
     remove: async (token: string) => {
       await pool.query(`DELETE FROM ${schema}.api_keys WHERE digest = $1`, [
         createHash("sha256").update(token).digest(),
@@ -228,7 +303,9 @@ export const startFakeCloudApi = async (
 
   const signingKeys: Array<{ kid: string; key: KeyObject; jwk: object }> = [];
   const rotateSigningKey = (): string => {
-    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const { privateKey, publicKey } = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    });
     const kid = `k${signingKeys.length + 1}-${randomBytes(3).toString("hex")}`;
     signingKeys.push({
       kid,
@@ -236,7 +313,7 @@ export const startFakeCloudApi = async (
       jwk: {
         ...publicKey.export({ format: "jwk" }),
         kid,
-        alg: "EdDSA",
+        alg: "ES256",
         use: "sig",
       },
     });
@@ -265,37 +342,92 @@ export const startFakeCloudApi = async (
   let latencyMs = 0;
   let url = "";
 
-  const signJwt = (claims: Record<string, unknown>, kid?: string): string => {
+  const nowSeconds = () =>
+    Math.floor((options.clock?.now().getTime() ?? Date.now()) / 1000);
+
+  const sign = (
+    header: Record<string, unknown>,
+    claims: Record<string, unknown>,
+  ): string => {
     const key =
-      signingKeys.find((k) => k.kid === kid) ??
+      signingKeys.find((k) => k.kid === header.kid) ??
       (signingKeys.at(-1) as (typeof signingKeys)[number]);
-    const now = Math.floor(
-      (options.clock?.now().getTime() ?? Date.now()) / 1000,
-    );
     // An unknown `kid` is signed with the current key but keeps its name.
-    const head = b64url({ alg: "EdDSA", typ: "JWT", kid: kid ?? key.kid });
-    const body = b64url({
-      iss: url,
-      aud: "training",
-      iat: now,
-      exp: now + 300,
-      jti: randomUUID(),
-      ...claims,
+    const head = b64url({ alg: "ES256", kid: key.kid, ...header });
+    const body = b64url(claims);
+    const signature = signWith("sha256", Buffer.from(`${head}.${body}`), {
+      key: key.key,
+      dsaEncoding: "ieee-p1363",
     });
-    const signature = sign(null, Buffer.from(`${head}.${body}`), key.key);
 
     return `${head}.${body}.${signature.toString("base64url")}`;
   };
-  const consoleToken: FakeCloudApi["consoleToken"] = (
+
+  const signJwt: FakeCloudApi["signJwt"] = (claims, kid, header = {}) => {
+    const now = nowSeconds();
+
+    return sign(
+      { typ: "JWT", ...(kid ? { kid } : {}), ...header },
+      {
+        iss: url,
+        aud: "training",
+        iat: now,
+        exp: now + 300,
+        jti: randomUUID(),
+        ...claims,
+      },
+    );
+  };
+  const accessToken: FakeCloudApi["accessToken"] = (claims, header = {}) => {
+    const now = nowSeconds();
+
+    return `grada_${sign(
+      { typ: "at+jwt", ...header },
+      {
+        iss: url,
+        aud: url,
+        client_id: "grad-cli",
+        azp: "grad-cli",
+        scope: "training offline_access",
+        iat: now,
+        exp: now + 600,
+        jti: randomUUID(),
+        ...claims,
+      },
+    )}`;
+  };
+  const consoleToken: FakeCloudApi["consoleToken"] = async (
     workspace,
     role = "admin",
     extra = {},
-  ) =>
-    signJwt({
-      sub: `user:${randomUUID()}`,
+  ) => {
+    if (!auth)
+      throw new Error("startFakeCloudApi needs databaseUrl for members");
+    const userId = await auth.addMember({ workspace_id: workspace, role });
+
+    // As the product's console signer (gradiated #208,
+    // routes/training-tokens.ts): client_id and azp gradiated-console, scope
+    // training only, ten minutes.
+    return accessToken({
+      sub: userId,
       ws: workspace,
       org: ORG_ID,
-      role,
+      client_id: "gradiated-console",
+      azp: "gradiated-console",
+      scope: "training",
+      ...extra,
+    });
+  };
+  const serviceAccessToken: FakeCloudApi["serviceAccessToken"] = (
+    scopes,
+    extra = {},
+    service = "service:inference",
+  ) =>
+    accessToken({
+      sub: service,
+      client_id: service,
+      azp: service,
+      scope: scopes.join(" "),
       ...extra,
     });
   const serviceJwt = (workspace: string, scopes: string[]) =>
@@ -418,9 +550,20 @@ export const startFakeCloudApi = async (
         return [
           200,
           {
-            token: consoleToken(
+            token: await consoleToken(
               ws,
               body.role === "member" ? "member" : "admin",
+            ),
+          },
+        ];
+      case "/_control/service-access-token":
+        return [
+          200,
+          {
+            token: serviceAccessToken(
+              (body.scopes ?? []) as string[],
+              {},
+              typeof body.service === "string" ? body.service : undefined,
             ),
           },
         ];
@@ -597,8 +740,18 @@ export const startFakeCloudApi = async (
     removeKey: async (token) => {
       await auth?.remove(token);
     },
+    addMember: async (member) => {
+      if (!auth)
+        throw new Error("startFakeCloudApi needs databaseUrl for members");
+      return auth.addMember(member);
+    },
+    removeMember: async (userId, workspaceId) => {
+      await auth?.removeMember(userId, workspaceId);
+    },
     signJwt,
+    accessToken,
     consoleToken,
+    serviceAccessToken,
     serviceJwt,
     rotateSigningKey,
     balances,

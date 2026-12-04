@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createStaticWorkerAuth } from "../src/adapters.js";
 import { createCloudAuth } from "../src/cloud/auth.js";
 import { createAuthView, type AuthView } from "../src/cloud/auth-view.js";
-import { createJwtVerifier } from "../src/cloud/jwt.js";
+import { accessVerifier } from "./fixtures/cloud-verifier.js";
 import { PlanEvalRequestSchema } from "../src/contracts.js";
 import { GATEWAY_TIMEOUT_MS } from "../src/cloud/gateway.js";
 import { ApiError } from "../src/errors.js";
@@ -346,6 +346,10 @@ describe("chaos: the product database (auth view) and the JWKS down", () => {
       if (fault.down) throw new Error("Connection terminated unexpectedly");
       return real.find(digest);
     },
+    member: async (userId, workspaceId) => {
+      if (fault.down) throw new Error("Connection terminated unexpectedly");
+      return real.member(userId, workspaceId);
+    },
     close: async () => undefined,
   };
 
@@ -366,12 +370,13 @@ describe("chaos: the product database (auth view) and the JWKS down", () => {
   const auth = () =>
     createCloudAuth({
       view,
-      jwt: createJwtVerifier({
+      verifier: accessVerifier({
         jwksUrl: cloud.jwksUrl,
         issuer: cloud.issuer,
-        audience: "training",
+        audience: cloud.issuer,
         clock,
       }),
+      issuer: cloud.issuer,
       workers: createStaticWorkerAuth([]),
       clock,
     });
@@ -426,9 +431,9 @@ describe("chaos: the product database (auth view) and the JWKS down", () => {
     expect(await a.authenticate("grad_chaos_ok")).toBeNull();
   });
 
-  it("console JWTs keep working while the JWKS is down, and a slow JWKS never holds a request", async () => {
+  it("access tokens keep working while the JWKS is down, and a slow JWKS never holds a request", async () => {
     const a = auth();
-    const token = cloud.consoleToken(WS);
+    const token = await cloud.consoleToken(WS);
     expect(await a.authenticate(token)).toMatchObject({ workspaceId: WS });
 
     // Due for its 10-minute refresh while the JWKS hangs: requests are
@@ -436,7 +441,7 @@ describe("chaos: the product database (auth view) and the JWKS down", () => {
     cloud.setLatency(3_000);
     cloud.failNext(1, 503, "/api/auth/jwks");
     clock.advanceSeconds(700);
-    const fresh = cloud.consoleToken(WS);
+    const fresh = await cloud.consoleToken(WS);
     const started = Date.now();
     expect(await a.authenticate(fresh)).toMatchObject({ workspaceId: WS });
     expect(Date.now() - started).toBeLessThan(1_000);
@@ -445,11 +450,11 @@ describe("chaos: the product database (auth view) and the JWKS down", () => {
 
   it("a key rotated in just after a refresh verifies on its first use", async () => {
     const a = auth();
-    expect(await a.authenticate(cloud.consoleToken(WS))).not.toBeNull();
+    expect(await a.authenticate(await cloud.consoleToken(WS))).not.toBeNull();
     // Within the 30 s unknown-kid throttle of that fetch.
     clock.advanceSeconds(10);
     cloud.rotateSigningKey();
-    expect(await a.authenticate(cloud.consoleToken(WS))).toMatchObject({
+    expect(await a.authenticate(await cloud.consoleToken(WS))).toMatchObject({
       workspaceId: WS,
     });
   });

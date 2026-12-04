@@ -107,9 +107,31 @@ export const EnvironmentSchema = z.object({
   ...EndpointShape,
   /** AUTH_MODE=cloud: read-only connection to the product database's auth_principals_v1 view. */
   GRAD_CLOUD_AUTH_DATABASE_URL: optionalString,
-  /** AUTH_MODE=cloud: the control plane's JWKS (console and service JWTs). */
+  /** AUTH_MODE=cloud: the product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. */
   GRAD_CLOUD_JWKS_URL: optionalString,
+  /** AUTH_MODE=cloud: the tokens' `iss` (the product API's URL, e.g. https://api.gradiated.com). */
   GRAD_CLOUD_JWT_ISSUER: optionalString,
+  /** AUTH_MODE=cloud: the `aud` of access tokens for grad, its resource URI (default: GRAD_CLOUD_JWT_ISSUER). */
+  GRAD_CLOUD_TRAINING_AUDIENCE: optionalString,
+  /**
+   * AUTH_MODE=cloud: the internal listener also accepts today's bare service
+   * JWTs (`aud` training) beside `grada_` service tokens. Turned off once the
+   * product sends only client-credentials tokens (docs/AUTH_TOKENS.md step 4).
+   */
+  GRAD_CLOUD_LEGACY_SERVICE_JWTS: booleanFlag("true"),
+  /**
+   * AUTH_MODE=cloud: the public API also accepts today's bare training JWTs
+   * (console and `grad login` tokens) during the cut-over to access tokens.
+   * Step 1b (docs/AUTH_TOKENS.md §7) sets it false, 10 minutes after the
+   * product stops issuing them.
+   */
+  GRAD_CLOUD_LEGACY_USER_JWTS: booleanFlag("true"),
+  /**
+   * AUTH_MODE=cloud: the OAuth clients (`client_id`) whose user access
+   * tokens grad accepts, comma separated (default: grad-cli and the
+   * console). Another client's token, a third-party app's, is refused.
+   */
+  GRAD_CLOUD_USER_CLIENTS: optionalString,
   /** BILLING_MODE=cloud: billing's base URL (`/check`, `/usage-events`). */
   GRAD_CLOUD_BILLING_URL: optionalString,
   /** BILLING_MODE=cloud: the versioned price list. */

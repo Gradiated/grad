@@ -4,7 +4,7 @@
  * groups, each mounted only when configured (otherwise 404): lease-scoped
  * worker tokens (lease in GRAD_WORKER_AUTH; callers authenticate with an
  * orchestrator key, GRAD_ORCHESTRATOR_KEYS_JSON) and, on Cloud, the product
- * API's routes in routes/internal-cloud.ts (AUTH_MODE=cloud; service JWTs).
+ * API's routes in routes/internal-cloud.ts (AUTH_MODE=cloud; service tokens).
  * Workspace and worker keys are never accepted.
  *
  *   POST   /internal/v1/worker-tokens {host_id, lease_id, kinds, gpu_memory_gb?, expires_at}

@@ -6,7 +6,7 @@ grad-server serves these at `/metrics` in the Prometheus text format, plus the d
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `grad_auth_cache_lookups_total` | counter | `mode`, `result` | Credential cache lookups, by mode (cloud_key, kubernetes) and result (hit, miss). |
+| `grad_auth_cache_lookups_total` | counter | `mode`, `result` | Credential cache lookups, by mode (cloud_key, cloud_member, kubernetes) and result (hit, miss). |
 | `grad_billed_cost_usd_total` | counter | `kind` | Cost written to the usage ledger in USD, by usage kind (run, eval). |
 | `grad_billed_tokens_total` | counter | `kind` | Tokens written to the usage ledger, by usage kind (run, eval). |
 | `grad_billing_checks_total` | counter | `op`, `result` | Cloud: balance checks, by op (start: a new run or eval; continue: a running job's heartbeat) and result (allowed, refused, error). A refused continue stops the job (stopped_balance). |

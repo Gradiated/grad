@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { redactCredentials } from "@gradiated/auth";
 import { currentTraceId } from "./tracing.js";
 
 /**
@@ -45,8 +46,8 @@ const SECRETS: Array<[RegExp, string]> = [
     /("(?:cookie|set-cookie|authorization|x-api-key|proxy-authorization)"\s*:\s*")[^"]+"/gi,
     '$1***"',
   ],
-  // Workspace keys (grad_ + 48 hex), lease tokens (gradwt_ + 43 base64url), JWTs.
-  [/\bgrad_[0-9a-f]{48}\b/g, "grad_***"],
+  // Lease tokens (grad's own workers); Gradiated's tokens and keys are
+  // masked by @gradiated/auth's redactCredentials below.
   [/\bgradwt_[A-Za-z0-9_-]{40,}/g, "gradwt_***"],
   [
     /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
@@ -63,7 +64,10 @@ const SECRETS: Array<[RegExp, string]> = [
 
 /** `text` with credential-shaped substrings masked. */
 export const redactSecrets = (text: string): string =>
-  SECRETS.reduce((out, [re, sub]) => out.replace(re, sub), text);
+  SECRETS.reduce(
+    (out, [re, sub]) => out.replace(re, sub),
+    redactCredentials(text),
+  );
 
 const renderError = (error: unknown): Record<string, unknown> =>
   error instanceof Error

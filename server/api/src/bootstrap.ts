@@ -1,3 +1,5 @@
+import { createJwksCache, createVerifier } from "@gradiated/auth";
+
 import {
   createLocalApiKeyAuth,
   createLocalNoneAuth,
@@ -9,7 +11,10 @@ import { createCloudAuth } from "./cloud/auth.js";
 import { createAuthView } from "./cloud/auth-view.js";
 import { createCloudBilling } from "./cloud/billing.js";
 import { createEvalModelResolver } from "./cloud/gateway.js";
-import { createJwtVerifier } from "./cloud/jwt.js";
+import {
+  createLegacyServiceVerifier,
+  createLegacyVerifier,
+} from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
 import {
@@ -76,20 +81,46 @@ export const buildDependencies = async (
     clock,
     cacheBackend: ephemeral.cache,
   });
-  const jwt =
+  // One key cache (@gradiated/auth) for every verifier of the product's tokens.
+  const now = () => clock.now().getTime();
+  const jwks =
     env.AUTH_MODE === "cloud" && env.GRAD_CLOUD_JWKS_URL
-      ? createJwtVerifier({
-          jwksUrl: env.GRAD_CLOUD_JWKS_URL,
-          issuer: env.GRAD_CLOUD_JWT_ISSUER as string,
-          audience: "training",
-          clock,
-        })
+      ? createJwksCache({ url: env.GRAD_CLOUD_JWKS_URL, now })
+      : null;
+  await jwks?.prefetch();
+  const issuer = env.GRAD_CLOUD_JWT_ISSUER as string;
+  const jwt = jwks
+    ? createVerifier({
+        issuer,
+        audience: env.GRAD_CLOUD_TRAINING_AUDIENCE ?? issuer,
+        jwks,
+        now,
+      })
+    : null;
+  const legacyUserJwt =
+    jwks && env.GRAD_CLOUD_LEGACY_USER_JWTS
+      ? createLegacyVerifier({ keys: jwks, issuer, clock })
+      : null;
+  const legacyServiceJwt =
+    jwks && env.GRAD_CLOUD_LEGACY_SERVICE_JWTS
+      ? createLegacyServiceVerifier({ keys: jwks, issuer, clock })
       : null;
   const auth =
     env.AUTH_MODE === "cloud"
       ? createCloudAuth({
           view: createAuthView(env.GRAD_CLOUD_AUTH_DATABASE_URL as string),
-          jwt: jwt as NonNullable<typeof jwt>,
+          verifier: jwt as NonNullable<typeof jwt>,
+          issuer,
+          legacyUserJwt,
+          ...(env.GRAD_CLOUD_USER_CLIENTS
+            ? {
+                userClients: new Set(
+                  env.GRAD_CLOUD_USER_CLIENTS.split(",")
+                    .map((c) => c.trim())
+                    .filter(Boolean),
+                ),
+              }
+            : {}),
           workers,
           clock,
           cache: { backend: ephemeral.cache },
@@ -137,6 +168,7 @@ export const buildDependencies = async (
     opStreamBus: ephemeral.opStreamBus,
     auth,
     jwt,
+    legacyServiceJwt,
     prices,
     billing: prices
       ? createCloudBilling({

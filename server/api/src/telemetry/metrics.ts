@@ -296,7 +296,7 @@ export const metrics = {
   ),
   authCache: counter(
     "grad_auth_cache_lookups_total",
-    "Credential cache lookups, by mode (cloud_key, kubernetes) and result (hit, miss).",
+    "Credential cache lookups, by mode (cloud_key, cloud_member, kubernetes) and result (hit, miss).",
     ["mode", "result"],
   ),
   tokenReviews: counter(
