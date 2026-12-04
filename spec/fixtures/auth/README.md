@@ -110,7 +110,7 @@ Step 15, the subject. UUIDs are canonical: 36 characters, lower-case, hyphenated
 - `sub` is `service:<name>`, where the name matches `[a-z][a-z0-9-]{0,62}`: a service. The token must carry no `ws` and no `org`; a service names the workspace per request.
 - Anything else is refused, `user:<id>` included.
 - `scope`, if present, is a string.
-- `client_id`, if present, is a string (`null` is refused).
+- `client_id` is a non-empty string: every token names the client that obtained it (the gateway's usage events need it).
 - `jti` is reported only when it is a string.
 
 Step 16, `act`: when present, only on a user token, an object whose `sub` is `service:<name>` and which has no nested `act`. Other fields in `act` are ignored.
@@ -140,7 +140,7 @@ Header names are case-insensitive. A header value in a vector is a string, or an
    - If both are present with different values, the result is `{"kind": "invalid", "reason": "conflicting_credentials"}`. Otherwise the present one is the credential.
 3. Neither: `{"kind": "none"}`.
 
-A token with whitespace inside it is `malformed_token`. The gateway's own extraction of `grad_` keys refuses any conflict among all three headers. It is stricter, and it is unchanged; these rules are what the libraries apply.
+A token with whitespace, a control character or a comma inside it is `malformed_token`. The gateway's own extraction of `grad_` keys refuses any conflict among all three headers. It is stricter, and it is unchanged; these rules are what the libraries apply.
 
 The token's prefix decides the kind:
 
@@ -159,14 +159,14 @@ The token's prefix decides the kind:
 {"name": "access", "text": "token=grada_eyJ… done", "expect": "token=grada_*** done"}
 ```
 
-Scan left to right; it runs in linear time. A failed candidate is skipped past its first run, so no character is examined more than a few times.
+Every position is a candidate start; overlapping matches mask their union, under the first match's prefix. Nothing is skipped, so a credential inside a failed candidate's run is still found. It runs in linear time: the end of each character run is computed in one backward pass, so each position is tested in constant time.
 
 - `grada_`, `gradr_` or `grado_` **anywhere** (no word boundary: `%20grada_…` and `\ngradr_…` are masked), followed by at least 20 of `[A-Za-z0-9._-]`: the run becomes `***`, and the prefix is kept.
-- `grad_` anywhere (when not one of those prefixes), followed by a run of `[A-Za-z0-9_-]`. The whole run becomes `***` when either:
+- `grad_` anywhere, followed by a run of `[A-Za-z0-9_-]`. The whole run becomes `***` when either:
   - the run's first 48 characters are lower-case hex (a self-hosted key); or
   - its first 43 characters include an upper-case letter (a Cloud key: 43 random base64url characters).
 
-  Metric and table names like `grad_job_oldest_queued_age_seconds` stay.
-- A bare JWT: `eyJ` not preceded by `[A-Za-z0-9_-]`, then at least 8 base64url characters, a `.`, `eyJ` and at least 8 more, a `.`, and at least 8 more. All three segments become `jwt_***`.
+  Metric and table names like `grad_job_oldest_queued_age_seconds` stay. Upper case, not digits, tells a key apart: metric names have digits.
+- A bare JWT: `eyJ` anywhere, then at least 8 base64url characters, a `.`, `eyJ` and at least 8 more, a `.`, and at least 8 more. All three segments become `jwt_***`.
 
 `timing` cases repeat `repeat` up to `bytes` (1 MiB) of text, which must be masked within `max_ms` (50 ms in an optimized build). That pins linear time against adversarial input.

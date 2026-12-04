@@ -338,6 +338,9 @@ invalid("service_name_64", "A service name of 64 characters.", "training", acces
 invalid("service_name_empty", "service: with no name.", "training", access(jwt(service("training", "x", "service:"))), "claims");
 invalid("service_ws_null", "A service token with ws: null (present).", "training", access(jwt(service("training", "x", "service:grad", { ws: null }))), "claims");
 invalid("client_id_null", "client_id null.", "training", access(jwt(user("training", { client_id: null }))), "claims");
+invalid("client_id_missing", "No client_id: every token names the client that obtained it (usage events need it).", "training", access(jwt(drop(user("training"), "client_id"))), "claims");
+invalid("client_id_empty", "client_id \"\".", "training", access(jwt(user("training", { client_id: "" }))), "claims");
+invalid("payload_bom", "A payload that starts with a byte-order mark is not JSON.", "training", access(jwtRaw(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(user("training")))]))), "malformed");
 invalid("ws_not_uuid", "A user token whose ws is not a UUID.", "training", access(jwt(user("training", { ws: "../other" }))), "claims");
 invalid("org_missing", "A user token without org.", "training", access(jwt(drop(user("training"), "org"))), "claims");
 invalid("service_with_ws", "A service token carrying ws: services name the workspace per request.", "training", access(jwt(service("training", "artifacts:read", "service:inference", { ws: WS, org: ORG }))), "claims");
@@ -383,6 +386,7 @@ const bearerCases = [
   { name: "x_gradiated_api_key_same_as_x_api_key", headers: { "x-gradiated-api-key": "KEY", "x-api-key": "KEY" }, expect: { kind: "api_key", secret: "KEY" } },
   { name: "x_gradiated_api_key_conflict", description: "x-api-key and x-gradiated-api-key with different values are refused.", headers: { "x-gradiated-api-key": "KEY", "x-api-key": "grad_other" }, expect: { kind: "invalid", reason: "conflicting_credentials" } },
   { name: "authorization_wins_over_x_gradiated_api_key", description: "Authorization first; the others are not read (the gateway's own grad_ extraction, which refuses any conflict among the three, is stricter and unchanged).", headers: { authorization: `Bearer grada_${good}`, "x-gradiated-api-key": "KEY" }, expect: { kind: "access", secret: good } },
+  { name: "token_with_comma", description: "A comma never belongs to a token (a joined repeated header).", headers: { "x-api-key": "KEY," }, expect: { kind: "invalid", reason: "malformed_token" } },
 ].map((c) => JSON.parse(JSON.stringify(c).replaceAll("KEY", "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw")));
 
 const redactionCases = [
@@ -401,6 +405,12 @@ const redactionCases = [
   { name: "key_followed_by_underscore", text: "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw_x ok", expect: "grad_*** ok" },
   { name: "metric_with_digits", text: "grad_http_request_duration_seconds_bucket_le_0_5_9", expect: "grad_http_request_duration_seconds_bucket_le_0_5_9" },
   { name: "short_access_token_kept", text: "grada_short", expect: "grada_short" },
+  { name: "token_inside_key_lookalike", description: "A token inside a failed or matched candidate's run is still masked: candidates are tested at every position.", text: `grad_x_grada_${good}`, expect: "grad_***" },
+  { name: "token_after_metric_prefix", description: "Overlapping candidates mask their union, under the first one's prefix.", text: `grad_server_grada_${good} end`, expect: "grad_*** end" },
+  { name: "refresh_inside_jwt_lookalike", text: "eyJfoo_gradr_q7Vf2Lk9XwP3sYbT8mNc1RjH5gZu0AeD4oIy6WtK", expect: "eyJfoo_gradr_***" },
+  { name: "key_inside_jwt_lookalike", text: "eyJgrad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw", expect: "eyJgrad_***" },
+  { name: "hex_key_after_grad", text: `grad_grad_${"0a".repeat(24)}`, expect: "grad_grad_***" },
+  { name: "jwt_after_word_character", text: `%20${good} and x${good}`, expect: "%20jwt_*** and xjwt_***" },
 ];
 
 // Linear time: 1 MiB of adversarial text, masked within max_ms.
