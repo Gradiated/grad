@@ -95,3 +95,21 @@ func TestDrainedCountsTheGraceFromTheCancellation(t *testing.T) {
 		t.Fatalf("%d cancelled at once, %d after the grace; want %d and %d", early, graced, calls-maxDraining, maxDraining)
 	}
 }
+
+type wrappedTransport struct{ http.RoundTripper }
+
+func TestCloudHTTPClientKeepsAWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = wrappedTransport{original}
+	defer func() { http.DefaultTransport = original }()
+	if got := newCloudHTTPClient(); got != http.DefaultClient {
+		t.Fatalf("a wrapped DefaultTransport must fall back to http.DefaultClient, got %#v", got)
+	}
+}
+
+func TestCloudHTTPClientTunesTheDefaultTransport(t *testing.T) {
+	transport, ok := newCloudHTTPClient().Transport.(*http.Transport)
+	if !ok || transport.IdleConnTimeout != cloudIdleTimeout || transport.MaxIdleConnsPerHost != cloudMaxIdleConnsPerHost {
+		t.Fatalf("unexpected cloud transport %#v", transport)
+	}
+}

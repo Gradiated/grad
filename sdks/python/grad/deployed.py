@@ -191,6 +191,8 @@ def timed_request(
             def trace(event: str, info: Mapping[str, Any]) -> None:
                 used["traced"] = True
                 used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
+                if state["killed"]:  # Stopped while connecting: never write the request.
+                    raise TimeoutError("timed out")
 
             left = limit - time.monotonic()
             if left <= 0 or state["killed"]:

@@ -107,14 +107,20 @@ const cloudMaxIdleConnsPerHost = 64
 // cloudHTTPClient is shared by every client of Gradiated Cloud that brings no *http.Client:
 // http.DefaultTransport's settings with up to cloudMaxIdleConnsPerHost idle connections kept
 // for cloudIdleTimeout.
-var cloudHTTPClient = sync.OnceValue(func() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+var cloudHTTPClient = sync.OnceValue(newCloudHTTPClient)
+
+func newCloudHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok { // An app wrapped http.DefaultTransport (tracing, metrics): keep its wrapper.
+		return http.DefaultClient
+	}
+	transport := base.Clone()
 	transport.IdleConnTimeout = cloudIdleTimeout
 	// DefaultTransport keeps only 2 idle connections per host: a service making concurrent
 	// router calls would close the rest after each burst and pay new handshakes on the next.
 	transport.MaxIdleConnsPerHost = cloudMaxIdleConnsPerHost
 	return &http.Client{Transport: transport}
-})
+}
 
 // defaultHTTPClient is the *http.Client for a client given none. Self-hosted servers keep
 // http.DefaultClient: grad-server closes idle connections after Node's 5 s, and net/http drops a
