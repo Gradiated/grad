@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 use crate::transport::{Req, Transport};
 
 /// How long `select` waits for the router before falling back.
-pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_millis(300);
+pub const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a router's metadata (its production version's candidates) is reused.
 pub const ROUTER_INFO_TTL: Duration = Duration::from_secs(300);
@@ -372,7 +372,11 @@ impl<M: Candidate> Router<M> {
         let timeout = options.timeout.unwrap_or(self.timeout);
         let outcome = match tokio::time::timeout(
             timeout,
-            self.select_once(messages, options.candidates.as_deref()),
+            self.select_once(
+                messages,
+                options.candidates.as_deref(),
+                Instant::now() + timeout,
+            ),
         )
         .await
         {
@@ -549,6 +553,7 @@ impl<M: Candidate> Router<M> {
         &self,
         messages: &[Value],
         per_call: Option<&[String]>,
+        deadline: Instant,
     ) -> std::result::Result<RouterSelection<M>, (Error, bool)> {
         let mut offered = per_call
             .or(self.candidates.as_deref())
@@ -574,7 +579,9 @@ impl<M: Candidate> Router<M> {
             "questions": {QUESTION: {"type": "choice", "criteria": offered}},
         });
         let fail = |e: Error| (e, used_info);
-        let req = Req::new(Method::POST, "/v1/systemone").json(body);
+        let req = Req::new(Method::POST, "/v1/systemone")
+            .json(body)
+            .retry_lost_connection(deadline);
         let transport = self.transport.clone();
         let sent = crate::deployed::outliving(&self.drain, async move {
             let resp = transport.send(&req).await?;

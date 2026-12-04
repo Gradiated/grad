@@ -479,11 +479,18 @@ impl DeployedModel {
 
     /// One inference request (idempotent): transient failures are retried with backoff (the
     /// caller's timeout bounds them); failures are typed. A 4xx drops the cached contract.
-    pub(crate) async fn post(&self, path: &str, body: Value) -> Result<(Value, Option<String>)> {
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: Value,
+        deadline: Instant,
+    ) -> Result<(Value, Option<String>)> {
         let mut attempt = 0;
         loop {
             let transport = self.transport.clone();
-            let req = Req::new(Method::POST, path).json(body.clone());
+            let req = Req::new(Method::POST, path)
+                .json(body.clone())
+                .retry_lost_connection(deadline);
             let result = outliving(&self.drain, async move {
                 let resp = transport.send(&req).await?;
                 let id = resp

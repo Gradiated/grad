@@ -19,6 +19,9 @@ const VERSION: &str = "0193a1b2-0000-7000-8000-0000000000aa";
 /// `delay(connection, request on it, path)` before each answer; connections opened so far.
 type Delay = dyn Fn(usize, usize, &str) -> Duration + Send + Sync;
 
+/// A delay that closes the connection after reading the request, without answering.
+const HANG_UP: Duration = Duration::MAX;
+
 /// A local HTTP/1.1 keep-alive server answering the router and decision routes.
 struct Server {
     url: String,
@@ -99,7 +102,11 @@ fn serve(
         }
         let mut body = vec![0u8; length];
         reader.read_exact(&mut body)?;
-        wait(&conn, delay(index, request, &path))?;
+        let delay = delay(index, request, &path);
+        if delay == HANG_UP {
+            return Ok(());
+        }
+        wait(&conn, delay)?;
         let answer = serde_json::to_vec(&route(&path, &body)).unwrap();
         let close = metadata_closes && path != "/v1/systemone";
         conn.write_all(
@@ -318,4 +325,38 @@ async fn only_a_few_selects_run_past_the_deadline_and_not_for_long() {
     assert_eq!(server.open(), MAX_DRAINING);
     tokio::time::sleep(DRAIN_GRACE).await;
     assert_eq!(server.open(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_without_an_answer_is_retried_once() {
+    // The server answers the first select, then closes the same (idle keep-alive) connection when
+    // the second one arrives, as a server or proxy timing out an idle connection does.
+    let selects = Arc::new(AtomicUsize::new(0));
+    let seen = selects.clone();
+    let server = Server::start(move |_, _, path| {
+        if path == "/v1/systemone" && seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            HANG_UP
+        } else {
+            Duration::ZERO
+        }
+    });
+    let router = client(&server)
+        .router::<String>("acme/support-router", RouterOptions::default())
+        .unwrap();
+    router.info(false).await.unwrap();
+    let mut picks = Vec::new();
+    for _ in 0..3 {
+        let options = SelectOptions {
+            strict: true,
+            ..Default::default()
+        };
+        picks.push(router.select(&messages(), options).await.unwrap().model);
+    }
+    assert_eq!(picks, [PICK, PICK, PICK]);
+    assert_eq!(
+        selects.load(Ordering::SeqCst),
+        4,
+        "the lost select was sent again"
+    );
+    assert_eq!(server.opened(), 2, "on a new connection");
 }

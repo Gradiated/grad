@@ -566,5 +566,18 @@ class WarmConnectionTests(unittest.TestCase):
         self.assertEqual(state["connections"], 1)
 
 
+class DefaultsTests(unittest.TestCase):
+    def test_the_default_timeout_is_3_seconds(self) -> None:
+        grad, _ = client(cloud)
+        self.assertEqual(grad.router("acme/support-router").timeout, 3.0)
+
+    def test_idle_connections_to_cloud_stay_pooled_longer(self) -> None:
+        from grad._transport import idle_keepalive
+
+        self.assertEqual(idle_keepalive("https://api.gradiated.com"), 235.0)
+        self.assertEqual(idle_keepalive("https://grad.example.com"), 4.0)
+        self.assertEqual(idle_keepalive("http://127.0.0.1:8787"), 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

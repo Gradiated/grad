@@ -142,7 +142,7 @@ triage, _ := grad.Decision[Triage](client, "support-triage")
 r, err := triage.Decide(ctx, ticket, nil) // r.Data.Category, r.Answers, r.ID; errors match grad.ErrUnavailable, ...
 
 router := grad.Router[Model](client, "support-router", grad.RouterOptions{}) // Model: a string type with Values()
-pick, _ := router.Select(ctx, messages, nil)                                   // fails open; 300 ms default timeout
+pick, _ := router.Select(ctx, messages, nil)                                   // fails open; 3 s default timeout
 ```
 
 `Decide` sends the deployed version's trained wording and checks your struct against its contract first (`grad.ErrContractMismatch`); `triage.Check(ctx)` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.

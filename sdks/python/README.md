@@ -157,7 +157,7 @@ r = client.decision("support-triage", schema=Triage).decide(ticket)
 r.escalate, r.category, r.answers.category.confidence, r.id    # raises typed errors; default= opts into a fallback
 
 router = client.router("support-router", candidates=Literal["openai/gpt-5-mini", "openai/gpt-5.5"])
-pick = router.select(messages)                                 # fails open to the fallback; 300 ms default timeout
+pick = router.select(messages)                                 # fails open to the fallback; 3 s default timeout
 ```
 
 `decide` sends the deployed version's trained wording and checks your schema against its contract first (`grad.ContractMismatch`); `grad.check(Triage, "support-triage")` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only; self-hosted, load the bundle with the reference loaders in [docs/ARTIFACT_FORMATS.md](https://github.com/Gradiated/grad/blob/main/docs/ARTIFACT_FORMATS.md).

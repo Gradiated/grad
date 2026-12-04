@@ -1,6 +1,6 @@
 import { type Contract, contractFromVersion, contractJson, ContractMismatch, type ContractCheck, DeployedModelError } from "./contracts.js";
 import type { Core } from "./core.js";
-import { APIConnectionError, APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
+import { APIConnectionError, APIError, APITimeoutError, errorCodes, GradError, NotFoundError } from "./transport.js";
 
 /**
  * The base every deployed-model handle shares (docs/MODEL_CONTRACTS.md): name and version
@@ -127,30 +127,45 @@ export interface DeployedModelOptions {
   maxRetries?: number | undefined;
 }
 
+/** Errors meaning the request's socket died (a pooled connection the server had closed), not a refusal, DNS failure or timeout. */
+const SOCKET_DIED_CODES = new Set(["UND_ERR_SOCKET", "UND_ERR_CLOSED", "ECONNRESET", "EPIPE"]);
+
+const socketDied = (error: unknown): boolean =>
+  error instanceof APIConnectionError && !(error instanceof APITimeoutError) && errorCodes(error).some((code) => SOCKET_DIED_CODES.has(code));
+
 /**
- * A handle's places for requests allowed to outlive their caller's deadline. The caller still
- * settles at its deadline (`withDeadline`); up to {@link MAX_DRAINING} requests then finish in the
- * background for at most {@link DRAIN_GRACE_MS} more, so their connection returns to the pool warm
- * (aborting a request mid-flight closes its connection). The rest are aborted at the deadline.
+ * How a handle sends one inference request. The caller still settles at its deadline
+ * (`withDeadline`); up to {@link MAX_DRAINING} requests per handle then finish in the background
+ * for at most {@link DRAIN_GRACE_MS} more, so their connection returns to the pool warm (aborting
+ * a request mid-flight closes its connection). The rest are aborted at the deadline. A request
+ * whose socket died (the server closed a pooled connection; fetch doesn't retry a POST) is sent
+ * again at once, on a new connection, while the deadline has time left.
  */
 export class Drains {
   #draining = 0;
 
-  /** `send` with a timeout of `left` ms, plus the grace while a place is free. */
-  run<T>(left: number, send: (timeoutMs: number) => Promise<T>): Promise<T> {
-    if (this.#draining >= MAX_DRAINING) return send(left);
-    this.#draining++;
+  /** `send` with a timeout of the time left to `deadline`, plus the grace while a place is free. */
+  run<T>(deadline: number, send: (timeoutMs: number) => Promise<T>): Promise<T> {
+    const drain = this.#draining < MAX_DRAINING;
+    const grace = drain ? DRAIN_GRACE_MS : 0;
+    const once = (): Promise<T> => send(deadline - Date.now() + grace);
+    if (drain) this.#draining++;
     let work: Promise<T>;
     try {
-      work = send(left + DRAIN_GRACE_MS);
+      work = once().catch((error: unknown) => {
+        if (!socketDied(error) || deadline - Date.now() <= 0) throw error;
+        return once();
+      });
     } catch (error) {
-      this.#draining--;
+      if (drain) this.#draining--;
       throw error;
     }
-    const done = (): void => {
-      this.#draining--;
-    };
-    work.then(done, done);
+    if (drain) {
+      const done = (): void => {
+        this.#draining--;
+      };
+      work.then(done, done);
+    }
     return work;
   }
 
@@ -320,8 +335,9 @@ export class DeployedModel {
     for (let attempt = 0; ; attempt++) {
       let id: string | null = null;
       try {
+        remaining(deadline);
         const data = await withDeadline(
-          this.drains.run(remaining(deadline), (timeoutMs) =>
+          this.drains.run(deadline, (timeoutMs) =>
             this.core.transport.json(
               { method: "POST", path, json: body },
               { timeoutMs, maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -464,22 +465,22 @@ const maxDraining = 8
 // maxDraining of the handle's requests are running past theirs, do gets its own goroutine and
 // DrainGrace more time: the caller still returns at its deadline (with the error the transport
 // gives a cancelled request), and the request finishes in the background, its body read, so its
-// connection is reused. Otherwise do runs under ctx and stops at the deadline, as before.
+// connection is reused. Otherwise do runs under ctx and stops at the deadline, as before. Either
+// way a request lost on a stale pooled connection is retried once (see retryStale).
 func drained(ctx context.Context, draining *atomic.Int32, method, path string, do func(context.Context) error) error {
 	deadline, ok := ctx.Deadline()
-	if !ok {
-		return do(ctx)
-	}
-	if draining.Add(1) > maxDraining {
-		draining.Add(-1)
-		return do(ctx)
+	if !ok || draining.Add(1) > maxDraining {
+		if ok {
+			draining.Add(-1)
+		}
+		return retryStale(ctx, ctx, do)
 	}
 	background, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(DrainGrace))
 	done := make(chan error, 1)
 	go func() {
 		defer draining.Add(-1)
 		defer cancel()
-		done <- do(background)
+		done <- retryStale(background, ctx, do)
 	}()
 	select {
 	case err := <-done:
@@ -487,6 +488,32 @@ func drained(ctx context.Context, draining *atomic.Int32, method, path string, d
 	case <-ctx.Done():
 		return &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, path, ctx.Err()), Cause: ctx.Err()}
 	}
+}
+
+// retryStale runs do on ctx and, once and at once, again when the first attempt failed on a
+// reused keep-alive connection with a connection error before any response byte (not a timeout)
+// while the caller (whose ctx is caller) is still waiting: the server, a NAT or a load balancer
+// had dropped the idle connection, so the request never reached the model.
+//
+// net/http retries a POST on a reused connection by itself only when none of it was written
+// (nothingWrittenError, with a GetBody to rewind the body), or when it is replayable (an
+// Idempotency-Key header) and the read of the first response byte failed or found the connection
+// closed (errServerClosedIdle). Deployed-model POSTs carry no Idempotency-Key, so a request
+// written to a connection the far side has already dropped fails with EOF instead.
+func retryStale(ctx, caller context.Context, do func(context.Context) error) error {
+	var reused, answered atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:              func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+		GotFirstResponseByte: func() { answered.Store(true) },
+	})
+	err := do(traced)
+	var conn *ConnectionError
+	var timeout *TimeoutError
+	if err == nil || !reused.Load() || answered.Load() || caller.Err() != nil || ctx.Err() != nil ||
+		!errors.As(err, &conn) || errors.As(err, &timeout) {
+		return err
+	}
+	return do(ctx)
 }
 
 func (m *DeployedModel) withTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

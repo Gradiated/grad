@@ -33,6 +33,9 @@ Every handle:
 - has a batched form (`decide_many`) that runs calls concurrently and returns results in input order, and an async form (Python `adecide`, `adecide_many`; TypeScript, Go and Rust are asynchronous already);
 - falls back only where the shape allows and you opt in: `decide(..., default=...)` answers only when the deployed model can't (`ModelNotFound`, `RateLimited`, `Unavailable`, or `InvalidInput` from the server); `ContractMismatch` and argument errors always raise. A router fails open by default, and when it has no fallback yet, its first call waits for the router's metadata (the trained fallback) under its own budget;
 - returns results that carry `id` (the gateway generation ID: log it beside your traces), `version` (the version name that answered), `model` and `usage`.
+- keeps its connection warm. A call whose timeout passes still returns at once, but up to 8 requests per handle may finish in the background for up to 2 s more, so the next call doesn't pay a new TCP and TLS handshake. That handshake costs about 190 ms from 93 ms away: a call there takes about 236 ms on a warm connection and about 424 ms on a new one (measured). Python, Rust and Go keep idle connections to Gradiated Cloud for 235 s (4 s for a self-hosted server). Node's `fetch`, which the TypeScript SDK uses, keeps them about 4 s unless you pass your own `fetch`. A request sent on a reused connection that the server had already closed is sent again once, at once, on a new connection.
+
+A router's `select` times out after 3 s by default; decision models after 30 s.
 
 Deployed models are Gradiated Cloud only. On a self-hosted server every handle raises `ModelNotFound` with code `cloud_only`; download the artifact and use the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 

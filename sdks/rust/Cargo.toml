@@ -21,6 +21,8 @@ flate2 = "1.0"
 futures-core = "0.3"
 getrandom = "0.2"
 hex = "0.4"
+# Already in the tree under reqwest: read its errors to tell a lost connection apart.
+hyper = { version = "1", default-features = false }
 log = "0.4"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }

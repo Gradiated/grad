@@ -117,7 +117,7 @@ class Grad:
         list of them: it types ``pick.model``, restricts what the router chooses between, and is
         checked against the deployed router's candidates. ``fallback`` is the model
         :meth:`Router.select` returns when the router can't answer in ``timeout`` seconds (default
-        0.3), fails, or doesn't match your candidates; by default the router's trained fallback.
+        3), fails, or doesn't match your candidates; by default the router's trained fallback.
         Creating the handle makes no network call::
 
             Models = Literal["openai/gpt-5-mini", "openai/gpt-5.5"]

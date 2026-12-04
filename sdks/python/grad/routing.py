@@ -38,8 +38,11 @@ __all__ = ["DEFAULT_ROUTER_TIMEOUT", "Router", "RouterError", "RouterInfo", "Rou
 log = logging.getLogger("grad.router")
 T = TypeVar("T")
 
-DEFAULT_ROUTER_TIMEOUT = 0.3
-"""Seconds ``select`` waits for the router before falling back."""
+DEFAULT_ROUTER_TIMEOUT = 3.0
+"""Seconds ``select`` waits for the router before falling back. It leaves room for a new
+connection: from ~93 ms away a call that has to make one takes about 424 ms (measured), so a
+tighter timeout falls back on every first call and every call after the pool's idle connections
+expire."""
 
 INFO_TTL = 300.0
 """Seconds the router's metadata (its production version's candidates) is reused before re-reading."""

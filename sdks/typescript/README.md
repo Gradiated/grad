@@ -139,7 +139,7 @@ const r = await grad.decision("support-triage", { schema: Triage }).decide(ticke
 r.escalate, r.category, r.answers.category?.confidence, r.id; // throws typed errors; { default } opts into a fallback
 
 const router = grad.router("support-router", { candidates: ["openai/gpt-5-mini", "openai/gpt-5.5"] as const });
-const pick = await router.select(messages); // pick.model is typed; fails open; 300 ms default timeout
+const pick = await router.select(messages); // pick.model is typed; fails open; 3 s default timeout
 ```
 
 `decide` sends the deployed version's trained wording and checks your schema against its contract first (`ContractMismatch`); `grad.check(Triage, "support-triage")` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.

@@ -119,7 +119,7 @@ let triage = client.decision::<Triage>("support-triage")?; // Triage: Deserializ
 let r = triage.decide(&serde_json::json!(ticket), grad::DecideOptions::default()).await?; // r.data, r.answers, r.id
 
 let router = client.router::<Model>("support-router", grad::RouterOptions::default())?; // Model: an enum of model IDs
-let pick = router.select(&messages, grad::SelectOptions::default()).await?;              // fails open; 300 ms default timeout
+let pick = router.select(&messages, grad::SelectOptions::default()).await?;              // fails open; 3 s default timeout
 ```
 
 `decide` sends the deployed version's trained wording and checks your type against its contract first (`Error::Model` with kind `ContractMismatch`); `client.check_decision::<Triage>(name)` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.

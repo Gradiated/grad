@@ -129,13 +129,98 @@ describe("a call past its deadline keeps the connection warm", () => {
       timeouts.push(timeoutMs);
       return new Promise<never>(() => undefined);
     };
-    for (let i = 0; i < MAX_DRAINING + 2; i++) void drains.run(100, never);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const deadline = Date.now() + 100;
+    for (let i = 0; i < MAX_DRAINING + 2; i++) void drains.run(deadline, never);
+    vi.useRealTimers();
     expect(timeouts).toEqual([...Array(MAX_DRAINING).fill(100 + DRAIN_GRACE_MS), 100, 100]);
     expect(drains.draining).toBe(MAX_DRAINING);
     // A settled request frees its place, rejected or not.
     const drained = new Drains();
-    await drained.run(100, () => Promise.reject(new RouterError("x"))).catch(() => undefined);
-    await drained.run(100, () => Promise.resolve(1));
+    await drained.run(Date.now() + 100, () => Promise.reject(new RouterError("x"))).catch(() => undefined);
+    await drained.run(Date.now() + 100, () => Promise.resolve(1));
     expect(drained.draining).toBe(0);
+  });
+});
+
+/**
+ * A keep-alive server whose `dies`-th POST on its first connection gets no answer: the socket is
+ * destroyed, as when a server closes an idle connection just as the client reuses it.
+ * `opened` counts POST connections.
+ */
+const serveDying = async (dies: number): Promise<{ url: string; opened: () => number }> => {
+  const counts = new Map<Socket, { id: number; n: number }>();
+  let opened = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const path = new URL(req.url ?? "/", "http://x").pathname;
+      if (req.method === "GET") {
+        const body = JSON.stringify(METADATA[path] ?? {});
+        res.writeHead(METADATA[path] ? 200 : 404, { "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" });
+        res.end(body);
+        return;
+      }
+      if (!counts.has(req.socket)) counts.set(req.socket, { id: opened++, n: 0 });
+      const conn = counts.get(req.socket)!;
+      if (conn.id === 0 && ++conn.n === dies) {
+        req.socket.destroy();
+        return;
+      }
+      const body = JSON.stringify(ANSWER);
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+      res.end(body);
+    });
+  });
+  server.keepAliveTimeout = 10_000;
+  servers.push(server);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, opened: () => opened };
+};
+
+describe("a request on a connection that died is sent again", () => {
+  it("router.select succeeds on a second connection instead of falling back", async () => {
+    const { url, opened } = await serveDying(2);
+    const grad = new Grad({ baseURL: url, apiKey: "grad_test" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES });
+    await router.info();
+    const picks: boolean[] = [];
+    for (let i = 0; i < 3; i++) {
+      picks.push((await router.select(MESSAGES)).fallback);
+      await sleep(50);
+    }
+    expect(picks).toEqual([false, false, false]);
+    expect(opened()).toBe(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("deployed-model posts (decide) share the retry", async () => {
+    const { url, opened } = await serveDying(2);
+    const grad = new Grad({ baseURL: url, apiKey: "grad_test" });
+    const model = grad.model("acme/support-router") as unknown as { post(path: string, body: unknown, deadline: number): Promise<unknown> };
+    const ok: boolean[] = [];
+    for (let i = 0; i < 3; i++) {
+      ok.push(await model.post("/v1/systemone", {}, Date.now() + 3_000).then(() => true, () => false));
+      await sleep(50);
+    }
+    expect(ok).toEqual([true, true, true]);
+    expect(opened()).toBe(2);
+  });
+
+  it("isn't sent again when the server refuses the connection", async () => {
+    const server = http.createServer();
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    await new Promise<void>((r) => server.close(() => r()));
+    let posts = 0;
+    const counting: typeof fetch = (input, init) => {
+      if (init?.method === "POST") posts++;
+      return fetch(input, init);
+    };
+    const grad = new Grad({ baseURL: `http://127.0.0.1:${port}`, apiKey: "grad_test", fetch: counting });
+    const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: CANDIDATES });
+    await expect(router.select(MESSAGES, { strict: true, timeoutMs: 1_000 })).rejects.toThrow(RouterError);
+    expect(posts).toBe(1);
   });
 });

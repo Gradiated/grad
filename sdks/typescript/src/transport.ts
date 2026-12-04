@@ -510,7 +510,8 @@ export const defaultSleep: Sleep = (ms, signal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
-const errorCodes = (error: unknown, depth = 0): string[] => {
+/** Every `code` on `error` and its causes (undici puts the socket error under `cause`). */
+export const errorCodes = (error: unknown, depth = 0): string[] => {
   if (!isObject(error) && !(error instanceof Error)) return [];
   if (depth > 4) return [];
   const e = error as { code?: unknown; cause?: unknown; errors?: unknown };

@@ -4,7 +4,7 @@ import { cloudIdentity, Drains, type ModelRef, parseModelRef } from "./deployed.
 import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
-export const DEFAULT_ROUTER_TIMEOUT_MS = 300;
+export const DEFAULT_ROUTER_TIMEOUT_MS = 3_000;
 
 /** Milliseconds the router's metadata (its production version's candidates) is reused before re-reading. */
 export const ROUTER_INFO_TTL_MS = 300_000;
@@ -37,7 +37,7 @@ export interface RouterOptions<M extends string = string> {
   fallback?: NoInfer<M> | undefined;
   /** The candidates to offer and type `pick.model` with: an `as const` array or `z.enum([...])` (default: the router's trained candidates). Checked against the deployed router's. */
   candidates?: Candidates<M> | undefined;
-  /** How long `select` waits before falling back (default 300 ms). */
+  /** How long `select` waits before falling back (default 3 s). */
   timeoutMs?: number | undefined;
 }
 
@@ -240,8 +240,10 @@ export class Router<M extends string = string> {
     let decisionId: string | null = null;
     let data: unknown;
     try {
-      // Past the deadline the caller has its fallback; the request may still finish to keep its connection warm.
-      data = await this.#drains.run(remaining(deadline).timeoutMs, (timeoutMs) =>
+      // Past the deadline the caller has its fallback; the request may still finish to keep its
+      // connection warm. A request on a connection the server had closed is sent again once.
+      remaining(deadline);
+      data = await this.#drains.run(deadline, (timeoutMs) =>
         this.#core.transport.json(
           {
             method: "POST",

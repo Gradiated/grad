@@ -96,6 +96,29 @@ func WithProfile(name string) Option { return func(s *settings) { s.profile = na
 // WithConfigFile reads credentials from this file instead of $XDG_CONFIG_HOME/gradiated/config.json.
 func WithConfigFile(path string) Option { return func(s *settings) { s.configFile = path } }
 
+// cloudIdleTimeout is how long an idle connection to Gradiated Cloud stays pooled: below the
+// most common client-side NAT idle timeout (Azure's 4 min) and well under the public load
+// balancer's 660 s, so a pooled connection is rarely one the network has already forgotten.
+const cloudIdleTimeout = 235 * time.Second
+
+// cloudHTTPClient is shared by every client of Gradiated Cloud that brings no *http.Client:
+// http.DefaultTransport's settings with idle connections kept for cloudIdleTimeout.
+var cloudHTTPClient = sync.OnceValue(func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.IdleConnTimeout = cloudIdleTimeout
+	return &http.Client{Transport: transport}
+})
+
+// defaultHTTPClient is the *http.Client for a client given none. Self-hosted servers keep
+// http.DefaultClient: grad-server closes idle connections after Node's 5 s, and net/http drops a
+// pooled connection once the server's FIN arrives.
+func defaultHTTPClient(baseURL string) *http.Client {
+	if u, err := url.Parse(baseURL); err == nil && strings.EqualFold(u.Hostname(), "api.gradiated.com") {
+		return cloudHTTPClient()
+	}
+	return http.DefaultClient
+}
+
 // WithHTTPClient uses a custom *http.Client (its redirect policy is replaced by the SDK's same-origin policy).
 func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpClient = c } }
 
@@ -325,14 +348,14 @@ func NewClient(opts ...Option) *Client {
 	c.oauthActive = oauthMgr != nil
 	c.httpClient = s.httpClient
 	if c.httpClient == nil {
-		c.httpClient = http.DefaultClient
+		c.httpClient = defaultHTTPClient(baseURL)
 	}
 
 	if c.configErr == nil {
 		tcfg := generated.Config{
 			BaseURL:    baseURL,
 			APIKey:     apiKey,
-			HTTPClient: s.httpClient,
+			HTTPClient: c.httpClient,
 			Timeout:    s.timeout,
 			MaxRetries: s.maxRetries,
 			UserAgent:  s.userAgent,

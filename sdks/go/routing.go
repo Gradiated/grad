@@ -16,8 +16,9 @@ import (
 	"github.com/Gradiated/grad/sdks/go/generated"
 )
 
-// DefaultRouterTimeout is how long Select waits for the router before falling back.
-const DefaultRouterTimeout = 300 * time.Millisecond
+// DefaultRouterTimeout is how long Select waits for the router before falling back: long enough
+// for a new connection's TCP and TLS handshakes from far away, so a cold call still answers.
+const DefaultRouterTimeout = 3 * time.Second
 
 // RouterInfoTTL is how long a router's metadata (its production version's candidates) is reused.
 const RouterInfoTTL = 5 * time.Minute
@@ -53,7 +54,7 @@ type RouterOptions struct {
 	// Candidates to offer (default: M's Values() when M has that method, else the router's trained
 	// candidates). Checked against the deployed router's.
 	Candidates []string
-	// Timeout bounds each Select (default DefaultRouterTimeout).
+	// Timeout bounds each Select (default DefaultRouterTimeout, 3 s).
 	Timeout time.Duration
 	// Logger receives one warning per fallback (default slog.Default()).
 	Logger *slog.Logger

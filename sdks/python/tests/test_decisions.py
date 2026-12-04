@@ -575,7 +575,8 @@ def _call_threads() -> int:
 
 def _keepalive_server(delay: Callable[[int, int], float]) -> tuple[Any, str, list[int]]:
     """A local HTTP/1.1 keep-alive server; ``delay(connection, request)`` (both counted from 0)
-    is how long it waits before answering. Returns the socket, its URL and [connections opened]."""
+    is how long it waits before answering, or (negative) that it closes the connection instead
+    of answering. Returns the socket, its URL and [connections opened]."""
     import socket
 
     srv = socket.socket()
@@ -597,7 +598,10 @@ def _keepalive_server(delay: Callable[[int, int], float]) -> tuple[Any, str, lis
                         length = int(value)
                     line = reader.readline()
                 reader.read(length)
-                time.sleep(delay(index, request))
+                wait = delay(index, request)
+                if wait < 0:
+                    return
+                time.sleep(wait)
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
         except OSError:
             pass
@@ -666,6 +670,30 @@ class WarmPoolTests(unittest.TestCase):
         self._settle(slots)
         for _ in range(3):
             self.assertEqual(self._call(http, url, slots, 0.2), 200)
+        self.assertEqual(opened[0], 1)
+
+    def test_a_reused_connection_the_server_closed_is_retried_once_on_a_new_one(self) -> None:
+        from grad.deployed import Slots
+
+        # The server closes the first connection on its second request instead of answering.
+        srv, url, opened = _keepalive_server(lambda conn, req: -1 if (conn, req) == (0, 1) else 0.0)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        slots = Slots()
+        self.assertEqual(self._call(http, url, slots, 1.0), 200)
+        self.assertEqual(self._call(http, url, slots, 1.0), 200)
+        self.assertEqual(opened[0], 2)
+
+    def test_a_new_connection_that_fails_is_not_retried(self) -> None:
+        from grad.deployed import Slots
+
+        srv, url, opened = _keepalive_server(lambda conn, req: -1)
+        self.addCleanup(srv.close)
+        http = httpx.Client()
+        self.addCleanup(http.close)
+        with self.assertRaises(httpx.RemoteProtocolError):
+            self._call(http, url, Slots(), 1.0)
         self.assertEqual(opened[0], 1)
 
     def test_only_a_few_requests_per_handle_run_past_the_deadline(self) -> None:

@@ -82,6 +82,10 @@ than a whole router deadline, so tearing one down could make every later call ti
 MAX_DRAINING = 8
 """Requests per handle that may run past their deadline at once; the rest stop at it."""
 
+STALE_CONNECTION_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+"""What a request on a pooled connection the server already closed fails with (it answers
+nothing); sent on a reused connection, such a request is retried once on a new one."""
+
 
 class Slots:
     """Bounds a handle's request threads. A slot is held by the thread doing the request until it
@@ -149,7 +153,11 @@ def timed_request(
     a router's deadline, so one slow call would make every later one time out. The other
     requests stop at the deadline (the caller shuts their socket down so a blocked read returns
     at once). Either way the thread ends: at most one phase timeout (the time left when it
-    started) outlives its limit."""
+    started) outlives its limit.
+
+    A request sent on a reused connection that the server had closed (it fails before any
+    answer) is sent once more at once, on a new connection, while time is left: inference
+    requests are idempotent, and httpx retries no POST itself."""
     deadline += slots.acquire()
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
@@ -159,12 +167,34 @@ def timed_request(
         raise TimeoutError("timed out")
     drain = slots.try_drain()
     limit = deadline + DRAIN_GRACE if drain else deadline
-    remaining = limit - time.monotonic()
+
+    def send() -> httpx.Response:
+        """Send the request; once more, at once, if a reused connection turns out to have been
+        closed by the server (it answers nothing; the request is idempotent)."""
+        for attempt in range(2):
+            used = {"traced": False, "connected": False}
+
+            def trace(event: str, info: Mapping[str, Any]) -> None:
+                used["traced"] = True
+                used["connected"] |= event.startswith("connection.connect_")
+
+            left = limit - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("timed out")
+            request = http.build_request(
+                method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
+            )
+            try:
+                return http.send(request, stream=True)
+            except STALE_CONNECTION_ERRORS:
+                reused = used["traced"] and not used["connected"]
+                if attempt or not reused or (state["abandoned"] and not drain):
+                    raise
+        raise AssertionError("unreachable")
 
     def run() -> None:
         try:
-            request = http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(remaining))
-            resp = http.send(request, stream=True)
+            resp = send()
             try:
                 with lock:
                     state["response"] = resp
