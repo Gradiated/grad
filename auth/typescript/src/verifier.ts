@@ -7,11 +7,16 @@ import { createJwksCache, type JwksCache } from "./jwks.js";
 /** The required header `typ` of an access token (RFC 9068). */
 export const ACCESS_TOKEN_TYP = "at+jwt";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The longest bearer accepted, in bytes: longer is refused before decoding. */
+export const MAX_TOKEN_BYTES = 8192;
+/** The deepest JSON nesting in a header or payload (the object itself is 1). */
+export const MAX_JSON_DEPTH = 32;
+/** Dates are whole seconds from 0 to 2^53 - 1. */
+const MAX_DATE = Number.MAX_SAFE_INTEGER;
+
+/** Canonical UUIDs only: lower-case and hyphenated. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SERVICE = /^service:[a-z][a-z0-9-]{0,62}$/;
-const SEGMENT = /^[A-Za-z0-9_-]+$/;
-/** A signature segment may be empty (`alg: none`): the `alg` check refuses it. */
-const SIGNATURE = /^[A-Za-z0-9_-]*$/;
 
 /**
  * Who a valid access token speaks for (docs/AUTH_TOKENS.md §4). A user's
@@ -58,12 +63,63 @@ export interface Verifier {
   verify(token: string): Promise<Principal>;
 }
 
+/**
+ * Canonical unpadded base64url to bytes, or null: re-encoding must give the
+ * segment back, so set unused trailing bits and padding are refused (as
+ * strict decoders elsewhere do).
+ */
+const decode = (segment: string, allowEmpty = false): Buffer | null => {
+  if (segment === "") return allowEmpty ? Buffer.alloc(0) : null;
+  if (!/^[A-Za-z0-9_-]+$/.test(segment)) return null;
+  const bytes = Buffer.from(segment, "base64url");
+  return bytes.toString("base64url") === segment ? bytes : null;
+};
+
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+/** Whether JSON `text` nests (objects and arrays) deeper than `limit`. */
+const tooDeep = (text: string, limit: number): boolean => {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (inString) {
+      if (c === 92)
+        i += 1; // backslash: skip the escaped character
+      else if (c === 34) inString = false;
+    } else if (c === 34) {
+      inString = true;
+    } else if (c === 123 || c === 91) {
+      depth += 1;
+      if (depth > limit) return true;
+    } else if (c === 125 || c === 93) {
+      depth -= 1;
+    }
+  }
+  return false;
+};
+
+class Unacceptable extends Error {}
+
+/**
+ * A segment's JSON object, or null: valid UTF-8, nesting within the limit,
+ * no non-finite number, no lone surrogate (the same JSON other strict
+ * parsers accept).
+ */
 const json = (segment: string): Record<string, unknown> | null => {
-  if (!SEGMENT.test(segment)) return null;
+  const bytes = decode(segment);
+  if (!bytes) return null;
   try {
-    const value = JSON.parse(
-      Buffer.from(segment, "base64url").toString("utf8"),
-    ) as unknown;
+    const text = utf8.decode(bytes);
+    if (tooDeep(text, MAX_JSON_DEPTH)) return null;
+    const value = JSON.parse(text, (key: string, v: unknown) => {
+      encodeURIComponent(key);
+      if (typeof v === "number" && !Number.isFinite(v))
+        throw new Unacceptable();
+      // encodeURIComponent throws on a lone surrogate.
+      if (typeof v === "string") encodeURIComponent(v);
+      return v;
+    }) as unknown;
     return value && typeof value === "object" && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : null;
@@ -72,8 +128,12 @@ const json = (segment: string): Record<string, unknown> | null => {
   }
 };
 
-const isNumber = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value);
+/** A JSON number that is a whole second in the accepted range. */
+const isDate = (value: unknown): value is number =>
+  typeof value === "number" &&
+  Number.isInteger(value) &&
+  value >= 0 &&
+  value <= MAX_DATE;
 
 const fail = (reason: Parameters<typeof invalid>[0]): never => {
   throw invalid(reason);
@@ -149,6 +209,7 @@ export const createVerifier = (options: VerifierOptions): Verifier => {
     verify: async (token) => {
       if (token.startsWith(REFRESH_TOKEN_PREFIX)) fail("refresh_token");
       if (!token.startsWith(ACCESS_TOKEN_PREFIX)) fail("missing_prefix");
+      if (Buffer.byteLength(token) > MAX_TOKEN_BYTES) fail("malformed");
       const parts = token.slice(ACCESS_TOKEN_PREFIX.length).split(".");
       if (parts.length !== 3) return fail("malformed");
       const [rawHeader, rawPayload, rawSignature] = parts as [
@@ -158,17 +219,16 @@ export const createVerifier = (options: VerifierOptions): Verifier => {
       ];
       const header = json(rawHeader);
       const claims = json(rawPayload);
-      if (!header || !claims || !SIGNATURE.test(rawSignature)) {
-        return fail("malformed");
-      }
+      // The signature may be empty (alg none): the alg check refuses it.
+      const signature = decode(rawSignature, true);
+      if (!header || !claims || !signature) return fail("malformed");
       if (header.crit !== undefined) fail("malformed");
       if (header.alg !== "ES256") fail("alg");
       if (header.typ !== ACCESS_TOKEN_TYP) fail("typ");
-      if (typeof header.kid !== "string") fail("kid");
+      if (typeof header.kid !== "string" || header.kid === "") fail("kid");
 
       const key = await keys.keyFor(header.kid as string);
       if (!key) return fail("unknown_key");
-      const signature = Buffer.from(rawSignature, "base64url");
       let signed = false;
       try {
         signed =
@@ -188,11 +248,11 @@ export const createVerifier = (options: VerifierOptions): Verifier => {
       const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
       if (aud.length !== 1 || aud[0] !== options.audience) fail("aud");
       const { exp, iat, nbf } = claims;
-      if (!isNumber(exp) || !isNumber(iat)) return fail("claims");
-      if (nbf !== undefined && !isNumber(nbf)) fail("claims");
+      if (!isDate(exp) || !isDate(iat)) return fail("claims");
+      if (nbf !== undefined && !isDate(nbf)) fail("claims");
       const nowS = now() / 1000;
       if (exp + skew <= nowS) fail("expired");
-      if (iat - skew > nowS || (isNumber(nbf) && nbf - skew > nowS)) {
+      if (iat - skew > nowS || (isDate(nbf) && nbf - skew > nowS)) {
         fail("not_yet_valid");
       }
       if (exp <= iat || exp - iat > maxLifetime) fail("lifetime");

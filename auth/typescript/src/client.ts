@@ -164,7 +164,7 @@ export const createTokenEndpoint = (
       );
     }
 
-    return {
+    return quiet({
       accessToken,
       refreshToken:
         typeof body.refresh_token === "string" ? body.refresh_token : null,
@@ -173,7 +173,7 @@ export const createTokenEndpoint = (
           ? body.expires_in
           : null,
       scope: typeof body.scope === "string" ? body.scope : null,
-    };
+    });
   };
 
   return {
@@ -198,6 +198,30 @@ export const createTokenEndpoint = (
         ...(scope ? { scope } : {}),
       }),
   };
+};
+
+const INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+/**
+ * `value` with a redacting `util.inspect` (console.log, a debugger): tokens
+ * never print. JSON.stringify is untouched, so stores still persist it.
+ */
+export const quiet = <T extends object>(value: T): T => {
+  Object.defineProperty(value, INSPECT, {
+    enumerable: false,
+    value: () =>
+      Object.fromEntries(
+        Object.entries(value).map(([k, v]) => [
+          k,
+          /token/i.test(k) && typeof v === "string"
+            ? "[REDACTED]"
+            : k === "access" && v && typeof v === "object"
+              ? Object.keys(v)
+              : v,
+        ]),
+      ),
+  });
+  return value;
 };
 
 /** The Unix second a token stops being reusable: `expires_in`, bounded by the JWT's `exp`. */

@@ -5,8 +5,8 @@
     "keys": [
       {
         "kty": "EC",
-        "x": "--SV_8YcZR1-BL3K1Oy9OV-mccq1UobmDNFi4CRJmHM",
-        "y": "oZ65du6E2Og2CQCL--97fY73t-fIdSx8ab9IAIB8lJc",
+        "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+        "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
         "crv": "P-256",
         "kid": "vec-current",
         "alg": "ES256",
@@ -14,8 +14,8 @@
       },
       {
         "kty": "EC",
-        "x": "aZMGwzbEh2RToWwSYnOi2OJetAkkh4aofxKFu74FmWI",
-        "y": "YmF0sCD-_QVPr0dukPKoFyPDY2Z04yjCeot5H95G5w0",
+        "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+        "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
         "crv": "P-256",
         "kid": "vec-rotated",
         "alg": "ES256",
@@ -27,13 +27,566 @@
     "keys": [
       {
         "kty": "EC",
-        "x": "j6qjNDevamptb0V6yUYJ3x8qV6gSTBoQNm3ug8D0qzE",
-        "y": "qW4u8o3y9hKFWrdWlZTXHFGPdEMX1fZwWVQEftpKlyQ",
+        "x": "dOHsuEfZOFAPvpIMc4IK9iH9QolDUHgNcCYcxaCSTB0",
+        "y": "uEN7tGttz6X2493xRiNp8k913lW3-g30woMAgxX3pAk",
         "crv": "P-256",
         "kid": "vec-other",
         "alg": "ES256",
         "use": "sig"
       }
     ]
-  }
+  },
+  "max_document_bytes": 262144,
+  "documents": [
+    {
+      "name": "trusted",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "vec-current",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "vec-rotated",
+            "alg": "ES256",
+            "use": "sig"
+          }
+        ]
+      },
+      "expect": {
+        "kids": [
+          "vec-current",
+          "vec-rotated"
+        ]
+      }
+    },
+    {
+      "name": "unusable_keys_skipped",
+      "description": "Keys that cannot verify ES256 are skipped; the rest are used.",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "vec-current",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "AUlGaeAaBAmHMfjT5DGYzf3vSBuUsfLESqrd2uqEmNJ1lpgm7YdObRh56S8evAu_",
+            "y": "b7F4FbKrCroUyLIJcwB0aT7M9613p3VktAfjb_y_rMkRRXujMiOAYlVbARztCkYb",
+            "crv": "P-384",
+            "kid": "p384"
+          },
+          {
+            "kty": "RSA",
+            "n": "tM5xB6fGdogVojM4JltB7ndt5M6PUYm5Q9yP-K_fRgBCmN9jcX4c9XMO_0X3Aoejo-T3i1v0KqE9H8unsYU0l-FbEkBlpBBgpyqRuDOGGJpbNIcOju2HowNeXWyGa-f-JDy9ciRB6QeI17U6ko1knntiAI6ADb5JHoMXZTfY0Cpc680B9lOYefrwHdfM5rgn0geK5yORIw2gb52m_sQex_dhYlJXQCEp7WLgn1KN_e8-5Du6_HSgYrnylpurn0EngEvAE41xrnWye2TFTaUrAQrvCsditc6fU74F4-dYarfcteeHPabNUHr4gxilT6bdM11QGP4lrzJB-as8f78SjQ",
+            "e": "AQAB",
+            "kid": "rsa"
+          },
+          {
+            "crv": "Ed25519",
+            "x": "M_xq-xTpZSSJpGV-ojwYB6ixweO34yMb6sMk6mfc9zc",
+            "kty": "OKP",
+            "kid": "ed"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "alg-rs256",
+            "alg": "RS256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "alg-number",
+            "alg": 5,
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "use-enc",
+            "alg": "ES256",
+            "use": "enc"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "private",
+            "alg": "ES256",
+            "use": "sig",
+            "d": "p8fkpRCQckdtfLB7Y_ZFa4cl-OdSAP-V-IYBwK6S5Sk"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "crv": "P-256",
+            "kid": "off-curve",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": 7,
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "AAAA",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "short-x",
+            "alg": "ES256",
+            "use": "sig"
+          }
+        ]
+      },
+      "expect": {
+        "kids": [
+          "vec-current"
+        ]
+      }
+    },
+    {
+      "name": "duplicate_kid",
+      "description": "Two keys under one kid, whatever their types: the document is refused whole.",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "vec-current",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "SaPuG1h1rRSY3OqYc9aTXqbf4bj6eUyn36qyJaYNhkU",
+            "y": "ItsPtbQ7Tmrw_nMCDwYXdRRQAs_n-Z8o0FaesuLua6Y",
+            "crv": "P-256",
+            "kid": "vec-current",
+            "alg": "ES256",
+            "use": "sig"
+          }
+        ]
+      },
+      "expect": {
+        "error": "duplicate_kid"
+      }
+    },
+    {
+      "name": "duplicate_kid_mixed_types",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "vec-current",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "AUlGaeAaBAmHMfjT5DGYzf3vSBuUsfLESqrd2uqEmNJ1lpgm7YdObRh56S8evAu_",
+            "y": "b7F4FbKrCroUyLIJcwB0aT7M9613p3VktAfjb_y_rMkRRXujMiOAYlVbARztCkYb",
+            "crv": "P-384",
+            "kid": "dup"
+          },
+          {
+            "kty": "RSA",
+            "n": "tM5xB6fGdogVojM4JltB7ndt5M6PUYm5Q9yP-K_fRgBCmN9jcX4c9XMO_0X3Aoejo-T3i1v0KqE9H8unsYU0l-FbEkBlpBBgpyqRuDOGGJpbNIcOju2HowNeXWyGa-f-JDy9ciRB6QeI17U6ko1knntiAI6ADb5JHoMXZTfY0Cpc680B9lOYefrwHdfM5rgn0geK5yORIw2gb52m_sQex_dhYlJXQCEp7WLgn1KN_e8-5Du6_HSgYrnylpurn0EngEvAE41xrnWye2TFTaUrAQrvCsditc6fU74F4-dYarfcteeHPabNUHr4gxilT6bdM11QGP4lrzJB-as8f78SjQ",
+            "e": "AQAB",
+            "kid": "dup"
+          }
+        ]
+      },
+      "expect": {
+        "error": "duplicate_kid"
+      }
+    },
+    {
+      "name": "empty",
+      "description": "No keys: refused, so a cache keeps its last good set.",
+      "document": {
+        "keys": []
+      },
+      "expect": {
+        "error": "no_signing_key"
+      }
+    },
+    {
+      "name": "no_usable_key",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "AUlGaeAaBAmHMfjT5DGYzf3vSBuUsfLESqrd2uqEmNJ1lpgm7YdObRh56S8evAu_",
+            "y": "b7F4FbKrCroUyLIJcwB0aT7M9613p3VktAfjb_y_rMkRRXujMiOAYlVbARztCkYb",
+            "crv": "P-384",
+            "kid": "p384"
+          }
+        ]
+      },
+      "expect": {
+        "error": "no_signing_key"
+      }
+    },
+    {
+      "name": "not_a_key_set",
+      "document": {
+        "keys": "nope"
+      },
+      "expect": {
+        "error": "malformed"
+      }
+    },
+    {
+      "name": "too_many_keys",
+      "description": "More than 32 keys.",
+      "document": {
+        "keys": [
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k0",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k1",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k2",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k3",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k4",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k5",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k6",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k7",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k8",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k9",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k10",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k11",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k12",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k13",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k14",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k15",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k16",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k17",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k18",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k19",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k20",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k21",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k22",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k23",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k24",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k25",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k26",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k27",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k28",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k29",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k30",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k31",
+            "alg": "ES256",
+            "use": "sig"
+          },
+          {
+            "kty": "EC",
+            "x": "tipT5VxTPKQxUc4A9RLHN7ea4Nb5r5okjRMoOGyXBnQ",
+            "y": "d473ObP_MppzccoJZXHLLBX8GPbwObUtRJQdm98h6-Q",
+            "crv": "P-256",
+            "kid": "k32",
+            "alg": "ES256",
+            "use": "sig"
+          }
+        ]
+      },
+      "expect": {
+        "error": "too_large"
+      }
+    }
+  ]
 }

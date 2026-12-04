@@ -1,6 +1,15 @@
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -16,7 +25,8 @@ import {
   publicClient,
   TOKEN_EXCHANGE_GRANT,
   tokenExp,
-  withFileLock,
+  withLockDir,
+  configLockDir,
   type LoginStore,
   type StoredLogin,
 } from "../src/index.js";
@@ -143,7 +153,7 @@ const clockAt = () => {
   return { now: () => ms, advance: (s: number) => (ms += s * 1000) };
 };
 
-/** A login kept in a JSON file, locked with withFileLock. */
+/** A login kept in a JSON file, locked with the config's lock directory. */
 const fileStore = (file: string): LoginStore => ({
   load: async () => {
     try {
@@ -156,7 +166,7 @@ const fileStore = (file: string): LoginStore => ({
     await writeFile(`${file}.tmp`, JSON.stringify(login));
     await rename(`${file}.tmp`, file);
   },
-  lock: (fn) => withFileLock(`${file}.lock`, fn),
+  lock: (fn) => withLockDir(configLockDir(file), fn),
 });
 
 describe("the token endpoint", () => {
@@ -516,47 +526,150 @@ describe("the login session", () => {
     });
   });
 
-  it("forget drops the cached token: the next call reads the store", async () => {
-    const { session } = await setup();
+  it("forget marks the token refused: the next call refreshes instead of reusing it from the store", async () => {
+    const { fake, session } = await setup();
     const s = session();
     const token = await s.accessToken(TRAINING);
     s.forget(TRAINING);
-    expect(await s.accessToken(TRAINING)).toBe(token);
+    const next = await s.accessToken(TRAINING);
+    expect(next).not.toBe(token);
+    expect(fake.requests).toHaveLength(2);
+    s.forget("never-used");
   });
 });
 
-describe("the file lock", () => {
-  it("excludes concurrent holders, and takes over a lock left by a dead process", async () => {
-    const dir = await mkdtemp(
+describe("the lock directory", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(
       path.join(process.env.TMPDIR ?? tmpdir(), "auth-lock-"),
     );
-    const lock = path.join(dir, "config.json.lock");
-    try {
-      let inside = 0;
-      let most = 0;
-      await Promise.all(
-        Array.from({ length: 8 }, () =>
-          withFileLock(lock, async () => {
-            inside += 1;
-            most = Math.max(most, inside);
-            await new Promise((r) => setTimeout(r, 5));
-            inside -= 1;
-          }),
-        ),
-      );
-      expect(most).toBe(1);
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
 
-      await writeFile(lock, "999999999\n");
-      expect(await withFileLock(lock, async () => "taken over")).toBe(
-        "taken over",
-      );
+  it("excludes concurrent holders and times out", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    let inside = 0;
+    let most = 0;
+    await Promise.all(
+      Array.from({ length: 12 }, () =>
+        withLockDir(lock, async () => {
+          inside += 1;
+          most = Math.max(most, inside);
+          await new Promise((r) => setTimeout(r, 3));
+          inside -= 1;
+        }),
+      ),
+    );
+    expect(most).toBe(1);
 
-      await writeFile(lock, `${process.pid}\n`);
+    await withLockDir(lock, async () => {
       await expect(
-        withFileLock(lock, async () => "never", { timeoutMs: 100 }),
+        withLockDir(lock, async () => "never", { timeoutMs: 100 }),
       ).rejects.toThrow(/timed out/);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+    });
+  });
+
+  it("takes over a stale lock, and a holder whose lock was taken never removes its successor's", async () => {
+    const lock = configLockDir(path.join(dir, "config.json"));
+    let releaseFirst!: () => void;
+    const first = withLockDir(
+      lock,
+      () => new Promise<void>((resolve) => (releaseFirst = resolve)),
+      { staleMs: 50 },
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    // The first holder is past staleMs: a second takes the lock over.
+    let secondHolds!: () => void;
+    const secondHolding = new Promise<void>((r) => (secondHolds = r));
+    let releaseSecond!: () => void;
+    const second = withLockDir(
+      lock,
+      () =>
+        new Promise<void>((resolve) => {
+          secondHolds();
+          releaseSecond = resolve;
+        }),
+      { staleMs: 50 },
+    );
+    await secondHolding;
+    releaseFirst();
+    await first;
+    // The first holder's release left the second's lock in place.
+    await expect(stat(lock)).resolves.toBeDefined();
+    releaseSecond();
+    await second;
+    await expect(stat(lock)).rejects.toThrow();
+  });
+
+  it("excludes separate processes", async () => {
+    const out = path.join(dir, "dist");
+    execFileSync(
+      process.execPath,
+      [
+        path.resolve("node_modules/typescript/bin/tsc"),
+        "-p",
+        "tsconfig.build.json",
+        "--outDir",
+        out,
+      ],
+      { cwd: path.resolve(".") },
+    );
+    const lock = configLockDir(path.join(dir, "config.json"));
+    const log = path.join(dir, "log");
+    const script = `
+      import { appendFileSync } from "node:fs";
+      import { withLockDir } from ${JSON.stringify(path.join(out, "index.js"))};
+      for (let i = 0; i < 25; i += 1) {
+        await withLockDir(${JSON.stringify(lock)}, async () => {
+          appendFileSync(${JSON.stringify(log)}, "in\\n");
+          await new Promise((r) => setTimeout(r, 1));
+          appendFileSync(${JSON.stringify(log)}, "out\\n");
+        });
+      }
+    `;
+    await Promise.all(
+      Array.from(
+        { length: 6 },
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              ["--input-type=module", "-e", script],
+              {
+                stdio: "inherit",
+              },
+            );
+            child.on("exit", (code) =>
+              code === 0 ? resolve() : reject(new Error(`exit ${code}`)),
+            );
+          }),
+      ),
+    );
+    const lines = (await readFile(log, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(6 * 25 * 2);
+    for (let i = 0; i < lines.length; i += 2) {
+      expect([lines[i], lines[i + 1]]).toEqual(["in", "out"]);
     }
+  }, 60_000);
+});
+
+describe("redaction of client objects", () => {
+  it("never prints tokens with util.inspect, and still serializes for a store", async () => {
+    const fake = fakeEndpoint(clockAt());
+    const endpoint = createTokenEndpoint({
+      url: "https://t",
+      auth: publicClient("c"),
+      fetch: fake.fetch,
+    });
+    const response = await endpoint.refresh(
+      fake.login().refresh_token,
+      TRAINING,
+    );
+    expect(inspect(response)).not.toContain("grada_");
+    expect(inspect(response)).not.toContain("gradr_");
+    expect(JSON.stringify(response)).toContain("grada_");
   });
 });

@@ -34,6 +34,7 @@ export {
   kubernetesServiceAccount,
   OAuthError,
   publicClient,
+  quiet,
   TOKEN_EXCHANGE_GRANT,
   tokenExp,
   type ClientAuthentication,
@@ -46,6 +47,8 @@ export {
 export { AuthError, type InvalidReason } from "./errors.js";
 export {
   createJwksCache,
+  JwksError,
+  MAX_JWKS_BYTES,
   parseJwks,
   staticJwks,
   type Jwks,
@@ -54,10 +57,11 @@ export {
   type JwksSource,
 } from "./jwks.js";
 export {
+  configLockDir,
   createLoginSession,
   LoginRequired,
-  withFileLock,
-  type FileLockOptions,
+  withLockDir,
+  type LockOptions,
   type LoginSession,
   type LoginSessionOptions,
   type LoginStore,
@@ -68,6 +72,8 @@ export { redactCredentials } from "./redact.js";
 export {
   ACCESS_TOKEN_TYP,
   createVerifier,
+  MAX_JSON_DEPTH,
+  MAX_TOKEN_BYTES,
   hasScope,
   type Principal,
   type Verifier,

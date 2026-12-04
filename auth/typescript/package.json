@@ -35,7 +35,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "check": "tsc --noEmit && vitest run --coverage",
+    "check": "tsc --noEmit && vitest run --coverage && AUTH_TIMING_STRICT=1 vitest run test/vectors.test.ts -t \"linear time\"",
     "test": "vitest run",
     "vectors:check": "node scripts/sync-vectors.mjs --check",
     "vectors:sync": "node scripts/sync-vectors.mjs",

@@ -1,6 +1,16 @@
-import { open, readFile, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 
-import { expiresAt, OAuthError, type TokenEndpoint } from "./client.js";
+import { expiresAt, OAuthError, quiet, type TokenEndpoint } from "./client.js";
 
 /** One resource's access token in a stored login. */
 export interface StoredAccess {
@@ -47,7 +57,10 @@ export interface LoginSessionOptions {
 export interface LoginSession {
   /** A valid access token (`grada_…`) for `resource`, refreshed when it is about to expire. */
   accessToken(resource: string): Promise<string>;
-  /** Drops the cached token for `resource` (after a 401, say): the next call reads the store again. */
+  /**
+   * Drops the token last handed out for `resource` (after a 401, say): the
+   * next call refreshes rather than reuse it, from memory or the store.
+   */
   forget(resource: string): void;
 }
 
@@ -71,9 +84,15 @@ export const createLoginSession = (
   const leeway = options.leewaySeconds ?? 60;
   const memory = new Map<string, StoredAccess>();
   const inFlight = new Map<string, Promise<string>>();
+  /** Tokens forgotten per resource: refused by a service, never reused. */
+  const forgotten = new Map<string, string>();
 
-  const usable = (access: StoredAccess | undefined): access is StoredAccess =>
-    access !== undefined && access.expiresAt - leeway > now() / 1000;
+  const usableFor =
+    (resource: string) =>
+    (access: StoredAccess | undefined): access is StoredAccess =>
+      access !== undefined &&
+      access.expiresAt - leeway > now() / 1000 &&
+      forgotten.get(resource) !== access.token;
 
   const required = () =>
     new LoginRequired(
@@ -81,6 +100,7 @@ export const createLoginSession = (
     );
 
   const refreshed = async (resource: string): Promise<string> => {
+    const usable = usableFor(resource);
     const outside = await options.store.load();
     if (!outside) throw required();
     const stored = outside.access[resource];
@@ -135,10 +155,12 @@ export const createLoginSession = (
         token: response.accessToken,
         expiresAt: expiresAt(response, now()),
       };
-      await options.store.save({
-        refreshToken: response.refreshToken ?? login.refreshToken,
-        access: { ...login.access, [resource]: access },
-      });
+      await options.store.save(
+        quiet({
+          refreshToken: response.refreshToken ?? login.refreshToken,
+          access: { ...login.access, [resource]: access },
+        }),
+      );
       memory.set(resource, access);
 
       return access.token;
@@ -148,7 +170,7 @@ export const createLoginSession = (
   return {
     accessToken: (resource) => {
       const cached = memory.get(resource);
-      if (usable(cached)) return Promise.resolve(cached.token);
+      if (usableFor(resource)(cached)) return Promise.resolve(cached.token);
       const pending = inFlight.get(resource);
       if (pending) return pending;
       const next = refreshed(resource).finally(() => inFlight.delete(resource));
@@ -157,71 +179,71 @@ export const createLoginSession = (
       return next;
     },
     forget: (resource) => {
+      const handed = memory.get(resource);
       memory.delete(resource);
+      if (handed) forgotten.set(resource, handed.token);
     },
   };
 };
 
-export interface FileLockOptions {
-  /** A lock older than this, or whose process is gone, is taken over (default 30 s). */
+export interface LockOptions {
+  /** A lock older than this is taken over (default 120 s, past any token request). */
   staleMs?: number;
   /** How long to wait for the lock (default 30 s). */
   timeoutMs?: number;
 }
 
+/** The lock directory of a config file: `<config>.lock.d`, the same in every Gradiated client. */
+export const configLockDir = (configPath: string): string =>
+  `${configPath}.lock.d`;
+
 /**
- * Runs `fn` holding `lockPath`, created exclusively (`O_CREAT|O_EXCL`, mode
- * 0600) with this process's pid and removed after. A lock left by a dead
- * process, or older than `staleMs`, is taken over.
+ * Runs `fn` holding the lock directory `lockDir`: the cross-process lock
+ * every Gradiated client takes (the CLI, and the TypeScript, Python, Go and
+ * Rust libraries) around a refresh, portable and the same everywhere:
  *
- * Node has no `flock`: this lock excludes other Node processes using it,
- * not the Rust CLI or the Python and Go SDKs (which `flock` `<config>.lock`).
- * Between them the token endpoint's 30 s refresh-token reuse window and the
- * session's retry cover a race.
+ * - acquire: `mkdir` (atomic; mode 0700), then write `owner` (a random
+ *   nonce, the pid and the time);
+ * - wait: retry every 25-75 ms until `timeoutMs`;
+ * - a lock older than `staleMs` (by the directory's mtime) is taken over by
+ *   renaming it aside first (only one taker wins the rename) and removing it;
+ * - release: remove `owner` and the directory, only while `owner` still
+ *   holds this holder's nonce.
  */
-export const withFileLock = async <T>(
-  lockPath: string,
+export const withLockDir = async <T>(
+  lockDir: string,
   fn: () => Promise<T>,
-  options: FileLockOptions = {},
+  options: LockOptions = {},
 ): Promise<T> => {
-  const staleMs = options.staleMs ?? 30_000;
+  const staleMs = options.staleMs ?? 120_000;
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+  const nonce = randomBytes(16).toString("hex");
+  const owner = `${lockDir}/owner`;
 
   for (;;) {
     try {
-      const handle = await open(lockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(`${process.pid}\n`);
-      } finally {
-        await handle.close();
-      }
+      await mkdir(lockDir, { mode: 0o700 });
+      await writeFile(owner, `${nonce}\n${process.pid}\n${Date.now()}\n`, {
+        mode: 0o600,
+      });
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     try {
-      const [raw, info] = await Promise.all([
-        readFile(lockPath, "utf8"),
-        stat(lockPath),
-      ]);
-      const pid = Number.parseInt(raw.trim(), 10);
-      let alive = Number.isInteger(pid) && pid > 0;
-      if (alive) {
-        try {
-          process.kill(pid, 0);
-        } catch (error) {
-          alive = (error as NodeJS.ErrnoException).code === "EPERM";
-        }
-      }
-      if (!alive || Date.now() - info.mtimeMs > staleMs) {
-        await unlink(lockPath).catch(() => undefined);
+      const info = await stat(lockDir);
+      if (Date.now() - info.mtimeMs >= staleMs) {
+        const aside = `${lockDir}.stale-${nonce}`;
+        await rename(lockDir, aside);
+        await rm(aside, { recursive: true, force: true });
         continue;
       }
     } catch {
-      // Released or mid-write: try again.
+      // Released, or another waiter took it over: try again.
+      continue;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`timed out waiting for the lock ${lockPath}`);
+      throw new Error(`timed out waiting for the lock ${lockDir}`);
     }
     await new Promise((resolve) =>
       setTimeout(resolve, 25 + Math.random() * 50),
@@ -231,6 +253,10 @@ export const withFileLock = async <T>(
   try {
     return await fn();
   } finally {
-    await unlink(lockPath).catch(() => undefined);
+    const held = await readFile(owner, "utf8").catch(() => "");
+    if (held.startsWith(`${nonce}\n`)) {
+      await unlink(owner).catch(() => undefined);
+      await rmdir(lockDir).catch(() => undefined);
+    }
   }
 };

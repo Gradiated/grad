@@ -41,13 +41,14 @@ switch (bearer.kind) {
 }
 ```
 
-`createVerifier` checks, in this order: the `grada_` prefix, the JWT's shape, `alg` exactly ES256, `typ` exactly `at+jwt`, `kid`, the key and the signature, `iss`, `aud`, `exp` (60 s skew), `iat` and `nbf`, the lifetime `exp - iat` ≤ 600, the subject and `act`. A refused token throws `AuthError` with `code: "invalid_token"` and the first failing `reason`. If the key set can't be fetched, it throws `code: "keys_unavailable"`. Messages never contain the token.
+`createVerifier` checks, in this order: the `grada_` prefix, the JWT's shape (8 KiB at most, canonical base64url, valid UTF-8, JSON nested at most 32 deep), `alg` exactly ES256, `typ` exactly `at+jwt`, `kid`, the key and the signature, `iss`, `aud`, `exp` (60 s skew), `iat` and `nbf`, the lifetime `exp - iat` ≤ 600, the subject and `act`. A refused token throws `AuthError` with `code: "invalid_token"` and the first failing `reason`. If the key set can't be fetched, it throws `code: "keys_unavailable"`. Messages never contain the token.
 
 The JWKS cache:
 - fetches on first use, or at start with `prefetch()`;
 - refreshes every 10 minutes in the background, and 30 s after a failure;
 - refetches for an unknown `kid` at most every 30 s, with one fetch at a time;
-- keeps the last good set when a fetch fails.
+- keeps the last good set when a fetch fails, or when a document is refused: empty, no usable key, a duplicate `kid`, over 256 KiB or 32 keys;
+- while no set has ever been fetched, fetches at most every 30 s.
 
 For tests, `staticJwks(set)` stands in for it.
 
@@ -74,10 +75,10 @@ Tokens are cached until a minute before they expire, per resource and scope. Exc
 ## Clients: a user's login
 
 ```ts
-import { createLoginSession, createTokenEndpoint, publicClient, withFileLock } from "@gradiated/auth";
+import { configLockDir, createLoginSession, createTokenEndpoint, publicClient, withLockDir } from "@gradiated/auth";
 
 const session = createLoginSession({
-  store: { load, save, lock: (fn) => withFileLock(`${configPath}.refresh.lock`, fn) },
+  store: { load, save, lock: (fn) => withLockDir(configLockDir(configPath), fn) },
   endpoint: createTokenEndpoint({ url: tokenUrl, auth: publicClient("grad-cli") }),
 });
 const training = await session.accessToken("https://api.gradiated.com");
@@ -90,7 +91,17 @@ When the token is about to expire, the session first re-reads the store, because
 
 If the refresh is refused (`invalid_grant`) but the stored token changed meanwhile, the session retries once with the stored token. Otherwise it throws `LoginRequired`, and the user runs `grad login`.
 
-The token endpoint's 30 s reuse window covers processes that don't share the lock. `withFileLock` is an `O_EXCL` lockfile: Node has no `flock`, so it excludes Node processes only.
+`save` must replace the login atomically (write a temporary file, then rename it), because `load` also runs outside the lock. `forget(resource)` marks the last token handed out as refused, so the next call refreshes instead of reusing it.
+
+`withLockDir(configLockDir(configPath), fn)` is the cross-process lock that every Gradiated client takes around a refresh: the CLI, and the TypeScript, Python, Go and Rust libraries.
+- **Acquire:** atomically `mkdir <config>.lock.d`, then write `owner` with a random nonce, the pid and the time.
+- **Stale locks:** a lock older than 120 s is taken over by renaming it aside, so only one waiter wins.
+- **Release:** remove the directory only while `owner` still holds your own nonce.
+- **Wait:** give up after 30 s.
+
+The token endpoint's 30 s reuse window still covers a race with a client that doesn't take the lock.
+
+`TokenResponse` objects, and the logins the session saves, never print a token through `util.inspect` or `console.log`. `JSON.stringify` is left alone, so stores can still persist them.
 
 ## Test vectors
 

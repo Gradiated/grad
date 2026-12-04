@@ -99,18 +99,81 @@ describe("the JWKS cache", () => {
     expect(state.fetches).toBe(1);
   });
 
-  it("answers keys_unavailable while no set was ever fetched, then recovers", async () => {
+  it("answers keys_unavailable while no set was ever fetched, fetching at most every 30 s, then recovers", async () => {
     const { state, source } = served();
     state.failing = true;
     const c = clock();
     const cache = createJwksCache({ source, now: c.now });
+    for (let i = 0; i < 20; i += 1) {
+      await expect(cache.keyFor("a")).rejects.toMatchObject({
+        code: "keys_unavailable",
+      });
+    }
+    expect(state.fetches).toBe(1);
+    state.failing = false;
+    state.keys = [key("a").jwk];
     await expect(cache.keyFor("a")).rejects.toMatchObject({
       code: "keys_unavailable",
     });
-    expect(await cache.prefetch()).toBe(false);
-    state.failing = false;
-    state.keys = [key("a").jwk];
+    c.advance(30);
     expect(await cache.keyFor("a")).not.toBeNull();
+    expect(state.fetches).toBe(2);
+    expect(await cache.prefetch()).toBe(true);
+  });
+
+  it("keeps the last good set when a fetch answers an empty set, no usable key or a duplicate kid", async () => {
+    const a = key("a");
+    const { state, source } = served();
+    state.keys = [a.jwk];
+    const c = clock();
+    const cache = createJwksCache({ source, now: c.now });
+    await cache.prefetch();
+    for (const bad of [
+      [],
+      [{ kty: "RSA", kid: "r" }],
+      [a.jwk, { ...key("b").jwk, kid: "a" }],
+    ]) {
+      state.keys = bad;
+      expect(await cache.prefetch()).toBe(false);
+      expect(await cache.keyFor("a")).not.toBeNull();
+    }
+  });
+
+  it("refuses a JWKS response over 256 KiB, declared or streamed", async () => {
+    const a = key("a");
+    const big = JSON.stringify({ keys: [a.jwk], pad: "x".repeat(300_000) });
+    const declared = createJwksCache({
+      url: "https://api.gradiated.com/api/auth/jwks",
+      fetch: async () =>
+        new Response(big, {
+          headers: { "Content-Length": String(big.length) },
+        }),
+    });
+    await expect(declared.keyFor("a")).rejects.toMatchObject({
+      code: "keys_unavailable",
+    });
+    const streamed = createJwksCache({
+      url: "https://api.gradiated.com/api/auth/jwks",
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(big));
+              controller.close();
+            },
+          }),
+        ),
+    });
+    await expect(streamed.keyFor("a")).rejects.toMatchObject({
+      code: "keys_unavailable",
+    });
+    const garbage = createJwksCache({
+      url: "https://api.gradiated.com/api/auth/jwks",
+      fetch: async () => new Response("not json"),
+    });
+    await expect(garbage.keyFor("a")).rejects.toMatchObject({
+      code: "keys_unavailable",
+    });
   });
 
   it("refreshes every 10 minutes in the background, every 30 s after a failure, keeping the last good set", async () => {

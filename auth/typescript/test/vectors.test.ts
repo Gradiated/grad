@@ -6,6 +6,7 @@ import {
   AuthError,
   createVerifier,
   parseBearer,
+  parseJwks,
   redactCredentials,
   staticJwks,
   type Jwks,
@@ -31,9 +32,16 @@ interface TokenCase {
     | { valid: false; reason: string };
 }
 
-const jwks = load<{ version: number; trusted: Jwks; untrusted: Jwks }>(
-  "jwks.json",
-);
+const jwks = load<{
+  version: number;
+  trusted: Jwks;
+  untrusted: Jwks;
+  documents: Array<{
+    name: string;
+    document: unknown;
+    expect: { kids: string[] } | { error: string };
+  }>;
+}>("jwks.json");
 const tokens = load<{
   version: number;
   issuer: string;
@@ -46,13 +54,19 @@ const bearer = load<{
   version: number;
   cases: Array<{
     name: string;
-    headers: Record<string, string>;
+    headers: Record<string, string | string[]>;
     expect: Record<string, string>;
   }>;
 }>("bearer.json");
 const redaction = load<{
   version: number;
   cases: Array<{ name: string; text: string; expect: string }>;
+  timing: Array<{
+    name: string;
+    repeat: string;
+    bytes: number;
+    max_ms: number;
+  }>;
 }>("redaction.json");
 
 describe("spec/fixtures/auth vectors", () => {
@@ -121,11 +135,57 @@ describe("spec/fixtures/auth vectors", () => {
     },
   );
 
+  it.each(jwks.documents.map((c) => [c.name, c] as const))(
+    "jwks document: %s",
+    (_name, c) => {
+      if ("kids" in c.expect) {
+        expect([...parseJwks(c.document).keys()].sort()).toEqual(
+          [...c.expect.kids].sort(),
+        );
+      } else {
+        expect(() => parseJwks(c.document)).toThrow(
+          expect.objectContaining({ code: c.expect.error }),
+        );
+      }
+    },
+  );
+
+  it.each(redaction.timing.map((c) => [c.name, c] as const))(
+    "redaction in linear time: %s",
+    (_name, c) => {
+      const text = c.repeat.repeat(Math.ceil(c.bytes / c.repeat.length));
+      const time = (input: string) => {
+        const started = performance.now();
+        const out = redactCredentials(input);
+        expect(out.length).toBeGreaterThan(0);
+        return performance.now() - started;
+      };
+      time(text.slice(0, 4096)); // warm up
+      const quarter = time(text.slice(0, text.length / 4));
+      const whole = time(text);
+      // Linear: four times the text takes about four times as long (a
+      // quadratic scan takes sixteen), whatever the machine or coverage.
+      expect(whole).toBeLessThan(Math.max(8 * quarter, 5));
+      // The absolute bound, in an uninstrumented run (`pnpm check` runs one).
+      if (process.env.AUTH_TIMING_STRICT === "1") {
+        expect(whole).toBeLessThan(c.max_ms);
+      }
+    },
+  );
+
   it.each(bearer.cases.map((c) => [c.name, c] as const))(
     "bearer: %s",
     (_name, c) => {
       expect(parseBearer(c.headers)).toEqual(c.expect);
-      expect(parseBearer(new Headers(c.headers))).toEqual(c.expect);
+      // fetch Headers joins repeated values, and refuses bytes outside latin1.
+      const plain = Object.values(c.headers).every(
+        (v) => typeof v === "string" && /^[\x00-\xff]*$/.test(v),
+      );
+      if (plain) {
+        expect(
+          parseBearer(new Headers(c.headers as Record<string, string>)),
+        ).toEqual(c.expect);
+      }
     },
   );
 
