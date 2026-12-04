@@ -4,7 +4,7 @@ import type { Run } from "@sdk/generated/models.js";
 
 import { App } from "../src/app.js";
 import { CODEC, convertKeys } from "../src/lib/api.js";
-import { decisionPydantic, decisionPython, decisionTypeScript, decisionZod, scoreScale, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
+import { decisionPydantic, decisionPython, decisionTypeScript, decisionZod, scoreScale, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, pyFields, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
 import { decisionEvalReport, decisionExamples, examplesPage, ROUTER_FALLBACK, routerEvalReport, routerExamples } from "../stories/run-report-fixtures.js";
 
 vi.mock("uplot", () => ({
@@ -112,6 +112,19 @@ describe("run-report model", () => {
     expect(decisionZod("triage", { "needs-escalation": q })).toContain('"needs-escalation": z.boolean()');
     expect(decisionTypeScript("triage", { "needs-escalation": q })).toContain('r["needs-escalation"]; // and r.answers["needs-escalation"]?.confidence');
     expect(decisionPython("triage", { escalate: { ...q, text: null } })).toContain('escalate: bool = Field(description="escalate")'); // a field needs a description
+  });
+
+  it("keeps Python attributes unique and class names valid", () => {
+    expect([...pyFields(["needs-escalation", "needs_escalation", "class"])]).toEqual([
+      ["needs-escalation", { attr: "needs_escalation", alias: "needs-escalation" }],
+      ["needs_escalation", { attr: "needs_escalation_2", alias: "needs_escalation" }],
+      ["class", { attr: "class_", alias: "class" }],
+    ]);
+    const q = { type: "noul" as const, text: "Escalate?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null };
+    const py = decisionPydantic("123-triage", { "needs-escalation": q, needs_escalation: q } as never);
+    expect(py).toContain("class Model123Triage(BaseModel):");
+    expect(py).toContain('needs_escalation_2: bool = Field(alias="needs_escalation", description="Escalate?")');
+    expect(decisionTypeScript("123-triage", { escalate: q } as never)).toContain("const Model123Triage = z.object({");
   });
 
   it("gives score fields the trained scale", () => {
