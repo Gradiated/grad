@@ -1,14 +1,11 @@
 /** RFC 8693 token exchange. */
 export declare const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export declare const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
-/** RFC 8628 device authorization. */
-export declare const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 /** A service authenticated by its Kubernetes projected service-account token. */
 export declare const KUBERNETES_ASSERTION_TYPE = "urn:gradiated:params:oauth:client-assertion-type:kubernetes-service-account";
-/** A token endpoint's answer. `accessToken` is `grada_…`; `refreshToken` is `gradr_…` when issued. */
+/** A token endpoint's answer. `accessToken` is `grada_…`. */
 export interface TokenResponse {
     accessToken: string;
-    refreshToken: string | null;
     /** Seconds. */
     expiresIn: number | null;
     scope: string | null;
@@ -29,8 +26,6 @@ export declare class OAuthError extends Error {
 }
 /** Adds the client's identity (and proof) to a token request's form. */
 export type ClientAuthentication = (form: URLSearchParams) => Promise<void>;
-/** A public client (the CLI, the SDKs): `client_id` only. */
-export declare const publicClient: (clientId: string) => ClientAuthentication;
 /**
  * A confidential service authenticated by its Kubernetes projected
  * service-account token (audience: the token endpoint), re-read on every
@@ -51,8 +46,6 @@ export interface TokenEndpoint {
     clientCredentials(resource: string, scope: string): Promise<TokenResponse>;
     /** A delegated token for the user's access token (with or without `grada_`). */
     exchange(subjectToken: string, resource: string, scope: string): Promise<TokenResponse>;
-    /** A new access token for `resource`, rotating the refresh token. */
-    refresh(refreshToken: string, resource: string, scope?: string): Promise<TokenResponse>;
 }
 export declare const createTokenEndpoint: (options: TokenEndpointOptions) => TokenEndpoint;
 /**
@@ -62,7 +55,7 @@ export declare const createTokenEndpoint: (options: TokenEndpointOptions) => Tok
 export declare const quiet: <T extends object>(value: T) => T;
 /** The Unix second a token stops being reusable: `expires_in`, bounded by the JWT's `exp`. */
 export declare const expiresAt: (response: TokenResponse, nowMs: number) => number;
-/** An access token's `exp` (unverified: clients read it only to refresh early), or null. */
+/** An access token's `exp` (unverified: a client reads it only to renew early), or null. */
 export declare const tokenExp: (accessToken: string) => number | null;
 export interface ServiceTokensOptions {
     endpoint: TokenEndpoint;

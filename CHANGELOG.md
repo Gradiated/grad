@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- **`@gradiated/auth`, Gradiated's access tokens for services. It is internal: in this repository, not published.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, exact `iss` and `aud`, and lifetime checked as `exp - iat`, against a shared JWKS cache. It also has the OAuth clients: refresh-token rotation under the config lock with a token per resource, client credentials with Kubernetes service-account client authentication, and token exchange. It passes the shared test vectors in `spec/fixtures/auth/`. grad-server uses it by path; other services use a git dependency pinned to a grad commit (`auth/typescript/README.md`).
+- **`@gradiated/auth`, Gradiated's access tokens for services. It is internal: in this repository, not published, and server-side only.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, exact `iss` and `aud`, and lifetime checked as `exp - iat`, against a shared JWKS cache. It also masks credentials in logs, and gets a service's own tokens: client credentials (one scope per request) with Kubernetes service-account client authentication, and token exchange, cached in memory. It passes the shared test vectors in `spec/fixtures/auth/`. grad-server uses it by path; other services use a git dependency pinned to a grad commit, with `dist/` committed (`auth/typescript/README.md`).
 
 ## [0.2.0-alpha.22] - 2026-12-04
 

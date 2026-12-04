@@ -1,7 +1,7 @@
 {
   "name": "@gradiated/auth",
   "version": "0.0.0",
-  "description": "Gradiated access tokens, internal to Gradiated's services (not published): bearer parsing, ES256 verification against a JWKS, redaction, and the OAuth clients grad-server uses. Consumed in this repository by path and elsewhere by a git dependency pinned to a commit; dist/ is committed, so neither builds it (README.md).",
+  "description": "Gradiated access tokens for services (internal, not published): bearer parsing, ES256 verification against a JWKS, redaction, and a service's client-credentials and token-exchange tokens. Consumed in this repository by path and elsewhere by a git dependency pinned to a commit; dist/ is committed (README.md).",
   "license": "MIT",
   "homepage": "https://github.com/Gradiated/grad/tree/main/auth/typescript",
   "repository": {
