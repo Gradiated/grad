@@ -347,7 +347,12 @@ func NewClient(opts ...Option) *Client {
 		apiKey = usableFileKey
 	}
 	var missingKey error
-	if s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
+	// A credential is an API key: a `grad login` token passed as one is refused.
+	if strings.HasPrefix(apiKey, "grada_") || strings.HasPrefix(apiKey, "gradr_") {
+		missingKey = &GradError{Code: "login_token_not_api_key", Message: "The API key is a `grad login` token (" + apiKey[:6] + "…), not an API key: create a key (`grad keys create`, or in the console) and pass it with grad.WithAPIKey or GRADIATED_API_KEY."}
+		apiKey = ""
+	}
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
 		if fileKey != "" && !sameOwner {
 			msg += fmt.Sprintf(" (the key saved in profile '%s' belongs to %s, so it was not sent)", profile, owner)

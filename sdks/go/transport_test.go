@@ -641,3 +641,26 @@ func TestClientStringRedactsAPIKey(t *testing.T) {
 		t.Fatalf("unset key formatting = %q", got)
 	}
 }
+
+func TestALoginTokenPassedAsAnAPIKeyIsRefused(t *testing.T) {
+	for _, token := range []string{"grada_eyJhbGciOi.x.y", "gradr_0123456789abcdef"} {
+		t.Setenv("GRADIATED_API_KEY", "")
+		t.Setenv("GRAD_API_KEY", "")
+		for _, c := range []*grad.Client{
+			grad.NewClient(grad.WithBaseURL("https://api.test"), grad.WithAPIKey(token)),
+			func() *grad.Client {
+				t.Setenv("GRADIATED_API_KEY", token)
+				return grad.NewClient(grad.WithBaseURL("https://api.test"))
+			}(),
+		} {
+			_, err := c.Models.List(context.Background())
+			var ge *grad.GradError
+			if !errors.As(err, &ge) || ge.Code != "login_token_not_api_key" {
+				t.Fatalf("want login_token_not_api_key, got %v", err)
+			}
+			if strings.Contains(err.Error(), token[6:]) {
+				t.Fatalf("the token leaked: %v", err)
+			}
+		}
+	}
+}

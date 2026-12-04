@@ -92,6 +92,25 @@ describe("configuration", () => {
     await expect(none.models.list()).rejects.toMatchObject({ code: "missing_api_key" });
   });
 
+  it("refuses a `grad login` token passed as an API key, before any request", async () => {
+    for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_BASE_URL", "GRADIATED_PROFILE"]) delete process.env[key];
+    const fetchSpy = vi.fn(async () => new Response("{}"));
+    for (const token of ["grada_eyJhbGciOi.x.y", "gradr_0123456789abcdef"]) {
+      const explicit = new Grad({ apiKey: token, baseURL: "https://api.test", fetch: fetchSpy as unknown as typeof fetch });
+      await expect(explicit.models.list()).rejects.toThrow(/not an API key/);
+      process.env.GRADIATED_API_KEY = token;
+      try {
+        const fromEnv = new Grad({ baseURL: "https://api.test", fetch: fetchSpy as unknown as typeof fetch });
+        const error = await fromEnv.models.list().catch((e: unknown) => e);
+        expect(String(error)).toMatch(/not an API key/);
+        expect(String(error)).not.toContain(token.slice(6));
+      } finally {
+        delete process.env.GRADIATED_API_KEY;
+      }
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("ignores OAuth tokens saved by `grad login`: an OAuth-only profile has no key", async () => {
     for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_BASE_URL", "GRADIATED_PROFILE"]) delete process.env[key];
     const oauthOnly = {

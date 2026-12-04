@@ -135,12 +135,18 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
 }
 
 async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()> {
-    let client = Client::builder()
+    let builder = Client::builder()
         .ignore_env(true)
         .ignore_config_file(true)
-        .base_url(base_url)
-        .api_key(token)
-        .build()?;
+        .base_url(base_url);
+    // A login's access token goes as the CLI's own bearer; anything else is an API key,
+    // and a `grad login` token passed with --api-key is refused.
+    let builder = if label == "OAuth token" {
+        builder.cli_login_token(token)
+    } else {
+        builder.api_key(token)
+    };
+    let client = builder.build()?;
     match client.models().list().await {
         Ok(_) => Ok(()),
         Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
@@ -253,8 +259,15 @@ async fn login_oauth(
             )
             .await?
         }
-        OAuthFlow::DeviceCode => {
-            oauth::run_device_flow(&metadata, &base_url, &scope, args.client_id.as_deref()).await?
+        OAuthFlow::DeviceCode { open_browser } => {
+            oauth::run_device_flow(
+                &metadata,
+                &base_url,
+                &scope,
+                args.client_id.as_deref(),
+                open_browser,
+            )
+            .await?
         }
     };
 

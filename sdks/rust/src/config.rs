@@ -496,6 +496,21 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 /// The error every SDK and the CLI give when no API key is configured for a remote server.
+/// An SDK's credential is an API key: a `grad login` access (`grada_`) or
+/// refresh (`gradr_`) token passed as one is refused before any request.
+pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
+    match api_key {
+        Some(key) if key.starts_with("grada_") || key.starts_with("gradr_") => {
+            Err(Error::Config(format!(
+                "the API key is a `grad login` token ({}…), not an API key: create a key (`grad keys create`, or in the console) and pass it with .api_key(…) or {}",
+                &key[..6],
+                ENV_API_KEY
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
         "No API key for {}: pass an API key, set {}, or export {}=local to use a `grad local up` stack.",

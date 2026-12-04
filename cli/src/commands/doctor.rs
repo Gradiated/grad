@@ -89,7 +89,7 @@ fn build_doctor_client(ctx: &Ctx) -> Result<Client, SdkError> {
     }
     if ctx.global.api_key.is_none() {
         if let Ok(Some(token)) = ctx.login_token() {
-            b = b.api_key(token);
+            b = b.cli_login_token(token);
         }
     }
     b.build()

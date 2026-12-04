@@ -118,6 +118,14 @@ class ConfigTests(unittest.TestCase):
             "or export GRADIATED_PROFILE=local to use a `grad local up` stack.",
         )
 
+    def test_a_login_token_passed_as_an_api_key_is_refused(self) -> None:
+        for token in ("grada_eyJhbGciOi.x.y", "gradr_0123456789abcdef"):
+            for kwargs, env in (({"api_key": token}, self.env), ({}, {**self.env, "GRADIATED_API_KEY": token})):
+                with self.subTest(token=token[:6], env="GRADIATED_API_KEY" in env), self.assertRaises(grad.GradConfigError) as ctx:
+                    resolve_config(env=env, base_url="https://cloud.example", **kwargs)
+                self.assertIn("not an API key", str(ctx.exception))
+                self.assertNotIn(token[6:], str(ctx.exception))
+
     def test_oauth_only_profile_has_no_key(self) -> None:
         self.write({"profiles": {"default": {"base_url": "https://cloud.example", **OAUTH_ONLY}, "cloud": {"base_url": "https://cloud.example", **OAUTH_ONLY}}})
         for kwargs in ({}, {"profile": "cloud"}):

@@ -126,6 +126,13 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   else if (envKey !== undefined) [apiKey, apiKeySource] = [envKey, "env"];
   else if (fileKey !== undefined) [apiKey, apiKeySource] = [fileKey, "config"];
 
+  // A credential is an API key: a `grad login` token passed as one is refused.
+  if (apiKey !== undefined && /^grad[ar]_/.test(apiKey)) {
+    throw new GradUsageError(
+      `The API key is a \`grad login\` token (${apiKey.slice(0, 6)}…), not an API key: create a key (\`grad keys create\`, or in the console) and pass it as \`apiKey\` or GRADIATED_API_KEY.`,
+      "login_token_not_api_key",
+    );
+  }
   let missingKey: string | undefined;
   if (apiKey === undefined && !isLoopback(baseURL)) {
     const note =

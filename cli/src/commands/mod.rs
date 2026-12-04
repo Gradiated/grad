@@ -68,7 +68,7 @@ impl Ctx {
         // The SDK sends API keys only; a `grad login` session is the CLI's to send.
         if self.global.api_key.is_none() {
             if let Some(token) = self.login_token()? {
-                b = b.api_key(token);
+                b = b.cli_login_token(token);
             }
         }
         // Test-only knob: shortens retry backoff in the CLI suite.

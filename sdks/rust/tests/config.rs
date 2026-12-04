@@ -235,3 +235,29 @@ fn precedence_and_file_handling() {
     std::env::remove_var("XDG_CONFIG_HOME");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_login_token_passed_as_an_api_key_is_refused() {
+    for token in ["grada_eyJhbGciOi.x.y", "gradr_0123456789abcdef"] {
+        let err = grad::Client::builder()
+            .ignore_env(true)
+            .ignore_config_file(true)
+            .base_url("https://grad.example.invalid")
+            .api_key(token)
+            .build();
+        let Err(err) = err else {
+            panic!("a login token was accepted as an API key");
+        };
+        let text = err.to_string();
+        assert!(text.contains("not an API key"), "{text}");
+        assert!(!text.contains(&token[6..]), "{text}");
+    }
+    // The CLI's own login goes through cli_login_token.
+    assert!(grad::Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url("https://grad.example.invalid")
+        .cli_login_token("grada_eyJhbGciOi.x.y")
+        .build()
+        .is_ok());
+}

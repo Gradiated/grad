@@ -241,4 +241,10 @@ def resolve_config(
                 note = f" (the key saved in profile '{name}' belongs to {owner}, so it was not sent)"
             raise GradConfigError(missing_key_message(normalized) + note)
         resolved_key = None
+    # A credential is an API key: a `grad login` token passed as one is refused.
+    if resolved_key is not None and resolved_key.startswith(("grada_", "gradr_")):
+        raise GradConfigError(
+            f"The API key is a `grad login` token ({resolved_key[:6]}…), not an API key: create a key "
+            "(`grad keys create`, or in the console) and pass it as api_key= or GRADIATED_API_KEY."
+        )
     return ResolvedConfig(base_url=normalized, api_key=resolved_key, profile=name, sources=sources)

@@ -107,6 +107,7 @@ pub struct ClientBuilder {
     read_timeout: Option<Duration>,
     max_retries: Option<u32>,
     retry_base: Option<Duration>,
+    login_token: bool,
 }
 
 impl ClientBuilder {
@@ -119,6 +120,15 @@ impl ClientBuilder {
     /// API key (default: env `GRADIATED_API_KEY`, then config file).
     pub fn api_key(mut self, key: impl Into<String>) -> Self {
         self.inputs.api_key = Some(key.into());
+        self
+    }
+
+    /// The `grad` CLI's own login: send `token` (a `grada_` access token) as
+    /// the bearer. Not for SDK users, whose credential is an API key.
+    #[doc(hidden)]
+    pub fn cli_login_token(mut self, token: impl Into<String>) -> Self {
+        self.inputs.api_key = Some(token.into());
+        self.login_token = true;
         self
     }
 
@@ -179,6 +189,9 @@ impl ClientBuilder {
     /// Resolve configuration and build the client.
     pub fn build(self) -> Result<Client> {
         let resolved = config::resolve(&self.inputs)?;
+        if !self.login_token {
+            config::refuse_login_tokens(resolved.api_key.as_deref())?;
+        }
         let base = config::validate_base_url(&resolved.base_url)?;
         let http = transport::build_http(
             self.connect_timeout.unwrap_or(Duration::from_secs(10)),
