@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.23] - 2026-12-05
+
 - **`@gradiated/auth`, Gradiated's access tokens for services. It is internal: in this repository, not published, and server-side only.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, exact `iss` and `aud`, and lifetime checked as `exp - iat`, against a shared JWKS cache. It also masks credentials in logs, and gets a service's own tokens: client credentials (one scope per request) with Kubernetes service-account client authentication, and token exchange, cached in memory. It passes the shared test vectors in `spec/fixtures/auth/`. grad-server uses it by path; other services use a git dependency pinned to a grad commit, with `dist/` committed (`auth/typescript/README.md`).
 - **`gradiated-auth`, the Rust twin of `@gradiated/auth` for the gateway and the proxy. It is internal: in this repository (`publish = false`).** It has the same verifying rules and passes the same vectors. Verification is async and does no blocking I/O. `Jwks` is one key cache per process (`Send + Sync`, in an `Arc`) whose background refresh `run()` the caller spawns. `VerifyError` separates `Invalid(reason)` (401) from `KeysUnavailable` (503). A two-phase `parse` / `UnverifiedToken::verify` is there for callers with their own key lookup. Crypto is `aws-lc-rs` only. Services use a git dependency pinned to a grad commit (`auth/rust/README.md`). User logins and refresh tokens are the `grad` CLI's alone.
 
