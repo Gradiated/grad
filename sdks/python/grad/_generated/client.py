@@ -625,6 +625,36 @@ DeleteEnvironmentResponse = TypedDict(
     },
 )
 
+DeployedModel = TypedDict(
+    "DeployedModel",
+    {
+        "id": "str",
+        "name": "str",
+        "production_version_id": "NotRequired[str | None]",
+    },
+)
+
+DeployedModelVersion = TypedDict(
+    "DeployedModelVersion",
+    {
+        "id": "str",
+        "name": "str",
+    },
+)
+
+DeploymentIdentity = TypedDict(
+    "DeploymentIdentity",
+    {
+        "user_id": "str",
+        "role": "str",
+        "workspace_id": "str",
+        "workspace_name": "NotRequired[str | None]",
+        "organization_id": "str",
+        "organization_name": "NotRequired[str | None]",
+        "organization_slug": "str",
+    },
+)
+
 DeploymentMode: TypeAlias = "Literal['cloud', 'self-hosted']"
 
 DroLoss = TypedDict(
@@ -1469,6 +1499,21 @@ Problem = TypedDict(
 PromoteCheckpointRequest = TypedDict(
     "PromoteCheckpointRequest",
     {
+        "name": "NotRequired[str]",
+    },
+)
+
+PromoteModelVersion = TypedDict(
+    "PromoteModelVersion",
+    {
+        "version_id": "str",
+    },
+)
+
+PublishModelVersion = TypedDict(
+    "PublishModelVersion",
+    {
+        "artifact": "str",
         "name": "NotRequired[str]",
     },
 )
@@ -3152,6 +3197,9 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DecisionQuestionReport": frozenset({"calibration", "examples", "labels", "levels", "option_text", "options", "text", "training", "type"}),
     "DecisionReport": frozenset({"backbone", "data", "head", "questions", "version"}),
     "DeleteEnvironmentResponse": frozenset({"deleted", "id"}),
+    "DeployedModel": frozenset({"id", "name", "production_version_id"}),
+    "DeployedModelVersion": frozenset({"id", "name"}),
+    "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
@@ -3213,6 +3261,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "integrations", "request_id", "status", "title", "type", "used_by"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
+    "PromoteModelVersion": frozenset({"version_id"}),
+    "PublishModelVersion": frozenset({"artifact", "name"}),
     "PushDatasetRequest": frozenset({"format", "metadata", "records", "upload_id"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
     "RecipeSpec": frozenset({"adapter", "advantage", "batch_size", "beta", "candidates", "checkpoint_ttl_days", "clip_high", "clip_low", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "group_size", "kind", "kl_coef", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "max_steps", "max_tokens", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "questions", "reduction", "rollout", "rubric", "schedule", "score_range", "select", "skip_zero_var", "slot_token", "system_prompt", "teacher", "temp", "temperature", "thinking", "train_on", "validator", "validator_pattern", "warmup"}),
@@ -3399,6 +3449,9 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_checkpoint": ("GET", "/v1/checkpoints/{id}"),
     "get_dataset": ("GET", "/v1/datasets/{name}"),
     "get_dataset_export": ("GET", "/v1/datasets/{name}/exports/{id}"),
+    "get_deployed_model": ("GET", "/v1/deployments/models/{model}"),
+    "get_deployed_model_version": ("GET", "/v1/deployments/models/{model}/versions/{version}"),
+    "get_deployment_identity": ("GET", "/v1/deployments/identity"),
     "get_environment": ("GET", "/v1/environments/{id}"),
     "get_eval": ("GET", "/v1/evals/{id}"),
     "get_import": ("GET", "/v1/imports/{id}"),
@@ -3440,6 +3493,8 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "post_eval_outputs": ("POST", "/v1/evals/{id}/outputs"),
     "post_eval_scores": ("POST", "/v1/evals/{id}/scores"),
     "promote_checkpoint": ("POST", "/v1/checkpoints/{id}/promote"),
+    "promote_deployed_model_version": ("PUT", "/v1/deployments/models/{model}/production"),
+    "publish_deployed_model_version": ("POST", "/v1/deployments/models/{model}/versions"),
     "push_dataset_records": ("POST", "/v1/datasets/{name}/records"),
     "release_trainer_snapshot": ("DELETE", "/v1/trainers/{id}/snapshots/{seq}"),
     "render_dataset": ("POST", "/v1/datasets/{name}/render"),
@@ -3630,6 +3685,18 @@ class GeneratedApiClient:
         """An export's status and, once completed, its files."""
         return cast("DatasetExport", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}/exports/{quote_path_param(id, 'id')}", timeout=timeout))
 
+    def get_deployed_model(self, model: str, *, timeout: float | None = None) -> DeployedModel:
+        """Get a served model."""
+        return cast("DeployedModel", self._t.request("GET", f"/v1/deployments/models/{quote_path_param(model, 'model')}", timeout=timeout))
+
+    def get_deployed_model_version(self, model: str, version: str, *, timeout: float | None = None) -> DeployedModelVersion:
+        """Get a version of a served model."""
+        return cast("DeployedModelVersion", self._t.request("GET", f"/v1/deployments/models/{quote_path_param(model, 'model')}/versions/{quote_path_param(version, 'version')}", timeout=timeout))
+
+    def get_deployment_identity(self, *, timeout: float | None = None) -> DeploymentIdentity:
+        """Identify the signed-in user's Cloud workspace and organization."""
+        return cast("DeploymentIdentity", self._t.request("GET", "/v1/deployments/identity", timeout=timeout))
+
     def get_environment(self, id: str, *, include_bundle_url: bool | None = None, timeout: float | None = None) -> Environment:
         """Get an environment by id (`env_...`) or `name@version` / `name@latest`."""
         return cast("Environment", self._t.request("GET", f"/v1/environments/{quote_path_param(id, 'id')}", query={"include_bundle_url": include_bundle_url}, timeout=timeout))
@@ -3798,6 +3865,14 @@ class GeneratedApiClient:
     def promote_checkpoint(self, id: str, body: PromoteCheckpointRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> Artifact:
         """Release an exportable checkpoint as a named, versioned artifact (promoting it again under the same name returns that release)."""
         return cast("Artifact", self._t.request("POST", f"/v1/checkpoints/{quote_path_param(id, 'id')}/promote", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def promote_deployed_model_version(self, model: str, body: PromoteModelVersion | Mapping[str, Any], *, timeout: float | None = None) -> DeployedModel:
+        """Promote a version of a served model to production."""
+        return cast("DeployedModel", self._t.request("PUT", f"/v1/deployments/models/{quote_path_param(model, 'model')}/production", json_body=body, timeout=timeout))
+
+    def publish_deployed_model_version(self, model: str, body: PublishModelVersion | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> DeployedModelVersion:
+        """Publish an artifact as a version of a served model."""
+        return cast("DeployedModelVersion", self._t.request("POST", f"/v1/deployments/models/{quote_path_param(model, 'model')}/versions", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def push_dataset_records(self, name: str, body: PushDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Dataset:
         """Append records as a new dataset version (creates the dataset if needed)."""

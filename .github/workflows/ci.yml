@@ -263,6 +263,13 @@ jobs:
           flags: sdk-python
           files: sdks/python/coverage.xml
 
+      - name: "@gradiated/auth: the shipped vectors match spec/fixtures/auth; type-check, test with coverage, build"
+        run: |
+          pnpm -C auth/typescript install --frozen-lockfile
+          pnpm -C auth/typescript vectors:check
+          pnpm -C auth/typescript check
+          pnpm -C auth/typescript dist:check
+
       - name: Type-check, unit test with coverage (>= 90% lines), and build the TypeScript SDK
         run: |
           pnpm -C sdks/typescript install --frozen-lockfile
@@ -322,11 +329,22 @@ jobs:
       - name: Install the reference worker's one dependency
         run: scripts/install-jsonschema.sh
 
-      - name: Lint Rust workspace (grad-sdk + grad CLI)
+      - name: Lint Rust workspace (gradiated-auth + grad-sdk + grad CLI)
         run: |
           rustup component add rustfmt clippy
-          cargo fmt --check --package grad-cli
+          cargo fmt --check --package grad-cli --package gradiated-auth
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p gradiated-auth --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p gradiated-auth --all-targets --no-default-features -- -D warnings
+
+      # Every vector (and the shipped copy against spec/fixtures/auth) and the JWKS
+      # cache on paused time.
+      # rust-version is the toolchain mise installs (1.97), so this build is the MSRV check.
+      # The timing vectors' absolute bound (1 MiB in 50 ms) holds in an optimized build.
+      - name: "gradiated-auth: vectors and JWKS cache; redaction timing in release"
+        run: |
+          cargo test --locked -p gradiated-auth --all-features
+          cargo test --locked --release -p gradiated-auth --all-features --test vectors
 
       # Unit + mock-server tests, CLI integration tests (assert_cmd) and the live
       # quickstart against tests/harness/stack.ts (server/api deps are installed
@@ -520,9 +538,18 @@ jobs:
               --set api.billingMode=cloud \
               --set cloud.internalApiUrl=https://api.gradiated.com \
               --set workers.train.enabled=false
+            echo ---
+            # Cloud with grad-server's token client: a projected service-account token as its assertion.
+            helm template grad "$chart" \
+              --set storage.s3Bucket=cloud-artifacts \
+              --set secrets.databaseUrl="$db" \
+              --set api.authMode=cloud \
+              --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
+              --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \
+              --set cloud.serviceTokenChannels=prices
           } > "$RUNNER_TEMP/rendered.yaml"
           # KEDA's and prometheus-operator's CRDs have no schema in the default catalog.
-          for want in 'GRAD_WORKER_AUTH, value: "static"' 'GRAD_WORKER_AUTH, value: "kubernetes"' 'GRAD_WORKER_AUTH, value: "kubernetes,lease"' 'key: orchestrator-keys-json' 'kind: HorizontalPodAutoscaler' 'rollingUpdate: {maxSurge: 0, maxUnavailable: 1}' 'kind: PriorityClass' 'resources: [tokenreviews]' 'name: PGSSLROOTCERT' 'name: grad-grad-postgres-ca'; do
+          for want in 'GRAD_WORKER_AUTH, value: "static"' 'GRAD_WORKER_AUTH, value: "kubernetes"' 'GRAD_WORKER_AUTH, value: "kubernetes,lease"' 'key: orchestrator-keys-json' 'kind: HorizontalPodAutoscaler' 'rollingUpdate: {maxSurge: 0, maxUnavailable: 1}' 'kind: PriorityClass' 'resources: [tokenreviews]' 'name: PGSSLROOTCERT' 'name: grad-grad-postgres-ca' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"' 'expirationSeconds: 3600' '{name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}' '{name: GRAD_CLOUD_CLIENT_ID, value: "service:grad"}' 'mountPath: /var/run/secrets/gradiated/token-endpoint'; do
             grep -qF "$want" "$RUNNER_TEMP/rendered.yaml" || { echo "rendered charts lack: $want"; exit 1; }
           done
           kubeconform -strict -summary -kubernetes-version 1.37.0 \

@@ -14,7 +14,13 @@ import { nanoUsd } from "../catalog.js";
 import type { Clock } from "../clock.js";
 import { log } from "../telemetry/log.js";
 import { metrics } from "../telemetry/metrics.js";
-import { cloudRequest, detailOf, isOk, type CloudResponse } from "./http.js";
+import {
+  cloudRequest,
+  detailOf,
+  isOk,
+  type CloudResponse,
+  type CloudBearer,
+} from "./http.js";
 import {
   billingUnavailable,
   pricesUnavailable,
@@ -29,7 +35,10 @@ import {
 interface CloudBillingOptions {
   /** `GRAD_CLOUD_BILLING_URL`: `<base>/check` and `<base>/usage-events`. */
   baseUrl: string;
-  token: string;
+  /** The bearer for the balance check (scope billing:check). */
+  token: CloudBearer;
+  /** The bearer for usage events (scope billing:usage); default `token`. */
+  usageToken?: CloudBearer | undefined;
   prices: CloudPrices;
   clock: Clock;
   fetchImpl?: typeof fetch;
@@ -77,7 +86,10 @@ export const createCloudBilling = (
 
   const post = (path: string, body: unknown): Promise<CloudResponse> =>
     cloudRequest(fetchFn, `${options.baseUrl}${path}`, {
-      token: options.token,
+      token:
+        path === "/usage-events"
+          ? (options.usageToken ?? options.token)
+          : options.token,
       body,
       timeoutMs,
     });

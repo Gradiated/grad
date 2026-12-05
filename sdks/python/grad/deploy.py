@@ -256,15 +256,13 @@ def _json(client: Grad, method: str, path: str, body: Any = None) -> tuple[int, 
     transport = client._transport
     url = transport.url(path)
     payload = None if body is None else json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
-    bearer = transport._resolve_bearer_token()
     headers = transport._headers(
         accept="application/json",
         content_type="application/json" if payload is not None else None,
         extra=None,
         auth=True,
-        bearer=bearer,
     )
-    resp = transport._execute(method, url, headers=headers, timeout=transport.timeout, body=payload, auth=True, bearer_token=bearer)
+    resp = transport._execute(method, url, headers=headers, timeout=transport.timeout, body=payload)
     data = transport._read(method, url, resp)
     try:
         parsed = json.loads(data.decode("utf-8-sig")) if data.strip() else {}

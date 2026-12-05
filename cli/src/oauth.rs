@@ -62,8 +62,13 @@ pub enum DiscoveryResult {
 /// Selected OAuth 2.1 login flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OAuthFlow {
-    PkceLoopback { open_browser: bool },
-    DeviceCode,
+    PkceLoopback {
+        open_browser: bool,
+    },
+    /// RFC 8628, with the verification page opened in a browser when there is one.
+    DeviceCode {
+        open_browser: bool,
+    },
 }
 
 /// OAuth token endpoint response (RFC 6749 §5.1).
@@ -260,7 +265,14 @@ pub fn is_headless() -> bool {
     false
 }
 
-/// Decide between Browser PKCE Loopback and RFC 8628 Device Code.
+/// Decide between RFC 8628 Device Code and Browser PKCE Loopback.
+///
+/// The device flow comes first whenever the server offers it: Gradiated Cloud
+/// registers the first-party client `grad-cli` for the device and refresh
+/// grants only, and grad-server accepts user tokens from first-party clients
+/// only, so a PKCE login (a dynamically registered client) would be refused.
+/// PKCE stays for servers without a device endpoint, or an explicit
+/// `--client-id` whose client allows it.
 pub fn select_flow(
     args: &LoginArgs,
     metadata: &OAuthMetadata,
@@ -271,7 +283,9 @@ pub fn select_flow(
 
     if args.device {
         if has_device {
-            return Ok(OAuthFlow::DeviceCode);
+            return Ok(OAuthFlow::DeviceCode {
+                open_browser: !headless && !args.no_browser,
+            });
         }
         return Err(CliError::general(
             "oauth_device_unsupported",
@@ -280,9 +294,17 @@ pub fn select_flow(
         .hint("Run `grad login` without --device to use browser login, or pass --api-key."));
     }
 
+    if has_device && non_empty(args.client_id.as_deref()).is_none() {
+        return Ok(OAuthFlow::DeviceCode {
+            open_browser: !headless && !args.no_browser,
+        });
+    }
+
     if args.no_browser {
         if has_device {
-            return Ok(OAuthFlow::DeviceCode);
+            return Ok(OAuthFlow::DeviceCode {
+                open_browser: false,
+            });
         }
         if has_auth {
             return Ok(OAuthFlow::PkceLoopback {
@@ -292,13 +314,17 @@ pub fn select_flow(
     }
 
     if headless && has_device {
-        return Ok(OAuthFlow::DeviceCode);
+        return Ok(OAuthFlow::DeviceCode {
+            open_browser: false,
+        });
     }
 
     if has_auth {
         Ok(OAuthFlow::PkceLoopback { open_browser: true })
     } else if has_device {
-        Ok(OAuthFlow::DeviceCode)
+        Ok(OAuthFlow::DeviceCode {
+            open_browser: !headless,
+        })
     } else {
         Err(CliError::general(
             "oauth_unsupported",
@@ -839,6 +865,7 @@ pub async fn run_device_flow(
     base_url: &str,
     scope: &str,
     client_id_override: Option<&str>,
+    open_browser: bool,
 ) -> CliResult<LoginOutcome> {
     let device_endpoint =
         non_empty(metadata.device_authorization_endpoint.as_deref()).ok_or_else(|| {
@@ -896,6 +923,12 @@ pub async fn run_device_flow(
     }
     eprintln!("  URL:         {}", dev.verification_uri);
     eprintln!("  Code:        {}", dev.user_code);
+    if open_browser {
+        let page = non_empty(dev.verification_uri_complete.as_deref())
+            .unwrap_or(dev.verification_uri.as_str());
+        // Best effort: the URL and code above work from any device.
+        let _ = spawn_browser(page);
+    }
     eprintln!("Waiting for authorization...");
 
     let tokens = poll_device_tokens(
@@ -1559,15 +1592,34 @@ mod tests {
         let auth_only = meta(true, false, None);
         let device_only = meta(false, true, None);
 
-        // Desktop prefers PKCE browser.
+        // Device Code first whenever offered (grad-cli is device-only on Cloud),
+        // opening the browser on a desktop.
         assert_eq!(
             select_flow(&base_args, &both, false).unwrap(),
-            OAuthFlow::PkceLoopback { open_browser: true }
+            OAuthFlow::DeviceCode { open_browser: true }
         );
-        // Headless/SSH picks Device Code when supported, else PKCE.
         assert_eq!(
             select_flow(&base_args, &both, true).unwrap(),
-            OAuthFlow::DeviceCode
+            OAuthFlow::DeviceCode {
+                open_browser: false
+            }
+        );
+        // An explicit --client-id keeps PKCE on a desktop when the server offers it.
+        let with_client = LoginArgs {
+            client_id: Some("my-pkce-client".into()),
+            ..LoginArgs {
+                api_key_stdin: false,
+                no_verify: false,
+                oauth: false,
+                device: false,
+                no_browser: false,
+                scope: None,
+                client_id: None,
+            }
+        };
+        assert_eq!(
+            select_flow(&with_client, &both, false).unwrap(),
+            OAuthFlow::PkceLoopback { open_browser: true }
         );
         assert_eq!(
             select_flow(&base_args, &auth_only, true).unwrap(),
@@ -1588,7 +1640,9 @@ mod tests {
         };
         assert_eq!(
             select_flow(&no_browser, &both, false).unwrap(),
-            OAuthFlow::DeviceCode
+            OAuthFlow::DeviceCode {
+                open_browser: false
+            }
         );
         assert_eq!(
             select_flow(&no_browser, &auth_only, false).unwrap(),
@@ -1608,7 +1662,7 @@ mod tests {
         };
         assert_eq!(
             select_flow(&force_device, &device_only, false).unwrap(),
-            OAuthFlow::DeviceCode
+            OAuthFlow::DeviceCode { open_browser: true }
         );
         assert!(select_flow(&force_device, &auth_only, false).is_err());
     }

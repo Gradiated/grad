@@ -2,7 +2,13 @@ import type { AppDependencies } from "../deps.js";
 import { ApiError, errorMessage } from "../errors.js";
 import { createOpenAICompatibleClient } from "../services/evals/inference.js";
 import type { InferenceClients } from "../services/evals/types.js";
-import { cloudRequest, cloudUrl, detailOf, isOk } from "./http.js";
+import {
+  cloudRequest,
+  cloudUrl,
+  detailOf,
+  isOk,
+  type CloudBearer,
+} from "./http.js";
 
 /**
  * Evals on Gradiated Cloud. The eval worker calls the inference gateway's
@@ -92,7 +98,7 @@ const EVAL_VERSION_TRIES = 3;
 
 export const createEvalModelResolver = (options: {
   internalApiBaseUrl: string;
-  serviceToken: string;
+  serviceToken: CloudBearer;
   fetchImpl?: typeof fetch;
   /** The whole call, retries included (default 10 min). */
   timeoutMs?: number;

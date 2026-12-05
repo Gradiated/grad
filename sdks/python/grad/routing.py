@@ -441,7 +441,6 @@ class Router:
             content_type="application/json" if payload is not None else None,
             extra=None,
             auth=True,
-            bearer=transport._resolve_bearer_token(),
         )
         # No retries: a router answer is only useful before the LLM call it precedes.
         resp, _ = timed_request(

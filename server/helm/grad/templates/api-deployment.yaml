@@ -134,6 +134,16 @@ spec:
             - {name: {{ $name }}, value: {{ . | quote }}}
             {{- end }}
             {{- end }}
+            {{- with .Values.cloud.tokenUrl }}
+            - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
+            - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
+            - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
+            {{- end }}
+            {{- range $name, $value := dict "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS" .Values.cloud.serviceTokenChannels "GRAD_CLOUD_USER_CLIENTS" .Values.cloud.userClients }}
+            {{- with $value }}
+            - {name: {{ $name }}, value: {{ . | quote }}}
+            {{- end }}
+            {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_CLOUD_AUTH_DATABASE_URL" "cloud-auth-database-url" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
             {{- if .Values.redis.existingSecret }}
@@ -200,9 +210,23 @@ spec:
             {{- if $ca }}
             - {name: postgres-ca, mountPath: /etc/grad/postgres-ca, readOnly: true}
             {{- end }}
+            {{- if .Values.cloud.tokenUrl }}
+            - {name: token-endpoint, mountPath: /var/run/secrets/gradiated/token-endpoint, readOnly: true}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.cloud.tokenUrl }}
+        # The client assertion for the product's token endpoint: a projected
+        # service-account token with its audience, rotated by the kubelet.
+        - name: token-endpoint
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ required "cloud.tokenEndpointAudience is required with cloud.tokenUrl" .Values.cloud.tokenEndpointAudience | quote }}
+                  expirationSeconds: 3600
+                  path: token
+        {{- end }}
         {{- if $ca }}
         - name: postgres-ca
           configMap:

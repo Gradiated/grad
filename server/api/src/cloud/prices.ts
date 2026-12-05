@@ -6,7 +6,7 @@ import type { Clock } from "../clock.js";
 import { ApiError, issuesOf } from "../errors.js";
 import { log } from "../telemetry/log.js";
 import { watchPriceList } from "../telemetry/metrics.js";
-import { cloudRequest, detailOf, isOk } from "./http.js";
+import { cloudRequest, detailOf, isOk, type CloudBearer } from "./http.js";
 
 /**
  * Gradiated Cloud's versioned price list: billing owns every price. grad
@@ -63,7 +63,7 @@ export interface CloudPrices {
 
 interface CloudPricesOptions {
   url: string;
-  token: string;
+  token: CloudBearer;
   clock: Clock;
   fetchImpl?: typeof fetch;
   pollMs?: number;

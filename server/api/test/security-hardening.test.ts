@@ -7,7 +7,7 @@ import { createStaticWorkerAuth, hashApiKey } from "../src/adapters.js";
 import { createMetricsApp } from "../src/app.js";
 import { createCloudAuth } from "../src/cloud/auth.js";
 import { createCloudBilling } from "../src/cloud/billing.js";
-import { createJwtVerifier } from "../src/cloud/jwt.js";
+import { createJwksCache, createVerifier } from "@gradiated/auth";
 import type { CloudPrices } from "../src/cloud/prices.js";
 import { createCloudTracesAdapter } from "../src/cloud/traces.js";
 import { ApiError } from "../src/errors.js";
@@ -435,17 +435,23 @@ describe("error detail hygiene & secret redaction", () => {
             "connect ECONNREFUSED 10.42.0.19:5432 secret-internal-rds.local",
           );
         },
+        member: async () => {
+          throw new Error(
+            "connect ECONNREFUSED 10.42.0.19:5432 secret-internal-rds.local",
+          );
+        },
         close: async () => undefined,
       },
-      jwt: createJwtVerifier({
-        jwksUrl: "https://internal-auth.svc/jwks",
+      verifier: createVerifier({
         issuer: "https://cloud.example",
-        audience: "training",
-        clock,
-        fetchImpl: async () => {
-          throw new Error("ENOTFOUND internal-auth.svc");
-        },
+        audience: "https://cloud.example",
+        jwks: createJwksCache({
+          source: async () => {
+            throw new Error("ENOTFOUND internal-auth.svc");
+          },
+        }),
       }),
+      issuer: "https://cloud.example",
       workers: createStaticWorkerAuth([]),
       clock,
     });
@@ -464,17 +470,8 @@ describe("error detail hygiene & secret redaction", () => {
     expect(authErr.detail).not.toContain("10.42.0.19");
     expect(authErr.detail).not.toContain("secret-internal-rds");
 
-    const jwks = createJwtVerifier({
-      jwksUrl: "https://internal-auth.svc/jwks",
-      issuer: "https://cloud.example",
-      audience: "training",
-      clock,
-      fetchImpl: async () => {
-        throw new Error("ENOTFOUND internal-auth.svc");
-      },
-    });
-    const fakeJwt = `${Buffer.from(JSON.stringify({ alg: "EdDSA", kid: "k" })).toString("base64url")}.${Buffer.from(JSON.stringify({ iss: "https://cloud.example", aud: "training", sub: "u", exp: 9999999999 })).toString("base64url")}.sig`;
-    const jwtErr = await caught(jwks.verify(fakeJwt));
+    const fakeJwt = `grada_${Buffer.from(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: "k" })).toString("base64url")}.${Buffer.from(JSON.stringify({ iss: "https://cloud.example", aud: "https://cloud.example", sub: "u", iat: 9999999000, exp: 9999999999 })).toString("base64url")}.sig`;
+    const jwtErr = await caught(auth.authenticate(fakeJwt));
     expect(jwtErr).toMatchObject({ status: 503, code: "auth_unavailable" });
     expect(jwtErr.detail).not.toContain("internal-auth.svc");
 

@@ -54,7 +54,14 @@ const main = async () => {
             tokens: deps.store.workerTokens,
             clock: deps.clock,
             orchestratorKeys,
-            cloud: deps.jwt ? { jwt: deps.jwt, deps, services } : undefined,
+            cloud: deps.jwt
+              ? {
+                  jwt: deps.jwt,
+                  legacyJwt: deps.legacyServiceJwt ?? null,
+                  deps,
+                  services,
+                }
+              : undefined,
           }).fetch,
           hostname: env.HOST,
           port: internalPort,

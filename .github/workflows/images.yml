@@ -19,6 +19,7 @@ on:
       - main
     paths:
       - server/api/**
+      - auth/typescript/**
       - server/ui/**
       - sdks/typescript/src/**
       - server/trainer/**

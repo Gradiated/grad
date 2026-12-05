@@ -97,8 +97,9 @@ describe("error mapping (tests/fixtures/wire/errors.json)", () => {
   it("names the missing API key on 401 when no key is configured", () => {
     const e = makeAPIError(401, new Headers(), "", { method: "GET", url: "u", apiKeyConfigured: false });
     expect(e.message).toContain("GRADIATED_API_KEY");
-    expect(e.message).toContain("grad login");
-    expect(makeAPIError(401, new Headers(), "", { method: "GET", url: "u", apiKeyConfigured: true }).message).not.toContain("grad login");
+    expect(e.message).toContain("pass `apiKey`");
+    expect(e.message).not.toContain("grad login");
+    expect(makeAPIError(401, new Headers(), "", { method: "GET", url: "u", apiKeyConfigured: true }).message).not.toContain("No API key");
   });
 
   it("says Cloud training isn't available yet on Cloud's bare 404", () => {

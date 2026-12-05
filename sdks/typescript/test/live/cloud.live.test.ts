@@ -53,7 +53,17 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
     const ws = stack.info.workspace_id;
     // The console calls with a short-lived JWT instead of a key.
     const { token } = await control<{ token: string }>("console-token", { workspace_id: ws, role: "member" });
-    const grad = new Grad({ apiKey: token, baseURL: stack.baseURL });
+    const origin = new URL(stack.baseURL).origin;
+    const placeholderKey = "grad_console_test_placeholder";
+    const consoleFetch: typeof fetch = (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).origin === origin && request.headers.get("Authorization") === `Bearer ${placeholderKey}`) {
+        request.headers.set("Authorization", `Bearer ${token}`);
+      }
+      return fetch(request);
+    };
+    // Exercise console auth on the wire while keeping SDK credentials API-key only.
+    const grad = new Grad({ apiKey: placeholderKey, baseURL: stack.baseURL, fetch: consoleFetch });
     const dataset = await grad.datasets.push(
       "cloud-flow",
       Array.from({ length: 8 }, (_, i) => ({
@@ -63,6 +73,10 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
         ],
       })),
     );
+    await waitFor(async () => {
+      await dataset.refresh();
+      return (dataset.readyVersion ?? 0) >= dataset.version;
+    }, "console dataset version");
     const run = await grad.runs.create({ dataset, name: "cloud-flow", recipe: recipes.sft({ model: "test/tiny-qwen3", batchSize: 4 }) }).wait({ timeoutMs: 240_000 });
     expect(run.status).toBe("completed");
 

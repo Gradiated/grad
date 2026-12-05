@@ -7,7 +7,12 @@ import {
   createUnconfiguredCloudIntegrations,
   integrationsUnavailable,
 } from "../src/cloud/integrations.js";
-import type { JwtClaims, JwtVerifier } from "../src/cloud/jwt.js";
+import { AuthError, type Verifier } from "@gradiated/auth";
+
+import type {
+  LegacyServiceClaims,
+  LegacyServiceVerifier,
+} from "../src/cloud/jwt.js";
 import { reportIgnoredLocalIntegrations } from "../src/integrations/adapter.js";
 import { checkCredentials } from "../src/integrations/providers.js";
 import { createInternalApp } from "../src/routes/internal.js";
@@ -653,25 +658,30 @@ describe("internal integration routes for the main API", () => {
 
   afterEach(async () => t.close());
 
-  const claims = (overrides: Partial<JwtClaims>): JwtClaims => ({
-    iss: "https://cloud.example.com",
-    aud: "training",
-    exp: 4_102_444_800,
+  const claims = (
+    overrides: Partial<LegacyServiceClaims>,
+  ): LegacyServiceClaims => ({
     sub: "service:api",
     ws: WORKSPACE_A,
     scopes: ["integrations:usage", "integrations:rotated"],
     ...overrides,
   });
-  const tokens: Record<string, JwtClaims> = {
+  // Today's service JWTs, as the legacy verifier answers them (it refuses a
+  // user's subject itself).
+  const tokens: Record<string, LegacyServiceClaims | null> = {
     good: claims({}),
     usage: claims({ scopes: ["integrations:usage"] }),
     artifacts: claims({ scopes: ["artifacts:read"] }),
     other: claims({ ws: "ws_b" }),
-    user: claims({ sub: "user:u1" }),
+    user: null,
   };
-  const jwt: JwtVerifier = {
+  const legacyJwt: LegacyServiceVerifier = {
     verify: async (token) => tokens[token] ?? null,
-    issuedHere: () => true,
+  };
+  const jwt: Verifier = {
+    verify: async () => {
+      throw new AuthError("invalid_token", "signature", "invalid");
+    },
   };
 
   it("reports usage and resumes paused sources on rotation, for service tokens only", async () => {
@@ -680,7 +690,7 @@ describe("internal integration routes for the main API", () => {
       tokens: t.deps.store.workerTokens,
       clock: t.clock,
       orchestratorKeys: [],
-      cloud: { jwt, deps: t.deps, services: t.services },
+      cloud: { jwt, legacyJwt, deps: t.deps, services: t.services },
     });
     const call = (path: string, token: string | null, method = "GET") =>
       internal.request(path, {

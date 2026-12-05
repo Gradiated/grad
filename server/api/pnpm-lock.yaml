@@ -17,6 +17,9 @@ importers:
       '@aws-sdk/s3-request-presigner':
         specifier: 3.1135.0
         version: 3.1135.0
+      '@gradiated/auth':
+        specifier: link:../../auth/typescript
+        version: link:../../auth/typescript
       '@hono/node-server':
         specifier: 2.1.11
         version: 2.1.11(hono@4.13.17)

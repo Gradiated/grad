@@ -1,5 +1,7 @@
 node_modules/
 dist/
+# @gradiated/auth ships its build in the repository (a git dependency needs no build step); CI checks it.
+!auth/typescript/dist/
 target/
 __pycache__/
 *.pyc

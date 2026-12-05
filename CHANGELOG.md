@@ -7,6 +7,18 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.23] - 2026-12-05
+
+- **`@gradiated/auth`, Gradiated's access tokens for services. It is internal: in this repository, not published, and server-side only.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, exact `iss` and `aud`, and lifetime checked as `exp - iat`, against a shared JWKS cache. It also masks credentials in logs, and gets a service's own tokens: client credentials (one scope per request) with Kubernetes service-account client authentication, and token exchange, cached in memory. It passes the shared test vectors in `spec/fixtures/auth/`. grad-server uses it by path; other services use a git dependency pinned to a grad commit, with `dist/` committed (`auth/typescript/README.md`).
+- **`gradiated-auth`, the Rust twin of `@gradiated/auth` for the gateway and the proxy. It is internal: in this repository (`publish = false`).** It has the same verifying rules and passes the same vectors. Verification is async and does no blocking I/O. `Jwks` is one key cache per process (`Send + Sync`, in an `Arc`) whose background refresh `run()` the caller spawns. `VerifyError` separates `Invalid(reason)` (401) from `KeysUnavailable` (503). A two-phase `parse` / `UnverifiedToken::verify` is there for callers with their own key lookup. Crypto is `aws-lc-rs` only. Services use a git dependency pinned to a grad commit (`auth/rust/README.md`). User logins and refresh tokens are the `grad` CLI's alone.
+
+- **The SDKs take API keys only (breaking for SDK users who relied on `grad login`).** The TypeScript, Python, Go and Rust SDKs no longer send or refresh the OAuth tokens that `grad login` saves. A credential is an API key: the `api_key` argument, `GRADIATED_API_KEY`, or a profile's `api_key` (`grad login --api-key`). A profile holding only a login now fails fast with the missing-key error and sends nothing. Removed: the SDKs' OAuth refresh, token persistence and config locks; Go `generated.Config.TokenProvider`/`OnUnauthorized`; TypeScript `ResolvedConfig.oauth`. The `grad` CLI is the only user token client and sends its login itself.
+
+- **`grad login` on Gradiated Cloud uses the device flow with the CLI's own client (`grad-cli`), and `grad deploy` with a login goes through grad-server.**
+  - `grad login` asks for the training resource with `training offline_access`, and opens the device code's page in your browser on a desktop (`--no-browser` prints it).
+  - It no longer registers a client dynamically. Gradiated Cloud's tokens for grad come only from `grad-cli` and the console, and grad-server refuses any other client's.
+  - The login's `gradr_` refresh token rotates under the CLI's config lock.
+  - `grad deploy` with a login calls grad-server's `/v1/deployments/*`, which exchanges the login for the product. With an API key it calls the Cloud API directly, as before.
 - **`pick` filters a router run's examples to those sent to one model**, for routers over any number of models (`filter=cheap`/`strong` name a model only when there are two). It combines with `filter` and `q`: `GET /v1/runs/{id}/examples?pick=claude-sonnet-5-5&filter=disagree`. In the SDKs: Python `run.examples(pick=...)`, TypeScript `run.examples({ pick })`, Go `ExamplesOptions.Pick`, Rust `ExamplesFilter::pick`.
 
 ## [0.2.0-alpha.22] - 2026-12-04

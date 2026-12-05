@@ -34,6 +34,7 @@ import {
 } from "./routes/trainer-endpoint.js";
 import { registerTrainerRoutes } from "./routes/trainers.js";
 import { registerUsageRoutes } from "./routes/usage.js";
+import { registerDeploymentRoutes } from "./routes/deployments.js";
 import { registerWhoamiRoutes } from "./routes/whoami.js";
 import { createServices, type Services } from "./services/index.js";
 import { registerMetricsEndpoints } from "./telemetry/endpoint.js";
@@ -45,7 +46,7 @@ import { serveUiFallback, serveUiFile } from "./ui.js";
 export type { AppDependencies } from "./deps.js";
 
 const API_TITLE = "Gradiated Training & Serving API";
-export const API_VERSION = "0.2.0-alpha.22";
+export const API_VERSION = "0.2.0-alpha.23";
 
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 /** SDKs push records in 8-16 MiB batches; bigger files go through upload tickets. */
@@ -401,6 +402,7 @@ export const createGradApp = (deps: AppDependencies): GradApp => {
 
   registerBaseModelRoutes(app, deps);
   registerWhoamiRoutes(app, deps);
+  registerDeploymentRoutes(app, deps);
   registerKeyRoutes(app, deps);
   registerDatasetRoutes(app, services, deps.settings.consoleUrl);
   registerEnvironmentRoutes(app, services);

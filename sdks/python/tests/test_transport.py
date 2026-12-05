@@ -123,7 +123,8 @@ class ErrorMappingTests(unittest.TestCase):
         client, _, _ = make_client({"GET /v1/runs/x": fixture_reply("python-problem-401.json")})
         with self.assertRaises(grad.AuthenticationError) as ctx:
             client.runs.get("x")
-        self.assertIn("grad login", str(ctx.exception))
+        self.assertIn("Check the API key", str(ctx.exception))
+        self.assertNotIn("grad login", str(ctx.exception))
         client, _, _ = make_client({"GET /v1/runs/x": problem(401, "unauthorized")}, api_key="", base_url="http://localhost:18787")
         with self.assertRaises(grad.AuthenticationError) as ctx:
             client.runs.get("x")

@@ -84,6 +84,8 @@ export const TRAINER_KEY = "grad_e2e_trainer_key";
 /** Mints lease tokens on the first replica's internal port (GRAD_WORKER_AUTH=static,lease). */
 export const ORCHESTRATOR_KEY = "grad_e2e_orchestrator_key";
 export const WORKSPACE_ID = "ws_e2e";
+/** Cloud mode's workspace: a UUID, as the product's are (access tokens carry it in `ws`). */
+export const CLOUD_WORKSPACE_ID = "0198ae5a-2529-7c1a-801b-dc9d5f876a90";
 /** The frontier judges the docs use, priced like an operator would. */
 const JUDGES = [
   "anthropic/claude-sonnet-5-5",
@@ -301,7 +303,7 @@ const main = async () => {
         prices: CLOUD_PRICES,
       });
       await cloud.addKey(API_KEY, {
-        workspace_id: WORKSPACE_ID,
+        workspace_id: CLOUD_WORKSPACE_ID,
         role: "admin",
       });
     }
@@ -334,7 +336,7 @@ const main = async () => {
       GRAD_SECRETS_KEY: randomBytes(32).toString("base64"),
       // Live tests sync a source several times in a row.
       SOURCE_SYNC_INTERVAL_SECONDS: "0",
-      DEFAULT_WORKSPACE_ID: WORKSPACE_ID,
+      DEFAULT_WORKSPACE_ID: args.cloud ? CLOUD_WORKSPACE_ID : WORKSPACE_ID,
       DATABASE_URL: databaseUrl,
     };
     if (cloud) {
@@ -486,7 +488,7 @@ const main = async () => {
         orchestrator_key: ORCHESTRATOR_KEY,
         inference_url: inference.baseUrl,
         cloud_url: cloud?.url ?? null,
-        workspace_id: WORKSPACE_ID,
+        workspace_id: cloud ? CLOUD_WORKSPACE_ID : WORKSPACE_ID,
         mode: cloud ? "cloud" : "self_hosted",
         worker: args.worker,
         model_paths: modelPaths,

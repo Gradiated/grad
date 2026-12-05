@@ -1,3 +1,5 @@
+import { createJwksCache, createVerifier } from "@gradiated/auth";
+
 import {
   createLocalApiKeyAuth,
   createLocalNoneAuth,
@@ -9,8 +11,13 @@ import { createCloudAuth } from "./cloud/auth.js";
 import { createAuthView } from "./cloud/auth-view.js";
 import { createCloudBilling } from "./cloud/billing.js";
 import { createEvalModelResolver } from "./cloud/gateway.js";
-import { createJwtVerifier } from "./cloud/jwt.js";
+import {
+  createLegacyServiceVerifier,
+  createLegacyVerifier,
+} from "./cloud/jwt.js";
 import { createKmsKeyWrapper } from "./cloud/kms.js";
+import { createDeployBridge } from "./cloud/deployments.js";
+import { createTokenClient } from "./cloud/token-client.js";
 import { createCloudPrices, pricedCatalog } from "./cloud/prices.js";
 import {
   createCloudIntegrations,
@@ -21,7 +28,12 @@ import { createEphemeralRuntime } from "./cache/index.js";
 import { createModelCatalog } from "./catalog.js";
 import { createDbAnchoredClock } from "./clock.js";
 import { resolveSettings, type AppDependencies } from "./deps.js";
-import type { ServerEnvironment } from "./environment.js";
+import {
+  CLOUD_CHANNEL_SCOPES,
+  type CloudChannel,
+  type ServerEnvironment,
+} from "./environment.js";
+import type { CloudBearer } from "./cloud/http.js";
 import { assertMigrated } from "./migrations.js";
 import { resolveUiBundle, type UiBundle } from "./ui.js";
 import { S3ObjectStore } from "./storage/s3.js";
@@ -76,20 +88,73 @@ export const buildDependencies = async (
     clock,
     cacheBackend: ephemeral.cache,
   });
-  const jwt =
+  // One key cache (@gradiated/auth) for every verifier of the product's tokens.
+  const now = () => clock.now().getTime();
+  const jwks =
     env.AUTH_MODE === "cloud" && env.GRAD_CLOUD_JWKS_URL
-      ? createJwtVerifier({
-          jwksUrl: env.GRAD_CLOUD_JWKS_URL,
-          issuer: env.GRAD_CLOUD_JWT_ISSUER as string,
-          audience: "training",
-          clock,
-        })
+      ? createJwksCache({ url: env.GRAD_CLOUD_JWKS_URL, now })
       : null;
+  await jwks?.prefetch();
+  const issuer = env.GRAD_CLOUD_JWT_ISSUER as string;
+  const jwt = jwks
+    ? createVerifier({
+        issuer,
+        audience: env.GRAD_CLOUD_TRAINING_AUDIENCE ?? issuer,
+        jwks,
+        now,
+      })
+    : null;
+  const legacyUserJwt =
+    jwks && env.GRAD_CLOUD_LEGACY_USER_JWTS
+      ? createLegacyVerifier({ keys: jwks, issuer, clock })
+      : null;
+  const legacyServiceJwt =
+    jwks && env.GRAD_CLOUD_LEGACY_SERVICE_JWTS
+      ? createLegacyServiceVerifier({ keys: jwks, issuer, clock })
+      : null;
+  const cloudTokens =
+    env.GRAD_CLOUD_TOKEN_URL && env.GRAD_CLOUD_CLIENT_ASSERTION_FILE
+      ? {
+          client: createTokenClient({
+            tokenUrl: env.GRAD_CLOUD_TOKEN_URL,
+            clientId: env.GRAD_CLOUD_CLIENT_ID,
+            assertionFile: env.GRAD_CLOUD_CLIENT_ASSERTION_FILE,
+            clock,
+          }),
+          internal:
+            env.GRAD_CLOUD_INTERNAL_AUDIENCE ??
+            `${issuer.replace(/\/+$/, "")}/internal`,
+        }
+      : null;
+  // Each channel to the product sends a service access token once it is
+  // listed in GRAD_CLOUD_SERVICE_TOKEN_CHANNELS, else CLOUD_SERVICE_TOKEN.
+  const channelBearer = (channel: CloudChannel): CloudBearer => {
+    if (cloudTokens && env.serviceTokenChannels.has(channel)) {
+      const scope = CLOUD_CHANNEL_SCOPES[channel];
+      return {
+        token: () =>
+          cloudTokens.client.serviceToken(cloudTokens.internal, scope),
+        refused: (token) => cloudTokens.client.refused(token),
+      };
+    }
+    return env.CLOUD_SERVICE_TOKEN as string;
+  };
   const auth =
     env.AUTH_MODE === "cloud"
       ? createCloudAuth({
           view: createAuthView(env.GRAD_CLOUD_AUTH_DATABASE_URL as string),
-          jwt: jwt as NonNullable<typeof jwt>,
+          verifier: jwt as NonNullable<typeof jwt>,
+          issuer,
+          legacyUserJwt,
+          ...(env.GRAD_CLOUD_USER_CLIENTS
+            ? {
+                userClients: new Set(
+                  env.GRAD_CLOUD_USER_CLIENTS.split(",")
+                    .map((c) => c.trim())
+                    .filter(Boolean),
+                ),
+              }
+            : {}),
           workers,
           clock,
           cache: { backend: ephemeral.cache },
@@ -122,7 +187,7 @@ export const buildDependencies = async (
     env.BILLING_MODE === "cloud"
       ? createCloudPrices({
           url: env.GRAD_CLOUD_PRICES_URL as string,
-          token: env.CLOUD_SERVICE_TOKEN as string,
+          token: channelBearer("prices"),
           clock,
         })
       : null;
@@ -137,11 +202,22 @@ export const buildDependencies = async (
     opStreamBus: ephemeral.opStreamBus,
     auth,
     jwt,
+    legacyServiceJwt,
+    cloudTokens,
+    deployBridge:
+      env.AUTH_MODE === "cloud" && cloudTokens && env.CLOUD_INTERNAL_API_URL
+        ? createDeployBridge({
+            internalApiBaseUrl: env.CLOUD_INTERNAL_API_URL,
+            tokens: cloudTokens.client,
+            resource: cloudTokens.internal,
+          })
+        : null,
     prices,
     billing: prices
       ? createCloudBilling({
           baseUrl: env.GRAD_CLOUD_BILLING_URL as string,
-          token: env.CLOUD_SERVICE_TOKEN as string,
+          token: channelBearer("billing_check"),
+          usageToken: channelBearer("billing_usage"),
           prices,
           clock,
           cacheBackend: ephemeral.cache,
@@ -184,7 +260,7 @@ export const buildDependencies = async (
         : env.CLOUD_INTERNAL_API_URL && env.CLOUD_SERVICE_TOKEN
           ? createCloudIntegrations({
               internalApiBaseUrl: env.CLOUD_INTERNAL_API_URL,
-              serviceToken: env.CLOUD_SERVICE_TOKEN,
+              serviceToken: channelBearer("integrations"),
             })
           : createUnconfiguredCloudIntegrations(),
     settings: resolveSettings({

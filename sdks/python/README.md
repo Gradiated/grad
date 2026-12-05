@@ -9,7 +9,7 @@ Python SDK for `grad`: push datasets, plan and launch managed fine-tuning runs, 
 ```bash
 pip install grad-sdk
 grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
-export GRADIATED_PROFILE=local    # or run `grad login` / set GRADIATED_BASE_URL + GRADIATED_API_KEY
+export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 
 ## Quickstart
@@ -18,7 +18,7 @@ export GRADIATED_PROFILE=local    # or run `grad login` / set GRADIATED_BASE_URL
 from grad import Grad
 from grad.recipes import SFTRecipe
 
-client = Grad()  # resolves GRADIATED_PROFILE, env vars, or `grad login`
+client = Grad()  # resolves api_key=, GRADIATED_PROFILE, GRADIATED_API_KEY, or a saved profile
 dataset = client.datasets.push("sql-quickstart", [
     {"messages": [{"role": "user", "content": "Count active users."}, {"role": "assistant", "content": "SELECT count(*) FROM users WHERE active;"}]},
     {"messages": [{"role": "user", "content": "Revenue by plan."}, {"role": "assistant", "content": "SELECT plan, sum(amount_usd) FROM invoices GROUP BY plan;"}]},
@@ -169,10 +169,10 @@ Configuration resolves in the same order across all SDKs and the CLI:
 1. Explicit arguments: `Grad(api_key=..., base_url=...)`
 2. Selected profile: `Grad(profile=...)` or `GRADIATED_PROFILE`
 3. Environment variables: `GRADIATED_API_KEY` and `GRADIATED_BASE_URL`
-4. `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json` (saved by `grad login` via OAuth 2.1 or API key)
+4. `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
 5. `https://api.gradiated.com`
 
-A saved profile credential is only sent to its own base URL. Missing credentials for a non-loopback server raise `GradConfigError` before sending any request (pass `api_key=""` for an unauthenticated dev server). Optional client settings: `timeout=` (default 60 s per attempt) and `max_retries=` (default 2).
+The credential is an API key: `api_key=`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK has no token logic: it never reads, refreshes or sends the OAuth session `grad login` saves for the CLI, so a profile that holds only that session counts as having no key. A key saved in a profile is only sent to that profile's own base URL. A missing key for a non-loopback server raises `GradConfigError` before sending any request (pass `api_key=""` for an unauthenticated dev server). Optional client settings: `timeout=` (default 60 s per attempt) and `max_retries=` (default 2).
 
 ## Errors
 

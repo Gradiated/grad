@@ -3,7 +3,9 @@ import {
   generateKeyPairSync,
   randomBytes,
   randomUUID,
-  sign,
+  createPublicKey,
+  sign as signWith,
+  verify as verifyWith,
   type KeyObject,
 } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -17,12 +19,18 @@ import pg from "pg";
  *
  * - the auth view: `auth_principals_v1` in a throwaway Postgres schema
  *   (`authDatabaseUrl`), filled with `addKey`;
- * - the control plane's JWKS (Ed25519) and signed console and service JWTs;
+ * - the membership view `auth_members_v1` (filled with `addMember`);
+ * - the product API's JWKS (ES256) and its tokens: `grada_` access tokens
+ *   for users and services (docs/AUTH_TOKENS.md §4) and today's bare
+ *   service JWTs (`aud` training) for grad's internal listener;
  * - billing on the internal listener: the price list (ETag), the balance
  *   check and usage-event ingest (deduplicated by event_id, amounts checked);
  * - the inference gateway's chat completions (eval lane headers recorded,
  *   proxied to an OpenAI-compatible upstream) and eval-only Versions;
- * - `training/traces:pull` for the `gradiated` source.
+ * - `training/traces:pull` for the `gradiated` source;
+ * - the token endpoint (`/api/auth/oauth2/token`) for `service:grad`:
+ *   client credentials and RFC 8693 token exchange, the client
+ *   authenticated by its service-account token (`serviceAccountToken`).
  *
  * `/_control/*` routes drive it from any language (keys, tokens, balances,
  * gateway records).
@@ -35,6 +43,25 @@ export interface FakeKey {
   scopes?: string[] | null;
   organization_slug?: string;
   expires_at?: Date | null;
+}
+
+export interface FakeMember {
+  workspace_id: string;
+  user_id?: string;
+  organization_id?: string;
+  organization_slug?: string;
+  workspace_name?: string | null;
+  role?: string;
+  status?: "active" | "suspended";
+}
+
+export interface FakeDeployedModel {
+  id: string;
+  name: string;
+  production_version_id: string | null;
+  versions: Array<
+    Record<string, unknown> & { id: string; name: string; artifact: string }
+  >;
 }
 
 export interface FakeUsageEvent {
@@ -82,16 +109,61 @@ export interface FakeCloudApi {
   addKey(token: string, key: FakeKey): Promise<void>;
   /** Removes it from the view (revoked, member removed, org suspended...). */
   removeKey(token: string): Promise<void>;
-  /** Signs a JWT with the current signing key (EdDSA). */
-  signJwt(claims: Record<string, unknown>, kid?: string): string;
-  /** A console token: a member of `workspace` with `role`. */
+  /** Adds (or replaces) a membership in `auth_members_v1`; returns the user id. */
+  addMember(member: FakeMember): Promise<string>;
+  /** Removes the user from the workspace. */
+  removeMember(userId: string, workspaceId: string): Promise<void>;
+  /**
+   * Signs a bare JWT (ES256) with the current signing key: legacy claims
+   * (`aud` training, 5 minutes) under `claims`; `header` overrides the JOSE
+   * header (`alg`, `typ`, `kid`).
+   */
+  signJwt(
+    claims: Record<string, unknown>,
+    kid?: string,
+    header?: Record<string, unknown>,
+  ): string;
+  /** `grada_` + an access token (`typ: at+jwt`, the training audience, 10 minutes) with `claims` on top. */
+  accessToken(
+    claims: Record<string, unknown>,
+    header?: Record<string, unknown>,
+  ): string;
+  /** A new member of `workspace` with `role` and their access token for grad. */
   consoleToken(
     workspace: string,
     role?: "admin" | "member",
     extra?: Record<string, unknown>,
+  ): Promise<string>;
+  /** A client-credentials access token of `service` (no user, no workspace). */
+  serviceAccessToken(
+    scopes: string[],
+    extra?: Record<string, unknown>,
+    service?: string,
   ): string;
-  /** A service token for grad's internal listener. */
+  /** Today's bare service JWT for grad's internal listener. */
   serviceJwt(workspace: string, scopes: string[]): string;
+  /** GRAD_CLOUD_TOKEN_URL. */
+  tokenUrl: string;
+  /** The projected service-account token the token endpoint accepts for service:grad. */
+  serviceAccountToken: string;
+  /** Token requests in order, client_assertion included. */
+  tokenRequests: Array<Record<string, string>>;
+  /** Which credential each internal channel request carried. */
+  channelCredentials: Array<{ path: string; kind: "static" | "token" }>;
+  /** The next channel request with a service access token gets 401 (calls stack). */
+  refuseNextChannelToken(): void;
+  /** The product's internal deploy routes: user id → role (default admin). */
+  deployRoles: Map<string, "admin" | "member">;
+  /** workspace → model name → the served model and its versions. */
+  deployedModels: Map<string, Map<string, FakeDeployedModel>>;
+  /** The claims of each delegated token the deploy routes accepted, in order. */
+  deployCalls: Array<{
+    method: string;
+    path: string;
+    claims: Record<string, unknown>;
+  }>;
+  /** The next publish's qualification outcome (default passed). */
+  setQualification(outcome: "passed" | "pending" | "rejected"): void;
   /** Adds a signing key (the JWKS keeps the previous one); returns its kid. */
   rotateSigningKey(): string;
   /** workspace → remaining balance in nano-USD; missing: unlimited. */
@@ -138,7 +210,8 @@ export interface FakeCloudOptions {
   clock?: { now(): Date };
 }
 
-const ORG_ID = "00000000-0000-4000-8000-00000000000a";
+export const FAKE_ORG_ID = "00000000-0000-4000-8000-00000000000a";
+const ORG_ID = FAKE_ORG_ID;
 export const FAKE_ORG_SLUG = "acme";
 
 const readJson = async (
@@ -147,6 +220,11 @@ const readJson = async (
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
   const text = Buffer.concat(chunks).toString("utf8");
+  if (
+    req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")
+  ) {
+    return Object.fromEntries(new URLSearchParams(text));
+  }
 
   return text ? (JSON.parse(text) as Record<string, unknown>) : {};
 };
@@ -174,6 +252,18 @@ const createAuthSchema = async (databaseUrl: string) => {
        digest bytea PRIMARY KEY, id uuid NOT NULL, org_id uuid NOT NULL,
        org_slug text NOT NULL, workspace_id text NOT NULL, user_id uuid NOT NULL,
        role text NOT NULL, status text NOT NULL, scopes text[], expires_at timestamptz)`,
+  );
+  await pool.query(
+    `CREATE TABLE ${schema}.members (
+       user_id uuid NOT NULL, workspace_id uuid NOT NULL, organization_id uuid NOT NULL,
+       organization_slug text NOT NULL, workspace_name text, role text NOT NULL,
+       status text NOT NULL, PRIMARY KEY (user_id, workspace_id))`,
+  );
+  await pool.query(
+    `CREATE VIEW ${schema}.auth_members_v1 WITH (security_barrier) AS
+       SELECT user_id, workspace_id, organization_id, organization_slug,
+              workspace_name, role, status
+         FROM ${schema}.members`,
   );
   // The product's view: only usable principals (here: every row).
   await pool.query(
@@ -205,6 +295,32 @@ const createAuthSchema = async (databaseUrl: string) => {
         ],
       );
     },
+    addMember: async (member: FakeMember): Promise<string> => {
+      const userId = member.user_id ?? randomUUID();
+      await pool.query(
+        `INSERT INTO ${schema}.members VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (user_id, workspace_id) DO UPDATE SET
+           organization_id = EXCLUDED.organization_id, role = EXCLUDED.role,
+           status = EXCLUDED.status, workspace_name = EXCLUDED.workspace_name`,
+        [
+          userId,
+          member.workspace_id,
+          member.organization_id ?? ORG_ID,
+          member.organization_slug ?? FAKE_ORG_SLUG,
+          member.workspace_name ?? null,
+          member.role ?? "admin",
+          member.status ?? "active",
+        ],
+      );
+
+      return userId;
+    },
+    removeMember: async (userId: string, workspaceId: string) => {
+      await pool.query(
+        `DELETE FROM ${schema}.members WHERE user_id = $1 AND workspace_id = $2`,
+        [userId, workspaceId],
+      );
+    },
     remove: async (token: string) => {
       await pool.query(`DELETE FROM ${schema}.api_keys WHERE digest = $1`, [
         createHash("sha256").update(token).digest(),
@@ -228,7 +344,9 @@ export const startFakeCloudApi = async (
 
   const signingKeys: Array<{ kid: string; key: KeyObject; jwk: object }> = [];
   const rotateSigningKey = (): string => {
-    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const { privateKey, publicKey } = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    });
     const kid = `k${signingKeys.length + 1}-${randomBytes(3).toString("hex")}`;
     signingKeys.push({
       kid,
@@ -236,7 +354,7 @@ export const startFakeCloudApi = async (
       jwk: {
         ...publicKey.export({ format: "jwk" }),
         kid,
-        alg: "EdDSA",
+        alg: "ES256",
         use: "sig",
       },
     });
@@ -265,41 +383,401 @@ export const startFakeCloudApi = async (
   let latencyMs = 0;
   let url = "";
 
-  const signJwt = (claims: Record<string, unknown>, kid?: string): string => {
+  const nowSeconds = () =>
+    Math.floor((options.clock?.now().getTime() ?? Date.now()) / 1000);
+
+  const sign = (
+    header: Record<string, unknown>,
+    claims: Record<string, unknown>,
+  ): string => {
     const key =
-      signingKeys.find((k) => k.kid === kid) ??
+      signingKeys.find((k) => k.kid === header.kid) ??
       (signingKeys.at(-1) as (typeof signingKeys)[number]);
-    const now = Math.floor(
-      (options.clock?.now().getTime() ?? Date.now()) / 1000,
-    );
     // An unknown `kid` is signed with the current key but keeps its name.
-    const head = b64url({ alg: "EdDSA", typ: "JWT", kid: kid ?? key.kid });
-    const body = b64url({
-      iss: url,
-      aud: "training",
-      iat: now,
-      exp: now + 300,
-      jti: randomUUID(),
-      ...claims,
+    const head = b64url({ alg: "ES256", kid: key.kid, ...header });
+    const body = b64url(claims);
+    const signature = signWith("sha256", Buffer.from(`${head}.${body}`), {
+      key: key.key,
+      dsaEncoding: "ieee-p1363",
     });
-    const signature = sign(null, Buffer.from(`${head}.${body}`), key.key);
 
     return `${head}.${body}.${signature.toString("base64url")}`;
   };
-  const consoleToken: FakeCloudApi["consoleToken"] = (
+
+  const signJwt: FakeCloudApi["signJwt"] = (claims, kid, header = {}) => {
+    const now = nowSeconds();
+
+    return sign(
+      { typ: "JWT", ...(kid ? { kid } : {}), ...header },
+      {
+        iss: url,
+        aud: "training",
+        iat: now,
+        exp: now + 300,
+        jti: randomUUID(),
+        ...claims,
+      },
+    );
+  };
+  const accessToken: FakeCloudApi["accessToken"] = (claims, header = {}) => {
+    const now = nowSeconds();
+
+    return `grada_${sign(
+      { typ: "at+jwt", ...header },
+      {
+        iss: url,
+        aud: url,
+        client_id: "grad-cli",
+        azp: "grad-cli",
+        scope: "training offline_access",
+        iat: now,
+        exp: now + 600,
+        jti: randomUUID(),
+        ...claims,
+      },
+    )}`;
+  };
+  const consoleToken: FakeCloudApi["consoleToken"] = async (
     workspace,
     role = "admin",
     extra = {},
-  ) =>
-    signJwt({
-      sub: `user:${randomUUID()}`,
+  ) => {
+    if (!auth)
+      throw new Error("startFakeCloudApi needs databaseUrl for members");
+    const userId = await auth.addMember({ workspace_id: workspace, role });
+
+    // As the product's console signer (gradiated #208,
+    // routes/training-tokens.ts): client_id and azp gradiated-console, scope
+    // training only, ten minutes.
+    return accessToken({
+      sub: userId,
       ws: workspace,
       org: ORG_ID,
-      role,
+      client_id: "gradiated-console",
+      azp: "gradiated-console",
+      scope: "training",
+      ...extra,
+    });
+  };
+  const serviceAccessToken: FakeCloudApi["serviceAccessToken"] = (
+    scopes,
+    extra = {},
+    service = "service:inference",
+  ) =>
+    accessToken({
+      sub: service,
+      client_id: service,
+      azp: service,
+      scope: scopes.join(" "),
       ...extra,
     });
   const serviceJwt = (workspace: string, scopes: string[]) =>
     signJwt({ sub: "service:inference", ws: workspace, org: ORG_ID, scopes });
+
+  /** The claims of one of our access tokens (without grada_), or null. */
+  const verifiedAccess = (token: string): Record<string, unknown> | null => {
+    const [head, body, signature] = token.split(".");
+    if (!head || !body || !signature) return null;
+    const header = JSON.parse(
+      Buffer.from(head, "base64url").toString(),
+    ) as Record<string, unknown>;
+    const key = signingKeys.find((k) => k.kid === header.kid);
+    if (!key || header.alg !== "ES256" || header.typ !== "at+jwt") return null;
+    const ok = verifyWith(
+      "sha256",
+      Buffer.from(`${head}.${body}`),
+      {
+        key: createPublicKey(key.key),
+        dsaEncoding: "ieee-p1363",
+      },
+      Buffer.from(signature, "base64url"),
+    );
+    if (!ok) return null;
+    const claims = JSON.parse(
+      Buffer.from(body, "base64url").toString(),
+    ) as Record<string, unknown>;
+
+    return claims.iss === url && Number(claims.exp) > nowSeconds()
+      ? claims
+      : null;
+  };
+
+  const tokenRequests: Array<Record<string, string>> = [];
+  const SA_TOKEN = "k8s-projected-sa-token-for-grad-server";
+  // service:grad's client-credentials scopes, one per request, on the
+  // internal resource only. models:* come only by token exchange; there is no
+  // inference resource and no traces:pull yet.
+  const SERVICE_SCOPES: Record<string, string[]> = {
+    internal: [
+      "billing:check",
+      "billing:usage",
+      "billing:prices",
+      "integrations:resolve",
+    ],
+  };
+  // Only first-party clients' user tokens are exchanged.
+  const FIRST_PARTY = ["grad-cli", "gradiated-console"];
+  const DELEGATED_SCOPES = ["models:deploy", "models:read"];
+
+  const deployRoles = new Map<string, "admin" | "member">();
+  const deployedModels = new Map<string, Map<string, FakeDeployedModel>>();
+  const deployCalls: FakeCloudApi["deployCalls"] = [];
+  let qualification: "passed" | "pending" | "rejected" = "passed";
+  const DEPLOY_ROUTE =
+    /^\/api\/internal\/v1\/training\/workspaces\/([^/]+)\/(member|tasks\/([^/]+)(?:\/(versions|production)(?:\/([^/]+))?)?)$/;
+
+  /** The product's internal deploy routes: delegated tokens from service:grad only (docs/AUTH_TOKENS.md step 2). */
+  const deployRoute = (
+    method: string,
+    path: string,
+    authorization: string | undefined,
+    body: Record<string, unknown>,
+  ): [number, unknown] | null => {
+    const match = DEPLOY_ROUTE.exec(path);
+    if (!match) return null;
+    const problem = (status: number, code: string): [number, unknown] => [
+      status,
+      {
+        type: `https://gradiated.com/problems/${code}`,
+        title: code,
+        status,
+        detail: `fake: ${code}`,
+        code,
+      },
+    ];
+    const bearer = /^Bearer (grada_\S+)$/.exec(authorization ?? "")?.[1];
+    const claims = bearer ? verifiedAccess(bearer.slice(6)) : null;
+    if (!claims || claims.aud !== `${url}/internal`) {
+      return problem(401, "unauthenticated");
+    }
+    const act = claims.act as { sub?: unknown; act?: unknown } | undefined;
+    if (!act || act.sub !== "service:grad" || act.act !== undefined) {
+      return problem(403, "forbidden");
+    }
+    const ws = decodeURIComponent(match[1] ?? "");
+    if (claims.ws !== ws) return problem(404, "not_found");
+    const scopes = String(claims.scope ?? "").split(" ");
+    const write = method !== "GET";
+    if (!scopes.includes(write ? "models:deploy" : "models:read")) {
+      return problem(403, "insufficient_scope");
+    }
+    deployCalls.push({ method, path, claims });
+    const role = deployRoles.get(String(claims.sub)) ?? "admin";
+    if (match[2] === "member") {
+      return [
+        200,
+        {
+          user_id: claims.sub,
+          role,
+          workspace_id: ws,
+          workspace_name: "Fake workspace",
+          organization_id: ORG_ID,
+          organization_name: "Acme",
+          organization_slug: FAKE_ORG_SLUG,
+        },
+      ];
+    }
+    if (write && role !== "admin") return problem(403, "forbidden");
+    const models =
+      deployedModels.get(ws) ?? new Map<string, FakeDeployedModel>();
+    deployedModels.set(ws, models);
+    const name = decodeURIComponent(match[3] ?? "");
+    const model = models.get(name);
+    const kind = match[4];
+    const once = canned.get(path)?.shift();
+    if (once) return [once.status, once.body];
+
+    if (method === "GET" && !kind) {
+      if (!model) return problem(404, "not_found");
+      const { versions: _versions, ...task } = model;
+      return [200, task];
+    }
+    if (method === "GET" && kind === "versions" && match[5]) {
+      const ref = decodeURIComponent(match[5]);
+      const version = model?.versions.find(
+        (v) => v.id === ref || v.name === ref,
+      );
+      return version ? [200, version] : problem(404, "not_found");
+    }
+    if (method === "POST" && kind === "versions" && !match[5]) {
+      const artifact = String(body.artifact ?? "");
+      if (!/^[^@]+@[^@]+$/.test(artifact))
+        return problem(422, "validation_error");
+      const served = model ?? {
+        id: randomUUID(),
+        name,
+        production_version_id: null,
+        versions: [],
+      };
+      models.set(name, served);
+      const existing = served.versions.find((v) => v.artifact === artifact);
+      if (existing) return [200, existing];
+      const version = {
+        id: randomUUID(),
+        name:
+          typeof body.name === "string"
+            ? body.name
+            : (artifact.split("@")[1] as string),
+        task: name,
+        artifact,
+        status: qualification === "passed" ? "available" : "pending",
+        is_production: false,
+        adapter: { format: "lora", source: { artifact_id: artifact } },
+        qualification: { outcome: qualification },
+      };
+      served.versions.push(version);
+      return [201, version];
+    }
+    if (method === "PUT" && kind === "production" && !match[5]) {
+      if (!model) return problem(404, "not_found");
+      const ref = String(body.version_id ?? "");
+      const version = model.versions.find(
+        (v) => v.id === ref || v.name === ref,
+      );
+      if (!version) return problem(404, "not_found");
+      model.production_version_id = version.id;
+      const { versions: _versions, ...task } = model;
+      return [200, task];
+    }
+    return problem(405, "method_not_allowed");
+  };
+
+  /** The scope each internal channel's service token must carry (docs/AUTH_TOKENS.md step 4). */
+  const CHANNEL_SCOPES: Record<string, string> = {
+    "/api/internal/v1/billing/prices": "billing:prices",
+    "/api/internal/v1/billing/check": "billing:check",
+    "/api/internal/v1/billing/usage-events": "billing:usage",
+  };
+  const scopeFor = (path: string): string | undefined =>
+    CHANNEL_SCOPES[path] ??
+    (/^\/api\/internal\/v1\/training\/workspaces\/[^/]+\/integrations(\/|$)/.test(
+      path,
+    )
+      ? "integrations:resolve"
+      : undefined);
+  const channelCredentials: FakeCloudApi["channelCredentials"] = [];
+  let refuseTokens = 0;
+
+  /** The static token, or service:grad's access token with the channel's scope (beside it, as the product does). */
+  const channelCredential = (
+    path: string,
+    authorization: string | undefined,
+  ): "static" | "token" | null => {
+    if (authorization === `Bearer ${serviceToken}`) return "static";
+    if (refuseTokens > 0 && authorization?.startsWith("Bearer grada_")) {
+      refuseTokens -= 1;
+      return null;
+    }
+    const bearer = /^Bearer grada_(\S+)$/.exec(authorization ?? "")?.[1];
+    const claims = bearer ? verifiedAccess(bearer) : null;
+    const scope = scopeFor(path);
+    if (
+      !claims ||
+      !scope ||
+      claims.aud !== `${url}/internal` ||
+      claims.sub !== "service:grad" ||
+      claims.act !== undefined ||
+      !String(claims.scope ?? "")
+        .split(" ")
+        .includes(scope)
+    ) {
+      return null;
+    }
+    return "token";
+  };
+
+  /** The product's token endpoint, for service:grad only. */
+  const tokenEndpoint = (form: Record<string, string>): [number, unknown] => {
+    tokenRequests.push(form);
+    const oauthError = (error: string, status = 400): [number, unknown] => [
+      status,
+      { error, error_description: `fake: ${error}` },
+    ];
+    if (
+      form.client_id !== "service:grad" ||
+      form.client_assertion_type !==
+        "urn:gradiated:params:oauth:client-assertion-type:kubernetes-service-account" ||
+      form.client_assertion !== SA_TOKEN
+    ) {
+      return oauthError("invalid_client", 401);
+    }
+    const audience = form.resource === `${url}/internal` ? "internal" : null;
+    if (!audience) return oauthError("invalid_target");
+    const scopes = (form.scope ?? "").split(" ").filter(Boolean);
+    const now = nowSeconds();
+
+    if (form.grant_type === "client_credentials") {
+      if (
+        scopes.length !== 1 ||
+        !scopes.every((s) => SERVICE_SCOPES[audience]?.includes(s))
+      ) {
+        return oauthError("invalid_scope");
+      }
+      return [
+        200,
+        {
+          access_token: serviceAccessToken(
+            scopes,
+            {
+              aud: form.resource,
+            },
+            "service:grad",
+          ),
+          token_type: "Bearer",
+          expires_in: 600,
+          scope: scopes.join(" "),
+        },
+      ];
+    }
+    if (form.grant_type === "urn:ietf:params:oauth:grant-type:token-exchange") {
+      if (
+        form.subject_token_type !==
+        "urn:ietf:params:oauth:token-type:access_token"
+      ) {
+        return oauthError("invalid_request");
+      }
+      const subject = verifiedAccess(form.subject_token ?? "");
+      if (
+        !subject ||
+        subject.aud !== url ||
+        typeof subject.ws !== "string" ||
+        subject.act !== undefined ||
+        !FIRST_PARTY.includes(String(subject.client_id))
+      ) {
+        return oauthError("invalid_grant");
+      }
+      if (
+        audience !== "internal" ||
+        scopes.length === 0 ||
+        !scopes.every((s) => DELEGATED_SCOPES.includes(s))
+      ) {
+        return oauthError("invalid_scope");
+      }
+      const exp = Math.min(Number(subject.exp), now + 300);
+      return [
+        200,
+        {
+          access_token: accessToken({
+            sub: subject.sub,
+            org: subject.org,
+            ws: subject.ws,
+            act: { sub: "service:grad" },
+            client_id: "service:grad",
+            azp: "service:grad",
+            aud: form.resource,
+            scope: scopes.join(" "),
+            iat: now,
+            exp,
+          }),
+          token_type: "Bearer",
+          expires_in: exp - now,
+          issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          scope: scopes.join(" "),
+        },
+      ];
+    }
+    return oauthError("unsupported_grant_type");
+  };
 
   const ingest = (body: Record<string, unknown>): [number, unknown] => {
     const events = (
@@ -418,9 +896,20 @@ export const startFakeCloudApi = async (
         return [
           200,
           {
-            token: consoleToken(
+            token: await consoleToken(
               ws,
               body.role === "member" ? "member" : "admin",
+            ),
+          },
+        ];
+      case "/_control/service-access-token":
+        return [
+          200,
+          {
+            token: serviceAccessToken(
+              (body.scopes ?? []) as string[],
+              {},
+              typeof body.service === "string" ? body.service : undefined,
             ),
           },
         ];
@@ -519,6 +1008,33 @@ export const startFakeCloudApi = async (
           }
           return send(200, { keys: signingKeys.map((k) => k.jwk) });
         }
+        if (path === "/api/auth/oauth2/token" && method === "POST") {
+          if (failure?.path === path) {
+            failure.remaining -= 1;
+            return send(failure.status, { error: "server_error" });
+          }
+          const [status, payload] = tokenEndpoint(
+            body as Record<string, string>,
+          );
+          return send(status, payload);
+        }
+        const deploy = deployRoute(
+          method,
+          path,
+          req.headers.authorization,
+          body,
+        );
+        if (deploy) {
+          if (failure?.path === path) {
+            failure.remaining -= 1;
+            return send(
+              failure.status,
+              { detail: "injected failure" },
+              failure.status === 503 ? { "Retry-After": "7" } : {},
+            );
+          }
+          return send(deploy[0], deploy[1]);
+        }
         if (path.startsWith("/_control/")) {
           const [status, payload] = await control(path, body);
           return send(status, payload);
@@ -527,9 +1043,11 @@ export const startFakeCloudApi = async (
           const [status, payload] = await gateway(req, body);
           return send(status, payload);
         }
-        if (req.headers.authorization !== `Bearer ${serviceToken}`) {
+        const credential = channelCredential(path, req.headers.authorization);
+        if (!credential) {
           return send(401, { detail: "invalid service token" });
         }
+        channelCredentials.push({ path, kind: credential });
         if (failure) {
           failure.remaining -= 1;
           return send(failure.status, { detail: "injected failure" });
@@ -597,9 +1115,32 @@ export const startFakeCloudApi = async (
     removeKey: async (token) => {
       await auth?.remove(token);
     },
+    addMember: async (member) => {
+      if (!auth)
+        throw new Error("startFakeCloudApi needs databaseUrl for members");
+      return auth.addMember(member);
+    },
+    removeMember: async (userId, workspaceId) => {
+      await auth?.removeMember(userId, workspaceId);
+    },
     signJwt,
+    accessToken,
     consoleToken,
+    serviceAccessToken,
     serviceJwt,
+    tokenUrl: `${url}/api/auth/oauth2/token`,
+    channelCredentials,
+    refuseNextChannelToken: () => {
+      refuseTokens += 1;
+    },
+    deployRoles,
+    deployedModels,
+    deployCalls,
+    setQualification: (outcome) => {
+      qualification = outcome;
+    },
+    serviceAccountToken: SA_TOKEN,
+    tokenRequests,
     rotateSigningKey,
     balances,
     suspended,

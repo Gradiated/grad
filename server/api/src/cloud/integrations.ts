@@ -20,6 +20,7 @@ import {
   detailOf,
   isOk,
   type CloudResponse,
+  type CloudBearer,
 } from "./http.js";
 
 const RecordSchema = z.object({
@@ -114,7 +115,7 @@ const unexpectedBody = (what: string): ApiError => {
  */
 export const createCloudIntegrations = (options: {
   internalApiBaseUrl: string;
-  serviceToken: string;
+  serviceToken: CloudBearer;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): IntegrationsAdapter => {

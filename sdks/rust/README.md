@@ -9,7 +9,7 @@ Rust SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream 
 cargo add grad-sdk serde_json
 cargo add tokio --features macros,rt-multi-thread
 grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
-export GRADIATED_PROFILE=local    # or run `grad login` / set GRADIATED_BASE_URL + GRADIATED_API_KEY
+export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 
 ## Quickstart
@@ -20,7 +20,7 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> grad::Result<()> {
-    let client = Client::new(); // resolves GRADIATED_PROFILE, env vars, or `grad login`
+    let client = Client::new(); // resolves GRADIATED_PROFILE, GRADIATED_API_KEY, or a profile's api_key
     client.datasets().push("sql-quickstart", &[
         json!({"messages": [{"role": "user", "content": "Count active users."}, {"role": "assistant", "content": "SELECT count(*) FROM users WHERE active;"}]}),
         json!({"messages": [{"role": "user", "content": "Revenue by plan."}, {"role": "assistant", "content": "SELECT plan, sum(amount_usd) FROM invoices GROUP BY plan;"}]}),
@@ -126,7 +126,7 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 ## Configuration, retries, and errors
 
-Configuration resolves in standard order: `Client::builder()` options → selected profile (`GRADIATED_PROFILE`) → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile from `grad login` → `https://api.gradiated.com`. Saved profile credentials are only sent to their profile's base URL.
+Configuration resolves in standard order: `Client::builder()` options → selected profile (`GRADIATED_PROFILE`) → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile → `https://api.gradiated.com`. The credential is an API key (`grad_…`): `.api_key(…)`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK never uses a `grad login` session; that is the CLI's. A saved key is only sent to its profile's base URL.
 
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 

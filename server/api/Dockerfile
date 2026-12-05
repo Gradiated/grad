@@ -20,6 +20,10 @@ FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df93
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.34.5 --activate
 
+# @gradiated/auth, linked from ../../auth/typescript (/auth/typescript from /app): its
+# committed build (dist/ is checked against src/ in CI), so nothing builds it here.
+COPY auth/typescript/package.json /auth/typescript/
+COPY auth/typescript/dist /auth/typescript/dist
 COPY server/api/package.json server/api/pnpm-lock.yaml server/api/tsconfig.json server/api/tsconfig.build.json ./
 RUN pnpm install --frozen-lockfile
 
@@ -35,6 +39,9 @@ ENV PORT=8787
 
 COPY --from=builder --chown=node:node /app/package.json ./
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+# The linked @gradiated/auth: its built files, at the path the link points to.
+COPY --from=builder --chown=node:node /auth/typescript/package.json /auth/typescript/
+COPY --from=builder --chown=node:node /auth/typescript/dist /auth/typescript/dist
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/migrations ./migrations
 # The web UI, served at / (UI_ENABLED=false turns it off).

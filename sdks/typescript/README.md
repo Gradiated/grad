@@ -3,11 +3,11 @@
 TypeScript SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream lifecycle events, evaluate models, download or upload verified artifacts, and drive interactive GPU trainers.
 
 - **ESM with full TypeScript types**, Node 20+ (and erasable-syntax-only for Node 22+/24+ native type stripping).
-- **Browser-safe** except file helpers (`importFile`, `download`, `Context.fromFile`) and config-file persistence, which load `node:fs` lazily.
+- **Browser-safe** except file helpers (`importFile`, `download`, `Context.fromFile`) and reading the config file, which load `node:fs` lazily.
 
 ```bash
 npm install @gradiated/grad
-grad login                        # OAuth 2.1 sign-in (PKCE / device code); SDK auto-refreshes tokens
+export GRADIATED_API_KEY=grad_...  # or `grad login --api-key KEY` to save it in a profile
 # or for a local dev stack:
 grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY (or GRAD_API_KEY)
@@ -18,7 +18,7 @@ export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KE
 ```ts
 import { Grad, recipes } from "@gradiated/grad";
 
-const grad = new Grad(); // resolves GRADIATED_PROFILE, env vars, or `grad login`
+const grad = new Grad(); // `apiKey`, GRADIATED_API_KEY, or a profile's `api_key`
 const dataset = await grad.datasets.push("sql-quickstart", [
   { messages: [{ role: "user", content: "Count active users." }, { role: "assistant", content: "SELECT count(*) FROM users WHERE active;" }] },
   { messages: [{ role: "user", content: "Revenue by plan." }, { role: "assistant", content: "SELECT plan, sum(amount_usd) FROM invoices GROUP BY plan;" }] },
@@ -144,11 +144,11 @@ const pick = await router.select(messages); // pick.model is typed; fails open; 
 
 `decide` sends the deployed version's trained wording and checks your schema against its contract first (`ContractMismatch`); `grad.check(Triage, "support-triage")` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.
 
-## Configuration, OAuth 2.1, retries, and errors
+## Configuration, retries, and errors
 
-Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` or OAuth `access_token` from `grad login` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
+Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
 
-Profiles created by `grad login` refresh expiring OAuth 2.1 access tokens automatically (within 60 s of expiry or on `401`), deduplicate concurrent refreshes, and atomically persist rotated refresh tokens with `0600` permissions while preserving unrelated config entries.
+The SDK's only credential is an API key: the `apiKey` option, `GRADIATED_API_KEY` (or `GRAD_API_KEY`), or a profile's `api_key`. It never reads, sends or refreshes OAuth tokens; a profile holding only the OAuth session from `grad login` counts as having no key. With no key for a remote server, every request fails with `GradUsageError` (`missing_api_key`) before anything is sent; a loopback server (such as `grad local up`) is called without authentication.
 
 Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. Every `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 

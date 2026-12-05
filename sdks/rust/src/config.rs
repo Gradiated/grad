@@ -37,7 +37,8 @@ pub const ENV_PROFILE: &str = "GRADIATED_PROFILE";
 /// Name of the profile used when none is selected.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// One saved profile.
+/// One saved profile. The SDK reads only `base_url` and `api_key`; the OAuth
+/// fields are the `grad` CLI's login, which only the CLI sends.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,9 +496,24 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 /// The error every SDK and the CLI give when no API key is configured for a remote server.
+/// An SDK's credential is an API key: a `grad login` access (`grada_`) or
+/// refresh (`gradr_`) token passed as one is refused before any request.
+pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
+    match api_key {
+        Some(key) if key.starts_with("grada_") || key.starts_with("gradr_") => {
+            Err(Error::Config(format!(
+                "the API key is a `grad login` token ({}…), not an API key: create a key (`grad keys create`, or in the console) and pass it with .api_key(…) or {}",
+                &key[..6],
+                ENV_API_KEY
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
-        "No API key for {}: run `grad login`, set {}, or export {}=local to use a `grad local up` stack.",
+        "No API key for {}: pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
         base_url, ENV_API_KEY, ENV_PROFILE
     )
 }
@@ -582,12 +598,9 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
     }
     let profile_url = profile.as_ref().and_then(|p| non_empty(p.base_url.clone()));
     let profile_api_key = profile.as_ref().and_then(|p| non_empty(p.api_key.clone()));
-    let profile_access_token = profile
-        .as_ref()
-        .and_then(|p| non_empty(p.access_token.clone()));
-    let profile_token = profile_api_key
-        .clone()
-        .or_else(|| profile_access_token.clone());
+    // API keys only: a profile's OAuth tokens are the `grad` CLI's, which
+    // sends them itself; the SDK never does.
+    let profile_token = profile_api_key.clone();
     let psrc = Source::Profile(profile_name.clone());
 
     // Base URL: argument > explicit profile > env > default profile > default.
@@ -604,8 +617,8 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
     };
     let base_url = normalize_base_url(&base_url);
 
-    // Bearer credential: argument > explicit profile api_key > env (GRADIATED_API_KEY / GRAD_API_KEY)
-    // > profile api_key or OAuth access_token (bound to profile base_url).
+    // API key: argument > explicit profile api_key > env (GRADIATED_API_KEY / GRAD_API_KEY)
+    // > profile api_key (bound to profile base_url).
     let mut note = None;
     let profile_key_usable = |key: &Option<String>| -> Option<String> {
         let key = key.clone()?;
@@ -694,7 +707,7 @@ mod tests {
         assert!(!is_loopback("https://api.gradiated.com"));
         assert_eq!(
             missing_key_message("https://x"),
-            "No API key for https://x: run `grad login`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+            "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
         );
     }
 }

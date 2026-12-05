@@ -1,0 +1,14 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the public API in AUTH_MODE=cloud: grada_ tokens, and grad_ keys on every route > pins grad_ key behaviour on every route: an admin key always authenticates, a member key is refused only by scope 1`] = `
+[
+  "DELETE /v1/integrations/pinned-x",
+  "DELETE /v1/sources/pinned-x",
+  "GET /v1/integrations",
+  "GET /v1/integrations/pinned-x",
+  "PATCH /v1/integrations/pinned-x",
+  "PATCH /v1/sources/pinned-x",
+  "POST /v1/integrations/pinned-x/test",
+  "POST /v1/sources/pinned-x/sync",
+]
+`;

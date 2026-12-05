@@ -1042,3 +1042,306 @@ fn cross_process_concurrent_refresh_uses_flock_and_avoids_reuse_detection() {
         "expected sibling lockfile config.json.lock"
     );
 }
+
+/// What the product (gradiated #208) allows the CLI: the first-party client `grad-cli`, the
+/// device and refresh grants only, the training resource (the base URL) with `training
+/// offline_access`, and rotating `gradr_` refresh tokens whose reuse is refused. grad-server's
+/// routes take the `grada_` access token; deploy with a login goes through
+/// `/v1/deployments/*`, with an API key through the Cloud API's routes.
+#[test]
+fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_server() {
+    const WS: &str = "0198ae5a-2529-7c1a-801b-dc9d5f876a94";
+    let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = base_url_slot.clone();
+    // The live access token and refresh token, the refresh tokens spent, and a counter.
+    type Issued = (String, String, Vec<String>, usize);
+    let state: Arc<Mutex<Issued>> =
+        Arc::new(Mutex::new((String::new(), String::new(), Vec::new(), 0)));
+    let state_srv = state.clone();
+    let refused: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let refused_srv = refused.clone();
+
+    let srv = MockServer::start(move |r: &Recorded| {
+        let base = base_srv.lock().unwrap().clone();
+        let oauth_error = |code: &str| {
+            refused_srv.lock().unwrap().push(code.to_string());
+            Reply::json(400, json!({ "error": code }))
+        };
+        let issue = |st: &mut Issued| {
+            st.3 += 1;
+            st.0 = format!("grada_eyJhbGciOiJFUzI1NiJ9.access{}.sig", st.3);
+            st.1 = format!("gradr_refresh_token_{}_{}", st.3, "x".repeat(24));
+            json!({ "access_token": st.0, "token_type": "Bearer", "expires_in": 600,
+                    "refresh_token": st.1, "scope": "offline_access training" })
+        };
+        let bearer_ok = |r: &Recorded| {
+            let st = state_srv.lock().unwrap();
+            r.header("authorization") == Some(format!("Bearer {}", st.0).as_str())
+        };
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/.well-known/oauth-authorization-server") => Reply::json(
+                200,
+                json!({
+                    "issuer": format!("{}/api/auth", base),
+                    "authorization_endpoint": format!("{}/api/auth/oauth2/authorize", base),
+                    "token_endpoint": format!("{}/api/auth/oauth2/token", base),
+                    "registration_endpoint": format!("{}/api/auth/oauth2/register", base),
+                    "device_authorization_endpoint": format!("{}/api/auth/oauth2/device/code", base),
+                    "scopes_supported": ["training", "offline_access", "mcp"],
+                    "grant_types_supported": ["authorization_code", "refresh_token",
+                                              "urn:ietf:params:oauth:grant-type:device_code"]
+                }),
+            ),
+            // A dynamically registered client would get tokens grad-server refuses.
+            ("POST", "/api/auth/oauth2/register") => oauth_error("registration_not_for_grad"),
+            ("POST", "/api/auth/oauth2/device/code") => {
+                let form = form_map(r);
+                if form.get("client_id").map(String::as_str) != Some("grad-cli") {
+                    return oauth_error("invalid_client");
+                }
+                if form.get("resource").map(String::as_str) != Some(base.as_str()) {
+                    return oauth_error("invalid_target");
+                }
+                if form.get("scope").map(String::as_str) != Some("training offline_access") {
+                    return oauth_error("invalid_scope");
+                }
+                Reply::json(
+                    200,
+                    json!({
+                    "device_code": "dc_1", "user_code": "WXYZ-1234",
+                    "verification_uri": format!("{}/device", base),
+                    "verification_uri_complete": format!("{}/device?user_code=WXYZ-1234", base),
+                    "expires_in": 60, "interval": 0 }),
+                )
+            }
+            ("POST", "/api/auth/oauth2/token") => {
+                let form = form_map(r);
+                if form.get("client_id").map(String::as_str) != Some("grad-cli") {
+                    return oauth_error("invalid_client");
+                }
+                if form.get("resource").map(String::as_str) != Some(base.as_str()) {
+                    return oauth_error("invalid_target");
+                }
+                let mut st = state_srv.lock().unwrap();
+                match form.get("grant_type").map(String::as_str) {
+                    Some("urn:ietf:params:oauth:grant-type:device_code") => {
+                        Reply::json(200, issue(&mut st))
+                    }
+                    Some("refresh_token") => {
+                        let presented = form.get("refresh_token").cloned().unwrap_or_default();
+                        if presented != st.1 || st.2.contains(&presented) {
+                            drop(st);
+                            return oauth_error("invalid_grant");
+                        }
+                        st.2.push(presented);
+                        Reply::json(200, issue(&mut st))
+                    }
+                    _ => {
+                        drop(st);
+                        oauth_error("unauthorized_client")
+                    }
+                }
+            }
+            ("GET", "/v1/whoami") | ("GET", "/v1/base-models") => {
+                let api_key = r
+                    .header("authorization")
+                    .is_some_and(|h| h.starts_with("Bearer grad_"));
+                if !bearer_ok(r) && !api_key {
+                    return Reply::problem(401, "invalid_token", "bad token");
+                }
+                if r.path() == "/v1/base-models" {
+                    return Reply::json(200, json!({ "data": [] }));
+                }
+                Reply::json(
+                    200,
+                    json!({ "workspace_id": WS, "workspace_name": "Acme",
+                    "auth_kind": "session", "deployment_mode": "cloud",
+                    "capabilities": { "inference_evals": true } }),
+                )
+            }
+            ("GET", "/v1/artifacts/ticket-triage%40latest") => Reply::json(
+                200,
+                json!({
+                "id": "ticket-triage@2026-12-03-1", "name": "ticket-triage", "version": "2026-12-03-1",
+                "format": "decision_bundle", "base_model": "gradiated/linden-1", "recipe_kind": "decision",
+                "sha256": "ab".repeat(32), "size_bytes": 2048, "run_id": "run_1",
+                "manifest": { "format_version": 3, "questions": { "category": { "type": "choice",
+                    "options": ["billing", "other"], "instructions": "Route it.", "criteria": null } } },
+                "created_at": "2026-12-03T10:00:42.000Z" }),
+            ),
+            // grad-server's deploy routes (a login): the workspace is the token's.
+            ("GET", "/v1/deployments/identity") => {
+                if !bearer_ok(r) {
+                    return Reply::problem(401, "invalid_token", "bad token");
+                }
+                Reply::json(
+                    200,
+                    json!({ "user_id": "0198ae5a-0000-7000-8000-000000000001",
+                    "role": "admin", "workspace_id": WS, "workspace_name": null,
+                    "organization_id": WS, "organization_name": null, "organization_slug": "acme" }),
+                )
+            }
+            ("POST", "/v1/deployments/models/ticket-triage/versions") => Reply::json(
+                201,
+                json!({
+                "id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774", "name": "2026-12-03-1",
+                "task": "ticket-triage", "base_model_id": "gradiated/linden-1", "status": "available",
+                "is_production": false, "created_at": "2026-12-03T10:01:00.000Z",
+                "adapter": { "format": "decision_bundle" }, "qualification": { "outcome": "passed" } }),
+            ),
+            ("PUT", "/v1/deployments/models/ticket-triage/production") => Reply::json(
+                200,
+                json!({
+                "id": WS, "name": "ticket-triage", "base_model_id": "gradiated/linden-1",
+                "production_version_id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774" }),
+            ),
+            // The Cloud API's routes, for an API key.
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({
+                "workspace_id": WS, "workspace_name": "Acme", "organization_name": "Acme Inc",
+                "organization_slug": "acme" }),
+            ),
+            ("POST", p)
+                if p == format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS) =>
+            {
+                Reply::json(
+                    200,
+                    json!({ "id": "v1", "name": "2026-12-03-1", "task": "ticket-triage",
+                    "base_model_id": "gradiated/linden-1", "status": "available", "is_production": false,
+                    "created_at": "2026-12-03T10:01:00.000Z", "adapter": {},
+                    "qualification": { "outcome": "passed" } }),
+                )
+            }
+            _ => Reply::problem(404, "not_found", "no route"),
+        }
+    });
+    *base_url_slot.lock().unwrap() = srv.url.clone();
+
+    // 1. `grad login`: the device flow with grad-cli even on a desktop, never registration.
+    let sb = Sandbox::new("cloud-login");
+    let out = sb
+        .grad()
+        .env("DISPLAY", ":0") // a desktop: the device flow still wins (no PKCE client on Cloud)
+        .env("BROWSER", "true") // "opens" the verification page without a browser
+        .args(["login", "--base-url", &srv.url, "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("WXYZ-1234"), "{stderr}");
+    assert_eq!(srv.count("POST", "/api/auth/oauth2/register"), 0);
+    assert!(
+        refused.lock().unwrap().is_empty(),
+        "{:?}",
+        refused.lock().unwrap()
+    );
+    let cfg = sb.read_config();
+    let profile = &cfg["profiles"]["default"];
+    assert!(profile["access_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("grada_"));
+    assert!(profile["refresh_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("gradr_"));
+    assert_eq!(profile["oauth_client_id"], "grad-cli");
+    assert_eq!(profile["oauth_resource"], srv.url.as_str());
+
+    // 2. `grad deploy` with the login: grad-server's /v1/deployments/*, never the Cloud API's.
+    let out = sb
+        .grad()
+        .env("GRAD_DEPLOY_POLL_MS", "1")
+        .args(["deploy", "ticket-triage@latest", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["data"]["model"], "acme/ticket-triage");
+    assert_eq!(v["data"]["status"], "production");
+    assert_eq!(srv.count("GET", "/v1/deployments/identity"), 1);
+    assert_eq!(
+        srv.count("POST", "/v1/deployments/models/ticket-triage/versions"),
+        1
+    );
+    assert_eq!(
+        srv.count("PUT", "/v1/deployments/models/ticket-triage/production"),
+        1
+    );
+    assert!(srv
+        .requests()
+        .iter()
+        .all(|q| !q.path().starts_with("/api/v1/")));
+    let publish = srv
+        .last("POST", "/v1/deployments/models/ticket-triage/versions")
+        .unwrap();
+    assert!(publish
+        .header("authorization")
+        .unwrap()
+        .starts_with("Bearer grada_"));
+
+    // 3. An expired access token: refreshed with rotation, under the CLI's lock, for the
+    //    training resource; the rotated refresh token is saved and the old one never reused.
+    let mut cfg = sb.read_config();
+    let first_refresh = cfg["profiles"]["default"]["refresh_token"].clone();
+    cfg["profiles"]["default"]["expires_at"] = json!("2020-01-01T00:00:00Z");
+    sb.write_config(&cfg);
+    for _ in 0..2 {
+        let out = sb
+            .grad()
+            .args(["models", "list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let cfg = sb.read_config();
+    assert_ne!(cfg["profiles"]["default"]["refresh_token"], first_refresh);
+    assert!(
+        refused.lock().unwrap().is_empty(),
+        "{:?}",
+        refused.lock().unwrap()
+    );
+    assert_eq!(
+        state.lock().unwrap().2.len(),
+        1,
+        "one refresh, then the new token is reused"
+    );
+
+    // 4. An API key deploys through the Cloud API's routes, as the SDKs do.
+    let before = srv.count("GET", "/v1/deployments/identity");
+    let out = sb
+        .grad()
+        .env(
+            "GRADIATED_API_KEY",
+            "grad_Zx9vQ2mL8kP4nR7tW1yB6cF3hJ5dG0sA_-eUoIiYqXw",
+        )
+        .env("GRAD_DEPLOY_POLL_MS", "1")
+        .args(["deploy", "ticket-triage@latest", "--no-promote", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(srv.count("GET", "/v1/deployments/identity"), before);
+    assert_eq!(srv.count("GET", "/api/v1/credentials/current"), 1);
+    let direct = srv
+        .last(
+            "POST",
+            &format!("/api/v1/workspaces/{}/tasks/ticket-triage/versions", WS),
+        )
+        .unwrap();
+    assert!(direct
+        .header("authorization")
+        .unwrap()
+        .starts_with("Bearer grad_"));
+}

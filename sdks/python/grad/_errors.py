@@ -55,7 +55,7 @@ __all__ = [
     "WaitTimeoutError",
 ]
 
-_LOGIN_HINT = "Set GRADIATED_API_KEY, pass Grad(api_key=...), or run `grad login`."
+_API_KEY_HINT = "Check the API key: set GRADIATED_API_KEY or pass Grad(api_key=...)."
 
 CLOUD_TRAINING_UNAVAILABLE = (
     "Gradiated Cloud training isn't available yet; run `grad local up` "
@@ -565,7 +565,7 @@ def error_from_response(
             cls = GradAPIError
     if hint is None:
         if status == 401:
-            hint = _LOGIN_HINT
+            hint = _API_KEY_HINT
         elif code == "unsupported_modality":
             candidate = _unsupported_modality_hint(problem)
             if candidate not in detail:

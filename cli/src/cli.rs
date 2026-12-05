@@ -112,12 +112,12 @@ impl std::fmt::Debug for Global {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Sign in with OAuth 2.1 (browser or device code) or save an API key
+    /// Sign in (device code, opening your browser) or save an API key
     #[command(after_help = "\
 Examples:
-  grad login                                   # OAuth on Cloud, or prompts for an API key on self-hosted servers
-  grad login --device                          # RFC 8628 device code flow (SSH, remote GPUs, containers)
-  grad login --no-browser                      # device code if supported, else prints the authorize URL
+  grad login                                   # Cloud: a device code, confirmed in your browser; self-hosted: prompts for an API key
+  grad login --device                          # the device code flow only (SSH, remote GPUs, containers)
+  grad login --no-browser                      # print the device code's link instead of opening it
   grad login --api-key \"$KEY\"
   echo \"$KEY\" | grad login --api-key-stdin
   grad login --base-url http://127.0.0.1:18787 --profile local
@@ -511,7 +511,7 @@ pub struct LoginArgs {
     #[arg(long, value_name = "SCOPE")]
     pub scope: Option<String>,
 
-    /// Explicit OAuth client_id (defaults to dynamic registration for browser PKCE or "grad-cli" for device flow)
+    /// Explicit OAuth client_id (default "grad-cli", Gradiated Cloud's CLI client, with the device flow; an explicit client uses browser PKCE where the server offers it)
     #[arg(long, env = "GRAD_OAUTH_CLIENT_ID", value_name = "CLIENT_ID")]
     pub client_id: Option<String>,
 }

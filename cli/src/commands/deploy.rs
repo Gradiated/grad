@@ -233,7 +233,17 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         .hint("Deploy the run's final artifact (`grad deploy RUN`), or retrain with held-out data (split.eval_fraction > 0)."));
     }
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
-    let cred = c.deployments().credential().await?;
+    // A `grad login` session deploys through grad-server (its token is for grad only);
+    // an API key calls the Cloud API's routes directly.
+    let via_login = ctx.global.api_key.is_none() && ctx.login_token()?.is_some();
+    let deployments = || {
+        if via_login {
+            c.deployments_via_grad_server()
+        } else {
+            c.deployments()
+        }
+    };
+    let cred = deployments().credential().await?;
     let deadline = Instant::now() + Duration::from_secs(a.timeout);
     let wait = !a.no_wait;
     out.note(format!(
@@ -243,8 +253,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
 
     // Publish, again while serving couldn't test it yet: each publish tests the version.
     let (mut version, created) = loop {
-        let p = c
-            .deployments()
+        let p = deployments()
             .publish(
                 &cred.workspace_id,
                 &model,
@@ -276,8 +285,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     };
     if !a.no_promote {
         loop {
-            match c
-                .deployments()
+            match deployments()
                 .promote(&cred.workspace_id, &model, &version.id)
                 .await
             {

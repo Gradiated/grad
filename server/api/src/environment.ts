@@ -107,9 +107,47 @@ export const EnvironmentSchema = z.object({
   ...EndpointShape,
   /** AUTH_MODE=cloud: read-only connection to the product database's auth_principals_v1 view. */
   GRAD_CLOUD_AUTH_DATABASE_URL: optionalString,
-  /** AUTH_MODE=cloud: the control plane's JWKS (console and service JWTs). */
+  /** AUTH_MODE=cloud: the product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. */
   GRAD_CLOUD_JWKS_URL: optionalString,
+  /** AUTH_MODE=cloud: the tokens' `iss` (the product API's URL, e.g. https://api.gradiated.com). */
   GRAD_CLOUD_JWT_ISSUER: optionalString,
+  /** AUTH_MODE=cloud: the `aud` of access tokens for grad, its resource URI (default: GRAD_CLOUD_JWT_ISSUER). */
+  GRAD_CLOUD_TRAINING_AUDIENCE: optionalString,
+  /**
+   * AUTH_MODE=cloud: the internal listener also accepts today's bare service
+   * JWTs (`aud` training) beside `grada_` service tokens. Turned off once the
+   * product sends only client-credentials tokens (docs/AUTH_TOKENS.md step 4).
+   */
+  GRAD_CLOUD_LEGACY_SERVICE_JWTS: booleanFlag("true"),
+  /**
+   * AUTH_MODE=cloud: the public API also accepts today's bare training JWTs
+   * (console and `grad login` tokens) during the cut-over to access tokens.
+   * Step 1b (docs/AUTH_TOKENS.md §7) sets it false, 10 minutes after the
+   * product stops issuing them.
+   */
+  GRAD_CLOUD_LEGACY_USER_JWTS: booleanFlag("true"),
+  /**
+   * AUTH_MODE=cloud: the OAuth clients (`client_id`) whose user access
+   * tokens grad accepts, comma separated (default: grad-cli and the
+   * console). Another client's token, a third-party app's, is refused.
+   */
+  GRAD_CLOUD_USER_CLIENTS: optionalString,
+  /** Cloud: the product API's OAuth token endpoint (client credentials, token exchange). */
+  GRAD_CLOUD_TOKEN_URL: optionalString,
+  /** Cloud: grad-server's OAuth client at the token endpoint. */
+  GRAD_CLOUD_CLIENT_ID: z.string().trim().min(1).default("service:grad"),
+  /** Cloud: the projected service-account token grad-server authenticates with (re-read per request). */
+  GRAD_CLOUD_CLIENT_ASSERTION_FILE: optionalString,
+  /** Cloud: the product's internal routes' resource URI (default: GRAD_CLOUD_JWT_ISSUER + /internal). */
+  GRAD_CLOUD_INTERNAL_AUDIENCE: optionalString,
+  /**
+   * Cloud: the channels to the product that send a service access token
+   * instead of CLOUD_SERVICE_TOKEN (docs/AUTH_TOKENS.md step 4), comma
+   * separated: prices, billing_check, billing_usage, integrations. Each
+   * moves on its own; removing it switches it back. (Traces keep the static
+   * token until the product grants traces:pull.)
+   */
+  GRAD_CLOUD_SERVICE_TOKEN_CHANNELS: optionalString,
   /** BILLING_MODE=cloud: billing's base URL (`/check`, `/usage-events`). */
   GRAD_CLOUD_BILLING_URL: optionalString,
   /** BILLING_MODE=cloud: the versioned price list. */
@@ -228,7 +266,18 @@ export const EnvironmentSchema = z.object({
 
 type RawEnvironment = z.infer<typeof EnvironmentSchema>;
 
+/** grad's channels to the product, and the scope each one's service token carries. */
+export const CLOUD_CHANNEL_SCOPES = {
+  prices: "billing:prices",
+  billing_check: "billing:check",
+  billing_usage: "billing:usage",
+  integrations: "integrations:resolve",
+} as const;
+export type CloudChannel = keyof typeof CLOUD_CHANNEL_SCOPES;
+
 export interface ServerEnvironment extends RawEnvironment {
+  /** GRAD_CLOUD_SERVICE_TOKEN_CHANNELS, parsed. */
+  serviceTokenChannels: ReadonlySet<CloudChannel>;
   /** GRAD_CORS_ORIGINS, split. */
   corsOrigins: string[];
   /** GRAD_CONSOLE_URL, trimmed with no trailing slash (null when unset). */
@@ -307,7 +356,21 @@ export const parseServerEnvironment = (
       "CLOUD_SERVICE_TOKEN",
     ]);
   }
+  if (
+    Boolean(env.GRAD_CLOUD_TOKEN_URL) !==
+    Boolean(env.GRAD_CLOUD_CLIENT_ASSERTION_FILE)
+  ) {
+    throw new Error(
+      "Set GRAD_CLOUD_TOKEN_URL and GRAD_CLOUD_CLIENT_ASSERTION_FILE together (grad-server's client at the product's token endpoint).",
+    );
+  }
+  if (env.GRAD_CLOUD_TOKEN_URL && !env.GRAD_CLOUD_JWT_ISSUER) {
+    throw new Error(
+      "GRAD_CLOUD_TOKEN_URL needs GRAD_CLOUD_JWT_ISSUER (the resource URIs derive from it).",
+    );
+  }
   for (const name of [
+    "GRAD_CLOUD_TOKEN_URL",
     "CLOUD_INTERNAL_API_URL",
     "GRAD_CLOUD_JWKS_URL",
     "GRAD_CLOUD_BILLING_URL",
@@ -438,8 +501,26 @@ export const parseServerEnvironment = (
     }
   }
 
+  const serviceTokenChannels = new Set<CloudChannel>();
+  for (const raw of (env.GRAD_CLOUD_SERVICE_TOKEN_CHANNELS ?? "").split(",")) {
+    const channel = raw.trim();
+    if (!channel) continue;
+    if (!(channel in CLOUD_CHANNEL_SCOPES)) {
+      throw new Error(
+        `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS: unknown channel '${channel}' (one of ${Object.keys(CLOUD_CHANNEL_SCOPES).join(", ")}).`,
+      );
+    }
+    serviceTokenChannels.add(channel as CloudChannel);
+  }
+  if (serviceTokenChannels.size > 0 && !env.GRAD_CLOUD_TOKEN_URL) {
+    throw new Error(
+      "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS needs GRAD_CLOUD_TOKEN_URL and GRAD_CLOUD_CLIENT_ASSERTION_FILE (grad-server's client at the product's token endpoint).",
+    );
+  }
+
   return {
     ...env,
+    serviceTokenChannels,
     corsOrigins,
     consoleUrl,
     trainerKeys,

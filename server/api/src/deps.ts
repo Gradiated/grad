@@ -2,7 +2,18 @@ import type { IntegrationsAdapter } from "./integrations/adapter.js";
 import type { AuthAdapter, BillingAdapter, TracesAdapter } from "./adapters.js";
 import type { EphemeralRuntime } from "./cache/index.js";
 import type { EvalModelResolver } from "./cloud/gateway.js";
-import type { JwtVerifier } from "./cloud/jwt.js";
+import type { Verifier } from "@gradiated/auth";
+
+import type { LegacyServiceVerifier } from "./cloud/jwt.js";
+import type { DeployBridge } from "./cloud/deployments.js";
+import type { TokenClient } from "./cloud/token-client.js";
+
+/** grad-server's token client and the resource URIs of docs/AUTH_TOKENS.md §2. */
+export interface CloudTokens {
+  client: TokenClient;
+  /** The product's internal routes. */
+  internal: string;
+}
 import type { CloudPrices } from "./cloud/prices.js";
 import type { ModelCatalog } from "./catalog.js";
 import type { Clock } from "./clock.js";
@@ -182,8 +193,14 @@ export interface AppDependencies {
   secrets?: SecretsCipher | null | undefined;
   /** Cloud only: the gateway names of artifacts under evaluation (eval-only Versions). */
   evalModels?: EvalModelResolver | null | undefined;
-  /** Cloud only: verifies control-plane JWTs (the internal listener's service tokens). */
-  jwt?: JwtVerifier | null | undefined;
+  /** Cloud only: verifies `grada_` access tokens for grad (the training audience). */
+  jwt?: Verifier | null | undefined;
+  /** Cloud only: grad-server's tokens from the product's token endpoint, and the resources it asks for. */
+  cloudTokens?: CloudTokens | null | undefined;
+  /** Cloud only: deploy and model reads for logins, through the product's internal routes. */
+  deployBridge?: DeployBridge | null | undefined;
+  /** Cloud only: today's bare service JWTs on the internal listener, until they are retired. */
+  legacyServiceJwt?: LegacyServiceVerifier | null | undefined;
   /** Cloud only: the versioned price list (polled by the maintenance tick). */
   prices?: CloudPrices | null | undefined;
   /** Cloud only: gateway traces for the `gradiated` source. */

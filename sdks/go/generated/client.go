@@ -619,6 +619,54 @@ func (c *Client) GetDatasetExport(ctx context.Context, name string, id string, o
 	return &out, nil
 }
 
+// GetDeployedModel calls GET /v1/deployments/models/{model}.
+//
+// Get a served model.
+func (c *Client) GetDeployedModel(ctx context.Context, model string, opts ...RequestOption) (*DeployedModel, error) {
+	p0, err := EscapePathParam("model", model)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/deployments/models/" + p0}
+	var out DeployedModel
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetDeployedModelVersion calls GET /v1/deployments/models/{model}/versions/{version}.
+//
+// Get a version of a served model.
+func (c *Client) GetDeployedModelVersion(ctx context.Context, model string, version string, opts ...RequestOption) (*DeployedModelVersion, error) {
+	p0, err := EscapePathParam("model", model)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("version", version)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/deployments/models/" + p0 + "/versions/" + p1}
+	var out DeployedModelVersion
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetDeploymentIdentity calls GET /v1/deployments/identity.
+//
+// Identify the signed-in user's Cloud workspace and organization.
+func (c *Client) GetDeploymentIdentity(ctx context.Context, opts ...RequestOption) (*DeploymentIdentity, error) {
+	spec := RequestSpec{Method: "GET", Path: "/v1/deployments/identity"}
+	var out DeploymentIdentity
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // GetEnvironment calls GET /v1/environments/{id}.
 //
 // Get an environment by id (`env_...`) or `name@version` / `name@latest`.
@@ -1574,6 +1622,44 @@ func (c *Client) PromoteCheckpoint(ctx context.Context, id string, body *Promote
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/checkpoints/" + p0 + "/promote", Body: body, Idempotent: true}
 	var out Artifact
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PromoteDeployedModelVersion calls PUT /v1/deployments/models/{model}/production.
+//
+// Promote a version of a served model to production.
+func (c *Client) PromoteDeployedModelVersion(ctx context.Context, model string, body *PromoteModelVersion, opts ...RequestOption) (*DeployedModel, error) {
+	p0, err := EscapePathParam("model", model)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "PromoteDeployedModelVersion: body is required"}
+	}
+	spec := RequestSpec{Method: "PUT", Path: "/v1/deployments/models/" + p0 + "/production", Body: body}
+	var out DeployedModel
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PublishDeployedModelVersion calls POST /v1/deployments/models/{model}/versions.
+//
+// Publish an artifact as a version of a served model.
+func (c *Client) PublishDeployedModelVersion(ctx context.Context, model string, body *PublishModelVersion, opts ...RequestOption) (*DeployedModelVersion, error) {
+	p0, err := EscapePathParam("model", model)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "PublishDeployedModelVersion: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/deployments/models/" + p0 + "/versions", Body: body, Idempotent: true}
+	var out DeployedModelVersion
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

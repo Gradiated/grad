@@ -46,7 +46,7 @@ pip install grad-sdk              # Python SDK
 npm install @gradiated/grad       # TypeScript SDK
 ```
 
-Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.22`. Enable shell completions with `grad completion bash|zsh|fish`.
+Or download a binary from [GitHub Releases](https://github.com/Gradiated/grad/releases), or install via Cargo with `cargo install --locked grad-cli@0.2.0-alpha.23`. Enable shell completions with `grad completion bash|zsh|fish`.
 
 ### 2. Connect to a server
 
@@ -72,7 +72,7 @@ Train a router on [`examples/support_traces.jsonl`](examples/support_traces.json
 from grad import Grad
 from grad.recipes import RouterRecipe
 
-client = Grad()  # uses GRADIATED_PROFILE, GRADIATED_API_KEY/GRADIATED_BASE_URL, or `grad login`
+client = Grad()  # uses GRADIATED_PROFILE, or GRADIATED_API_KEY/GRADIATED_BASE_URL
 
 # 1. Push traces (OpenAI chat JSONL, OTel, Langfuse, PostHog, Braintrust, or LangSmith)
 dataset = client.datasets.push("support-prod", "./examples/support_traces.jsonl")
@@ -330,7 +330,7 @@ Public container images live on Docker Hub (`gradiated/grad-server` and `gradiat
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
 | CLI | `brew install gradiated/tap/grad` or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [`docs/CLI_TUI.md`](docs/CLI_TUI.md) |
 
-All four SDKs and the CLI share one OpenAPI 3.1 contract ([`spec/openapi.yaml`](spec/openapi.yaml)), identical credential resolution (explicit args → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile from `grad login`), idempotent retries, and SHA-256 download verification. Every CLI command supports `--json` for scripts and coding agents.
+All four SDKs and the CLI share one OpenAPI 3.1 contract ([`spec/openapi.yaml`](spec/openapi.yaml)), identical credential resolution (explicit args → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile). The SDKs take API keys only; a `grad login` session is the CLI's own, idempotent retries, and SHA-256 download verification. Every CLI command supports `--json` for scripts and coding agents.
 
 On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a full-screen run monitor (`q` detaches without stopping the run). Inspect interactive trainers with `grad runs list --kind interactive`, `grad runs get trn_...` and `grad runs stop trn_...`.
 

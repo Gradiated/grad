@@ -135,12 +135,18 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
 }
 
 async fn verify_bearer(base_url: &str, token: &str, label: &str) -> CliResult<()> {
-    let client = Client::builder()
+    let builder = Client::builder()
         .ignore_env(true)
         .ignore_config_file(true)
-        .base_url(base_url)
-        .api_key(token)
-        .build()?;
+        .base_url(base_url);
+    // A login's access token goes as the CLI's own bearer; anything else is an API key,
+    // and a `grad login` token passed with --api-key is refused.
+    let builder = if label == "OAuth token" {
+        builder.cli_login_token(token)
+    } else {
+        builder.api_key(token)
+    };
+    let client = builder.build()?;
     match client.models().list().await {
         Ok(_) => Ok(()),
         Err(e @ (SdkError::Authentication(_) | SdkError::PermissionDenied(_))) => {
@@ -253,8 +259,15 @@ async fn login_oauth(
             )
             .await?
         }
-        OAuthFlow::DeviceCode => {
-            oauth::run_device_flow(&metadata, &base_url, &scope, args.client_id.as_deref()).await?
+        OAuthFlow::DeviceCode { open_browser } => {
+            oauth::run_device_flow(
+                &metadata,
+                &base_url,
+                &scope,
+                args.client_id.as_deref(),
+                open_browser,
+            )
+            .await?
         }
     };
 
@@ -463,7 +476,9 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
                     .and_then(|p| ConfigFile::load(p).ok())
                     .and_then(|f| f.profiles.get(pname).cloned())
                     .filter(|p| p.api_key.is_none() && p.has_oauth()),
-                Source::Unset => r
+                // Unset: no token yet (it will refresh); Argument: the
+                // login's token, which the CLI passes itself.
+                Source::Unset | Source::Argument => r
                     .config_path
                     .as_deref()
                     .and_then(|p| ConfigFile::load(p).ok())
@@ -472,7 +487,8 @@ pub fn config(ctx: &Ctx, action: ConfigCmd) -> CliResult {
                         let owner = config::normalize_base_url(
                             p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL),
                         );
-                        p.api_key.is_none() && p.has_oauth() && owner == r.base_url
+                        let ours = r.api_key.is_none() || r.api_key == p.access_token;
+                        p.api_key.is_none() && p.has_oauth() && owner == r.base_url && ours
                     }),
                 _ => None,
             };
