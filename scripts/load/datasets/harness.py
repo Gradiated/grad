@@ -77,7 +77,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tracegen  # noqa: E402
 
-REPO = Path(os.environ.get("GRAD_REPO") or HERE.parents[2])  # the grad checkout under test
+REPO = Path(os.environ.get("GRAD_REPO") or HERE.parents[2])
+# Set by SIGTERM: threads polling a job (imports run in a pool) give up, so the run can stop.
+STOP = threading.Event()  # the grad checkout under test
 PAGE = os.sysconf("SC_PAGE_SIZE")
 MB = 1024 * 1024
 
@@ -512,6 +514,8 @@ class Run:
         job = self.api.post(f"/v1/datasets/{name}/imports", {"source": {"kind": "upload", "upload_id": upload_id, "format": "jsonl"},
                                                              "connector": "grad_trajectories"})
         while job["status"] not in ("completed", "failed"):
+            if STOP.is_set():
+                raise RuntimeError("stopped (SIGTERM)")
             time.sleep(0.5)
             job = self.api.get(f"/v1/imports/{job['id']}")
         if job["status"] == "failed":
@@ -768,6 +772,9 @@ class Run:
             # A deterministic sample as a saved view (filter.sample; a 422 where unsupported).
             ("sample_100k", "sample", {"sample": {"size": min(100_000, max(1, a.rows // 10)), "seed": 1}}),
         ]
+        if a.filters:
+            keep = {f.strip() for f in a.filters.split(",") if f.strip()}
+            cases = [c for c in cases if c[0] in keep]
         out = []
         for label, kind, body in cases:
             name = f"{self.big}-{label.replace('_', '-')}"[:60]
@@ -1055,6 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--major-ratio", type=float, default=0.015, help="GRAD_DATASET_MAJOR_FOLD_RATIO for a stack started here")
     ap.add_argument("--fold-interval", type=float, default=None, help="GRAD_DATASET_FOLD_INTERVAL_SECONDS for a stack started here")
     ap.add_argument("--pages", type=int, default=50)
+    ap.add_argument("--filters", help="only these filter cases, comma-separated (time_1_day, score_correctness_ge_0_97, "
+                    "env_prod, score_helpfulness_ge_0_2, sample_100k); default all")
     ap.add_argument("--export-formats", default="parquet,jsonl", help="formats the export step exports, comma-separated")
     ap.add_argument("--compression-rows", type=int, default=200_000)
     ap.add_argument("--fold-timeout", type=float, default=7200)
@@ -1077,7 +1086,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--worker-image", help="the workers' container image (default python:<the venv's version>-slim)")
     args = ap.parse_args(argv)
     # SIGTERM (a VM runner or timeout stopping the run) still saves results and tears down.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    def _stop(*_: Any) -> None:
+        STOP.set()
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, _stop)
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
     unknown = set(steps) - set(STEPS)
     if unknown:
