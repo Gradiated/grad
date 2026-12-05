@@ -445,3 +445,32 @@ func TestEvalReportIsTyped(t *testing.T) {
 		t.Fatalf("unknown fields are kept: %+v", report.AdditionalProperties)
 	}
 }
+
+func TestRunExamplesSendTheirFilters(t *testing.T) {
+	ctx := context.Background()
+	example := map[string]any{
+		"id": "e0", "record_id": "r0", "session_id": nil, "fold": "report",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}}, "truncated": false,
+		"router": map[string]any{
+			"scores": map[string]any{"a": 1.0}, "probabilities": map[string]any{"a": 0.9},
+			"pick": "a", "oracle": "a", "quality_kept": true, "cheaper": nil,
+		},
+		"decision": nil,
+	}
+	f := newFake(t, map[string]route{
+		"GET /v1/runs/r1/examples": jsonValue(200, map[string]any{
+			"run_id": "r1", "available": true, "total": 1, "data": []any{example}, "next_cursor": nil,
+		}),
+	})
+	c, _ := f.client()
+
+	examples, err := c.Runs.Examples(ctx, "r1", grad.ExamplesOptions{Filter: "disagree", Pick: "a"})
+	if err != nil || len(examples) != 1 || examples[0].ID != "e0" {
+		t.Fatalf("examples %v %v", examples, err)
+	}
+
+	q := f.requests()[0].Query
+	if !strings.Contains(q, "pick=a") || !strings.Contains(q, "filter=disagree") {
+		t.Fatalf("query %q", q)
+	}
+}

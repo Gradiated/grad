@@ -338,4 +338,34 @@ describe("artifact downloads", () => {
     const out = await run.download(path.join(dir, "out.tgz"));
     expect(out.sha256).toBe(sha);
   });
+
+  it("pages a run's examples with their filters", async () => {
+    const example = {
+      id: "e0",
+      record_id: "r0",
+      session_id: null,
+      fold: "report",
+      messages: [{ role: "user", content: "hi" }],
+      truncated: false,
+      router: { scores: { a: 1 }, probabilities: { a: 0.9 }, pick: "a", oracle: "a", quality_kept: true, cheaper: null },
+      decision: null,
+    };
+    const server = new FakeServer()
+      .on("GET", RUN, json(completed))
+      .on(
+        "GET",
+        `${RUN}/examples`,
+        json({ run_id: completed.id, available: true, total: 2, data: [example], next_cursor: "c2" }),
+        json({ run_id: completed.id, available: true, total: 2, data: [{ ...example, id: "e1" }], next_cursor: null }),
+      );
+    const run = await makeGrad(server).grad.runs.get(completed.id);
+
+    const examples = await run.examples({ filter: "disagree", pick: "a" });
+
+    expect(examples.map((e) => e.id)).toEqual(["e0", "e1"]);
+    const sent = server.calls.filter((c) => c.url.pathname.endsWith("/examples"));
+    expect(sent[0]!.url.searchParams.get("pick")).toBe("a");
+    expect(sent[0]!.url.searchParams.get("filter")).toBe("disagree");
+    expect(sent[1]!.url.searchParams.get("cursor")).toBe("c2");
+  });
 });

@@ -346,11 +346,19 @@ export class Run {
   /**
    * A finished router or decision run's held-out examples with predictions (at most 500):
    * `filter` (`disagree`, `cheap`, `strong`, `quality_lost`; `wrong`, `low_confidence`),
-   * `question` and `class` (decision runs), `q` (text search). Empty for runs that recorded none.
+   * `question` and `class` (decision runs), `pick` (a router run's examples sent to one model),
+   * `q` (text search). Empty for runs that recorded none.
    */
   async examples(options: ExamplesOptions = {}): Promise<RunExample[]> {
-    const { filter, q, question, class: cls, ...request } = options;
-    const query = { limit: 500, ...(filter ? { filter } : {}), ...(q ? { q } : {}), ...(question ? { question } : {}), ...(cls ? { class: cls } : {}) };
+    const { filter, q, question, class: cls, pick, ...request } = options;
+    const query = {
+      limit: 500,
+      ...(filter ? { filter } : {}),
+      ...(q ? { q } : {}),
+      ...(question ? { question } : {}),
+      ...(cls ? { class: cls } : {}),
+      ...(pick ? { pick } : {}),
+    };
     const fetchPage = (cursor: string | undefined) => this.#core.api.listRunExamples(this.id, cursor ? { ...query, cursor } : query, request);
     return collect(pages(fetchPage, request.signal));
   }
@@ -374,7 +382,7 @@ export class Run {
 }
 
 /** A run that finished `completed`, with its artifact loaded. */
-export type ExamplesOptions = Pick<ListRunExamplesParams, "filter" | "q" | "question" | "class"> & RequestOptions;
+export type ExamplesOptions = Pick<ListRunExamplesParams, "filter" | "q" | "question" | "class" | "pick"> & RequestOptions;
 
 export type CompletedRun = Run & { artifact: Artifact; artifactId: string };
 

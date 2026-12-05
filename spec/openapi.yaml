@@ -14117,6 +14117,15 @@ paths:
             type: string
             minLength: 1
             maxLength: 200
+            description: "Router runs: only examples the router sent to this model. Combines with `filter`."
+          required: false
+          description: "Router runs: only examples the router sent to this model. Combines with `filter`."
+          name: pick
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
             description: "Decision runs: only examples answering this question."
           required: false
           description: "Decision runs: only examples answering this question."

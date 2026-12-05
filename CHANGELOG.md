@@ -17,6 +17,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
   - It no longer registers a client dynamically. Gradiated Cloud's tokens for grad come only from `grad-cli` and the console, and grad-server refuses any other client's.
   - The login's `gradr_` refresh token rotates under the CLI's config lock.
   - `grad deploy` with a login calls grad-server's `/v1/deployments/*`, which exchanges the login for the product. With an API key it calls the Cloud API directly, as before.
+- **`pick` filters a router run's examples to those sent to one model**, for routers over any number of models (`filter=cheap`/`strong` name a model only when there are two). It combines with `filter` and `q`: `GET /v1/runs/{id}/examples?pick=claude-sonnet-5-5&filter=disagree`. In the SDKs: Python `run.examples(pick=...)`, TypeScript `run.examples({ pick })`, Go `ExamplesOptions.Pick`, Rust `ExamplesFilter::pick`.
 
 ## [0.2.0-alpha.22] - 2026-12-04
 

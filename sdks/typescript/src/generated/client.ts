@@ -476,6 +476,8 @@ export interface ListRunExamplesParams {
   q?: string | undefined;
   /** Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts. */
   filter?: "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence" | undefined;
+  /** Router runs: only examples the router sent to this model. Combines with `filter`. */
+  pick?: string | undefined;
   /** Decision runs: only examples answering this question. */
   question?: string | undefined;
   /** With `question`: only examples whose label is this option. */
@@ -1266,7 +1268,7 @@ export class ApiClient {
    * `GET /v1/runs/{id}/examples`
    */
   async listRunExamples(id: string, params?: ListRunExamplesParams, options?: RequestOptions): Promise<RunExamplesPage> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/examples`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q], ["filter", params?.filter], ["question", params?.question], ["class", params?.class]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/examples`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q], ["filter", params?.filter], ["pick", params?.pick], ["question", params?.question], ["class", params?.class]] }, options);
     return convertKeys(CODEC, "RunExamplesPage", data, "decode") as RunExamplesPage;
   }
 

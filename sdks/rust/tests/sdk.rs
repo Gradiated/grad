@@ -1280,6 +1280,7 @@ async fn run_examples_walk_every_page_with_their_filters() {
         assert_eq!(r.path(), "/v1/runs/r1/examples");
         assert!(r.query().contains("filter=disagree"), "{}", r.query());
         assert!(r.query().contains("question=category"), "{}", r.query());
+        assert!(r.query().contains("pick=a"), "{}", r.query());
         assert!(r.query().contains("limit=500"), "{}", r.query());
         let (id, next) = if r.query().contains("cursor=c2") {
             ("e1", Value::Null)
@@ -1302,6 +1303,7 @@ async fn run_examples_walk_every_page_with_their_filters() {
             &ExamplesFilter {
                 filter: Some("disagree".into()),
                 question: Some("category".into()),
+                pick: Some("a".into()),
                 ..Default::default()
             },
         )
