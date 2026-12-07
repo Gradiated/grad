@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.24] - 2026-12-07
+
+- Inspect run examples and deployments, export datasets to CSV, and stream training progress as JSONL. [#93](https://github.com/Gradiated/grad/pull/93)
+- Route native OpenAI, Anthropic, and Gemini inputs. Configure decision thresholds and smoke-test pinned deployments. [#92](https://github.com/Gradiated/grad/pull/92)
+- Preserve router loss curves and calibration after resuming from a checkpoint. [#94](https://github.com/Gradiated/grad/pull/94)
+
 ## [0.2.0-alpha.23] - 2026-12-05
 
 - **`@gradiated/auth`, Gradiated's access tokens for services. It is internal: in this repository, not published, and server-side only.** It parses the request's credential with the standard's precedence. It verifies `grada_` access tokens: ES256 only, `typ: at+jwt`, exact `iss` and `aud`, and lifetime checked as `exp - iat`, against a shared JWKS cache. It also masks credentials in logs, and gets a service's own tokens: client credentials (one scope per request) with Kubernetes service-account client authentication, and token exchange, cached in memory. It passes the shared test vectors in `spec/fixtures/auth/`. grad-server uses it by path; other services use a git dependency pinned to a grad commit, with `dist/` committed (`auth/typescript/README.md`).
