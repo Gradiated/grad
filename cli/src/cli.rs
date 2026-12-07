@@ -260,6 +260,7 @@ Examples:
   grad deploy ticket-triage@latest             # publish as <org>/ticket-triage, wait, promote
   grad deploy ticket-triage@2026-12-03-1 --model triage --version v2
   grad deploy run_01J9X --no-promote           # a run's artifact; test it without production traffic
+  grad deploy ticket-triage@2026-12-03-1 --version v2 --smoke-state state.json
   grad deploy ticket-triage@latest --no-wait --json
 
 REF is an artifact (NAME@VERSION or NAME@latest, which is also its id), a run (id or
@@ -267,7 +268,9 @@ name: its released artifact), or an artifact name (its latest version). The mode
 named after the artifact unless --model; the version after the artifact's version
 unless --version. Deploying the same artifact again returns its version and tests it
 again. It waits (up to --timeout) until serving has loaded and tested the version,
-then makes it the production version, and prints how to call it.
+then makes it the production version, and prints how to call it. --smoke-state
+also runs pinned inference with your JSON state and requires an API key. It
+promotes only when you pass --promote and the smoke check passes.
 
 Gradiated Cloud only: a self-hosted server trains models but doesn't serve them.")]
     Deploy(DeployArgs),
@@ -443,6 +446,19 @@ pub struct DeployArgs {
     /// Publish and test the version without making it the production version
     #[arg(long)]
     pub no_promote: bool,
+
+    /// Make the version production after a successful smoke check
+    #[arg(long, conflicts_with = "no_promote")]
+    pub promote: bool,
+
+    /// Test the published version with a SystemOne state JSON file
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "version",
+        conflicts_with = "no_wait"
+    )]
+    pub smoke_state: Option<PathBuf>,
 
     /// Publish (and promote) once, without waiting for serving to test the version
     #[arg(long)]

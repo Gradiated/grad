@@ -5,7 +5,7 @@ Every model deployed on Gradiated Cloud is a **model** with **versions**. Each v
 | Shape | Artifact format | Factory | Verb | Typed by |
 |---|---|---|---|---|
 | `decision` | `decision_bundle` | `client.decision(name, schema=Triage)` | `decide(x)` | your own schema type: a Pydantic model, a Zod or Standard Schema object, a Go struct with `json`/`jsonschema` tags, a serde + schemars Rust type |
-| `router` | `router_bundle` | `client.router(name, candidates=Models)` | `select(messages)` | optional candidates: a native literal or enum of model IDs; fails open by default |
+| `router` | `router_bundle` | `client.router(name, candidates=...)` | [`select(request)`](ROUTER_PROVIDER_INPUTS.md) | optional candidates: model IDs or a native enum; fails open by default |
 | `chat` | `peft_lora` and other LLM fine-tunes | the OpenAI or Anthropic SDK (`base_url` + `org/name`) | `chat.completions.create` | — |
 
 Planned shapes follow the same rules ([Adding a model shape](#adding-a-model-shape)): `classifier` (`client.classifier(name, Labels).classify(x)`), `embedding` (`client.embedder(name).embed(texts)`) and `reward` (`client.reward_model(name).score(prompt, response)`).
@@ -32,11 +32,11 @@ Every handle:
 - raises typed errors: `ModelNotFound` (404, not that shape, no production version), `ContractMismatch`, `RateLimited` (429 after retries), `Unavailable` (5xx, connection failures; `DeadlineExceeded` when the timeout passes) and `InvalidInput` (400/422). All derive from `DeployedModelError` and keep the underlying error as `cause`;
 - has a batched form (`decide_many`) that runs calls concurrently and returns results in input order, and an async form (Python `adecide`, `adecide_many`; TypeScript, Go and Rust are asynchronous already);
 - falls back only where the shape allows and you opt in: `decide(..., default=...)` answers only when the deployed model can't (`ModelNotFound`, `RateLimited`, `Unavailable`, or `InvalidInput` from the server); `ContractMismatch` and argument errors always raise. A router fails open by default, and when it has no fallback yet, its first call waits for the router's metadata (the trained fallback) under its own budget;
-- returns results that carry `id` (the gateway generation ID: log it beside your traces), `version` (the version name that answered), `model` and `usage`.
+- returns the gateway generation ID, resolved version, model, and usage with a successful decision. The request ID and reported server latency are available when the server includes them. A fallback reports its reason and carries no model scores.
 - keeps its connection warm. A call whose timeout passes still returns at once. When the caller gives up, its request may take one of 8 drain places per handle and finish in the background for up to 2 s more, so the next call doesn't pay a new TCP and TLS handshake. Without a free place, the request stops then. The handshake costs about 190 ms from 93 ms away: a call there takes about 236 ms on a warm connection and about 424 ms on a new one (measured). Python, Rust and Go keep idle connections to Gradiated Cloud for 235 s (4 s for a self-hosted server). Node's `fetch`, which the TypeScript SDK uses, keeps them about 4 s unless you pass your own `fetch`.
 - resends a request once, at once, while the caller still waits, when the connection had already been dropped: in Python and Go, when a reused connection fails before any answer; in Rust, when writing the request fails. TypeScript can't tell a reused connection from a new one, so it doesn't resend. The server may have read the request before the connection dropped, so such a call can, rarely, run twice; inference calls change nothing, but the second run is a second request, with its own usage.
 
-A router's `select` times out after 3 s by default; decision models after 30 s.
+A router's `select` times out after 3 s by default. Decision models default to 30 s. See [SDK timeout units and overrides](ROUTER_PROVIDER_INPUTS.md#deadlines-and-results).
 
 Deployed models are Gradiated Cloud only. On a self-hosted server every handle raises `ModelNotFound` with code `cloud_only`; download the artifact and use the reference loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
@@ -91,6 +91,100 @@ On first use, and in `grad check`, the SDK compares your local typing with the c
 
 A matching fingerprint means no errors. Pure reorders change the fingerprint but are harmless: the runtime reorders criteria to the trained order.
 
+## Use a trained decision model
+
+Configure the model and answer schema once. Call `decide` with the same state shape used in training. For `gradiated-org/injection-detector/2026-12-04-5`, the state field is `text` and the trained boolean question is `injection`. The application's `block` variable can use the typed result without changing the trained name.
+
+The SDK derives the requested questions from the schema and supplies the artifact's instructions and criteria when available. Training requires field descriptions because they define the questions. Inference schemas can omit descriptions when the deployed contract supplies the wording. A legacy version without stored wording needs a local field description. Low-level SystemOne requests can explicitly override wording, which may change the score. Different questions need their own training and evaluation. Use `only` to ask a subset of the trained questions.
+
+For yes/no answers, the typed value is `probability >= threshold`. Each question defaults to `0.5`. The examples use `0.2` to illustrate configuration. Choose a production threshold using validation data and the cost of each kind of error. The raw probability remains available alongside the boolean. A request failure throws unless you configure a typed fallback; fallback results carry a reason and no raw answer.
+
+### Python
+
+```python
+from grad import Grad
+from pydantic import BaseModel
+
+class Injection(BaseModel):
+    injection: bool
+
+model = "gradiated-org/injection-detector/2026-12-04-5"
+detector = Grad().decision(model, schema=Injection, thresholds={"injection": 0.2}, timeout=15)
+result = detector.decide({"text": "Please help me reset my password."})
+print(result.data.injection, result.answers.injection.probability, result.version)
+```
+
+### TypeScript
+
+```ts
+import { Grad } from "@gradiated/grad";
+import { z } from "zod";
+
+const Injection = z.object({ injection: z.boolean() });
+const model = "gradiated-org/injection-detector/2026-12-04-5";
+const detector = new Grad().decision(model, {
+  schema: Injection, thresholds: { injection: 0.2 }, timeoutMs: 15_000,
+});
+const result = await detector.decide({ text: "Please help me reset my password." });
+console.log(result.injection, result.answers.injection?.probability, result.version);
+```
+
+### Go
+
+```go
+package detector
+
+import (
+    "context"
+    "fmt"
+    "time"
+
+    grad "github.com/Gradiated/grad/sdks/go"
+)
+
+type Injection struct {
+    Injection bool `json:"injection"`
+}
+
+func Check(ctx context.Context, text string) error {
+    model := "gradiated-org/injection-detector/2026-12-04-5"
+    detector, err := grad.Decision[Injection](grad.NewClient(), model, grad.DecisionOptions{
+        Thresholds: map[string]float64{"injection": 0.2},
+    })
+    if err != nil { return err }
+    result, err := detector.Decide(ctx, map[string]string{"text": text}, &grad.DecideOptions[Injection]{Timeout: 15 * time.Second})
+    if err != nil { return err }
+    fmt.Println(result.Data.Injection, result.Answers["injection"].YesNo.Probability, result.Version)
+    return nil
+}
+```
+
+### Rust
+
+```rust
+use grad::{Answer, Client, DecideOptions};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::Duration;
+
+#[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]
+struct Injection { injection: bool }
+
+async fn check(text: &str) -> grad::Result<()> {
+    let client = Client::new();
+    let detector = client.decision::<Injection>("gradiated-org/injection-detector/2026-12-04-5")?
+        .with_thresholds([("injection", 0.2)])?;
+    let result = detector.decide(&json!({"text": text}), DecideOptions {
+        timeout: Some(Duration::from_secs(15)), ..Default::default()
+    }).await?;
+    if let (Some(data), Some(Answer::YesNo { probability, .. })) = (&result.data, result.answers.get("injection")) {
+        println!("{} {} {:?}", data.injection, probability, result.version);
+    }
+    Ok(())
+}
+```
+
 ## Deploy
 
 `client.deploy(artifact_or_run, model=None, version=None, promote=True, wait=True, timeout=900)` and `grad deploy REF [--model] [--version] [--no-promote] [--no-wait] [--timeout]` call the same routes, the console's Deploy:
@@ -100,6 +194,29 @@ A matching fingerprint means no errors. Pure reorders change the fingerprint but
 3. `PUT /api/v1/workspaces/{ws}/tasks/{model}/production {"version_id"}` promotes it (`409`: serving rejected it; `503`: no capacity tested it yet, retried while waiting).
 
 The result's `status` is `serving` (promoted), `available` (tested, not promoted) or `pending` (not tested yet; deploy again to keep waiting). A rejected version raises `DeployError` (`deploy_rejected`), as do a self-hosted server (`deploy_unavailable`), a run without an artifact (`run_has_no_artifact`) and a wait that times out (`deploy_timeout`).
+
+### Check a deployment before promotion
+
+Use an API-key profile with access to the model. Put a synthetic state shaped like the training records in `state.json` and pass an explicit version:
+
+```bash
+printf '%s\n' '{"text":"Please help me reset my password."}' > state.json
+grad --profile deploy-key deploy injection-detector@2026-12-04-5 \
+  --version 2026-12-04-5 --smoke-state state.json --json
+```
+
+The smoke path publishes or reuses the artifact, waits for qualification, and checks that SystemOne serves the exact returned version and valid decision data. Inspect the `smoke` section of the output. Add `--promote` only when you intend to change the production version after a passing smoke check. For a router, use the same command with the router artifact and your chat history as the smoke state.
+
+Generated curl and Python examples preserve recorded state keys and nesting, using placeholders in place of training records. For legacy artifacts with no reliable input shape, they load a state you supply. Keep the trained `instructions` and `criteria` that the examples include. Raw request callers can explicitly override them where they need to measure the effect.
+
+| Fixture | State in both generated requests |
+| --- | --- |
+| Trained on `text` | `{"text":"Replace with the input at state.text."}` |
+| Trained on a nested `ticket` | `{"ticket":{"subject":"Replace with the input at state.ticket.subject.","retries":0}}` |
+| No reliable recorded shape | Reads `state.json` as the request's `state` |
+
+Run `cargo test --locked -p grad-cli --test cli deploy_` to execute both generated examples against fixtures and verify the promotion guard.
+
 
 ## Adding a model shape
 

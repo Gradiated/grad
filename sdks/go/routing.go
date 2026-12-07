@@ -75,9 +75,9 @@ type SelectOptions struct {
 }
 
 // RouterSelection is the model to call for one prompt. Probabilities are each offered candidate's
-// calibrated success probability: independent estimates, not a distribution. ID (the gateway's
-// generation ID) and Version can tag your LLM call's metadata to join decisions to traces. On a
-// fallback, Fallback is true and the other fields are empty.
+// calibrated success probability, independently estimated. Cost can influence the selected model.
+// ID (the gateway's generation ID) and Version can join decisions to downstream traces. On a
+// fallback, Fallback is true and FallbackReason describes the error.
 type RouterSelection[M ~string] struct {
 	Model         M
 	Confidence    *float64
@@ -85,9 +85,13 @@ type RouterSelection[M ~string] struct {
 	ID            string
 	Version       string
 	// DecisionID is ID; RouterVersion is org/name/version of the router that answered.
-	DecisionID    string
-	RouterVersion string
-	Fallback      bool
+	DecisionID      string
+	RouterVersion   string
+	Fallback        bool
+	FallbackReason  string
+	RequestID       string
+	Usage           *ModelUsage
+	ServerLatencyMS *float64
 }
 
 // RouterInfo is a deployed router version: its candidates, trained fallback and fingerprint.
@@ -169,16 +173,18 @@ func (c *Client) Router(name string, opts RouterOptions) *RouterHandle[string] {
 	return Router[string](c, name, opts)
 }
 
-// Select returns the model to call for messages (exactly as you will send them to the LLM). On any
+// Select returns the model to call for provider request history. Pass Chat Completions messages,
+// a native provider request, or RouterInput to select the format explicitly. On any
 // router failure, or when the candidates don't match the deployed router's, it returns the
 // fallback with Fallback set and logs a warning; with Strict it returns the error instead.
 // Invalid arguments are always an error.
-func (r *RouterHandle[M]) Select(ctx context.Context, messages []map[string]any, opts *SelectOptions) (*RouterSelection[M], error) {
+func (r *RouterHandle[M]) Select(ctx context.Context, input any, opts *SelectOptions) (*RouterSelection[M], error) {
 	if opts == nil {
 		opts = &SelectOptions{}
 	}
-	if len(messages) == 0 {
-		return nil, &GradError{Code: "invalid_argument", Message: "grad: messages must be a non-empty list of chat messages"}
+	messages, err := normalizeRouterInput(input)
+	if err != nil {
+		return nil, err
 	}
 	for _, list := range [][]string{opts.Candidates, r.Candidates} {
 		if err := checkCandidates(list); err != nil {
@@ -239,7 +245,12 @@ func (r *RouterHandle[M]) Select(ctx context.Context, messages []map[string]any,
 		return nil, &RouterError{Message: fmt.Sprintf("grad: router %s failed (%s) before its trained fallback was known: set RouterOptions.Fallback to fail open", r.Name, reason), Cause: err}
 	}
 	r.logger.Warn("grad: router failed; using fallback", "router", r.Name, "reason", reason, "fallback", fallback)
-	return &RouterSelection[M]{Model: M(fallback), Probabilities: map[string]float64{}, Fallback: true}, nil
+	selection := &RouterSelection[M]{Model: M(fallback), Probabilities: map[string]float64{}, Fallback: true, FallbackReason: reason}
+	var responseError *GradError
+	if errors.As(err, &responseError) {
+		selection.RequestID = responseError.RequestID
+	}
+	return selection, nil
 }
 
 // awaitInfo waits up to RouterInfoLoadTimeout for metadata that isn't loaded yet; errors are
@@ -422,13 +433,15 @@ func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]
 		"questions": map[string]any{routerQuestion: map[string]any{"type": "choice", "criteria": offered}},
 	}
 	var out struct {
-		Model   string                     `json:"model"`
-		Answers map[string]json.RawMessage `json:"answers"`
+		Model     string                     `json:"model"`
+		Answers   map[string]json.RawMessage `json:"answers"`
+		Usage     *ModelUsage                `json:"usage"`
+		LatencyMS *float64                   `json:"latency_ms"`
 	}
-	var decisionID string
+	var response generated.ResponseInfo
 	err := drained(ctx, &r.draining, "POST", "/v1/systemone", func(ctx context.Context) error {
 		return r.do(ctx, generated.RequestSpec{Method: "POST", Path: "/v1/systemone", Body: body}, &out,
-			generated.WithResponseInfo(func(info generated.ResponseInfo) { decisionID = info.Header.Get(routerGenerationIDHeader) }))
+			generated.WithResponseInfo(func(info generated.ResponseInfo) { response = info }))
 	})
 	if err != nil {
 		var notFound *NotFoundError
@@ -464,14 +477,18 @@ func (r *RouterHandle[M]) selectOnce(ctx context.Context, messages []map[string]
 	if parts := strings.Split(out.Model, "/"); len(parts) == 3 {
 		version = parts[2]
 	}
+	decisionID := response.Header.Get(routerGenerationIDHeader)
 	return &RouterSelection[M]{
-		Model:         M(*answer.Choice),
-		Confidence:    answer.Confidence,
-		Probabilities: answer.Probabilities,
-		ID:            decisionID,
-		Version:       version,
-		DecisionID:    decisionID,
-		RouterVersion: out.Model,
+		Model:           M(*answer.Choice),
+		Confidence:      answer.Confidence,
+		Probabilities:   answer.Probabilities,
+		ID:              decisionID,
+		Version:         version,
+		DecisionID:      decisionID,
+		RouterVersion:   out.Model,
+		RequestID:       systemOneRequestID(response.Header),
+		Usage:           out.Usage,
+		ServerLatencyMS: systemOneLatency(out.LatencyMS, response.Header),
 	}, usedInfo, nil
 }
 

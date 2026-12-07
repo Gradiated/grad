@@ -98,6 +98,7 @@ class DecisionTests(TorchCase):
         self.assertEqual(effort["correct"], effort["gold"] == effort["predicted"])
         # Gradiated Cloud's publish reads only manifest.json: the backbone, revisions and questions.
         self.assertEqual(out.manifest["questions"]["urgent"], {"type": "noul", "options": ["true", "false"], "instructions": "Immediate?", "criteria": None})
+        self.assertEqual(out.manifest["state_shape"], {"ticket": "string"})
         self.assertEqual(out.manifest["adapter"], {"kind": "frozen_head"})
         self.assertIsNone(out.manifest["serving_revision"])  # a dev model is never served
         self.assertIs(out.manifest["calibrated"], True)
@@ -262,6 +263,18 @@ class DecisionTests(TorchCase):
 
 
 class HeadTests(TempDirCase):
+    def test_decision_example_shapes_keep_only_common_structure(self) -> None:
+        from grad_trainer.recipes.decision import common_state_shape
+
+        self.assertEqual(common_state_shape([{"text": "first"}, {"text": "second"}]), {"text": "string"})
+        self.assertEqual(
+            common_state_shape([{"ticket": {"subject": "private", "ids": [42, 43]}}]),
+            {"ticket": {"subject": "string", "ids": ["number"]}},
+        )
+        self.assertEqual(common_state_shape([[{"role": "user", "content": "private"}]]), "chat")
+        self.assertIsNone(common_state_shape([{"text": "one"}, {"ticket": "two"}]))
+        self.assertIsNone(common_state_shape([{"not a schema key": "value"}]))
+
     def test_fit_head_never_loses_to_zero_shot_and_learns_hidden_classes(self) -> None:
         import torch
 

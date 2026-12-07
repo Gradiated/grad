@@ -144,6 +144,79 @@ const pick = await router.select(messages); // pick.model is typed; fails open; 
 
 `decide` sends the deployed version's trained wording and checks your schema against its contract first (`ContractMismatch`); `grad.check(Triage, "support-triage")` and `grad check` do the same in CI. Deployed models are served on Gradiated Cloud only.
 
+### Route native provider requests
+
+`select` accepts your existing request object. Gradiated has no dependency on the provider SDKs. Set up a router for your deployed model, then use any of the request shapes below.
+
+```ts
+import { Grad } from "@gradiated/grad";
+
+const router = new Grad().router("support-router");
+```
+
+**OpenAI Chat Completions**
+
+```ts
+import type { ChatCompletionCreateParams } from "openai/resources/chat/completions";
+
+const chat: ChatCompletionCreateParams = {
+  model: "gpt-5.5",
+  messages: [
+    { role: "system", content: "Keep answers brief." },
+    { role: "user", content: "Where is my order?" },
+  ],
+};
+const chatDecision = await router.select(chat);
+// Existing calls can still pass chat.messages directly.
+```
+
+**OpenAI Responses**
+
+```ts
+import type { ResponseCreateParams } from "openai/resources/responses/responses";
+
+const responses: ResponseCreateParams = {
+  model: "gpt-5.5",
+  instructions: "Keep answers brief.",
+  input: [{ role: "user", content: [{ type: "input_text", text: "Where is my order?" }] }],
+};
+const responsesDecision = await router.select(responses);
+// input also accepts the string "Where is my order?".
+```
+
+**Anthropic Messages**
+
+```ts
+import type { MessageCreateParams } from "@anthropic-ai/sdk/resources/messages";
+
+const anthropic: MessageCreateParams = {
+  model: "claude-sonnet-5-5",
+  max_tokens: 300,
+  system: "Keep answers brief.",
+  messages: [{ role: "user", content: "Where is my order?" }],
+};
+const anthropicDecision = await router.select(anthropic);
+```
+
+**Gemini GenerateContent**
+
+```ts
+import type { GenerateContentParameters } from "@google/genai";
+
+const gemini: GenerateContentParameters = {
+  model: "gemini-3.1-pro-preview",
+  config: { systemInstruction: "Keep answers brief." },
+  contents: [{ role: "user", parts: [{ text: "Where is my order?" }] }],
+};
+const geminiDecision = await router.select(gemini);
+```
+
+The result contains the chosen model, candidate probabilities, decision ID, router version, and fallback flag. Use the result to choose the provider model and send your original request to that provider. `select` reads the request without changing it or generating a reply.
+
+You can pass `anthropic.messages` directly when you have no separate `system` instruction. Grad detects Anthropic tool blocks in message lists. Bare Chat Completions arrays keep their existing behavior. For an ambiguous input, `format` can select `openai_chat`, `openai_responses`, `anthropic`, or `gemini` explicitly. Request objects, detected tool histories, and explicitly formatted inputs normalize and validate the content before sending it.
+
+The router uses inline text, instructions and function call history. It preserves structured text order, call IDs and results. Gemini results with no call ID match the unique pending call with the same name. Generation settings and ancillary metadata such as cache hints and annotations are ignored. Unsupported media, opaque history references, and unrepresentable tool blocks throw `RouterInputError` before any request or fallback. `candidates`, `timeoutMs`, `strict`, and `fallback` still apply to the model decision.
+
 ## Configuration, retries, and errors
 
 Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).

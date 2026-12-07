@@ -134,6 +134,7 @@ from .recipes import (
 from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
 from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
 from .router import RouterPolicy
+from ._router_input import RouterFormat
 from .routing import Router, RouterError, RouterInfo, RouterSelection
 from .checks import check
 from .contracts import Contract, ContractCheck, ContractMismatch
@@ -376,6 +377,7 @@ __all__ = [
     "RewardModelRecipe",
     "Router",
     "RouterError",
+    "RouterFormat",
     "RouterInfo",
     "RouterPolicy",
     "RouterRecipe",

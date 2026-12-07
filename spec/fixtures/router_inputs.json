@@ -1,0 +1,246 @@
+{
+  "state": [
+    {
+      "role": "system",
+      "content": "Be concise."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Find"
+        },
+        {
+          "type": "text",
+          "text": " books."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "I will search.",
+      "tool_calls": [
+        {
+          "id": "call_search",
+          "type": "function",
+          "function": {
+            "name": "search",
+            "arguments": "{\"limit\":2,\"query\":\"books\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_search",
+      "content": "{\"matches\":2}"
+    },
+    {
+      "role": "user",
+      "content": "Summarize."
+    }
+  ],
+  "openai_chat": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be concise."
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Find"
+          },
+          {
+            "type": "text",
+            "text": " books."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "I will search.",
+        "tool_calls": [
+          {
+            "id": "call_search",
+            "type": "function",
+            "function": {
+              "name": "search",
+              "arguments": "{\"limit\":2,\"query\":\"books\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_search",
+        "content": "{\"matches\":2}"
+      },
+      {
+        "role": "user",
+        "content": "Summarize."
+      }
+    ]
+  },
+  "openai_responses": {
+    "instructions": "Be concise.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Find"
+          },
+          {
+            "type": "input_text",
+            "text": " books."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "I will search.",
+            "annotations": []
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "fc_item",
+        "call_id": "call_search",
+        "name": "search",
+        "arguments": "{\"limit\":2,\"query\":\"books\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_search",
+        "output": "{\"matches\":2}"
+      },
+      {
+        "role": "user",
+        "content": "Summarize."
+      }
+    ]
+  },
+  "anthropic": {
+    "system": [
+      {
+        "type": "text",
+        "text": "Be concise."
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Find"
+          },
+          {
+            "type": "text",
+            "text": " books."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I will search."
+          },
+          {
+            "type": "tool_use",
+            "id": "call_search",
+            "name": "search",
+            "input": {
+              "query": "books",
+              "limit": 2
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_search",
+            "content": [
+              {
+                "type": "text",
+                "text": "{\"matches\":2}"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "Summarize."
+          }
+        ]
+      }
+    ]
+  },
+  "gemini": {
+    "config": {
+      "systemInstruction": "Be concise."
+    },
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Find"
+          },
+          {
+            "text": " books."
+          }
+        ]
+      },
+      {
+        "role": "model",
+        "parts": [
+          {
+            "text": "I will search."
+          },
+          {
+            "functionCall": {
+              "id": "call_search",
+              "name": "search",
+              "args": {
+                "query": "books",
+                "limit": 2
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "call_search",
+              "name": "search",
+              "response": {
+                "matches": 2
+              }
+            }
+          },
+          {
+            "text": "Summarize."
+          }
+        ]
+      }
+    ]
+  }
+}

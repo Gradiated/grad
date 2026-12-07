@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from typing import Any, Callable
 
 import _fakes  # noqa: F401  (puts the SDK on sys.path)
 import httpx
 
 from grad import Grad, RouterError, RouterInfo, RouterSelection
+from grad.deployed import Usage
 
 MESSAGES = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "I was charged twice."}]
 WS = "0193a1b2-0000-7000-8000-000000000001"
@@ -24,7 +26,7 @@ def answer(choice: str = "openai/gpt-5-mini", probs: dict[str, float] | None = N
         "answers": {"model": {"type": "choice", "choice": choice, "confidence": probs[choice], "probabilities": probs}},
         "usage": {"input_tokens": 31, "cached_input_tokens": 0, "output_tokens": 0},
     }
-    return httpx.Response(200, json=body, headers={"x-gradiated-generation-id": GENERATION})
+    return httpx.Response(200, json=body, headers={"x-gradiated-generation-id": GENERATION, "x-typesafe-request-id": "router-request", "server-timing": "systemone;dur=12.5"})
 
 
 def client(handler: Callable[[httpx.Request], httpx.Response], *, systemone_only: bool = False) -> tuple[Grad, list[httpx.Request]]:
@@ -70,6 +72,9 @@ class SelectTests(unittest.TestCase):
                 decision_id=GENERATION,
                 router_version="acme/support-router/2026-12-03-1",
                 fallback=False,
+                request_id="router-request",
+                usage=Usage(input_tokens=31),
+                server_latency_ms=12.5,
             ),
         )
         self.assertEqual(len(seen), 1)
@@ -94,6 +99,40 @@ class SelectTests(unittest.TestCase):
         ]
         grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"]).select(messages)
         self.assertEqual(json.loads(seen[0].content)["state"], messages)
+
+    def test_provider_requests_produce_the_same_routing_state(self) -> None:
+        fixture = json.loads((Path(__file__).resolve().parents[3] / "spec/fixtures/router_inputs.json").read_text())
+        grad, seen = client(cloud, systemone_only=True)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        for provider in ("openai_chat", "openai_responses", "anthropic", "gemini"):
+            with self.subTest(provider=provider):
+                pick = router.select(fixture[provider], candidates=["openai/gpt-5-mini"], strict=True)
+                self.assertFalse(pick.fallback)
+                body = json.loads(seen[-1].content)
+                self.assertEqual(body["state"], fixture["state"])
+                self.assertEqual(body["questions"]["model"]["criteria"], ["openai/gpt-5-mini"])
+
+    def test_responses_string_input_and_separate_instructions(self) -> None:
+        grad, seen = client(cloud, systemone_only=True)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        router.select(input="Find books", instructions="Be concise.", strict=True)
+        self.assertEqual(json.loads(seen[-1].content)["state"], [
+            {"role": "system", "content": "Be concise."}, {"role": "user", "content": "Find books"},
+        ])
+
+    def test_invalid_provider_history_does_not_fall_back_or_send_inference(self) -> None:
+        grad, seen = client(cloud)
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5", candidates=["openai/gpt-5-mini", "openai/gpt-5.5"])
+        cases = [
+            ({"input": [{"type": "item_reference", "id": "opaque"}]}, "unsupported Responses input item"),
+            ({"input": [{"type": "function_call_output", "call_id": "missing", "output": "result"}]}, "unresolved tool call"),
+            ({"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}], "system": "route"}, "unsupported anthropic block"),
+            ({"contents": [{"role": "user", "parts": [{"inlineData": {"data": "hidden"}}]}]}, "unsupported gemini block"),
+        ]
+        for request, message in cases:
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, message):
+                router.select(request)
+        self.assertEqual(seen, [])
 
     def test_per_call_candidates_restrict_the_choice(self) -> None:
         grad, seen = client(lambda r: answer("openai/gpt-5.5", {"openai/gpt-5.5": 0.97}), systemone_only=True)
@@ -180,7 +219,9 @@ class FailOpenTests(unittest.TestCase):
         router = grad.router("acme/support-router", fallback="openai/gpt-5.5", **kwargs)
         with self.assertLogs("grad.router", "WARNING") as logs:
             pick = router.select(MESSAGES)
-        self.assertEqual(pick, RouterSelection(model="openai/gpt-5.5", fallback=True))
+        self.assertEqual(pick.model, "openai/gpt-5.5")
+        self.assertTrue(pick.fallback)
+        self.assertIn(reason, pick.fallback_reason or "")
         self.assertIn(reason, logs.output[0])
         with self.assertRaisesRegex(RouterError, reason):
             router.select(MESSAGES, strict=True)

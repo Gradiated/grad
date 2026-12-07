@@ -42,6 +42,25 @@ export interface Usage {
   outputTokens: number;
 }
 
+export const systemOneRequestId = (headers: Headers | undefined): string | null =>
+  headers?.get("x-request-id") ?? headers?.get("x-typesafe-request-id") ?? null;
+
+export const systemOneLatency = (data: Record<string, unknown>, headers: Headers | undefined): number | null => {
+  const latency = data.latency_ms;
+  if (typeof latency === "number" && Number.isFinite(latency) && latency >= 0) return latency;
+  for (const metric of (headers?.get("server-timing") ?? "").split(",")) {
+    const [name, ...params] = metric.split(";");
+    if (name?.trim() !== "systemone") continue;
+    for (const param of params) {
+      const [key, value] = param.split("=", 2);
+      if (key?.trim() !== "dur" || !value?.trim()) continue;
+      const ms = Number(value);
+      if (Number.isFinite(ms) && ms >= 0) return ms;
+    }
+  }
+  return null;
+};
+
 export const usageFrom = (raw: unknown): Usage => {
   const r = record(raw);
   const n = (v: unknown): number => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
@@ -334,22 +353,22 @@ export class DeployedModel {
   }
 
   /** One inference request (idempotent): transient failures are retried while the deadline allows a backoff; failures throw typed errors. A 4xx drops the cached contract. */
-  protected async post(path: string, body: unknown, deadline: number): Promise<{ data: unknown; id: string | null }> {
+  protected async post(path: string, body: unknown, deadline: number): Promise<{ data: unknown; id: string | null; headers: Headers | undefined }> {
     for (let attempt = 0; ; attempt++) {
-      let id: string | null = null;
+      let headers: Headers | undefined;
       try {
         remaining(deadline);
         const data = await withDeadline(
           this.drains.run(deadline, (timeoutMs, signal) =>
             this.core.transport.json(
               { method: "POST", path, json: body },
-              { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (id = info.headers.get(GENERATION_ID_HEADER)) },
+              { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (headers = info.headers) },
             ),
           ),
           deadline,
           () => new DeadlineExceeded(`${refString(this.ref)} didn't answer within the timeout.`, { code: "timeout" }),
         );
-        return { data, id };
+        return { data, id: headers?.get(GENERATION_ID_HEADER) ?? null, headers };
       } catch (error) {
         const status = error instanceof APIError ? error.status : undefined;
         // Never resent once the server started answering: the body broke off mid-read.

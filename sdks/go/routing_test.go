@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -30,6 +31,8 @@ var (
 func routerAnswer(choice string, probs map[string]float64) route {
 	return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("X-Gradiated-Generation-Id", routerGeneration)
+		w.Header().Set("X-Typesafe-Request-Id", "router-request")
+		w.Header().Set("Server-Timing", "systemone;dur=12.5")
 		jsonValue(200, map[string]any{
 			"model":   "acme/support-router/2026-12-03-1",
 			"answers": map[string]any{"model": map[string]any{"type": "choice", "choice": choice, "confidence": probs[choice], "probabilities": probs}},
@@ -65,11 +68,13 @@ func TestRouterSelectSendsAChoiceQuestionAndReturnsTheDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf := 0.91
+	serverMS := 12.5
 	want := &grad.RouterSelection[string]{
 		Model: "openai/gpt-5-mini", Confidence: &conf,
 		Probabilities: map[string]float64{"openai/gpt-5-mini": 0.91, "openai/gpt-5.5": 0.97},
 		ID:            routerGeneration, Version: "2026-12-03-1",
 		DecisionID: routerGeneration, RouterVersion: "acme/support-router/2026-12-03-1",
+		RequestID: "req_ok", Usage: &grad.ModelUsage{InputTokens: 31}, ServerLatencyMS: &serverMS,
 	}
 	if !reflect.DeepEqual(pick, want) {
 		t.Fatalf("got %+v, want %+v", pick, want)
@@ -89,6 +94,45 @@ func TestRouterSelectSendsAChoiceQuestionAndReturnsTheDecision(t *testing.T) {
 	}
 	if !reflect.DeepEqual(body, wantBody) {
 		t.Fatalf("body %v", body)
+	}
+}
+
+func TestRouterSelectNormalizesProviderRequests(t *testing.T) {
+	data, err := os.ReadFile("../../spec/fixtures/router_inputs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture map[string]any
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range []string{"openai_chat", "openai_responses", "anthropic", "gemini"} {
+		t.Run(provider, func(t *testing.T) {
+			f := newFake(t, cloudRoutes())
+			c, _ := f.client()
+			router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates})
+			pick, err := router.Select(context.Background(), fixture[provider], &grad.SelectOptions{Strict: true, Candidates: routerCandidates[:1]})
+			if err != nil || pick.Fallback {
+				t.Fatalf("pick: %v, error: %v", pick, err)
+			}
+			body := f.last("POST", "/v1/systemone").JSON(t)
+			if !reflect.DeepEqual(body["state"], fixture["state"]) {
+				t.Fatalf("state = %v, want %v", body["state"], fixture["state"])
+			}
+		})
+	}
+}
+
+func TestRouterSelectRejectsOpaqueProviderItemsBeforeFallback(t *testing.T) {
+	f := newFake(t, cloudRoutes())
+	c, _ := f.client()
+	router := c.Router("acme/support-router", grad.RouterOptions{Fallback: "openai/gpt-5.5", Candidates: routerCandidates})
+	_, err := router.Select(context.Background(), grad.ResponsesInput([]map[string]any{{"type": "item_reference", "id": "opaque"}}, ""), nil)
+	if err == nil || !strings.Contains(err.Error(), "unsupported Responses input item") {
+		t.Fatalf("error = %v", err)
+	}
+	if f.count("POST", "/v1/systemone") != 0 {
+		t.Fatal("invalid history was sent to inference")
 	}
 }
 
@@ -166,8 +210,7 @@ func TestRouterSelectFailsOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := &grad.RouterSelection[string]{Model: "openai/gpt-5.5", Probabilities: map[string]float64{}, Fallback: true}
-			if !reflect.DeepEqual(pick, want) {
+			if !pick.Fallback || pick.Model != "openai/gpt-5.5" || !strings.Contains(pick.FallbackReason, tc.reason) {
 				t.Fatalf("pick %+v", pick)
 			}
 			if !strings.Contains(buf.String(), tc.reason) {

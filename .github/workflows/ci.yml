@@ -254,6 +254,11 @@ jobs:
           /tmp/py-sdk-venv/bin/python -m coverage xml --rcfile=sdks/python/pyproject.toml --data-file=/tmp/.coverage-py -o sdks/python/coverage.xml
           cd sdks/python && /tmp/py-sdk-venv/bin/mypy
 
+      - name: Verify native Python provider request types
+        run: |
+          /tmp/py-sdk-venv/bin/pip install "openai==3.65.0" "anthropic==2.17.0" "google-genai==3.7.0"
+          PYTHONPATH=sdks/python /tmp/py-sdk-venv/bin/python -m unittest discover -s sdks/python/tests -p test_router_provider_types.py -v
+
       # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload sdk-python coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -295,6 +300,12 @@ jobs:
           go vet ./...
           go test -count=1 -coverprofile=cover.out .
           go tool cover -func=cover.out | awk '/^total:/ { sub("%", "", $3); print "Go SDK coverage: " $3 "%"; if ($3 + 0 < 85) exit 1 }'
+
+      - name: Verify native Go provider request types
+        working-directory: spec/provider-sdk-tests/go
+        env:
+          GOTOOLCHAIN: go1.26.9
+        run: go test -mod=readonly ./...
 
       # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload sdk-go coverage to Codecov
@@ -357,6 +368,9 @@ jobs:
             --ignore-filename-regex 'generated\.rs|/tests/' \
             --fail-under-lines 85 --lcov --output-path lcov.info
           cargo build --locked --bin grad
+
+      - name: Verify native Rust provider request types
+        run: cargo test --locked --manifest-path spec/provider-sdk-tests/rust/Cargo.toml
 
       # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload rust coverage to Codecov

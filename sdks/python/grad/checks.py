@@ -28,7 +28,7 @@ def check(typing: Any, name: str, *, client: Grad | None = None, timeout: float 
         client = Grad()
     contract = DeployedModel(client, name, timeout=timeout).contract()
     if contract.kind == "decision":
-        return check_decision(decision_questions(typing), contract)
+        return check_decision(decision_questions(typing, require_descriptions=False), contract)
     if contract.kind == "router":
         return check_router(_native_candidates(typing) if typing is not None else None, contract)
     raise TypeError(f"{name} is a {contract.kind} model, which has no typing to check.")

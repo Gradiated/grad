@@ -1,9 +1,9 @@
 import { type Contract, type ContractCheck, type ContractQuestion } from "./contracts.js";
 import type { Core } from "./core.js";
-import { DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, ModelNotFound, RateLimited, record, runMany, Unavailable, type Usage, usageFrom } from "./deployed.js";
-import { decisionQuestions, type Infer, jsonSchemaOf, type LocalQuestion, localFingerprint, questionJson } from "./schemas.js";
+import { DeployedModel, type DeployedModelOptions, DEFAULT_CONCURRENCY, InvalidInput, ModelNotFound, RateLimited, record, runMany, systemOneLatency, systemOneRequestId, Unavailable, type Usage, usageFrom } from "./deployed.js";
+import { DecisionSchemaError, decisionQuestions, type Infer, jsonSchemaOf, type LocalQuestion, localFingerprint, questionJson } from "./schemas.js";
 
-/** A yes/no answer: `value` is `probability >= 0.5`. */
+/** A yes/no answer: `value` is `probability >= threshold` (0.5 by default). */
 export interface YesNoAnswer {
   kind: "yes_no";
   value: boolean;
@@ -40,6 +40,9 @@ export interface DecisionMeta<T> {
   usage: Usage;
   /** True when `default` answered because the call failed. */
   fallback: boolean;
+  fallbackReason: string | null;
+  requestId: string | null;
+  serverLatencyMs: number | null;
   /** The only answer's value (one-question schemas or `only: [name]`). */
   value: T[keyof T];
 }
@@ -47,9 +50,15 @@ export interface DecisionMeta<T> {
 /** One decision: your schema's fields (`r.category`) plus {@link DecisionMeta}. */
 export type DecisionResult<T> = T & DecisionMeta<T>;
 
+type BooleanQuestionName<T> = string extends keyof T ? string : {
+  [K in keyof T]-?: T[K] extends boolean ? K : never;
+}[keyof T] & string;
+
 export interface DecisionOptions<S> extends DeployedModelOptions {
   /** Your schema: a Zod or Standard Schema object, or a JSON Schema object. */
   schema: S;
+  /** Per-question yes/no cutoffs in [0, 1]. Defaults to 0.5 for each boolean question. */
+  thresholds?: Readonly<Partial<Record<BooleanQuestionName<Infer<S>>, number>>> | undefined;
 }
 
 export interface DecideOptions<T> {
@@ -64,13 +73,25 @@ export interface DecideOptions<T> {
 export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Record<string, unknown>> extends DeployedModel {
   readonly schema: S;
   #questions: Promise<LocalQuestion[]>;
+  #thresholds = new Map<string, number>();
 
   constructor(core: Core, name: string, options: DecisionOptions<S>) {
     super(core, name, options);
     if (options?.schema === undefined) throw new TypeError("grad.decision(name, { schema }) needs your schema.");
     this.shape = "decision";
     this.schema = options.schema;
-    this.#questions = jsonSchemaOf(options.schema).then(decisionQuestions);
+    const thresholds = Object.entries(options.thresholds ?? {});
+    this.#questions = jsonSchemaOf(options.schema).then((schema) => {
+      const questions = decisionQuestions(schema, { requireDescriptions: false });
+      for (const [field, threshold] of thresholds) {
+        if (!questions.some((question) => question.name === field && question.kind === "yes_no")) {
+          throw new TypeError(`thresholds.${field}: must name a boolean question in the schema`);
+        }
+        if (!isProbability(threshold)) throw new TypeError(`thresholds.${field}: expected a probability from 0 to 1`);
+        this.#thresholds.set(field, threshold);
+      }
+      return questions;
+    });
     this.#questions.catch(() => undefined);
   }
 
@@ -92,14 +113,14 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
     try {
       const contract = await this.checkedContract(deadline);
       const body = { model: contract.servedAs, state, questions: Object.fromEntries(asked.map((q) => [q.name, this.wording(contract, q)])) };
-      const { data, id } = await this.post("/v1/systemone", body, deadline);
-      return this.result(record(data), id, contract, asked);
+      const { data, id, headers } = await this.post("/v1/systemone", body, deadline);
+      return this.result(record(data), id, headers, contract, asked);
     } catch (error) {
       // Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
       const outage = error instanceof ModelNotFound || error instanceof RateLimited || error instanceof Unavailable || error instanceof InvalidInput;
       if (options.default === undefined || !outage) throw error;
       this.warn(`decision model ${this.ref.model} failed (${error.message}); using default`);
-      return this.fallbackResult(options.default, asked);
+      return this.fallbackResult(options.default, asked, error.message, error.requestId ?? null);
     }
   }
 
@@ -130,24 +151,25 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
   private wording(contract: Contract, local: LocalQuestion): Record<string, unknown> {
     const trained = contract.questions.find((q) => q.name === local.name)!;
     if (!trained.defined) {
+      if (!local.instructions.trim()) throw new DecisionSchemaError(`Field '${local.name}': trained wording is unavailable for this version; add a field description.`, local.name);
       this.warn(`${refString(this)}: the trained wording of '${local.name}' is unavailable; sending your schema's`);
       return questionJson(local);
     }
     return { type: trained.type, ...(trained.instructions === null ? {} : { instructions: trained.instructions }), ...(trained.criteria === null ? {} : { criteria: trained.criteria }) };
   }
 
-  private result(data: Record<string, unknown>, id: string | null, contract: Contract, asked: LocalQuestion[]): DecisionResult<T> {
+  private result(data: Record<string, unknown>, id: string | null, headers: Headers | undefined, contract: Contract, asked: LocalQuestion[]): DecisionResult<T> {
     const answers = data.answers;
     if (answers === null || typeof answers !== "object") throw this.invalid("the answers are missing");
     const parsed: Record<string, Answer> = {};
     for (const q of asked) parsed[q.name] = this.answer(q, contract.questions.find((t) => t.name === q.name)!, record(answers)[q.name]);
     const values = Object.fromEntries(Object.entries(parsed).map(([k, a]) => [k, a.value]));
-    return build<T>(values, { answers: parsed, id, version: contract.version, model: contract.model, usage: usageFrom(data.usage), fallback: false });
+    return build<T>(values, { answers: parsed, id, version: contract.version, model: contract.model, usage: usageFrom(data.usage), fallback: false, fallbackReason: null, requestId: systemOneRequestId(headers), serverLatencyMs: systemOneLatency(data, headers) });
   }
 
-  private fallbackResult(fallback: T, asked: LocalQuestion[]): DecisionResult<T> {
+  private fallbackResult(fallback: T, asked: LocalQuestion[], fallbackReason: string, requestId: string | null): DecisionResult<T> {
     const values = Object.fromEntries(asked.map((q) => [q.name, fallback[q.name]]));
-    return build<T>(values, { answers: {}, id: null, version: null, model: this.ref.model, usage: usageFrom(undefined), fallback: true });
+    return build<T>(values, { answers: {}, id: null, version: null, model: this.ref.model, usage: usageFrom(undefined), fallback: true, fallbackReason, requestId, serverLatencyMs: null });
   }
 
   private invalid(what: string): Unavailable {
@@ -160,7 +182,7 @@ export class DecisionModel<S, T extends Record<string, unknown> = Infer<S> & Rec
     if (a.type !== trained.type) throw bad("answer type");
     if (trained.type === "noul") {
       if (!isProbability(a.noul)) throw bad("probability");
-      return { kind: "yes_no", value: a.noul >= 0.5, probability: a.noul };
+      return { kind: "yes_no", value: a.noul >= (this.#thresholds.get(local.name) ?? 0.5), probability: a.noul };
     }
     const probs = record(a.probabilities);
     if (!isProbability(a.confidence) || Object.keys(probs).length === 0 || !Object.entries(probs).every(([k, v]) => trained.options.includes(k) && isProbability(v))) {
@@ -266,6 +288,7 @@ const scaleError = (local: LocalQuestion, trained: ContractQuestion): string | u
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 const wordingDiffers = (local: LocalQuestion, trained: ContractQuestion): boolean => {
+  if (!local.instructions.trim()) return false;
   if (!same(local.instructions, trained.instructions)) return true;
   if (local.type === "choice") {
     const t = record(trained.criteria);

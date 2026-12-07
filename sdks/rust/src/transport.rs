@@ -445,6 +445,7 @@ impl Transport {
         let headers = resp.headers().clone();
         let header_rid = headers
             .get("x-request-id")
+            .or_else(|| headers.get("x-typesafe-request-id"))
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let retry_after = parse_retry_after(&headers);

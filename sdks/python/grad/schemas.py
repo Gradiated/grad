@@ -27,7 +27,7 @@ __all__ = ["DecisionSchemaError", "LocalQuestion", "decision_questions", "json_s
 MAX_QUESTIONS = 64
 MAX_OPTIONS = 255
 #: Field names a decision result keeps for its metadata (r.id, r.version, ...), in every SDK.
-RESERVED_NAMES = ("answers", "data", "fallback", "id", "model", "usage", "value", "values", "version")
+RESERVED_NAMES = ("answers", "data", "fallback", "fallback_reason", "id", "model", "request_id", "server_latency_ms", "usage", "value", "values", "version")
 ORDINAL_KEY = "x-grad-ordinal"
 OPTIONS_KEY = "x-grad-options"
 
@@ -113,7 +113,7 @@ def json_schema_of(schema: Any) -> Mapping[str, Any]:
     )
 
 
-def decision_questions(schema: Any) -> tuple[LocalQuestion, ...]:
+def decision_questions(schema: Any, *, require_descriptions: bool = True) -> tuple[LocalQuestion, ...]:
     """Your schema's fields as decision questions, in field order."""
     root = json_schema_of(schema)
     title = root.get("title") or getattr(schema, "__name__", "schema")
@@ -123,14 +123,14 @@ def decision_questions(schema: Any) -> tuple[LocalQuestion, ...]:
         raise DecisionSchemaError(f"{title}: a decision schema is an object with at least one field.")
     if len(properties) > MAX_QUESTIONS:
         raise DecisionSchemaError(f"{title} has {len(properties)} fields; a decision model answers at most {MAX_QUESTIONS} questions.")
-    return tuple(_question(str(name), prop, root) for name, prop in properties.items())
+    return tuple(_question(str(name), prop, root, require_descriptions) for name, prop in properties.items())
 
 
 def local_fingerprint(questions: Sequence[LocalQuestion]) -> str:
     return fingerprint("decision", {q.name: {"type": q.type, "options": list(q.options)} for q in questions})
 
 
-def _question(name: str, prop: Any, root: Mapping[str, Any]) -> LocalQuestion:
+def _question(name: str, prop: Any, root: Mapping[str, Any], require_descriptions: bool) -> LocalQuestion:
     if not 1 <= len(name) <= 200 or "." in name:
         raise DecisionSchemaError(f"Field {name!r}: question names are 1 to 200 characters without '.'.", field=name)
     if name in RESERVED_NAMES:
@@ -140,9 +140,11 @@ def _question(name: str, prop: Any, root: Mapping[str, Any]) -> LocalQuestion:
     schema = _resolve(prop, root)
     description = schema.get("description")
     if not isinstance(description, str) or not description.strip():
-        raise DecisionSchemaError(
-            f"Field {name!r} needs a description: it is the question the model answers (Field(description=...)).", field=name
-        )
+        if require_descriptions:
+            raise DecisionSchemaError(
+                f"Field {name!r} needs a description: it is the question the model answers (Field(description=...)).", field=name
+            )
+        description = ""
     described = schema.get(OPTIONS_KEY) if isinstance(schema.get(OPTIONS_KEY), Mapping) else {}
     assert isinstance(described, Mapping)
     kind = schema.get("type")

@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -400,22 +403,24 @@ func (m *DeployedModel) get(ctx context.Context, path string, out any) error {
 
 // post sends one inference request (idempotent): transient failures are retried while the
 // deadline allows a backoff; failures are *DeployedModelError. A 4xx drops the cached contract.
-func (m *DeployedModel) post(ctx context.Context, path string, body any, out any) (string, error) {
+func (m *DeployedModel) post(ctx context.Context, path string, body any, out any) (http.Header, error) {
 	api, err := m.c.api()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for attempt := 0; ; attempt++ {
-		var id string
+		var header http.Header
 		err := drained(ctx, &m.draining, "POST", path, func(ctx context.Context) error {
-			opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) { id = info.Header.Get(generationIDHeader) })}
+			opts := []generated.RequestOption{generated.WithRetries(0), generated.WithResponseInfo(func(info generated.ResponseInfo) {
+				header = info.Header.Clone()
+			})}
 			if deadline, ok := ctx.Deadline(); ok {
 				opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 			}
 			return api.T.DoJSON(ctx, generated.RequestSpec{Method: "POST", Path: path, Body: body}, out, opts...)
 		})
 		if err == nil {
-			return id, nil
+			return header, nil
 		}
 		var apiErr *APIError
 		var conn *ConnectionError
@@ -446,9 +451,9 @@ func (m *DeployedModel) post(ctx context.Context, path string, body any, out any
 			m.forget()
 		}
 		if ctx.Err() != nil {
-			return "", modelError(ErrDeadlineExceeded, "timeout", fmt.Sprintf("grad: %s didn't answer within the timeout", m.Ref), ctx.Err())
+			return nil, modelError(ErrDeadlineExceeded, "timeout", fmt.Sprintf("grad: %s didn't answer within the timeout", m.Ref), ctx.Err())
 		}
-		return "", typedModelError(err, m.Ref.String())
+		return nil, typedModelError(err, m.Ref.String())
 	}
 }
 
@@ -580,4 +585,33 @@ type ModelUsage struct {
 	InputTokens       int `json:"input_tokens"`
 	CachedInputTokens int `json:"cached_input_tokens"`
 	OutputTokens      int `json:"output_tokens"`
+}
+
+func systemOneRequestID(header http.Header) string {
+	if id := header.Get("X-Request-Id"); id != "" {
+		return id
+	}
+	return header.Get("X-Typesafe-Request-Id")
+}
+
+func systemOneLatency(latency *float64, header http.Header) *float64 {
+	if latency != nil && *latency >= 0 && !math.IsInf(*latency, 0) {
+		return latency
+	}
+	for _, metric := range strings.Split(header.Get("Server-Timing"), ",") {
+		name, params, _ := strings.Cut(metric, ";")
+		if strings.TrimSpace(name) != "systemone" {
+			continue
+		}
+		for _, param := range strings.Split(params, ";") {
+			key, value, _ := strings.Cut(param, "=")
+			if strings.TrimSpace(key) != "dur" {
+				continue
+			}
+			if ms, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil && ms >= 0 && !math.IsInf(ms, 0) {
+				return &ms
+			}
+		}
+	}
+	return nil
 }

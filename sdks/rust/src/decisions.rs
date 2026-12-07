@@ -25,14 +25,17 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use crate::contracts::{model_error, Contract, ContractCheck, ContractQuestion, ModelErrorKind};
-use crate::deployed::{run_many, DeployedModel, Usage, DEFAULT_CONCURRENCY};
+use crate::deployed::{
+    run_many, system_one_latency, system_one_request_id, DeployedModel, Usage, DEFAULT_CONCURRENCY,
+};
 use crate::error::{Error, Result};
 use crate::schemas::{local_fingerprint, LocalQuestion};
 
 /// One question's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
-    /// `value` is `probability >= 0.5`.
+    /// `value` is true when `probability` meets or exceeds the question's threshold
+    /// (0.5 by default).
     YesNo { value: bool, probability: f64 },
     /// `value` is the most likely option, `confidence` its probability.
     Choice {
@@ -59,12 +62,18 @@ pub struct DecisionResult<T> {
     pub answers: BTreeMap<String, Answer>,
     /// The gateway's generation ID: log it beside your own outcome.
     pub id: Option<String>,
+    /// The inference request's ID, when reported by the server.
+    pub request_id: Option<String>,
+    /// The inference server's reported latency in milliseconds.
+    pub server_latency_ms: Option<f64>,
     /// The version that answered.
     pub version: Option<String>,
     pub model: String,
     pub usage: Usage,
     /// True when `default` answered because the call failed.
     pub fallback: bool,
+    /// The reason the call used its default result.
+    pub fallback_reason: Option<String>,
 }
 
 /// Options for one [`DecisionModel::decide`].
@@ -95,6 +104,7 @@ impl<T> Default for DecideOptions<T> {
 pub struct DecisionModel<T> {
     pub base: DeployedModel,
     pub questions: Vec<LocalQuestion>,
+    thresholds: BTreeMap<String, f64>,
     _t: PhantomData<fn() -> T>,
 }
 
@@ -103,8 +113,48 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
         DecisionModel {
             base,
             questions,
+            thresholds: BTreeMap::new(),
             _t: PhantomData,
         }
+    }
+
+    /// Set per-question yes/no cutoffs using the schema's question names.
+    /// Values must be between 0 and 1 inclusive. Omitted questions use 0.5.
+    /// The cutoffs are validated locally and only affect the boolean answers.
+    pub fn with_thresholds<I, K>(mut self, thresholds: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, f64)>,
+        K: Into<String>,
+    {
+        let invalid = |message| {
+            model_error(
+                ModelErrorKind::InvalidInput,
+                "invalid_threshold",
+                message,
+                None,
+            )
+        };
+        let mut configured = BTreeMap::new();
+        for (name, threshold) in thresholds {
+            let name = name.into();
+            if !self
+                .questions
+                .iter()
+                .any(|q| q.name == name && q.shape == "yes_no")
+            {
+                return Err(invalid(format!(
+                    "threshold {name:?} must name a yes/no question in the schema"
+                )));
+            }
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(invalid(format!(
+                    "threshold for {name:?} must be between 0 and 1 inclusive"
+                )));
+            }
+            configured.insert(name, threshold);
+        }
+        self.thresholds = configured;
+        Ok(self)
     }
 
     /// Answer `T`'s questions about `state`: text, a JSON object or an array such as chat messages.
@@ -153,10 +203,13 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
                     values,
                     answers: BTreeMap::new(),
                     id: None,
+                    request_id: None,
+                    server_latency_ms: None,
                     version: None,
                     model: self.base.reference.model.clone(),
                     usage: Usage::default(),
                     fallback: true,
+                    fallback_reason: Some(err.to_string()),
                 })
             }
             (result, _) => result,
@@ -257,6 +310,14 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
                 }
                 w
             } else {
+                if q.instructions.trim().is_empty() {
+                    return Err(model_error(
+                        ModelErrorKind::InvalidInput,
+                        "missing_question_description",
+                        format!("the deployed version does not provide trained wording for question {:?}. Add a doc comment to the field or redeploy a version with its trained wording.", q.name),
+                        None,
+                    ));
+                }
                 log::warn!(
                     "{}: the trained wording of '{}' is unavailable; sending your schema's",
                     self.base.reference,
@@ -266,7 +327,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             };
             questions.insert(q.name.clone(), wording);
         }
-        let (data, id) = self
+        let (data, id, headers) = self
             .base
             .post(
                 "/v1/systemone",
@@ -283,6 +344,8 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
             values: Map::new(),
             answers: BTreeMap::new(),
             id,
+            request_id: system_one_request_id(&headers),
+            server_latency_ms: system_one_latency(&data, &headers),
             version: Some(contract.version.clone()),
             model: contract.model.clone(),
             usage: data
@@ -291,6 +354,7 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
                 .and_then(|u| serde_json::from_value(u).ok())
                 .unwrap_or_default(),
             fallback: false,
+            fallback_reason: None,
         };
         for q in asked {
             let answer = self.answer(
@@ -326,8 +390,9 @@ impl<T: DeserializeOwned + serde::Serialize + Clone> DecisionModel<T> {
         };
         if trained.kind == "noul" {
             let p = prob(raw.get("noul")).ok_or_else(|| bad("probability"))?;
+            let threshold = self.thresholds.get(&local.name).copied().unwrap_or(0.5);
             return Ok(Answer::YesNo {
-                value: p >= 0.5,
+                value: p >= threshold,
                 probability: p,
             });
         }
@@ -641,6 +706,9 @@ fn scale_error(local: &LocalQuestion, trained: &ContractQuestion) -> Option<Stri
 }
 
 fn wording_differs(local: &LocalQuestion, trained: &ContractQuestion) -> bool {
+    if local.instructions.trim().is_empty() {
+        return false;
+    }
     if Value::String(local.instructions.clone()) != trained.instructions {
         return true;
     }

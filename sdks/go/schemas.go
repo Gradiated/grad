@@ -10,8 +10,9 @@ import (
 	"strings"
 )
 
-// Decision schemas: your struct's fields are the questions; each field's description is the
-// question text. Through JSON Schema (as every SDK converts it, see tests/fixtures/contracts):
+// Decision schemas: your struct's fields are the questions. A training schema's field
+// descriptions supply their wording. An inference schema can reuse the deployed wording.
+// Through JSON Schema (as every SDK converts it, see tests/fixtures/contracts):
 //
 //   - bool is a yes/no question (SystemOne noul);
 //   - a string with enum values is a choice: `jsonschema:"enum=billing,enum=technical"`, or a type
@@ -70,19 +71,23 @@ func DecisionQuestionsFromJSONSchema(schema []byte) ([]LocalQuestion, error) {
 	if err != nil {
 		return nil, fmt.Errorf("grad: invalid JSON Schema: %w", err)
 	}
-	return decisionQuestions(asOmap(root))
+	return decisionQuestions(asOmap(root), false)
 }
 
 // DecisionQuestionsOf converts struct type T to decision questions.
 func DecisionQuestionsOf[T any]() ([]LocalQuestion, error) {
+	return decisionQuestionsOf[T](false)
+}
+
+func decisionQuestionsOf[T any](allowMissingDescription bool) ([]LocalQuestion, error) {
 	schema, err := structSchema(reflect.TypeOf((*T)(nil)).Elem())
 	if err != nil {
 		return nil, err
 	}
-	return decisionQuestions(schema)
+	return decisionQuestions(schema, allowMissingDescription)
 }
 
-func decisionQuestions(root *omap) ([]LocalQuestion, error) {
+func decisionQuestions(root *omap, allowMissingDescription bool) ([]LocalQuestion, error) {
 	title := asString(root.get("title"))
 	if title == "" {
 		title = "schema"
@@ -97,7 +102,7 @@ func decisionQuestions(root *omap) ([]LocalQuestion, error) {
 	}
 	out := make([]LocalQuestion, 0, len(props.keys))
 	for _, name := range props.keys {
-		q, err := toQuestion(name, props.get(name), root)
+		q, err := toQuestion(name, props.get(name), root, allowMissingDescription)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +119,7 @@ func levelKeys(n int) []string {
 	return out
 }
 
-func toQuestion(name string, prop any, root *omap) (LocalQuestion, error) {
+func toQuestion(name string, prop any, root *omap, allowMissingDescription bool) (LocalQuestion, error) {
 	fail := func(format string, args ...any) (LocalQuestion, error) {
 		return LocalQuestion{}, &DecisionSchemaError{Field: name, Message: fmt.Sprintf(format, args...)}
 	}
@@ -126,7 +131,7 @@ func toQuestion(name string, prop any, root *omap) (LocalQuestion, error) {
 	}
 	schema := resolveSchema(prop, root, 0)
 	description := asString(schema.get("description"))
-	if strings.TrimSpace(description) == "" {
+	if !allowMissingDescription && strings.TrimSpace(description) == "" {
 		return fail("Field '%s' needs a description: it is the question the model answers (jsonschema_description).", name)
 	}
 	described := asOmap(schema.get("x-grad-options"))

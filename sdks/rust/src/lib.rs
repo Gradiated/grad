@@ -15,7 +15,8 @@ pub mod generated;
 pub mod models;
 pub mod recipes;
 mod resources;
-pub mod routing;
+pub mod router_input;
+mod routing;
 pub mod schemas;
 pub mod sse;
 pub mod trainer;
@@ -47,6 +48,7 @@ pub use events::{
 pub use models::*;
 pub use recipes::GRPORecipe;
 pub use resources::*;
+pub use router_input::{RouterFormat, RouterInput};
 pub use routing::{
     candidates_of, Candidate, Router, RouterInfo, RouterOptions, RouterSelection, SelectOptions,
     DEFAULT_ROUTER_TIMEOUT, ROUTER_INFO_LOAD_TIMEOUT, ROUTER_INFO_TTL,
@@ -363,14 +365,16 @@ impl Client {
 
     /// A decision model deployed on Gradiated Cloud (`name`, `name@version`), typed by `T`: a
     /// serde + schemars type whose fields are its questions (see [`schemas`]). Makes no network
-    /// call; the first `decide` checks `T` against the deployed version.
+    /// call. The first `decide` checks `T` against the deployed version. Field descriptions are
+    /// optional when the deployed version provides the trained wording.
     pub fn decision<
         T: schemars::JsonSchema + serde::de::DeserializeOwned + serde::Serialize + Clone,
     >(
         &self,
         name: &str,
     ) -> Result<DecisionModel<T>> {
-        let questions = schemas::questions_of::<T>().map_err(|e| Error::InvalidInput(e.message))?;
+        let questions =
+            schemas::questions_for_inference::<T>().map_err(|e| Error::InvalidInput(e.message))?;
         Ok(DecisionModel::new(
             DeployedModel::new(&self.transport, name, Some("decision"))?,
             questions,
@@ -387,7 +391,8 @@ impl Client {
         &self,
         name: &str,
     ) -> Result<ContractCheck> {
-        let questions = schemas::questions_of::<T>().map_err(|e| Error::InvalidInput(e.message))?;
+        let questions =
+            schemas::questions_for_inference::<T>().map_err(|e| Error::InvalidInput(e.message))?;
         let contract = self.model(name)?.contract(false).await?;
         Ok(check_decision(&questions, &contract))
     }

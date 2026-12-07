@@ -1,0 +1,15 @@
+[package]
+name = "grad-provider-sdk-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# This opt-in fixture is separate from the SDK's workspace and dependencies.
+[workspace]
+
+[dev-dependencies]
+async-openai = { version = "=0.43.0", default-features = false, features = ["chat-completion-types", "response-types"] }
+anthropic-sdk-rust = "=0.1.1"
+gemini-genai = { version = "=0.4.0", default-features = false, features = ["rustls-tls"] }
+grad-sdk = { path = "../../../sdks/rust" }
+serde_json = "1"

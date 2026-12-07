@@ -342,7 +342,7 @@ export class Grad {
   /** Compare your typing (a decision schema, or router candidates) with a deployed version, as `grad check` does. */
   async check(typing: unknown, name: string): Promise<ContractCheck> {
     const contract = await this.model(name).contract();
-    if (contract.kind === "decision") return checkDecision(decisionQuestions(await jsonSchemaOf(typing)), contract);
+    if (contract.kind === "decision") return checkDecision(decisionQuestions(await jsonSchemaOf(typing), { requireDescriptions: false }), contract);
     if (contract.kind === "router") return checkRouter(typing === undefined ? undefined : this.router(name, { candidates: typing as readonly string[] }).candidates, contract);
     throw new TypeError(`${name} is a ${contract.kind} model, which has no typing to check.`);
   }
