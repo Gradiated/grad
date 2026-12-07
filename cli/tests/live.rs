@@ -875,7 +875,7 @@ fn live_router_quickstart_with_torch_worker() {
     assert!(o.stdout.contains("Plan for support-router"), "{}", o.stdout);
     let o = train(&["--wait"]);
     ok(&o);
-    assert!(o.stdout.contains("Eval report:"), "{}", o.stdout);
+    assert!(o.stdout.contains("Router results"), "{}", o.stdout);
     assert!(
         o.stdout
             .contains("Next: grad artifacts download support-router@"),

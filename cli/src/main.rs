@@ -100,6 +100,7 @@ async fn main() -> ExitCode {
         }
     };
     let json = cli.global.json;
+    let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let result = tokio::select! {
         r = dispatch(cli, &ctx) => r,
@@ -111,7 +112,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            print_error(&e, json);
+            print_error(&e, json_errors);
             ExitCode::from(e.exit.clamp(0, 255) as u8)
         }
     }

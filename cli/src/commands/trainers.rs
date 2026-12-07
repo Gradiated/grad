@@ -11,8 +11,8 @@ use super::train::parse_ts;
 use super::{on_interrupt, Ctx};
 use crate::cli::RunSnapshotsCmd;
 use crate::output::{
-    compact, num, opt, thousands, trainer_status_detail, usd, when, CliError, CliResult, Out,
-    EXIT_NOT_FOUND,
+    self, compact, num, opt, thousands, trainer_status_detail, usd, when, CliError, CliResult, Out,
+    EXIT_NOT_FOUND, EXIT_RUN_FAILED,
 };
 use crate::tui;
 
@@ -337,6 +337,7 @@ async fn watch_plain(
     c: &Client,
     initial: Trainer,
     timeout: Duration,
+    progress_jsonl: bool,
 ) -> CliResult<Trainer> {
     let out = &ctx.out;
     on_interrupt(format!(
@@ -346,11 +347,20 @@ async fn watch_plain(
     let started = Instant::now();
     let mut current = initial;
     let mut last_line = String::new();
+    let mut snapshot_changed = true;
     loop {
-        let line = watch_plain_line(&current);
-        if line != last_line {
-            out.line(&line);
-            last_line = line;
+        if progress_jsonl {
+            if snapshot_changed {
+                output::jsonl(&json!({
+                    "type": "snapshot", "trainer_id": current.id, "trainer": current
+                }));
+            }
+        } else {
+            let line = watch_plain_line(&current);
+            if line != last_line {
+                out.line(&line);
+                last_line = line;
+            }
         }
         if !is_open(&current) {
             return Ok(current);
@@ -365,7 +375,9 @@ async fn watch_plain(
             .into());
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        current = c.trainers().get(&current.id).await?;
+        let next = c.trainers().get(&current.id).await?;
+        snapshot_changed = progress_jsonl && next != current;
+        current = next;
     }
 }
 
@@ -448,7 +460,37 @@ pub(crate) async fn watch_trainer(
     c: &Client,
     t: Trainer,
     timeout: Duration,
+    progress_jsonl: bool,
 ) -> CliResult {
+    if progress_jsonl {
+        let id = t.id.clone();
+        let result = watch_plain(ctx, c, t, timeout, true)
+            .await
+            .and_then(|trainer| {
+                if trainer.status != TrainerStatus::Failed {
+                    return Ok(trainer);
+                }
+                Err(CliError::new(
+                    EXIT_RUN_FAILED,
+                    "trainer_failed",
+                    trainer
+                        .error
+                        .unwrap_or_else(|| format!("trainer {id} failed")),
+                ))
+            });
+        return match result {
+            Ok(trainer) => {
+                output::jsonl(&json!({"type": "result", "trainer_id": id, "trainer": trainer}));
+                Ok(())
+            }
+            Err(error) => {
+                output::jsonl(&json!({
+                    "type": "error", "trainer_id": id, "error": error.envelope()["error"]
+                }));
+                Err(error)
+            }
+        };
+    }
     let out = &ctx.out;
     let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
         let initial_ops = c
@@ -486,7 +528,7 @@ pub(crate) async fn watch_trainer(
             }
         }
     } else {
-        watch_plain(ctx, c, t, timeout).await?
+        watch_plain(ctx, c, t, timeout, false).await?
     };
     print_trainer(out, &final_t);
     out.done(&final_t)

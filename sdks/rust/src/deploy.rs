@@ -101,6 +101,71 @@ impl Deployments<'_> {
         self.c.t().json(Req::get(path)).await
     }
 
+    /// List models in a Cloud workspace using an API key.
+    #[doc(hidden)]
+    pub async fn list_models(&self, workspace_id: &str) -> Result<Vec<ServedModel>> {
+        self.list(format!("/api/v1/workspaces/{}/tasks", seg(workspace_id)))
+            .await
+    }
+
+    /// List a model's versions using an API key.
+    #[doc(hidden)]
+    pub async fn list_versions(
+        &self,
+        workspace_id: &str,
+        model: &str,
+    ) -> Result<Vec<ModelVersion>> {
+        self.list(format!("{}/versions", self.model_path(workspace_id, model)))
+            .await
+    }
+
+    async fn list<T: serde::de::DeserializeOwned>(&self, path: String) -> Result<Vec<T>> {
+        #[derive(Deserialize)]
+        struct List<T> {
+            data: Vec<T>,
+        }
+        Ok(self.c.t().json::<List<T>>(Req::get(path)).await?.data)
+    }
+
+    /// Read a served model's production version pointer.
+    #[doc(hidden)]
+    pub async fn model(&self, workspace_id: &str, model: &str) -> Result<ServedModel> {
+        self.c
+            .t()
+            .json(Req::get(self.model_path(workspace_id, model)))
+            .await
+    }
+
+    /// Read an exact version by name or ID.
+    #[doc(hidden)]
+    pub async fn version(
+        &self,
+        workspace_id: &str,
+        model: &str,
+        version: &str,
+    ) -> Result<ModelVersion> {
+        self.c
+            .t()
+            .json(Req::get(format!(
+                "{}/versions/{}",
+                self.model_path(workspace_id, model),
+                seg(version)
+            )))
+            .await
+    }
+
+    fn model_path(&self, workspace_id: &str, model: &str) -> String {
+        if self.via_grad {
+            format!("/v1/deployments/models/{}", seg(model))
+        } else {
+            format!(
+                "/api/v1/workspaces/{}/tasks/{}",
+                seg(workspace_id),
+                seg(model)
+            )
+        }
+    }
+
     /// `POST /api/v1/workspaces/{workspace}/tasks/{model}/versions`: publish `artifact`
     /// (`name@version` or `name@latest`) as a version of `model`, creating the model on first
     /// publish. `version` names the version (default: the artifact's version). Publishing an
