@@ -368,9 +368,9 @@ describe("data model: one queue, artifacts, staged parts, sweeps", () => {
     // 12k metrics past retention (a fleet writes thousands a minute).
     await sql(
       `INSERT INTO grad_job_events (job_id, attempt, type, step, key, payload, created_at)
-       SELECT $1, 1, 'metric', s, s::text, '{}'::jsonb, now() - interval '100 days'
+       SELECT $1, 1, 'metric', s, s::text, '{}'::jsonb, $2::timestamptz - interval '100 days'
        FROM generate_series(1, 12000) s`,
-      [run.id],
+      [run.id, t.clock.now()],
     );
 
     const report = await t.services.maintenance.tick();
