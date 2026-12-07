@@ -1,6 +1,6 @@
 //! Command-line definitions (clap derive). Every command and flag has help text.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 pub const EXIT_CODES: &str = "\
@@ -112,6 +112,24 @@ impl std::fmt::Debug for Global {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Discover subcommands and their arguments. Works offline.
+    Commands {
+        /// Command path, for example: runs examples
+        path: Vec<String>,
+    },
+
+    /// Read the guides bundled with this release. Works offline.
+    Docs {
+        /// Guide to open. Omit to list guides.
+        topic: Option<String>,
+    },
+
+    /// Discover and call the training tools shared with hosted MCP
+    Tools {
+        #[command(subcommand)]
+        action: ToolsCmd,
+    },
+
     /// Sign in (device code, opening your browser) or save an API key
     #[command(after_help = "\
 Examples:
@@ -2616,4 +2634,35 @@ mod tests {
         assert!(!dbg.contains("grad_top_secret_value"), "{}", dbg);
         assert!(dbg.contains("REDACTED"), "{}", dbg);
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ToolsCmd {
+    /// List available training tools
+    List,
+
+    /// Show a tool's input schema, options and matching CLI command
+    Describe {
+        /// Tool name from `grad tools list`
+        name: String,
+    },
+
+    /// Call a training tool using a JSON object
+    Call {
+        /// Tool name from `grad tools list`
+        name: String,
+        /// Read arguments from a JSON file or from stdin with `-`
+        #[arg(long, value_name = "FILE")]
+        input: Option<PathBuf>,
+        /// Format the response. JSON keeps the full response including page metadata.
+        #[arg(long, value_enum, default_value_t = ToolFormat::Json)]
+        format: ToolFormat,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ToolFormat {
+    Json,
+    Table,
+    Csv,
 }

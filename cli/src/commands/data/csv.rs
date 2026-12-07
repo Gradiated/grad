@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use grad_sdk::{Client, DatasetDownloadOptions};
 use serde_json::Value;
 
-use crate::output::{CliError, CliResult};
+use crate::output::{write_csv_row, CliError, CliResult};
 
 const FIELDS: &[&str] = &[
     "id",
@@ -72,7 +72,7 @@ pub(super) async fn download(
 
     let input = BufReader::new(File::open(&source).map_err(|e| io_error(&source, e))?);
     let mut output = BufWriter::new(File::create(&csv).map_err(|e| io_error(target, e))?);
-    write_row(&mut output, FIELDS.iter().copied().chain(["record_json"]))
+    write_csv_row(&mut output, FIELDS.iter().copied().chain(["record_json"]))
         .map_err(|e| io_error(target, e))?;
     for (index, line) in input.lines().enumerate() {
         let line = line.map_err(|e| io_error(&source, e))?;
@@ -94,7 +94,7 @@ pub(super) async fn download(
             None => Cow::Borrowed(""),
         });
         let fields: Vec<_> = fields.collect();
-        write_row(
+        write_csv_row(
             &mut output,
             fields.iter().map(Cow::as_ref).chain([line.as_str()]),
         )
@@ -104,21 +104,4 @@ pub(super) async fn download(
     drop(output);
     fs::rename(&csv, target).map_err(|e| io_error(target, e))?;
     Ok(target.to_path_buf())
-}
-
-fn write_row<'a>(
-    out: &mut impl Write,
-    fields: impl IntoIterator<Item = &'a str>,
-) -> io::Result<()> {
-    for (index, field) in fields.into_iter().enumerate() {
-        if index != 0 {
-            out.write_all(b",")?;
-        }
-        if field.contains([',', '"', '\r', '\n']) {
-            write!(out, "\"{}\"", field.replace('"', "\"\""))?;
-        } else {
-            out.write_all(field.as_bytes())?;
-        }
-    }
-    out.write_all(b"\r\n")
 }

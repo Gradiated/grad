@@ -216,6 +216,9 @@ export const filterExamples = (
     query.filter === "low_confidence";
 
   return examples.filter((example) => {
+    if (query.fold !== undefined && example.fold !== query.fold) return false;
+    if (query.example_id !== undefined && example.id !== query.example_id)
+      return false;
     if (needle && !mentions(example, needle)) return false;
     if (query.pick !== undefined && example.router?.pick !== query.pick) {
       return false;

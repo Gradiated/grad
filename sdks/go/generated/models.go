@@ -2711,6 +2711,10 @@ type ListRunEventsParams struct {
 type ListRunExamplesParams struct {
 	Limit  *int
 	Cursor *string
+	// Fold Only the tuning (selection) or final evaluation (report) fold.
+	Fold *ListRunExamplesParamsFold
+	// ExampleID Only the example with this exact ID from a previous page.
+	ExampleID *string
 	// Q Case-insensitive text in a message or the record id.
 	Q *string
 	// Filter Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts.
@@ -2734,6 +2738,15 @@ const (
 	ListRunExamplesParamsFilterQualityLost   ListRunExamplesParamsFilter = "quality_lost"
 	ListRunExamplesParamsFilterWrong         ListRunExamplesParamsFilter = "wrong"
 	ListRunExamplesParamsFilterLowConfidence ListRunExamplesParamsFilter = "low_confidence"
+)
+
+// ListRunExamplesParamsFold Only the tuning (selection) or final evaluation (report) fold.
+type ListRunExamplesParamsFold string
+
+// Values of ListRunExamplesParamsFold.
+const (
+	ListRunExamplesParamsFoldSelection ListRunExamplesParamsFold = "selection"
+	ListRunExamplesParamsFoldReport    ListRunExamplesParamsFold = "report"
 )
 
 // ListRunMetricsParams holds the query and header parameters of ListRunMetrics.

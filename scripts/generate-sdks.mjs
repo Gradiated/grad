@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { generateAgentTools } from "./codegen/agent-tools.mjs";
 import { generateGoFiles } from "./codegen/go.mjs";
 import { generatePython } from "./codegen/python.mjs";
 import { buildIR, compareStrings, extractOperations, publicIR, toCamel, toPascal, toSnake } from "./codegen/ir.mjs";
@@ -66,11 +67,20 @@ export const generateFromSpec = async (spec, { targets = ["ts", "py", "go", "rs"
 
 export const parseSpecFile = async (specPath) => YAML.parse(await readFile(specPath, "utf8"));
 
-export const generateAllTargets = async (specPath) => generateFromSpec(await parseSpecFile(specPath));
+export const generateAllTargets = async (specPath) => {
+  const spec = await parseSpecFile(specPath);
+  const output = await generateFromSpec(spec);
+  output.files["sdks/rust/src/agent-tools.json"] = generateAgentTools(spec);
+  return output;
+};
 
 const main = async () => {
   const check = process.argv.includes("--check");
   const specPath = path.join(repoRoot, "spec", "openapi.yaml");
+  if (process.argv.includes("--agent-tools")) {
+    process.stdout.write(generateAgentTools(await parseSpecFile(specPath)));
+    return;
+  }
   const { ops, files } = await generateAllTargets(specPath);
 
   if (check) {

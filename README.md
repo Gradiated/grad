@@ -322,6 +322,12 @@ Public container images live on Docker Hub (`gradiated/grad-server` and `gradiat
 
 ## SDKs and CLI
 
+Start with `grad docs agents` for offline automation guides and `grad commands --json`
+for machine-readable command discovery. `grad tools list --json` lists the training
+operations shared with customer MCP. Their input schemas come from the same API
+contract. Use `grad tools call` for exact tool parity and choose JSON, table, or CSV
+output. [CLI agent guide](cli/docs/agents.md)
+
 | Client | Install | Docs |
 | --- | --- | --- |
 | Python | `pip install grad-sdk` ([PyPI](https://pypi.org/project/grad-sdk/)) | [`sdks/python/README.md`](sdks/python/README.md) |
