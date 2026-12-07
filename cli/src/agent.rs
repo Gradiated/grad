@@ -256,7 +256,7 @@ fn display(out: &Out, value: &Value, format: ToolFormat) -> CliResult {
                 for row in rows {
                     let cells: Vec<_> = headers
                         .iter()
-                        .map(|key| cell(row_field(row, *key)))
+                        .map(|key| cell(row_field(row, key)))
                         .collect();
                     output::write_csv_row(&mut stdout, cells.iter().map(String::as_str))?;
                 }
@@ -271,9 +271,8 @@ fn display(out: &Out, value: &Value, format: ToolFormat) -> CliResult {
         ToolFormat::Table => {
             // Prefer scalar fields so tables scan easily. JSON and CSV keep nested detail.
             headers.retain(|key| {
-                rows.iter().any(|row| {
-                    row_field(row, *key).is_some_and(|v| !v.is_array() && !v.is_object())
-                })
+                rows.iter()
+                    .any(|row| row_field(row, key).is_some_and(|v| !v.is_array() && !v.is_object()))
             });
             if headers.is_empty() && !rows.is_empty() {
                 out.line("(no scalar fields; use --json or --format csv)");
@@ -291,7 +290,7 @@ fn display(out: &Out, value: &Value, format: ToolFormat) -> CliResult {
                     .map(|row| {
                         headers
                             .iter()
-                            .map(|key| table_cell(&cell(row_field(row, *key))))
+                            .map(|key| table_cell(&cell(row_field(row, key))))
                             .collect()
                     })
                     .collect(),
