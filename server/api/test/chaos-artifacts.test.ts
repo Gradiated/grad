@@ -170,6 +170,8 @@ describe("chaos: artifacts", () => {
   });
 
   it("a workspace purge interrupted by an S3 outage or a dead replica resumes and finishes", async () => {
+    // S3 timestamps objects using wall time.
+    t.clock.set(new Date());
     await createSftRun(t);
     const job = (await worker.claim())!;
     await worker.complete(
