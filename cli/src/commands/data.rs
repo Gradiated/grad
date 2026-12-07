@@ -1,10 +1,12 @@
 //! `grad models`, `grad datasets`, `grad import`, `grad imports`, `grad render`.
 
+mod csv;
+
 use grad_sdk::{
-    recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
+    recipes, Client, CreateOptions, CursorTrail, DatasetDownloadOptions, DatasetExportFormat,
     FilterDatasetRequest, FilterDatasetRequestSample, HfColumnMapping, ImportFileOptions,
-    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions, RecipeKind,
-    RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
+    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, ListParams, PushOptions,
+    RecipeKind, RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -16,7 +18,7 @@ use super::{more_hint, on_interrupt, page, Ctx};
 use crate::cli::{
     DatasetImportCmd, DatasetsCmd, ImportArgs, ImportWaitArgs, ImportsCmd, ModelsCmd, RenderArgs,
 };
-use crate::output::{join, thousands, usd, when, CliError, CliResult, Out};
+use crate::output::{join, thousands, usd, when, CliError, CliResult, Out, EXIT_NOT_FOUND};
 
 /// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
 fn score_condition(spec: &str) -> CliResult<(String, Value)> {
@@ -235,12 +237,82 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
 }
 
 fn print_dataset(out: &Out, d: &grad_sdk::Dataset) {
-    out.kv(&[
+    let mut fields = vec![
         ("name", d.name.clone()),
+        ("id", d.id.clone()),
         ("version", d.version.to_string()),
+        ("ready version", d.ready_version.to_string()),
         ("records", thousands(d.record_count)),
+        ("created", when(&d.created_at)),
         ("updated", when(&d.updated_at)),
-    ]);
+    ];
+    if let Some(benchmark) = d.metadata.get("benchmark").and_then(|b| b["name"].as_str()) {
+        fields.push(("benchmark", benchmark.to_string()));
+    }
+    if let Some(source) = d.metadata.get("view").and_then(|v| v["source"].as_str()) {
+        fields.push(("view of", source.to_string()));
+    }
+    out.kv(&fields);
+    if d.version > d.ready_version {
+        out.line("The latest version is still merging. Record reads default to the ready version.");
+    }
+    out.line("");
+    out.line(format!(
+        "grad datasets records {} --table --limit 20",
+        d.name
+    ));
+    out.line(format!("grad datasets record {} RECORD_ID --json", d.name));
+    out.line(format!("grad datasets export {} --format csv", d.name));
+    out.line(format!("grad sources list --dataset {}", d.name));
+    out.line(format!("grad imports list --dataset {}", d.name));
+}
+
+fn table_text(text: Option<&str>) -> String {
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        return "-".into();
+    };
+    let mut chars = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch });
+    let mut preview: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
+async fn inspect_record(ctx: &Ctx, name: &str, id: &str, mut version: Option<u64>) -> CliResult {
+    let c = ctx.client().await?;
+    let datasets = c.datasets();
+    let mut trail = CursorTrail::new(format!("GET /v1/datasets/{name}/records"));
+    let mut params = ListParams::default();
+    loop {
+        let res = datasets.records(name, version, &params).await?;
+        if let Some(record) = res.data.iter().find(|r| r.id.as_deref() == Some(id)) {
+            ctx.out
+                .line(format!("{} · version {}", res.dataset, res.version));
+            ctx.out.line(format!("{:#}", json!(record)));
+            return ctx.out.done(&json!({
+                "dataset": res.dataset, "version": res.version, "record": record,
+            }));
+        }
+        params.cursor = trail.advance(
+            params.cursor.as_deref(),
+            res.data.len(),
+            res.next_cursor.as_deref(),
+        )?;
+        if params.cursor.is_none() {
+            return Err(CliError::new(
+                EXIT_NOT_FOUND,
+                "record_not_found",
+                format!(
+                    "no record '{id}' in dataset '{}' version {}",
+                    res.dataset, res.version
+                ),
+            ));
+        }
+        version = Some(res.version as u64);
+    }
 }
 
 pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
@@ -331,13 +403,67 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
         DatasetsCmd::Records {
             name,
             version,
+            table,
             page: p,
         } => {
             let c = ctx.client().await?;
             let res = c.datasets().records(&name, version, &page(&p)).await?;
+            more_hint(
+                out,
+                &format!("/v1/datasets/{}/records", name),
+                &p,
+                res.data.len(),
+                res.next_cursor.as_deref(),
+            )?;
             if !out.json {
-                for r in &res.data {
-                    out.line(serde_json::to_string(r).unwrap_or_default());
+                if table {
+                    if res.data.is_empty() {
+                        out.line(if res.total == 0 {
+                            "No records in this version."
+                        } else {
+                            "No records on this page."
+                        });
+                    } else {
+                        out.table(
+                            &["id", "source", "role", "scores"],
+                            res.data
+                                .iter()
+                                .map(|record| {
+                                    let scores = record.scores.as_ref().map(|scores| {
+                                        scores
+                                            .iter()
+                                            .map(|(name, score)| format!("{name}={score}"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    });
+                                    vec![
+                                        record
+                                            .id
+                                            .as_ref()
+                                            .map(|id| {
+                                                if id.chars().any(char::is_control) {
+                                                    json!(id).to_string()
+                                                } else {
+                                                    id.clone()
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "-".into()),
+                                        table_text(record.source.as_deref()),
+                                        table_text(record.role.as_ref().map(|role| role.as_str())),
+                                        table_text(scores.as_deref()),
+                                    ]
+                                })
+                                .collect(),
+                        );
+                        out.note(format!(
+                            "detail: grad datasets record {name} RECORD_ID --version {} --json",
+                            res.version
+                        ));
+                    }
+                } else {
+                    for r in &res.data {
+                        out.line(serde_json::to_string(r).unwrap_or_default());
+                    }
                 }
                 out.note(format!(
                     "{} of {} records (version {})",
@@ -346,15 +472,9 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     res.version
                 ));
             }
-            more_hint(
-                out,
-                &format!("/v1/datasets/{}/records", name),
-                &p,
-                res.data.len(),
-                res.next_cursor.as_deref(),
-            )?;
             out.done(&res)
         }
+        DatasetsCmd::Record { name, id, version } => inspect_record(ctx, &name, &id, version).await,
         DatasetsCmd::Render(a) => render(ctx, a).await,
         DatasetsCmd::Score {
             dataset,
@@ -441,12 +561,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             version,
         } => {
             let parquet = format == "parquet";
-            let path = output.unwrap_or_else(|| {
-                PathBuf::from(format!(
-                    "{name}.{}",
-                    if parquet { "parquet" } else { "jsonl" }
-                ))
-            });
+            let path = output.unwrap_or_else(|| PathBuf::from(format!("{name}.{format}")));
             let opts = DatasetDownloadOptions {
                 format: if parquet {
                     DatasetExportFormat::Parquet
@@ -457,7 +572,11 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 ..Default::default()
             };
             let c = ctx.client().await?;
-            let written = c.datasets().download(&name, &path, &opts).await?;
+            let written = if format == "csv" {
+                csv::download(&c, &name, &path, &opts).await?
+            } else {
+                c.datasets().download(&name, &path, &opts).await?
+            };
             out.line(format!("✓ Wrote {} to {}", name, written.display()));
             out.done(&json!({ "dataset": name, "path": written, "format": format }))
         }

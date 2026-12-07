@@ -228,6 +228,13 @@ pub fn stdout(args: std::fmt::Arguments) {
     let _ = o.flush();
 }
 
+/// Flush a compact JSON record so a pipe can read it while the command runs.
+pub fn jsonl(record: &impl Serialize) {
+    if let Ok(line) = serde_json::to_string(record) {
+        stdout(format_args!("{line}\n"));
+    }
+}
+
 impl Out {
     pub fn new(json: bool) -> Self {
         Out {

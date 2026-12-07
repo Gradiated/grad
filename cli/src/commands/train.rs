@@ -1,5 +1,8 @@
 //! `grad train` and `grad runs`.
 
+mod examples;
+mod inspection;
+
 use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
     Error as SdkError, EvalReport, ListParams, MetricPoint, MetricsQuery, Page, PhaseEvent,
@@ -388,7 +391,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let req = build_request(&a.spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
-    if a.wait && !out.json {
+    if a.wait && !out.json && !a.progress_jsonl {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
                 "✓ Dataset {}: {} records (version {})",
@@ -423,14 +426,20 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         out.line(format!("  Follow it: grad runs watch {}", run.id));
         return out.done(&run);
     }
-    let finished = follow_run(ctx, &c, &run, Duration::from_secs(a.timeout)).await?;
-    let artifact = report_finished(ctx, &c, &finished).await;
-    out.done(&json!({ "run": finished, "artifact": artifact }))
+    follow_and_report(
+        ctx,
+        &c,
+        &run,
+        Duration::from_secs(a.timeout),
+        a.progress_jsonl,
+    )
+    .await
 }
 
 struct Live {
     tty: bool,
     json: bool,
+    progress_jsonl: bool,
     last_print: Option<Instant>,
     total: i64,
     open_line: bool,
@@ -532,6 +541,10 @@ impl Live {
     }
 
     fn event(&mut self, ev: &RunEvent) {
+        if self.progress_jsonl {
+            output::jsonl(ev);
+            return;
+        }
         if self.json {
             return;
         }
@@ -618,8 +631,20 @@ impl Live {
 
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
 /// lines otherwise. Returns the terminal run or a typed error.
-async fn follow_run(ctx: &Ctx, c: &Client, run: &Run, timeout: Duration) -> CliResult<Run> {
-    let res = if tui::enabled(ctx.out.json, ctx.global.plain) {
+async fn follow_run(
+    ctx: &Ctx,
+    c: &Client,
+    run: &Run,
+    timeout: Duration,
+    progress_jsonl: bool,
+) -> CliResult<Run> {
+    let res = if run.status.is_terminal() {
+        if run.status == RunStatus::Completed {
+            Ok(run.clone())
+        } else {
+            Err(SdkError::RunFailed(Box::new(run.clone())))
+        }
+    } else if !progress_jsonl && tui::enabled(ctx.out.json, ctx.global.plain) {
         match tui::follow(c, run, timeout).await? {
             tui::Outcome::Finished(r) if r.status == RunStatus::Completed => Ok(r),
             tui::Outcome::Finished(r) => Err(SdkError::RunFailed(Box::new(r))),
@@ -641,7 +666,7 @@ async fn follow_run(ctx: &Ctx, c: &Client, run: &Run, timeout: Duration) -> CliR
             }),
         }
     } else {
-        follow_lines(ctx, c, run, timeout).await
+        follow_lines(ctx, c, run, timeout, progress_jsonl).await
     };
     match res {
         Ok(r) => Ok(r),
@@ -670,34 +695,38 @@ async fn follow_run(ctx: &Ctx, c: &Client, run: &Run, timeout: Duration) -> CliR
     }
 }
 
-/// The plain readout: one line per metric (rewritten in place on a TTY).
+/// The headless readout, or the plain readout (rewritten in place on a TTY).
 async fn follow_lines(
     ctx: &Ctx,
     c: &Client,
     run: &Run,
     timeout: Duration,
+    progress_jsonl: bool,
 ) -> Result<Run, SdkError> {
     let out = &ctx.out;
     on_interrupt(format!(
         "stopped following; run {} keeps going on the server (`grad runs watch {}` to follow it, `grad runs cancel {}` to stop)",
         run.id, run.id, run.id
     ));
-    let split = &run.resolved_config.split;
-    if split.train_records + split.eval_records > 0 {
+    if !progress_jsonl {
+        let split = &run.resolved_config.split;
+        if split.train_records + split.eval_records > 0 {
+            out.line(format!(
+                "✓ Split: {} train / {} eval ({})",
+                thousands(split.train_records),
+                thousands(split.eval_records),
+                split.strategy.as_str().replace('_', " ")
+            ));
+        }
         out.line(format!(
-            "✓ Split: {} train / {} eval ({})",
-            thousands(split.train_records),
-            thousands(split.eval_records),
-            split.strategy.as_str().replace('_', " ")
+            "  Run {}: {} on {}, {} steps",
+            run.id, run.recipe_kind, run.resolved_config.model, run.total_steps
         ));
     }
-    out.line(format!(
-        "  Run {}: {} on {}, {} steps",
-        run.id, run.recipe_kind, run.resolved_config.model, run.total_steps
-    ));
     let mut live = Live {
         tty: out.tty,
-        json: out.json,
+        json: out.json || progress_jsonl,
+        progress_jsonl,
         last_print: None,
         total: run.total_steps,
         open_line: false,
@@ -742,14 +771,16 @@ async fn follow_events(
             }
         };
         match ev {
-            Some(Ok(RunEvent::Completed(done))) => {
-                return if done.run.status == RunStatus::Completed {
-                    Ok(done.run)
-                } else {
-                    Err(SdkError::RunFailed(Box::new(done.run)))
-                };
+            Some(Ok(ev)) => {
+                live.event(&ev);
+                if let RunEvent::Completed(done) = ev {
+                    return if done.run.status == RunStatus::Completed {
+                        Ok(done.run)
+                    } else {
+                        Err(SdkError::RunFailed(Box::new(done.run)))
+                    };
+                }
             }
-            Some(Ok(ev)) => live.event(&ev),
             Some(Err(e)) => return Err(e),
             // The stream ends only after `completed` or an error; re-read to be sure.
             None => {
@@ -763,9 +794,48 @@ async fn follow_events(
     }
 }
 
-/// Print the trained/eval/artifact readout; returns the artifact when there is one.
-async fn report_finished(ctx: &Ctx, c: &Client, run: &Run) -> Option<Artifact> {
-    let out = &ctx.out;
+async fn follow_and_report(
+    ctx: &Ctx,
+    c: &Client,
+    run: &Run,
+    timeout: Duration,
+    progress_jsonl: bool,
+) -> CliResult {
+    if progress_jsonl {
+        output::jsonl(&json!({"type": "snapshot", "run_id": run.id, "run": run}));
+    }
+    let finished = match follow_run(ctx, c, run, timeout, progress_jsonl).await {
+        Ok(finished) => finished,
+        Err(err) => {
+            if progress_jsonl {
+                output::jsonl(&json!({
+                    "type": "error", "run_id": run.id, "error": err.envelope()["error"]
+                }));
+            }
+            return Err(err);
+        }
+    };
+    let artifact = match &finished.artifact_id {
+        Some(id) => c.artifacts().get(id).await.ok(),
+        None => None,
+    };
+    if progress_jsonl {
+        output::jsonl(&json!({
+            "type": "result", "run_id": finished.id, "run": finished, "artifact": artifact
+        }));
+        return Ok(());
+    }
+    print_finished(&ctx.out, &finished, artifact.as_ref());
+    ctx.out
+        .done(&json!({ "run": finished, "artifact": artifact }))
+}
+
+fn print_finished(out: &Out, run: &Run, artifact: Option<&Artifact>) {
+    if out.json {
+        return;
+    }
+    out.line("");
+    out.line(format!("Training complete · {}", run.name));
     let secs = elapsed_secs(&run.created_at, run.finished_at.as_deref());
     out.line(format!(
         "✓ Trained {} {} in {} (~{} tokens, {})",
@@ -775,24 +845,26 @@ async fn report_finished(ctx: &Ctx, c: &Client, run: &Run) -> Option<Artifact> {
         compact(run.tokens_processed),
         usd(run.cost_usd)
     ));
-    if let Some(report) = &run.eval_report {
-        print_report(out, report);
-        if serde_json::to_value(report)
-            .ok()
-            .and_then(|v| v.get("routes_any_traffic").and_then(Value::as_bool))
-            == Some(false)
-        {
-            out.line(
-                "! The router routes no traffic: every request goes to the fallback model. \
-                 Add records, or raise --max-quality-drop.",
-            );
-        }
+    out.line(format!(
+        "  {} / {} steps · {} v{} · {}",
+        thousands(run.current_step),
+        thousands(run.total_steps),
+        run.dataset_name,
+        run.dataset_version,
+        run.id
+    ));
+    inspection::write_results(out, run);
+    if run
+        .eval_report
+        .as_ref()
+        .is_some_and(|report| report.routes_any_traffic == Some(false))
+    {
+        out.line(
+            "! The router sends every request to the fallback model. \
+             Add records, or raise --max-quality-drop.",
+        );
     }
-    let artifact = match &run.artifact_id {
-        Some(id) => c.artifacts().get(id).await.ok(),
-        None => None,
-    };
-    match &artifact {
+    match artifact {
         Some(a) => {
             out.line(format!("✓ Exported artifact {}", a.reference()));
             if a.format == ArtifactFormat::Reference {
@@ -815,7 +887,12 @@ async fn report_finished(ctx: &Ctx, c: &Client, run: &Run) -> Option<Artifact> {
             }
         }
     }
-    artifact
+    out.line("");
+    out.line(format!("  View results  grad runs view {}", run.id));
+    out.line(format!("  Inspect here  grad runs get {}", run.id));
+    if run.artifact_id.is_some() && artifact.is_none_or(|a| a.format != ArtifactFormat::Reference) {
+        out.line(format!("  Deploy        grad deploy {}", run.id));
+    }
 }
 
 /// Bookkeeping keys the report's "selected" line sums up.
@@ -1219,57 +1296,6 @@ pub(crate) fn attempt_of(r: &Run) -> String {
     }
 }
 
-fn print_run(out: &Out, r: &Run) {
-    let mut rows = vec![
-        ("id", r.id.clone()),
-        ("name", r.name.clone()),
-        ("status", r.status.to_string()),
-        ("recipe", r.recipe_kind.to_string()),
-        ("model", r.resolved_config.model.clone()),
-        (
-            "dataset",
-            format!("{} v{}", r.dataset_name, r.dataset_version),
-        ),
-        (
-            "progress",
-            format!(
-                "step {}/{} (attempt {})",
-                r.current_step,
-                r.total_steps,
-                attempt_of(r)
-            ),
-        ),
-        ("tokens", thousands(r.tokens_processed)),
-        (
-            "cost",
-            format!(
-                "{}{}",
-                usd(r.cost_usd),
-                r.max_cost_usd
-                    .map(|c| format!(" of {} cap", usd(c)))
-                    .unwrap_or_default()
-            ),
-        ),
-        ("artifact", opt(&r.artifact_id)),
-        ("error", opt(&r.error)),
-        ("created", when(&r.created_at)),
-        (
-            "finished",
-            r.finished_at
-                .as_deref()
-                .map(when)
-                .unwrap_or_else(|| "-".into()),
-        ),
-    ];
-    if let Some(url) = &r.console_url {
-        rows.push(("console", url.clone()));
-    }
-    out.kv(&rows);
-    if let Some(rep) = &r.eval_report {
-        print_report(out, rep);
-    }
-}
-
 fn metric_rows(points: &[MetricPoint]) -> Vec<Vec<String>> {
     points
         .iter()
@@ -1463,8 +1489,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                     output::stdout(format_args!("{}", text));
                     return Ok(());
                 }
-                print_run(out, &r);
-                out.done(&r)
+                inspection::show(out, &r)
             }
             ResolvedTarget::Trainer(t) => {
                 if yaml {
@@ -1475,6 +1500,15 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                 super::trainers::show_trainer(out, &c, *t, ops.unwrap_or(20)).await
             }
         },
+        RunsCmd::Examples(args) => examples::show(&c, out, args).await,
+        RunsCmd::Deployments {
+            run,
+            model,
+            all_models,
+        } => {
+            let r = resolve_run(&c, out, &run).await?;
+            inspection::deployments(ctx, &c, &r, model, all_models).await
+        }
         RunsCmd::Metrics {
             run,
             follow,
@@ -1550,22 +1584,23 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             }
             out.done(&json!({ "run_id": id, "events": collected }))
         }
-        RunsCmd::Wait { run, timeout } | RunsCmd::Watch { run, timeout } => {
+        RunsCmd::Wait {
+            run,
+            timeout,
+            progress_jsonl,
+        }
+        | RunsCmd::Watch {
+            run,
+            timeout,
+            progress_jsonl,
+        } => {
+            let timeout = Duration::from_secs(timeout);
             match resolve_run_or_trainer(&c, out, &run).await? {
                 ResolvedTarget::Run(r) => {
-                    if r.status.is_terminal() {
-                        if r.status != RunStatus::Completed {
-                            return Err(SdkError::RunFailed(r).into());
-                        }
-                        let art = report_finished(ctx, &c, &r).await;
-                        return out.done(&json!({ "run": r, "artifact": art }));
-                    }
-                    let finished = follow_run(ctx, &c, &r, Duration::from_secs(timeout)).await?;
-                    let art = report_finished(ctx, &c, &finished).await;
-                    out.done(&json!({ "run": finished, "artifact": art }))
+                    follow_and_report(ctx, &c, &r, timeout, progress_jsonl).await
                 }
                 ResolvedTarget::Trainer(t) => {
-                    super::trainers::watch_trainer(ctx, &c, *t, Duration::from_secs(timeout)).await
+                    super::trainers::watch_trainer(ctx, &c, *t, timeout, progress_jsonl).await
                 }
             }
         }
@@ -1592,6 +1627,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             max_cost_usd,
             wait,
             timeout,
+            progress_jsonl,
         } => {
             let cap = positive(max_cost_usd, "--max-cost-usd")?;
             let r = resolve_run_to_change(&c, &run, latest, "resume", |r| {
@@ -1600,18 +1636,18 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             .await?;
             let r = c.runs().resume(&r.id, cap).await?;
             // The next claim starts a new attempt; `attempt` is still the last one.
-            out.line(format!(
-                "✓ Resumed run {} ({}; next attempt {})",
-                r.id,
-                r.status,
-                r.attempt + 1
-            ));
+            if !progress_jsonl {
+                out.line(format!(
+                    "✓ Resumed run {} ({}; next attempt {})",
+                    r.id,
+                    r.status,
+                    r.attempt + 1
+                ));
+            }
             if !wait {
                 return out.done(&r);
             }
-            let finished = follow_run(ctx, &c, &r, Duration::from_secs(timeout)).await?;
-            let art = report_finished(ctx, &c, &finished).await;
-            out.done(&json!({ "run": finished, "artifact": art }))
+            follow_and_report(ctx, &c, &r, Duration::from_secs(timeout), progress_jsonl).await
         }
         RunsCmd::Checkpoints { run, page: p } => {
             let r = resolve_run(&c, out, &run).await?;
@@ -1887,6 +1923,7 @@ mod tests {
         let mut live = Live {
             tty: true,
             json: false,
+            progress_jsonl: false,
             last_print: None,
             total: 2,
             open_line: false,

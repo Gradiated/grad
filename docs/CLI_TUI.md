@@ -2,6 +2,8 @@
 
 Running `grad train --wait`, `grad runs watch RUN`, `grad runs wait RUN`, or `grad runs resume RUN --wait` in an interactive terminal opens a live full-screen monitor.
 
+Use `grad runs watch RUN --progress-jsonl` to stream progress to an agent or script as one JSON object per line. `grad train --wait --progress-jsonl`, `grad runs wait RUN --progress-jsonl` and `grad runs resume RUN --wait --progress-jsonl` use the same stream. A managed run emits a `snapshot`, its typed run events, then a `result` or `error`. Interactive trainer watches emit changing `snapshot` records followed by a `result` or `error`. The ordinary `--json` flag still returns a single final envelope. After a successful run the terminal summary shows the results and the exact `grad runs view RUN` and `grad deploy RUN` commands where applicable.
+
 It displays the active phase and elapsed time (queued with queue position or GPU requirements, starting, loading weights, training, evaluating, uploading), step and budget progress bars, train/eval loss curves with a learning-rate sparkline, checkpoints, and the event log. When a run is interrupted by a spot reclaim or worker loss, the event log records the reason and the phase line tracks the new attempt.
 
 The display uses only your terminal's native ANSI palette with no painted background, so it adapts cleanly to light and dark themes (`NO_COLOR=1` disables color entirely). Updates render cleanly over SSH and inside tmux without flicker.

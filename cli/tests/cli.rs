@@ -1231,12 +1231,16 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
         "⚠ wandb logger disabled",
         "step     2/2",
         "eval 0.4",
+        "Training complete · support-router",
         "✓ Trained qwen/qwen3-0.6b router in 42s (~1.1M tokens",
-        "Eval report:",
-        "fallback quality",
+        "Router results",
+        "qwen/qwen3-32b",
         "! small eval split",
         "✓ Exported artifact support-router@2026-11-26-1",
         "Next: grad artifacts download support-router@2026-11-26-1 --output ./support-router",
+        "grad runs view run_1",
+        "grad runs get run_1",
+        "grad deploy run_1",
     ] {
         assert!(
             r.stdout.contains(needle),
@@ -1278,6 +1282,170 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("Follow it: grad runs watch run_1"));
+}
+
+#[test]
+fn progress_jsonl_streams_managed_run_events_and_the_result() {
+    let srv = api();
+    let sb = Sandbox::new("progress-jsonl");
+    let args = [
+        "train",
+        "--dataset",
+        "support-prod",
+        "--name",
+        "support-router",
+        "--recipe",
+        "router",
+        "--progress-jsonl",
+    ];
+    let u = Some(srv.url.as_str());
+    let r = run(sb.grad(u), &args);
+    expect(&r, 2);
+    assert!(r.stderr.contains("--wait"));
+    let r = run(
+        sb.grad(u),
+        &[args.as_slice(), &["--wait", "--json"]].concat(),
+    );
+    expect(&r, 2);
+    assert!(r.stderr.contains("--progress-jsonl"));
+    assert_eq!(srv.count("POST", "/v1/runs"), 0);
+
+    let r = run(sb.grad(u), &[args.as_slice(), &["--wait"]].concat());
+    expect(&r, 0);
+    let lines: Vec<Value> = r
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["type"], "snapshot");
+    assert_eq!(lines[0]["run"]["status"], "queued");
+    assert!(lines.iter().all(|line| line["run_id"] == "run_1"));
+    assert!(lines
+        .iter()
+        .any(|line| line["phase"] == "waiting_for_compute"));
+    assert!(lines
+        .iter()
+        .any(|line| line["type"] == "metric" && line["metric"]["step"] == 2));
+    assert!(lines
+        .iter()
+        .any(|line| line["type"] == "checkpoint" && line["checkpoint_id"] == "ckpt_1"));
+    assert!(lines
+        .iter()
+        .any(|line| line["type"] == "attempt" && line["event"] == "interrupted"));
+    assert_eq!(lines[lines.len() - 2]["type"], "completed");
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["run"]["status"], "completed");
+    assert_eq!(result["artifact"]["id"], "art_1");
+}
+
+#[test]
+fn progress_jsonl_watch_flushes_metrics_before_the_run_can_finish() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::{mpsc, Mutex};
+
+    let (release, ready) = mpsc::channel();
+    let ready = Mutex::new(ready);
+    let srv = MockServer::start(move |r| match r.path() {
+        "/v1/runs/run_1" => Reply::json(200, run_obj("run_1", "support-router", "running")),
+        "/v1/runs/run_1/events" => {
+            let events = if r.header("last-event-id") == Some("1") {
+                if ready
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .is_err()
+                {
+                    return Reply::Drop;
+                }
+                vec![completed_ev(
+                    "run_1",
+                    1,
+                    run_obj("run_1", "support-router", "completed"),
+                )]
+            } else {
+                vec![metric_ev("run_1", 1, 1)]
+            };
+            Reply::Stream {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                chunks: vec![(Duration::ZERO, sse_body(&events))],
+            }
+        }
+        _ => handler(r),
+    });
+    let sb = Sandbox::new("progress-jsonl-flush");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("grad"))
+        .env("HOME", &sb.dir)
+        .env("XDG_CONFIG_HOME", sb.dir.join("xdg"))
+        .env("GRADIATED_BASE_URL", &srv.url)
+        .env("GRADIATED_API_KEY", "grad_cli_test")
+        .env_remove("GRADIATED_PROFILE")
+        .args([
+            "runs",
+            "watch",
+            "run_1",
+            "--progress-jsonl",
+            "--timeout",
+            "10",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(lines.next().unwrap()["type"], "snapshot");
+    let progress = lines.next().unwrap();
+    assert_eq!(progress["type"], "metric");
+    assert_eq!(progress["metric"]["step"], 1);
+    release.send(()).unwrap();
+    assert_eq!(lines.next().unwrap()["type"], "completed");
+    assert_eq!(lines.next().unwrap()["type"], "result");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn progress_jsonl_watch_distinguishes_timeout_from_terminal_failure() {
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/runs/run_active" => Reply::json(200, run_obj("run_active", "active", "running")),
+        "/v1/runs/run_active/events" => Reply::Stream {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            chunks: vec![(
+                Duration::from_secs(2),
+                sse_body(&[metric_ev("run_active", 1, 1)]),
+            )],
+        },
+        "/v1/runs/run_failed" => Reply::json(200, run_obj("run_failed", "failed", "failed")),
+        _ => handler(r),
+    });
+    let sb = Sandbox::new("progress-jsonl-watch");
+    let u = Some(srv.url.as_str());
+    for (id, exit, expected_code, status) in [
+        ("run_active", 1, "wait_timeout", "running"),
+        ("run_failed", 7, "run_failed", "failed"),
+    ] {
+        let r = run(
+            sb.grad(u),
+            &["runs", "watch", id, "--progress-jsonl", "--timeout", "0"],
+        );
+        expect(&r, exit);
+        let lines: Vec<Value> = r
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["type"], "snapshot");
+        assert_eq!(lines[0]["run"]["status"], status);
+        let error = lines.last().unwrap();
+        assert_eq!(error["run_id"], id);
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["error"]["exit_code"], exit);
+        assert_eq!(error["error"]["code"], expected_code);
+        assert_eq!(r.err_json()["error"]["code"], expected_code);
+    }
 }
 
 #[cfg(unix)]
@@ -1392,7 +1560,10 @@ fn runs_commands() {
     let r = run(sb.grad(u), &["runs", "inspect", "support-router"]);
     expect(&r, 0);
     assert!(
-        r.stdout.contains("status") && r.stdout.contains("completed"),
+        r.stdout.contains("support-router  ·  completed")
+            && r.stdout.contains("Router results")
+            && r.stdout.contains("grad runs examples run_1")
+            && r.stdout.contains("grad artifacts get art_1"),
         "{}",
         r.stdout
     );
@@ -1505,6 +1676,119 @@ fn runs_commands() {
     assert!(r.stdout.contains("support-router@2026-11-26-1"));
     let r = run(sb.grad(u), &["runs", "inspect", "run_404"]);
     expect(&r, 4);
+}
+
+#[test]
+fn run_inspection_preserves_the_json_fields_and_uses_report_fold_counts() {
+    let mut body = run_obj("run_1", "support-router", "completed");
+    body["artifact_id"] = json!("support-router@v1");
+    body["eval_report"]["router"] =
+        json!({"data": {"prompts": {"train": 220, "selection": 108, "report": 26}}});
+    body["eval_report"]["candidate_breakdown"] = json!({
+        "qwen/qwen3-8b": {"routed_count": 26, "routed_share": 1},
+        "qwen/qwen3-32b": {"routed_count": 0, "routed_share": 0}
+    });
+    body["eval_report"]["pareto_summary"] =
+        json!({"offload_rate": 1, "cost_savings_pct": 0.4, "quality_drop": 0.02});
+    let fixture = body.clone();
+    let srv = MockServer::start(
+        move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/v1/runs/run_1") => Reply::json(200, fixture.clone()),
+            _ => Reply::problem(404, "unexpected_request", request.path()),
+        },
+    );
+    let sb = Sandbox::new("run-inspection");
+    let get = |args: &[&str]| run(sb.grad(Some(&srv.url)), args);
+    let human = get(&["runs", "get", "run_1"]);
+    expect(&human, 0);
+    for text in [
+        "26 prompts",
+        "108 prompts",
+        "estimated savings",
+        "40.0%",
+        "-2 pts",
+        "grad runs deployments run_1",
+    ] {
+        assert!(
+            human.stdout.contains(text),
+            "missing {text}: {}",
+            human.stdout
+        );
+    }
+    let structured = get(&["runs", "get", "run_1", "--json"]);
+    expect(&structured, 0);
+    let mut envelope = structured.json();
+    assert_eq!(envelope["ok"], true);
+    let commands = envelope["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("commands")
+        .unwrap();
+    assert_eq!(commands["artifact"], "grad artifacts get support-router@v1");
+    assert_eq!(commands["examples"], "grad runs examples run_1");
+    let previous: grad_sdk::Run = serde_json::from_value(body).unwrap();
+    assert_eq!(envelope["data"], serde_json::to_value(previous).unwrap());
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 2);
+}
+
+#[test]
+fn runs_deployments_finds_renamed_versions_by_artifact_and_never_writes() {
+    let srv = MockServer::start(|request| {
+        assert_eq!(request.method, "GET");
+        match request.path() {
+            "/v1/runs/run_1" => {
+                let mut run = run_obj("run_1", "support-router", "completed");
+                run["artifact_id"] = json!("support-router@v1");
+                Reply::json(200, run)
+            }
+            "/v1/runs/run_2" => Reply::json(200, run_obj("run_2", "another-run", "running")),
+            "/api/v1/credentials/current" => Reply::json(
+                200,
+                json!({"workspace_id": "ws", "organization_slug": "team"}),
+            ),
+            "/api/v1/workspaces/ws/tasks" => Reply::json(
+                200,
+                json!({"data":[{"name":"custom-router"},{"name":"support-router"},{"name":"private"}]}),
+            ),
+            "/api/v1/workspaces/ws/tasks/support-router/versions" => Reply::json(
+                200,
+                json!({"data":[{"id":"other-run","name":"v1","is_production":true,"adapter":{"source":{"artifact_id":"support-router@v2"}}}]}),
+            ),
+            "/api/v1/workspaces/ws/tasks/custom-router/versions" => Reply::json(
+                200,
+                json!({"data":[{"id":"matched-version","name":"renamed-v4","is_production":true,"status":"available","adapter":{"source":{"artifact_id":"support-router@v1"}}}]}),
+            ),
+            "/api/v1/workspaces/ws/tasks/private/versions" => {
+                Reply::problem(403, "forbidden", "model read scope required")
+            }
+            _ => Reply::problem(404, "not_found", "missing"),
+        }
+    });
+    let sb = Sandbox::new("run-deployments");
+    let lookup = |args: &[&str]| run(sb.grad(Some(&srv.url)), args);
+    let pending = lookup(&["runs", "deployments", "run_2", "--json"]);
+    expect(&pending, 0);
+    assert_eq!(pending.json()["data"]["lookup_scope"], "no_artifact");
+    assert_eq!(srv.count("GET", "/api/v1/credentials/current"), 0);
+
+    let default = lookup(&["runs", "deployments", "run_1", "--json"]);
+    expect(&default, 0);
+    assert_eq!(default.json()["data"]["versions"], json!([]));
+    assert_eq!(default.json()["data"]["complete"], true);
+
+    let all = lookup(&["runs", "deployments", "run_1", "--all-models", "--json"]);
+    expect(&all, 0);
+    let result = all.json();
+    assert_eq!(result["data"]["lookup_scope"], "workspace");
+    assert_eq!(result["data"]["complete"], false);
+    assert!(result["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("model read scope required"));
+    let versions = result["data"]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0]["model_id"], "team/custom-router/renamed-v4");
+    assert_eq!(versions[0]["is_production"], true);
 }
 
 #[test]
@@ -3100,6 +3384,215 @@ fn artifact_upload_import_delete_and_keys() {
     assert!(r.stdout.contains("key_1"));
     let r = run(sb.grad(u), &["keys", "revoke", "key_1"]);
     expect(&r, 0);
+}
+
+#[test]
+fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
+    let dataset = json!({
+        "id": "ds_123", "workspace_id": "ws_1", "name": "support-prod",
+        "version": 4, "ready_version": 3, "record_count": 2,
+        "created_at": "2026-11-25T09:00:00Z", "updated_at": "2026-11-26T09:00:00Z",
+        "metadata": {"view": {"source": "support-unfiltered"}}
+    });
+    let record = json!({
+        "id": "rec_2", "source": "import", "scores": {"resolved": 0.9},
+        "state": {"text": "synthetic ticket with private-style content"}
+    });
+    let metadata = dataset.clone();
+    let target = record.clone();
+    let srv = MockServer::start(move |request| match request.path() {
+        "/v1/datasets/support-prod" => Reply::json(200, metadata.clone()),
+        "/v1/datasets/support-prod/records" if request.query().contains("cursor=second") => {
+            Reply::json(
+                200,
+                json!({"dataset": "support-prod", "version": 3, "total": 2,
+                       "data": [target.clone()], "next_cursor": null}),
+            )
+        }
+        "/v1/datasets/support-prod/records" => Reply::json(
+            200,
+            json!({"dataset": "support-prod", "version": 3, "total": 2,
+                   "data": [{"id": "rec_1"}], "next_cursor": "second"}),
+        ),
+        "/v1/datasets/empty/records" => Reply::json(
+            200,
+            json!({"dataset": "empty", "version": 0, "total": 0,
+                   "data": [], "next_cursor": null}),
+        ),
+        _ => Reply::problem(404, "not_found", "nope"),
+    });
+    let sb = Sandbox::new("dataset-drilldown");
+    let url = Some(srv.url.as_str());
+
+    let r = run(sb.grad(url), &["datasets", "get", "support-prod", "--json"]);
+    expect(&r, 0);
+    assert_eq!(r.json(), json!({"ok": true, "data": dataset}));
+    assert_eq!(srv.count("GET", "/v1/datasets/support-prod/records"), 0);
+
+    let r = run(sb.grad(url), &["datasets", "get", "support-prod"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("ready version  3"), "{}", r.stdout);
+    assert!(r.stdout.contains("support-unfiltered"), "{}", r.stdout);
+    assert!(r
+        .stdout
+        .contains("grad datasets export support-prod --format csv"));
+
+    let r = run(
+        sb.grad(url),
+        &["datasets", "records", "support-prod", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["next_cursor"], "second");
+    assert_eq!(r.json()["data"]["total"], 2);
+
+    let r = run(
+        sb.grad(url),
+        &[
+            "datasets",
+            "records",
+            "support-prod",
+            "--table",
+            "--cursor",
+            "second",
+        ],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("rec_2"));
+    assert!(r.stdout.contains("resolved=0.9"));
+    assert!(!r.stdout.contains("synthetic ticket"));
+    assert!(r
+        .stderr
+        .contains("grad datasets record support-prod RECORD_ID --version 3"));
+
+    let r = run(
+        sb.grad(url),
+        &["datasets", "records", "support-prod", "--cursor", "second"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(r.stdout.trim()).unwrap(),
+        record
+    );
+
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "support-prod", "rec_2", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        r.json(),
+        json!({"ok": true, "data": {
+            "dataset": "support-prod", "version": 3, "record": record
+        }})
+    );
+    let request = srv
+        .last("GET", "/v1/datasets/support-prod/records")
+        .unwrap();
+    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("version=3"));
+
+    let r = run(
+        sb.grad(url),
+        &[
+            "datasets",
+            "record",
+            "support-prod",
+            "rec_missing",
+            "--json",
+        ],
+    );
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "record_not_found");
+
+    let r = run(sb.grad(url), &["datasets", "records", "empty", "--table"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("No records in this version."));
+}
+
+#[test]
+fn dataset_csv_export_reuses_jsonl_and_preserves_a_complete_record() {
+    use std::io::Write;
+
+    let gz = |s: &str| {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(s.as_bytes()).unwrap();
+        writer.finish().unwrap()
+    };
+    let record = json!({"id": "rec_1", "prompt": "Hi, \"there\"\r\n🌱",
+                        "state": {"text": "ticket"}, "future_field": [1, 2]});
+    let line = record.to_string();
+    let good = gz(&format!("{line}\n"));
+    let bad = gz("{invalid}\n");
+    let srv = MockServer::start(move |r| {
+        let host = format!("http://{}", r.header("host").unwrap());
+        match (r.method.as_str(), r.path()) {
+            ("POST", path) if path.ends_with("/exports") => {
+                let dataset = path.split('/').nth(3).unwrap();
+                let files = if dataset == "empty" {
+                    json!([])
+                } else {
+                    json!([{"url": format!("{host}/files/{dataset}"), "bytes": 1, "rows": 1}])
+                };
+                Reply::json(
+                    202,
+                    json!({"id": "dse_1", "dataset": dataset,
+                    "version": 3, "format": "jsonl", "status": "completed", "files": files}),
+                )
+            }
+            ("GET", "/files/support-prod") => Reply::bytes(200, vec![], good.clone()),
+            ("GET", "/files/broken") => Reply::bytes(200, vec![], bad.clone()),
+            _ => Reply::problem(404, "not_found", "nope"),
+        }
+    });
+    let sb = Sandbox::new("dataset-csv");
+    let url = Some(srv.url.as_str());
+    let file = sb.path("exports/support.csv");
+    let args = [
+        "--format",
+        "csv",
+        "--version",
+        "3",
+        "-o",
+        file.to_str().unwrap(),
+        "--json",
+    ];
+    let r = run(
+        sb.grad(url),
+        &[&["datasets", "export", "support-prod"][..], &args].concat(),
+    );
+    expect(&r, 0);
+    assert_eq!(
+        r.json()["data"],
+        json!({"dataset": "support-prod", "format": "csv", "path": file})
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/datasets/support-prod/exports")
+            .unwrap()
+            .json(),
+        json!({"version": 3, "format": "jsonl"})
+    );
+    let header = "id,source,timestamp,session_id,group_id,prompt,completion,messages,state,questions,expected_output,scores,metadata,record_json\r\n";
+    let csv = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(csv, format!("{header}rec_1,,,,,\"Hi, \"\"there\"\"\r\n🌱\",,,\"{{\"\"text\"\":\"\"ticket\"\"}}\",,,,,\"{}\"\r\n", line.replace('"', "\"\"")));
+
+    let r = run(
+        sb.grad(url),
+        &[&["datasets", "download", "broken"][..], &args].concat(),
+    );
+    expect(&r, 1);
+    assert_eq!(r.err_json()["error"]["code"], "invalid_export");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), csv);
+    assert_eq!(std::fs::read_dir(sb.path("exports")).unwrap().count(), 1);
+
+    let r = run(
+        sb.grad(url),
+        &["datasets", "export", "empty", "--format", "csv"],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        std::fs::read_to_string(sb.path("empty.csv")).unwrap(),
+        header
+    );
 }
 
 #[test]
@@ -6748,6 +7241,22 @@ fn unified_runs_get_watch_and_stop_auto_dispatch_runs_and_trainers() {
     expect(&r, 0);
     assert_eq!(r.json()["data"]["id"], "trn_watch");
     assert_eq!(r.json()["data"]["status"], "closed");
+
+    // Machine-readable reattachment to the same interactive trainer.
+    watch_polls.store(0, Ordering::SeqCst);
+    let r = run(
+        sb.grad(u),
+        &["runs", "watch", "trn_watch", "--progress-jsonl"],
+    );
+    expect(&r, 0);
+    let lines: Vec<Value> = r
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["trainer"]["status"], "parked");
+    assert_eq!(lines[1]["trainer"]["status"], "closed");
+    assert_eq!(lines[2]["type"], "result");
 
     // 4. `grad runs cancel trn_...` and `grad runs stop trn_...` close the trainer,
     // with and without `--abort`.

@@ -334,6 +334,10 @@ All four SDKs and the CLI share one OpenAPI 3.1 contract ([`spec/openapi.yaml`](
 
 On an interactive terminal, `grad train --wait` and `grad runs watch RUN` open a full-screen run monitor (`q` detaches without stopping the run). Inspect interactive trainers with `grad runs list --kind interactive`, `grad runs get trn_...` and `grad runs stop trn_...`.
 
+Start with `grad runs get RUN` for the training configuration, cost, results and commands for further inspection. `--json` includes the full report and a `commands` object. For routers and decision models, list held-out predictions with `grad runs examples RUN --fold report --limit 10`. Use `--filter`, `--search` and `--cursor` to narrow or page through the results, or `grad runs examples RUN --id EXAMPLE_ID --json` for one complete recorded prediction. `grad runs deployments RUN` checks the artifact's default model. Pass `--model NAME` for a custom name or use a Cloud API key and `--all-models` to look across the workspace. A login can look up the original version name and current production version for each named model.
+
+For datasets, `grad datasets get NAME` shows the available drill-down commands. `grad datasets records NAME --version VERSION --table` previews a pinned version, `grad datasets record NAME RECORD_ID --version VERSION --json` reads one full record, and `grad datasets export NAME --version VERSION --format csv -o records.csv` exports rows with their complete JSON in the `record_json` column.
+
 Open a page of the web UI with `grad ui` (the runs page) or `grad <resource> view` for one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view support-sft`, `grad artifacts view support-sft@latest`). On Gradiated Cloud it opens the console link the server returns for that resource (grad-server owns the console's paths), signed in by your browser's console session; on a local or self-hosted server it opens grad's own web UI with your profile's key handed over once in the URL fragment. `--no-open` prints the URL instead. Every resource group also answers to its singular (`grad run view`, `grad dataset get`, ...).
 
 ## Documentation

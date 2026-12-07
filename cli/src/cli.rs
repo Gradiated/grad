@@ -187,9 +187,10 @@ Examples:
   grad train --dataset ticket-triage --name ticket-triage --recipe decision-model --wait
   grad train -f recipe.yaml --plan
   grad train -f recipe.yaml --set lr_scale=0.5 --wait
+  grad train -f recipe.yaml --wait --progress-jsonl
 
 -f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
---wait streams live metrics and prints the eval report and the download command.")]
+--wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
 
     /// Plan, create, list, get, view, follow and control managed runs and interactive trainers
@@ -599,15 +600,34 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
         #[arg(long, default_value_t = 1000)]
         batch_size: usize,
     },
-    /// Print records of a dataset version
+    /// Page through the merged records in a dataset version
+    #[command(after_help = "\
+Examples:
+  grad datasets records support-prod --table --limit 20
+  grad datasets records support-prod --version 3 --cursor CURSOR --json
+
+Without --table or --json, prints one JSON record per line.")]
     Records {
         /// Dataset name
         name: String,
-        /// Dataset version (default: latest)
+        /// Dataset version (default: latest ready, or the cursor's version)
         #[arg(long)]
         version: Option<u64>,
+        /// Show record IDs, sources and scores without printing prompt content
+        #[arg(long)]
+        table: bool,
         #[command(flatten)]
         page: PageArgs,
+    },
+    /// Inspect one full dataset record by ID (scans the version's record pages)
+    Record {
+        /// Dataset name
+        name: String,
+        /// Record ID from `grad datasets records`
+        id: String,
+        /// Dataset version (default: latest ready)
+        #[arg(long)]
+        version: Option<u64>,
     },
     /// Preview chat-template rendering and loss masks
     Render(RenderArgs),
@@ -681,22 +701,25 @@ Example:
         #[arg(long, requires = "sample")]
         seed: Option<i64>,
     },
-    /// Write a dataset version to a file (exported server-side, then downloaded)
+    /// Export a dataset version to a file
+    #[command(visible_alias = "export")]
     #[command(after_help = "\
 Examples:
   grad datasets download support-prod                       # ./support-prod.jsonl
   grad datasets download support-prod -o prod.jsonl.gz      # kept gzip-compressed
+  grad datasets export support-prod --format csv -o prod.csv
   grad datasets download support-prod --format parquet -o prod/
 
+A CSV contains columns for common record fields and a complete record_json column.
 A Parquet export of several files is written as a directory of part-NNNNN.parquet files.")]
     Download {
         /// Dataset name
         name: String,
-        /// Output path (default: ./<name>.jsonl or ./<name>.parquet)
+        /// Output path (default: ./<name>.<format>)
         #[arg(short, long, value_name = "PATH")]
         output: Option<PathBuf>,
-        /// jsonl (gzip-compressed when the path ends in .gz) or parquet
-        #[arg(long, default_value = "jsonl", value_parser = ["jsonl", "parquet"])]
+        /// jsonl (gzip-compressed when the path ends in .gz), parquet, or csv
+        #[arg(long, default_value = "jsonl", value_parser = ["jsonl", "parquet", "csv"])]
         format: String,
         /// Dataset version (default: the latest ready version)
         #[arg(long)]
@@ -991,6 +1014,9 @@ pub struct TrainArgs {
     /// Wait for the run, streaming live metrics
     #[arg(long)]
     pub wait: bool,
+    /// Stream one JSON record per line on stdout (requires --wait)
+    #[arg(long, requires = "wait", conflicts_with_all = ["json", "plan"])]
+    pub progress_jsonl: bool,
     /// Give up waiting after this many seconds (the run keeps going)
     #[arg(long, value_name = "SECS", default_value_t = 86_400)]
     pub timeout: u64,
@@ -1061,6 +1087,8 @@ Examples:
         aliases = ["inspect", "show"],
         after_help = "\
 Examples:
+  grad runs get run_01J9X
+  grad runs get run_01J9X --json
   grad runs get run_01J9X --yaml > recipe.yaml
   grad runs get trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs plan -f recipe.yaml"
@@ -1094,6 +1122,27 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
         #[command(flatten)]
         open: OpenArgs,
     },
+    /// Find a run's released artifact and its Gradiated Cloud deployment versions (read-only)
+    Deployments {
+        /// Managed run id or name
+        run: String,
+        /// Look up a custom deployed model name (repeat for multiple names)
+        #[arg(long, value_name = "NAME", conflicts_with = "all_models")]
+        model: Vec<String>,
+        /// Search the workspace's deployed models for this artifact
+        #[arg(long)]
+        all_models: bool,
+    },
+    /// Inspect held-out router predictions and decision answers
+    #[command(after_help = "\
+Pages contain up to 50 examples by default. Use --limit (1 to 500) and pass
+the returned next_cursor to --cursor with the same filters.
+
+Examples:
+  grad runs examples RUN --fold report --filter disagree --limit 10
+  grad runs examples RUN --filter wrong --question category --class billing --json
+  grad runs examples RUN --id EXAMPLE_ID --json")]
+    Examples(RunExamplesArgs),
     /// Print step metrics; --follow streams them live
     #[command(alias = "logs")]
     Metrics {
@@ -1109,10 +1158,19 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
     /// Follow a managed run or interactive trainer live: full-screen on a terminal, plain lines otherwise
     #[command(after_help = "\
 Keys: q detach (keeps going on the server), c cancel (managed runs), l event log, ? help.
-Use --plain or GRAD_NO_TUI=1 for line output.")]
+Use --plain or GRAD_NO_TUI=1 for line output.
+
+For headless clients:
+  grad runs watch run_01J9X --progress-jsonl
+
+The stream starts with a snapshot. Managed runs then emit lifecycle events;
+interactive trainers emit updated snapshots. The watch ends with a result or error.")]
     Watch {
         /// Run (`run_...`) or interactive trainer (`trn_...`) id or name
         run: String,
+        /// Stream one JSON record per line on stdout for headless clients
+        #[arg(long, conflicts_with = "json")]
+        progress_jsonl: bool,
         /// Give up after this many seconds
         #[arg(long, value_name = "SECS", default_value_t = 86_400)]
         timeout: u64,
@@ -1134,6 +1192,9 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
     Wait {
         /// Run (`run_...`) or interactive trainer (`trn_...`) id or name
         run: String,
+        /// Stream one JSON record per line on stdout while waiting
+        #[arg(long, conflicts_with = "json")]
+        progress_jsonl: bool,
         /// Give up after this many seconds
         #[arg(long, value_name = "SECS", default_value_t = 86_400)]
         timeout: u64,
@@ -1165,6 +1226,9 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
         /// Wait for the resumed run, streaming metrics
         #[arg(long)]
         wait: bool,
+        /// Stream one JSON record per line on stdout (requires --wait)
+        #[arg(long, requires = "wait", conflicts_with = "json")]
+        progress_jsonl: bool,
         /// Give up waiting after this many seconds (the run keeps going)
         #[arg(long, value_name = "SECS", default_value_t = 86_400)]
         timeout: u64,
@@ -1194,6 +1258,35 @@ Use --plain or GRAD_NO_TUI=1 for line output.")]
         #[arg(long)]
         name: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct RunExamplesArgs {
+    /// Managed run id or name
+    pub run: String,
+    /// Case-insensitive text in a message or the dataset record id
+    #[arg(long, value_name = "TEXT")]
+    pub search: Option<String>,
+    /// Router verdict or decision accuracy filter
+    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%).")]
+    pub filter: Option<String>,
+    /// Router pick: keep only examples sent to this model
+    #[arg(long, value_name = "MODEL")]
+    pub pick: Option<String>,
+    /// Decision question: keep examples that answered it
+    #[arg(long, value_name = "NAME")]
+    pub question: Option<String>,
+    /// Only examples whose label for --question equals this value
+    #[arg(long, value_name = "LABEL", requires = "question")]
+    pub class: Option<String>,
+    /// Select the tuning (selection) or final evaluation (report) fold
+    #[arg(long, value_parser = ["selection", "report"])]
+    pub fold: Option<String>,
+    /// Show one example by its ID, with complete recorded messages
+    #[arg(long, visible_alias = "example", value_name = "EXAMPLE_ID", conflicts_with_all = ["search", "filter", "pick", "question", "fold", "limit", "cursor"])]
+    pub id: Option<String>,
+    #[command(flatten)]
+    pub page: PageArgs,
 }
 
 #[derive(Subcommand, Debug)]
