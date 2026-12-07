@@ -27,6 +27,7 @@ FIELDS = [
     ("cli/Cargo.toml", rf'^(grad_sdk = \{{ package = "grad-sdk", path = "\.\./sdks/rust", version = "=)({SEMVER})(" \}})'),
     ("Cargo.lock", rf'^(name = "grad-sdk"\nversion = ")({SEMVER})(")'),
     ("Cargo.lock", rf'^(name = "grad-cli"\nversion = ")({SEMVER})(")'),
+    ("spec/provider-sdk-tests/rust/Cargo.lock", rf'^(name = "grad-sdk"\nversion = ")({SEMVER})(")'),
     ("server/api/package.json", rf'\A(\{{\s*"name": "@gradiated/grad-server",\s*"version": ")({SEMVER})(")'),
     ("server/api/src/app.ts", rf'^(export const API_VERSION = ")({SEMVER})(";)'),
     ("spec/openapi.yaml", rf'\A(openapi: [^\n]+\ninfo:\n(?:  [^\n]*\n)*?  version: )({SEMVER})($)'),
