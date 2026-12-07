@@ -61,6 +61,7 @@ const RouterView = ({ run }: { run: Run }) => {
   const headline = routerHeadline(run);
   const ps = report?.paretoSummary;
   const done = run.status === "completed" && !!report;
+  const training = r && r.training.curves.length > 0 ? r : null;
   return (
     <>
       {done && (
@@ -90,7 +91,7 @@ const RouterView = ({ run }: { run: Run }) => {
             {r && <Kv label="Split" value={`${int(r.data.prompts.train)} train · ${int(r.data.prompts.selection)} tune · ${int(r.data.prompts.report)} held-out`} />}
           </dl>
         </Card>
-        <CurvesCard curves={r ? routerCurves(r) : null} title="Training loss" note={r ? trainingNote(r.training) : waitingText(run, "Loss curves")} />
+        <CurvesCard curves={training ? routerCurves(training) : null} title="Training loss" note={training ? trainingNote(training.training) : waitingText(run, "Loss curves")} />
       </div>
 
       {done && (

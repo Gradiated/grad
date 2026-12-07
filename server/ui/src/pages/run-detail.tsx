@@ -7,7 +7,7 @@ import { CheckpointEditor } from "../components/checkpoint-editor.js";
 import { ModelRunView } from "../components/run-report.js";
 import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRuns as IconChart, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
-import { CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
+import { APIError, CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
 import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamState, type TimelineItem } from "../lib/events.js";
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
 import { useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
@@ -26,7 +26,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   // the run itself is polled fast only while it waits (queue position) or the
   // stream is down.
   const polled = useResource((signal) => api.client.getRun(id, { signal }), [id], {
-    pollMs: (r) => (r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
+    pollMs: (r) => (r?.phase === "stopping" ? 1000 : r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
   });
   // The stream's final event is the freshest copy once the run ends.
   const newest = pickNewest(polled.data, stream.final);
@@ -44,6 +44,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   }
 
   const active = !isTerminalRun(run);
+  const stopping = run.phase === "stopping";
   const shape = modelShapeOf(run);
   const started = Date.parse(run.createdAt);
   const ended = run.finishedAt ? Date.parse(run.finishedAt) : now;
@@ -91,14 +92,15 @@ export const RunDetailPage = ({ id }: { id: string }) => {
             </button>
           )}
           {RESUMABLE.has(run.status) && (
-            <button type="button" className="btn" onClick={() => setDialog("resume")}>
-              <IconPlay /> Resume
+            <button type="button" className="btn" disabled={stopping} onClick={() => setDialog("resume")}>
+              <IconPlay /> {stopping ? "Waiting for worker…" : "Resume"}
             </button>
           )}
         </div>
       </div>
 
       {run.status === "failed" && run.error && <Banner>{run.error}</Banner>}
+      {stopping && <Banner tone="warn">The worker is stopping. Resume becomes available when it releases the run.</Banner>}
       {run.status === "stopped_balance" && <Banner tone="warn">{run.error ?? "Stopped: the workspace ran out of balance."} Resume it once the balance is topped up.</Banner>}
       {run.status === "stopped_budget" && (
         <Banner tone="warn">
@@ -716,8 +718,18 @@ const ResumeDialog = ({ run, onDone, onClose }: { run: Run; onDone: () => void; 
         </div>
       }
       onConfirm={async () => {
+        if (run.phase === "stopping") {
+          onDone();
+          return;
+        }
         const value = Number(cap);
-        await client.resumeRun(run.id, cap.trim() && Number.isFinite(value) ? { maxCostUsd: value } : {});
+        try {
+          await client.resumeRun(run.id, cap.trim() && Number.isFinite(value) ? { maxCostUsd: value } : {});
+        } catch (error) {
+          if (!(error instanceof APIError && error.status === 409 && error.code === "run_not_resumable")) throw error;
+          const current = await client.getRun(run.id).catch(() => undefined);
+          if (current?.phase !== "stopping") throw error;
+        }
         onDone();
       }}
       onClose={onClose}

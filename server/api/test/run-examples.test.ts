@@ -126,6 +126,56 @@ describe("run examples", () => {
     expect(await ids("q=invoice")).toEqual(["e2"]);
   });
 
+  it.each([null, undefined])(
+    "keeps held-out calibration when a worker submits router training as %s",
+    async (training) => {
+      const run = await createSftRun(t);
+      const job = await worker.claim();
+      const bin = {
+        lo: 0.8,
+        hi: 0.9,
+        count: 2,
+        mean_predicted: 0.85,
+        mean_observed: 1,
+      };
+      const calibration = { all: [bin], candidates: { small: [bin] } };
+      const router = {
+        version: 1,
+        backbone: { model: "qwen/qwen3.5-2b", frozen: true },
+        head: { kind: "mlp" },
+        data: {
+          records: 4,
+          prompts: { train: 1, selection: 1, report: 2 },
+          skipped: {},
+          masked_pairs: 0,
+          complete_report_prompts: 2,
+        },
+        training,
+        calibration,
+      };
+      const done = await worker.complete(
+        job!,
+        { status: "completed", eval_report: evalReport({ router }) },
+        "artifact-bytes",
+      );
+      expect(done.status, JSON.stringify(done.body)).toBe(200);
+
+      const got = await t.json(`/v1/runs/${run.id}`);
+      expect(got.body).toMatchObject({
+        status: "completed",
+        eval_report: {
+          router: {
+            training: { curves: [], best_epoch: null, lr: null },
+            calibration,
+          },
+          warnings: [
+            "The router report contains no saved head-training curves.",
+          ],
+        },
+      });
+    },
+  );
+
   it("drops examples and report sections that don't fit with a warning, never failing the run", async () => {
     const run = await createSftRun(t);
     const job = await worker.claim();

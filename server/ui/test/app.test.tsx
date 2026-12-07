@@ -525,6 +525,30 @@ describe("runs", () => {
     expect(container.querySelector(".led")).toBeNull();
   });
 
+  it("waits for the worker to release a cancelled run before offering Resume", async () => {
+    const stopped = { ...FAILED, id: "run_cleanup", status: "cancelled", error: null, finished_at: "2026-11-27T13:00:00Z" };
+    let stopping = true;
+    const server = fakeServer(routes({
+      "GET /v1/runs/run_cleanup": () => json({ ...stopped, phase: stopping ? "stopping" : null, finished_at: stopping ? null : stopped.finished_at }),
+      "GET /v1/runs/:id/events": () => sse(""),
+      "GET /v1/runs/:id/checkpoints": { data: [], next_cursor: null },
+    }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { container } = await boot(server, "/runs/run_cleanup");
+      await waitFor(() => expect(container.textContent).toContain("The worker is stopping"));
+      expect(container.querySelector(".page-header button:disabled")?.textContent).toContain("Waiting for worker");
+      expect(byText(container, ".page-header button", "Resume")).toBeUndefined();
+
+      stopping = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      await waitFor(() => expect(byText(container, ".page-header button", "Resume")).toBeTruthy());
+      expect(server.calls.filter((call) => call.path === "/v1/runs/run_cleanup").length).toBeGreaterThan(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders the newest 100 events and pages older ones in on demand", async () => {
     const events = Array.from({ length: 250 }, (_, i) => `event: warning\ndata: ${JSON.stringify({ seq: i + 1, attempt: 1, timestamp: "2026-11-27T13:00:00Z", step: i, message: `note ${i}` })}\nid: ${i + 1}\n\n`).join("");
     const { container } = await boot(fakeServer(routes({ [`GET /v1/runs/${RUN_ID}/events`]: () => sse(events) })), `/runs/${RUN_ID}`);
