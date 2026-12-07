@@ -47,7 +47,7 @@ import math
 import re
 import string
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import torch
 from safetensors.torch import save_file
@@ -392,6 +392,52 @@ def record_state(rec: dict[str, Any], index: int) -> Any:
     raise RecipeDataError(f"Record '{record_id(rec, index)}' has no 'state' or 'messages' for the decision model.")
 
 
+def common_state_shape(states: Iterable[Any]) -> Any:
+    """The common input shape for generated examples, with no training values."""
+
+    def shape(state: Any) -> Any:
+        remaining = 64
+
+        def visit(value: Any, depth: int) -> Any:
+            nonlocal remaining
+            remaining -= 1
+            if depth > 5 or remaining < 0:
+                return None
+            if isinstance(value, str):
+                return "string"
+            if isinstance(value, bool):
+                return "boolean"
+            if isinstance(value, (int, float)):
+                return "number"
+            if value is None:
+                return "null"
+            if isinstance(value, dict):
+                if len(value) > remaining or any(
+                    not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", key)
+                    for key in value
+                ):
+                    return None
+                fields = {key: visit(child, depth + 1) for key, child in value.items()}
+                return fields if all(child is not None for child in fields.values()) else None
+            if isinstance(value, list):
+                if not value:
+                    return []
+                first = visit(value[0], depth + 1)
+                for child in value[1:]:
+                    if first is None or visit(child, depth + 1) != first:
+                        return None
+                return [first] if first is not None else None
+            return None
+
+        if linden_prompt.chat_messages(state) is not None:
+            return {"messages": "chat"} if isinstance(state, dict) else "chat"
+        return visit(state, 0) if isinstance(state, (str, dict, list)) else None
+
+    inputs = iter(states)
+    first = shape(next(inputs, None))
+    return first if first is not None and all(shape(state) == first for state in inputs) else None
+
+
 # ----------------------------------------------------------------------------- rendering
 
 
@@ -619,6 +665,11 @@ class DecisionTask(TorchTask):
         held, held_skipped = build_pairs(held_out, self.questions, self.renderer, self.max_len, offset=len(train))
         if not self.train:
             raise RecipeDataError("DecisionModelRecipe needs training records with expected_output answers.")
+        trained_ids = {pair["record"] for pair in self.train}
+        self.state_shape = common_state_shape(
+            rec["state"] if rec.get("state") is not None else rec.get("messages")
+            for i, rec in enumerate(train) if record_id(rec, i) in trained_ids
+        )
         self.select_fold, self.report_fold = two_folds(held, [p["key"] for p in held], spec.split.seed)
         self.record_count = len(train) + len(held_out)
         self.skipped = {k: skipped[k] + held_skipped[k] for k in skipped}
@@ -970,6 +1021,7 @@ class DecisionTask(TorchTask):
             **self.base_manifest(self.resolved),
             **{k: config[k] for k in ("base_model_repo", "base_model_revision", "serving_revision", "adapter")},
             **{k: config[k] for k in ("prompt_format", "prompt_sha256", "hidden_size", "max_seq_len", "questions")},
+            **({} if self.state_shape is None else {"state_shape": self.state_shape}),
             # Checkpoints are uncalibrated (temperature 1): publish refuses them.
             "calibrated": config["calibrated"],
         }

@@ -20,7 +20,7 @@ const answer = (choice = "openai/gpt-5-mini", probs: Record<string, number> = { 
       usage: { input_tokens: 31, cached_input_tokens: 0, output_tokens: 0 },
     },
     200,
-    { "x-gradiated-generation-id": GENERATION },
+    { "x-gradiated-generation-id": GENERATION, "x-request-id": "router-request", "server-timing": "systemone;dur=12.5" },
   );
 
 const cloud = (server: FakeServer): FakeServer =>
@@ -35,7 +35,7 @@ const cloud = (server: FakeServer): FakeServer =>
     )
     .on("POST", "/v1/systemone", () => answer());
 
-const FALLBACK = { model: "openai/gpt-5.5", confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null, fallback: true };
+const FALLBACK = { model: "openai/gpt-5.5", confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null, fallback: true, fallbackReason: expect.any(String), usage: null, serverLatencyMs: null };
 
 /** The router calls alone: a handle with candidates also reads the contract in the background to check them. */
 const routerCalls = (server: FakeServer): Call[] => server.calls.filter((c) => c.url.pathname === "/v1/systemone");
@@ -57,6 +57,7 @@ describe("grad.router().select", () => {
       decisionId: GENERATION,
       routerVersion: "acme/support-router/2026-12-03-1",
       fallback: false,
+      fallbackReason: null, requestId: "router-request", usage: { inputTokens: 31, cachedInputTokens: 0, outputTokens: 0 }, serverLatencyMs: 12.5,
     });
     expect(routerCalls(server)).toHaveLength(1);
     const call = routerCalls(server)[0] as Call;
@@ -108,7 +109,9 @@ describe("fail open", () => {
     warn.mockClear();
     const { grad } = makeGrad(server);
     const router = grad.router("acme/support-router", { fallback: "openai/gpt-5.5", candidates: candidates ?? undefined, timeoutMs });
-    expect(await router.select(MESSAGES)).toEqual(FALLBACK);
+    const fallback = await router.select(MESSAGES);
+    expect(fallback).toMatchObject(FALLBACK);
+    expect(fallback.fallbackReason).toMatch(why);
     expect(warn.mock.calls[0]?.[0]).toMatch(why);
     await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(RouterError);
     await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(why);

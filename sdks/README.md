@@ -34,6 +34,8 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 - **Verified downloads:** Every artifact download checks the bundle's SHA-256 and each extracted file against its manifest before succeeding.
 - **Typed errors & waits:** Every HTTP problem maps to a typed error carrying `status`, `code`, `detail`, and `request_id`. Calling `wait()` on a run raises on any unsuccessful terminal status (`failed`, `cancelled`, `stopped_budget`, `stopped_balance`).
 
+Use [typed decision models](../docs/MODEL_CONTRACTS.md#use-a-trained-decision-model) for trained questions and [provider-native router inputs](../docs/ROUTER_PROVIDER_INPUTS.md) to select a generation model.
+
 ## Cross-language quick reference
 
 | Operation | Python | TypeScript | Go | Rust | CLI |

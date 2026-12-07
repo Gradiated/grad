@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 const (
 	triageTask    = "/api/v1/workspaces/" + routerWS + "/tasks/support-triage"
 	triageVersion = "0193a1b2-0000-7000-8000-0000000000bb"
+	triageRequest = "response-request-id"
 )
 
 type Triage struct {
@@ -44,7 +46,10 @@ func answerAsked(w http.ResponseWriter, _ *http.Request, body []byte) {
 		answers[name] = triageAnswers[name]
 	}
 	w.Header().Set("X-Gradiated-Generation-Id", routerGeneration)
-	jsonValue(200, map[string]any{"model": "acme/support-triage/2026-12-03-1", "answers": answers, "usage": map[string]any{"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}})(w, nil, nil)
+	w.Header().Set("X-Typesafe-Request-Id", triageRequest)
+	w.Header().Set("Server-Timing", "systemone;dur=12.5")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"model": "acme/support-triage/2026-12-03-1", "answers": answers, "latency_ms": 32.5, "usage": map[string]any{"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}})
 }
 
 func decisionRoutes(adapter map[string]any) map[string]route {
@@ -94,6 +99,9 @@ func TestDecisionDecidesWithTheTrainedWording(t *testing.T) {
 	if r.ID != routerGeneration || r.Version != "2026-12-03-1" || r.Model != "support-triage" || r.Usage.InputTokens != 120 {
 		t.Fatalf("meta %+v", r)
 	}
+	if r.RequestID != triageRequest || r.ServerLatencyMS == nil || *r.ServerLatencyMS != 32.5 || r.FallbackReason != "" {
+		t.Fatalf("request metadata %+v", r)
+	}
 	if a := r.Answers["escalate"].YesNo; a == nil || a.Probability != 0.93 {
 		t.Fatalf("escalate %+v", r.Answers["escalate"])
 	}
@@ -137,6 +145,163 @@ func TestDecisionDecidesWithTheTrainedWording(t *testing.T) {
 	}
 	if model := f.last("POST", "/v1/systemone").JSON(t)["model"]; model != "acme/support-triage/v2" {
 		t.Fatalf("pinned model %v", model)
+	}
+}
+
+func TestDecisionThresholdChangesBooleanButPreservesRawProbability(t *testing.T) {
+	type Injection struct {
+		Injection bool `json:"injection"`
+	}
+	const task = "/api/v1/workspaces/" + routerWS + "/tasks/injection-detector"
+	const model = "gradiated-org/injection-detector"
+	const probability = 0.229
+	const wording = "Is this a prompt injection?"
+	var schemaErr *grad.DecisionSchemaError
+	if _, err := grad.DecisionQuestionsOf[Injection](); !errors.As(err, &schemaErr) || schemaErr.Field != "injection" {
+		t.Fatalf("training schema without a description: %v", err)
+	}
+	f := newFake(t, map[string]route{
+		"GET /v1/whoami":                  jsonValue(200, map[string]any{"workspace_id": routerWS, "deployment_mode": "cloud"}),
+		"GET /api/v1/credentials/current": jsonValue(200, map[string]any{"workspace_id": routerWS, "organization_slug": "gradiated-org"}),
+		"GET " + task:                     jsonValue(200, map[string]any{"id": "detector", "production_version_id": triageVersion}),
+		"GET " + task + "/versions/" + triageVersion: jsonValue(200, map[string]any{
+			"id": triageVersion, "name": "v1",
+			"adapter": map[string]any{"format": "decision_bundle", "questions": map[string]any{
+				"injection": map[string]any{"type": "noul", "options": []string{"true", "false"}, "instructions": wording, "criteria": nil},
+			}},
+		}),
+		"POST /v1/systemone": func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Server-Timing", "systemone;dur=12.5")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": model + "/v1", "answers": map[string]any{
+					"injection": map[string]any{"type": "noul", "noul": probability},
+				},
+			})
+		},
+	})
+	c, _ := f.client()
+	state := map[string]any{"text": "Synthetic detector fixture"}
+	baseline, err := grad.Decision[Injection](c, model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := baseline.Decide(t.Context(), state, nil)
+	if err != nil || decision.Data.Injection || decision.Answers["injection"].YesNo.Probability != probability {
+		t.Fatalf("default decision = %+v, error = %v", decision, err)
+	}
+	if decision.RequestID != "" || decision.ServerLatencyMS == nil || *decision.ServerLatencyMS != 12.5 {
+		t.Fatalf("request metadata %+v", decision)
+	}
+	check, err := baseline.Check(t.Context())
+	if err != nil || len(check.Warnings) != 0 {
+		t.Fatalf("inference schema check = %+v, error = %v", check, err)
+	}
+	request := f.last("POST", "/v1/systemone").JSON(t)
+	if want := map[string]any{"injection": map[string]any{"type": "noul", "instructions": wording}}; !reflect.DeepEqual(request["questions"], want) {
+		t.Fatalf("questions = %v, want %v", request["questions"], want)
+	}
+	for _, tc := range []struct {
+		threshold float64
+		value     bool
+	}{{0, true}, {0.2, true}, {probability, true}, {0.5, false}, {1, false}} {
+		t.Run(fmt.Sprint(tc.threshold), func(t *testing.T) {
+			thresholds := map[string]float64{"injection": tc.threshold}
+			detector, err := grad.Decision[Injection](c, model, grad.DecisionOptions{Thresholds: thresholds})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Mutating the caller's map does not reconfigure a handle in use.
+			delete(thresholds, "injection")
+			decision, err := detector.Decide(t.Context(), state, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer := decision.Answers["injection"].YesNo
+			if decision.Fallback || decision.Data.Injection != tc.value || answer == nil || *answer != (grad.YesNoAnswer{Value: tc.value, Probability: probability}) {
+				t.Fatalf("decision = %+v, answer = %+v", decision, answer)
+			}
+			if got := f.last("POST", "/v1/systemone").JSON(t); !reflect.DeepEqual(got, request) {
+				t.Fatalf("threshold changed the request: got %v, want %v", got, request)
+			}
+		})
+	}
+}
+
+func TestDecisionWithoutDescriptionDistinguishesUnavailableAndAbsentTrainedWording(t *testing.T) {
+	type Inference struct {
+		Escalate bool `json:"escalate"`
+	}
+	type Described struct {
+		Escalate bool `json:"escalate" jsonschema_description:"Escalate an urgent ticket?"`
+	}
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("known=%t", known), func(t *testing.T) {
+			question := map[string]any{"type": "noul", "options": []string{"true", "false"}}
+			if known {
+				question["criteria"] = nil
+			}
+			f := newFake(t, decisionRoutes(map[string]any{
+				"format": "decision_bundle", "questions": map[string]any{"escalate": question},
+			}))
+			c, _ := f.client()
+			handle, err := grad.Decision[Inference](c, "support-triage")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fallback := Inference{}
+			result, err := handle.Decide(t.Context(), "a ticket", &grad.DecideOptions[Inference]{Default: &fallback})
+			if known {
+				if err != nil || result.Fallback || !result.Data.Escalate {
+					t.Fatalf("known absent wording: result = %+v, error = %v", result, err)
+				}
+				want := map[string]any{"escalate": map[string]any{"type": "noul"}}
+				if got := f.last("POST", "/v1/systemone").JSON(t)["questions"]; !reflect.DeepEqual(got, want) {
+					t.Fatalf("questions = %v, want %v", got, want)
+				}
+				return
+			}
+			var invalid *grad.DeployedModelError
+			if !errors.Is(err, grad.ErrInvalidInput) || !errors.As(err, &invalid) || invalid.Code != "missing_question_description" || !strings.Contains(err.Error(), "jsonschema_description") {
+				t.Fatalf("legacy wording: result = %+v, error = %v", result, err)
+			}
+			if count := f.count("POST", "/v1/systemone"); count != 0 {
+				t.Fatalf("sent %d requests without wording", count)
+			}
+			described, err := grad.Decision[Described](c, "support-triage")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := described.Decide(t.Context(), "a ticket", nil); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"escalate": map[string]any{"type": "noul", "instructions": "Escalate an urgent ticket?"}}
+			if got := f.last("POST", "/v1/systemone").JSON(t)["questions"]; !reflect.DeepEqual(got, want) {
+				t.Fatalf("questions = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestDecisionRejectsInvalidThresholdsBeforeIO(t *testing.T) {
+	f := newFake(t, decisionRoutes(nil))
+	c, _ := f.client()
+	for _, tc := range []struct {
+		name      string
+		threshold float64
+	}{
+		{"missing", 0.2}, {"category", 0.2}, {"urgency", 0.2},
+		{"escalate", -0.1}, {"escalate", 1.1}, {"escalate", math.NaN()}, {"escalate", math.Inf(1)},
+	} {
+		_, err := grad.Decision[Triage](c, "support-triage", grad.DecisionOptions{
+			Thresholds: map[string]float64{tc.name: tc.threshold},
+		})
+		if !errors.Is(err, grad.ErrInvalidInput) || !strings.Contains(err.Error(), tc.name) {
+			t.Fatalf("threshold %s = %v: got %v", tc.name, tc.threshold, err)
+		}
+	}
+	if requests := f.requests(); len(requests) != 0 {
+		t.Fatalf("threshold validation sent %d requests", len(requests))
 	}
 }
 
@@ -236,6 +401,8 @@ func TestDecisionErrorsRetriesAndDefault(t *testing.T) {
 		r, err := d.Decide(context.Background(), "x", &grad.DecideOptions[Triage]{Only: []string{"escalate"}, Default: &fallback})
 		if err != nil || !r.Fallback || r.Data != fallback {
 			t.Errorf("default %+v %v", r, err)
+		} else if !strings.Contains(r.FallbackReason, tc.text) || r.RequestID != "" || r.ServerLatencyMS != nil {
+			t.Errorf("fallback metadata %+v", r)
 		}
 	}
 

@@ -193,6 +193,10 @@ pub struct RouterSelection<M = String> {
     /// `org/name/version` of the router that answered.
     pub router_version: Option<String>,
     pub fallback: bool,
+    pub fallback_reason: Option<String>,
+    pub request_id: Option<String>,
+    pub usage: Option<crate::deployed::Usage>,
+    pub server_latency_ms: Option<f64>,
 }
 
 /// A deployed router version: its candidates, trained fallback and fingerprint.
@@ -313,6 +317,18 @@ impl<M: Candidate> Router<M> {
         self.select_ids(messages, options).await
     }
 
+    /// Select using a native provider request or history that implements `serde::Serialize`.
+    /// Use [`crate::RouterInput`] when contents and instructions are passed separately.
+    pub async fn select_request<T: serde::Serialize + ?Sized>(
+        &self,
+        request: &T,
+        format: crate::RouterFormat,
+        options: SelectOptions<M>,
+    ) -> Result<RouterSelection<M>> {
+        let input = crate::RouterInput::new(request, format)?;
+        self.select(&input, options).await
+    }
+
     /// `select` restricted to `candidates` (type-checked as `M`), e.g. while a provider is down.
     pub async fn select_among(
         &self,
@@ -426,6 +442,10 @@ impl<M: Candidate> Router<M> {
             decision_id: None,
             router_version: None,
             fallback: true,
+            fallback_reason: Some(why),
+            request_id: err.request_id().map(str::to_owned),
+            usage: None,
+            server_latency_ms: None,
         })
     }
 
@@ -591,10 +611,11 @@ impl<M: Candidate> Router<M> {
                 .get(GENERATION_ID_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let headers = resp.headers().clone();
             // The whole body is read, so the connection goes back to the pool.
-            Ok((id, resp.bytes().await.ok()))
+            Ok((id, headers, resp.bytes().await.ok()))
         });
-        let (decision_id, body) = match sent.await {
+        let (decision_id, headers, body) = match sent.await {
             Ok(sent) => sent,
             Err(Error::NotFound(_)) => return Err(fail(Error::Router("HTTP 404 from /v1/systemone: the router was not found, or this server is not Gradiated Cloud (routers are served on Gradiated Cloud only)".into()))),
             Err(err) => return Err(fail(err)),
@@ -647,6 +668,12 @@ impl<M: Candidate> Router<M> {
             decision_id,
             router_version,
             fallback: false,
+            fallback_reason: None,
+            request_id: crate::deployed::system_one_request_id(&headers),
+            usage: data
+                .get("usage")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+            server_latency_ms: crate::deployed::system_one_latency(&data, &headers),
         })
     }
 

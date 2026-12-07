@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,27 +19,50 @@ import (
 // schemas.go for how fields map to questions). Create it with Decision.
 type DecisionModel[T any] struct {
 	*DeployedModel
-	Questions []LocalQuestion
-	Logger    *slog.Logger
+	Questions  []LocalQuestion
+	Logger     *slog.Logger
+	thresholds map[string]float64
+}
+
+// DecisionOptions configures a decision model handle.
+type DecisionOptions struct {
+	// Thresholds sets per-question yes/no cutoffs using the schema's question names.
+	// Each value must be between 0 and 1 inclusive. Omitted questions use 0.5.
+	Thresholds map[string]float64
 }
 
 // Decision returns a handle for decision model name ("support-triage", "support-triage@v3")
-// typed by T. It reads T's questions (a *DecisionSchemaError names an unsupported field) and makes
-// no network call; the first Decide checks T against the deployed version.
+// typed by T. It reads T's questions (a *DecisionSchemaError names an unsupported field) and
+// makes no network call. The first Decide checks T against the deployed version. Field descriptions
+// are optional when the deployed version provides the trained wording.
 //
 //	triage, err := grad.Decision[Triage](client, "support-triage")
 //	r, err := triage.Decide(ctx, ticket, nil)
 //	if r.Data.Escalate { route(r.Data.Category) }
-func Decision[T any](c *Client, name string) (*DecisionModel[T], error) {
-	questions, err := DecisionQuestionsOf[T]()
+func Decision[T any](c *Client, name string, opts ...DecisionOptions) (*DecisionModel[T], error) {
+	questions, err := decisionQuestionsOf[T](true)
 	if err != nil {
 		return nil, err
+	}
+	thresholds := make(map[string]float64)
+	for _, option := range opts {
+		for name, threshold := range option.Thresholds {
+			if !slices.ContainsFunc(questions, func(question LocalQuestion) bool {
+				return question.Name == name && question.Kind == "yes_no"
+			}) {
+				return nil, modelError(ErrInvalidInput, "invalid_threshold", fmt.Sprintf("grad: threshold %q must name a yes/no question in the schema", name), nil)
+			}
+			if !isProbability(&threshold) {
+				return nil, modelError(ErrInvalidInput, "invalid_threshold", fmt.Sprintf("grad: threshold for %q must be between 0 and 1 inclusive", name), nil)
+			}
+			thresholds[name] = threshold
+		}
 	}
 	base, err := newDeployedModel(c, name, "decision")
 	if err != nil {
 		return nil, err
 	}
-	return &DecisionModel[T]{DeployedModel: base, Questions: questions, Logger: slog.Default()}, nil
+	return &DecisionModel[T]{DeployedModel: base, Questions: questions, Logger: slog.Default(), thresholds: thresholds}, nil
 }
 
 // DecideOptions customizes one Decide call.
@@ -53,7 +77,8 @@ type DecideOptions[T any] struct {
 	Timeout time.Duration
 }
 
-// YesNoAnswer is a yes/no answer: Value is Probability >= 0.5.
+// YesNoAnswer is a yes/no answer. Value is true when Probability meets or exceeds the
+// question's threshold (0.5 by default).
 type YesNoAnswer struct {
 	Value       bool
 	Probability float64
@@ -90,11 +115,17 @@ type DecisionResult[T any] struct {
 	Answers map[string]Answer
 	// ID is the gateway's generation ID: log it beside your own outcome.
 	ID string
+	// RequestID identifies the inference request, when reported by the server.
+	RequestID string
+	// ServerLatencyMS is the inference server's reported latency in milliseconds.
+	ServerLatencyMS *float64
 	// Version is the version that answered.
 	Version  string
 	Model    string
 	Usage    ModelUsage
 	Fallback bool
+	// FallbackReason describes the error when Default answered in place of the model.
+	FallbackReason string
 }
 
 // Decide answers T's questions about x: text, a JSON-serializable object or a list such as chat messages.
@@ -112,12 +143,15 @@ func (d *DecisionModel[T]) Decide(ctx context.Context, x any, opts *DecideOption
 	ctx, cancel := d.withTimeout(ctx, opts.Timeout)
 	defer cancel()
 	result, err := d.decide(ctx, x, asked)
-	// Only an outage falls back: ContractMismatch and argument errors are bugs a default would hide.
-	outage := errors.Is(err, ErrModelNotFound) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrInvalidInput)
+	// Contract mismatches and local validation errors always return to the caller.
+	var modelErr *DeployedModelError
+	rejected := errors.Is(err, ErrInvalidInput) && errors.As(err, &modelErr) && modelErr.Status != 0
+	outage := errors.Is(err, ErrModelNotFound) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrUnavailable) || rejected
 	if err != nil && opts.Default != nil && !errors.Is(err, ErrContractMismatch) {
 		if outage {
-			d.Logger.Warn("grad: decision model failed; using default", "model", d.Ref.String(), "reason", err.Error())
-			return &DecisionResult[T]{Data: *opts.Default, Answers: map[string]Answer{}, Model: d.Ref.Model, Fallback: true}, nil
+			reason := err.Error()
+			d.Logger.Warn("grad: decision model failed; using default", "model", d.Ref.String(), "reason", reason)
+			return &DecisionResult[T]{Data: *opts.Default, Answers: map[string]Answer{}, Model: d.Ref.Model, Fallback: true, FallbackReason: reason}, nil
 		}
 	}
 	return result, err
@@ -171,6 +205,9 @@ func (d *DecisionModel[T]) decide(ctx context.Context, x any, asked []LocalQuest
 	for _, q := range asked {
 		trained := contract.question(q.Name)
 		if !trained.Defined {
+			if strings.TrimSpace(q.Instructions) == "" {
+				return nil, modelError(ErrInvalidInput, "missing_question_description", fmt.Sprintf("grad: the deployed version does not provide trained wording for question %q. Add a jsonschema_description tag to the field or redeploy a version with its trained wording.", q.Name), nil)
+			}
 			d.Logger.Warn("grad: the trained wording is unavailable; sending your schema's", "model", d.Ref.String(), "question", q.Name)
 			questions[q.Name] = q.JSON()
 			continue
@@ -185,17 +222,26 @@ func (d *DecisionModel[T]) decide(ctx context.Context, x any, asked []LocalQuest
 		questions[q.Name] = wording
 	}
 	var out struct {
-		Answers map[string]json.RawMessage `json:"answers"`
-		Usage   ModelUsage                 `json:"usage"`
+		Answers   map[string]json.RawMessage `json:"answers"`
+		Usage     ModelUsage                 `json:"usage"`
+		LatencyMS json.RawMessage            `json:"latency_ms"`
 	}
-	id, err := d.post(ctx, "/v1/systemone", map[string]any{"model": contract.ServedAs, "state": x, "questions": questions}, &out)
+	header, err := d.post(ctx, "/v1/systemone", map[string]any{"model": contract.ServedAs, "state": x, "questions": questions}, &out)
 	if err != nil {
 		return nil, err
 	}
 	if out.Answers == nil {
 		return nil, d.invalid("the answers are missing")
 	}
-	result := &DecisionResult[T]{Answers: map[string]Answer{}, ID: id, Version: contract.Version, Model: contract.Model, Usage: out.Usage}
+	var latency *float64
+	if json.Unmarshal(out.LatencyMS, &latency) != nil {
+		latency = nil
+	}
+	result := &DecisionResult[T]{
+		Answers: map[string]Answer{}, ID: header.Get(generationIDHeader),
+		RequestID: systemOneRequestID(header), ServerLatencyMS: systemOneLatency(latency, header),
+		Version: contract.Version, Model: contract.Model, Usage: out.Usage,
+	}
 	values := map[string]any{}
 	for _, q := range asked {
 		answer, err := d.answer(q, contract.question(q.Name), out.Answers[q.Name])
@@ -238,7 +284,11 @@ func (d *DecisionModel[T]) answer(local LocalQuestion, trained *ContractQuestion
 		if !isProbability(a.Noul) {
 			return Answer{}, d.invalid(local.Name + "'s probability is invalid")
 		}
-		return Answer{Kind: "yes_no", YesNo: &YesNoAnswer{Value: *a.Noul >= 0.5, Probability: *a.Noul}}, nil
+		threshold, configured := d.thresholds[local.Name]
+		if !configured {
+			threshold = 0.5
+		}
+		return Answer{Kind: "yes_no", YesNo: &YesNoAnswer{Value: *a.Noul >= threshold, Probability: *a.Noul}}, nil
 	}
 	if !isProbability(a.Confidence) || len(a.Probabilities) == 0 {
 		return Answer{}, d.invalid(local.Name + "'s probabilities are invalid")
@@ -470,6 +520,9 @@ func scaleError(local LocalQuestion, trained *ContractQuestion) string {
 }
 
 func wordingDiffers(local LocalQuestion, trained *ContractQuestion) bool {
+	if strings.TrimSpace(local.Instructions) == "" {
+		return false
+	}
 	same := func(a, b any) bool { return CanonicalJSON(normalize(a)) == CanonicalJSON(normalize(b)) }
 	if !same(local.Instructions, trained.Instructions) {
 		return true

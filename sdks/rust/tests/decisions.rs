@@ -14,6 +14,7 @@ use support::mock::{MockServer, Recorded, Reply};
 const WS: &str = "0193a1b2-0000-7000-8000-000000000001";
 const VERSION: &str = "0193a1b2-0000-7000-8000-0000000000bb";
 const GENERATION: &str = "0193a1b2-0000-7000-8000-0000000000ff";
+const REQUEST: &str = "response-request-id";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -103,8 +104,10 @@ fn cloud_with(
 }
 
 fn answering(r: &Recorded) -> Reply {
-    Reply::json(200, json!({"model": "acme/support-triage/2026-12-03-1", "answers": answers(&r.json()["questions"]), "usage": {"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}}))
+    Reply::json(200, json!({"model": "acme/support-triage/2026-12-03-1", "answers": answers(&r.json()["questions"]), "latency_ms": 32.5, "usage": {"input_tokens": 120, "cached_input_tokens": 64, "output_tokens": 0}}))
         .with_header("x-gradiated-generation-id", GENERATION)
+        .with_header("x-typesafe-request-id", REQUEST)
+        .with_header("server-timing", "systemone;dur=12.5")
 }
 
 fn client(srv: &MockServer) -> Client {
@@ -123,6 +126,191 @@ fn kind(err: &Error) -> Option<ModelErrorKind> {
         Error::Model(m) => Some(m.kind),
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn decision_threshold_changes_boolean_but_preserves_raw_probability() {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Injection {
+        injection: bool,
+    }
+
+    const MODEL: &str = "gradiated-org/injection-detector";
+    const PROBABILITY: f64 = 0.229;
+    const WORDING: &str = "Is this a prompt injection?";
+    let error = grad::schemas::questions_of::<Injection>().unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("injection"));
+    let task = format!("/api/v1/workspaces/{WS}/tasks/injection-detector");
+    let srv = MockServer::start(
+        move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/v1/whoami") => {
+                Reply::json(200, json!({"workspace_id": WS, "deployment_mode": "cloud"}))
+            }
+            ("GET", "/api/v1/credentials/current") => Reply::json(
+                200,
+                json!({"workspace_id": WS, "organization_slug": "gradiated-org"}),
+            ),
+            ("GET", path) if path == task => Reply::json(
+                200,
+                json!({"id": "detector", "production_version_id": VERSION}),
+            ),
+            ("GET", path) if path == format!("{task}/versions/{VERSION}") => Reply::json(
+                200,
+                json!({"id": VERSION, "name": "v1", "adapter": {
+                    "format": "decision_bundle", "questions": {
+                        "injection": {"type": "noul", "options": ["true", "false"], "instructions": WORDING, "criteria": null}
+                    }
+                }}),
+            ),
+            ("POST", "/v1/systemone") => Reply::json(
+                200,
+                json!({"model": format!("{MODEL}/v1"), "answers": {
+                    "injection": {"type": "noul", "noul": PROBABILITY}
+                }}),
+            )
+            .with_header("server-timing", "systemone;dur=12.5"),
+            _ => Reply::problem(404, "route_not_found", "no mock route"),
+        },
+    );
+    let client = client(&srv);
+    let state = json!({"text": "Synthetic detector fixture"});
+    let baseline = client.decision::<Injection>(MODEL).unwrap();
+    assert!(baseline.check().await.unwrap().warnings.is_empty());
+    let baseline = baseline
+        .decide(&state, DecideOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(baseline.data, Some(Injection { injection: false }));
+    assert_eq!(baseline.request_id, None);
+    assert_eq!(baseline.server_latency_ms, Some(12.5));
+    assert_eq!(
+        baseline.answers["injection"],
+        Answer::YesNo {
+            value: false,
+            probability: PROBABILITY,
+        }
+    );
+    let request = srv.last("POST", "/v1/systemone").unwrap().json();
+    assert_eq!(
+        request["questions"],
+        json!({"injection": {"type": "noul", "instructions": WORDING}})
+    );
+    for (threshold, value) in [
+        (0.0, true),
+        (0.2, true),
+        (PROBABILITY, true),
+        (0.5, false),
+        (1.0, false),
+    ] {
+        let detector = client
+            .decision::<Injection>(MODEL)
+            .unwrap()
+            .with_thresholds([("injection", threshold)])
+            .unwrap();
+        let result = detector
+            .decide(&state, DecideOptions::default())
+            .await
+            .unwrap();
+        assert!(!result.fallback);
+        assert_eq!(result.data, Some(Injection { injection: value }));
+        assert_eq!(result.values["injection"], json!(value));
+        assert_eq!(
+            result.answers["injection"],
+            Answer::YesNo {
+                value,
+                probability: PROBABILITY,
+            }
+        );
+        assert_eq!(srv.last("POST", "/v1/systemone").unwrap().json(), request);
+    }
+}
+
+#[tokio::test]
+async fn decision_without_description_distinguishes_unavailable_and_absent_trained_wording() {
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Inference {
+        escalate: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Described {
+        /// Escalate an urgent ticket?
+        escalate: bool,
+    }
+
+    for known in [false, true] {
+        let mut question = json!({"type": "noul", "options": ["true", "false"]});
+        if known {
+            question["criteria"] = Value::Null;
+        }
+        let srv = MockServer::start(cloud_with(
+            json!({"format": "decision_bundle", "questions": {"escalate": question}}),
+            answering,
+        ));
+        let client = client(&srv);
+        let state = json!("a ticket");
+        let result = client
+            .decision::<Inference>("support-triage")
+            .unwrap()
+            .decide(
+                &state,
+                DecideOptions {
+                    default: Some(Inference { escalate: false }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if known {
+            let result = result.unwrap();
+            assert!(!result.fallback);
+            assert_eq!(result.data, Some(Inference { escalate: true }));
+            let request = srv.last("POST", "/v1/systemone").unwrap().json();
+            assert_eq!(request["questions"], json!({"escalate": {"type": "noul"}}));
+            continue;
+        }
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::Model(model) if model.kind == ModelErrorKind::InvalidInput && model.code == "missing_question_description"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("doc comment"), "{error}");
+        assert_eq!(srv.count("POST", "/v1/systemone"), 0);
+        client
+            .decision::<Described>("support-triage")
+            .unwrap()
+            .decide(&state, DecideOptions::default())
+            .await
+            .unwrap();
+        let request = srv.last("POST", "/v1/systemone").unwrap().json();
+        assert_eq!(
+            request["questions"],
+            json!({"escalate": {"type": "noul", "instructions": "Escalate an urgent ticket?"}})
+        );
+    }
+}
+
+#[test]
+fn decision_rejects_invalid_thresholds_before_io() {
+    let srv = MockServer::start(cloud_with(adapter(), answering));
+    let client = client(&srv);
+    for (name, threshold) in [
+        ("missing", 0.2),
+        ("category", 0.2),
+        ("urgency", 0.2),
+        ("escalate", -0.1),
+        ("escalate", 1.1),
+        ("escalate", f64::NAN),
+        ("escalate", f64::INFINITY),
+    ] {
+        let error = client
+            .decision::<Triage>("support-triage")
+            .unwrap()
+            .with_thresholds([(name, threshold)])
+            .unwrap_err();
+        assert_eq!(kind(&error), Some(ModelErrorKind::InvalidInput));
+        assert!(error.to_string().contains(name), "{error}");
+    }
+    assert!(srv.requests().is_empty());
 }
 
 #[tokio::test]
@@ -162,6 +350,9 @@ async fn decide_sends_the_trained_wording_and_types_the_answers() {
             probability: 0.93
         }
     );
+    assert_eq!(r.request_id.as_deref(), Some(REQUEST));
+    assert_eq!(r.server_latency_ms, Some(32.5));
+    assert_eq!(r.fallback_reason, None);
     match &r.answers["urgency"] {
         Answer::Score {
             value,
@@ -403,6 +594,12 @@ async fn failures_are_typed_and_retried_and_default_answers() {
             .unwrap();
         assert!(r.fallback);
         assert_eq!(r.data, Some(fallback));
+        assert!(r
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(text)));
+        assert_eq!(r.request_id, None);
+        assert_eq!(r.server_latency_ms, None);
     }
 
     let srv = MockServer::start(cloud_with(adapter(), |_| {

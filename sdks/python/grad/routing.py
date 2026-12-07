@@ -15,7 +15,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 import enum
 import typing
 from dataclasses import dataclass, field
@@ -27,8 +27,9 @@ from urllib.parse import quote
 import httpx
 
 from ._errors import GradError
+from ._router_input import RouterFormat, RouterHistory, RouterObject, normalize_router_input
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
-from .deployed import ModelRef, Slots, cloud_identity, timed_request
+from .deployed import ModelRef, Slots, Usage, cloud_identity, system_one_latency, system_one_request_id, timed_request
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -74,9 +75,10 @@ class RouterError(GradError):
 
 
 class _HTTPStatusError(RouterError):
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(self, message: str, status: int, request_id: str | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.request_id = request_id
 
 
 # A promoted version can change the candidates: these answers drop the cached metadata.
@@ -88,10 +90,11 @@ class RouterSelection:
     """The model to call for one prompt.
 
     ``probabilities`` are each offered candidate's calibrated success probability: independent
-    estimates, not a distribution. ``decision_id`` is the gateway's generation ID for the router
+    estimates rather than a distribution. The router may choose a lower cost candidate with a lower
+    probability. ``decision_id`` is the gateway's generation ID for the router
     call and ``router_version`` the served router (``org/name/version``); tag your LLM call's
     metadata with them to join decisions to your traces. On a fallback, ``fallback`` is ``True``
-    and the other fields are empty.
+    and ``fallback_reason`` describes the failure.
     """
 
     model: Any
@@ -101,6 +104,10 @@ class RouterSelection:
     decision_id: str | None = None
     router_version: str | None = None
     fallback: bool = False
+    fallback_reason: str | None = None
+    request_id: str | None = None
+    usage: Usage | None = None
+    server_latency_ms: float | None = None
 
     @property
     def id(self) -> str | None:
@@ -166,14 +173,25 @@ class Router:
 
     def select(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: RouterHistory | None = None,
         *,
+        input: RouterHistory | None = None,
+        instructions: str | None = None,
+        system: str | Sequence[RouterObject] | None = None,
+        contents: RouterHistory | None = None,
+        config: RouterObject | None = None,
+        format: RouterFormat | None = None,
         candidates: Sequence[str] | None = None,
         timeout: float | None = None,
         strict: bool = False,
         fallback: str | None = None,
     ) -> RouterSelection:
-        """The model to call for ``messages`` (the chat messages exactly as you will send them).
+        """The model to call for provider request history.
+
+        Pass Chat Completions ``messages``, Responses ``input=`` with ``instructions=``,
+        Anthropic ``messages`` with ``system=``, or Gemini ``contents=`` with ``config=``.
+        Passing the provider request mapping directly also works. Use ``format=`` to
+        disambiguate bare lists, and pass the original request to the selected provider.
 
         ``candidates`` restricts this call to some of the router's trained candidates (for example
         while a provider is down). Without them on the call or the handle, the trained candidates
@@ -186,7 +204,19 @@ class Router:
         allows: ``fallback`` if given, else the router's, else (when ``candidates`` leaves the
         router's out, as in a provider outage) the first of ``candidates``.
         """
-        state = _messages(messages)
+        if sum(value is not None for value in (messages, input, contents)) > 1:
+            raise ValueError("Pass only one of messages, input, or contents.")
+        if input is not None or instructions is not None:
+            if contents is not None or system is not None or config is not None:
+                raise ValueError("Responses takes input and instructions.")
+            messages = {"input": input if input is not None else messages, "instructions": instructions}
+        elif contents is not None or config is not None:
+            if system is not None:
+                raise ValueError("Pass Gemini instructions through config.system_instruction.")
+            messages = {"contents": contents if contents is not None else messages, "config": config}
+        elif system is not None:
+            messages = {"messages": messages, "system": system}
+        state = normalize_router_input(messages, format)
         offered = self._subset(candidates) if candidates is not None else None
         explicit = _model_id(fallback) if fallback is not None else None
         chosen = _call_fallback(explicit, self.fallback, offered) if (explicit is not None or self.fallback is not None) else None
@@ -228,7 +258,7 @@ class Router:
                     f"Router {self.name} failed ({reason}) before its trained fallback was known: pass fallback= to fail open."
                 ) from exc
             log.warning("router %s failed (%s); using fallback %s", self.name, reason, chosen)
-            return RouterSelection(model=self._enum(chosen) if self._enum is not None else chosen, fallback=True)
+            return RouterSelection(model=self._enum(chosen) if self._enum is not None else chosen, fallback=True, fallback_reason=reason, request_id=getattr(exc, "request_id", None))
 
     def check(self, *, timeout: float | None = None) -> ContractCheck:
         """Compare this handle's ``candidates`` with the deployed router's (what ``grad check`` runs)."""
@@ -367,6 +397,7 @@ class Router:
                 f"HTTP 404 from {resp.request.url}: the router was not found, or this server is not Gradiated Cloud "
                 "(routers are served on Gradiated Cloud only).",
                 404,
+                system_one_request_id(resp.headers),
             )
         _ok(resp)
         data = _json(resp)
@@ -386,6 +417,9 @@ class Router:
             probabilities={str(k): float(v) for k, v in probabilities.items()},
             decision_id=resp.headers.get(GENERATION_ID_HEADER),
             router_version=data.get("model") if isinstance(data.get("model"), str) else None,
+            request_id=system_one_request_id(resp.headers),
+            usage=Usage.from_api(data["usage"]) if isinstance(data.get("usage"), dict) else None,
+            server_latency_ms=system_one_latency(data, resp.headers),
         )
 
     def _fetch_info(self, deadline: float) -> RouterInfo:
@@ -496,17 +530,6 @@ def _call_fallback(explicit: str | None, default: str | None, offered: Sequence[
     return default if offered is None or default in offered else offered[0]
 
 
-def _messages(messages: Any) -> list[dict[str, Any]]:
-    if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence) or not messages:
-        raise ValueError("messages must be a non-empty list of chat messages.")
-    out = []
-    for message in messages:
-        if not isinstance(message, Mapping):
-            raise ValueError("each message must be a mapping such as {'role': 'user', 'content': '...'}.")
-        out.append(dict(message))
-    return out
-
-
 def _candidate_list(candidates: Any) -> tuple[str, ...]:
     if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence) or not candidates:
         raise ValueError("candidates must be a non-empty list of model names.")
@@ -530,12 +553,13 @@ def _ok(resp: httpx.Response) -> httpx.Response:
     if resp.status_code // 100 != 2:
         detail = ""
         try:
-            err = resp.json().get("error")
-            message = err.get("message") if isinstance(err, dict) else None
+            problem = resp.json()
+            err = problem.get("error")
+            message = err.get("message") if isinstance(err, dict) else problem.get("detail")
             detail = f": {message}" if isinstance(message, str) else ""
         except Exception:  # noqa: BLE001 - the status is enough
             pass
-        raise _HTTPStatusError(f"HTTP {resp.status_code} from {resp.request.url}{detail}", resp.status_code)
+        raise _HTTPStatusError(f"HTTP {resp.status_code} from {resp.request.url}{detail}", resp.status_code, system_one_request_id(resp.headers))
     return resp
 
 

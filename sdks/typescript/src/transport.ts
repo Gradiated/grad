@@ -263,7 +263,7 @@ export const makeAPIError = (
     : (str(problem.detail) ??
       str(problem.message) ??
       (typeof body === "string" ? body.slice(0, 500).trim() : ""));
-  const requestId = headers.get("x-request-id") ?? str(problem.request_id);
+  const requestId = headers.get("x-request-id") ?? str(problem.request_id) ?? headers.get("x-typesafe-request-id") ?? undefined;
   let hint = "";
   if (status === 401 && !ctx.apiKeyConfigured) {
     hint =

@@ -38,6 +38,14 @@ export {
   type RouterSelection,
   type RouterSelectOptions,
 } from "./routing.js";
+export {
+  RouterInputError,
+  type RouterGeminiRequest,
+  type RouterInput,
+  type RouterInputFormat,
+  type RouterMessagesRequest,
+  type RouterResponsesRequest,
+} from "./routing-input.js";
 export { Trajectory } from "./trajectory.js";
 export {
   createRolloutProxy,

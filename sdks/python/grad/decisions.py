@@ -21,6 +21,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar, Union
 
+import httpx
+
 from .contracts import Contract, ContractCheck, DecisionContractQuestion
 from .deployed import (
     DEFAULT_CONCURRENCY,
@@ -38,8 +40,10 @@ from .deployed import (
     positive,
     run_async,
     run_many,
+    system_one_latency,
+    system_one_request_id,
 )
-from .schemas import LocalQuestion, decision_questions, local_fingerprint
+from .schemas import DecisionSchemaError, LocalQuestion, decision_questions, local_fingerprint
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -63,7 +67,7 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class YesNoAnswer:
-    """A yes/no question: ``value`` is ``probability >= 0.5``."""
+    """A yes/no question: ``value`` is ``probability >= threshold`` (0.5 by default)."""
 
     value: bool
     probability: float
@@ -133,6 +137,9 @@ class DecisionResult(Generic[T]):
     model: str | None = None
     usage: Usage = field(default_factory=Usage)
     fallback: bool = False
+    fallback_reason: str | None = None
+    request_id: str | None = None
+    server_latency_ms: float | None = None
 
     def __getattr__(self, name: str) -> Any:
         values = self.__dict__.get("values", {})
@@ -153,10 +160,26 @@ class DecisionModel(DeployedModel, Generic[T]):
 
     _shape = "decision"
 
-    def __init__(self, client: Grad, name: str, *, schema: type[T] | Any, timeout: float = DEFAULT_DECISION_TIMEOUT) -> None:
+    def __init__(
+        self,
+        client: Grad,
+        name: str,
+        *,
+        schema: type[T] | Any,
+        thresholds: Mapping[str, float] | None = None,
+        timeout: float = DEFAULT_DECISION_TIMEOUT,
+    ) -> None:
         super().__init__(client, name, timeout=timeout)
         self.schema = schema
-        self.questions: dict[str, LocalQuestion] = {q.name: q for q in decision_questions(schema)}
+        self.questions: dict[str, LocalQuestion] = {q.name: q for q in decision_questions(schema, require_descriptions=False)}
+
+        self._thresholds = dict(thresholds or {})
+        for field_name, threshold in self._thresholds.items():
+            question = self.questions.get(field_name)
+            if question is None or question.kind != "yes_no":
+                raise ValueError(f"thresholds.{field_name}: must name a boolean question in the schema")
+            if not _probability(threshold):
+                raise ValueError(f"thresholds.{field_name}: expected a probability from 0 to 1")
 
     def decide(self, x: Any, *, only: Sequence[str] | None = None, default: T | None = None, timeout: float | None = None) -> DecisionResult[T]:
         """Answer your schema's questions about ``x``: text, a JSON object (a dict, dataclass or
@@ -177,13 +200,13 @@ class DecisionModel(DeployedModel, Generic[T]):
             contract = self._checked_contract(deadline)
             questions = {name: self._wording(contract, name) for name in asked}
             data, headers = self._post("/v1/systemone", {"model": contract.served_as, "state": state, "questions": questions}, deadline)
-            return self._result(data, headers.get(GENERATION_ID_HEADER), contract, asked)
+            return self._result(data, headers, contract, asked)
         except (ModelNotFound, RateLimited, Unavailable, InvalidInput) as exc:
             # ContractMismatch and argument errors always raise: they're bugs, not outages.
             if default is None or isinstance(exc, ContractMismatch):
                 raise
             log.warning("decision model %s failed (%s); using default", self.ref, exc)
-            return self._fallback(default, asked)
+            return self._fallback(default, asked, exc)
 
     def decide_many(
         self,
@@ -207,10 +230,11 @@ class DecisionModel(DeployedModel, Generic[T]):
         try:
             return await run_async(self.decide, x, only=only, default=default, timeout=seconds, _within=seconds)
         except asyncio.TimeoutError:
+            error = DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
             if default is None:
-                raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout") from None
+                raise error from None
             log.warning("decision model %s timed out; using default", self.ref)
-            return self._fallback(default, asked)
+            return self._fallback(default, asked, error)
 
     async def adecide_many(
         self,
@@ -259,10 +283,13 @@ class DecisionModel(DeployedModel, Generic[T]):
             if trained.criteria is not None:
                 out["criteria"] = trained.criteria
             return out
+        local = self.questions[name]
+        if not local.instructions:
+            raise DecisionSchemaError(f"Field {name!r}: trained wording is unavailable for this version; add a field description.", field=name)
         log.warning("%s: the trained wording of %r is unavailable; sending your schema's", self.ref, name)
-        return self.questions[name].to_json()
+        return local.to_json()
 
-    def _result(self, data: Any, decision_id: str | None, contract: Contract, asked: list[str]) -> DecisionResult[T]:
+    def _result(self, data: Any, headers: httpx.Headers, contract: Contract, asked: list[str]) -> DecisionResult[T]:
         answers = data.get("answers") if isinstance(data, Mapping) else None
         if not isinstance(answers, Mapping):
             raise _invalid(self, "the answers are missing")
@@ -272,16 +299,18 @@ class DecisionModel(DeployedModel, Generic[T]):
             data=_construct(self.schema, values),
             values=values,
             answers=Answers(parsed),
-            id=decision_id,
+            id=headers.get(GENERATION_ID_HEADER),
+            request_id=system_one_request_id(headers),
+            server_latency_ms=system_one_latency(data, headers),
             version=contract.version,
             model=contract.model,
             usage=Usage.from_api(data.get("usage")),
         )
 
-    def _fallback(self, default: T, asked: list[str]) -> DecisionResult[T]:
+    def _fallback(self, default: T, asked: list[str], error: BaseException) -> DecisionResult[T]:
         dumped = _dump(default)
         values = {name: dumped.get(name) for name in asked}
-        return DecisionResult(data=default, values=values, answers=Answers({}), model=self.ref.model, fallback=True)
+        return DecisionResult(data=default, values=values, answers=Answers({}), model=self.ref.model, fallback=True, fallback_reason=str(error), request_id=getattr(error, "request_id", None))
 
 
 def check_decision(local: Iterable[LocalQuestion], contract: Contract) -> ContractCheck:
@@ -375,6 +404,8 @@ def _scale_error(local: LocalQuestion, trained: DecisionContractQuestion) -> str
 
 
 def _wording_differs(local: LocalQuestion, trained: DecisionContractQuestion) -> bool:
+    if not local.instructions:
+        return False
     if local.instructions != trained.instructions:
         return True
     if local.type == "choice" and isinstance(trained.criteria, Mapping):
@@ -399,7 +430,7 @@ def _answer(handle: DecisionModel[Any], local: LocalQuestion, trained: DecisionC
         p = raw.get("noul")
         if not _probability(p):
             raise bad("probability")
-        return YesNoAnswer(value=float(p) >= 0.5, probability=float(p))
+        return YesNoAnswer(value=float(p) >= handle._thresholds.get(local.name, 0.5), probability=float(p))
     confidence = raw.get("confidence")
     probs = raw.get("probabilities")
     if not _probability(confidence) or not isinstance(probs, Mapping) or not probs:

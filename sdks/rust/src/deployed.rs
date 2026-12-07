@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::Method;
+use reqwest::{header::HeaderMap, Method};
 use serde_json::Value;
 
 use crate::contracts::{
@@ -493,7 +493,7 @@ impl DeployedModel {
         path: &str,
         body: Value,
         deadline: Instant,
-    ) -> Result<(Value, Option<String>)> {
+    ) -> Result<(Value, Option<String>, HeaderMap)> {
         let mut attempt = 0;
         loop {
             let transport = self.transport.clone();
@@ -508,12 +508,13 @@ impl DeployedModel {
                     .get(GENERATION_ID_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
+                let headers = resp.headers().clone();
                 // The whole body is read, so the connection goes back to the pool.
-                Ok((id, resp.bytes().await.ok()))
+                Ok((id, headers, resp.bytes().await.ok()))
             })
             .await;
             let err = match result {
-                Ok((id, body)) => {
+                Ok((id, headers, body)) => {
                     let data = body
                         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                         .ok_or_else(|| {
@@ -524,7 +525,7 @@ impl DeployedModel {
                                 None,
                             )
                         })?;
-                    return Ok((data, id));
+                    return Ok((data, id, headers));
                 }
                 Err(err) => err,
             };
@@ -619,4 +620,42 @@ pub struct Usage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
+}
+
+pub(crate) fn system_one_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .or_else(|| headers.get("x-typesafe-request-id"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+pub(crate) fn system_one_latency(
+    data: &Value,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<f64> {
+    if let Some(ms) = data["latency_ms"]
+        .as_f64()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+    {
+        return Some(ms);
+    }
+    let timing = headers.get("server-timing")?.to_str().ok()?;
+    timing.split(',').find_map(|metric| {
+        let (name, params) = metric.split_once(';')?;
+        if name.trim() != "systemone" {
+            return None;
+        }
+        params.split(';').find_map(|param| {
+            let (key, value) = param.split_once('=')?;
+            if key.trim() != "dur" {
+                return None;
+            }
+            value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        })
+    })
 }

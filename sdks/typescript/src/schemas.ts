@@ -11,7 +11,7 @@ import { GradError } from "./transport.js";
 
 export const MAX_QUESTIONS = 64;
 /** Field names a decision result keeps for its metadata (r.id, r.version, ...), in every SDK. */
-export const RESERVED_NAMES = ["answers", "data", "fallback", "id", "model", "usage", "value", "values", "version"];
+export const RESERVED_NAMES = ["answers", "data", "fallback", "fallbackReason", "id", "model", "requestId", "serverLatencyMs", "usage", "value", "values", "version"];
 const MAX_OPTIONS = 255;
 const ORDINAL_KEY = "x-grad-ordinal";
 const OPTIONS_KEY = "x-grad-options";
@@ -98,7 +98,7 @@ export const jsonSchemaOf = async (schema: unknown): Promise<JsonSchema> => {
 };
 
 /** Your schema's fields as decision questions, in field order. */
-export const decisionQuestions = (root: JsonSchema): LocalQuestion[] => {
+export const decisionQuestions = (root: JsonSchema, { requireDescriptions = true } = {}): LocalQuestion[] => {
   const title = typeof root.title === "string" ? root.title : "schema";
   const resolved = resolve(root, root);
   const properties = record(resolved.properties);
@@ -107,7 +107,7 @@ export const decisionQuestions = (root: JsonSchema): LocalQuestion[] => {
   }
   const names = Object.keys(properties);
   if (names.length > MAX_QUESTIONS) throw new DecisionSchemaError(`${title} has ${names.length} fields; a decision model answers at most ${MAX_QUESTIONS} questions.`);
-  return names.map((name) => toQuestion(name, properties[name], root));
+  return names.map((name) => toQuestion(name, properties[name], root, requireDescriptions));
 };
 
 export const localFingerprint = (questions: LocalQuestion[]): Promise<string> => fingerprint(structure("decision", { questions }));
@@ -127,12 +127,12 @@ export const questionJson = (q: LocalQuestion): Record<string, unknown> => ({
 
 const levels = (n: number): string[] => Array.from({ length: n }, (_, i) => String(i));
 
-const toQuestion = (name: string, prop: unknown, root: JsonSchema): LocalQuestion => {
+const toQuestion = (name: string, prop: unknown, root: JsonSchema, requireDescriptions: boolean): LocalQuestion => {
   if (name.length < 1 || name.length > 200 || name.includes(".")) throw new DecisionSchemaError(`Field '${name}': question names are 1 to 200 characters without '.'.`, name);
   if (RESERVED_NAMES.includes(name)) throw new DecisionSchemaError(`Field '${name}' is reserved for a decision's metadata (${RESERVED_NAMES.join(", ")}); rename the field.`, name);
   const schema = resolve(prop, root);
-  const description = schema.description;
-  if (typeof description !== "string" || description.trim() === "") {
+  const description = typeof schema.description === "string" ? schema.description : "";
+  if (requireDescriptions && !description.trim()) {
     throw new DecisionSchemaError(`Field '${name}' needs a description: it is the question the model answers (.describe(...)).`, name);
   }
   const described = record(schema[OPTIONS_KEY]) as Record<string, string | null>;

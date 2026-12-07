@@ -442,6 +442,36 @@ def get_json(client: Grad, path: str, deadline: float) -> dict[str, Any]:
 # -- the handle ----------------------------------------------------------------------------
 
 
+def system_one_request_id(headers: httpx.Headers) -> str | None:
+    request_id = headers.get("x-request-id") or headers.get("x-typesafe-request-id")
+    return request_id if isinstance(request_id, str) else None
+
+
+def system_one_latency(data: Mapping[str, Any], headers: httpx.Headers) -> float | None:
+    latency = data.get("latency_ms")
+    if isinstance(latency, (int, float)) and not isinstance(latency, bool):
+        try:
+            ms = float(latency)
+        except OverflowError:
+            ms = math.inf
+        if math.isfinite(ms) and ms >= 0:
+            return ms
+    for metric in headers.get("server-timing", "").split(","):
+        name, *params = metric.split(";")
+        if name.strip() != "systemone":
+            continue
+        for param in params:
+            key, _, value = param.partition("=")
+            if key.strip() == "dur":
+                try:
+                    ms = float(value)
+                except ValueError:
+                    continue
+                if math.isfinite(ms) and ms >= 0:
+                    return ms
+    return None
+
+
 class DeployedModel:
     """A model deployed on Gradiated Cloud. Creating a handle makes no network call.
 

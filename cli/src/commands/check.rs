@@ -63,7 +63,7 @@ pub async fn check(ctx: &Ctx, a: CheckArgs) -> CliResult {
         "decision" => {
             let schema = schema.ok_or_else(|| CliError::usage(format!("{} is a decision model: pass its schema as JSON Schema with --schema FILE (Pydantic: Triage.model_json_schema(); Zod: z.toJSONSchema(Triage))", a.model)))?;
             let questions =
-                schemas::decision_questions(&schema).map_err(|e| CliError::usage(e.message))?;
+                schemas::inference_questions(&schema).map_err(|e| CliError::usage(e.message))?;
             check_decision(&questions, &contract)
         }
         "router" => check_router(candidates(&a, schema.as_ref())?.as_deref(), &contract, None),

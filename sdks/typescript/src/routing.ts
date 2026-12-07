@@ -1,6 +1,7 @@
 import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contractFromVersion } from "./contracts.js";
 import type { Core } from "./core.js";
-import { cloudIdentity, Drains, type ModelRef, parseModelRef } from "./deployed.js";
+import { cloudIdentity, Drains, type ModelRef, parseModelRef, systemOneLatency, systemOneRequestId, type Usage, usageFrom } from "./deployed.js";
+import { routingState, type RouterInput, type RouterInputFormat } from "./routing-input.js";
 import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
@@ -26,7 +27,7 @@ export class RouterError extends GradError {
   }
 }
 
-/** A chat message as you will send it to the LLM. Sent to the router unmodified. */
+/** A legacy Chat Completions message. Bare message arrays are sent unmodified. */
 export type RouterMessage = Record<string, unknown>;
 
 /** Router candidates: an `as const` array or a Zod/Standard Schema enum of model IDs. */
@@ -42,6 +43,8 @@ export interface RouterOptions<M extends string = string> {
 }
 
 export interface RouterSelectOptions<M extends string = string> {
+  /** Resolve ambiguous input, such as a bare array of Anthropic messages. */
+  format?: RouterInputFormat | undefined;
   /** Restrict this call to some trained candidates (e.g. while a provider is down). */
   candidates?: readonly M[] | undefined;
   /** Bounds the whole call (default the router's `timeoutMs`). */
@@ -54,9 +57,10 @@ export interface RouterSelectOptions<M extends string = string> {
 
 /**
  * The model to call for one prompt. `probabilities` are each offered candidate's calibrated success
- * probability: independent estimates, not a distribution. `decisionId` (the gateway's generation ID)
+ * probability: independent estimates rather than a distribution. The router may choose a lower cost
+ * candidate with a lower probability. `decisionId` (the gateway's generation ID)
  * and `routerVersion` can tag your LLM call's metadata to join decisions to traces. On a fallback,
- * `fallback` is true and the other fields are empty.
+ * `fallback` is true and `fallbackReason` describes the failure.
  */
 export interface RouterSelection<M extends string = string> {
   model: M;
@@ -71,6 +75,10 @@ export interface RouterSelection<M extends string = string> {
   /** `org/name/version` of the router that answered. */
   routerVersion: string | null;
   fallback: boolean;
+  fallbackReason: string | null;
+  requestId: string | null;
+  usage: Usage | null;
+  serverLatencyMs: number | null;
 }
 
 /** A published router's production version: what it chooses between and its trained fallback. */
@@ -116,11 +124,13 @@ export class Router<M extends string = string> {
   }
 
   /**
-   * The model to call for `messages` (exactly as you will send them). Never throws on a router
-   * failure: it returns the fallback with `fallback: true` and logs a warning, unless `strict`.
+   * Choose a model for your provider request or message list. Invalid input throws
+   * `RouterInputError`. Router failures fall back with `fallback: true` unless `strict`.
    */
-  async select(messages: readonly RouterMessage[], options: RouterSelectOptions<M> = {}): Promise<RouterSelection<M>> {
-    const state = messageList(messages);
+  async select<Input extends RouterInput>(input: Input, options?: RouterSelectOptions<M>): Promise<RouterSelection<M>>;
+  async select(input: object, options: RouterSelectOptions<M> & { format: "gemini" }): Promise<RouterSelection<M>>;
+  async select(input: unknown, options: RouterSelectOptions<M> = {}): Promise<RouterSelection<M>> {
+    const state = routingState(input, options.format);
     const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
     const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
@@ -159,7 +169,11 @@ export class Router<M extends string = string> {
       chosen ??= this.#trainedFallback(offered);
       if (chosen === undefined) throw new RouterError(`Router ${this.name} failed (${why}) before its trained fallback was known: pass fallback to fail open.`, { cause: error });
       this.#warn(`router ${this.name} failed (${why}); using fallback ${chosen}`);
-      return { model: chosen as M, confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null, fallback: true };
+      return {
+        model: chosen as M, confidence: null, probabilities: {}, id: null, version: null, decisionId: null, routerVersion: null,
+        fallback: true, fallbackReason: why, usage: null, serverLatencyMs: null,
+        requestId: error instanceof GradError ? error.requestId ?? null : null,
+      };
     }
   }
 
@@ -237,7 +251,7 @@ export class Router<M extends string = string> {
   }
 
   async #select(state: RouterMessage[], offered: readonly string[], model: string, deadline: number): Promise<RouterSelection> {
-    let decisionId: string | null = null;
+    let headers: Headers | undefined;
     let data: unknown;
     try {
       // Past the deadline the caller has its fallback; the request may still finish to keep its
@@ -250,7 +264,7 @@ export class Router<M extends string = string> {
             path: "/v1/systemone",
             json: { model, state, questions: { [QUESTION]: { type: "choice", criteria: [...offered] } } },
           },
-          { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (decisionId = info.headers.get(GENERATION_ID_HEADER)) },
+          { timeoutMs, signal, maxRetries: 0, onResponse: (info) => (headers = info.headers) },
         ),
       );
     } catch (error) {
@@ -274,6 +288,7 @@ export class Router<M extends string = string> {
     }
     if (!isProbability(confidence)) throw new RouterError("the router's confidence is invalid");
     const routerVersion = typeof body.model === "string" ? body.model : null;
+    const decisionId = headers?.get(GENERATION_ID_HEADER) ?? null;
     return {
       model: choice,
       confidence,
@@ -283,6 +298,10 @@ export class Router<M extends string = string> {
       decisionId,
       routerVersion,
       fallback: false,
+      fallbackReason: null,
+      requestId: systemOneRequestId(headers),
+      usage: body.usage == null ? null : usageFrom(body.usage),
+      serverLatencyMs: systemOneLatency(body, headers),
     };
   }
 
@@ -357,14 +376,6 @@ const isProbability = (value: unknown): value is number => typeof value === "num
 const positive = (value: number, name: string): number => {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) throw new Error(`${name} must be a positive number of milliseconds.`);
   return value;
-};
-
-const messageList = (messages: readonly RouterMessage[]): RouterMessage[] => {
-  if (!Array.isArray(messages) || messages.length === 0) throw new Error("messages must be a non-empty array of chat messages.");
-  for (const m of messages) {
-    if (m === null || typeof m !== "object" || Array.isArray(m)) throw new Error("each message must be an object such as { role: 'user', content: '...' }.");
-  }
-  return [...messages];
 };
 
 /** A fallback this call allows: an explicit one, else the router's, else the first offered candidate. */

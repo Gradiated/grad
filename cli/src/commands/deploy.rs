@@ -8,11 +8,14 @@
 use std::time::{Duration, Instant};
 
 use grad_sdk::{Artifact, ArtifactFormat, Client, DeploymentMode, Error as SdkError, ModelVersion};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::Ctx;
 use crate::cli::DeployArgs;
-use crate::output::{CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE};
+use crate::output::{CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_USAGE};
+
+mod examples;
+mod smoke;
 
 /// Seconds between attempts while serving can't test the version yet. GRAD_DEPLOY_POLL_MS
 /// shortens it (tests).
@@ -61,144 +64,25 @@ fn rejected(version: &str, detail: Option<&str>) -> CliError {
     .hint("Check that the artifact was trained with the current recipe (`grad artifacts get REF`), then retrain if needed.")
 }
 
-fn timed_out(reference: &str, secs: u64) -> CliError {
+fn timed_out(args: &DeployArgs) -> CliError {
+    let hint = if args.smoke_state.is_some() {
+        "Retry the same smoke command or pass a longer --timeout. The published version is reused."
+            .to_owned()
+    } else {
+        format!(
+            "Run `grad deploy {}` again: it returns the same version and tests it again (or pass --timeout).",
+            args.reference
+        )
+    };
     CliError::new(
         EXIT_ERROR,
         "deploy_timeout",
-        format!("No serving capacity could test the version within {}s.", secs),
+        format!(
+            "No serving capacity could test the version within {}s.",
+            args.timeout
+        ),
     )
-    .hint(format!(
-        "Run `grad deploy {}` again: it returns the same version and tests it again (or pass --timeout).",
-        reference
-    ))
-}
-
-/// A SystemOne request body with the trained questions, for a decision model.
-fn systemone_body(model_id: &str, artifact: &Artifact) -> Value {
-    let mut questions = Map::new();
-    if let Some(Value::Object(trained)) = artifact.manifest.get("questions") {
-        for (name, q) in trained {
-            let mut asked = Map::new();
-            for key in ["type", "instructions", "criteria"] {
-                if let Some(v) = q.get(key).filter(|v| !v.is_null()) {
-                    asked.insert(key.into(), v.clone());
-                }
-            }
-            questions.insert(name.clone(), Value::Object(asked));
-        }
-    }
-    json!({ "model": model_id, "state": {"ticket": "Replace with the state to decide on."}, "questions": questions })
-}
-
-/// A SystemOne request body for a router: one `choice` question named `model` over the trained
-/// candidates, as `router.select()` sends it in every SDK.
-fn router_body(model_id: &str, artifact: &Artifact) -> Value {
-    let candidates = artifact
-        .manifest
-        .get("candidates")
-        .filter(|v| v.is_array())
-        .cloned()
-        .unwrap_or_else(|| json!(["CANDIDATE_A", "CANDIDATE_B"]));
-    json!({
-        "model": model_id,
-        "state": [{"role": "user", "content": "Replace with the conversation to route."}],
-        "questions": {"model": {"type": "choice", "criteria": candidates}},
-    })
-}
-
-/// How to call the deployed model: curl and Python against the Cloud API.
-fn call_snippets(base: &str, model_id: &str, artifact: &Artifact) -> (String, String) {
-    let base = base.trim_end_matches('/');
-    match artifact.format {
-        ArtifactFormat::DecisionBundle => {
-            let body = serde_json::to_string_pretty(&systemone_body(model_id, artifact)).unwrap_or_default();
-            let curl = format!(
-                "curl {base}/v1/systemone \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'",
-                body.replace('\'', "'\\''")
-            );
-            let python = format!(
-                "import os, httpx\n\nbody = {}\nanswers = httpx.post(\n    \"{base}/v1/systemone\",\n    headers={{\"Authorization\": f\"Bearer {{os.environ['GRADIATED_API_KEY']}}\"}},\n    json=body,\n    timeout=60,\n).raise_for_status().json()[\"answers\"]\nprint(answers)",
-                python_literal(&systemone_body(model_id, artifact), 0)
-            );
-            (curl, python)
-        }
-        ArtifactFormat::RouterBundle => {
-            let body = serde_json::to_string_pretty(&router_body(model_id, artifact)).unwrap_or_default();
-            let curl = format!(
-                "curl {base}/v1/systemone \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'",
-                body.replace('\'', "'\\''")
-            );
-            let fallback = artifact
-                .manifest
-                .get("fallback_model")
-                .and_then(Value::as_str)
-                .unwrap_or("FALLBACK_MODEL");
-            // Typed like the deployed-model handles (docs/production/python.md): pick.model is one
-            // of the trained candidates, checked against the deployed router's.
-            let candidates: Vec<String> = artifact
-                .manifest
-                .get("candidates")
-                .and_then(Value::as_array)
-                .map(|c| c.iter().filter_map(Value::as_str).map(|m| serde_json::to_string(m).unwrap_or_default()).collect())
-                .unwrap_or_default();
-            let (models, typed) = if candidates.is_empty() {
-                (String::new(), String::new())
-            } else {
-                (
-                    "from typing import Literal\n\n".to_string(),
-                    format!("Models = Literal[{}]\n", candidates.join(", ")),
-                )
-            };
-            let python = format!(
-                "{models}from grad import Grad\n\n{typed}client = Grad()\nrouter = client.router({}{}, fallback={})\npick = router.select([{{\"role\": \"user\", \"content\": \"Replace with the conversation to route.\"}}])\nprint(pick.model, pick.confidence)",
-                serde_json::to_string(model_id).unwrap_or_default(),
-                if candidates.is_empty() { "" } else { ", candidates=Models" },
-                serde_json::to_string(fallback).unwrap_or_default()
-            );
-            (curl, python)
-        }
-        _ => (
-            format!(
-                "curl {base}/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{{\"model\": \"{model_id}\", \"messages\": [{{\"role\": \"user\", \"content\": \"Hello\"}}]}}'"
-            ),
-            format!(
-                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"{base}/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"{model_id}\", messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}])\nprint(reply.choices[0].message.content)"
-            ),
-        ),
-    }
-}
-
-/// A JSON value as a Python literal (None/True/False), indented like `json.dumps(indent=4)`.
-fn python_literal(v: &Value, depth: usize) -> String {
-    let pad = "    ".repeat(depth + 1);
-    let end = "    ".repeat(depth);
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
-        Value::Array(items) if items.is_empty() => "[]".into(),
-        Value::Array(items) => format!(
-            "[\n{}\n{end}]",
-            items
-                .iter()
-                .map(|i| format!("{pad}{},", python_literal(i, depth + 1)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-        Value::Object(m) if m.is_empty() => "{}".into(),
-        Value::Object(m) => format!(
-            "{{\n{}\n{end}}}",
-            m.iter()
-                .map(|(k, i)| format!(
-                    "{pad}{}: {},",
-                    serde_json::to_string(k).unwrap_or_default(),
-                    python_literal(i, depth + 1)
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    }
+    .hint(hint)
 }
 
 pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
@@ -232,6 +116,23 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         )
         .hint("Deploy the run's final artifact (`grad deploy RUN`), or retrain with held-out data (split.eval_fraction > 0)."));
     }
+    let smoke = if let Some(path) = a.smoke_state.as_deref() {
+        let key = c
+            .resolved_config()
+            .api_key
+            .as_deref()
+            .filter(|_| me.auth_kind == "api_key");
+        let Some(key) = key else {
+            return Err(CliError::new(
+                EXIT_USAGE,
+                "smoke_api_key_required",
+                "Pinned inference needs a Gradiated API key. Use an API-key profile with --smoke-state.",
+            ));
+        };
+        Some((smoke::Smoke::prepare(path, &artifact)?, key))
+    } else {
+        None
+    };
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
     // A `grad login` session deploys through grad-server (its token is for grad only);
     // an API key calls the Cloud API's routes directly.
@@ -268,7 +169,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 out.note("Waiting for serving capacity to load and test it...");
                 tokio::time::sleep(poll_interval()).await;
             }
-            "pending" if wait => return Err(timed_out(&a.reference, a.timeout)),
+            "pending" if wait => return Err(timed_out(&a)),
             _ => break (p.version, p.created),
         }
     };
@@ -283,7 +184,23 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     } else {
         "pending"
     };
-    if !a.no_promote {
+    let served = format!("{}/{}", cred.organization_slug, model);
+    let pinned = format!("{}/{}", served, version.name);
+    let smoke_result = if let Some((smoke, key)) = smoke {
+        if a.version.as_deref() != Some(version.name.as_str()) || tested != "passed" {
+            return Err(CliError::new(
+                EXIT_CONFLICT,
+                "deploy_smoke_target_unavailable",
+                format!(
+                    "The published version {pinned} is not the requested, tested smoke target."
+                ),
+            ));
+        }
+        Some(smoke.run(c.base_url(), key, &pinned, deadline).await?)
+    } else {
+        None
+    };
+    if a.promote || (a.smoke_state.is_none() && !a.no_promote) {
         loop {
             match deployments()
                 .promote(&cred.workspace_id, &model, &version.id)
@@ -301,9 +218,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                     out.note("Waiting for serving capacity to test it before promoting...");
                     tokio::time::sleep(poll_interval()).await;
                 }
-                Err(e) if e.status() == 503 && wait => {
-                    return Err(timed_out(&a.reference, a.timeout))
-                }
+                Err(e) if e.status() == 503 && wait => return Err(timed_out(&a)),
                 Err(e) if e.status() == 503 => {
                     status = "pending";
                     break;
@@ -313,14 +228,12 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         }
     }
 
-    let served = format!("{}/{}", cred.organization_slug, model);
-    let pinned = format!("{}/{}", served, version.name);
-    let call_as = if status == "production" {
+    let call_as = if status == "production" && smoke_result.is_none() {
         &served
     } else {
         &pinned
     };
-    let (curl, python) = call_snippets(c.base_url(), call_as, &artifact);
+    let (curl, python) = examples::call_snippets(c.base_url(), call_as, &artifact);
     out.kv(&[
         ("model", served.clone()),
         (
@@ -336,6 +249,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     ]);
     match status {
         "production" => out.note(format!("✓ {} serves {} in production", served, version.name)),
+        "available" if smoke_result.is_some() => out.note(format!("✓ Pinned inference passed for {pinned}. Add --promote to the smoke command to make this version production.")),
         "available" => out.note(format!(
             "✓ Tested on serving; promote it with `grad deploy {}` (without --no-promote), or call it pinned as {}",
             a.reference, pinned
@@ -351,7 +265,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     out.line(&curl);
     out.line("");
     out.line(&python);
-    out.done(&json!({
+    let mut result = json!({
         "model": served,
         "pinned_model": pinned,
         "version": version_json(&version),
@@ -359,7 +273,11 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         "status": status,
         "artifact": artifact.id,
         "call": { "model": call_as, "curl": curl, "python": python },
-    }))
+    });
+    if let Some(smoke) = smoke_result {
+        result["smoke"] = smoke;
+    }
+    out.done(&result)
 }
 
 fn version_json(v: &ModelVersion) -> Value {

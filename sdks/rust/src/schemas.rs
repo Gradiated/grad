@@ -1,7 +1,8 @@
 //! Your decision schema (a serde + schemars type) as decision questions.
 //!
-//! Each field is one question; its doc comment (the JSON Schema `description`) is the question
-//! text. Through JSON Schema, as every SDK converts it (tests/fixtures/contracts):
+//! Each field is one question. For training, its doc comment (the JSON Schema `description`)
+//! supplies the question's wording. Inference schemas can reuse the deployed wording.
+//! Through JSON Schema, as every SDK converts it (tests/fixtures/contracts):
 //!
 //! - `bool` is a yes/no question (SystemOne `noul`);
 //! - an enum of unit variants (serialized as strings) is a `choice`;
@@ -91,8 +92,26 @@ pub fn questions_of<T: JsonSchema>() -> Result<Vec<LocalQuestion>, DecisionSchem
     decision_questions(&schema.to_value())
 }
 
+pub(crate) fn questions_for_inference<T: JsonSchema>(
+) -> Result<Vec<LocalQuestion>, DecisionSchemaError> {
+    let schema = schemars::schema_for!(T);
+    inference_questions(&schema.to_value())
+}
+
 /// A JSON Schema document's fields as decision questions, in field order.
 pub fn decision_questions(root: &Value) -> Result<Vec<LocalQuestion>, DecisionSchemaError> {
+    decision_questions_impl(root, false)
+}
+
+/// Parse an inference schema, where a deployed model can supply the trained wording.
+pub fn inference_questions(root: &Value) -> Result<Vec<LocalQuestion>, DecisionSchemaError> {
+    decision_questions_impl(root, true)
+}
+
+fn decision_questions_impl(
+    root: &Value,
+    allow_missing_description: bool,
+) -> Result<Vec<LocalQuestion>, DecisionSchemaError> {
     let title = root
         .get("title")
         .and_then(Value::as_str)
@@ -127,7 +146,7 @@ pub fn decision_questions(root: &Value) -> Result<Vec<LocalQuestion>, DecisionSc
     }
     props
         .iter()
-        .map(|(name, prop)| question(name, prop, root))
+        .map(|(name, prop)| question(name, prop, root, allow_missing_description))
         .collect()
 }
 
@@ -144,7 +163,12 @@ fn levels(n: usize) -> Vec<String> {
     (0..n).map(|i| i.to_string()).collect()
 }
 
-fn question(name: &str, prop: &Value, root: &Value) -> Result<LocalQuestion, DecisionSchemaError> {
+fn question(
+    name: &str,
+    prop: &Value,
+    root: &Value,
+    allow_missing_description: bool,
+) -> Result<LocalQuestion, DecisionSchemaError> {
     let fail = |message: String| DecisionSchemaError {
         field: Some(name.to_string()),
         message,
@@ -169,7 +193,7 @@ fn question(name: &str, prop: &Value, root: &Value) -> Result<LocalQuestion, Dec
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
-    if description.is_empty() {
+    if !allow_missing_description && description.is_empty() {
         return Err(fail(format!(
             "Field '{}' needs a description: it is the question the model answers (a doc comment).",
             name

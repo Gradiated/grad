@@ -81,6 +81,38 @@ const bodies = (server: FakeServer) => server.callsTo("POST", "/v1/systemone").m
 afterEach(() => vi.restoreAllMocks());
 
 describe("grad.decision().decide", () => {
+  it("uses configured yes/no thresholds without changing the raw score or request", async () => {
+    const server = cloud().on("POST", "/v1/systemone", json(
+      { answers: { escalate: { type: "noul", noul: 0.229 } }, latency_ms: 32.5 },
+      200,
+      { "x-request-id": "decision-request" },
+    ));
+    const { grad } = makeGrad(server);
+    const state = { text: "Can you help?" };
+    const Decision = z.object({ escalate: z.boolean() });
+    const r = await grad.decision("support-triage", { schema: Decision, thresholds: { escalate: 0.2 } }).decide(state);
+    const baseline = await grad.decision("support-triage", { schema: Decision }).decide(state);
+    expect(r.escalate).toBe(true);
+    expect(baseline.escalate).toBe(false);
+    expect(r.answers.escalate?.probability).toBe(0.229);
+    expect(r.requestId).toBe("decision-request");
+    expect(r.serverLatencyMs).toBe(32.5);
+    expect(bodies(server)[0]).toEqual(bodies(server)[1]);
+    expect(bodies(server)[0].state).toEqual(state);
+    expect(bodies(server)[0].questions.escalate.instructions).toEqual(MANIFEST.escalate.instructions);
+  });
+
+  it("rejects thresholds for unknown/non-boolean fields and invalid probabilities", async () => {
+    const server = cloud();
+    const { grad } = makeGrad(server);
+    const schema = z.toJSONSchema(Triage);
+    const questions = (thresholds: Record<string, number>) => grad.decision("support-triage", { schema, thresholds }).questions();
+    await expect(questions({ category: 0.2 })).rejects.toThrow("thresholds.category");
+    await expect(questions({ typo: 0.2 })).rejects.toThrow("thresholds.typo");
+    await expect(questions({ escalate: NaN })).rejects.toThrow("thresholds.escalate");
+    expect(server.calls).toHaveLength(0);
+  });
+
   it("sends the trained wording and returns typed answers", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const server = cloud();

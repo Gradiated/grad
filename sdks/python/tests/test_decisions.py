@@ -129,6 +129,32 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_boolean_threshold_does_not_change_score_or_request(self) -> None:
+        def decision(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 0.229}}, "latency_ms": 32.5}, headers={"x-typesafe-request-id": "decision-request"})
+
+        cloud = Cloud(systemone=decision)
+        grad = client(cloud)
+        schema = {"type": "object", "properties": {"escalate": {"type": "boolean"}}}
+        baseline = grad.decision("support-triage", schema=schema).decide({"text": "Can you help?"})
+        detector = grad.decision("support-triage", schema=schema, thresholds={"escalate": 0.2})
+        thresholded = detector.decide({"text": "Can you help?"})
+        self.assertFalse(baseline.escalate)
+        self.assertTrue(thresholded.escalate)
+        self.assertEqual(thresholded.answers.escalate, YesNoAnswer(value=True, probability=0.229))
+        self.assertEqual(thresholded.request_id, "decision-request")
+        self.assertEqual(thresholded.server_latency_ms, 32.5)
+        self.assertEqual(cloud.bodies()[0], cloud.bodies()[1])
+        self.assertEqual(cloud.bodies()[0]["state"], {"text": "Can you help?"})
+        self.assertEqual(cloud.bodies()[0]["questions"]["escalate"]["instructions"], MANIFEST_QUESTIONS["escalate"]["instructions"])
+
+    def test_invalid_thresholds_fail_before_network(self) -> None:
+        cloud = Cloud()
+        for field, value in (("category", 0.2), ("typo", 0.2), ("escalate", float("nan")), ("escalate", 1.1)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, rf"thresholds\.{field}"):
+                client(cloud).decision("support-triage", schema=TRIAGE, thresholds={field: value})
+        self.assertEqual(cloud.seen, [])
+
     def test_decide_sends_the_trained_wording_and_returns_typed_answers(self) -> None:
         cloud = Cloud()
         triage = client(cloud).decision("support-triage", schema=TRIAGE)

@@ -266,6 +266,9 @@ func NewAPIError(status int, header http.Header, body []byte, method, rawURL str
 	if requestID == "" {
 		requestID = str("request_id")
 	}
+	if requestID == "" {
+		requestID = header.Get("X-Typesafe-Request-Id")
+	}
 	hint := ""
 	if status == http.StatusUnauthorized && !apiKeyConfigured {
 		hint = " No API key is configured: set GRADIATED_API_KEY or use grad.WithAPIKey."

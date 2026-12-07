@@ -128,10 +128,18 @@ class Grad:
         """
         return Router(self, name, candidates=candidates, fallback=fallback, timeout=timeout)
 
-    def decision(self, name: str, *, schema: type[T] | Any, timeout: float = DEFAULT_DECISION_TIMEOUT) -> DecisionModel[T]:
+    def decision(
+        self,
+        name: str,
+        *,
+        schema: type[T] | Any,
+        thresholds: Mapping[str, float] | None = None,
+        timeout: float = DEFAULT_DECISION_TIMEOUT,
+    ) -> DecisionModel[T]:
         """A decision model deployed on Gradiated Cloud (``name``, ``name@version``), typed by
         ``schema``: a Pydantic model whose fields are its questions (see :mod:`grad.schemas`).
 
+        Set ``thresholds={"question_name": 0.8}`` to use a custom yes/no cutoff (default 0.5).
         Creating the handle makes no network call; the first ``decide`` reads the deployed version's
         contract and checks your schema against it::
 
@@ -143,7 +151,7 @@ class Grad:
             r = triage.decide(ticket)
             r.category, r.answers.category.confidence, r.id
         """
-        return DecisionModel(self, name, schema=schema, timeout=timeout)
+        return DecisionModel(self, name, schema=schema, thresholds=thresholds, timeout=timeout)
 
     def model(self, name: str, *, timeout: float = 30.0) -> DeployedModel:
         """Any deployed model, untyped: its ``kind``, ``contract()``, ``versions()`` and ``typed(...)``."""

@@ -541,7 +541,7 @@ def error_from_response(
         snippet = " ".join(text.split())[:300]
         detail = snippet if snippet and not problem else title
     detail = _strip_cloud_self_hosted_hint(detail, url)
-    request_id = headers.get("x-request-id") or problem.get("request_id")
+    request_id = headers.get("x-request-id") or problem.get("request_id") or headers.get("x-typesafe-request-id")
     request_id = str(request_id) if request_id else None
     if status == 404 and "code" not in problem and urllib.parse.urlsplit(url).hostname == "api.gradiated.com":
         path = urllib.parse.urlsplit(url).path

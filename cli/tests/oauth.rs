@@ -1282,6 +1282,32 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
         .unwrap()
         .starts_with("Bearer grada_"));
 
+    let before = srv.count("POST", "/v1/deployments/models/ticket-triage/versions");
+    let out = sb
+        .grad()
+        .args([
+            "deploy",
+            "ticket-triage@latest",
+            "--version",
+            "2026-12-03-1",
+            "--smoke-state",
+            "state.json",
+            "--promote",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("smoke_api_key_required"));
+    assert_eq!(
+        srv.count("POST", "/v1/deployments/models/ticket-triage/versions"),
+        before
+    );
+    assert_eq!(
+        srv.count("PUT", "/v1/deployments/models/ticket-triage/production"),
+        1
+    );
+
     // 3. An expired access token: refreshed with rotation, under the CLI's lock, for the
     //    training resource; the rotated refresh token is saved and the old one never reused.
     let mut cfg = sb.read_config();

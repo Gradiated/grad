@@ -7142,6 +7142,17 @@ fn deploy_api(
             a["manifest"]["calibrated"] = json!(false);
             Reply::json(200, a)
         }
+        ("GET", "/v1/artifacts/ticket-triage%40text") => {
+            let mut artifact = decision_artifact();
+            artifact["manifest"]["state_shape"] = json!({"text": "string"});
+            Reply::json(200, artifact)
+        }
+        ("GET", "/v1/artifacts/ticket-triage%40ticket") => {
+            let mut artifact = decision_artifact();
+            artifact["manifest"]["state_shape"] =
+                json!({"ticket": {"subject": "string", "retries": "number"}});
+            Reply::json(200, artifact)
+        }
         ("GET", "/v1/artifacts/support-router%40latest") => Reply::json(200, router_artifact()),
         ("GET", "/v1/runs/run_1") => {
             let mut run = run_obj("run_1", "ticket-triage", "completed");
@@ -7180,6 +7191,35 @@ fn deploy_api(
                                         "comparison_model_id": null, "production_version_id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774"}),
                 )
             }
+        }
+        ("POST", "/v1/systemone") => {
+            let body = r.json();
+            if body["questions"]["model"]["type"] == "choice" {
+                return Reply::json(
+                    200,
+                    json!({"model": body["model"], "answers": {
+                        "model": {"type": "choice", "choice": "deepseek/deepseek-v4.1-flash", "confidence": 0.8,
+                            "probabilities": {"deepseek/deepseek-v4.1-flash": 0.8, "anthropic/claude-sonnet-5.5": 0.9}}
+                    }}),
+                );
+            }
+            let model = if body["state"]["test"] == "wrong_version" {
+                json!("acme/ticket-triage/different-version")
+            } else {
+                body["model"].clone()
+            };
+            let choice = if body["state"]["test"] == "wrong_choice" {
+                "impossible"
+            } else {
+                "billing"
+            };
+            Reply::json(
+                200,
+                json!({"model": model, "answers": {
+                    "category": {"type": "choice", "choice": choice, "confidence": 0.8, "probabilities": {"billing": 0.8, "other": 0.2}},
+                    "urgent": {"type": "noul", "noul": 0.1}
+                }}),
+            )
         }
         _ => Reply::problem(404, "not_found", "no route"),
     })
@@ -7282,14 +7322,261 @@ fn deploy_publishes_a_router_and_prints_how_to_select_with_it() {
     );
     assert!(
         python.contains(
-            "client.router(\"acme/support-router\", candidates=Models, fallback=\"anthropic/claude-sonnet-5.5\")"
+            "client.router(\"acme/support-router\", candidates=get_args(Models), fallback=\"anthropic/claude-sonnet-5.5\")"
         ),
         "{}",
         python
     );
     assert!(python.contains("from grad import Grad"), "{}", python);
+    let fixtures = r#"
+import sys, types
+from types import SimpleNamespace
+
+grad = types.ModuleType("grad")
+litellm = types.ModuleType("litellm")
+
+class Router:
+    def select(self, messages):
+        self.messages = messages
+        return SimpleNamespace(model="deepseek/deepseek-v4.1-flash")
+
+fixture_router = Router()
+class Grad:
+    def __init__(self, *, base_url):
+        assert base_url.startswith("http://127.0.0.1:")
+
+    def router(self, model, *, candidates, fallback):
+        assert model == "acme/support-router"
+        assert candidates == ("deepseek/deepseek-v4.1-flash", "anthropic/claude-sonnet-5.5")
+        assert fallback == candidates[1]
+        return fixture_router
+
+def completion(*, model, messages):
+    assert model == "deepseek/deepseek-v4.1-flash"
+    assert messages is fixture_router.messages
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="provider reply"))])
+
+grad.Grad = Grad
+litellm.completion = completion
+sys.modules["grad"] = grad
+sys.modules["litellm"] = litellm
+"#;
+    let result = run_python(&sb, fixtures, python);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "provider reply"
+    );
     let publish = format!("/api/v1/workspaces/{}/tasks/support-router/versions", WS);
     assert_eq!(srv.count("POST", &publish), 1);
+}
+
+fn run_python(sb: &Sandbox, fixtures: &str, snippet: &str) -> std::process::Output {
+    let output = std::process::Command::new("python3")
+        .current_dir(&sb.dir)
+        .env("GRADIATED_API_KEY", "grad_cli_test")
+        .arg("-c")
+        .arg(format!("{fixtures}\n{snippet}"))
+        .output()
+        .expect("Python is required to execute the generated CLI examples");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn deploy_decision_snippets_use_recorded_shape_and_legacy_user_state() {
+    let fixtures = r#"
+import json as wire_json
+import sys, types
+
+httpx = types.ModuleType("httpx")
+class Response:
+    def raise_for_status(self):
+        return self
+    def json(self):
+        return {"answers": {}}
+
+def post(url, *, headers, json, timeout):
+    assert url.endswith("/v1/systemone")
+    assert headers["Authorization"] == "Bearer grad_cli_test"
+    print(wire_json.dumps(json))
+    return Response()
+
+httpx.post = post
+sys.modules["httpx"] = httpx
+"#;
+    let sb = Sandbox::new("deploy-example");
+    let legacy_state = json!({"custom": {"message": "User supplied input"}});
+    std::fs::write(sb.path("state.json"), legacy_state.to_string()).unwrap();
+    for (reference, expected_state) in [
+        (
+            "ticket-triage@text",
+            json!({"text": "Replace with the input at state.text."}),
+        ),
+        (
+            "ticket-triage@ticket",
+            json!({"ticket": {"subject": "Replace with the input at state.ticket.subject.", "retries": 0}}),
+        ),
+        ("ticket-triage@latest", legacy_state),
+    ] {
+        let srv = deploy_api(true, 0, 0, "passed");
+        let r = run(
+            sb.grad(Some(&srv.url)),
+            &["deploy", reference, "--no-promote", "--json"],
+        );
+        expect(&r, 0);
+        let v = r.json();
+        let python = v["data"]["call"]["python"].as_str().unwrap();
+        let curl = v["data"]["call"]["curl"].as_str().unwrap();
+        if reference.ends_with("@latest") {
+            assert!(python.contains("does not record its state shape"));
+            assert!(curl.contains("state.json"));
+        }
+        let output = run_python(&sb, fixtures, python);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let body: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!({"model": "acme/ticket-triage/2026-12-03-1", "state": expected_state, "questions": {
+                "category": {"type": "choice", "instructions": "Route it.", "criteria": {"billing": "Charges", "other": null}},
+                "urgent": {"type": "noul"}
+            }})
+        );
+        let curl_output = std::process::Command::new("sh")
+            .current_dir(&sb.dir)
+            .env("GRADIATED_API_KEY", "grad_cli_test")
+            .args(["-c", curl])
+            .output()
+            .unwrap();
+        assert!(
+            curl_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&curl_output.stderr)
+        );
+        assert_eq!(srv.last("POST", "/v1/systemone").unwrap().json(), body);
+    }
+}
+
+#[test]
+fn deploy_smoke_uses_pinned_version_and_requires_pass_before_explicit_promotion() {
+    let sb = Sandbox::new("deploy-smoke");
+    let promote = format!("/api/v1/workspaces/{WS}/tasks/ticket-triage/production");
+    let base_args = [
+        "deploy",
+        "ticket-triage@latest",
+        "--version",
+        "2026-12-03-1",
+        "--smoke-state",
+        "state.json",
+        "--json",
+    ];
+    for test in ["good", "wrong_version", "wrong_choice"] {
+        std::fs::write(sb.path("state.json"), json!({"test": test}).to_string()).unwrap();
+        for opt_in in [false, true] {
+            let mut args = base_args.to_vec();
+            if opt_in {
+                args.push("--promote");
+            }
+            let srv = deploy_api(true, 0, 0, "passed");
+            let r = run(sb.grad(Some(&srv.url)), &args);
+            let request = srv.last("POST", "/v1/systemone").unwrap();
+            let body = request.json();
+            assert_eq!(body["model"], "acme/ticket-triage/2026-12-03-1");
+            assert_eq!(body["state"], json!({"test": test}));
+            assert_eq!(
+                srv.count("PUT", &promote),
+                usize::from(test == "good" && opt_in)
+            );
+            if test == "good" {
+                expect(&r, 0);
+                assert_eq!(r.json()["data"]["smoke"]["model"], body["model"]);
+                assert_eq!(
+                    r.json()["data"]["smoke"]["answers"]["category"]["choice"],
+                    "billing"
+                );
+                if opt_in {
+                    assert_eq!(srv.requests().last().unwrap().path(), promote);
+                }
+            } else {
+                expect(&r, 1);
+                assert!(r.stderr.contains("deploy_smoke_failed"));
+            }
+        }
+    }
+    let srv = deploy_api(true, 0, 0, "passed");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "deploy",
+            "ticket-triage@latest",
+            "--smoke-state",
+            "state.json",
+            "--promote",
+        ],
+    );
+    expect(&r, 2);
+    assert!(srv.requests().is_empty());
+
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "deploy",
+            "ticket-triage@latest",
+            "--version",
+            "other-version",
+            "--smoke-state",
+            "state.json",
+            "--promote",
+        ],
+    );
+    expect(&r, 5);
+    assert_eq!(srv.count("POST", "/v1/systemone"), 0);
+    assert_eq!(srv.count("PUT", &promote), 0);
+
+    let srv = deploy_api(true, 1, 0, "passed");
+    let mut args = base_args.to_vec();
+    args.extend(["--timeout", "0"]);
+    let r = run(sb.grad(Some(&srv.url)), &args);
+    expect(&r, 1);
+    assert!(r.stderr.contains("Retry the same smoke command"));
+    assert_eq!(srv.count("POST", "/v1/systemone"), 0);
+    assert_eq!(srv.count("PUT", &promote), 0);
+}
+
+#[test]
+fn deploy_router_smoke_uses_trained_candidates() {
+    let sb = Sandbox::new("deploy-router-smoke");
+    let srv = deploy_api(true, 0, 0, "passed");
+    let state = json!([{"role": "user", "content": "Which database should I use?"}]);
+    std::fs::write(sb.path("state.json"), state.to_string()).unwrap();
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &[
+            "deploy",
+            "support-router@latest",
+            "--version",
+            "2026-12-03-1",
+            "--smoke-state",
+            "state.json",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        r.json()["data"]["smoke"]["answers"]["model"]["choice"],
+        "deepseek/deepseek-v4.1-flash"
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/systemone").unwrap().json(),
+        json!({
+            "model": "acme/support-router/2026-12-03-1", "state": state,
+            "questions": {"model": {"type": "choice", "criteria": ["deepseek/deepseek-v4.1-flash", "anthropic/claude-sonnet-5.5"]}},
+        })
+    );
+    assert!(srv.requests().iter().all(|request| request.method != "PUT"));
 }
 
 #[test]

@@ -31,6 +31,8 @@ fn answer(choice: &str, probs: Value) -> Reply {
         }),
     )
     .with_header("x-gradiated-generation-id", GENERATION)
+    .with_header("x-typesafe-request-id", "router-request")
+    .with_header("server-timing", "systemone;dur=12.5")
 }
 
 fn cloud(r: &Recorded) -> Reply {
@@ -72,6 +74,60 @@ fn client(srv: &MockServer) -> Client {
 }
 
 #[tokio::test]
+async fn select_normalizes_equivalent_provider_requests() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../spec/fixtures/router_inputs.json")).unwrap();
+    let srv = MockServer::start(cloud);
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
+        )
+        .unwrap();
+    for (name, format) in [
+        ("openai_chat", RouterFormat::OpenAiChat),
+        ("openai_responses", RouterFormat::OpenAiResponses),
+        ("anthropic", RouterFormat::Anthropic),
+        ("gemini", RouterFormat::Gemini),
+    ] {
+        let pick = router
+            .select_request(
+                &fixture[name],
+                format,
+                SelectOptions {
+                    strict: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!pick.fallback);
+        assert_eq!(
+            srv.last("POST", "/v1/systemone").unwrap().json()["state"],
+            fixture["state"],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_provider_history_never_falls_back() {
+    let srv = MockServer::start(cloud);
+    let router = client(&srv)
+        .router::<String>(
+            "acme/support-router",
+            RouterOptions::new("openai/gpt-5.5").candidates(CANDIDATES),
+        )
+        .unwrap();
+    let malformed =
+        json!({"input":[{"type":"function_call_output","call_id":"missing","output":"rows"}]});
+    assert!(
+        matches!(router.select_request(&malformed, RouterFormat::OpenAiResponses, SelectOptions::default()).await, Err(Error::InvalidInput(message)) if message.contains("unresolved tool call"))
+    );
+    assert_eq!(srv.count("POST", "/v1/systemone"), 0);
+}
+
+#[tokio::test]
 async fn select_sends_a_choice_question_and_returns_the_decision() {
     let srv = MockServer::start(cloud);
     let router = client(&srv)
@@ -98,6 +154,14 @@ async fn select_sends_a_choice_question_and_returns_the_decision() {
             decision_id: Some(GENERATION.into()),
             router_version: Some("acme/support-router/2026-12-03-1".into()),
             fallback: false,
+            fallback_reason: None,
+            request_id: Some("router-request".into()),
+            usage: Some(ModelUsage {
+                input_tokens: 31,
+                cached_input_tokens: 0,
+                output_tokens: 0
+            }),
+            server_latency_ms: Some(12.5),
         }
     );
     assert_eq!(srv.count("POST", "/v1/systemone"), 1);
@@ -182,19 +246,13 @@ async fn check_falls_back(
         .select(&messages(), SelectOptions::default())
         .await
         .unwrap();
-    assert_eq!(
-        pick,
-        RouterSelection {
-            model: "openai/gpt-5.5".into(),
-            confidence: None,
-            probabilities: BTreeMap::new(),
-            id: None,
-            version: None,
-            decision_id: None,
-            router_version: None,
-            fallback: true,
-        },
-        "{why}"
+    assert!(pick.fallback, "{why}: {pick:?}");
+    assert_eq!(pick.model, "openai/gpt-5.5");
+    assert!(
+        pick.fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(why)),
+        "{pick:?}"
     );
     let err = router
         .select(
