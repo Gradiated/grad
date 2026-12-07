@@ -489,6 +489,41 @@ class RouterTrainingTests(TorchCase):
         self.assertTrue(kept[1]["content"].startswith("turn"))  # others keep their start
         self.assertEqual(_bounded_messages([{"role": "user", "content": "hi"}]), ([{"role": "user", "content": "hi"}], False))
 
+    def test_resume_keeps_head_training_curves_and_recomputes_calibration(self) -> None:
+        import torch
+
+        from grad_trainer.runner_types import ResumeState
+        from grad_trainer.trainer import STATE_DIR
+
+        records = observations()
+        cancelled = Recorder(self.tmpdir(), stop_after=1, stop_with="checkpoint")
+        first = run_recipe("router", CONFIG, records, self.tmpdir(), recorder=cancelled)
+        self.assertEqual(first.status, "cancelled")
+        step, _, checkpoint, _ = cancelled.checkpoints[0]
+        self.assertEqual(step, 1)
+
+        resumed = Recorder(self.tmpdir())
+        finished = run_recipe(
+            "router", CONFIG, records, self.tmpdir(), recorder=resumed, resume=ResumeState(step, checkpoint)
+        )
+        self.assertEqual(finished.status, "completed")
+        self.assertEqual(resumed.metrics, [])  # the fitted head is restored, not trained again
+        self.assertEqual(finished.eval_report["head_fit"], first.eval_report["head_fit"])
+        expected = first.eval_report["router"]
+        report = finished.eval_report["router"]
+        self.assertTrue(report["training"]["curves"])
+        self.assertEqual(report["training"], expected["training"])
+        self.assertEqual(report["calibration"], expected["calibration"])
+
+        state_file = checkpoint / STATE_DIR / "task" / "state.pt"
+        legacy = torch.load(state_file, map_location="cpu", weights_only=True)
+        legacy["extra"].pop("router_training")
+        torch.save(legacy, state_file)
+        legacy_finished = run_recipe("router", CONFIG, records, self.tmpdir(), resume=ResumeState(step, checkpoint))
+        self.assertEqual(legacy_finished.status, "completed")
+        self.assertIsNone(legacy_finished.eval_report["router"]["training"])
+        self.assertEqual(legacy_finished.eval_report["router"]["calibration"], expected["calibration"])
+
     def test_frozen_states_are_encoded_once_and_the_fit_learns(self) -> None:
         """Training prompts are metered once (prepare), and training is the head fit alone: one step whatever the epochs."""
         rec = Recorder(self.tmpdir())

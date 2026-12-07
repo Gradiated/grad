@@ -26,6 +26,16 @@ const issueOf = (error: z.ZodError): string => {
   return `${path}${first.message}`;
 };
 
+// Older router checkpoints had no loss curves in their task state. Keep the
+// existing report shape when their worker sends null or omits training data.
+const routerWithoutTraining = (
+  value: unknown,
+): value is Record<string, unknown> =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  (value as Record<string, unknown>).training == null;
+
 /**
  * A completed run's optional report data, checked piece by piece: a section
  * or example that doesn't match the run report contract, or is over its
@@ -44,8 +54,25 @@ export const sanitizeRunReport = (
   if (report) {
     const kept: Record<string, unknown> = { ...report };
     for (const [key, schema] of Object.entries(OPTIONAL_REPORT_SECTIONS)) {
-      if (kept[key] === undefined) continue;
-      const parsed = schema.safeParse(kept[key]);
+      const section = kept[key];
+      if (section === undefined) continue;
+      const legacyRouter =
+        key === "router" && routerWithoutTraining(section) ? section : null;
+      const parsed = schema.safeParse(
+        legacyRouter
+          ? {
+              ...legacyRouter,
+              training: {
+                lr_grid: [],
+                lr: null,
+                best_epoch: null,
+                epochs_run: 0,
+                early_stopped: false,
+                curves: [],
+              },
+            }
+          : section,
+      );
       if (!parsed.success) {
         delete kept[key];
         warnings.push(
@@ -64,6 +91,11 @@ export const sanitizeRunReport = (
         continue;
       }
       kept[key] = parsed.data;
+      if (legacyRouter) {
+        warnings.push(
+          "The router report contains no saved head-training curves.",
+        );
+      }
     }
     out = kept;
   }

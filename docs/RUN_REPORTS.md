@@ -59,6 +59,7 @@ The router recipe also writes these top-level fields:
 
 - **`masked_pairs`** counts (prompt, candidate) pairs without a score. They are left out of the loss and are not failures.
 - **Curves:** each LR in the sweep gets one curve. `train_loss` is the masked BCE on the train fold, in eval mode, at the end of each epoch. `selection_loss` is the early-stopping metric. Without a selection fold, `selection_loss` is `null`.
+- **Resumes:** the checkpoint keeps the fitted head's curves. A legacy checkpoint without that history has empty `training.curves` and a warning. Held-out calibration is still computed from the restored head.
 - **Calibration:** ten equal-width bins of calibrated P(success) on the report fold.
 
 ## `eval_report` of a decision run

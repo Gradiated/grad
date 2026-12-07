@@ -219,6 +219,22 @@ describe("router and decision run pages", () => {
     expect(container.textContent).toContain(`grad deploy ${DECISION.id} --model support-triage`);
   });
 
+  it("shows calibration with an unavailable training curve on a resumed router run", async () => {
+    const report = routerEvalReport();
+    const router = report.router as Record<string, unknown>;
+    const training = { lr_grid: [], lr: null, best_epoch: null, epochs_run: 0, early_stopped: false, curves: [] };
+    const server = fakeServer({
+      ...routes({}),
+      [`GET /v1/runs/${ROUTER.id}`]: { ...ROUTER, eval_report: { ...report, router: { ...router, training } } },
+    });
+    history.replaceState(null, "", `/runs/${ROUTER.id}`);
+    app = await mount(<App fetch={server.fetch} />);
+
+    const { container } = app;
+    await waitFor(() => expect(container.textContent).toContain("This run recorded no loss curves."));
+    expect(container.querySelector('svg[aria-label="Predicted vs observed success"]')).not.toBeNull();
+  });
+
   it("says examples and curves come later while a router trains", async () => {
     const { container } = await boot(`/runs/${RUNNING.id}`, {});
     await waitFor(() => expect(container.textContent).toContain("No examples yet"));

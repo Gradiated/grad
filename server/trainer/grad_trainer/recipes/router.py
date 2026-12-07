@@ -1127,6 +1127,28 @@ class RouterTask(PooledLMTask):
         super().load_weights(directory)
         self.restored = True
 
+    def _checkpoint_report(self) -> dict[str, str]:
+        return {"router_training": json.dumps({"head_fit": self.head_fit, "training": self.head_training})}
+
+    def snapshot(self) -> dict[str, Any]:
+        return {**super().snapshot(), "report": self._checkpoint_report()}
+
+    def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
+        self.export(directory, params=snapshot["params"])
+        tc.save_named(snapshot["params"], weights_dir)
+        tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state_dir, snapshot["report"])
+
+    def save_state(self, directory: Path) -> None:
+        assert self.optimizer is not None
+        tc.save_optimizer_state(self.optimizer, directory, self._checkpoint_report())
+
+    def load_state(self, directory: Path) -> None:
+        assert self.optimizer is not None
+        extra = tc.load_optimizer_state(self.optimizer, directory)
+        report = json.loads(extra.get("router_training", "{}"))
+        self.head_fit = report.get("head_fit")
+        self.head_training = report.get("training")
+
     def _features(self, items: list[dict[str, Any]], *, grad: bool) -> torch.Tensor:
         if all("state" in it for it in items):
             return torch.stack([it["state"] for it in items]).to(self.device)
