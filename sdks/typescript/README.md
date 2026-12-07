@@ -213,7 +213,7 @@ const geminiDecision = await router.select(gemini);
 
 The result contains the chosen model, candidate probabilities, decision ID, router version, and fallback flag. Use the result to choose the provider model and send your original request to that provider. `select` reads the request without changing it or generating a reply.
 
-For ambiguous inputs, pass `{ format: "openai_chat" | "openai_responses" | "anthropic" | "gemini" }` as the second argument. For example, `router.select(anthropic.messages, { format: "anthropic" })` routes a message list when you have no separate `system` instruction. Bare Chat Completions arrays keep their existing behavior. Request objects and calls with an explicit format normalize and validate the content before sending it.
+You can pass `anthropic.messages` directly when you have no separate `system` instruction. Grad detects Anthropic tool blocks in message lists. Bare Chat Completions arrays keep their existing behavior. For an ambiguous input, `format` can select `openai_chat`, `openai_responses`, `anthropic`, or `gemini` explicitly. Request objects, detected tool histories, and explicitly formatted inputs normalize and validate the content before sending it.
 
 The router uses inline text, instructions and function call history. It preserves structured text order, call IDs and results. Gemini results with no call ID match the unique pending call with the same name. Generation settings and ancillary metadata such as cache hints and annotations are ignored. Unsupported media, opaque history references, and unrepresentable tool blocks throw `RouterInputError` before any request or fallback. `candidates`, `timeoutMs`, `strict`, and `fallback` still apply to the model decision.
 

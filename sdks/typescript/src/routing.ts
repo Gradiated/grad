@@ -43,7 +43,7 @@ export interface RouterOptions<M extends string = string> {
 }
 
 export interface RouterSelectOptions<M extends string = string> {
-  /** Resolve ambiguous input, such as a bare array of Anthropic messages. */
+  /** Override format detection for an ambiguous request or history. */
   format?: RouterInputFormat | undefined;
   /** Restrict this call to some trained candidates (e.g. while a provider is down). */
   candidates?: readonly M[] | undefined;

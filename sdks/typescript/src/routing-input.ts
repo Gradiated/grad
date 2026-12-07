@@ -309,7 +309,10 @@ const hasAnthropicTools = (messages: unknown): boolean => Array.isArray(messages
 
 export const routingState = (input: unknown, format: RouterInputFormat | undefined): RecordValue[] => {
   if (format !== undefined && !inputFormats.has(format)) throw new RouterInputError("format", "expected openai_chat, openai_responses, anthropic or gemini");
-  if (format === undefined && Array.isArray(input)) return array(input, "messages", true).map((message, i) => object(message, `messages[${i}]`));
+  if (format === undefined && Array.isArray(input)) {
+    if (hasAnthropicTools(input)) return anthropic(input, undefined);
+    return array(input, "messages", true).map((message, i) => object(message, `messages[${i}]`));
+  }
   const request = isObject(input) ? input : undefined;
   const fields = request === undefined ? [] : ["messages", "input", "contents"].filter((field) => field in request);
   if (format === undefined && fields.length > 1) throw new RouterInputError("request", "ambiguous provider fields; pass an explicit format");

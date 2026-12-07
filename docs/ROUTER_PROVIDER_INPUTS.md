@@ -45,7 +45,7 @@ config = types.GenerateContentConfig(system_instruction=instructions)
 gemini_pick = router.select(contents=contents, config=config, strict=True)
 ```
 
-Full Chat, Responses and Anthropic request mappings also work. For a bare Anthropic list, `router.select(messages, format="anthropic")` selects the Anthropic parser. `format` also accepts `openai_chat`, `openai_responses`, and `gemini`.
+Full Chat, Responses and Anthropic request mappings also work. You can pass Anthropic messages directly when there is no separate system instruction. `format` is available to override detection for an ambiguous input.
 
 ## TypeScript
 
@@ -62,11 +62,11 @@ const router = new Grad().router("your-org/support-router");
 
 export const routeChat = (request: ChatCompletionCreateParams) => router.select(request.messages, { strict: true });
 export const routeResponses = (request: ResponseCreateParams) => router.select(request, { strict: true });
-export const routeClaude = (request: MessageCreateParams) => router.select(request, { format: "anthropic", strict: true });
+export const routeClaude = (request: MessageCreateParams) => router.select(request, { strict: true });
 export const routeGemini = (request: GenerateContentParameters) => router.select(request, { strict: true });
 ```
 
-Use `instructions` on the Responses request, `system` on the Anthropic request, and `config.systemInstruction` on the Gemini request. `input` can be a string or the typed Responses item list. You can also pass the history itself with `format` and the matching instruction option, such as `router.select(request.messages, { format: "anthropic", system: request.system })`.
+Use `instructions` on the Responses request, `system` on the Anthropic request, and `config.systemInstruction` on the Gemini request. `input` can be a string or the typed Responses item list. If you have messages and system text separately, pass `router.select({ messages, system })`. Anthropic tool blocks are detectable in bare message lists too.
 
 ## Go
 

@@ -103,23 +103,25 @@ it("accepts native Gemini tool-role responses and standalone function parts", as
 
 it("preserves text around Anthropic tool calls and marks error results", async () => {
   const { router, state, options } = setup();
-  await router.select({
-    messages: [
-      { role: "assistant", content: [
-        { type: "text", text: "Before" },
-        { type: "tool_use", id: "call_1", name: "search", input: {} },
-        { type: "text", text: "After" },
-      ] },
-      { role: "user", content: [
-        { type: "tool_result", tool_use_id: "call_1", content: "unavailable", is_error: true },
-      ] },
-    ],
-  }, options);
-  expect(state()).toEqual([
+  const messages: MessageCreateParams["messages"] = [
+    { role: "assistant", content: [
+      { type: "text", text: "Before" },
+      { type: "tool_use", id: "call_1", name: "search", input: {} },
+      { type: "text", text: "After" },
+    ] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "call_1", content: "unavailable", is_error: true },
+    ] },
+  ];
+  const expected = [
     { role: "assistant", content: "Before", tool_calls: [{ id: "call_1", type: "function", function: { name: "search", arguments: "{}" } }] },
     { role: "assistant", content: "After" },
     { role: "tool", tool_call_id: "call_1", content: "Tool error: unavailable" },
-  ]);
+  ];
+  await router.select({ messages }, options);
+  expect(state()).toEqual(expected);
+  await router.select(messages, options);
+  expect(state()).toEqual(expected);
 });
 
 it("keeps inline Anthropic system messages at their original position", async () => {
