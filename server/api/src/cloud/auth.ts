@@ -50,7 +50,7 @@ interface CloudAuthOptions {
   /**
    * The OAuth clients whose user tokens grad accepts (`client_id`; default
    * grad-cli and the console). A third-party app's token is refused even
-   * with the `training` scope: the CLI is the only user token client.
+   * with the `training` scope. The MCP service has a separate delegated capability.
    */
   userClients?: ReadonlySet<string>;
   clock: Clock;
@@ -109,26 +109,42 @@ export const DEFAULT_USER_CLIENTS: ReadonlySet<string> = new Set([
   "gradiated-console",
 ]);
 
-/** Users only, acting for themselves through a first-party client, with the training scope (services and delegations go elsewhere). */
+// The hosted MCP catalog can read and write training data and runs. It can read
+// artifacts. The member's current role still limits each of these scopes.
+const MCP_TRAINING_SCOPES = [
+  "datasets:read",
+  "datasets:write",
+  "runs:read",
+  "runs:write",
+  "artifacts:read",
+];
+
+interface TrainingUser extends UserClaims {
+  scopes: readonly string[] | null;
+}
+
 const userClaimsOf = (
   principal: Principal,
   clients: ReadonlySet<string>,
-): UserClaims | null => {
-  if (
-    !clients.has(principal.clientId) ||
-    principal.kind !== "user" ||
-    principal.act !== null ||
-    !principal.scopes.includes("training") ||
-    !principal.ws ||
-    !principal.org
-  ) {
-    return null;
-  }
+): TrainingUser | null => {
+  if (principal.kind !== "user" || !principal.ws || !principal.org) return null;
+
+  const direct =
+    clients.has(principal.clientId) &&
+    principal.act === null &&
+    principal.scopes.includes("training");
+  const mcp =
+    principal.clientId === "service:mcp" &&
+    principal.act?.sub === "service:mcp" &&
+    principal.scopes.length === 1 &&
+    principal.scopes[0] === "training:mcp";
+  if (!direct && !mcp) return null;
 
   return {
     userId: principal.sub.toLowerCase(),
     workspaceId: principal.ws.toLowerCase(),
     organizationId: principal.org.toLowerCase(),
+    scopes: mcp ? MCP_TRAINING_SCOPES : null,
   };
 };
 
@@ -217,7 +233,8 @@ const principalOfRow = (row: AuthViewRow, now: Date): AuthPrincipal | null => {
  *
  * - `grada_` + a JWT: a user's access token for grad, verified locally
  *   by @gradiated/auth (JWKS, ES256, `typ: at+jwt`, the training audience),
- *   from a user acting for themselves with the training scope. It carries no role:
+ *   from a first-party user client or delegated to the hosted MCP service.
+ *   It carries no role:
  *   the membership is read from the product's `auth_members_v1` view on
  *   every request, cached at most 15 s, so a removed member or demoted
  *   admin loses access within that bound. No stale answer is served: the
@@ -376,7 +393,7 @@ export const createCloudAuth = (options: CloudAuthOptions): AuthAdapter => {
       authKind: "session",
       actor: `user:${user.userId}`,
       role: entry.role,
-      scopes: null,
+      scopes: user.scopes,
     });
   };
 
