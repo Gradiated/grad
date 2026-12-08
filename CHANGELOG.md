@@ -7,11 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Use one Gradiated MCP OAuth connection for product and training tools.
+## [0.2.0-alpha.25] - 2026-12-08
 
-- Browse and search the Grad documentation offline with `grad docs`.
-- Call shared CLI and MCP training tools with JSON, table, or CSV output in the CLI.
+- Browse and search docs offline with `grad docs`. [#98](https://github.com/Gradiated/grad/pull/98)
+- Call MCP training tools from `grad tools` with JSON, table, or CSV output.
 - Filter run examples by fold or example ID in the API.
+- Use one Gradiated MCP OAuth login for product and training tools. [#99](https://github.com/Gradiated/grad/pull/99)
 
 ## [0.2.0-alpha.24] - 2026-12-07
 
