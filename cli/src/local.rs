@@ -1,5 +1,11 @@
 //! `grad local up/down/status/logs/reset`: a Docker Compose stack on loopback.
 //!
+//! In a terminal with mprocs installed, `up` starts the core services, then
+//! opens mprocs with one pane per service: the core ones running, the optional
+//! ones (dev inference, the GPU trainer, Prometheus, Grafana) stopped until you
+//! start their pane. Quitting mprocs stops the stack. `-d`, `--json`, no
+//! terminal or no mprocs start the core services in the background instead.
+//!
 //! By default the compose file embedded in this binary is written to
 //! `$XDG_DATA_HOME/gradiated/local/docker-compose.yml` and uses published
 //! images, so it works from any directory. `--build` (or `--file`) uses a
@@ -23,7 +29,7 @@ use crate::commands::{on_interrupt, Ctx};
 use crate::output::{CliError, CliResult, EXIT_AUTH, EXIT_USAGE};
 
 pub const EMBEDDED_COMPOSE: &str = include_str!("../assets/docker-compose.yml");
-/// The `--dev-models` override: tiny test models in the catalog and the trainer.
+/// The dev-models override every `up` layers on: tiny test models in the catalog and the trainer.
 pub const DEV_MODELS_COMPOSE: &str = include_str!("../assets/dev-models.yml");
 /// The Grafana dashboards (deploy/grafana) the embedded compose file mounts.
 const DASHBOARDS: [(&str, &str); 1] = [("grad.json", include_str!("../assets/grafana/grad.json"))];
@@ -36,6 +42,19 @@ const IMAGE_OVERRIDES: [&str; 3] = [
     "GRAD_SERVER_IMAGE",
     "GRAD_TRAINER_IMAGE",
     "GRAD_TRAINER_GPU_IMAGE",
+];
+/// The mprocs panes after `status`: (name, compose services, starts with mprocs).
+/// The optional services are compose profiles, so `-d` never starts them.
+const PANES: [(&str, &[&str], bool); 9] = [
+    ("grad-server", &["grad-server"], true),
+    ("grad-trainer", &["grad-trainer"], true),
+    ("grad-eval-worker", &["grad-eval-worker"], true),
+    ("postgres", &["postgres"], true),
+    ("seaweedfs", &["seaweedfs"], true),
+    ("valkey", &["valkey"], true),
+    ("grad-dev-inference", &["grad-dev-inference"], false),
+    ("grad-trainer-gpu", &["grad-trainer-gpu"], false),
+    ("grafana", &["prometheus", "grafana"], false),
 ];
 
 fn data_dir() -> CliResult<PathBuf> {
@@ -104,7 +123,7 @@ pub fn write_embedded(tag: &str) -> CliResult<PathBuf> {
     Ok(path)
 }
 
-/// Write the `--dev-models` override next to the embedded compose file.
+/// Write the dev-models override next to the embedded compose file.
 fn write_dev_models_override() -> CliResult<PathBuf> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir)
@@ -169,9 +188,6 @@ struct Ports {
     /// SeaweedFS's S3 API: the CLI and SDKs PUT files to presigned URLs on it.
     #[serde(default = "default_s3_port")]
     s3: u16,
-    /// Whether the last `up` started Grafana and Prometheus.
-    #[serde(default)]
-    observability: bool,
 }
 
 /// An unpopular block below the Linux ephemeral range (32768+), so neither
@@ -181,7 +197,6 @@ const DEFAULT_PORTS: Ports = Ports {
     grafana: 18788,
     prometheus: 18789,
     s3: 18786,
-    observability: false,
 };
 
 fn default_s3_port() -> u16 {
@@ -314,11 +329,11 @@ fn parse_published(ports: &str) -> Vec<u16> {
 
 /// Choose the host ports for an `up`: pinned ones as given, then the saved
 /// ones, then the defaults, each moved to a free fallback port when busy (one
-/// note line each). Grafana and Prometheus are probed only with observability.
+/// note line each). Grafana and Prometheus get theirs even while stopped, so
+/// starting their pane later finds the port the summary printed.
 fn choose_ports(
     ctx: &Ctx,
     pinned_api: Option<u16>,
-    observability: bool,
     saved: Option<Ports>,
     ours: &[u16],
 ) -> CliResult<Ports> {
@@ -331,28 +346,25 @@ fn choose_ports(
         grafana: grafana.unwrap_or(base.grafana),
         prometheus: prometheus.unwrap_or(base.prometheus),
         s3: s3.unwrap_or(base.s3),
-        observability,
     };
-    let mut services = vec![
+    let services = [
         (
             "API",
             &mut chosen.api,
             pinned_api.map(|_| "--port / GRAD_PORT"),
         ),
         ("S3 store", &mut chosen.s3, s3.map(|_| "GRAD_S3_PORT")),
-    ];
-    if observability {
-        services.push((
+        (
             "Grafana",
             &mut chosen.grafana,
             grafana.map(|_| "GRAD_GRAFANA_PORT"),
-        ));
-        services.push((
+        ),
+        (
             "Prometheus",
             &mut chosen.prometheus,
             prometheus.map(|_| "GRAD_PROMETHEUS_PORT"),
-        ));
-    }
+        ),
+    ];
     if [pinned_api, grafana, prometheus, s3].contains(&Some(0)) {
         return Err(CliError::usage(
             "port 0 is not a fixed port: pick one from 1 to 65535",
@@ -392,25 +404,176 @@ fn docker_bin() -> String {
         .unwrap_or_else(|| "docker".into())
 }
 
-/// Compose profiles an `up` (and its pull) enables.
-#[derive(Debug, Clone, Copy)]
-struct Profiles {
-    gpu: bool,
-    observability: bool,
-    /// grad-dev-inference, the CPU inference endpoint `--dev-models` evals call.
-    dev_models: bool,
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-fn profiles(cmd: &mut tokio::process::Command, p: Profiles) {
-    for (on, name) in [
-        (p.gpu, "gpu"),
-        (p.observability, "observability"),
-        (p.dev_models, "dev-models"),
-    ] {
-        if on {
-            cmd.arg("--profile").arg(name);
-        }
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `GRAD_MPROCS`, else `mprocs` on PATH.
+fn mprocs_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("GRAD_MPROCS").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
     }
+    on_path("mprocs")
+}
+
+/// mprocs, offering to install it with Homebrew when it's missing. `None` (with
+/// a note) when it stays missing: the stack then starts in the background.
+async fn find_or_install_mprocs(ctx: &Ctx) -> CliResult<Option<PathBuf>> {
+    if let Some(found) = mprocs_bin() {
+        return Ok(Some(found));
+    }
+
+    let background = "so the stack starts in the background";
+    let Some(brew) = on_path("brew") else {
+        ctx.out.note(format!(
+            "mprocs not found, {}. Install it (cargo install mprocs, or your package manager) \
+             for one pane per service.",
+            background
+        ));
+        return Ok(None);
+    };
+
+    eprint!("grad local up shows one pane per service in mprocs, which isn't installed. Install it with Homebrew? [Y/n] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "" | "y" | "Y" | "yes") {
+        ctx.out.note(format!(
+            "Not installing mprocs, {}; `brew install mprocs` adds the panes later.",
+            background
+        ));
+        return Ok(None);
+    }
+
+    let installed = tokio::process::Command::new(&brew)
+        .args(["install", "mprocs"])
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    let found = mprocs_bin();
+    if !installed || found.is_none() {
+        ctx.out.note(format!(
+            "`brew install mprocs` didn't install it, {}.",
+            background
+        ));
+    }
+    Ok(found)
+}
+
+/// What compose interpolates into the stack: the keys and the published ports.
+/// `up -d` and every mprocs pane get the same values, so a pane's `up` never
+/// recreates a running container.
+fn stack_env(keys: &LocalKeys, ports: Ports) -> Vec<(&'static str, String)> {
+    vec![
+        ("GRAD_AUTH_MODE", "api_key".into()),
+        (
+            "GRAD_ADMIN_API_KEY_HASH",
+            grad_sdk::sha256_hex(keys.admin.as_bytes()),
+        ),
+        ("GRAD_TRAINER_API_KEY", keys.trainer.clone()),
+        ("GRAD_SECRETS_KEY", keys.secrets.clone()),
+        ("GRAD_S3_ACCESS_KEY", keys.s3_access.clone()),
+        ("GRAD_S3_SECRET_KEY", keys.s3_secret.clone()),
+        // grad-dev-inference reads the artifacts it serves with the profile's key.
+        ("GRAD_DEV_INFERENCE_API_KEY", keys.admin.clone()),
+        ("GRAD_PORT", ports.api.to_string()),
+        ("GRAD_GRAFANA_PORT", ports.grafana.to_string()),
+        ("GRAD_PROMETHEUS_PORT", ports.prometheus.to_string()),
+        ("GRAD_S3_PORT", ports.s3.to_string()),
+    ]
+}
+
+/// The mprocs config: a `status` pane, then one per service running
+/// `docker compose up --no-deps`, so stopping a pane stops only its containers.
+/// In a terminal compose stops on a Ctrl-C keypress, not on a SIGINT sent to it.
+/// Keys stay out of the file: the panes inherit them from mprocs's environment.
+fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf]) -> String {
+    let list = |items: &[String]| {
+        let quoted: Vec<String> = items
+            .iter()
+            .map(|s| serde_json::to_string(s).expect("string serializes"))
+            .collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    let mut compose = vec![
+        docker_bin(),
+        "compose".into(),
+        "-p".into(),
+        args.project_name.clone(),
+    ];
+    for f in files {
+        compose.extend(["-f".into(), f.display().to_string()]);
+    }
+    compose.extend(["--profile".into(), "*".into()]);
+    let mut status = vec![
+        grad.display().to_string(),
+        "local".into(),
+        "status".into(),
+        "--project-name".into(),
+        args.project_name.clone(),
+    ];
+    for f in &args.file {
+        status.extend(["--file".into(), f.display().to_string()]);
+    }
+    let mut yaml = format!("procs:\n  status:\n    cmd: {}\n", list(&status));
+    for (pane, services, autostart) in PANES {
+        let mut cmd = compose.clone();
+        cmd.extend(["up".into(), "--no-deps".into()]);
+        cmd.extend(services.iter().map(|s| s.to_string()));
+        yaml.push_str(&format!(
+            "  {}:\n    cmd: {}\n    autostart: {}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
+            pane,
+            list(&cmd),
+            autostart
+        ));
+    }
+    yaml
+}
+
+/// Open mprocs on the running core services; quitting it stops the stack.
+async fn run_mprocs(
+    ctx: &Ctx,
+    mprocs: &Path,
+    args: &ComposeArgs,
+    files: &[PathBuf],
+    env: &[(&'static str, String)],
+) -> CliResult {
+    let grad = std::env::current_exe()?;
+    let config = data_dir()?.join(format!("mprocs-{}.yaml", args.project_name));
+    std::fs::write(&config, mprocs_config(&grad, args, files))
+        .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
+    let status = tokio::process::Command::new(mprocs)
+        .arg("--config")
+        .arg(&config)
+        .envs(env.iter().cloned())
+        .status()
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "mprocs_failed",
+                format!("could not run {}: {}", mprocs.display(), e),
+            )
+        })?;
+    // A pane that ignored its stop signal would leave its container running.
+    let mut stop = compose_all(args, files);
+    stop.arg("stop");
+    run_with(ctx, stop, "stop", true).await?;
+    if !status.success() {
+        return Err(CliError::general(
+            "mprocs_failed",
+            format!("mprocs exited with {}; the stack is stopped", status),
+        ));
+    }
+    ctx.out
+        .line("✓ Stopped grad (data kept; `grad local up` starts it again, `grad local down --volumes` deletes it)");
+    ctx.out
+        .done(&json!({ "project": args.project_name, "stopped": true }))
 }
 
 /// `compose` with every profile on: down, ps and logs reach the GPU worker and
@@ -520,16 +683,9 @@ fn classify_pull_failure(output: &str) -> PullFailure {
 
 /// `docker compose pull`, so a moving tag like `main` is fresh and a refused
 /// pull gets a clear error instead of a failed `up`. Output is passed through.
-async fn pull_images(
-    ctx: &Ctx,
-    args: &ComposeArgs,
-    files: &[PathBuf],
-    enabled: Profiles,
-    tag: &str,
-) -> CliResult {
+async fn pull_images(ctx: &Ctx, args: &ComposeArgs, files: &[PathBuf], tag: &str) -> CliResult {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut cmd = compose(args, files);
-    profiles(&mut cmd, enabled);
     // --quiet: compose's per-layer lines (dozens, since stderr isn't its TTY) bury the
     // summary; errors still come through on stderr.
     cmd.arg("pull")
@@ -740,32 +896,47 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
     match action {
         LocalCmd::Up {
             compose: args,
-            gpu,
-            observability,
+            detach,
             mut build,
-            dev_models,
             image_tag,
             port,
             no_wait,
             timeout,
+            gpu,
+            observability,
+            dev_models,
         } => {
-            let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
-            let enabled = Profiles {
-                gpu,
-                observability,
-                dev_models,
-            };
-            let overrides = if dev_models {
-                vec![write_dev_models_override()?]
+            if gpu || observability {
+                return Err(CliError::usage(format!(
+                    "--{} is gone: `grad local up` starts the core services, and the optional ones are mprocs panes",
+                    if gpu { "gpu" } else { "observability" }
+                ))
+                .hint(format!(
+                    "Run `grad local up` in a terminal with mprocs installed and start the {} pane, or start it yourself: \
+                     `docker compose -p {} -f <the compose file grad local up prints> up -d --no-deps {}`.",
+                    if gpu { "grad-trainer-gpu" } else { "grafana" },
+                    args.project_name,
+                    if gpu { "grad-trainer-gpu" } else { "prometheus grafana" }
+                )));
+            }
+            if dev_models {
+                out.note(
+                    "--dev-models is the default now; the flag does nothing and will be removed",
+                );
+            }
+            let mprocs = if detach || out.json || !interactive() {
+                None
             } else {
-                vec![]
+                find_or_install_mprocs(ctx).await?
             };
+            let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
+            let overrides = vec![write_dev_models_override()?];
             let mut files = compose_files(&args, build, tag)?;
             files.extend(overrides.iter().cloned());
             let profile = local_profile(ctx)?;
             let ours = own_ports(&args.project_name).await;
             let saved = saved_ports(&args.project_name);
-            let ports = choose_ports(ctx, port, observability, saved, &ours)?;
+            let ports = choose_ports(ctx, port, saved, &ours)?;
             let base_url = url(ports.api);
             // The profile's URL is what the CLI, every SDK and `grad ui` use.
             let keys = ensure_keys(profile, &base_url)?;
@@ -781,7 +952,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             ));
             on_interrupt("stopped waiting; the containers keep starting (`grad local status`)");
             if pulls_published_images(&args, build) {
-                if let Err(e) = pull_images(ctx, &args, &files, enabled, tag).await {
+                if let Err(e) = pull_images(ctx, &args, &files, tag).await {
                     let cwd = std::env::current_dir()?;
                     let fallback = image_tag
                         .is_none()
@@ -799,26 +970,13 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     files = std::iter::once(source).chain(overrides).collect();
                 }
             }
+            let env = stack_env(&keys, ports);
             let mut cmd = compose(&args, &files);
-            profiles(&mut cmd, enabled);
             cmd.arg("up").arg("-d");
             if build {
                 cmd.arg("--build");
             }
-            cmd.env("GRAD_AUTH_MODE", "api_key")
-                .env(
-                    "GRAD_ADMIN_API_KEY_HASH",
-                    grad_sdk::sha256_hex(keys.admin.as_bytes()),
-                )
-                .env("GRAD_TRAINER_API_KEY", &keys.trainer)
-                .env("GRAD_SECRETS_KEY", &keys.secrets)
-                .env("GRAD_S3_ACCESS_KEY", &keys.s3_access)
-                .env("GRAD_S3_SECRET_KEY", &keys.s3_secret);
-            if dev_models {
-                // grad-dev-inference reads the artifacts it serves with the profile's key.
-                cmd.env("GRAD_DEV_INFERENCE_API_KEY", &keys.admin);
-            }
-            port_env(&mut cmd, ports);
+            cmd.envs(env.iter().cloned());
             ctx.out.note("Starting the containers");
             run_with(ctx, cmd, "up", !build).await.map_err(|e| {
                 if e.code == "docker_failed" {
@@ -849,6 +1007,9 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     ));
                 }
             }
+            if let Some(mprocs) = mprocs {
+                return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
+            }
             out.line(format!(
                 "✓ grad is running at {} (profile '{}')",
                 base_url, profile
@@ -859,16 +1020,6 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     profile
                 ));
             }
-            if dev_models {
-                out.line(
-                    "  Dev models: test/tiny-qwen3, test/tiny-qwen3-teacher, test/tiny-bert (random tiny weights; \
-                     artifacts are test-only), e.g. grad train --model test/tiny-qwen3 ...",
-                );
-                out.line(
-                    "  Evals: a CPU endpoint serves the dev models, artifacts trained on them and the \
-                     test/tiny-judge judge, e.g. grad eval --models NAME@latest,test/tiny-qwen3 ...",
-                );
-            }
             let ui_url = format!("{}/", base_url);
             let playground_url = format!("{}/playground", base_url);
             out.line(format!(
@@ -877,14 +1028,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             ));
             out.line(format!("  Playground: {}", playground_url));
             out.line(format!("  API:        {}/v1", base_url));
-            let grafana_url = observability.then(|| format!("{}/", url(ports.grafana)));
-            let prometheus_url = observability.then(|| format!("{}/", url(ports.prometheus)));
-            if let (Some(g), Some(p)) = (&grafana_url, &prometheus_url) {
-                out.line(format!(
-                    "  Grafana: {}  (dashboards in the grad folder; Prometheus: {})",
-                    g, p
-                ));
-            }
+            out.line(
+                "  Dev models: test/tiny-qwen3, test/tiny-qwen3-teacher, test/tiny-bert (random tiny weights; \
+                 artifacts are test-only), e.g. grad train --model test/tiny-qwen3 ...",
+            );
+            out.line(
+                "  Only the core services run in the background: dev inference for evals, the GPU trainer and \
+                 Grafana are panes in `grad local up` (in a terminal, with mprocs).",
+            );
             out.line("  Next:");
             out.line(format!("    grad --profile {} models list", profile));
             out.line(format!(
@@ -898,14 +1049,13 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "ui_url": ui_url,
                 "playground_url": playground_url,
                 "s3_url": url(ports.s3),
-                "grafana_url": grafana_url,
-                "prometheus_url": prometheus_url,
+                "grafana_url": format!("{}/", url(ports.grafana)),
+                "prometheus_url": format!("{}/", url(ports.prometheus)),
                 "ports": ports,
                 "profile": profile,
                 "compose_files": files,
                 "project": args.project_name,
                 "keys_created": keys.created,
-                "dev_models": dev_models,
                 "built": build,
                 "healthy": !no_wait,
             }))
@@ -958,9 +1108,8 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let root_url = base_url.trim_end_matches('/');
             let ui_url = format!("{}/", root_url);
             let playground_url = format!("{}/playground", root_url);
-            let obs = saved.filter(|p| p.observability);
-            let grafana_url = obs.map(|p| format!("{}/", url(p.grafana)));
-            let prometheus_url = obs.map(|p| format!("{}/", url(p.prometheus)));
+            let grafana_url = saved.map(|p| format!("{}/", url(p.grafana)));
+            let prometheus_url = saved.map(|p| format!("{}/", url(p.prometheus)));
             out.line(format!(
                 "API:        {} ({})",
                 base_url,
@@ -969,7 +1118,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             out.line(format!("Web UI:     {}", ui_url));
             out.line(format!("Playground: {}", playground_url));
             if let (Some(g), Some(p)) = (&grafana_url, &prometheus_url) {
-                out.line(format!("Grafana:    {}", g));
+                out.line(format!("Grafana:    {}  (when its pane runs)", g));
                 out.line(format!("Prometheus: {}", p));
             }
             out.done(&json!({
@@ -1208,6 +1357,48 @@ mod tests {
     }
 
     #[test]
+    fn mprocs_panes_run_one_compose_up_each_without_keys() {
+        let args = ComposeArgs {
+            file: vec![],
+            project_name: "grad-local".into(),
+        };
+        let files = [
+            PathBuf::from("/d/docker-compose.yml"),
+            PathBuf::from("/d/dev-models.yml"),
+        ];
+        let yaml = mprocs_config(Path::new("/bin/grad"), &args, &files);
+        let docker = serde_json::to_string(&docker_bin()).unwrap();
+        let compose = format!(
+            "{docker}, \"compose\", \"-p\", \"grad-local\", \"-f\", \"/d/docker-compose.yml\", \"-f\", \"/d/dev-models.yml\", \"--profile\", \"*\", \"up\", \"--no-deps\""
+        );
+        assert!(yaml.starts_with(
+            "procs:\n  status:\n    cmd: [\"/bin/grad\", \"local\", \"status\", \"--project-name\", \"grad-local\"]\n"
+        ));
+        assert!(yaml.contains(&format!(
+            "  grad-server:\n    cmd: [{compose}, \"grad-server\"]\n    autostart: true\n    stop:\n      send-keys: [\"<C-c>\"]\n"
+        )));
+        assert!(yaml.contains(&format!(
+            "  grafana:\n    cmd: [{compose}, \"prometheus\", \"grafana\"]\n    autostart: false\n"
+        )));
+        for off in ["grad-dev-inference", "grad-trainer-gpu"] {
+            assert!(yaml.contains(&format!(
+                "  {off}:\n    cmd: [{compose}, \"{off}\"]\n    autostart: false\n"
+            )));
+        }
+        // The core panes are exactly the services `up -d` starts: those without a profile.
+        for (pane, services, autostart) in PANES {
+            for service in services {
+                let def = EMBEDDED_COMPOSE
+                    .split(&format!("\n  {}:\n", service))
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{service} not in the compose file"));
+                assert_eq!(!def.starts_with("    profiles:"), autostart, "{pane}");
+            }
+        }
+        assert!(!yaml.contains("KEY"));
+    }
+
+    #[test]
     fn dev_models_override_registers_the_tiny_models() {
         // The folded (`>-`) YAML value: its lines joined by spaces must be the JSON catalog.
         let json: String = DEV_MODELS_COMPOSE
@@ -1240,6 +1431,18 @@ mod tests {
             .nth(1)
             .unwrap();
         assert!(service.starts_with("    profiles: [\"dev-models\"]\n"));
+        assert!(stack_env(
+            &LocalKeys {
+                admin: "a".into(),
+                trainer: "t".into(),
+                secrets: "s".into(),
+                s3_access: "x".into(),
+                s3_secret: "y".into(),
+                created: false,
+            },
+            DEFAULT_PORTS
+        )
+        .contains(&("GRAD_DEV_INFERENCE_API_KEY", "a".into())));
         assert!(service.contains("GRADIATED_API_KEY: \"${GRAD_DEV_INFERENCE_API_KEY:-}\""));
     }
 }

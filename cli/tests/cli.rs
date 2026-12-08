@@ -4668,7 +4668,7 @@ fn local_up_moves_off_a_busy_default_port_and_refuses_a_busy_pinned_one() {
         ),
         (
             Some(("GRAD_GRAFANA_PORT", "18787")),
-            vec!["--json", "local", "up", "--observability"],
+            vec!["--json", "local", "up"],
             "GRAD_GRAFANA_PORT",
         ),
     ] {
@@ -4750,8 +4750,13 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         env!("GRAD_DEFAULT_IMAGE_TAG")
     )));
     let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    let pull = format!("compose -p grad-local -f {} pull", compose.display());
-    let up = format!("compose -p grad-local -f {} up -d", compose.display());
+    let files = format!(
+        "-f {} -f {}",
+        compose.display(),
+        sb.path("data/gradiated/local/dev-models.yml").display()
+    );
+    let pull = format!("compose -p grad-local {} pull", files);
+    let up = format!("compose -p grad-local {} up -d", files);
     assert!(
         log.find(&pull)
             .is_some_and(|p| log.find(&up).is_some_and(|u| p < u)),
@@ -4785,9 +4790,13 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         .find_map(|rest| rest.split(' ').next()?.parse().ok())
         .expect("GRAD_S3_PORT");
     assert_ne!(s3_port.to_string(), port);
-    assert!(
-        !log.contains(admin),
-        "the admin key itself never reaches docker"
+    // The admin key reaches docker only as grad-dev-inference's key, which reads the
+    // artifacts it serves; no other service's environment names it.
+    assert_eq!(
+        log.matches(admin).count(),
+        log.matches(&format!("DEVKEY={}", admin)).count(),
+        "{}",
+        log
     );
     assert!(srv.count("GET", "/health/ready") >= 1);
     assert_eq!(
@@ -4797,27 +4806,36 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         Some(format!("Bearer {}", admin).as_str())
     );
 
-    // Keys are reused on the next run; --gpu adds the profile.
+    // Keys are reused on the next run. Without a terminal it runs in the background with
+    // the core services only: no profile, so the GPU trainer, dev inference and Grafana stay off.
     let mut c = sb.grad(None);
     c.env("GRAD_DOCKER", &shim);
-    let r = run(
-        c,
-        &[
-            "--json",
-            "local",
-            "up",
-            "--gpu",
-            "--port",
-            &port,
-            "--no-wait",
-        ],
-    );
+    let r = run(c, &["--json", "local", "up", "--port", &port, "--no-wait"]);
     expect(&r, 0);
     assert_eq!(r.json()["data"]["keys_created"], false);
     let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(log.contains("--profile gpu up -d"));
+    assert!(
+        log.contains(" up -d") && !log.contains("--profile"),
+        "{}",
+        log
+    );
 
-    // --observability adds Prometheus and Grafana, with the dashboards beside the compose file.
+    // The removed --gpu and --observability say where those services went, before starting docker.
+    std::fs::remove_file(sb.path("docker.log")).unwrap();
+    for (flag, pane) in [
+        ("--gpu", "grad-trainer-gpu"),
+        ("--observability", "grafana"),
+    ] {
+        let mut c = sb.grad(None);
+        c.env("GRAD_DOCKER", &shim);
+        let r = run(c, &["--json", "local", "up", flag, "--no-wait"]);
+        expect(&r, 2);
+        let err = &r.err_json()["error"];
+        assert!(err["hint"].as_str().unwrap().contains(pane), "{}", err);
+    }
+    assert!(!sb.path("docker.log").exists());
+
+    // Grafana and Prometheus get their ports, and the dashboards beside the compose file, on every up.
     let stale = sb.path("data/gradiated/local/grafana/overview.json");
     std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
     std::fs::write(&stale, "{}").unwrap();
@@ -4825,18 +4843,7 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let mut c = sb.grad(None);
     c.env("GRAD_DOCKER", &shim)
         .env("GRAD_GRAFANA_PORT", grafana.to_string());
-    let r = run(
-        c,
-        &[
-            "--json",
-            "local",
-            "up",
-            "--observability",
-            "--port",
-            &port,
-            "--no-wait",
-        ],
-    );
+    let r = run(c, &["--json", "local", "up", "--port", &port, "--no-wait"]);
     expect(&r, 0);
     assert_eq!(
         r.json()["data"]["grafana_url"],
@@ -4849,8 +4856,6 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         "{}",
         log
     );
-    assert!(log.contains("--profile observability pull"), "{}", log);
-    assert!(log.contains("--profile observability up -d"), "{}", log);
     let platform = sb.path("data/gradiated/local/grafana/grad.json");
     let dashboard: Value =
         serde_json::from_str(&std::fs::read_to_string(platform).unwrap()).unwrap();
@@ -4949,9 +4954,12 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         ],
     );
     expect(&r, 0);
-    assert_eq!(
-        r.json()["data"]["compose_files"].as_array().unwrap().len(),
-        2
+    let used = r.json()["data"]["compose_files"].clone();
+    assert_eq!(used.as_array().unwrap().len(), 3, "{}", used);
+    assert!(
+        used[2].as_str().unwrap().ends_with("dev-models.yml"),
+        "{}",
+        used
     );
     let mut c = sb.grad(None);
     c.env("GRAD_DOCKER", &shim).env(
@@ -4962,7 +4970,11 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     expect(&r, 0);
     let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
     let pair = format!("-f {} -f {}", base.display(), extra.display());
-    assert!(log.contains(&format!("{} up -d", pair)), "{}", log);
+    assert!(
+        log.contains(&format!("{} -f {} up -d", pair, used[2].as_str().unwrap())),
+        "{}",
+        log
+    );
     assert!(
         log.contains(&format!("{} --profile * down", pair)),
         "{}",
@@ -4986,13 +4998,18 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         r.stderr
     );
 
-    // --dev-models layers the tiny-model override on the compose file.
+    // Every up layers the tiny-model override on the compose file; --dev-models is a no-op now.
     let shim = docker_shim(&sb, 0);
+    std::fs::remove_file(sb.path("docker.log")).unwrap();
     let mut c = sb.grad(None);
     c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["--json", "local", "up", "--no-wait", "--dev-models"]);
+    let r = run(c, &["local", "up", "--no-wait", "--dev-models"]);
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["dev_models"], true);
+    assert!(
+        r.stderr.contains("--dev-models is the default now"),
+        "{}",
+        r.stderr
+    );
     let dev = sb.path("data/gradiated/local/dev-models.yml");
     assert!(std::fs::read_to_string(&dev)
         .unwrap()
@@ -5000,19 +5017,18 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
     assert!(
         log.contains(&format!(
-            "-f {} -f {} --profile dev-models up -d",
+            "-f {} -f {} up -d",
             compose.display(),
             dev.display()
         )),
         "{}",
         log
     );
-    // grad-dev-inference reads artifacts with the local profile's admin key; plain `up` passes none.
+    // grad-dev-inference reads artifacts with the local profile's admin key.
     let cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap();
     let admin_key = cfg["profiles"]["local"]["api_key"].as_str().unwrap();
     assert!(log.contains(&format!("DEVKEY={}\n", admin_key)), "{}", log);
-    assert!(log.contains("DEVKEY=\n"), "{}", log);
 
     // --image-tag picks the tag; tags are validated; --build builds instead.
     let shim = docker_shim(&sb, 0);
@@ -5094,7 +5110,11 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
         let source = checkout.join("server/docker-compose.yml");
         assert!(
-            log.contains(&format!("-f {} up -d --build", source.display())),
+            log.contains(&format!(
+                "{} -f {} up -d --build",
+                source.display(),
+                sb.path("data/gradiated/local/dev-models.yml").display()
+            )),
             "{}",
             log
         );

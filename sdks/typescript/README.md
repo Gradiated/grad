@@ -9,7 +9,7 @@ TypeScript SDK for `grad`: push datasets, preview and launch fine-tuning runs, s
 npm install @gradiated/grad
 export GRADIATED_API_KEY=grad_...  # or `grad login --api-key KEY` to save it in a profile
 # or for a local dev stack:
-grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad local up                     # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY (or GRAD_API_KEY)
 ```
 

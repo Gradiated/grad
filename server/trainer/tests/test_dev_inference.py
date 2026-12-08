@@ -1,4 +1,4 @@
-"""grad-dev-inference: the CPU OpenAI-compatible service of ``grad local up --dev-models`` (torch)."""
+"""grad-dev-inference: the CPU OpenAI-compatible service of ``grad local up`` (its grad-dev-inference pane) (torch)."""
 
 from __future__ import annotations
 

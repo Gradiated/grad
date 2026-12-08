@@ -1,5 +1,5 @@
 // Plans each case on stdin ({cases: [{request, records}]}) with planner.ts planRun() against the
-// dev-model catalog of `grad local up --dev-models` (used by test_plan_parity.py).
+// dev-model catalog of `grad local up` (used by test_plan_parity.py).
 import { readFileSync } from "node:fs";
 
 const root = process.argv[2];

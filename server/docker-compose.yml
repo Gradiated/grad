@@ -213,7 +213,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # `grad local up --dev-models`: a CPU OpenAI-compatible endpoint for evals (the
+  # The grad-dev-inference pane of `grad local up`: a CPU OpenAI-compatible endpoint for evals (the
   # trainer image): the dev models, artifacts trained on them and the test/tiny-judge
   # judge. Not published: only the eval worker calls it, over the compose network.
   grad-dev-inference:
@@ -286,7 +286,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # `grad local up --observability`: Prometheus and Grafana with the grad
+  # The grafana pane of `grad local up`: Prometheus and Grafana with the grad
   # dashboards, on loopback only and memory-capped.
   prometheus:
     profiles: ["observability"]
@@ -360,7 +360,7 @@ configs:
           static_configs:
             - targets: ["grad-server:8787"]
               labels: {pod: grad-server}
-        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker only with --gpu.
+        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker when its pane runs.
         - job_name: grad-trainer
           static_configs:
             - targets: ["grad-trainer:9465"]

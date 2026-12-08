@@ -12,7 +12,7 @@ The [grad](https://github.com/Gradiated/grad) API server and web UI. grad turns 
 
 ```bash
 cargo install --locked --git https://github.com/Gradiated/grad grad-cli
-grad local up                  # add --gpu for the CUDA trainer, --image-tag TAG for another build
+grad local up                  # one mprocs pane per service (-d: background); --image-tag TAG for another build
 export GRADIATED_PROFILE=local
 grad models list
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boot the local stack from source with `grad local up --build --dev-models`,
+# Boot the local stack from source with `grad local up -d --build`,
 # run the quickstarts (including the README's router on the sample traces)
 # through the CLI and the Python SDK (CPU torch trainer, tiny dev models), eval
 # the trained artifact with a validator and the test/tiny-judge judge on
@@ -49,14 +49,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-step "grad local up --build"
-"$GRAD" local up --build --dev-models --timeout 600
+step "grad local up -d --build"
+"$GRAD" local up -d --build --timeout 600
 "$GRAD" models list | grep -q test/tiny-qwen3 || fail "tiny model not in the catalog"
 local_url() { "$GRAD" --json local status | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["data"]["base_url"])'; }
 API_URL=$(local_url)
 
 step "grad local up again while running: its own ports are not a clash"
-"$GRAD" --json local up --build --dev-models --timeout 600 > up-again.json
+"$GRAD" --json local up -d --build --timeout 600 > up-again.json
 "$PY" -c 'import json,sys; d=json.load(open("up-again.json"))["data"]; sys.exit(d["base_url"] != sys.argv[1])' "$API_URL" \
   || fail "second up moved off its own port"
 
@@ -126,7 +126,7 @@ grep -q "Web UI:     $API_URL/" status.out || fail "status UI URL"
 
 step "restart: data persists"
 "$GRAD" local down
-"$GRAD" local up --build --dev-models --timeout 600
+"$GRAD" local up -d --build --timeout 600
 "$GRAD" --json runs list > runs.out || true
 grep -q '"support-sft"' runs.out || fail "run lost across restart: $(cat runs.out)"
 [ "$(local_url)" = "$API_URL" ] || fail "URL changed across restart"

@@ -1,8 +1,10 @@
 # Compose override for the local-stack smoke test (tests/compose/smoke.sh).
-# Test-only: the trainer never downloads. Evals call grad-dev-inference, which
-# `grad local up --dev-models` starts with the tiny test models. Paths are
-# relative to server/.
+# Test-only: the trainer never downloads. Evals call grad-dev-inference, an
+# mprocs pane in `grad local up`; the smoke test runs `grad local up -d`, so it
+# joins the core services here. Paths are relative to server/.
 services:
+  grad-dev-inference:
+    profiles: !reset []
   grad-trainer:
     environment:
       GRAD_OFFLINE: "1"

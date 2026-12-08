@@ -2279,14 +2279,25 @@ pub struct ComposeArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
-    /// Start the API, Postgres and a trainer worker on 127.0.0.1
+    /// Start the stack on 127.0.0.1, with one mprocs pane per service
     #[command(after_help = "\
 Examples:
-  grad local up
-  grad local up --gpu
-  grad local up --observability  # plus Prometheus and Grafana dashboards
+  grad local up                  # core services, then mprocs: one pane per service
+  grad local up -d               # core services in the background (CI, scripts, agents)
   grad local up --build          # build images from a source checkout
-  grad local up --dev-models     # tiny test models: train and eval end to end on a laptop in seconds
+
+In a terminal with mprocs installed (brew install mprocs, or cargo install
+mprocs), the core services (API, trainer, eval worker, Postgres, S3, Valkey)
+run in their own panes and the optional ones start from theirs:
+grad-dev-inference (a CPU endpoint for evals on the tiny test models),
+grad-trainer-gpu (needs the NVIDIA Container Toolkit) and grafana (with
+Prometheus). Quitting mprocs stops the stack. Without mprocs, it offers to
+install it with Homebrew. With -d, --json, no terminal or no mprocs, only the
+core services start, in the background.
+
+Every local stack registers tiny, randomly initialised test models
+(test/tiny-qwen3, test/tiny-qwen3-teacher, test/tiny-bert) that train in
+seconds on a CPU; their artifacts are marked test_only.
 
 First run generates an admin key, a trainer key and the key that encrypts
 integration credentials, and saves them in the 'local' profile, so the local server runs with
@@ -2299,23 +2310,12 @@ profile follows it. `grad local status` prints the real URLs.")]
     Up {
         #[command(flatten)]
         compose: ComposeArgs,
-        /// Add the CUDA trainer worker (needs the NVIDIA Container Toolkit)
-        #[arg(long)]
-        gpu: bool,
-        /// Add Prometheus and Grafana with the grad dashboards (loopback only;
-        /// GRAD_GRAFANA_PORT, default 18788, and GRAD_PROMETHEUS_PORT, default 18789)
-        #[arg(long)]
-        observability: bool,
+        /// Start the core services in the background instead of opening mprocs
+        #[arg(long, short = 'd')]
+        detach: bool,
         /// Build images from this source checkout instead of pulling them
         #[arg(long)]
         build: bool,
-        /// Also register tiny, randomly initialised test models (test/tiny-qwen3,
-        /// test/tiny-qwen3-teacher, test/tiny-bert) that train in seconds on a CPU,
-        /// and grad-dev-inference, a CPU endpoint that serves them, artifacts trained
-        /// on them and the test/tiny-judge judge to evals. For trying the workflow
-        /// only: their artifacts are marked test_only
-        #[arg(long)]
-        dev_models: bool,
         /// Tag of the published images to pull (default: this binary's version for a
         /// release build, `main` for a source build; see SELF_HOSTING.md)
         #[arg(long, value_name = "TAG", conflicts_with = "build")]
@@ -2331,6 +2331,15 @@ profile follows it. `grad local status` prints the real URLs.")]
         /// Seconds to wait for the API to become healthy
         #[arg(long, value_name = "SECS", default_value_t = 180)]
         timeout: u64,
+        /// Removed: start the grad-trainer-gpu pane
+        #[arg(long, hide = true)]
+        gpu: bool,
+        /// Removed: start the grafana pane
+        #[arg(long, hide = true)]
+        observability: bool,
+        /// The default now
+        #[arg(long, hide = true)]
+        dev_models: bool,
     },
     /// Stop the stack (keeps data unless --volumes)
     Down {

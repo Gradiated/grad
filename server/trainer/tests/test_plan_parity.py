@@ -1,7 +1,7 @@
 """runs.plan against what the trainer bills: tokens within 25%, optimizer steps exactly (torch).
 
 Each case is planned by server/api/src/planner.ts (through tsx, against the dev-model catalog
-of ``grad local up --dev-models``), then trained on its resolved config with the tiny dev
+of ``grad local up``), then trained on its resolved config with the tiny dev
 models. The run's ``tokens_processed`` is what it bills; ``total_steps`` is what it reports.
 """
 

@@ -1,6 +1,6 @@
 """Tiny randomly initialised models and tokenizers built locally (no network) for tests.
 
-They are the dev models of ``grad_trainer.dev_models`` (``grad local up --dev-models``).
+They are the dev models of ``grad_trainer.dev_models`` (``grad local up``).
 
 Models are built once per process into ``$TMPDIR/grad-trainer-fixtures-<pid>`` and registered
 through ``GRAD_MODEL_PATHS`` under the ids ``test/tiny-qwen3`` and ``test/tiny-bert``.

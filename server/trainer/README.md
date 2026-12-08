@@ -97,7 +97,7 @@ its `grad_worker_*` gauges, so pools that can't be scraped still show up.
 
 ## Dev inference (`grad-dev-inference`)
 
-`grad local up --dev-models` runs the image's `grad-dev-inference` command (`grad_trainer/dev_inference.py`):
+The `grad-dev-inference` pane of `grad local up` runs the image's `grad-dev-inference` command (`grad_trainer/dev_inference.py`):
 a stdlib HTTP server with an OpenAI-compatible `POST /v1/chat/completions` for the local stack's evals. It
 serves the dev models by catalog id, `peft_lora`/`merged_safetensors` artifacts trained on them by artifact
 id (downloaded from `GRAD_SERVER_URL` with `GRADIATED_API_KEY`, checked against `X-Grad-Workspace`), and the

@@ -216,7 +216,7 @@ export const createRunPlanner = (
 
   /**
    * A GPU-sized base model when every online training worker is CPU-only (`grad local up`
-   * without --gpu): the run would download the full model and crawl, or run out of memory.
+   * with the grad-trainer-gpu pane off): the run would download the full model and crawl, or run out of memory.
    */
   const cpuOnlyWarning = async (
     plan: PlanRunResponse,
@@ -230,7 +230,7 @@ export const createRunPlanner = (
     );
     if (workerGpus.length === 0 || cpuWorkers < workerGpus.length) return null;
     const model = plan.resolved_config.model;
-    return `Every online training worker is CPU-only, and ${model} is sized for a GPU (about ${Math.ceil(need)} GB): on a CPU it downloads the full model and trains very slowly, if it fits in memory at all. Add a GPU worker (\`grad local up --gpu\`), or try the workflow on a dev model (\`grad local up --dev-models\`, then model test/tiny-qwen3).`;
+    return `Every online training worker is CPU-only, and ${model} is sized for a GPU (about ${Math.ceil(need)} GB): on a CPU it downloads the full model and trains very slowly, if it fits in memory at all. Add a GPU worker (the grad-trainer-gpu pane of \`grad local up\`), or try the workflow on a dev model (test/tiny-qwen3).`;
   };
 
   /**

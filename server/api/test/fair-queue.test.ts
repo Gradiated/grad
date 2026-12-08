@@ -637,7 +637,7 @@ describe("fair queue over HTTP", () => {
     });
     const [warning] = await warnings("qwen/qwen3-8b");
     expect(warning).toContain("qwen/qwen3-8b is sized for a GPU");
-    expect(warning).toContain("grad local up --gpu");
+    expect(warning).toContain("grad-trainer-gpu pane");
     expect(await warnings("test/tiny-qwen3")).toEqual([]);
     // A GPU worker online: the run will land there.
     await new FakeWorker(t, "gpu-1").claim({
