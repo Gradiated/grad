@@ -9,11 +9,19 @@ Self-hosted `grad` requires **PostgreSQL 17** and **S3-compatible object storage
 `grad local up` runs PostgreSQL 17, SeaweedFS (S3), Valkey, `grad-server`, a CPU trainer worker, and an eval worker in Docker from any directory:
 
 ```bash
-grad local up                 # API & Web UI on http://127.0.0.1:18787
-grad local up --gpu           # enable CUDA trainer (NVIDIA Container Toolkit)
-grad local up --dev-models    # add tiny CPU test models and local dev inference
-grad local up --observability # add Prometheus (18789) and Grafana dashboards (18788)
+grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per service
+grad local up -d   # the same core services in the background (CI, scripts, agents)
 ```
+
+In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane. The core services start; the optional ones are stopped panes you start when you need them:
+
+| Pane                 | Starts                                                                 |
+| -------------------- | ---------------------------------------------------------------------- |
+| `grad-dev-inference` | A CPU OpenAI-compatible endpoint for evals on the test models          |
+| `grad-trainer-gpu`   | The CUDA trainer (NVIDIA Container Toolkit)                            |
+| `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
+
+Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, only the core services start, in the background.
 
 On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), runs migrations, and waits for `/health/ready`:
 
@@ -25,7 +33,7 @@ grad models list
 
 Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]`, `grad local down [--volumes]`, and `grad local reset` (wipes volumes and keys).
 
-- **Try-it-out mode (`--dev-models`):** registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` alongside a local CPU `grad-dev-inference` endpoint so you can run training, evals, and artifact downloads end to end in seconds without a GPU. Export `GRAD_INFERENCE_BASE_URL` before `grad local up --dev-models` to override it with your own endpoint.
+- **Test models:** every local stack registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` (random tiny weights; artifacts are marked test-only), so training, evals, and artifact downloads run end to end in seconds without a GPU. Evals call the `grad-dev-inference` pane; export `GRAD_INFERENCE_BASE_URL` before `grad local up` to use your own endpoint instead.
 - **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
 - **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
 - **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
@@ -246,7 +254,7 @@ metrics:
   grafanaDashboards: { enabled: true }
 ```
 
-Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance (or start `grad local up --observability` locally). Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
+Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance (or start the `grafana` pane of `grad local up` locally). Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 
 ### KEDA
 

@@ -8,7 +8,7 @@ Python SDK for `grad`: push datasets, plan and launch managed fine-tuning runs, 
 
 ```bash
 pip install grad-sdk
-grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad local up                     # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 

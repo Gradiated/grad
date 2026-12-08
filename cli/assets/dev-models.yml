@@ -1,8 +1,8 @@
-# `grad local up --dev-models` (embedded in the grad binary): an override that
-# registers tiny, randomly initialised test models so a run finishes in seconds
+# `grad local up` layers this override (embedded in the grad binary) on every
+# local stack. It registers tiny, randomly initialised test models so a run finishes in seconds
 # on a CPU. They learn nothing useful; their artifacts are marked test_only.
 # The trainer builds the weights on first use (grad_trainer/dev_models).
-# Evals call grad-dev-inference (the dev-models profile): the dev models, artifacts
+# Evals call grad-dev-inference (the dev-models profile; its mprocs pane starts it): the dev models, artifacts
 # trained on them and the test/tiny-judge judge. An endpoint exported in your shell
 # (GRAD_INFERENCE_BASE_URL, GRAD_JUDGE_BASE_URL) still wins.
 services:

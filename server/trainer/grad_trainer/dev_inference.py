@@ -1,4 +1,4 @@
-"""A tiny OpenAI-compatible inference service for ``grad local up --dev-models`` (CPU, try-it-out only).
+"""A tiny OpenAI-compatible inference service for the ``grad-dev-inference`` pane of ``grad local up`` (CPU, try-it-out only).
 
 It serves ``POST /v1/chat/completions`` to the eval worker under the names grad's evals use
 (docs/SELF_HOSTING.md, "Eval workers"):

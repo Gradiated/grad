@@ -1,6 +1,6 @@
 """Tiny, randomly initialised test models for trying grad on a laptop (``GRAD_DEV_MODELS=1``).
 
-``grad local up --dev-models`` registers them in the server catalog and sets
+``grad local up`` registers them in the server catalog and sets
 ``GRAD_DEV_MODELS=1`` on the trainer, which builds their weights locally on first use (no
 network, a few seconds on a CPU) under ``$GRAD_DEV_MODELS_DIR`` (default
 ``$HF_HOME/grad-dev-models``). They learn nothing useful: artifacts trained on them carry

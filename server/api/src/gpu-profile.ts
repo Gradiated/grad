@@ -152,7 +152,7 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 200,
     checkpoint_s: 1,
   },
-  // The CPU dev models (`grad local up --dev-models`): measured, a run trains in
+  // The CPU dev models (`grad local up`): measured, a run trains in
   // 3-6 s and finishes about 10 s after it is claimed on a laptop-class CPU.
   "test/tiny-qwen3": DEV_PROFILE,
   "test/tiny-qwen3-teacher": DEV_PROFILE,

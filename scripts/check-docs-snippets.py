@@ -5,7 +5,7 @@
     python3 scripts/check-docs-snippets.py --docs DOCS --cloud      # torch-worker blocks (uploads, adapters)
     python3 scripts/check-docs-snippets.py --docs DOCS --list       # show blocks, run nothing
     python3 scripts/check-docs-snippets.py --docs DOCS --offline    # skip the Hugging Face blocks
-    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on `grad local up --dev-models`
+    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on `grad local up` with its grad-dev-inference pane
 
 It starts tests/harness/stack.ts (reference worker; with --cloud the fake Cloud API and
 the torch worker, since reference artifacts aren't real adapters), extracts every ```python
@@ -17,7 +17,7 @@ imports run online (with a small `limit` injected) unless --offline. Blocks that
 downloaded artifact with torch run in --cloud mode under GRAD_TRAINER_PYTHON. Stdlib + the
 Python SDK only (PYTHONPATH=sdks/python is set for the blocks; the SDK needs httpx).
 
---local runs every block (with and without --cloud) against a running `grad local up --dev-models`
+--local runs every block (with and without --cloud) against a running `grad local up` (with its grad-dev-inference pane)
 stack instead (the 'local' profile, or --base-url/--api-key): its CPU torch trainer trains the
 seeds, and its grad-dev-inference answers the evals, so every catalog model becomes a dev model
 (the 8B-and-smaller Qwens test/tiny-qwen3, the larger ones test/tiny-qwen3-teacher) and every
@@ -973,7 +973,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--docs", required=True, type=Path, help="product/website/src/docs/training in the docs repo (with --compile, also one .md file)")
     ap.add_argument("--cloud", action="store_true", help="run the blocks that need the torch worker (fake Cloud API)")
-    ap.add_argument("--local", action="store_true", help="run every block on `grad local up --dev-models` (the 'local' profile)")
+    ap.add_argument("--local", action="store_true", help="run every block on `grad local up` with its grad-dev-inference pane (the 'local' profile)")
     ap.add_argument("--base-url", help="use a running stack instead of starting one (with --api-key)")
     ap.add_argument("--api-key", default="")
     ap.add_argument("--grad-bin", default=shutil.which("grad") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug" / "grad"))

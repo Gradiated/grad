@@ -12,12 +12,10 @@ The [grad](https://github.com/Gradiated/grad) training worker. It pulls jobs fro
 
 ```bash
 cargo install --locked --git https://github.com/Gradiated/grad grad-cli
-grad local up                  # CPU trainer
-grad local up --gpu            # add the CUDA trainer (NVIDIA Container Toolkit)
-grad local up --dev-models     # tiny test models that train in seconds (try-it-out only)
+grad local up                  # CPU trainer; the CUDA trainer is the grad-trainer-gpu pane in mprocs
 ```
 
-With `--dev-models` the image also runs `grad-dev-inference`: a CPU OpenAI-compatible endpoint that serves the tiny test models, adapters trained on them and a deterministic test judge to the local stack's evals.
+Every local stack registers tiny test models that train in seconds (try-it-out only). The image also runs `grad-dev-inference`, a pane you start in mprocs: a CPU OpenAI-compatible endpoint that serves the tiny test models, adapters trained on them and a deterministic test judge to the local stack's evals.
 
 **Compose**: `grad local up` writes the compose file it uses to `$XDG_DATA_HOME/gradiated/local/docker-compose.yml`; [`server/docker-compose.yml`](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) builds the same stack from a checkout.
 

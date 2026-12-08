@@ -54,7 +54,7 @@ Start a local stack on your machine (Docker) or sign in to an existing server:
 
 ```bash
 # Local stack (Postgres, S3, Valkey, grad-server, Web UI & Playground)
-grad local up --dev-models        # instant CPU try-it-out; use --gpu for CUDA training
+grad local up                     # one mprocs pane per service; -d runs it in the background
 export GRADIATED_PROFILE=local
 grad doctor
 
@@ -165,10 +165,10 @@ client.artifacts().download("support-router@latest", &DownloadOptions::extract("
 
 ### Try the full train → eval loop on a laptop
 
-`grad local up --dev-models` registers tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a deterministic test judge (`test/tiny-judge`) so you can run training, evaluation, and artifact downloads end to end in seconds without a GPU:
+Every local stack registers tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a deterministic test judge (`test/tiny-judge`), so you can run training, evaluation, and artifact downloads end to end in seconds without a GPU. Start the `grad-dev-inference` pane in mprocs before running evals:
 
 ```bash
-grad local up --dev-models
+grad local up
 export GRADIATED_PROFILE=local
 curl -LO https://raw.githubusercontent.com/Gradiated/grad/main/examples/support_traces.jsonl
 grad import ./support_traces.jsonl --dataset support-prod
@@ -298,11 +298,11 @@ flowchart LR
 ### Local stack
 
 ```bash
-grad local up                 # Postgres, S3, Valkey, grad-server (127.0.0.1:18787), CPU trainer & eval worker
-grad local up --gpu           # enable CUDA trainer (NVIDIA Container Toolkit)
-grad local up --dev-models    # add tiny CPU test models and local dev inference
-grad local up --observability # add Prometheus and Grafana dashboards
+grad local up      # Postgres, S3, Valkey, grad-server (127.0.0.1:18787), CPU trainer & eval worker, one mprocs pane each
+grad local up -d   # the same core services in the background (CI, scripts, agents)
 ```
+
+In mprocs, the optional services are stopped panes you start when you need them: `grad-dev-inference` (CPU evals on the test models), `grad-trainer-gpu` (NVIDIA Container Toolkit) and `grafana` (with Prometheus). Quitting mprocs stops the stack. Install mprocs with `brew install mprocs` or `cargo install mprocs`; without it, `grad local up` runs in the background.
 
 Manage the stack with `grad local status`, `grad local logs`, and `grad local down`. Open the built-in **Web UI** and interactive **Playground** (`/playground`, with side-by-side model comparison, image/audio inputs, and per-token logprob inspection) with `grad ui`.
 

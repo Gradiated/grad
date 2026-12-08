@@ -7,7 +7,7 @@ Go SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream li
 
 ```bash
 go get github.com/Gradiated/grad/sdks/go@latest
-grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad local up                     # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_API_KEY (and GRADIATED_BASE_URL)
 ```
 

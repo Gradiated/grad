@@ -8,7 +8,7 @@ Rust SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream 
 ```bash
 cargo add grad-sdk serde_json
 cargo add tokio --features macros,rt-multi-thread
-grad local up --dev-models        # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad local up                     # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 
