@@ -1,8 +1,10 @@
 //! `grad`: the Gradiated command-line interface.
 #![allow(clippy::result_large_err)]
 
+mod agent;
 mod cli;
 mod commands;
+mod docs;
 mod local;
 mod oauth;
 mod output;
@@ -19,6 +21,8 @@ use output::{print_error, CliError, CliResult, Out};
 async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     use commands::*;
     match cli.command {
+        Command::Docs { topic, action } => docs::run(&ctx.out, topic, action),
+        Command::Tools { action } => agent::tools(ctx, action).await,
         Command::Login(a) => auth::login(ctx, a).await,
         Command::Logout => auth::logout(ctx).await,
         Command::Whoami => auth::whoami(ctx).await,
@@ -99,7 +103,16 @@ async fn main() -> ExitCode {
             return ExitCode::from(output::EXIT_USAGE as u8);
         }
     };
-    let json = cli.global.json;
+    let json = cli.global.json
+        || matches!(
+            &cli.command,
+            Command::Tools {
+                action: cli::ToolsCmd::Call {
+                    format: cli::ToolFormat::Json,
+                    ..
+                }
+            }
+        );
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let result = tokio::select! {

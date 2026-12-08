@@ -85,11 +85,29 @@ Commit the regenerated files with your change. CI fails if either is out of date
 endpoint usually also needs a hand-written method in each SDK and the CLI, plus a wire fixture
 in `tests/fixtures/wire/`, so the four SDKs stay at parity.
 
+`scripts/codegen/agent-tools.mjs` selects which public operations appear in the shared
+CLI and MCP training catalog. The same codegen check covers the catalog.
+Use `node scripts/generate-sdks.mjs --agent-tools` to export its JSON for the
+hosted MCP in `Gradiated/gradiated`.
+
 Two rules hold everywhere:
 
 - Self-hosted `grad` needs only PostgreSQL and S3-compatible storage. Cloud-only features
   go through the narrow auth, billing and traces adapters, never as a hard dependency.
 - Never commit credentials, API keys or customer data, including in test fixtures.
+
+## Bundled CLI documentation
+
+Run `node scripts/bundle-cli-docs.mjs` after changing an article under `docs/`.
+To refresh the public website articles, build and prerender the website in the
+`Gradiated/gradiated` checkout, then pass its Markdown output directory:
+
+```sh
+node scripts/bundle-cli-docs.mjs --website /path/to/gradiated/product/website/dist/docs
+```
+
+Commit the generated JSON under `cli/docs/` with the source update. Cargo packs
+it into the CLI, including builds from a published crate.
 
 ## Pull requests
 

@@ -472,6 +472,10 @@ export interface ListRunEventsParams {
 export interface ListRunExamplesParams {
   limit?: number | undefined;
   cursor?: string | undefined;
+  /** Only the tuning (selection) or final evaluation (report) fold. */
+  fold?: "selection" | "report" | undefined;
+  /** Only the example with this exact ID from a previous page. */
+  exampleId?: string | undefined;
   /** Case-insensitive text in a message or the record id. */
   q?: string | undefined;
   /** Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts. */
@@ -1268,7 +1272,7 @@ export class ApiClient {
    * `GET /v1/runs/{id}/examples`
    */
   async listRunExamples(id: string, params?: ListRunExamplesParams, options?: RequestOptions): Promise<RunExamplesPage> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/examples`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q], ["filter", params?.filter], ["pick", params?.pick], ["question", params?.question], ["class", params?.class]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/runs/${encodePathParam(id, "id")}/examples`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["fold", params?.fold], ["example_id", params?.exampleId], ["q", params?.q], ["filter", params?.filter], ["pick", params?.pick], ["question", params?.question], ["class", params?.class]] }, options);
     return convertKeys(CODEC, "RunExamplesPage", data, "decode") as RunExamplesPage;
   }
 

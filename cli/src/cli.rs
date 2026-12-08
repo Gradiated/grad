@@ -1,6 +1,6 @@
 //! Command-line definitions (clap derive). Every command and flag has help text.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 pub const EXIT_CODES: &str = "\
@@ -27,6 +27,11 @@ Configuration (highest precedence first):
 
 Pass --json to any command for one machine-readable envelope on stdout
 ({\"ok\": true, \"data\": ...}); errors are {\"ok\": false, \"error\": {...}} on stderr.
+
+Documentation:
+  grad <command> --help                  Command usage and options
+  grad docs list                         List offline articles
+  grad docs search resume checkpoint     Search the training documentation
 
 Quickstart:
   grad local up && export GRADIATED_PROFILE=local
@@ -112,6 +117,35 @@ impl std::fmt::Debug for Global {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Browse and search the articles bundled with this release
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "\
+Examples:
+  grad docs list --json
+  grad docs search resume checkpoint --json
+  grad docs show reference/self-hosting"
+    )]
+    Docs {
+        /// Article topic. Omit to list articles.
+        topic: Option<String>,
+        #[command(subcommand)]
+        action: Option<DocsCmd>,
+    },
+
+    /// Reuse hosted MCP tool names and JSON arguments from the CLI
+    #[command(after_help = "\
+Prefer native CLI commands for terminal workflows, including scripts.
+For example: grad runs examples RUN_ID --fold report --limit 10
+
+Use grad tools when you already have MCP tool names or JSON arguments.
+Calls go directly to the configured Grad API using the CLI's credentials.
+Run grad tools describe TOOL to find the native command when available.")]
+    Tools {
+        #[command(subcommand)]
+        action: ToolsCmd,
+    },
+
     /// Sign in (device code, opening your browser) or save an API key
     #[command(after_help = "\
 Examples:
@@ -2616,4 +2650,60 @@ mod tests {
         assert!(!dbg.contains("grad_top_secret_value"), "{}", dbg);
         assert!(dbg.contains("REDACTED"), "{}", dbg);
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DocsCmd {
+    /// List article topics and titles
+    List,
+
+    /// Read a full article or one section
+    Show {
+        /// Topic from the article list or search results
+        topic: String,
+        /// Heading text or heading line number from a search result
+        #[arg(long)]
+        section: Option<String>,
+    },
+
+    /// Search article titles, headings and text
+    Search {
+        /// Words to find, in any order
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Maximum results to return
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ToolsCmd {
+    /// List available training tools
+    List,
+
+    /// Show a tool's input schema, options and matching CLI command
+    Describe {
+        /// Tool name from `grad tools list`
+        name: String,
+    },
+
+    /// Call a training tool using a JSON object
+    Call {
+        /// Tool name from `grad tools list`
+        name: String,
+        /// Read arguments from a JSON file or from stdin with `-`
+        #[arg(long, value_name = "FILE")]
+        input: Option<PathBuf>,
+        /// Format the response. JSON keeps the full response including page metadata.
+        #[arg(long, value_enum, default_value_t = ToolFormat::Json)]
+        format: ToolFormat,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ToolFormat {
+    Json,
+    Table,
+    Csv,
 }

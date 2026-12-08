@@ -322,6 +322,14 @@ Public container images live on Docker Hub (`gradiated/grad-server` and `gradiat
 
 ## SDKs and CLI
 
+Start with `grad --help` for commands and `grad docs list` for offline articles.
+Use `grad docs search resume checkpoint --json` to find sections in the training
+and reference docs. `grad docs show agents` has the automation guide.
+Prefer native commands such as `grad runs examples` for terminal workflows,
+including scripts. Use `grad tools` when you need to reuse hosted MCP tool
+names and JSON arguments. It calls the configured Grad API directly and offers
+JSON, table, or CSV output. [CLI agent guide](cli/docs/agents.md)
+
 | Client | Install | Docs |
 | --- | --- | --- |
 | Python | `pip install grad-sdk` ([PyPI](https://pypi.org/project/grad-sdk/)) | [`sdks/python/README.md`](sdks/python/README.md) |

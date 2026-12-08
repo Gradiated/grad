@@ -221,6 +221,47 @@ fn live_post_whose_response_was_lost_is_replayed() {
 }
 
 #[test]
+fn live_shared_tools_use_the_same_training_api_as_native_commands() {
+    let Some(stack) = start(&["--auth", "api_key", "--worker", "none"]) else {
+        return;
+    };
+    let home = Home::new("agent-tools");
+    let url = stack.url();
+    let key = stack.key();
+    let env = [
+        ("GRADIATED_BASE_URL", url.as_str()),
+        ("GRADIATED_API_KEY", key.as_str()),
+    ];
+
+    let input = home.dir.join("tool-input.json");
+    std::fs::write(
+        &input,
+        json!({"name": "agent-fixture", "idempotency_key": "dataset-1"}).to_string(),
+    )
+    .unwrap();
+    let created = grad(
+        &home,
+        &[
+            "tools",
+            "call",
+            "grad_datasets_create",
+            "--input",
+            "tool-input.json",
+        ],
+        &env,
+    );
+    ok(&created);
+    let native = grad(&home, &["datasets", "get", "agent-fixture", "--json"], &env);
+    ok(&native);
+    assert_eq!(native.json()["data"]["id"], created.json()["data"]["id"]);
+    assert_eq!(native.json()["data"]["name"], "agent-fixture");
+
+    let runs = grad(&home, &["tools", "call", "grad_runs_list"], &env);
+    ok(&runs);
+    assert_eq!(runs.json()["data"]["data"], json!([]));
+}
+
+#[test]
 fn live_self_hosted_quickstart() {
     let Some(stack) = start(&["--auth", "api_key", "--worker", "reference"]) else {
         return;

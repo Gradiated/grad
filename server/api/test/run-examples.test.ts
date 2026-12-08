@@ -77,7 +77,7 @@ describe("run examples", () => {
 
     const job = await worker.claim();
     const examples = [
-      routed(0, "small", "small", true),
+      { ...routed(0, "small", "small", true), fold: "selection" as const },
       routed(1, "big", "small", true),
       routed(2, "small", "big", false),
     ];
@@ -124,6 +124,18 @@ describe("run examples", () => {
     expect(await ids("pick=small&filter=disagree")).toEqual(["e2"]);
     expect(await ids("pick=other")).toEqual([]);
     expect(await ids("q=invoice")).toEqual(["e2"]);
+    expect(await ids("fold=selection")).toEqual(["e0"]);
+    expect(await ids("fold=report&filter=disagree")).toEqual(["e1", "e2"]);
+    expect(await ids("fold=report&example_id=e2")).toEqual(["e2"]);
+    expect(await ids("fold=selection&example_id=e2")).toEqual([]);
+
+    const report = await t.json<{ total: number; next_cursor: string | null }>(
+      `/v1/runs/${run.id}/examples?fold=report&limit=1`,
+    );
+    expect(report.body.total).toBe(2);
+    expect(
+      await ids(`fold=report&limit=1&cursor=${report.body.next_cursor}`),
+    ).toEqual(["e2"]);
   });
 
   it.each([null, undefined])(

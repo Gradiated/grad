@@ -1290,6 +1290,12 @@ func (c *Client) ListRunExamples(ctx context.Context, id string, params *ListRun
 		if params.Cursor != nil {
 			q.Add("cursor", FormatScalar(*params.Cursor))
 		}
+		if params.Fold != nil {
+			q.Add("fold", FormatScalar(*params.Fold))
+		}
+		if params.ExampleID != nil {
+			q.Add("example_id", FormatScalar(*params.ExampleID))
+		}
 		if params.Q != nil {
 			q.Add("q", FormatScalar(*params.Q))
 		}

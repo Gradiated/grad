@@ -14088,6 +14088,25 @@ paths:
           in: query
         - schema:
             type: string
+            enum:
+              - selection
+              - report
+            description: Only the tuning (selection) or final evaluation (report) fold.
+          required: false
+          description: Only the tuning (selection) or final evaluation (report) fold.
+          name: fold
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+            description: Only the example with this exact ID from a previous page.
+          required: false
+          description: Only the example with this exact ID from a previous page.
+          name: example_id
+          in: query
+        - schema:
+            type: string
             minLength: 1
             maxLength: 200
             description: Case-insensitive text in a message or the record id.

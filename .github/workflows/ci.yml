@@ -340,6 +340,9 @@ jobs:
       - name: Install the reference worker's one dependency
         run: scripts/install-jsonschema.sh
 
+      - name: Verify the bundled Grad docs
+        run: node scripts/bundle-cli-docs.mjs --check
+
       - name: Lint Rust workspace (gradiated-auth + grad-sdk + grad CLI)
         run: |
           rustup component add rustfmt clippy

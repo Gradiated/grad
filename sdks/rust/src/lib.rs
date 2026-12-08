@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[doc(hidden)]
+pub mod agent_tools;
 pub mod config;
 pub mod contracts;
 pub mod decisions;

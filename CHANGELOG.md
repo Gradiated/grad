@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Browse and search the Grad documentation offline with `grad docs`.
+- Call shared CLI and MCP training tools with JSON, table, or CSV output in the CLI.
+- Filter run examples by fold or example ID in the API.
+
 ## [0.2.0-alpha.24] - 2026-12-07
 
 - Inspect run examples and deployments, export datasets to CSV, and stream training progress as JSONL. [#93](https://github.com/Gradiated/grad/pull/93)

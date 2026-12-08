@@ -106,6 +106,13 @@ export const RUN_EXAMPLE_FILTERS = [
 export const RunExamplesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_RUN_EXAMPLES).default(50),
   cursor: z.string().min(1).max(64).optional(),
+  fold: z.enum(["selection", "report"]).optional().openapi({
+    description:
+      "Only the tuning (selection) or final evaluation (report) fold.",
+  }),
+  example_id: z.string().min(1).max(200).optional().openapi({
+    description: "Only the example with this exact ID from a previous page.",
+  }),
   q: z.string().min(1).max(200).optional().openapi({
     description: "Case-insensitive text in a message or the record id.",
   }),

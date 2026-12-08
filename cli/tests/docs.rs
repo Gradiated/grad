@@ -1,0 +1,102 @@
+use assert_cmd::Command;
+use serde_json::Value;
+
+fn grad() -> Command {
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("grad");
+    command
+        .env_remove("GRADIATED_PROFILE")
+        .env("GRADIATED_BASE_URL", "http://127.0.0.1:1");
+    command
+}
+
+fn json(args: &[&str]) -> Value {
+    let output = grad().args(args).arg("--json").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+}
+
+#[test]
+fn standard_help_is_the_discovery_entry_point() {
+    let root = grad().arg("--help").output().unwrap();
+    assert!(root.status.success());
+    let help = String::from_utf8(root.stdout).unwrap();
+    assert!(help.contains("grad docs list"));
+    assert!(help.contains("grad docs search"));
+    assert!(!help
+        .lines()
+        .any(|line| line.trim_start().starts_with("commands ")));
+
+    let child = grad()
+        .args(["runs", "examples", "--help"])
+        .output()
+        .unwrap();
+    assert!(child.status.success());
+    let help = String::from_utf8(child.stdout).unwrap();
+    assert!(help.contains("--fold"));
+    assert!(help.contains("selection, report"));
+}
+
+#[test]
+fn lists_and_opens_guides_reference_and_website_articles() {
+    let index = json(&["docs", "list"]);
+    assert_eq!(json(&["docs"]), index);
+    let entries = index.as_array().unwrap();
+    for topic in [
+        "agents",
+        "reference/self-hosting",
+        "reference/production/rust",
+        "training/recipes/router",
+        "website/api-reference",
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry["topic"] == topic),
+            "{topic}"
+        );
+    }
+    assert!(entries.len() > 60);
+    assert_eq!(
+        json(&["docs", "training"]),
+        json(&["docs", "show", "training"])
+    );
+    assert!(json(&["docs", "show", "training"])["markdown"]
+        .as_str()
+        .unwrap()
+        .contains("--progress-jsonl"));
+
+    grad()
+        .args(["docs", "show", "not-an-article"])
+        .assert()
+        .failure()
+        .code(2);
+}
+
+#[test]
+fn search_returns_bounded_results_and_opens_the_matching_section() {
+    let response = json(&["docs", "search", "resume", "checkpoint", "--limit", "3"]);
+    assert!(response["total"].as_u64().unwrap() >= 3);
+    let hits = response["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    let first = &hits[0];
+    let section = json(&[
+        "docs",
+        "show",
+        first["topic"].as_str().unwrap(),
+        "--section",
+        &first["line"].to_string(),
+    ]);
+    assert_eq!(section["section"], first["section"]);
+    assert!(!section["markdown"].as_str().unwrap().is_empty());
+    assert_eq!(
+        json(&["docs", "search", "qz-no-article-such-term"])["total"],
+        0
+    );
+    grad()
+        .args(["docs", "search", " ", "--json"])
+        .assert()
+        .failure()
+        .code(2);
+}

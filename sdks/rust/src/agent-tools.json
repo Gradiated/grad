@@ -1,0 +1,5142 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "grad_models_list",
+      "title": "List trainable base models (the server catalog and price source)",
+      "description": "List trainable base models (the server catalog and price source)",
+      "operationId": "listBaseModels",
+      "cli": "grad models list",
+      "method": "get",
+      "path": "/v1/base-models",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_datasets_list",
+      "title": "List datasets (newest first)",
+      "description": "List datasets (newest first)",
+      "operationId": "listDatasets",
+      "cli": "grad datasets list",
+      "method": "get",
+      "path": "/v1/datasets",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_datasets_get",
+      "title": "Get a dataset by name",
+      "description": "Get a dataset by name",
+      "operationId": "getDataset",
+      "cli": "grad datasets get",
+      "method": "get",
+      "path": "/v1/datasets/{name}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "name",
+          "field": "name",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_datasets_create",
+      "title": "Create an empty dataset",
+      "description": "Create an empty dataset",
+      "operationId": "createDataset",
+      "cli": "grad datasets create",
+      "method": "post",
+      "path": "/v1/datasets",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Dataset name: lowercase letters, digits, `.`, `_` and `-`, unique in the workspace."
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {},
+            "description": "Free-form metadata stored on the dataset."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "body"
+        },
+        {
+          "name": "metadata",
+          "field": "metadata",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_datasets_records",
+      "title": "Read records of a dataset version",
+      "description": "Read records of a dataset version",
+      "operationId": "listDatasetRecords",
+      "cli": "grad datasets records",
+      "method": "get",
+      "path": "/v1/datasets/{name}/records",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "name",
+          "field": "name",
+          "location": "path"
+        },
+        {
+          "name": "version",
+          "field": "version",
+          "location": "query"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_datasets_push",
+      "title": "Append records as a new dataset version (creates the dataset if needed)",
+      "description": "Append records as a new dataset version (creates the dataset if needed)",
+      "operationId": "pushDatasetRecords",
+      "cli": "grad datasets push",
+      "method": "post",
+      "path": "/v1/datasets/{name}/records",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "grad.trajectory/1"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "session_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "group_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "role": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "chosen",
+                    "rejected",
+                    "anchor",
+                    "positive",
+                    "negative",
+                    "desirable",
+                    "undesirable",
+                    "rollout",
+                    null
+                  ]
+                },
+                "source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 80
+                },
+                "timestamp": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 64
+                },
+                "messages": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "system",
+                          "user",
+                          "assistant",
+                          "tool"
+                        ]
+                      },
+                      "content": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "reasoning_content": {
+                        "type": "string"
+                      },
+                      "tool_calls": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": {}
+                        }
+                      },
+                      "tool_call_id": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "train": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "role"
+                    ],
+                    "additionalProperties": {}
+                  }
+                },
+                "tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": {}
+                  }
+                },
+                "input": {
+                  "type": "object",
+                  "properties": {
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "system",
+                              "user",
+                              "assistant",
+                              "tool"
+                            ]
+                          },
+                          "content": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reasoning_content": {
+                            "type": "string"
+                          },
+                          "tool_calls": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          "tool_call_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "train": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "role"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    },
+                    "tools": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": {}
+                      }
+                    },
+                    "media": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": {}
+                      }
+                    },
+                    "features": {
+                      "type": "object",
+                      "additionalProperties": {}
+                    },
+                    "payload": {}
+                  },
+                  "additionalProperties": {}
+                },
+                "output": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "turns": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "role": {
+                                "type": "string",
+                                "enum": [
+                                  "system",
+                                  "user",
+                                  "assistant",
+                                  "tool"
+                                ]
+                              },
+                              "content": {
+                                "anyOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": {}
+                                    }
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "reasoning_content": {
+                                "type": "string"
+                              },
+                              "tool_calls": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              "tool_call_id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "train": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "role"
+                            ],
+                            "additionalProperties": {}
+                          }
+                        },
+                        "payload": {}
+                      },
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "prompt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "system",
+                              "user",
+                              "assistant",
+                              "tool"
+                            ]
+                          },
+                          "content": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reasoning_content": {
+                            "type": "string"
+                          },
+                          "tool_calls": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          "tool_call_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "train": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "role"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    }
+                  ]
+                },
+                "completion": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "system",
+                              "user",
+                              "assistant",
+                              "tool"
+                            ]
+                          },
+                          "content": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reasoning_content": {
+                            "type": "string"
+                          },
+                          "tool_calls": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          "tool_call_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "train": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "role"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    }
+                  ]
+                },
+                "chosen": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "system",
+                              "user",
+                              "assistant",
+                              "tool"
+                            ]
+                          },
+                          "content": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reasoning_content": {
+                            "type": "string"
+                          },
+                          "tool_calls": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          "tool_call_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "train": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "role"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    }
+                  ]
+                },
+                "rejected": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "system",
+                              "user",
+                              "assistant",
+                              "tool"
+                            ]
+                          },
+                          "content": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": {}
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reasoning_content": {
+                            "type": "string"
+                          },
+                          "tool_calls": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": {}
+                            }
+                          },
+                          "tool_call_id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "train": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "role"
+                        ],
+                        "additionalProperties": {}
+                      }
+                    }
+                  ]
+                },
+                "query": {
+                  "type": "string"
+                },
+                "positive": {
+                  "type": "string"
+                },
+                "negatives": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "state": {},
+                "questions": {
+                  "type": "object",
+                  "additionalProperties": {}
+                },
+                "expected_output": {},
+                "scores": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  },
+                  "description": "Named scores, numbers (routers and reward models read them in [0, 1], or rescale them with recipe.score_range). Booleans are stored as 1 and 0."
+                },
+                "metrics": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                },
+                "metadata": {
+                  "type": "object",
+                  "additionalProperties": {}
+                }
+              },
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 50000,
+            "description": "Records to append inline; together they become the next dataset version. Mutually exclusive with `upload_id`."
+          },
+          "upload_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Staged JSONL or gzipped JSONL uploaded via `POST /v1/uploads` (`purpose: \"dataset_import\"`). Commits all records atomically as one dataset version; mutually exclusive with `records`."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "jsonl",
+              "jsonl.gz"
+            ],
+            "description": "Format of the staged upload (`jsonl` or `jsonl.gz`); only valid with `upload_id`. Defaults to auto-detection via gzip magic bytes."
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": {},
+            "description": "Keys merged into the dataset's metadata."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "name",
+          "field": "name",
+          "location": "path"
+        },
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "records",
+          "field": "records",
+          "location": "body"
+        },
+        {
+          "name": "upload_id",
+          "field": "upload_id",
+          "location": "body"
+        },
+        {
+          "name": "format",
+          "field": "format",
+          "location": "body"
+        },
+        {
+          "name": "metadata",
+          "field": "metadata",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_imports_list",
+      "title": "List dataset import jobs (newest first)",
+      "description": "List dataset import jobs (newest first)",
+      "operationId": "listImports",
+      "cli": "grad imports list",
+      "method": "get",
+      "path": "/v1/imports",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "status": {
+            "type": "string",
+            "description": "Only these statuses, comma-separated: queued, running, completed, failed."
+          },
+          "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Only imports into this dataset."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "status",
+          "field": "status",
+          "location": "query"
+        },
+        {
+          "name": "dataset",
+          "field": "dataset",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_imports_get",
+      "title": "Get a dataset import job",
+      "description": "Get a dataset import job",
+      "operationId": "getImport",
+      "cli": "grad imports get",
+      "method": "get",
+      "path": "/v1/imports/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_plan",
+      "title": "Dry-run a training recipe at zero cost",
+      "description": "Dry-run a training recipe at zero cost",
+      "operationId": "planRun",
+      "cli": "grad train --plan",
+      "method": "post",
+      "path": "/v1/runs/plan",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Dataset to train on. The run pins its current version."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Run name; the artifact it produces is released as `name@version`."
+          },
+          "recipe": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sft",
+                  "dpo",
+                  "router",
+                  "decision",
+                  "cartridge",
+                  "embedding",
+                  "distill",
+                  "reward",
+                  "grpo",
+                  "rl",
+                  "trainer"
+                ]
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              "adapter": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "lora"
+                        ]
+                      },
+                      "rank": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "default": 32
+                      },
+                      "alpha": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 512,
+                        "default": 32
+                      },
+                      "merge_on_export": {
+                        "type": "boolean",
+                        "default": false
+                      },
+                      "train_multimodal_projector": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false)."
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "prefix_kv"
+                        ]
+                      },
+                      "num_tokens": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 4096,
+                        "default": 256
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "frozen_head"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "lr": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "auto"
+                    ]
+                  },
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                ],
+                "default": "auto"
+              },
+              "lr_scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 100,
+                "default": 1
+              },
+              "batch_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4096
+              },
+              "epochs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 1
+              },
+              "schedule": {
+                "type": "string",
+                "enum": [
+                  "linear",
+                  "cosine",
+                  "constant"
+                ],
+                "default": "linear"
+              },
+              "warmup": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5,
+                "default": 0.03
+              },
+              "train_on": {
+                "type": "string",
+                "enum": [
+                  "last",
+                  "all_assistant"
+                ],
+                "description": "Which assistant turns are trained (default 'last'; LLM recipes only)."
+              },
+              "thinking": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "on",
+                  "off"
+                ],
+                "description": "Thinking mode for chat rendering (default 'auto'; LLM recipes only)."
+              },
+              "preserve_thinking": {
+                "type": "boolean",
+                "description": "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only)."
+              },
+              "reduction": {
+                "type": "string",
+                "enum": [
+                  "per_example",
+                  "per_token"
+                ],
+                "description": "Default per_example (LLM recipes only)."
+              },
+              "select": {
+                "type": "string",
+                "enum": [
+                  "best",
+                  "last"
+                ],
+                "default": "best"
+              },
+              "checkpoint_ttl_days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 365,
+                "default": 30
+              },
+              "beta": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "description": "RouterRecipe: the candidate models the router chooses between (default: those scored in your records)."
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "description": "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).",
+                "deprecated": true
+              },
+              "max_quality_drop": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5
+              },
+              "score_range": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "description": "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]."
+              },
+              "context_text": {
+                "type": "string",
+                "maxLength": 4000000
+              },
+              "num_tokens": {
+                "type": "integer",
+                "minimum": 16,
+                "maximum": 4096
+              },
+              "temp": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "teacher": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy."
+              },
+              "rollout": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "on_policy"
+                        ]
+                      },
+                      "max_new_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto"
+                            ]
+                          },
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 8192
+                          }
+                        ],
+                        "description": "Length of each student answer; auto (default) sizes it from the assistant turns in your records (256 without any)."
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "off_policy"
+                        ]
+                      },
+                      "max_new_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8192
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "description": "DistillRecipe: on_policy (default) samples answers from the student and the trainer scores them with the teacher's top-k logits; off_policy has the teacher answer each prompt once through the inference endpoint and trains the student on those answers."
+              },
+              "optimizer": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "adamw"
+                    ],
+                    "default": "adamw"
+                  },
+                  "betas": {
+                    "type": "array",
+                    "prefixItems": [
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "exclusiveMaximum": 1
+                      },
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "exclusiveMaximum": 1
+                      }
+                    ],
+                    "default": [
+                      0.9,
+                      0.95
+                    ]
+                  },
+                  "weight_decay": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0
+                  },
+                  "grad_clip": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "default": 1,
+                    "description": "Max global gradient norm; 0 disables clipping."
+                  }
+                },
+                "additionalProperties": false
+              },
+              "eval_every": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "auto"
+                    ]
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                ],
+                "default": "auto",
+                "description": "Optimizer steps between held-out evaluations; auto = every 25% of the run, at most every 20 steps; each eval step is also a checkpoint."
+              },
+              "loss": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "cross_entropy"
+                        ]
+                      },
+                      "reduction": {
+                        "type": "string",
+                        "enum": [
+                          "per_example",
+                          "per_token"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "dpo"
+                        ]
+                      },
+                      "beta": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "infonce"
+                        ]
+                      },
+                      "temp": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "top_k_kl_distill"
+                        ]
+                      },
+                      "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "grpo"
+                        ]
+                      },
+                      "clip_low": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "clip_high": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "pool": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "mean",
+                      "cls",
+                      "last_token"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              "matryoshka_dims": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 16,
+                  "maximum": 8192
+                },
+                "minItems": 1,
+                "maxItems": 16,
+                "description": "EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512])."
+              },
+              "query_prefix": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "EmbeddingRecipe: text prepended to every query before tokenization."
+              },
+              "doc_prefix": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "EmbeddingRecipe: text prepended to every positive and negative document before tokenization."
+              },
+              "questions": {
+                "type": "object",
+                "description": "DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.",
+                "additionalProperties": {
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ],
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "choice",
+                        "noul",
+                        "score"
+                      ]
+                    },
+                    "instructions": {},
+                    "criteria": {},
+                    "levels": {
+                      "type": "array",
+                      "items": {
+                        "type": [
+                          "string",
+                          "number"
+                        ]
+                      },
+                      "description": "score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back."
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "max_seq_len": {
+                "type": "integer",
+                "minimum": 16,
+                "maximum": 32768,
+                "description": "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped."
+              },
+              "rubric": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 80,
+                          "pattern": "^[A-Za-z0-9_.:-]+$"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "regex",
+                            "validator",
+                            "code",
+                            "judge"
+                          ]
+                        },
+                        "weight": {
+                          "type": "number",
+                          "exclusiveMinimum": 0,
+                          "default": 1
+                        },
+                        "pattern": {
+                          "type": "string",
+                          "maxLength": 256
+                        },
+                        "flags": {
+                          "type": "string",
+                          "maxLength": 4,
+                          "pattern": "^[imsu]*$"
+                        },
+                        "validator": {
+                          "type": "string",
+                          "enum": [
+                            "json",
+                            "non_empty",
+                            "exact_match",
+                            "final_number",
+                            "choice",
+                            "math_equivalence",
+                            "ifeval"
+                          ]
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 160
+                        },
+                        "prompt": {
+                          "type": "string",
+                          "maxLength": 8000
+                        },
+                        "runtime": {
+                          "type": "string",
+                          "enum": [
+                            "local"
+                          ],
+                          "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "minItems": 1,
+                    "maxItems": 32
+                  }
+                ],
+                "description": "RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs."
+              },
+              "pricing": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "description": "RouterRecipe: USD per request for each candidate; overrides metrics.cost_usd on your records."
+              },
+              "fallback": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "RouterRecipe: the candidate that gets every request the router does not offload (default: the best-scoring candidate)."
+              },
+              "max_new_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192,
+                "description": "CartridgeRecipe: teacher answer length per prompt during distillation (default 256)."
+              },
+              "slot_token": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically)."
+              },
+              "validator": {
+                "type": "string",
+                "enum": [
+                  "exact_match",
+                  "contains",
+                  "math",
+                  "math_equivalence",
+                  "final_number",
+                  "choice",
+                  "json",
+                  "json_valid",
+                  "non_empty",
+                  "regex"
+                ],
+                "description": "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json')."
+              },
+              "validator_pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "GRPORecipe: regular expression pattern used when validator is 'regex'."
+              },
+              "system_prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "description": "GRPORecipe: optional system prompt prepended to every prompt before rollout generation."
+              },
+              "group_size": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 64,
+                "description": "GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2)."
+              },
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192,
+                "description": "GRPORecipe: maximum generated tokens per sampled completion (default 1024)."
+              },
+              "temperature": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 2,
+                "description": "GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling)."
+              },
+              "advantage": {
+                "type": "string",
+                "enum": [
+                  "group_std",
+                  "dr_grpo",
+                  "rloo"
+                ],
+                "description": "GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out)."
+              },
+              "kl_coef": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10,
+                "description": "GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL)."
+              },
+              "clip_low": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2)."
+              },
+              "clip_high": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher)."
+              },
+              "skip_zero_var": {
+                "type": "boolean",
+                "description": "GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true)."
+              },
+              "max_steps": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "description": "GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch)."
+              },
+              "evals": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "dataset": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Dataset version (default: the current one, pinned at plan time)."
+                    },
+                    "rubric": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 80,
+                            "pattern": "^[A-Za-z0-9_.:-]+$"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "regex",
+                              "validator",
+                              "code",
+                              "judge"
+                            ]
+                          },
+                          "weight": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "default": 1
+                          },
+                          "pattern": {
+                            "type": "string",
+                            "maxLength": 256
+                          },
+                          "flags": {
+                            "type": "string",
+                            "maxLength": 4,
+                            "pattern": "^[imsu]*$"
+                          },
+                          "validator": {
+                            "type": "string",
+                            "enum": [
+                              "json",
+                              "non_empty",
+                              "exact_match",
+                              "final_number",
+                              "choice",
+                              "math_equivalence",
+                              "ifeval"
+                            ]
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 160
+                          },
+                          "prompt": {
+                            "type": "string",
+                            "maxLength": 8000
+                          },
+                          "runtime": {
+                            "type": "string",
+                            "enum": [
+                              "local"
+                            ],
+                            "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "kind"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 1,
+                      "maxItems": 32,
+                      "description": "Judges, regexes and validators (default: the dataset's own rubric, such as a benchmark's answer check). Code scorers can't run during training."
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100000,
+                      "description": "Evaluate the first N tasks at each checkpoint."
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                      "description": "Name of this eval in the report (default: the dataset name)."
+                    }
+                  },
+                  "required": [
+                    "dataset"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 4,
+                "description": "Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals."
+              },
+              "loggers": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "wandb"
+                          ]
+                        },
+                        "project": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "entity": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "integration": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                          "description": "The wandb integration (API key and host). Default: the workspace's only wandb integration."
+                        },
+                        "run_name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "description": "Tracker run name (default: the grad run name)."
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "project"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "mlflow"
+                          ]
+                        },
+                        "experiment": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        "integration": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                          "description": "The mlflow integration (tracking URI and optional token). Default: the workspace's only mlflow integration."
+                        },
+                        "run_name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "description": "Tracker run name (default: the grad run name)."
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 4,
+                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          "split": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "string",
+                "enum": [
+                  "by_session",
+                  "by_group",
+                  "random"
+                ],
+                "default": "by_session"
+              },
+              "eval_fraction": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5
+              },
+              "seed": {
+                "type": "integer",
+                "default": 42
+              }
+            },
+            "additionalProperties": false
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Hard spend cap in USD. The run stops with `stopped_budget` and keeps its checkpoint when it reaches the cap, and is never billed past it. Default: no cap."
+          }
+        },
+        "required": [
+          "dataset",
+          "name",
+          "recipe"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "dataset",
+          "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "body"
+        },
+        {
+          "name": "recipe",
+          "field": "recipe",
+          "location": "body"
+        },
+        {
+          "name": "split",
+          "field": "split",
+          "location": "body"
+        },
+        {
+          "name": "max_cost_usd",
+          "field": "max_cost_usd",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_create",
+      "title": "Create and enqueue a training run (pins the dataset version)",
+      "description": "Create and enqueue a training run (pins the dataset version)",
+      "operationId": "createRun",
+      "cli": "grad train",
+      "method": "post",
+      "path": "/v1/runs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Dataset to train on. The run pins its current version."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Run name; the artifact it produces is released as `name@version`."
+          },
+          "recipe": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sft",
+                  "dpo",
+                  "router",
+                  "decision",
+                  "cartridge",
+                  "embedding",
+                  "distill",
+                  "reward",
+                  "grpo",
+                  "rl",
+                  "trainer"
+                ]
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              "adapter": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "lora"
+                        ]
+                      },
+                      "rank": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "default": 32
+                      },
+                      "alpha": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 512,
+                        "default": 32
+                      },
+                      "merge_on_export": {
+                        "type": "boolean",
+                        "default": false
+                      },
+                      "train_multimodal_projector": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false)."
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "prefix_kv"
+                        ]
+                      },
+                      "num_tokens": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 4096,
+                        "default": 256
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "frozen_head"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "lr": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "auto"
+                    ]
+                  },
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  }
+                ],
+                "default": "auto"
+              },
+              "lr_scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 100,
+                "default": 1
+              },
+              "batch_size": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4096
+              },
+              "epochs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 1
+              },
+              "schedule": {
+                "type": "string",
+                "enum": [
+                  "linear",
+                  "cosine",
+                  "constant"
+                ],
+                "default": "linear"
+              },
+              "warmup": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5,
+                "default": 0.03
+              },
+              "train_on": {
+                "type": "string",
+                "enum": [
+                  "last",
+                  "all_assistant"
+                ],
+                "description": "Which assistant turns are trained (default 'last'; LLM recipes only)."
+              },
+              "thinking": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "on",
+                  "off"
+                ],
+                "description": "Thinking mode for chat rendering (default 'auto'; LLM recipes only)."
+              },
+              "preserve_thinking": {
+                "type": "boolean",
+                "description": "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only)."
+              },
+              "reduction": {
+                "type": "string",
+                "enum": [
+                  "per_example",
+                  "per_token"
+                ],
+                "description": "Default per_example (LLM recipes only)."
+              },
+              "select": {
+                "type": "string",
+                "enum": [
+                  "best",
+                  "last"
+                ],
+                "default": "best"
+              },
+              "checkpoint_ttl_days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 365,
+                "default": 30
+              },
+              "beta": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "description": "RouterRecipe: the candidate models the router chooses between (default: those scored in your records)."
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "description": "RouterRecipe: deprecated alias of candidates (the same list; sending both with different values is a 422).",
+                "deprecated": true
+              },
+              "max_quality_drop": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5
+              },
+              "score_range": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "description": "RouterRecipe: the [min, max] your router scores use, for example [1, 5] or [1, 10]. Scores must lie in it and are rescaled to [0, 1] as (score - min) / (max - min). Default [0, 1]."
+              },
+              "context_text": {
+                "type": "string",
+                "maxLength": 4000000
+              },
+              "num_tokens": {
+                "type": "integer",
+                "minimum": 16,
+                "maximum": 4096
+              },
+              "temp": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "teacher": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "CartridgeRecipe and DistillRecipe: the model to learn from. DistillRecipe also takes an artifact (name@version) with rollout off_policy."
+              },
+              "rollout": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "on_policy"
+                        ]
+                      },
+                      "max_new_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "auto"
+                            ]
+                          },
+                          {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 8192
+                          }
+                        ],
+                        "description": "Length of each student answer; auto (default) sizes it from the assistant turns in your records (256 without any)."
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "off_policy"
+                        ]
+                      },
+                      "max_new_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8192
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "description": "DistillRecipe: on_policy (default) samples answers from the student and the trainer scores them with the teacher's top-k logits; off_policy has the teacher answer each prompt once through the inference endpoint and trains the student on those answers."
+              },
+              "optimizer": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "adamw"
+                    ],
+                    "default": "adamw"
+                  },
+                  "betas": {
+                    "type": "array",
+                    "prefixItems": [
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "exclusiveMaximum": 1
+                      },
+                      {
+                        "type": "number",
+                        "minimum": 0,
+                        "exclusiveMaximum": 1
+                      }
+                    ],
+                    "default": [
+                      0.9,
+                      0.95
+                    ]
+                  },
+                  "weight_decay": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0
+                  },
+                  "grad_clip": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "default": 1,
+                    "description": "Max global gradient norm; 0 disables clipping."
+                  }
+                },
+                "additionalProperties": false
+              },
+              "eval_every": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "auto"
+                    ]
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                ],
+                "default": "auto",
+                "description": "Optimizer steps between held-out evaluations; auto = every 25% of the run, at most every 20 steps; each eval step is also a checkpoint."
+              },
+              "loss": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "cross_entropy"
+                        ]
+                      },
+                      "reduction": {
+                        "type": "string",
+                        "enum": [
+                          "per_example",
+                          "per_token"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "dpo"
+                        ]
+                      },
+                      "beta": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "infonce"
+                        ]
+                      },
+                      "temp": {
+                        "type": "number",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "top_k_kl_distill"
+                        ]
+                      },
+                      "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "grpo"
+                        ]
+                      },
+                      "clip_low": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "clip_high": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "pool": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "mean",
+                      "cls",
+                      "last_token"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              },
+              "matryoshka_dims": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 16,
+                  "maximum": 8192
+                },
+                "minItems": 1,
+                "maxItems": 16,
+                "description": "EmbeddingRecipe: Matryoshka Representation Learning truncation dimensions (e.g. [64, 128, 256, 512])."
+              },
+              "query_prefix": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "EmbeddingRecipe: text prepended to every query before tokenization."
+              },
+              "doc_prefix": {
+                "type": "string",
+                "maxLength": 512,
+                "description": "EmbeddingRecipe: text prepended to every positive and negative document before tokenization."
+              },
+              "questions": {
+                "type": "object",
+                "description": "DecisionModelRecipe: the questions to train (at most 64), in SystemOne's shape: `{name: {type: choice|noul|score, instructions?, criteria}}` (choice criteria name the options; score criteria list the ordered levels; noul criteria may describe true and false). Every SDK's `DecisionModelRecipe(schema=...)` sends them from your schema. Records without their own `questions` are asked these, and `expected_output` keys are the question names; answers are checked against them at plan time.",
+                "additionalProperties": {
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ],
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "choice",
+                        "noul",
+                        "score"
+                      ]
+                    },
+                    "instructions": {},
+                    "criteria": {},
+                    "levels": {
+                      "type": "array",
+                      "items": {
+                        "type": [
+                          "string",
+                          "number"
+                        ]
+                      },
+                      "description": "score only: each level's native value in level order, as your schema gives them (a bounded int's [1, 2, 3], ordinal strings). Labels map to levels by value, and the trained model's contract carries them so the SDKs map answers back."
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "max_seq_len": {
+                "type": "integer",
+                "minimum": 16,
+                "maximum": 32768,
+                "description": "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped."
+              },
+              "rubric": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 80,
+                          "pattern": "^[A-Za-z0-9_.:-]+$"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "regex",
+                            "validator",
+                            "code",
+                            "judge"
+                          ]
+                        },
+                        "weight": {
+                          "type": "number",
+                          "exclusiveMinimum": 0,
+                          "default": 1
+                        },
+                        "pattern": {
+                          "type": "string",
+                          "maxLength": 256
+                        },
+                        "flags": {
+                          "type": "string",
+                          "maxLength": 4,
+                          "pattern": "^[imsu]*$"
+                        },
+                        "validator": {
+                          "type": "string",
+                          "enum": [
+                            "json",
+                            "non_empty",
+                            "exact_match",
+                            "final_number",
+                            "choice",
+                            "math_equivalence",
+                            "ifeval"
+                          ]
+                        },
+                        "model": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 160
+                        },
+                        "prompt": {
+                          "type": "string",
+                          "maxLength": 8000
+                        },
+                        "runtime": {
+                          "type": "string",
+                          "enum": [
+                            "local"
+                          ],
+                          "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "minItems": 1,
+                    "maxItems": 32
+                  }
+                ],
+                "description": "RouterRecipe: a score name on your records (scores[rubric]), or Judge/validator items: the server then replays each prompt against recipe.models and scores the answers in a labeling eval before training. RewardModelRecipe: a score name in [0, 1] on records ending in an assistant turn, trained pointwise next to the chosen/rejected pairs."
+              },
+              "pricing": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "description": "RouterRecipe: USD per request for each candidate; overrides metrics.cost_usd on your records."
+              },
+              "fallback": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "RouterRecipe: the candidate that gets every request the router does not offload (default: the best-scoring candidate)."
+              },
+              "max_new_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192,
+                "description": "CartridgeRecipe: teacher answer length per prompt during distillation (default 256)."
+              },
+              "slot_token": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically)."
+              },
+              "validator": {
+                "type": "string",
+                "enum": [
+                  "exact_match",
+                  "contains",
+                  "math",
+                  "math_equivalence",
+                  "final_number",
+                  "choice",
+                  "json",
+                  "json_valid",
+                  "non_empty",
+                  "regex"
+                ],
+                "description": "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json')."
+              },
+              "validator_pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "GRPORecipe: regular expression pattern used when validator is 'regex'."
+              },
+              "system_prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 16384,
+                "description": "GRPORecipe: optional system prompt prepended to every prompt before rollout generation."
+              },
+              "group_size": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 64,
+                "description": "GRPORecipe: completions sampled per prompt in each rollout group (default 8, min 2)."
+              },
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192,
+                "description": "GRPORecipe: maximum generated tokens per sampled completion (default 1024)."
+              },
+              "temperature": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 2,
+                "description": "GRPORecipe: rollout sampling temperature in (0, 2] (default 1.0; top_p is fixed at 1.0 for exact importance sampling)."
+              },
+              "advantage": {
+                "type": "string",
+                "enum": [
+                  "group_std",
+                  "dr_grpo",
+                  "rloo"
+                ],
+                "description": "GRPORecipe: group advantage estimator: 'group_std' (GRPO, default), 'dr_grpo' (mean-centered without std division), or 'rloo' (leave-one-out)."
+              },
+              "kl_coef": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10,
+                "description": "GRPORecipe: Schulman k3 KL penalty coefficient against initial/base weights (default 0.04; 0 disables KL)."
+              },
+              "clip_low": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "GRPORecipe: lower PPO/GRPO importance-ratio clip epsilon (default 0.2)."
+              },
+              "clip_high": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "GRPORecipe: upper PPO/GRPO importance-ratio clip epsilon (default 0.2; e.g. 0.28 for DAPO Clip-Higher)."
+              },
+              "skip_zero_var": {
+                "type": "boolean",
+                "description": "GRPORecipe: skip prompt groups whose rollout rewards have near-zero variance (default true)."
+              },
+              "max_steps": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "description": "GRPORecipe: optional maximum number of optimizer steps (caps epochs * steps_per_epoch)."
+              },
+              "evals": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "dataset": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Dataset version (default: the current one, pinned at plan time)."
+                    },
+                    "rubric": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 80,
+                            "pattern": "^[A-Za-z0-9_.:-]+$"
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "regex",
+                              "validator",
+                              "code",
+                              "judge"
+                            ]
+                          },
+                          "weight": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "default": 1
+                          },
+                          "pattern": {
+                            "type": "string",
+                            "maxLength": 256
+                          },
+                          "flags": {
+                            "type": "string",
+                            "maxLength": 4,
+                            "pattern": "^[imsu]*$"
+                          },
+                          "validator": {
+                            "type": "string",
+                            "enum": [
+                              "json",
+                              "non_empty",
+                              "exact_match",
+                              "final_number",
+                              "choice",
+                              "math_equivalence",
+                              "ifeval"
+                            ]
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 160
+                          },
+                          "prompt": {
+                            "type": "string",
+                            "maxLength": 8000
+                          },
+                          "runtime": {
+                            "type": "string",
+                            "enum": [
+                              "local"
+                            ],
+                            "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "kind"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 1,
+                      "maxItems": 32,
+                      "description": "Judges, regexes and validators (default: the dataset's own rubric, such as a benchmark's answer check). Code scorers can't run during training."
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 100000,
+                      "description": "Evaluate the first N tasks at each checkpoint."
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                      "description": "Name of this eval in the report (default: the dataset name)."
+                    }
+                  },
+                  "required": [
+                    "dataset"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 4,
+                "description": "Extra evals on each checkpoint during training (the eval executor, billed like any eval). Results are in run.checkpoint_evals, the run's checkpoint_eval events and eval_report.checkpoint_evals."
+              },
+              "loggers": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "wandb"
+                          ]
+                        },
+                        "project": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "entity": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "integration": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                          "description": "The wandb integration (API key and host). Default: the workspace's only wandb integration."
+                        },
+                        "run_name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "description": "Tracker run name (default: the grad run name)."
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "project"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "mlflow"
+                          ]
+                        },
+                        "experiment": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 256
+                        },
+                        "integration": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 64,
+                          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                          "description": "The mlflow integration (tracking URI and optional token). Default: the workspace's only mlflow integration."
+                        },
+                        "run_name": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "description": "Tracker run name (default: the grad run name)."
+                        }
+                      },
+                      "required": [
+                        "kind"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 4,
+                "description": "Experiment trackers that receive the run's metrics. A tracker that fails is reported and dropped; it never fails the run."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          "split": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "string",
+                "enum": [
+                  "by_session",
+                  "by_group",
+                  "random"
+                ],
+                "default": "by_session"
+              },
+              "eval_fraction": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 0.5
+              },
+              "seed": {
+                "type": "integer",
+                "default": 42
+              }
+            },
+            "additionalProperties": false
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Hard spend cap in USD. The run stops with `stopped_budget` and keeps its checkpoint when it reaches the cap, and is never billed past it. Default: no cap."
+          }
+        },
+        "required": [
+          "dataset",
+          "name",
+          "recipe"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "dataset",
+          "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "body"
+        },
+        {
+          "name": "recipe",
+          "field": "recipe",
+          "location": "body"
+        },
+        {
+          "name": "split",
+          "field": "split",
+          "location": "body"
+        },
+        {
+          "name": "max_cost_usd",
+          "field": "max_cost_usd",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_list",
+      "title": "List training runs (newest first)",
+      "description": "List training runs (newest first)",
+      "operationId": "listRuns",
+      "cli": "grad runs list",
+      "method": "get",
+      "path": "/v1/runs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "status": {
+            "type": "string",
+            "description": "Only these statuses, comma-separated: queued, running, completed, failed, cancelled, stopped_budget, stopped_balance."
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "status",
+          "field": "status",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_count",
+      "title": "Count the workspace's runs per status",
+      "description": "One count per status (the web console's status tabs), narrowed by `q` like `GET /v1/runs`.",
+      "operationId": "countRuns",
+      "cli": "grad runs counts",
+      "method": "get",
+      "path": "/v1/runs/counts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_get",
+      "title": "Get a training run",
+      "description": "Get a training run",
+      "operationId": "getRun",
+      "cli": "grad runs get",
+      "method": "get",
+      "path": "/v1/runs/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_metrics",
+      "title": "Training step metrics as JSON pages",
+      "description": "`next_cursor` pages through the points written so far (null on the last page, like every list), and `tail_cursor` polls for points written later. To follow a run live, stream its events (`GET /v1/runs/{id}/events`, `metric` events).",
+      "operationId": "listRunMetrics",
+      "cli": "grad runs metrics",
+      "view": "training-curve",
+      "method": "get",
+      "path": "/v1/runs/{id}/metrics",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "after_step": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": -1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 100,
+            "description": "Page size, defaults to 100."
+          },
+          "max_points": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 5000,
+            "description": "Return the whole curve after `cursor` as one page, thinned to at most this many points spaced evenly from the newest (plus as many eval points, thinned the same way). Points a resumed attempt replayed are left out, so steps only increase. `limit` is ignored and `next_cursor` is null. Compare runs or draw a long run without paging every point."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "after_step",
+          "field": "after_step",
+          "location": "query"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "max_points",
+          "field": "max_points",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 100
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_events",
+      "title": "A run's lifecycle events (phases, metrics, checkpoints, attempts, warnings, logs)",
+      "description": "Every event is a RunEvent discriminated by `type`; a terminal run's stream ends with one `completed` event. With `Accept: text/event-stream` the response is a Server-Sent Events stream: the SSE event name is the event's `type` and its id is `seq` (none on `completed`); reconnect with `Last-Event-ID` to resume. Otherwise returns a JSON page: `next_cursor` pages through the events written so far, `tail_cursor` polls for later ones.",
+      "operationId": "listRunEvents",
+      "cli": "grad runs events",
+      "method": "get",
+      "path": "/v1/runs/{id}/events",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5000,
+            "default": 25,
+            "description": "Page size, defaults to 25."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 25
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_examples",
+      "title": "Held-out examples with the trained model's predictions",
+      "description": "Router and decision runs record up to 500 held-out examples when they complete: each with its labels and the model's predictions (router: every candidate's score and predicted success, the pick and the oracle; decision: gold and predicted answers per question). Filter, search and page them; `available` is false for runs that recorded none.",
+      "operationId": "listRunExamples",
+      "cli": "grad runs examples",
+      "method": "get",
+      "path": "/v1/runs/{id}/examples",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "fold": {
+            "type": "string",
+            "enum": [
+              "selection",
+              "report"
+            ],
+            "description": "Only the tuning (selection) or final evaluation (report) fold."
+          },
+          "example_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only the example with this exact ID from a previous page."
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Case-insensitive text in a message or the record id."
+          },
+          "filter": {
+            "type": "string",
+            "enum": [
+              "disagree",
+              "cheap",
+              "strong",
+              "quality_lost",
+              "wrong",
+              "low_confidence"
+            ],
+            "description": "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts."
+          },
+          "pick": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Router runs: only examples the router sent to this model. Combines with `filter`."
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Decision runs: only examples answering this question."
+          },
+          "class": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "With `question`: only examples whose label is this option."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "fold",
+          "field": "fold",
+          "location": "query"
+        },
+        {
+          "name": "example_id",
+          "field": "example_id",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        },
+        {
+          "name": "filter",
+          "field": "filter",
+          "location": "query"
+        },
+        {
+          "name": "pick",
+          "field": "pick",
+          "location": "query"
+        },
+        {
+          "name": "question",
+          "field": "question",
+          "location": "query"
+        },
+        {
+          "name": "class",
+          "field": "class",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_checkpoints",
+      "title": "List unexpired checkpoints of a run (best and final never expire)",
+      "description": "List unexpired checkpoints of a run (best and final never expire)",
+      "operationId": "listRunCheckpoints",
+      "cli": "grad runs checkpoints",
+      "method": "get",
+      "path": "/v1/runs/{id}/checkpoints",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_checkpoints_get",
+      "title": "Get an active checkpoint by id",
+      "description": "Get an active checkpoint by id",
+      "operationId": "getCheckpoint",
+      "cli": "grad checkpoints get",
+      "method": "get",
+      "path": "/v1/checkpoints/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_cancel",
+      "title": "Cancel a training run (a running attempt is stopped and billed)",
+      "description": "Cancel a training run (a running attempt is stopped and billed)",
+      "operationId": "cancelRun",
+      "cli": "grad runs cancel",
+      "method": "post",
+      "path": "/v1/runs/{id}/cancel",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_runs_resume",
+      "title": "Resume a stopped, failed or cancelled run from its latest checkpoint",
+      "description": "A run that is already queued or running is returned as it is, so a retried resume is a no-op. A resume queues the run again, so it counts toward the workspace's queued cap (429 `queue_limit`) like a new run.",
+      "operationId": "resumeRun",
+      "cli": "grad runs resume",
+      "method": "post",
+      "path": "/v1/runs/{id}/resume",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "max_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "max_cost_usd",
+          "field": "max_cost_usd",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_artifacts_list",
+      "title": "List immutable artifacts (newest first)",
+      "description": "List immutable artifacts (newest first)",
+      "operationId": "listArtifacts",
+      "cli": "grad artifacts list",
+      "method": "get",
+      "path": "/v1/artifacts",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_artifacts_get",
+      "title": "Get an artifact by id or name@latest",
+      "description": "Get an artifact by id or name@latest",
+      "operationId": "getArtifact",
+      "cli": "grad artifacts get",
+      "method": "get",
+      "path": "/v1/artifacts/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_usage_summary",
+      "title": "Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups",
+      "description": "Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups",
+      "operationId": "getUsageSummary",
+      "cli": "grad usage",
+      "method": "get",
+      "path": "/v1/usage/summary",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "Start of the period (inclusive): YYYY-MM-DD (UTC) or an ISO 8601 timestamp."
+          },
+          "to": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "End of the period: a date YYYY-MM-DD covers that whole UTC day; a timestamp is exclusive."
+          },
+          "group_by": {
+            "type": "string",
+            "enum": [
+              "day",
+              "week",
+              "month",
+              "model",
+              "recipe",
+              "kind"
+            ]
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "from",
+          "field": "from",
+          "location": "query"
+        },
+        {
+          "name": "to",
+          "field": "to",
+          "location": "query"
+        },
+        {
+          "name": "group_by",
+          "field": "group_by",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_plan",
+      "title": "Estimate tasks, model/judge calls, and cost before running an eval",
+      "description": "Estimate tasks, model/judge calls, and cost before running an eval",
+      "operationId": "planEval",
+      "cli": "grad eval --plan",
+      "method": "post",
+      "path": "/v1/evals/plan",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "default": "eval-run"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "minItems": 1,
+            "maxItems": 16,
+            "description": "The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set."
+          },
+          "baseline": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`."
+          },
+          "baseline_eval": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Completed eval id to pair per-task scores against."
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Model label inside `id` whose scores form the baseline."
+              }
+            },
+            "required": [
+              "id",
+              "model"
+            ],
+            "additionalProperties": false
+          },
+          "gate": {
+            "type": "object",
+            "properties": {
+              "max_drop": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0
+              },
+              "rule": {
+                "type": "string",
+                "enum": [
+                  "significant",
+                  "delta"
+                ],
+                "description": "`significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set)."
+              }
+            },
+            "additionalProperties": false
+          },
+          "env": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Display name of the client environment (`module:attr`)."
+              },
+              "max_turns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256,
+                "description": "Maximum agent turns per rollout."
+              },
+              "fingerprint": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval."
+              }
+            },
+            "required": [
+              "name",
+              "max_turns"
+            ],
+            "additionalProperties": false
+          },
+          "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "The dataset whose records are the tasks."
+          },
+          "dataset_version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The version to evaluate. Default: the current one, pinned when the eval is created."
+          },
+          "rubric": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80,
+                  "pattern": "^[A-Za-z0-9_.:-]+$"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "regex",
+                    "validator",
+                    "code",
+                    "judge"
+                  ]
+                },
+                "weight": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "default": 1
+                },
+                "pattern": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "flags": {
+                  "type": "string",
+                  "maxLength": 4,
+                  "pattern": "^[imsu]*$"
+                },
+                "validator": {
+                  "type": "string",
+                  "enum": [
+                    "json",
+                    "non_empty",
+                    "exact_match",
+                    "final_number",
+                    "choice",
+                    "math_equivalence",
+                    "ifeval"
+                  ]
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "prompt": {
+                  "type": "string",
+                  "maxLength": 8000
+                },
+                "runtime": {
+                  "type": "string",
+                  "enum": [
+                    "local"
+                  ],
+                  "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                }
+              },
+              "required": [
+                "name",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator."
+          },
+          "samples": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "default": 1,
+            "description": "Answers per task and model; 3 or more for decisions you will act on."
+          },
+          "temperature": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2,
+            "default": 0.7,
+            "description": "Sampling temperature of the model calls."
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32768,
+            "default": 1024,
+            "description": "The most tokens each answer may have."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Evaluate only the first `limit` tasks."
+          },
+          "pass_threshold": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "default": null,
+            "description": "Defaults to 1.0 when every rubric item is binary (regex/validator) and 0.5 otherwise."
+          }
+        },
+        "required": [
+          "models",
+          "dataset"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "body"
+        },
+        {
+          "name": "models",
+          "field": "models",
+          "location": "body"
+        },
+        {
+          "name": "baseline",
+          "field": "baseline",
+          "location": "body"
+        },
+        {
+          "name": "baseline_eval",
+          "field": "baseline_eval",
+          "location": "body"
+        },
+        {
+          "name": "gate",
+          "field": "gate",
+          "location": "body"
+        },
+        {
+          "name": "env",
+          "field": "env",
+          "location": "body"
+        },
+        {
+          "name": "dataset",
+          "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_version",
+          "field": "dataset_version",
+          "location": "body"
+        },
+        {
+          "name": "rubric",
+          "field": "rubric",
+          "location": "body"
+        },
+        {
+          "name": "samples",
+          "field": "samples",
+          "location": "body"
+        },
+        {
+          "name": "temperature",
+          "field": "temperature",
+          "location": "body"
+        },
+        {
+          "name": "max_tokens",
+          "field": "max_tokens",
+          "location": "body"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "body"
+        },
+        {
+          "name": "pass_threshold",
+          "field": "pass_threshold",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_create",
+      "title": "Queue an evaluation across models on a pinned dataset version (executed by the server)",
+      "description": "Queue an evaluation across models on a pinned dataset version (executed by the server)",
+      "operationId": "createEval",
+      "cli": "grad eval",
+      "method": "post",
+      "path": "/v1/evals",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "default": "eval-run"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "minItems": 1,
+            "maxItems": 16,
+            "description": "The models to evaluate: catalog ids, artifacts (`name@version`), models your inference endpoint serves, or policy labels when `env` is set."
+          },
+          "baseline": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One of `models`; the summary reports every other model's difference from it. Mutually exclusive with `baseline_eval`."
+          },
+          "baseline_eval": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Completed eval id to pair per-task scores against."
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Model label inside `id` whose scores form the baseline."
+              }
+            },
+            "required": [
+              "id",
+              "model"
+            ],
+            "additionalProperties": false
+          },
+          "gate": {
+            "type": "object",
+            "properties": {
+              "max_drop": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0
+              },
+              "rule": {
+                "type": "string",
+                "enum": [
+                  "significant",
+                  "delta"
+                ],
+                "description": "`significant` fails when the paired 95% CI upper bound is below `-max_drop` (requires at least 30 paired tasks); `delta` fails when the point estimate is below `-max_drop` (works on any non-empty paired set)."
+              }
+            },
+            "additionalProperties": false
+          },
+          "env": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Display name of the client environment (`module:attr`)."
+              },
+              "max_turns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 256,
+                "description": "Maximum agent turns per rollout."
+              },
+              "fingerprint": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval."
+              }
+            },
+            "required": [
+              "name",
+              "max_turns"
+            ],
+            "additionalProperties": false
+          },
+          "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "The dataset whose records are the tasks."
+          },
+          "dataset_version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The version to evaluate. Default: the current one, pinned when the eval is created."
+          },
+          "rubric": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80,
+                  "pattern": "^[A-Za-z0-9_.:-]+$"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "regex",
+                    "validator",
+                    "code",
+                    "judge"
+                  ]
+                },
+                "weight": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "default": 1
+                },
+                "pattern": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "flags": {
+                  "type": "string",
+                  "maxLength": 4,
+                  "pattern": "^[imsu]*$"
+                },
+                "validator": {
+                  "type": "string",
+                  "enum": [
+                    "json",
+                    "non_empty",
+                    "exact_match",
+                    "final_number",
+                    "choice",
+                    "math_equivalence",
+                    "ifeval"
+                  ]
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "prompt": {
+                  "type": "string",
+                  "maxLength": 8000
+                },
+                "runtime": {
+                  "type": "string",
+                  "enum": [
+                    "local"
+                  ],
+                  "description": "Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores."
+                }
+              },
+              "required": [
+                "name",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 32,
+            "description": "Default: the dataset's own rubric (a benchmark's answer check), else a non_empty validator."
+          },
+          "samples": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "default": 1,
+            "description": "Answers per task and model; 3 or more for decisions you will act on."
+          },
+          "temperature": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2,
+            "default": 0.7,
+            "description": "Sampling temperature of the model calls."
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32768,
+            "default": 1024,
+            "description": "The most tokens each answer may have."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Evaluate only the first `limit` tasks."
+          },
+          "pass_threshold": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "default": null,
+            "description": "Defaults to 1.0 when every rubric item is binary (regex/validator) and 0.5 otherwise."
+          }
+        },
+        "required": [
+          "models",
+          "dataset"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        },
+        {
+          "name": "name",
+          "field": "name",
+          "location": "body"
+        },
+        {
+          "name": "models",
+          "field": "models",
+          "location": "body"
+        },
+        {
+          "name": "baseline",
+          "field": "baseline",
+          "location": "body"
+        },
+        {
+          "name": "baseline_eval",
+          "field": "baseline_eval",
+          "location": "body"
+        },
+        {
+          "name": "gate",
+          "field": "gate",
+          "location": "body"
+        },
+        {
+          "name": "env",
+          "field": "env",
+          "location": "body"
+        },
+        {
+          "name": "dataset",
+          "field": "dataset",
+          "location": "body"
+        },
+        {
+          "name": "dataset_version",
+          "field": "dataset_version",
+          "location": "body"
+        },
+        {
+          "name": "rubric",
+          "field": "rubric",
+          "location": "body"
+        },
+        {
+          "name": "samples",
+          "field": "samples",
+          "location": "body"
+        },
+        {
+          "name": "temperature",
+          "field": "temperature",
+          "location": "body"
+        },
+        {
+          "name": "max_tokens",
+          "field": "max_tokens",
+          "location": "body"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "body"
+        },
+        {
+          "name": "pass_threshold",
+          "field": "pass_threshold",
+          "location": "body"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_list",
+      "title": "List evaluation runs",
+      "description": "List evaluation runs",
+      "operationId": "listEvals",
+      "cli": "grad evals list",
+      "method": "get",
+      "path": "/v1/evals",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "status": {
+            "type": "string",
+            "description": "Only these statuses, comma-separated: queued, running, awaiting_outputs, awaiting_scores, completed, failed, cancelled."
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "status",
+          "field": "status",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_get",
+      "title": "Get an evaluation run by ID",
+      "description": "Get an evaluation run by ID",
+      "operationId": "getEval",
+      "cli": "grad evals get",
+      "method": "get",
+      "path": "/v1/evals/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_results",
+      "title": "Per-task, per-model results of a completed evaluation",
+      "description": "Per-task, per-model results of a completed evaluation",
+      "operationId": "listEvalResults",
+      "cli": "grad evals results",
+      "method": "get",
+      "path": "/v1/evals/{id}/results",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "model",
+          "field": "model",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_outputs",
+      "title": "Page through generated model outputs (filter by model or by a code scorer that still needs a score)",
+      "description": "Page through generated model outputs (filter by model or by a code scorer that still needs a score)",
+      "operationId": "listEvalOutputs",
+      "cli": "grad evals outputs",
+      "method": "get",
+      "path": "/v1/evals/{id}/outputs",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "missing_scorer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "fields": {
+            "type": "string",
+            "enum": [
+              "key"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "model",
+          "field": "model",
+          "location": "query"
+        },
+        {
+          "name": "missing_scorer",
+          "field": "missing_scorer",
+          "location": "query"
+        },
+        {
+          "name": "fields",
+          "field": "fields",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_failures",
+      "title": "List failing task records from an evaluation run for mining",
+      "description": "List failing task records from an evaluation run for mining",
+      "operationId": "listEvalFailures",
+      "cli": "grad evals failures",
+      "method": "get",
+      "path": "/v1/evals/{id}/failures",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "threshold": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "model",
+          "field": "model",
+          "location": "query"
+        },
+        {
+          "name": "threshold",
+          "field": "threshold",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_evals_cancel",
+      "title": "Cancel a queued, running, awaiting_outputs or awaiting_scores evaluation",
+      "description": "An eval that is already cancelled is returned as it is, so a retried cancel is a no-op.",
+      "operationId": "cancelEval",
+      "cli": "grad evals cancel",
+      "method": "post",
+      "path": "/v1/evals/{id}/cancel",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "idempotency_key": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e]{1,255}$",
+            "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "idempotency_key",
+          "field": "Idempotency-Key",
+          "location": "header"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_trainers_list",
+      "title": "List trainers (newest first)",
+      "description": "List trainers (newest first)",
+      "operationId": "listTrainers",
+      "method": "get",
+      "path": "/v1/trainers",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "Page size (default 50). Values above 200 are clamped to 200."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "q": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Only items whose name contains this text (any case), or whose id is exactly this."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "q",
+          "field": "q",
+          "location": "query"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_trainers_get",
+      "title": "Get a trainer",
+      "description": "Get a trainer",
+      "operationId": "getTrainer",
+      "method": "get",
+      "path": "/v1/trainers/{id}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        }
+      ],
+      "defaults": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "grad_trainers_operations",
+      "title": "List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first",
+      "description": "List a trainer's ops (newest first), or with after_seq the finished ones after it, in order, waiting for the first",
+      "operationId": "listTrainerOps",
+      "method": "get",
+      "path": "/v1/trainers/{id}/ops",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 10,
+            "description": "Page size, defaults to 10."
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "after_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Only finished ops after this seq, ascending; with `wait`, answers once the first is done (one long-poll resolves every future)."
+          },
+          "wait": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 30,
+            "default": 0,
+            "description": "Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": [
+        {
+          "name": "id",
+          "field": "id",
+          "location": "path"
+        },
+        {
+          "name": "limit",
+          "field": "limit",
+          "location": "query"
+        },
+        {
+          "name": "cursor",
+          "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "after_seq",
+          "field": "after_seq",
+          "location": "query"
+        },
+        {
+          "name": "wait",
+          "field": "wait",
+          "location": "query"
+        }
+      ],
+      "defaults": {
+        "limit": 10
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ]
+}
