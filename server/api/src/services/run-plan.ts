@@ -216,7 +216,7 @@ export const createRunPlanner = (
 
   /**
    * A GPU-sized base model when every online training worker is CPU-only (`grad local up`
-   * without --gpu): the run would download the full model and crawl, or run out of memory.
+   * with the grad-trainer-gpu pane off): the run would download the full model and crawl, or run out of memory.
    */
   const cpuOnlyWarning = async (
     plan: PlanRunResponse,

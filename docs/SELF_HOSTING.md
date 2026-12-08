@@ -1,6 +1,6 @@
 # Self-Hosting Guide
 
-Self-hosted `grad` requires **PostgreSQL 17** and **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2), plus an optional **Valkey / Redis** instance (`REDIS_URL`) for cross-replica trainer token streaming.
+Self-hosted `grad` requires **PostgreSQL 17** and **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2), plus **Valkey / Redis** (`REDIS_URL`) for multi-replica API deployments (ephemeral worker presence, read-through caches, cross-replica pub/sub, maintenance leader locks, and trainer SSE token streaming; single-replica deployments fall back to in-process memory when unset).
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
@@ -13,7 +13,7 @@ grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per
 grad local up -d   # the same core services in the background (CI, scripts, agents)
 ```
 
-In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane. The core services start; the optional ones are stopped panes you start when you need them:
+In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
 
 | Pane                 | Starts                                                                 |
 | -------------------- | ---------------------------------------------------------------------- |
@@ -36,7 +36,7 @@ Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]
 - **Test models:** every local stack registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` (random tiny weights; artifacts are marked test-only), so training, evals, and artifact downloads run end to end in seconds without a GPU. Evals call the `grad-dev-inference` pane; export `GRAD_INFERENCE_BASE_URL` before `grad local up` to use your own endpoint instead.
 - **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
 - **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
-- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
+- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_DEV_INFERENCE_MEMORY`, `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
 
 ### Images
 
@@ -62,7 +62,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 ## Security controls
 
 - **Loopback local defaults:** `grad local up` binds all exposed ports strictly to `127.0.0.1`, keeps Postgres internal, enables `AUTH_MODE=api_key`, and generates random credentials.
-- **Credential file hygiene:** `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
+- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint scoped keys with `grad keys create`). OAuth `grad login` sessions are for Gradiated Cloud and used by the CLI only (the SDKs accept API keys only). `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
 - **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates integration credentials and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
 - **No remote media fetches (SSRF protection):** multimodal inputs accept only inline base64 data URIs or workspace-scoped `POST /v1/media` uploads; `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
@@ -105,7 +105,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
 | `SSE_POLL_MS` | `2000` | Safety poll interval backing Postgres `LISTEN/NOTIFY` run event streams. |
-| `REDIS_URL` | none (in-memory bus) | Valkey/Redis 6.2+ URL (`redis://` or `rediss://`) for multi-replica trainer SSE token streaming. |
+| `REDIS_URL` | none (in-memory) | Valkey/Redis 6.2+ URL (`redis://` or `rediss://`) for multi-replica API deployments (worker presence, caches, pub/sub, leader locks, and trainer SSE token streaming). |
 | `REDIS_CA_FILE` | none | Optional PEM CA bundle for `rediss://` connections. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |
@@ -215,7 +215,7 @@ kubectl -n grad create secret generic grad \
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
 | `inference-api-key`, `judge-api-key` | Eval workers | API keys for `evals.inferenceBaseUrl` / `evals.judgeBaseUrl` |
-| `redis-url` | API | Optional Valkey/Redis URL for multi-replica trainer streaming |
+| `redis-url` | API | Valkey/Redis URL (required for multi-replica API deployments; ephemeral state, caches, pub/sub, leader locks, and trainer SSE) |
 | `metrics-token` | API, Prometheus, KEDA | Bearer token when `metrics.requireToken=true` |
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |
 | `orchestrator-keys-json` | API | Lease worker auth only (`workers.auth` includes `lease`) |
@@ -231,10 +231,13 @@ helm upgrade --install grad server/helm/grad --namespace grad \
   --set evals.inferenceBaseUrl=https://vllm.internal.example.com/v1
 ```
 
+(Release charts are also published to `oci://ghcr.io/gradiated/charts/grad`.) Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
+
 ### Key production Helm options
 
 - **Postgres sizing:** each API replica opens up to 11 connections (10 pooled + 1 LISTEN); size `max_connections` for `11 × maxReplicas` plus upgrade headroom. Enable API HPA with `api.autoscaling.enabled=true`.
-- **Model cache & air-gapped mirrors:** mount a node-local `models.cache` (`hostPath`, writable by UID `10001`) so GPU pods don't re-download multi-GB base weights on every restart or KEDA scale-up. Set `models.mirror` (`s3://...` or path) for air-gapped environments.
+- **GPU pool & concurrency:** each `workers.train` pod claims 1 GPU (`nvidia.com/gpu: 1`) and trains one run at a time; raise `workers.train.replicaCount` (or enable KEDA) to match your GPUs, and raise `api.queue.maxRunningPerWorkspace.train` (default `8`) if you run more than 8 GPUs.
+- **Model cache & air-gapped mirrors:** mount a node-local `models.cache` (`hostPath`, writable by UID `10001`) so GPU pods don't re-download multi-GB base weights on every restart or KEDA scale-up. For air-gapped environments, set `models.mirror` (`s3://...` or path) and `GRAD_OFFLINE: "1"` in each worker pool's `env`.
 - **Spot GPUs & priority:** `workers.train` defaults to a low-priority non-preempting `PriorityClass` (`-10`) and updates one GPU pod at a time (`maxSurge: 0`). On spot nodes with a 2-minute termination notice, set `workers.train.env.GRAD_RECLAIM_GRACE_SECONDS: "25"` (or `GRAD_TERMINATION_NOTICE=aws` on plain EC2).
 - **NetworkPolicies & Ingress:** set `networkPolicy.enabled=true` to lock down API ingress and block worker egress to private/metadata IPs (allow private S3, inference, Redis, or private MLflow/Langfuse hosts via `networkPolicy.*Egress` and `GRAD_SOURCES_EGRESS_ALLOW`). Enable `ingress.enabled=true` to expose API + Web UI (SSE responses automatically send `X-Accel-Buffering: no` and 15 s pings).
 - **KEDA scale-to-zero:** set `keda.enabled=true` and `keda.workers.train.minReplicaCount=0` (see [KEDA](#keda)).
@@ -317,7 +320,7 @@ A trace source paused after 10 consecutive sync failures. Run `grad sources list
 
 ## Backup and restore
 
-Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`.
+Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`. Valkey / Redis holds only ephemeral state and does not need backing up.
 
 **Always snapshot Postgres first, then sync the bucket.** Because `grad` writes content-addressed objects before committing DB rows and deletes rows before objects, a bucket backup taken after a DB snapshot is guaranteed to contain every referenced object (enable 7-day S3 versioning to cover concurrent checkpoint expirations).
 

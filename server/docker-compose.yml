@@ -360,7 +360,7 @@ configs:
           static_configs:
             - targets: ["grad-server:8787"]
               labels: {pod: grad-server}
-        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker only with --gpu.
+        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker when its pane runs.
         - job_name: grad-trainer
           static_configs:
             - targets: ["grad-trainer:9465"]
