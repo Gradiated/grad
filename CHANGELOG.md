@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Use one Gradiated MCP OAuth connection for product and training tools.
+
 - Browse and search the Grad documentation offline with `grad docs`.
 - Call shared CLI and MCP training tools with JSON, table, or CSV output in the CLI.
 - Filter run examples by fold or example ID in the API.

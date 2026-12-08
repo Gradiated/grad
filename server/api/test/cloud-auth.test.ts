@@ -267,6 +267,48 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
     expect(looksLikeJwt(member.slice("grada_".length))).toBe(true);
   });
 
+  it("limits a delegated MCP token to member training, including for admins", async () => {
+    const a = auth();
+    const delegation = {
+      client_id: "service:mcp",
+      azp: "service:mcp",
+      act: { sub: "service:mcp" },
+      scope: "training:mcp",
+    };
+    for (const role of ["member", "admin"] as const) {
+      expect(
+        await a.authenticate(await cloud.consoleToken(WS, role, delegation)),
+      ).toMatchObject({
+        workspaceId: WS,
+        authKind: "session",
+        actor: expect.stringMatching(/^user:/),
+        scopes: [
+          "datasets:read",
+          "datasets:write",
+          "runs:read",
+          "runs:write",
+          "artifacts:read",
+        ],
+      });
+    }
+
+    for (const override of [
+      { act: undefined },
+      { act: { sub: "service:grad" } },
+      { client_id: "mcp-client", azp: "mcp-client" },
+      { scope: "training" },
+      { scope: "training:mcp training" },
+      { aud: "https://mcp.test/mcp" },
+      { org: randomUUID() },
+    ]) {
+      const wrong = await cloud.consoleToken(WS, "admin", {
+        ...delegation,
+        ...override,
+      });
+      expect(await a.authenticate(wrong)).toBeNull();
+    }
+  });
+
   it("refuses a gradr_ refresh token as a bearer before any lookup", async () => {
     const a = auth();
     await expectApiError(
@@ -379,6 +421,18 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
           })
         ).status,
       ).toBe(200);
+      const mcpToken = await cloud.consoleToken(WS, "admin", {
+        client_id: "service:mcp",
+        azp: "service:mcp",
+        act: { sub: "service:mcp" },
+        scope: "training:mcp",
+      });
+      expect((await t.json("/v1/runs", { token: mcpToken })).status).toBe(200);
+      expect(
+        (await t.json("/v1/integrations", { token: mcpToken })).status,
+      ).toBe(403);
+      expect((await t.json("/v1/keys", { token: mcpToken })).status).toBe(403);
+
       const integrations = await t.json("/v1/integrations", {
         token: "grad_member_http",
       });
