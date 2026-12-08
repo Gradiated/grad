@@ -1,7 +1,7 @@
 # Evaluate and inspect results
 
-Use `grad commands evals plan --json` to discover the inputs for a cost estimate
-and `grad commands evals create --json` for starting an evaluation.
+Use `grad evals plan --help` to discover the inputs for a cost estimate
+and `grad evals create --help` for starting an evaluation.
 
 ```sh
 grad evals list --limit 10 --json

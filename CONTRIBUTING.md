@@ -96,6 +96,19 @@ Two rules hold everywhere:
   go through the narrow auth, billing and traces adapters, never as a hard dependency.
 - Never commit credentials, API keys or customer data, including in test fixtures.
 
+## Bundled CLI documentation
+
+Run `node scripts/bundle-cli-docs.mjs` after changing an article under `docs/`.
+To refresh the public website articles, build and prerender the website in the
+`Gradiated/gradiated` checkout, then pass its Markdown output directory:
+
+```sh
+node scripts/bundle-cli-docs.mjs --website /path/to/gradiated/product/website/dist/docs
+```
+
+Commit the generated JSON under `cli/docs/` with the source update. Cargo packs
+it into the CLI, including builds from a published crate.
+
 ## Pull requests
 
 - Keep each pull request to one change, and add or update tests with it.

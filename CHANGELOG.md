@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Discover commands and read guides offline with `grad commands` and `grad docs`.
+- Browse and search the Grad documentation offline with `grad docs`.
 - Call shared CLI and MCP training tools with JSON, table, or CSV output in the CLI.
 - Filter run examples by fold or example ID in the API.
 

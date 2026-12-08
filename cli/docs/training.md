@@ -23,4 +23,4 @@ printf '%s\n' '{"id":"RUN_ID","max_points":200}' |
   grad tools call grad_runs_metrics --input - --format csv
 ```
 
-Use `grad runs view RUN_ID --no-open` to print the console URL. To publish a version without promoting it, run `grad deploy RUN_ID --no-promote`. Use `grad commands deploy --json` for the version, smoke state, wait and promotion options.
+Use `grad runs view RUN_ID --no-open` to print the console URL. To publish a version without promoting it, run `grad deploy RUN_ID --no-promote`. Use `grad deploy --help` for the version, smoke state, wait and promotion options.

@@ -3,136 +3,14 @@ use std::{
     path::Path,
 };
 
-use clap::CommandFactory;
 use grad_sdk::agent_tools::{catalog, Tool};
 use serde_json::{json, Map, Value};
 
 use crate::{
-    cli::{Cli, ToolFormat, ToolsCmd},
+    cli::{ToolFormat, ToolsCmd},
     commands::Ctx,
     output::{self, CliError, CliResult, Out},
 };
-
-fn command_summary(command: &clap::Command) -> Value {
-    json!({
-        "name": command.get_name(),
-        "aliases": command.get_visible_aliases().collect::<Vec<_>>(),
-        "summary": command.get_about().map(ToString::to_string),
-    })
-}
-
-pub fn commands(out: &Out, path: &[String]) -> CliResult {
-    let mut root = Cli::command();
-    root.build();
-    let mut command = &root;
-    for name in path {
-        command = command
-            .find_subcommand(name)
-            .or_else(|| {
-                command
-                    .get_subcommands()
-                    .find(|sub| sub.get_all_aliases().any(|a| a == name))
-            })
-            .filter(|sub| !sub.is_hide_set())
-            .ok_or_else(|| {
-                CliError::usage(format!("unknown command {name}"))
-                    .hint("Run grad commands --json to list commands.")
-            })?;
-    }
-    let mut command = command.clone().mut_args(|arg| arg.hide_env_values(true));
-    if !out.json {
-        output::stdout(format_args!("{}", command.render_long_help()));
-        return Ok(());
-    }
-
-    let arguments: Vec<_> = command.get_arguments().filter(|arg| !arg.is_hide_set()).map(|arg| {
-        json!({
-            "name": arg.get_id().as_str(),
-            "long": arg.get_long(),
-            "short": arg.get_short(),
-            "position": arg.get_index(),
-            "help": arg.get_long_help().or_else(|| arg.get_help()).map(ToString::to_string),
-            "required": arg.is_required_set(),
-            "takes_value": arg.get_action().takes_values(),
-            "num_values": arg.get_num_args().map(|n| json!({
-                    "min": n.min_values(),
-                    "max": (n.max_values() != usize::MAX).then(|| n.max_values()),
-                })),
-                "environment": arg.get_env().map(|name| name.to_string_lossy()),
-            "value_names": arg.get_value_names().map(|names| names.iter().map(|n| n.as_str()).collect::<Vec<_>>()),
-            "value_delimiter": arg.get_value_delimiter(),
-            "default_values": arg.get_default_values().iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>(),
-            "choices": arg.get_possible_values().iter().filter(|v| !v.is_hide_set()).map(|v| v.get_name()).collect::<Vec<_>>(),
-            "global": arg.is_global_set(),
-        })
-    }).collect();
-    let subcommands: Vec<_> = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
-        .map(command_summary)
-        .collect();
-    out.done(&json!({
-        "version": 1,
-        "path": path,
-        "command": command_summary(&command),
-        "arguments": arguments,
-        "subcommands": subcommands,
-        "help": command.render_long_help().to_string(),
-    }))
-}
-
-const GUIDES: &[(&str, &str, &str)] = &[
-    (
-        "agents",
-        "Machine-readable commands, data and exit codes",
-        include_str!("../docs/agents.md"),
-    ),
-    (
-        "training",
-        "Plan, start, monitor and diagnose training",
-        include_str!("../docs/training.md"),
-    ),
-    (
-        "datasets",
-        "Inspect, import and export training data",
-        include_str!("../docs/datasets.md"),
-    ),
-    (
-        "evaluation",
-        "Inspect model evaluations and failures",
-        include_str!("../docs/evaluation.md"),
-    ),
-    (
-        "auth",
-        "Authenticate in a terminal or headless environment",
-        include_str!("../docs/auth.md"),
-    ),
-];
-
-pub fn docs(out: &Out, topic: Option<&str>) -> CliResult {
-    if let Some(topic) = topic {
-        let (_, title, contents) = GUIDES
-            .iter()
-            .find(|(name, _, _)| *name == topic)
-            .ok_or_else(|| {
-                CliError::usage(format!("unknown guide {topic}"))
-                    .hint("Run grad docs to list guides.")
-            })?;
-        out.line(contents.trim_end());
-        return out.done(&json!({"topic": topic, "title": title, "markdown": contents}));
-    }
-    out.table(
-        &["guide", "subject"],
-        GUIDES
-            .iter()
-            .map(|(name, title, _)| vec![format!("grad docs {name}"), (*title).into()])
-            .collect(),
-    );
-    out.done(&json!(GUIDES
-        .iter()
-        .map(|(topic, title, _)| json!({"topic": topic, "title": title}))
-        .collect::<Vec<_>>()))
-}
 
 fn tool(name: &str) -> CliResult<&'static Tool> {
     Tool::find(name).ok_or_else(|| {

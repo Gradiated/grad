@@ -4,6 +4,7 @@
 mod agent;
 mod cli;
 mod commands;
+mod docs;
 mod local;
 mod oauth;
 mod output;
@@ -20,8 +21,7 @@ use output::{print_error, CliError, CliResult, Out};
 async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     use commands::*;
     match cli.command {
-        Command::Commands { path } => agent::commands(&ctx.out, &path),
-        Command::Docs { topic } => agent::docs(&ctx.out, topic.as_deref()),
+        Command::Docs { topic, action } => docs::run(&ctx.out, topic, action),
         Command::Tools { action } => agent::tools(ctx, action).await,
         Command::Login(a) => auth::login(ctx, a).await,
         Command::Logout => auth::logout(ctx).await,

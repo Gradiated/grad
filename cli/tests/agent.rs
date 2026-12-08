@@ -24,33 +24,7 @@ fn stdout_json(output: &std::process::Output) -> Value {
 }
 
 #[test]
-fn offline_help_and_guides_expose_agent_controls_without_environment_values() {
-    let output = grad()
-        .args(["commands", "runs", "examples", "--json"])
-        .env("GRAD_NO_TUI", "private-env-value")
-        .output()
-        .unwrap();
-    let command = stdout_json(&output);
-    assert_eq!(command["data"]["command"]["name"], "examples");
-    assert!(
-        command["data"]["arguments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value["long"] == "fold"
-                && value["choices"] == json!(["selection", "report"]))
-    );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-env-value"));
-
-    let output = grad()
-        .args(["docs", "training", "--json"])
-        .output()
-        .unwrap();
-    assert!(stdout_json(&output)["data"]["markdown"]
-        .as_str()
-        .unwrap()
-        .contains("grad runs watch RUN_ID --progress-jsonl"));
-
+fn tools_list_exposes_a_compact_catalog() {
     let output = grad().args(["tools", "list", "--json"]).output().unwrap();
     let catalog = stdout_json(&output);
     assert_eq!(catalog["data"]["version"], 1);

@@ -28,6 +28,11 @@ Configuration (highest precedence first):
 Pass --json to any command for one machine-readable envelope on stdout
 ({\"ok\": true, \"data\": ...}); errors are {\"ok\": false, \"error\": {...}} on stderr.
 
+Documentation:
+  grad <command> --help                  Command usage and options
+  grad docs list                         List offline articles
+  grad docs search resume checkpoint     Search the training documentation
+
 Quickstart:
   grad local up && export GRADIATED_PROFILE=local
   grad import ./support_traces.jsonl --dataset support-prod
@@ -112,16 +117,20 @@ impl std::fmt::Debug for Global {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Discover subcommands and their arguments. Works offline.
-    Commands {
-        /// Command path, for example: runs examples
-        path: Vec<String>,
-    },
-
-    /// Read the guides bundled with this release. Works offline.
+    /// Browse and search the articles bundled with this release
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "\
+Examples:
+  grad docs list --json
+  grad docs search resume checkpoint --json
+  grad docs show reference/self-hosting"
+    )]
     Docs {
-        /// Guide to open. Omit to list guides.
+        /// Article topic. Omit to list articles.
         topic: Option<String>,
+        #[command(subcommand)]
+        action: Option<DocsCmd>,
     },
 
     /// Discover and call the training tools shared with hosted MCP
@@ -2634,6 +2643,31 @@ mod tests {
         assert!(!dbg.contains("grad_top_secret_value"), "{}", dbg);
         assert!(dbg.contains("REDACTED"), "{}", dbg);
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DocsCmd {
+    /// List article topics and titles
+    List,
+
+    /// Read a full article or one section
+    Show {
+        /// Topic from the article list or search results
+        topic: String,
+        /// Heading text or heading line number from a search result
+        #[arg(long)]
+        section: Option<String>,
+    },
+
+    /// Search article titles, headings and text
+    Search {
+        /// Words to find, in any order
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Maximum results to return
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]

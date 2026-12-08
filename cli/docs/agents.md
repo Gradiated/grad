@@ -1,7 +1,7 @@
 # Automate Grad
 
-- Use `grad commands --json` to discover commands and `grad commands runs examples --json` to inspect arguments, defaults and choices.
-- Use `grad docs --json` to list bundled guides. `grad docs training --json` returns the Markdown in `data.markdown`.
+- Use `grad --help` to discover commands and `grad runs examples --help` to inspect arguments, defaults and choices.
+- Use `grad docs list --json` to discover offline articles and `grad docs search resume checkpoint --json` to find sections. Pass a result’s `topic` and `line` to `grad docs show TOPIC --section LINE --json` to read its Markdown in `data.markdown`.
 - Use `--json` for one response envelope. Read successful `data` on stdout and failed `error` on stderr. Inspect the exit code and the error's `code` and `request_id` when present.
 - Use `--progress-jsonl` on `grad runs watch` or `grad train --wait` to consume progress incrementally. A watch timeout or interrupt leaves the run on the server.
 - Use `grad tools list --json` to discover the shared MCP operations. `grad tools describe TOOL --json` includes the input schema, read/write hints and a native CLI equivalent where available.
