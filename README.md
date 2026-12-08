@@ -325,10 +325,10 @@ Public container images live on Docker Hub (`gradiated/grad-server` and `gradiat
 Start with `grad --help` for commands and `grad docs list` for offline articles.
 Use `grad docs search resume checkpoint --json` to find sections in the training
 and reference docs. `grad docs show agents` has the automation guide.
-`grad tools list --json` lists the training
-operations shared with customer MCP. Their input schemas come from the same API
-contract. Use `grad tools call` for exact tool parity and choose JSON, table, or CSV
-output. [CLI agent guide](cli/docs/agents.md)
+Prefer native commands such as `grad runs examples` for terminal workflows,
+including scripts. Use `grad tools` when you need to reuse hosted MCP tool
+names and JSON arguments. It calls the configured Grad API directly and offers
+JSON, table, or CSV output. [CLI agent guide](cli/docs/agents.md)
 
 | Client | Install | Docs |
 | --- | --- | --- |

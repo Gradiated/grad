@@ -133,7 +133,14 @@ Examples:
         action: Option<DocsCmd>,
     },
 
-    /// Discover and call the training tools shared with hosted MCP
+    /// Reuse hosted MCP tool names and JSON arguments from the CLI
+    #[command(after_help = "\
+Prefer native CLI commands for terminal workflows, including scripts.
+For example: grad runs examples RUN_ID --fold report --limit 10
+
+Use grad tools when you already have MCP tool names or JSON arguments.
+Calls go directly to the configured Grad API using the CLI's credentials.
+Run grad tools describe TOOL to find the native command when available.")]
     Tools {
         #[command(subcommand)]
         action: ToolsCmd,
