@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
 } from "./common.js";
 import { CompletionEvalReportSchema } from "./eval-report.js";
+import { SourceSyncStatsSchema } from "./source-sync.js";
 import {
   EvalModeSchema,
   EvalRubricItemSchema,
@@ -130,6 +131,7 @@ export const DatasetJobSpecSchema = z
       description: "Fold: ingest segments after the delta, in ingestion order.",
     }),
     max_file_rows: z.number().int().min(1).optional(),
+    include_raw: z.boolean().optional(),
     /** Filter and export: the source version's read plan. */
     plan: z.lazy(() => DatasetReadPlanSchema).optional(),
     filter: z.record(z.string(), z.unknown()).optional(),
@@ -760,6 +762,8 @@ export const CompleteJobRequestSchema = z
           description:
             "Source syncs: the new traces taken, which the source's max_records_per_day counts.",
         }),
+        sync: SourceSyncStatsSchema.optional(),
+        dataset_version: z.number().int().min(0).optional(),
       })
       .optional(),
   })
@@ -793,3 +797,21 @@ export const SourcePageResponseSchema = z
     has_more: z.boolean(),
   })
   .openapi("SourcePageResponse");
+
+export const SourceRecordsRequestSchema = z
+  .object({
+    ...AttemptRefShape,
+    version: z.number().int().min(0),
+    replay_version: z.number().int().min(0).optional(),
+    ids: z.array(z.string().min(1).max(2048)).max(256),
+    metadata_only: z.boolean().default(false),
+    cursor: z.string().max(512).nullable().default(null),
+  })
+  .openapi("SourceRecordsRequest");
+
+export const SourceRecordsResponseSchema = z
+  .object({
+    records: z.array(z.record(z.string(), z.unknown())),
+    cursor: z.string().nullable(),
+  })
+  .openapi("SourceRecordsResponse");

@@ -176,6 +176,11 @@
         "metadata": {
           "type": "object",
           "additionalProperties": {}
+        },
+        "raw": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested."
         }
       },
       "additionalProperties": false

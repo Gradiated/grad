@@ -1,6 +1,5 @@
 """PostHog: ``$ai_generation`` events and ``survey sent`` feedback events through the HogQL query
-API, ``POST /api/projects/{project}/query/``, paged by ``timestamp`` (PostHog rejects OFFSET for
-personal API keys and asks for keyset paging on ``timestamp``).
+API, ``POST /api/projects/{project}/query/``, paged by time and event UUID.
 
 A trace's record is its latest generation (each generation carries the conversation so far),
 keyed by ``$ai_trace_id``. PostHog's LLM feedback survey starts with a thumbs question
@@ -20,12 +19,15 @@ Docs: https://posthog.com/docs/api/queries, https://posthog.com/docs/ai-observab
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from typing import Any
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
 from ..records import coerce_messages, maybe_json, record_metadata, score_value
-from .base import Page, Provider, Raw, ScoreUpdate, iso_or_none, parse_time
+from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none, parse_time
+from .raw import ProviderObject
 
 COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
 THUMBS = {1: 1.0, 2: 0.0}
@@ -61,26 +63,34 @@ class PostHogProvider(Provider):
         return {"Authorization": f"Bearer {secret}"}
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
-        return self._events(" AND ".join(["event = '$ai_generation'", *self._where()]), cursor or self.window_start(since))
+        where = " AND ".join(["event = '$ai_generation'", *self._where()])
+        return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor)
 
     def _where(self) -> list[str]:
         f = self.filters
         where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in COLUMNS_BY_FILTER.items() if f.get(key)]
         where += [f"properties.{k} = {_quote(v)}" for k, v in f.metadata.items() if IDENTIFIER.match(k)]
-        if f.end:
-            where.append(f"timestamp < '{_literal(self.window_end())}'")
         return where
 
     def fetch_scores(self, since: str | None, cursor: str | None) -> Page:
-        return self._events("event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", cursor or since)
+        return self._events(
+            "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor,
+        )
 
-    def _events(self, where: str, after: str | None) -> Page:
+    def _events(self, where: str, field: str, since: str | None, until: str | None, cursor: str | None) -> Page:
         project = self.require_project()
         if not project.isdigit():
             raise SourceUnavailableError(f"The PostHog project must be the numeric project id, got '{project}'.")
+        if cursor:
+            at, event_id = json.loads(cursor)
+            time = _literal(at)
+            lower = f"({field} > '{time}' OR ({field} = '{time}' AND toString(uuid) > {_quote(event_id)}))"
+        else:
+            lower = f"{field} >= '{_literal(since)}'"
+        upper = f" AND {field} < '{_literal(until)}'" if until else ""
         sql = (
-            f"SELECT {COLUMNS} FROM events WHERE {where} AND timestamp >= '{_literal(after)}' "
-            f"ORDER BY timestamp ASC LIMIT {self.page_size}"
+            f"SELECT {COLUMNS} FROM events WHERE {where} AND {lower}{upper} "
+            f"ORDER BY {field} ASC, toString(uuid) ASC LIMIT {self.page_size}"
         )
         body = self.http.post(f"/api/projects/{project}/query/", {"query": {"kind": "HogQLQuery", "query": sql}})
         results = body.get("results") if isinstance(body, dict) else None
@@ -88,10 +98,12 @@ class PostHogProvider(Provider):
             raise SourceAPIChangedError("posthog query response has no 'results' list")
         columns = body.get("columns") or [c.strip() for c in COLUMNS.split(",")]
         rows = [dict(zip(columns, row)) for row in results if isinstance(row, list)]
-        # Keyset paging: the next page starts at this page's last timestamp (>=, so rows sharing
-        # it are read again and deduped; a full page of one timestamp trips the loop guard).
-        last = iso_or_none(rows[-1].get("timestamp")) if rows else None
-        return Page(rows, last if len(rows) >= self.page_size else None)
+        if len(rows) < self.page_size:
+            return Page(rows)
+        last = rows[-1]
+        if not (iso_or_none(last.get(field)) and identifier(last.get("uuid"))):
+            raise SourceAPIChangedError("posthog query page has no timestamp or uuid for its next cursor")
+        return Page(rows, json.dumps([last[field], str(last["uuid"])]))
 
     @classmethod
     def detect(cls, row: Raw) -> bool:
@@ -102,6 +114,22 @@ class PostHogProvider(Provider):
     def _props(raw: Raw) -> dict[str, Any]:
         props = maybe_json(raw.get("properties"))
         return props if isinstance(props, dict) else raw
+
+    def trace_id(self, raw: Raw) -> str | None:
+        return identifier(self._props(raw).get("$ai_trace_id")) or super().trace_id(raw)
+
+    def object_project(self, raw: Raw) -> str:
+        return self.spec.project or super().object_project(raw)
+
+    def score_trace_id(self, raw: Raw) -> str | None:
+        return identifier(self._props(raw).get("$ai_trace_id"))
+
+    def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
+        latest = max(
+            (obj for obj in objects if obj.kind == "trace"),
+            key=lambda obj: (self.object_time(obj) or "", obj.order), default=None,
+        )
+        return self.to_record(latest.payload) if latest is not None else None
 
     def to_record(self, raw: Raw) -> Raw | None:
         props = self._props(raw)
@@ -125,6 +153,12 @@ class PostHogProvider(Provider):
             user_id=raw.get("distinct_id"),
             name=props.get("$ai_span_name"),
         )
+        fields = {"input_tokens": "$ai_input_tokens", "output_tokens": "$ai_output_tokens", "cost_usd": "$ai_total_cost_usd"}
+        metrics = {key: value for key, prop in fields.items() if (value := _number(props.get(prop))) is not None and value >= 0}
+        if "input_tokens" in metrics and "output_tokens" in metrics:
+            metrics["total_tokens"] = metrics["input_tokens"] + metrics["output_tokens"]
+        if metrics:
+            record["metrics"] = metrics
         return record
 
     def to_score_update(self, raw: Raw) -> ScoreUpdate | None:
@@ -156,7 +190,7 @@ def _number(value: Any) -> float | None:
             number = float(value)
         except ValueError:
             return None
-    return number
+    return number if number is not None and math.isfinite(number) else None
 
 
 def _thumbs_question(props: dict[str, Any], responses: dict[str, float]) -> str | None:

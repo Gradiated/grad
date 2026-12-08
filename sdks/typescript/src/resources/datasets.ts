@@ -3,6 +3,7 @@ import type {
   Dataset as DatasetData,
   FilterDatasetRequest,
   DatasetRecord,
+  DatasetVersionSummary,
   HfColumnMapping,
   ImportJob as ImportJobData,
   ImportStatus,
@@ -110,7 +111,15 @@ export interface DownloadDatasetOptions extends WaitOptions {
   format?: "jsonl" | "parquet";
   /** Default: the latest readable version. */
   version?: number;
+  /** Include original provider payloads, when available. */
+  includeRaw?: boolean;
 }
+
+export type DatasetRecordOptions = RequestOptions & {
+  /** The latest ready version is used when omitted. */
+  version?: number;
+  includeRaw?: boolean;
+};
 
 export type RecordPredicate = (record: DatasetRecord) => boolean | Promise<boolean>;
 
@@ -142,7 +151,7 @@ export class ImportJob {
       this.#core.poll,
     );
     Object.assign(this, done);
-    if (done.status === "failed") throw new ImportFailedError(done);
+    if (done.status === "failed") throw new ImportFailedError({ ...done, syncRequest: this.syncRequest });
     // Its version is readable once the dataset's fold job has run.
     if (done.datasetVersion !== null && done.datasetVersion !== undefined) {
       const version = done.datasetVersion;
@@ -213,6 +222,16 @@ export class Dataset {
       );
       return { data: page.data, nextCursor: page.nextCursor };
     }, request.signal);
+  }
+
+  /** Dataset versions, newest first. */
+  versions(options: { limit?: number } & RequestOptions = {}): Paginator<DatasetVersionSummary> {
+    return new DatasetsResource(this.#core).versions(this, options);
+  }
+
+  /** Exact record lookup. Returns null when the record ID is absent. */
+  record(id: string, options: DatasetRecordOptions = {}): Promise<DatasetRecord | null> {
+    return new DatasetsResource(this.#core).record(this, id, options);
   }
 
   /** Syncs traces from an integration: `dataset.addSource({ integration: "langfuse", schedule: "*\/15 * * * *" })`. */
@@ -537,6 +556,22 @@ export class DatasetsResource {
     return new Dataset(this.core, await this.core.api.getDataset(name, options));
   }
 
+  /** Dataset versions, newest first. */
+  versions(name: DatasetRef, options: { limit?: number } & RequestOptions = {}): Paginator<DatasetVersionSummary> {
+    const { limit, ...request } = options;
+    return new Paginator(async (cursor) => {
+      const page = await this.core.api.listDatasetVersions(datasetName(name), { limit, cursor }, request);
+      return { data: page.data, nextCursor: page.nextCursor };
+    }, request.signal);
+  }
+
+  /** Find one record in a pinned version, optionally including original provider payloads. */
+  async record(name: DatasetRef, id: string, options: DatasetRecordOptions = {}): Promise<DatasetRecord | null> {
+    const { version, includeRaw, ...request } = options;
+    const page = await this.core.api.listDatasetRecords(datasetName(name), { id, version, includeRaw, limit: 1 }, request);
+    return page.data.find((entry) => entry.id === id) ?? null;
+  }
+
   /** Deletes a dataset and its versions (409 ConflictError while referenced). */
   async delete(name: DatasetRef, options?: RequestOptions): Promise<void> {
     await this.core.api.deleteDataset(datasetName(name), options);
@@ -550,10 +585,14 @@ export class DatasetsResource {
    */
   async download(name: DatasetRef, path: string, options: DownloadDatasetOptions = {}): Promise<string> {
     if (!isNodeRuntime()) throw new GradUsageError("datasets.download writes files and needs Node.js.", "node_only");
-    const { format = "jsonl", version, ...wait } = options;
+    const { format = "jsonl", version, includeRaw, ...wait } = options;
     if (format !== "jsonl" && format !== "parquet") throw new GradUsageError(`format must be jsonl or parquet, got ${String(format)}.`, "invalid_argument");
     const ds = datasetName(name);
-    const created = await this.core.api.createDatasetExport(ds, { format, ...(version !== undefined ? { version } : {}) });
+    const created = await this.core.api.createDatasetExport(ds, {
+      format,
+      ...(version !== undefined ? { version } : {}),
+      ...(includeRaw ? { includeRaw } : {}),
+    });
     const finished = (e: { status: string }) => e.status !== "queued" && e.status !== "running";
     const done = finished(created)
       ? created

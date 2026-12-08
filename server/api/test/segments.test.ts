@@ -220,7 +220,7 @@ describe("dataset segments", () => {
       }
     }
     const rows = records.map((r, i) => recordToRow(r, i) as SegmentRow);
-    const reference = mergeRows(rows).map(visibleRecord);
+    const reference = mergeRows(rows).map((row) => visibleRecord(row));
     const byId = (rs: DatasetRecord[]) =>
       new Map(rs.map((r) => [r.id as string, r]));
     // The first half folded into a base, the second into a delta over it.
@@ -235,17 +235,56 @@ describe("dataset segments", () => {
       delta: [segs.add("delta", encodeSegment(delta), delta.length)],
     };
     // Before the next major fold, a record re-sent in the delta is read as the delta has it.
-    const provisional = provisionalRows(half, rows.slice(450)).map(
-      visibleRecord,
+    const provisional = provisionalRows(half, rows.slice(450)).map((row) =>
+      visibleRecord(row),
     );
     expect(byId(provisional)).not.toEqual(byId(reference));
     expect(
       byId(await readAll(createPlanReader({ open: segs.open }), plan)),
     ).toEqual(byId(provisional));
     // A major fold (base and delta merged) restores the exact merge.
-    expect(byId(mergeRows([...base, ...delta]).map(visibleRecord))).toEqual(
-      byId(reference),
+    expect(
+      byId(mergeRows([...base, ...delta]).map((row) => visibleRecord(row))),
+    ).toEqual(byId(reference));
+  });
+
+  it("loads only the requested hash bucket and preserves score overlays", async () => {
+    const id = "r1";
+    const content = recordToRow(
+      { id, prompt: "hello", raw: { version: 1 }, scores: { first: 1 } },
+      0,
     );
+    const update = recordToRow(
+      { id, metadata: { score_update: true }, scores: { late: 2 } },
+      0,
+    );
+    const segs = memorySegments();
+    const bucket = Number(content.id_hash >> 63n);
+    const plan: ReadPlan = {
+      key: "target",
+      bits: 1,
+      base: [[], []],
+      delta: [null, null],
+    };
+    plan.base[bucket] = [segs.add("base", encodeSegment([content]), 1)];
+    plan.base[1 - bucket] = [{ key: "unreadable", bytes: 1, rows: 1 }];
+    plan.delta[bucket] = segs.add("delta", encodeSegment([update]), 1);
+    const reader = createPlanReader({ open: segs.open });
+
+    const [head] = await reader.byIds(plan, [id, id], { metadataOnly: true });
+    expect(head).toMatchObject({
+      id,
+      payload: null,
+      scores: null,
+    });
+    const [row] = await reader.byIds(plan, [id]);
+    expect(visibleRecord(row!, true)).toMatchObject({
+      id,
+      prompt: "hello",
+      raw: { version: 1 },
+      scores: { first: 1, late: 2 },
+    });
+    expect(visibleRecord(row!)).not.toHaveProperty("raw");
   });
 
   it("writes the segment grad_trainer reads (fixtures/segments/ts_segment.parquet)", () => {

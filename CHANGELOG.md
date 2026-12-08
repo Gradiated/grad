@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Reconcile late provider data and repair source syncs by time range without duplicating records.
+- Preserve raw provider data, map Langfuse usage and cost, and import completed blob manifests.
+- Inspect dataset versions, sync counts, and pinned records through the CLI and SDKs.
+
 - **`grad local up` opens mprocs, with one pane per service (breaking).** In a terminal with mprocs installed, the core services (API, CPU trainer, eval worker, Postgres, SeaweedFS, Valkey) start in their own panes. The optional ones are stopped panes you start when you need them: `grad-dev-inference`, `grad-trainer-gpu` and `grafana` (with Prometheus). Stopping a pane stops only its containers; quitting mprocs stops the stack. When mprocs is missing, `grad local up` in a terminal offers to install it with Homebrew. `-d`, `--json`, no terminal or no mprocs start the core services in the background. `--gpu` and `--observability` are removed and exit `2` with a hint naming their pane. Every local stack now registers the dev models, so `--dev-models` does nothing and will be removed. The local admin key is now always passed to `docker compose`, for `grad-dev-inference`.
 
 ## [0.2.0-alpha.25] - 2026-12-08

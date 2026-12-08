@@ -1,9 +1,8 @@
 """Live source syncs against the shared harness: a real grad-server, a real trainer worker and the
 fake Langfuse (tests/fixtures/fake-langfuse.ts) or the fake Cloud API (the ``gradiated`` source).
 
-Covers: add a source, sync, re-sync with no duplicates, incremental syncs and late scores, a
-failed sync resuming from the stored watermark, ``--full`` rebuilds, provider metadata in
-records, and the integration's credentials never reaching logs, API responses or the dataset.
+Covers initial sync, incremental updates, recent-window reconciliation, repair, mapping replay,
+and the integration's credentials staying out of logs, API responses and dataset records.
 """
 
 from __future__ import annotations
@@ -45,6 +44,9 @@ def _trace(i: int, minutes_ago: float, *, version: str = "v41") -> dict[str, Any
         "release": "support-bot@2026-11-27",
         "tags": ["prod"],
         "metadata": {"model": "your-org/support-sft"},
+        "inputUsage": 21,
+        "outputUsage": 9,
+        "totalCost": 0.001,
     }
 
 
@@ -62,7 +64,9 @@ class _SourcesLive(unittest.TestCase):
         reason = live_skip_reason("reference")
         if reason:
             raise unittest.SkipTest(reason)
-        cls.stack = Stack(cloud=cls.cloud, worker="reference")
+        # Exercise scheduled reconciliation without waiting for the production interval.
+        with mock.patch.dict(os.environ, {"GRAD_SOURCES_RESCAN_EVERY_SECONDS": "0"}):
+            cls.stack = Stack(cloud=cls.cloud, worker="reference")
         cls.env = mock.patch.dict(os.environ, {"GRADIATED_API_KEY": cls.stack.api_key, "GRADIATED_BASE_URL": cls.stack.base_url})
         cls.env.start()
 
@@ -78,9 +82,12 @@ class LangfuseSyncLiveTests(_SourcesLive):
 
     def records(self, client: Grad, name: str) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
+        ids: set[str] = set()
         for record in client.datasets.records(name):
-            self.assertNotIn(record["id"], out, "a trace appears once in a dataset version")
-            out[record["id"]] = record
+            self.assertNotIn(record["id"], ids, "a trace appears once in a dataset version")
+            self.assertNotIn("raw", record)
+            ids.add(record["id"])
+            out[record["session_id"].replace("sess-", "trace-")] = record
         return out
 
     def test_sync_lifecycle(self) -> None:
@@ -102,41 +109,56 @@ class LangfuseSyncLiveTests(_SourcesLive):
         self.control("traces", [_trace(1, 90), _trace(2, 80), _trace(3, 70)])
         self.control("scores", [_score(1, 1, 1.0, 60)])
 
-        dataset = client.datasets.create("support-prod")
-        source = dataset.add_source(integration=integration)
+        source = client.sources.create("support-prod", integration=integration, filters={"tags": ["prod"]})
         self.assertEqual((source.kind, source.provider.integration), ("langfuse", "langfuse-prod"))
 
         # First sync: every trace, its score and the provider metadata.
         first = source.sync().wait(timeout=120)
         self.assertEqual(first.status, "completed")
+        self.assertEqual((first.sync.new_rows, first.sync.updated_rows), (3, 0))
         records = self.records(client, "support-prod")
         self.assertEqual(sorted(records), ["trace-1", "trace-2", "trace-3"])
         self.assertEqual(records["trace-1"]["scores"], {"resolved": 1.0})
         meta = records["trace-2"]["metadata"]
         self.assertEqual((meta["model"], meta["version"], meta["release"], meta["tags"]), ("your-org/support-sft", "v41", "support-bot@2026-11-27", ["prod"]))
         self.assertEqual(records["trace-2"]["session_id"], "sess-2")
-        v1 = client.datasets.get("support-prod").version
+        dataset = first.get_dataset()
+        v1 = dataset.version
+        record = dataset.record(records["trace-1"]["id"], version=v1, include_raw=True)
+        self.assertEqual(record["raw"]["trace_id"], "trace-1")
+        self.assertEqual({obj["id"] for obj in record["raw"]["objects"]}, {"obs_trace-1", "score-1"})
+        metrics = record["metrics"]
+        self.assertEqual((metrics["input_tokens"], metrics["output_tokens"], metrics["cost_usd"]), (21, 9, 0.001))
 
         # Re-sync of the same window: nothing new, no duplicates.
         again = client.sources.sync(source.id).wait(timeout=120)
         self.assertEqual(again.status, "completed")
+        self.assertIsNone(again.dataset_version)
         self.assertEqual(sorted(self.records(client, "support-prod")), ["trace-1", "trace-2", "trace-3"])
 
-        # Incremental: a new trace and a late score on a trace synced earlier.
-        self.control("traces", [_trace(4, 0, version="v42")])
+        # A feedback-only sync publishes an updated row, with the original ID.
         self.control("scores", [_score(2, 2, 1.0, 0)])
-        source.sync().wait(timeout=120)
+        feedback = source.sync().wait(timeout=120)
+        self.assertEqual((feedback.sync.new_rows, feedback.sync.updated_rows), (0, 1))
+        old = dataset.record(records["trace-2"]["id"], version=v1)
+        self.assertNotIn("scores", old)
+        latest = dataset.record(records["trace-2"]["id"], version=feedback.dataset_version)
+        self.assertEqual(latest["scores"], {"resolved": 1.0})
+        summary = dataset.versions().data[0]
+        self.assertEqual((summary.job_id, summary.counts.updated_rows), (feedback.id, 1))
+
+        # A trace appears in a previously checkpointed startTime window.
+        self.control("traces", [_trace(4, 30, version="v42")])
+        append = source.sync().wait(timeout=120)
+        self.assertEqual((append.sync.new_rows, append.sync.updated_rows), (1, 0))
+        self.assertIsNotNone(append.sync.reconciled_from)
         records = self.records(client, "support-prod")
         self.assertEqual(sorted(records), ["trace-1", "trace-2", "trace-3", "trace-4"])
         self.assertEqual(records["trace-2"]["scores"], {"resolved": 1.0}, "a late score lands on its trace")
         self.assertEqual(records["trace-4"]["metadata"]["version"], "v42")
         v2 = client.datasets.get("support-prod").version
         self.assertGreater(v2, v1)
-        # Runs pin versions: the old one still reads without the late score.
-        old = {r["id"]: r for r in client.datasets.records("support-prod", version=v1)}
-        self.assertNotIn("scores", old["trace-2"])
-        # ...so what the next run trains on changes (the docs' "choose what to train on" slice).
-        good = [r["id"] for r in client.datasets.records("support-prod") if (r.get("scores") or {}).get("resolved", 0) >= 1.0]
+        good = [name for name, r in records.items() if (r.get("scores") or {}).get("resolved", 0) >= 1.0]
         self.assertEqual(sorted(good), ["trace-1", "trace-2"])
 
         # A failure mid-sync keeps the watermark: the next sync picks up the missed traces.
@@ -150,13 +172,17 @@ class LangfuseSyncLiveTests(_SourcesLive):
         source.sync().wait(timeout=120)
         self.assertIn("trace-5", self.records(client, "support-prod"))
 
-        # --full rebuilds from what the provider holds now.
+        # Absence on a rescan leaves the previously synced entries untouched.
         self.control("reset", {})
         self.control("traces", [_trace(1, 90), _trace(3, 70)])
         rebuilt = source.sync(full=True).wait(timeout=120)
         self.assertEqual(rebuilt.status, "completed")
-        self.assertEqual(sorted(self.records(client, "support-prod")), ["trace-1", "trace-3"])
+        self.assertEqual(sorted(self.records(client, "support-prod")), ["trace-1", "trace-2", "trace-3", "trace-4", "trace-5"])
         self.assertEqual(source.refresh().last_sync.full, True)
+        repaired = source.sync(from_time=_ago(110), to_time=_ago(60)).wait(timeout=120)
+        self.assertIsNone(repaired.dataset_version)
+        replayed = source.sync(replay=True).wait(timeout=120)
+        self.assertIsNone(replayed.dataset_version)
 
         # The keys never leave the server's store: not in responses, records or logs.
         seen = json.dumps([source.raw, [s.raw for s in client.sources.list()], [j.raw for j in client.imports.list()], list(client.datasets.records("support-prod"))])
@@ -194,13 +220,19 @@ class LangfuseSyncLiveTests(_SourcesLive):
         records = self.records(client, "filtered")
         self.assertEqual(len(records), 2)
         self.assertTrue(set(records) <= {"trace-12", "trace-13", "trace-14"})
-        self.assertIn("over the record cap: 1 traces", job.drop_reasons)
+        self.assertEqual(job.sync.capped_rows, 1)
+        self.assertTrue(job.sync.has_more)
         self.assertEqual(source.refresh().records_today, 2)
 
-        source.update(filters={"version": "v41"}, max_records_per_sync=None, sample_rate=1)
+        source.update(max_records_per_sync=None)
+        backlog = source.sync().wait(timeout=120)
+        self.assertEqual(backlog.sync.new_rows, 1)
+        self.assertEqual(sorted(self.records(client, "filtered")), ["trace-12", "trace-13", "trace-14"])
+
+        source.update(filters={"version": "v41"}, sample_rate=1)
         self.assertEqual((source.filters, source.max_records_per_sync), ({"version": ["v41"]}, None))
         self.assertEqual(source.sync(full=True).wait(timeout=120).status, "completed")
-        self.assertEqual(sorted(self.records(client, "filtered")), ["trace-11"])
+        self.assertEqual(sorted(self.records(client, "filtered")), ["trace-11", "trace-12", "trace-13", "trace-14"])
         source.delete()
         client.integrations.delete("langfuse-filtered")
 
@@ -239,16 +271,16 @@ class GradiatedSyncLiveTests(_SourcesLive):
         client = Grad()
         source = client.datasets.create("gateway").add_source(provider=sources.Gradiated(models=("acme/support",)))
         self.assertEqual(source.sync().wait(timeout=120).status, "completed")
-        records = {r["id"]: r for r in client.datasets.records("gateway")}
-        self.assertEqual(sorted(records), ["gw-1"])
-        self.assertEqual(records["gw-1"]["scores"], {"thumbs": 1.0})
-        self.assertEqual(records["gw-1"]["metadata"]["version"], "v1")
+        records = list(client.datasets.records("gateway"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["scores"], {"thumbs": 1.0})
+        self.assertEqual(records[0]["metadata"]["version"], "v1")
 
         # Late feedback: the Cloud cursor is the watermark, so only the new row is read.
         late = {**score, "value": 0.0, "updated_at": _ago(0), "score_id": "s2"}
         _post(f"{self.stack.info['cloud_url']}/_control/gateway-records", {"workspace_id": ws, "records": [late]})
         source.sync().wait(timeout=120)
-        self.assertEqual({r["id"]: r for r in client.datasets.records("gateway")}["gw-1"]["scores"], {"thumbs": 0.0})
+        self.assertEqual(client.datasets.record("gateway", records[0]["id"])["scores"], {"thumbs": 0.0})
 
 
 if __name__ == "__main__":

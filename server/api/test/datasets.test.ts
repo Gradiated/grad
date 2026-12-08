@@ -105,6 +105,69 @@ describe("datasets, uploads and imports", () => {
     expect(bad.body).toMatchObject({ code: "dataset_version_not_found" });
   });
 
+  it("lists version provenance and inspects a pinned record with raw data opt-in", async () => {
+    const root = "/v1/datasets/versions-test";
+    const id = "trace-123";
+    const raw = {
+      version: 1,
+      objects: [{ id, payload: { vendor_field: "preserved" } }],
+    };
+    await t.json(`${root}/records`, {
+      body: { records: [{ id, prompt: "first", raw }] },
+    });
+    await t.json(`${root}/records`, {
+      body: { records: [{ id, prompt: "second" }] },
+    });
+
+    const head = await t.json<{ next_cursor: string }>(
+      `${root}/versions?limit=1`,
+    );
+    expect(head.status).toBe(200);
+    expect(head.body).toMatchObject({
+      data: [
+        {
+          version: 2,
+          state: "ready",
+          record_count: 1,
+          kind: "push",
+          counts: { written_rows: 1 },
+        },
+      ],
+      next_cursor: "2",
+    });
+    const older = await t.json(
+      `${root}/versions?cursor=${head.body.next_cursor}`,
+    );
+    expect(older.body).toMatchObject({
+      data: [
+        { version: 1, kind: "push" },
+        { version: 0, kind: "created", record_count: 0 },
+      ],
+      next_cursor: null,
+    });
+    expect((await t.json(`${root}/versions?cursor=abc`)).status).toBe(422);
+
+    const pinned = await t.json(
+      `${root}/records?version=1&id=${id}&include_raw=true`,
+    );
+    expect(pinned.body).toMatchObject({
+      total: 1,
+      version: 1,
+      data: [{ id, prompt: "first", raw }],
+      next_cursor: null,
+    });
+    const implicit = await t.json<{ data: unknown[] }>(
+      `${root}/records?version=1`,
+    );
+    expect(implicit.body.data[0]).not.toHaveProperty("raw");
+    const missing = await t.json(`${root}/records?version=1&id=missing`);
+    expect(missing.body).toMatchObject({
+      total: 0,
+      data: [],
+      next_cursor: null,
+    });
+  });
+
   it("stores parts as Parquet segments, addressed by their records", async () => {
     const records = sftRecords(50).map((r, i) => ({ ...r, id: `r${i}` }));
     await t.json("/v1/datasets/packed/records", { body: { records } });

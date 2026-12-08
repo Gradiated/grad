@@ -452,6 +452,9 @@ pub struct CreateDatasetExportRequest {
     pub version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<DatasetExportFormat>,
+    /// Include the original provider objects when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_raw: Option<bool>,
 }
 
 /// Generated from the OpenAPI schema `CreateEnvironmentRequest`.
@@ -532,6 +535,8 @@ pub struct DatasetExport {
     pub dataset: String,
     pub version: i64,
     pub format: DatasetExportFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_raw: Option<bool>,
     pub status: DatasetExportStatus,
     /// Set once completed, in record order.
     pub files: Vec<DatasetExportFilesItem>,
@@ -622,6 +627,9 @@ pub struct DatasetRecord {
     pub metrics: Option<BTreeMap<String, f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, Value>>,
+    /// Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<BTreeMap<String, Value>>,
 }
 
 string_enum! {
@@ -655,6 +663,57 @@ pub struct DatasetRecordsPage {
     pub data: Vec<DatasetRecord>,
     /// Pass back as `cursor` for the next page; null on the last page (every list endpoint).
     pub next_cursor: Option<String>,
+}
+
+/// Generated from the OpenAPI schema `DatasetVersionSummary`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetVersionSummary {
+    pub version: i64,
+    pub state: DatasetVersionSummaryState,
+    pub created_at: String,
+    pub ready_at: Option<String>,
+    /// Total after folding, or null when the version never folded.
+    pub record_count: Option<i64>,
+    pub record_count_exact: bool,
+    pub kind: DatasetVersionSummaryKind,
+    pub job_id: Option<String>,
+    pub provider: Option<String>,
+    pub counts: Option<DatasetVersionSummaryCounts>,
+}
+
+/// Generated from the OpenAPI schema `DatasetVersionSummaryCounts`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatasetVersionSummaryCounts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_rows: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_rows: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written_rows: Option<i64>,
+}
+
+string_enum! {
+    /// Allowed values of `DatasetVersionSummaryKind`.
+    DatasetVersionSummaryKind {
+        Created => "created",
+        Push => "push",
+        Import => "import",
+        Sync => "sync",
+        Score => "score",
+        Filter => "filter",
+        Unknown => "unknown",
+    }
+}
+
+string_enum! {
+    /// Allowed values of `DatasetVersionSummaryState`.
+    DatasetVersionSummaryState {
+        Pending => "pending",
+        Ready => "ready",
+        Superseded => "superseded",
+    }
 }
 
 /// Generated from the OpenAPI schema `DecisionAnswer`.
@@ -1678,6 +1737,10 @@ pub struct ImportJob {
     pub attempt: i64,
     /// Records this import added to the dataset (score updates for existing records add none).
     pub imported_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SourceSyncStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_request: Option<SourceSyncInvocation>,
     /// Rows that couldn't be imported; `drop_reasons` says why.
     pub dropped_count: i64,
     /// Score names found on the imported records.
@@ -3410,6 +3473,62 @@ string_enum! {
     }
 }
 
+/// Import a completed Langfuse blob export. Stage its JSON manifest and data files through POST /v1/uploads with purpose dataset_import. Repeat the same manifest to continue a bounded batch.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceManifest {
+    /// The original Langfuse manifest object key.
+    pub key: String,
+    pub upload_id: String,
+    /// Staged uploads of the manifest's nonempty enriched observation and score files, matched by exact object key.
+    pub files: Vec<SourceManifestFile>,
+}
+
+/// Generated from the OpenAPI schema `SourceManifestFile`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceManifestFile {
+    pub key: String,
+    pub upload_id: String,
+}
+
+/// Generated from the OpenAPI schema `SourceSyncInvocation`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSyncInvocation {
+    pub disposition: SourceSyncInvocationDisposition,
+    pub retry_after_seconds: Option<i64>,
+}
+
+string_enum! {
+    /// Allowed values of `SourceSyncInvocationDisposition`.
+    SourceSyncInvocationDisposition {
+        Queued => "queued",
+        Active => "active",
+        Reused => "reused",
+    }
+}
+
+/// Generated from the OpenAPI schema `SourceSyncStats`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSyncStats {
+    pub fetched_traces: i64,
+    pub fetched_scores: i64,
+    pub new_rows: i64,
+    pub updated_rows: i64,
+    pub filtered_rows: i64,
+    pub deferred_rows: i64,
+    pub sampled_out_rows: i64,
+    pub capped_rows: i64,
+    pub error_count: i64,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub reconciled_from: Option<String>,
+    pub checkpoint: BTreeMap<String, Value>,
+    pub has_more: bool,
+}
+
 /// Generated from the OpenAPI schema `SplitSpec`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4114,6 +4233,8 @@ pub const LIST_ARTIFACT_IMPORTS_LIMIT_MAX: u32 = 200;
 pub const LIST_ARTIFACTS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_dataset_records` (the server clamps larger values).
 pub const LIST_DATASET_RECORDS_LIMIT_MAX: u32 = 1000;
+/// Largest `limit` accepted by `list_dataset_versions` (the server clamps larger values).
+pub const LIST_DATASET_VERSIONS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_datasets` (the server clamps larger values).
 pub const LIST_DATASETS_LIMIT_MAX: u32 = 200;
 /// Largest `limit` accepted by `list_environments` (the server clamps larger values).

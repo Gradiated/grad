@@ -49,7 +49,8 @@ PASSES = """(
   score_filter IS NULL
   OR json_type(score_filter) <> 'OBJECT'
   OR (
-    NOT (coalesce(json_extract(score_filter, '$.has_feedback') = 'true'::JSON, false)
+    NOT coalesce(json_extract(score_filter, '$.provider_pending') = 'true'::JSON, false)
+    AND NOT (coalesce(json_extract(score_filter, '$.has_feedback') = 'true'::JSON, false)
          AND cardinality(coalesce(scores, MAP {})) = 0
          AND (expected_output IS NULL OR expected_output = 'null'))
     AND CASE coalesce(json_type(json_extract(score_filter, '$.min_score')), 'NULL')
@@ -367,6 +368,7 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
     (``arg_max`` of a struct with the payload) can't spill, and needed ~15 KB of RAM per delta
     row (measured)."""
     order = "rank * 1099511627776 + seq"  # rank * 2^40 + seq: ingestion order
+    snapshot = "json_extract(score_filter, '$.provider_snapshot') = 'true'::JSON"
     if plan.merged:
         # A version's delta is merged already (one row per id): no aggregate, no join.
         packed = ", ".join(f"{c} := {c}" for c in _CONTENT)
@@ -375,13 +377,18 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
         CREATE OR REPLACE TEMP TABLE grad_delta AS
         SELECT id, id_hash,
           CASE WHEN kind = 'record' THEN struct_pack({packed}, rank := rank, frow := frow, seq := seq) END AS c,
-          {order} AS last_ord, scores AS d_scores,
+          {order} AS last_ord, scores AS d_scores, coalesce({snapshot}, false) AS snapshot,
           CASE WHEN expected_output IS NOT NULL AND expected_output <> 'null' THEN expected_output END AS d_expected
         FROM ({rows})
         """)
         return
     columns = "id, id_hash, kind, seq, scores, expected_output"
-    total = int(con.execute(f"SELECT count(*) FROM ({_delta_rows(plan, bucket, columns, scope)})").fetchone()[0])  # type: ignore[index]
+    count_and_snapshots = _delta_rows(plan, bucket, "score_filter", scope)
+    total, has_snapshots = con.execute(
+        f"SELECT count(*), coalesce(bool_or({snapshot}), false) FROM ({count_and_snapshots})"
+    ).fetchone()  # type: ignore[misc]
+    if has_snapshots:
+        columns += ", score_filter"
     # The per-id aggregate runs over hash sub-ranges of at most about SORT_CHUNK_ROWS rows each
     # (its ordered score lists don't spill: measured, 1M ids failed at 800 MB / 2 threads).
     split = 0
@@ -390,14 +397,19 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
     bits, at = scope if scope else (plan.bits, bucket)
     for sub in range(1 << split):
         narrow = _delta_rows(plan, bucket, columns, (bits + split, (at << split) | sub) if split else scope)
+        if has_snapshots:
+            narrow = f"SELECT *, max({order}) FILTER (WHERE {snapshot}) OVER (PARTITION BY id) AS snapshot_ord FROM ({narrow})"
+        after_snapshot = f"AND {order} >= coalesce(snapshot_ord, -1)" if has_snapshots else ""
+        snapshot_exists = "max(snapshot_ord) IS NOT NULL" if has_snapshots else "false"
         verb = "CREATE OR REPLACE TEMP TABLE grad_facts AS" if sub == 0 else "INSERT INTO grad_facts"
         con.execute(f"""
         {verb}
         SELECT id, any_value(id_hash) AS id_hash,
           arg_max(struct_pack(rank := rank, fi := fi, frow := frow, seq := seq), {order}) FILTER (WHERE kind = 'record') AS ptr,
           max({order}) AS last_ord,
-          list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL), (a, b) -> map_concat(a, b)) AS d_scores,
-          arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null') AS d_expected
+          {snapshot_exists} AS snapshot,
+          list_reduce(list(scores ORDER BY {order}) FILTER (WHERE scores IS NOT NULL {after_snapshot}), (a, b) -> map_concat(a, b)) AS d_scores,
+          arg_max(expected_output, {order}) FILTER (WHERE expected_output IS NOT NULL AND expected_output <> 'null' {after_snapshot}) AS d_expected
         FROM ({narrow}) GROUP BY id
         """)
     wide = _delta_rows(plan, bucket, ", ".join(_CONTENT), scope)
@@ -405,10 +417,10 @@ def _build_delta(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, scope:
     con.execute(f"""
     CREATE OR REPLACE TEMP TABLE grad_delta AS
     SELECT f.id, f.id_hash, struct_pack({content}, rank := f.ptr.rank, frow := f.ptr.frow, seq := f.ptr.seq) AS c,
-      f.last_ord, f.d_scores, f.d_expected
+      f.last_ord, f.d_scores, f.snapshot, f.d_expected
     FROM ({wide}) w JOIN grad_facts f ON w.fi = f.ptr.fi AND w.frow = f.ptr.frow
     UNION ALL
-    SELECT f.id, f.id_hash, NULL AS c, f.last_ord, f.d_scores, f.d_expected FROM grad_facts f WHERE f.ptr IS NULL
+    SELECT f.id, f.id_hash, NULL AS c, f.last_ord, f.d_scores, f.snapshot, f.d_expected FROM grad_facts f WHERE f.ptr IS NULL
     """)
     con.execute("DROP TABLE grad_facts")
 
@@ -423,6 +435,13 @@ def _base_rows(files: Sequence[str], where: str = "true") -> str:
 
 def _merged_scores(earlier: str, later: str) -> str:
     return f"CASE WHEN {earlier} IS NULL THEN {later} WHEN {later} IS NULL THEN {earlier} ELSE map_concat({earlier}, {later}) END"
+
+
+def _carried_score_filter() -> str:
+    rule = "struct_extract(d.c, 'score_filter')"
+    return f"""CASE WHEN d.snapshot THEN
+      json_merge_patch({rule}, '{{"provider_snapshot":true}}'::JSON)::VARCHAR
+      ELSE {rule} END"""
 
 
 def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: int, where: str | None = None) -> list[str]:
@@ -457,7 +476,7 @@ def merged_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: i
         SELECT d.id, d.id_hash, struct_extract(d.c, 'ts') AS ts,
           struct_extract(d.c, 'session_id') AS session_id, struct_extract(d.c, 'source') AS source,
           struct_extract(d.c, 'tags') AS tags, d.d_scores AS scores,
-          struct_extract(d.c, 'metadata') AS metadata, struct_extract(d.c, 'score_filter') AS score_filter,
+          struct_extract(d.c, 'metadata') AS metadata, {_carried_score_filter()} AS score_filter,
           coalesce(d.d_expected, struct_extract(d.c, 'expected_output')) AS expected_output,
           struct_extract(d.c, 'payload') AS payload, 1 AS phase,
           struct_extract(d.c, 'rank') AS k1, struct_extract(d.c, 'frow') AS k2
@@ -483,7 +502,10 @@ def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: in
     if not plan.deltas:
         return [f"SELECT {cols}, kind, 0::BIGINT AS arrival FROM ({_base_rows(files, where) if files else _EMPTY})"]
     _build_delta(con, plan, bucket, scope)
-    picked = ", ".join(f"struct_extract(d.c, '{c}') AS {c}" for c in _CONTENT if c != "expected_output")
+    picked = ", ".join(
+        f"{_carried_score_filter() if c == 'score_filter' else f'struct_extract(d.c, {c!r})'} AS {c}"
+        for c in _CONTENT if c != "expected_output"
+    )
     arrival = "CASE WHEN d.c IS NOT NULL THEN struct_extract(d.c, 'rank') * 1099511627776 + struct_extract(d.c, 'seq') ELSE d.last_ord END"
     if not files:
         return [f"""
@@ -504,8 +526,10 @@ def state_bucket_branches(con: duckdb.DuckDBPyConnection, plan: Plan, bucket: in
     FROM ({base}) b LEFT JOIN ({_NARROW_DELTA}) d ON d.id = b.id
     WHERE d.has_c IS NOT TRUE
     """, f"""
-    SELECT d.id, d.id_hash, {picked}, {_merged_scores('p.scores', 'd.d_scores')} AS scores,
-      coalesce(d.d_expected, {unnull.format(e='p.expected_output')}, struct_extract(d.c, 'expected_output')) AS expected_output,
+    SELECT d.id, d.id_hash, {picked},
+      CASE WHEN d.snapshot THEN d.d_scores ELSE {_merged_scores('p.scores', 'd.d_scores')} END AS scores,
+      coalesce(d.d_expected, CASE WHEN NOT d.snapshot THEN {unnull.format(e='p.expected_output')} END,
+        struct_extract(d.c, 'expected_output')) AS expected_output,
       CASE WHEN d.c IS NOT NULL THEN 'record' ELSE 'update' END AS kind, {arrival} AS arrival
     FROM grad_delta d
       LEFT JOIN (SELECT id, scores, expected_output FROM ({base}) WHERE id IN (SELECT id FROM grad_delta WHERE c IS NOT NULL)) p

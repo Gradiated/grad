@@ -217,6 +217,12 @@ export const EnvironmentSchema = z.object({
     .min(0)
     .max(3600)
     .default(DEFAULT_SETTINGS.sourceSyncIntervalSeconds),
+  SOURCE_RECONCILIATION_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(7 * 86400)
+    .default(DEFAULT_SETTINGS.sourceReconciliationSeconds),
   /** Days job events (metrics) are kept. */
   JOB_EVENT_RETENTION_DAYS: z.coerce
     .number()

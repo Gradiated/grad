@@ -84,7 +84,9 @@ export const startFoldWorker = (t: {
     for await (const { row } of reader.rows(
       planFromWire(spec.plan!, `${job.id}:${job.attempt}`),
     )) {
-      records.push(visibleRecord(row));
+      records.push(
+        visibleRecord(row, spec.op === "filter" || spec.include_raw === true),
+      );
     }
     if (spec.op === "filter") {
       const matches = compileFilter((spec.filter ?? {}) as DatasetFilter);

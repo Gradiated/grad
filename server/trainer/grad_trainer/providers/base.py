@@ -26,9 +26,10 @@ from functools import cached_property
 from typing import Any, Callable, ClassVar
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
-from ..records import SCORE_UPDATE
+from ..records import SCORE_UPDATE, is_usable
 from .filters import COMMON_FILTERS, Filters
 from .http import HttpClient
+from .raw import ProviderObject, content_hash, raw_record, read_objects
 
 Raw = dict[str, Any]
 RESCAN_WINDOW = timedelta(seconds=float(os.environ.get("GRAD_SOURCES_RESCAN_SECONDS") or 3600))
@@ -82,6 +83,7 @@ class SourceSpec:
     project: str | None = None
     filters: dict[str, Any] = field(default_factory=dict)
     pull: Callable[[str | None], dict[str, Any]] | None = field(default=None, repr=False)
+    project_scope: str | None = None
 
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -109,6 +111,10 @@ def iso_or_none(value: Any) -> str | None:
     return iso(parsed) if parsed else None
 
 
+def identifier(value: Any) -> str | None:
+    return str(value) if isinstance(value, (str, int)) and value != "" else None
+
+
 class Provider(ABC):
     name: ClassVar[str]
     default_host: ClassVar[str | None] = None
@@ -130,6 +136,7 @@ class Provider(ABC):
     def __init__(self, spec: SourceSpec | None = None, **http_options: Any) -> None:
         self.spec = spec or SourceSpec()
         self._http_options = http_options
+        self._sync_until: datetime | None = None
 
     # -- mapping (file imports and live sync) ----------------------------------------
 
@@ -138,6 +145,83 @@ class Provider(ABC):
 
     def to_score_update(self, raw: Raw) -> ScoreUpdate | None:
         return None
+
+    def object_project(self, raw: Raw) -> str:
+        return str(raw.get("projectId") or raw.get("project_id") or self.spec.project_scope or self.spec.project or "default")
+
+    def record_id(self, trace_id: str, *, project: str | None = None) -> str:
+        host = (self.spec.host or self.default_host or "").rstrip("/")
+        digest = content_hash([self.name, host, project or self.object_project({}), trace_id])
+        return f"record_{digest[:40]}"
+
+    def trace_id(self, raw: Raw) -> str | None:
+        return identifier(raw.get("trace_id") or raw.get("id") or raw.get("uuid"))
+
+    def score_trace_id(self, raw: Raw) -> str | None:
+        return identifier(raw.get("trace_id") or raw.get("run_id"))
+
+    def object_time(self, obj: ProviderObject) -> str | None:
+        raw = obj.payload
+        if obj.kind == "score":
+            return iso_or_none(raw.get("created_at") or raw.get("timestamp") or raw.get("updated_at"))
+        return iso_or_none(raw.get("start_time") or raw.get("created") or raw.get("timestamp") or raw.get("created_at"))
+
+    def object_revision(self, raw: Raw) -> str | None:
+        for key in ("updatedAt", "updated_at", "modified_at", "createdAt", "created_at", "timestamp", "startTime", "start_time", "created"):
+            if revision := iso_or_none(raw.get(key)):
+                return revision
+        return None
+
+    def provider_object(self, raw: Raw, trace_id: str, kind: str, *, omissions: tuple[str, ...] = ()) -> ProviderObject:
+        return ProviderObject.create(
+            provider=self.name,
+            project=self.object_project(raw),
+            trace_id=trace_id,
+            kind=kind,
+            object_id=identifier(raw.get("id") or raw.get("uuid")),
+            revision=self.object_revision(raw),
+            payload=raw,
+            omissions=omissions,
+        )
+
+    def trace_object(self, raw: Raw) -> ProviderObject | None:
+        trace_id = self.trace_id(raw)
+        return self.provider_object(raw, trace_id, "trace") if trace_id else None
+
+    def score_object(self, raw: Raw) -> ProviderObject | None:
+        trace_id = self.score_trace_id(raw)
+        return self.provider_object(raw, trace_id, "score") if trace_id else None
+
+    def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
+        latest = max((obj for obj in objects if obj.kind == "trace"), key=lambda obj: obj.order, default=None)
+        return self.to_record(latest.payload) if latest is not None else None
+
+    def map_scores(self, record: Raw, objects: list[ProviderObject]) -> None:
+        scores = dict(record.get("scores") or {})
+        for obj in sorted((obj for obj in objects if obj.kind == "score"), key=lambda obj: obj.order):
+            update = self.to_score_update(obj.payload)
+            if update is None:
+                continue
+            scores.update(update.scores)
+            if update.expected_output is not None:
+                record["expected_output"] = update.expected_output
+        if scores:
+            record["scores"] = scores
+
+    def map_objects(self, objects: list[ProviderObject], *, record_id: str | None = None) -> Raw | None:
+        if not objects:
+            return None
+        record = self.map_trace(objects)
+        if record is None or not is_usable(record):
+            return None
+
+        self.map_scores(record, objects)
+        record["id"] = record_id or self.record_id(objects[0].trace_id, project=objects[0].project)
+        record["raw"] = raw_record(sorted(objects, key=lambda obj: obj.identity))
+        return record
+
+    def map_stored(self, raw: Raw, *, record_id: str) -> Raw | None:
+        return self.map_objects(read_objects(raw), record_id=record_id)
 
     @classmethod
     def detect(cls, row: Raw) -> bool:
@@ -168,7 +252,15 @@ class Provider(ABC):
     def window_end(self) -> str | None:
         """The ``to`` filter (exclusive), for the provider's upper time bound."""
         end = self.filters.end
+        if self._sync_until is not None:
+            end = min(end, self._sync_until) if end else self._sync_until
         return iso(end) if end else None
+
+    def set_sync_window(self, until: datetime) -> None:
+        self._sync_until = until
+
+    def sync_window_end(self) -> str | None:
+        return iso(self._sync_until) if self._sync_until else None
 
     @cached_property
     def http(self) -> HttpClient:

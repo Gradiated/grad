@@ -306,6 +306,8 @@ export interface CreateDatasetExportRequest {
   /** Version to export (default: the latest ready version). */
   version?: number | undefined;
   format?: DatasetExportFormat | undefined;
+  /** Include the original provider objects when present. */
+  includeRaw?: boolean | undefined;
 }
 
 export interface CreateDatasetRequest {
@@ -349,11 +351,11 @@ export interface CreateSourceRequest {
   schedule?: string | null | undefined;
   /** The share of traces to sync, chosen by a hash of the trace id: re-syncs keep the same sample, and a trace's feedback follows it. Default 1. */
   sampleRate?: number | undefined;
-  /** At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap. */
+  /** At most this many new visible records per sync. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap. */
   maxRecordsPerSync?: number | null | undefined;
-  /** At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap. */
+  /** At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap. */
   maxRecordsPerDay?: number | null | undefined;
-  /** Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing. */
+  /** Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes together with their checkpoint on every sync. */
   versionInterval?: number | undefined;
 }
 
@@ -439,6 +441,7 @@ export interface DatasetExport {
   dataset: string;
   version: number;
   format: DatasetExportFormat;
+  includeRaw?: boolean | undefined;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   /** Set once completed, in record order. */
   files: Array<{
@@ -483,6 +486,8 @@ export interface DatasetRecord {
   scores?: Record<string, number> | undefined;
   metrics?: Record<string, number> | undefined;
   metadata?: Record<string, unknown> | undefined;
+  /** Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested. */
+  raw?: Record<string, unknown> | undefined;
 }
 
 export interface DatasetRecordsPage {
@@ -492,6 +497,24 @@ export interface DatasetRecordsPage {
   data: Array<DatasetRecord>;
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
+}
+
+export interface DatasetVersionSummary {
+  version: number;
+  state: "pending" | "ready" | "superseded";
+  createdAt: string;
+  readyAt: string | null;
+  /** Total after folding, or null when the version never folded. */
+  recordCount: number | null;
+  recordCountExact: boolean;
+  kind: "created" | "push" | "import" | "sync" | "score" | "filter" | "unknown";
+  jobId: string | null;
+  provider: string | null;
+  counts: {
+    newRows?: number | undefined;
+    updatedRows?: number | undefined;
+    writtenRows?: number | undefined;
+  } | null;
 }
 
 /** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
@@ -1143,6 +1166,8 @@ export interface ImportJob {
   attempt: number;
   /** Records this import added to the dataset (score updates for existing records add none). */
   importedCount: number;
+  sync?: SourceSyncStats | undefined;
+  syncRequest?: SourceSyncInvocation | undefined;
   /** Rows that couldn't be imported; `drop_reasons` says why. */
   droppedCount: number;
   /** Score names found on the imported records. */
@@ -2408,7 +2433,7 @@ export interface Source {
   maxRecordsPerDay: number | null;
   /** New traces synced so far this UTC day (what max_records_per_day counts). */
   recordsToday: number;
-  /** Seconds between the dataset versions scheduled syncs commit (0: every sync). */
+  /** Legacy scheduled-worker publish interval in seconds. Current workers publish their changes on every sync. */
   versionInterval: number;
   /** Records scheduled syncs fetched that wait for the next dataset version. */
   pendingRecords: number;
@@ -2428,10 +2453,26 @@ export interface Source {
   pendingFull: boolean;
   /** When the last successful sync finished. */
   lastSyncedAt: string | null;
+  /** How far back incremental syncs periodically reread time-ordered streams. Zero for providers with change cursors. */
+  reconciliationSeconds?: number | undefined;
   /** The most recent sync, running or finished. */
   lastSync: SourceSync | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Import a completed Langfuse blob export. Stage its JSON manifest and data files through POST /v1/uploads with purpose dataset_import. Repeat the same manifest to continue a bounded batch. */
+export interface SourceManifest {
+  /** The original Langfuse manifest object key. */
+  key: string;
+  uploadId: string;
+  /** Staged uploads of the manifest's nonempty enriched observation and score files, matched by exact object key. */
+  files: Array<SourceManifestFile>;
+}
+
+export interface SourceManifestFile {
+  key: string;
+  uploadId: string;
 }
 
 export interface SourceProvider {
@@ -2453,6 +2494,29 @@ export interface SourceSync {
   error: string | null;
   createdAt: string;
   finishedAt: string | null;
+  sync?: SourceSyncStats | undefined;
+}
+
+export interface SourceSyncInvocation {
+  disposition: "queued" | "active" | "reused";
+  retryAfterSeconds: number | null;
+}
+
+export interface SourceSyncStats {
+  fetchedTraces: number;
+  fetchedScores: number;
+  newRows: number;
+  updatedRows: number;
+  filteredRows: number;
+  deferredRows: number;
+  sampledOutRows: number;
+  cappedRows: number;
+  errorCount: number;
+  from: string | null;
+  to: string | null;
+  reconciledFrom: string | null;
+  checkpoint: Record<string, unknown>;
+  hasMore: boolean;
 }
 
 export interface SplitSpec {
@@ -2472,8 +2536,15 @@ export interface StableReinforceLoss {
 }
 
 export interface SyncSourceRequest {
-  /** Rebuild the dataset from the provider as a new version (ignores the stored watermark). */
+  /** Rescan the entire provider history using the same merge rules. A missing provider object does not remove a dataset record. */
   full?: boolean | undefined;
+  /** Repair events with provider query timestamps at or after this time. Requires to; does not move the forward checkpoint. */
+  from?: string | undefined;
+  /** Exclusive end of a repair range. Requires from. */
+  to?: string | undefined;
+  /** Remap raw provider objects stored in the dataset without fetching them from the provider. */
+  replay?: boolean | undefined;
+  manifest?: SourceManifest | undefined;
 }
 
 /** A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and return numpy/torch arrays (Python) or typed arrays. */
@@ -2808,7 +2879,7 @@ export interface UpdateIntegrationRequest {
   credentials?: IntegrationCredentials | undefined;
 }
 
-/** Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings). */
+/** Fields left out keep their value. Changes apply from the next sync. A full rescan merges provider history with the new settings. */
 export interface UpdateSourceRequest {
   /** Replaces the source's filters ({} clears them). Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists). */
   filters?: Record<string, unknown> | undefined;
@@ -2816,11 +2887,11 @@ export interface UpdateSourceRequest {
   schedule?: string | null | undefined;
   /** The share of traces to sync, chosen by a hash of the trace id: re-syncs keep the same sample, and a trace's feedback follows it. Default 1. */
   sampleRate?: number | undefined;
-  /** At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap. */
+  /** At most this many new visible records per sync. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap. */
   maxRecordsPerSync?: number | null | undefined;
-  /** At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap. */
+  /** At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap. */
   maxRecordsPerDay?: number | null | undefined;
-  /** Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing. */
+  /** Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes together with their checkpoint on every sync. */
   versionInterval?: number | undefined;
 }
 

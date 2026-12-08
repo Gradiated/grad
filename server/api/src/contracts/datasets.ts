@@ -3,6 +3,10 @@ import { z } from "@hono/zod-openapi";
 import { BENCHMARK_NAMES } from "../benchmarks.js";
 import { IntegrationRefSchema } from "./integrations.js";
 import {
+  SourceSyncInvocationSchema,
+  SourceSyncStatsSchema,
+} from "./source-sync.js";
+import {
   ChatMessageSchema,
   IsoTimestampSchema,
   ModelIdSchema,
@@ -88,6 +92,10 @@ export const DatasetRecordSchema = z
       }),
     metrics: z.record(z.string(), z.number()).optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
+    raw: z.record(z.string(), z.unknown()).optional().openapi({
+      description:
+        "Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested.",
+    }),
   })
   .openapi("DatasetRecord");
 
@@ -128,6 +136,40 @@ export const DatasetSchema = z
   .openapi("Dataset");
 
 export type Dataset = z.infer<typeof DatasetSchema>;
+
+export const DatasetVersionSummarySchema = z
+  .object({
+    version: z.number().int().min(0),
+    state: z.enum(["pending", "ready", "superseded"]),
+    created_at: IsoTimestampSchema,
+    ready_at: nullable(IsoTimestampSchema),
+    record_count: nullable(z.number().int().min(0)).openapi({
+      description:
+        "Total after folding, or null when the version never folded.",
+    }),
+    record_count_exact: z.boolean(),
+    kind: z.enum([
+      "created",
+      "push",
+      "import",
+      "sync",
+      "score",
+      "filter",
+      "unknown",
+    ]),
+    job_id: nullable(z.string()),
+    provider: nullable(z.string()),
+    counts: nullable(
+      z.object({
+        new_rows: z.number().int().min(0).optional(),
+        updated_rows: z.number().int().min(0).optional(),
+        written_rows: z.number().int().min(0).optional(),
+      }),
+    ),
+  })
+  .openapi("DatasetVersionSummary");
+
+export type DatasetVersionSummary = z.infer<typeof DatasetVersionSummarySchema>;
 
 export const CreateDatasetRequestSchema = z
   .strictObject({
@@ -458,6 +500,8 @@ export const ImportJobSchema = z
       description:
         "Records this import added to the dataset (score updates for existing records add none).",
     }),
+    sync: SourceSyncStatsSchema.optional(),
+    sync_request: SourceSyncInvocationSchema.optional(),
     dropped_count: z.number().int().min(0).openapi({
       description: "Rows that couldn't be imported; `drop_reasons` says why.",
     }),
@@ -565,6 +609,9 @@ export const CreateExportRequestSchema = z
       description: "Version to export (default: the latest ready version).",
     }),
     format: ExportFormatSchema.default("jsonl"),
+    include_raw: z.boolean().optional().openapi({
+      description: "Include the original provider objects when present.",
+    }),
   })
   .openapi("CreateDatasetExportRequest");
 
@@ -574,6 +621,7 @@ export const DatasetExportSchema = z
     dataset: SlugSchema,
     version: z.number().int().min(0),
     format: ExportFormatSchema,
+    include_raw: z.boolean().optional(),
     status: z.enum(["queued", "running", "completed", "failed", "cancelled"]),
     files: z
       .array(

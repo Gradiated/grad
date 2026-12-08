@@ -16,6 +16,7 @@ Docs: https://docs.braintrust.dev/reference/btql, https://docs.braintrust.dev/ap
 
 from __future__ import annotations
 
+import math
 import re
 from functools import cached_property
 
@@ -92,6 +93,13 @@ class BraintrustProvider(Provider):
             where.append(f"created < {_quote(self.window_end() or '')}")
         return where
 
+    def object_revision(self, raw: Raw) -> str | None:
+        transaction = str(raw.get("_xact_id") or "")
+        return transaction if transaction.isdigit() else super().object_revision(raw)
+
+    def object_project(self, raw: Raw) -> str:
+        return self.__dict__.get("project_id") or super().object_project(raw)
+
     @classmethod
     def detect(cls, row: Raw) -> bool:
         return "span_attributes" in row or "root_span_id" in row or ("input" in row and "expected" in row)
@@ -122,4 +130,14 @@ class BraintrustProvider(Provider):
             tags=raw.get("tags") or None,
             name=attrs.get("name"),
         )
+        metrics = raw.get("metrics")
+        if isinstance(metrics, dict):
+            prefix = "" if attrs.get("type") == "llm" else "trace_"
+            fields = {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens", "total_tokens": "tokens", "cost_usd": "estimated_cost"}
+            mapped = {
+                f"{prefix}{key}": value for key, field in fields.items()
+                if isinstance(value := metrics.get(field), (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+            }
+            if mapped:
+                record["metrics"] = mapped
         return record

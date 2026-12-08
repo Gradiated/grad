@@ -471,7 +471,7 @@ describe("sources", () => {
     // A train-only claim never sees it; an import claim gets the plaintext key.
     expect(await worker.claim({ kinds: ["train"] })).toBeNull();
     const job = await claimImport();
-    expect(job.import?.source).toEqual({
+    expect(job.import?.source).toMatchObject({
       kind: "provider",
       source_id: source.id,
       provider: "langfuse",
@@ -614,6 +614,112 @@ describe("sources", () => {
       (await t.json<{ version: number }>("/v1/datasets/support-prod")).body
         .version,
     ).toBe(before);
+  });
+
+  it("fences sparse source publication to its snapshot and keeps no-op versions unchanged", async () => {
+    const source = (await addSource()).body;
+    const path = `/v1/sources/${source.id}/sync`;
+    const queued = await t.json(path, { body: {} });
+    expect(queued.body.sync_request).toEqual({
+      disposition: "queued",
+      retry_after_seconds: null,
+    });
+    const job = await claimImport();
+    expect(job.import?.source.dataset_version).toBe(0);
+    expect(
+      (await worker.records(job, 0, [record("provider-first")])).status,
+    ).toBe(200);
+    const dataset = await t.deps.store.datasets.get(
+      WORKSPACE_A,
+      "support-prod",
+    );
+    expect(dataset).not.toBeNull();
+    await t.deps.store.datasets.appendVersion({
+      datasetId: dataset!.id,
+      parts: [],
+    });
+
+    const sync = {
+      fetched_traces: 1,
+      fetched_scores: 0,
+      new_rows: 1,
+      updated_rows: 0,
+      deferred_rows: 0,
+      filtered_rows: 0,
+      sampled_out_rows: 0,
+      capped_rows: 0,
+      error_count: 0,
+      from: null,
+      to: "2026-12-01T10:00:00Z",
+      reconciled_from: null,
+      checkpoint: { traces: "2026-12-01T10:00:00Z" },
+      has_more: false,
+    };
+    const stale = await worker.complete(job, {
+      status: "completed",
+      import_summary: { watermark: sync.checkpoint, dataset_version: 0, sync },
+    });
+    expect(stale.status).toBe(409);
+    expect(
+      (
+        await sql("SELECT watermark FROM grad_sources WHERE id = $1", [
+          source.id,
+        ])
+      )[0]?.watermark,
+    ).toBeNull();
+    expect(
+      (
+        await sql(
+          "SELECT version FROM grad_datasets WHERE name = 'support-prod'",
+        )
+      )[0]?.version,
+    ).toBe(1);
+
+    await worker.complete(job, { status: "abandoned", reason: "worker_error" });
+    t.clock.advanceSeconds(61);
+    const retried = await claimImport();
+    expect(retried.id).toBe(job.id);
+    expect(retried.import?.source.dataset_version).toBe(1);
+    expect(
+      (await worker.records(retried, 0, [record("provider-first")])).status,
+    ).toBe(200);
+    const applied = await worker.complete(retried, {
+      status: "completed",
+      import_summary: { watermark: sync.checkpoint, dataset_version: 1, sync },
+    });
+    expect(applied.status).toBe(200);
+    expect(applied.body.import).toMatchObject({
+      imported_count: 1,
+      dataset_version: 2,
+      sync,
+    });
+    expect(
+      (
+        await sql("SELECT watermark FROM grad_sources WHERE id = $1", [
+          source.id,
+        ])
+      )[0]?.watermark,
+    ).toEqual(sync.checkpoint);
+
+    t.clock.advanceSeconds(61);
+    await t.json(path, { body: {} });
+    const identical = await claimImport();
+    const noop = await worker.complete(identical, {
+      status: "completed",
+      import_summary: { dataset_version: 2, sync: { ...sync, new_rows: 0 } },
+    });
+    expect(noop.status).toBe(200);
+    expect(noop.body.import).toMatchObject({
+      imported_count: 0,
+      dataset_version: null,
+    });
+    expect(
+      (
+        await sql(
+          "SELECT version FROM grad_datasets WHERE name = 'support-prod'",
+        )
+      )[0]?.version,
+    ).toBe(2);
   });
 
   it("counts merged records: score updates add none, a full sync restarts the count", async () => {

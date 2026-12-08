@@ -2962,6 +2962,74 @@ fn usage_list_filters_and_resolves_names() {
 }
 
 #[test]
+fn source_repair_replay_and_feedback_counts() {
+    let srv = MockServer::start(|r| {
+        let job = json!({
+            "id": "imp_feedback", "status": "completed", "dataset": "support-prod",
+            "dataset_version": 3, "imported_count": 0, "source": {"kind": "provider", "provider": "langfuse"},
+            "sync": {"fetched_traces": 0, "fetched_scores": 1, "new_rows": 0, "updated_rows": 1,
+                     "filtered_rows": 0, "deferred_rows": 0, "sampled_out_rows": 0, "capped_rows": 0,
+                     "error_count": 0, "from": "2026-11-25T00:00:00Z", "to": "2026-11-26T00:00:00Z",
+                     "reconciled_from": null, "checkpoint": {}, "has_more": false},
+        });
+        match (r.method.as_str(), r.path()) {
+            ("POST", "/v1/sources/src_sync/sync") => {
+                let mut result = job;
+                result["sync_request"] =
+                    json!({"disposition": "reused", "retry_after_seconds": 18});
+                Reply::json(202, result)
+            }
+            ("GET", "/v1/imports/imp_feedback") => Reply::json(200, job),
+            ("GET", "/v1/datasets/support-prod") => Reply::json(
+                200,
+                json!({"name": "support-prod", "version": 3, "ready_version": 3}),
+            ),
+            _ => Reply::problem(404, "not_found", "nope"),
+        }
+    });
+    let sb = Sandbox::new("source-repair");
+    let url = Some(srv.url.as_str());
+    let from = "2026-11-25T00:00:00Z";
+    let to = "2026-11-26T00:00:00Z";
+    let r = run(
+        sb.grad(url),
+        &[
+            "sources", "sync", "src_sync", "--from", from, "--to", to, "--wait", "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/sources/src_sync/sync")
+            .unwrap()
+            .json(),
+        json!({"full": false, "from": from, "to": to})
+    );
+    assert_eq!(r.json()["data"]["sync_request"]["retry_after_seconds"], 18);
+    assert_eq!(r.json()["data"]["sync"]["updated_rows"], 1);
+
+    let r = run(sb.grad(url), &["sources", "sync", "src_sync", "--replay"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Retry in 18s"));
+    assert_eq!(
+        srv.last("POST", "/v1/sources/src_sync/sync")
+            .unwrap()
+            .json(),
+        json!({"full": false, "replay": true})
+    );
+
+    let r = run(sb.grad(url), &["imports", "get", "imp_feedback"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("0 new, 1 updated (version 3)"));
+    assert!(r.stdout.contains("0 traces, 1 scores"));
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_sync", "--from", from],
+    );
+    expect(&r, 2);
+    assert_eq!(srv.count("POST", "/v1/sources/src_sync/sync"), 2);
+}
+
+#[test]
 fn sources_add_list_sync_and_remove() {
     let srv = sources_api();
     let sb = Sandbox::new("sources");
@@ -3402,6 +3470,31 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let target = record.clone();
     let srv = MockServer::start(move |request| match request.path() {
         "/v1/datasets/support-prod" => Reply::json(200, metadata.clone()),
+        "/v1/datasets/support-prod/versions" => Reply::json(
+            200,
+            json!({"data": [{"version": 3, "state": "ready", "record_count": 2,
+                    "record_count_exact": false, "kind": "sync", "created_at": "2026-11-25T09:00:00Z",
+                    "ready_at": "2026-11-25T09:00:01Z", "job_id": "imp_2",
+                    "counts": {"new_rows": 0, "updated_rows": 1}}], "next_cursor": null}),
+        ),
+        "/v1/datasets/support-prod/records" if request.query().contains("id=rec_2") => {
+            let mut record = target.clone();
+            if request.query().contains("include_raw=true") {
+                record["raw"] = json!({"mapper_version": 1, "objects": [{"id": "provider_2"}]});
+            }
+            Reply::json(
+                200,
+                json!({"dataset": "support-prod", "version": 3, "total": 1,
+                       "data": [record], "next_cursor": null}),
+            )
+        }
+        "/v1/datasets/support-prod/records" if request.query().contains("id=rec_missing") => {
+            Reply::json(
+                200,
+                json!({"dataset": "support-prod", "version": 3, "total": 0,
+                                    "data": [], "next_cursor": null}),
+            )
+        }
         "/v1/datasets/support-prod/records" if request.query().contains("cursor=second") => {
             Reply::json(
                 200,
@@ -3433,9 +3526,21 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     expect(&r, 0);
     assert!(r.stdout.contains("ready version  3"), "{}", r.stdout);
     assert!(r.stdout.contains("support-unfiltered"), "{}", r.stdout);
+    assert!(r.stdout.contains("grad datasets versions support-prod"));
     assert!(r
         .stdout
         .contains("grad datasets export support-prod --format csv"));
+
+    let r = run(sb.grad(url), &["datasets", "versions", "support-prod"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("imp_2"));
+    assert!(r.stdout.contains("~2"));
+    let r = run(
+        sb.grad(url),
+        &["datasets", "versions", "support-prod", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["data"][0]["counts"]["updated_rows"], 1);
 
     let r = run(
         sb.grad(url),
@@ -3476,7 +3581,15 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
 
     let r = run(
         sb.grad(url),
-        &["datasets", "record", "support-prod", "rec_2", "--json"],
+        &[
+            "datasets",
+            "record",
+            "support-prod",
+            "rec_2",
+            "--version",
+            "3",
+            "--json",
+        ],
     );
     expect(&r, 0);
     assert_eq!(
@@ -3488,8 +3601,28 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let request = srv
         .last("GET", "/v1/datasets/support-prod/records")
         .unwrap();
-    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("id=rec_2"));
     assert!(request.query().contains("version=3"));
+    assert!(!request.query().contains("include_raw"));
+
+    let r = run(
+        sb.grad(url),
+        &[
+            "datasets",
+            "record",
+            "support-prod",
+            "rec_2",
+            "--version",
+            "3",
+            "--raw",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        r.json()["data"]["record"]["raw"]["objects"][0]["id"],
+        "provider_2"
+    );
 
     let r = run(
         sb.grad(url),

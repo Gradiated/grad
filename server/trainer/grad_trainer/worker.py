@@ -1564,6 +1564,19 @@ class TrainerWorker:
                 raise _StopImport()
             return self._post(state, "source-page", {"cursor": cursor}, attempts=5)
 
+        def source_records(
+            ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None,
+        ) -> dict[str, Any]:
+            if state.stop.is_set():
+                raise _StopImport()
+            return self._post(state, "source-records", {
+                "version": source["dataset_version"],
+                "ids": ids,
+                "metadata_only": metadata_only,
+                "cursor": cursor,
+                **({"replay_version": replay_version} if replay_version is not None else {}),
+            }, attempts=5)
+
         work = job_dir / "work"
         work.mkdir()
         forced = None if connector in (None, "auto") else str(connector)
@@ -1586,12 +1599,20 @@ class TrainerWorker:
                 summary = bulk.summary
                 parts.dropped, parts.reasons = bulk.dropped, bulk.reasons
             else:
+                options: dict[str, Any] = (
+                    {"source_records": source_records}
+                    if runner is connector_import_runner and source.get("dataset_version") is not None
+                    else {}
+                )
+                if runner is connector_import_runner and source.get("manifest") is not None:
+                    options["manifest_download"] = self.client.download_planned
                 summary = runner.run(
                     source,
                     forced,
                     emit_batch=emit_batch,
                     workdir=work,
                     source_page=source_page,
+                    **options,
                 )
                 parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
@@ -1601,15 +1622,16 @@ class TrainerWorker:
                 raise LeaseLost() from None
             return self._complete(state, {"status": "abandoned"})
         except Exception as exc:
+            if isinstance(exc, ServerError) and exc.code == "source_dataset_version_changed":
+                return self._retry_later(state, "the dataset changed during the sync")
             if _transient(exc):  # another attempt restages from scratch (this one's parts are dropped)
                 return self._retry_later(state, redact(str(exc), *secrets))
             return self._complete(
                 state,
                 {"status": "failed", "error": redact(str(exc), *secrets)[:4000] or type(exc).__name__},
             )
-        return self._complete(
-            state,
-            {
+        try:
+            return self._complete(state, {
                 "status": "completed",
                 "import_summary": {
                     "dropped_count": int(summary.skipped) + parts.dropped,
@@ -1618,9 +1640,16 @@ class TrainerWorker:
                         for e in [*summary.errors, *parts.reasons][:101]
                     ],
                     **({"watermark": summary.watermark, "traces": int(summary.traces)} if summary.watermark is not None else {}),
+                    **({"sync": summary.sync, "dataset_version": summary.dataset_version}
+                       if summary.sync is not None else {}),
                 },
-            },
-        )
+            })
+        except ServerError as exc:
+            if exc.code == "source_dataset_version_changed":
+                return self._retry_later(state, "the dataset changed during the sync")
+            if exc.code == "source_removed":
+                return self._complete(state, {"status": "failed", "error": exc.detail})
+            raise
 
 
 def _transient(exc: BaseException) -> bool:

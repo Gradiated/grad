@@ -1,4 +1,4 @@
-import type { z } from "@hono/zod-openapi";
+import { z } from "@hono/zod-openapi";
 
 import type { AuthPrincipal, TracesPage } from "../adapters.js";
 import {
@@ -10,6 +10,7 @@ import {
   type ImportJob,
   type Source,
   type SourceProviderKind,
+  type SyncSourceRequestSchema,
 } from "../contracts.js";
 import { CronError, parseCron } from "../cron.js";
 import type { AppDependencies } from "../deps.js";
@@ -42,9 +43,15 @@ import {
 import type { IntegrationService } from "./integrations.js";
 import { cloudFilters, effectiveFilters } from "./source-filters.js";
 import { leased } from "./jobs.js";
+import { createPlanReader, START } from "../segments/read.js";
+import { rowToRecord } from "../segments/format.js";
+import { storeSegment, versionPlan } from "./dataset-plan.js";
+import { stagingKey, type UploadService } from "./uploads.js";
 
 type CreateSourceBody = z.infer<typeof CreateSourceRequestSchema>;
 type UpdateSourceBody = z.infer<typeof UpdateSourceRequestSchema>;
+type SyncSourceBody = z.infer<typeof SyncSourceRequestSchema>;
+type SyncDisposition = "queued" | "active" | "reused";
 
 /** What a completed sync reports back (the import summary's source fields). */
 interface SyncSummary {
@@ -137,6 +144,7 @@ interface SyncRequest {
   job: ImportJob;
   /** Seconds until a new sync may start; null when this one is new or active. */
   retryAfter: number | null;
+  disposition: SyncDisposition;
 }
 
 /** A paused source active again, with a fresh failure count and schedule (call holding its row lock). */
@@ -181,7 +189,11 @@ export interface SourceService {
    * queued or running (a full request then runs right after it), or, within
    * a minute of the last sync's start, that sync with `retryAfter`.
    */
-  sync(workspaceId: string, id: string, full: boolean): Promise<SyncRequest>;
+  sync(
+    workspaceId: string,
+    id: string,
+    body: SyncSourceBody,
+  ): Promise<SyncRequest>;
   /** Enqueues due scheduled syncs (SKIP LOCKED: safe on every replica). */
   tick(now: Date): Promise<number>;
 
@@ -213,6 +225,19 @@ export interface SourceService {
     jobId: string,
     input: { worker_id: string; attempt: number; cursor: string | null },
   ): Promise<TracesPage>;
+  readRecordsFor(
+    principal: AuthPrincipal,
+    jobId: string,
+    input: {
+      worker_id: string;
+      attempt: number;
+      version: number;
+      replay_version?: number | undefined;
+      ids: string[];
+      metadata_only: boolean;
+      cursor: string | null;
+    },
+  ): Promise<{ records: Record<string, unknown>[]; cursor: string | null }>;
 }
 
 /** Why a sync failed, when it isn't the provider's doing. */
@@ -263,6 +288,7 @@ export const createSourceService = (
   deps: AppDependencies,
   collaborators: {
     integrations: IntegrationService;
+    uploads: UploadService;
     /** Queues the fold that makes a committed version readable. */
     requestFold?: (dataset: {
       id: string;
@@ -271,7 +297,14 @@ export const createSourceService = (
   },
 ): SourceService => {
   const { store, clock, settings } = deps;
-  const { integrations, requestFold } = collaborators;
+  const { integrations, requestFold, uploads } = collaborators;
+  const reader = createPlanReader({ open: storeSegment(deps.storage) });
+  const usesChangeCursor = (provider: string) =>
+    provider === "braintrust" || provider === "gradiated";
+  const reconciliationSeconds = (source: SourceRecord) =>
+    usesChangeCursor(source.provider)
+      ? 0
+      : settings.sourceReconciliationSeconds;
 
   const lastSync = async (
     source: SourceRecord,
@@ -310,6 +343,7 @@ export const createSourceService = (
       consecutive_failures: source.consecutive_failures,
       pending_full: source.pending_full,
       last_synced_at: source.last_synced_at,
+      reconciliation_seconds: reconciliationSeconds(source),
       last_sync: job
         ? {
             import_id: job.id,
@@ -319,6 +353,7 @@ export const createSourceService = (
             error: job.error,
             created_at: job.created_at,
             finished_at: job.finished_at,
+            ...(job.sync ? { sync: job.sync } : {}),
           }
         : null,
       created_at: source.created_at,
@@ -380,13 +415,18 @@ export const createSourceService = (
     full: boolean,
     force = false,
     scheduled = false,
-  ): Promise<{ job: ImportJobRecord; retryAfter: number | null }> => {
+    options: Pick<SyncSourceBody, "from" | "to" | "replay" | "manifest"> = {},
+  ): Promise<{
+    job: ImportJobRecord;
+    retryAfter: number | null;
+    disposition: SyncDisposition;
+  }> => {
     const current = await lastSync(source);
     if (current && ACTIVE.has(current.status)) {
       if (full && current.source.full !== true && !source.pending_full) {
         await store.sources.update(source.id, { pending_full: true });
       }
-      return { job: current, retryAfter: null };
+      return { job: current, retryAfter: null, disposition: "active" };
     }
     if (current && !force) {
       const interval = settings.sourceSyncIntervalSeconds;
@@ -394,14 +434,29 @@ export const createSourceService = (
         Date.parse(current.created_at) +
         interval * 1000 -
         clock.now().getTime();
-      if (wait > 0) return { job: current, retryAfter: Math.ceil(wait / 1000) };
+      if (wait > 0)
+        return {
+          job: current,
+          retryAfter: Math.ceil(wait / 1000),
+          disposition: "reused",
+        };
     }
 
     const payload: SyncPayload = {
       kind: "provider",
       source_id: source.id,
       provider: source.provider,
-      full: full || source.pending_full,
+      full:
+        full ||
+        (!options.from &&
+          !options.replay &&
+          !options.manifest &&
+          source.pending_full),
+      ...(options.from && options.to
+        ? { from: options.from, to: options.to }
+        : {}),
+      ...(options.replay ? { replay: true } : {}),
+      ...(options.manifest ? { manifest: options.manifest } : {}),
       ...(scheduled ? { scheduled: true } : {}),
     };
     const job = await store.imports.create({
@@ -415,10 +470,10 @@ export const createSourceService = (
     });
     await store.sources.update(source.id, {
       sync_job_id: job.id,
-      pending_full: false,
+      pending_full: payload.full ? false : source.pending_full,
     });
 
-    return { job, retryAfter: null };
+    return { job, retryAfter: null, disposition: "queued" };
   };
 
   /**
@@ -679,8 +734,50 @@ export const createSourceService = (
       if (!removed) throw notFound("source", id);
     },
 
-    sync: async (workspaceId, id, full) => {
+    sync: async (workspaceId, id, body) => {
       const source = await load(workspaceId, id);
+      const { from, to, full, replay, manifest } = body;
+      if (
+        Boolean(from) !== Boolean(to) ||
+        (from && to && Date.parse(from) >= Date.parse(to))
+      ) {
+        throw invalid(
+          "invalid_sync_range",
+          "Provide both from and to with from earlier than to.",
+        );
+      }
+      if (
+        [Boolean(from), full, Boolean(replay), Boolean(manifest)].filter(
+          Boolean,
+        ).length > 1
+      ) {
+        throw invalid(
+          "invalid_sync_mode",
+          "Choose one of a repair range, full rescan, mapping replay, or Langfuse manifest.",
+        );
+      }
+      if (manifest && source.provider !== "langfuse") {
+        throw invalid(
+          "source_manifest_unsupported",
+          "Blob export manifests are supported for Langfuse sources.",
+        );
+      }
+      if (
+        manifest &&
+        new Set(manifest.files.map(({ key }) => key)).size !==
+          manifest.files.length
+      ) {
+        throw invalid(
+          "invalid_source_manifest",
+          "Stage each manifest file key once.",
+        );
+      }
+      if (from && usesChangeCursor(source.provider)) {
+        throw invalid(
+          "source_repair_unsupported",
+          "This provider uses a change cursor. Use a full rescan to repair its history.",
+        );
+      }
       if (source.provider === "gradiated" && !deps.traces)
         throw sourceUnavailable();
       const removed = removedReason(source);
@@ -694,14 +791,21 @@ export const createSourceService = (
         throw providerRemoved(removed);
       }
 
-      const { job, retryAfter } = await store.transaction(async () => {
-        const locked = await store.sources.lock(workspaceId, id);
-        if (!locked) throw notFound("source", id);
+      const { job, retryAfter, disposition } = await store.transaction(
+        async () => {
+          const locked = await store.sources.lock(workspaceId, id);
+          if (!locked) throw notFound("source", id);
 
-        return enqueue(await resume(locked), full);
-      });
+          return enqueue(await resume(locked), full, false, false, {
+            from,
+            to,
+            replay,
+            manifest,
+          });
+        },
+      );
 
-      return { job: toPublicImport(job), retryAfter };
+      return { job: toPublicImport(job), retryAfter, disposition };
     },
 
     tick: async (now) => {
@@ -730,7 +834,30 @@ export const createSourceService = (
 
       let host: string | null = null;
       let secret: string | null = null;
-      if (source.integration_id !== null) {
+      const dataset = await store.datasets.getById(
+        job.workspace_id,
+        source.dataset_id,
+      );
+      if (!dataset) throw notFound("dataset", source.dataset_id);
+      if (payload.manifest && source.integration_name !== null) {
+        const integration = await integrations
+          .byName(source.workspace_id, source.integration_name)
+          .catch((error: unknown) => {
+            if (
+              error instanceof ApiError &&
+              error.code === "integration_not_found"
+            )
+              throw integrationDeleted(source);
+            throw error;
+          });
+        if (integration.id !== source.integration_id)
+          throw integrationDeleted(source);
+        host = integration.host;
+      } else if (
+        source.integration_id !== null &&
+        !payload.replay &&
+        !payload.manifest
+      ) {
         const resolved = await integrations
           .credentials(source.workspace_id, source.integration_id, {
             use: `${source.provider} source`,
@@ -747,6 +874,36 @@ export const createSourceService = (
         secret = resolved.value;
       }
 
+      const manifest = payload.manifest;
+      const staged = async (uploadId: string, limit?: number) => {
+        const blob = await uploads.commit(uploadId, (sha) =>
+          stagingKey(job.workspace_id, sha),
+        );
+        if (limit !== undefined && blob.sizeBytes > limit) {
+          throw invalid(
+            "invalid_source_manifest",
+            "The staged Langfuse manifest exceeds 64 KiB.",
+          );
+        }
+        return {
+          download_url: await uploads.downloadUrl(blob.key),
+          size_bytes: blob.sizeBytes,
+        };
+      };
+
+      const manifestClaim = manifest
+        ? {
+            ...manifest,
+            ...(await staged(manifest.upload_id, 64 * 1024)),
+            files: await Promise.all(
+              manifest.files.map(async (file) => ({
+                ...file,
+                ...(await staged(file.upload_id)),
+              })),
+            ),
+          }
+        : null;
+
       return {
         kind: "provider",
         source_id: source.id,
@@ -754,11 +911,19 @@ export const createSourceService = (
         host,
         secret,
         project: source.project,
+        project_scope: source.integration_id ?? source.workspace_id,
         filters: source.filters,
         sample_rate: source.sample_rate,
         max_records: syncBudget(source, clock.now()),
         watermark: payload.full ? null : source.watermark,
+        ...(payload.full ? { merge_watermark: source.watermark } : {}),
         full: payload.full,
+        from: payload.from ?? null,
+        to: payload.to ?? null,
+        replay: payload.replay ?? false,
+        ...(manifestClaim ? { manifest: manifestClaim } : {}),
+        dataset_version: dataset.version,
+        reconciliation_seconds: reconciliationSeconds(source),
       };
     },
 
@@ -898,6 +1063,104 @@ export const createSourceService = (
         cursor,
         limit: 500,
       });
+    },
+    readRecordsFor: async (principal, jobId, input) => {
+      const job = leased(
+        principal,
+        jobId,
+        await store.imports.getById(jobId),
+        input,
+      );
+      const source = syncPayloadOf(job);
+      const current = await store.sources.getById(source.source_id);
+      if (!current || current.sync_job_id !== job.id) {
+        throw conflict(
+          "source_removed",
+          "The source no longer owns this sync.",
+        );
+      }
+      if (current.pending_records > 0) {
+        await store.transaction(async () => {
+          const locked = await store.sources.lock(
+            job.workspace_id,
+            source.source_id,
+          );
+          if (locked?.sync_job_id === job.id) await commitWaiting(locked);
+        });
+      }
+      const dataset = await store.datasets.getById(
+        job.workspace_id,
+        job.dataset_id,
+      );
+      if (!dataset || dataset.version !== input.version) {
+        throw conflict(
+          "source_dataset_version_changed",
+          "Retry against the latest dataset version.",
+        );
+      }
+      if (dataset.ready_version !== dataset.version) {
+        await requestFold?.(dataset);
+        throw unavailable(
+          "source_dataset_pending",
+          "Wait for the latest dataset version to become readable.",
+        );
+      }
+      if (
+        input.replay_version !== undefined &&
+        (!source.replay ||
+          input.ids.length > 0 ||
+          input.metadata_only ||
+          input.replay_version > input.version)
+      ) {
+        throw invalid(
+          "invalid_replay_version",
+          "Choose a pinned version for replay discovery only.",
+        );
+      }
+      const requested = input.replay_version ?? input.version;
+      const version = await store.datasets.getVersion(
+        job.dataset_id,
+        requested,
+      );
+      if (!version) throw notFound("dataset_version", String(requested));
+      const plan = versionPlan(version);
+      if (input.replay_version === undefined) {
+        const rows = await reader.byIds(plan, input.ids, {
+          metadataOnly: input.metadata_only,
+        });
+        return { records: rows.map((row) => rowToRecord(row)), cursor: null };
+      }
+
+      const Cursor = z.object({
+        bucket: z
+          .number()
+          .int()
+          .min(0)
+          .max(2 ** plan.bits),
+        phase: z.union([z.literal(0), z.literal(1)]),
+        file: z.number().int().min(0),
+        row: z.number().int().min(0),
+      });
+      let start = START;
+      if (input.cursor !== null) {
+        try {
+          start = Cursor.parse(JSON.parse(input.cursor));
+        } catch {
+          throw invalid(
+            "invalid_replay_cursor",
+            "Retry mapping replay from its first page.",
+          );
+        }
+      }
+      const records: Record<string, unknown>[] = [];
+      for await (const { row, next } of reader.rows(plan, start, {
+        includeHidden: true,
+      })) {
+        records.push(rowToRecord(row));
+        if (records.length === 64)
+          return { records, cursor: JSON.stringify(next) };
+      }
+      return { records, cursor: null };
     },
   };
 };

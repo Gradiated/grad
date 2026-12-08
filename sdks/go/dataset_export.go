@@ -59,6 +59,8 @@ type DownloadOptions struct {
 	Format DownloadFormat
 	// Version to download (default: the latest ready version).
 	Version int
+	// IncludeRaw exports stored provider payloads.
+	IncludeRaw bool
 	// Wait configures polling of the export job.
 	Wait []WaitOption
 }
@@ -79,7 +81,11 @@ func (s *DatasetsService) Download(ctx context.Context, name, path string, o Dow
 		return "", err
 	}
 	wf := generated.DatasetExportFormat(format)
-	e, err := api.CreateDatasetExport(ctx, name, &generated.CreateDatasetExportRequest{Version: optInt(o.Version), Format: &wf})
+	req := &generated.CreateDatasetExportRequest{Version: optInt(o.Version), Format: &wf}
+	if o.IncludeRaw {
+		req.IncludeRaw = ptr(true)
+	}
+	e, err := api.CreateDatasetExport(ctx, name, req)
 	if err != nil {
 		return "", err
 	}

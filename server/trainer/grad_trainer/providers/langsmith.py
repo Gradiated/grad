@@ -78,6 +78,9 @@ class LangSmithProvider(Provider):
         rows = self.items({"list": body}, "list")
         return Page(rows, str(offset + len(rows)) if len(rows) == limit else None)
 
+    def object_project(self, raw: Raw) -> str:
+        return self.__dict__.get("project_id") or super().object_project(raw)
+
     @classmethod
     def detect(cls, row: Raw) -> bool:
         return "inputs" in row and "outputs" in row

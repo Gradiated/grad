@@ -33,8 +33,8 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 
 ## Records and the merge rule
 
-A `DatasetRecord` (`server/api/src/contracts/datasets.ts`) is unchanged on the wire. Stored
-rows are of two kinds:
+A `DatasetRecord` (`server/api/src/contracts/datasets.ts`) can include versioned provider data in
+`raw`. Stored rows are of two kinds:
 
 - `record`: a full record (content plus optional `scores` and `expected_output`).
 - `update`: a score update (`dataset.score()`, eval scoring, a source's late feedback). It has
@@ -53,9 +53,9 @@ A dataset's merged view holds one record per `id`:
    record is visible only once its merged scores pass the rule, and the key is removed from
    what readers see. Folds keep records that don't pass yet, since a later score may admit
    them.
-6. **Reset**: a full source resync drops everything before it. The writer drops rows before
-   the marker within its own part and sets `resets` on the part. The fold starts over from the
-   last resetting part.
+6. **Legacy reset**: the writer drops rows before a reset marker within its part and sets `resets`
+   on the part. The fold starts over from the last resetting part. A source's current full rescan
+   merges the fetched history and leaves records missing from the response alone.
 
 "Latest" means ingestion order: part order in the version, then `seq` within the part.
 
@@ -67,6 +67,25 @@ before the trace and by the trace itself.
 
 Every row has an id. Writers give id-less records a deterministic id (`pushRecordIds`,
 `PartWriter`).
+
+## Provider syncs
+
+Provider sync compares revision fingerprints from the affected IDs' Parquet buckets before
+reading payloads. A changed row holds the remapped training fields and versioned provider objects.
+The provider snapshot replaces the previous provider mapping. Scores added by Grad scoring jobs
+continue to fold according to their write order. Rows with feedback but no eligible trace stay
+hidden until the sync can merge them with trace content.
+
+The worker stages bounded batches. The publish transaction checks that the dataset still matches
+the version the worker used, commits the changed Parquet parts, and advances the source checkpoint.
+A lost race retries against a newer dataset version. An identical replay commits no parts and
+creates no dataset version. Timestamp repairs and recent reconciliation ranges use the same merge.
+Staged Langfuse manifests have an independent checkpoint.
+
+The version list reads the catalog and import outcome. Versions that never folded have no ready
+row count. A minor fold over a base can report an estimate, which the API marks as such.
+Record inspection can target one ID in a ready version. Default responses and exports omit `raw`.
+An explicit `include_raw` lets a caller retrieve the provider objects without changing the model input.
 
 ## Segment file format (`grad.dataset/2`)
 

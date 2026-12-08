@@ -9,6 +9,7 @@ import type {
   Checkpoint,
   Dataset,
   DatasetRecord,
+  DatasetVersionSummary,
   EnvironmentFormat,
   EnvironmentTaskMeta,
   EvalBaselineRef,
@@ -313,6 +314,11 @@ export interface DatasetRepository {
     datasetId: string,
     version: number,
   ): Promise<DatasetVersion | null>;
+  listVersions(
+    datasetId: string,
+    before: number | null,
+    limit: number,
+  ): Promise<DatasetVersionSummary[]>;
   /**
    * Stages batch `batch` of an import attempt once: false when (job,
    * attempt, batch) already exists (a worker retry). `part` is null when
@@ -345,6 +351,8 @@ export interface DatasetRepository {
     keepVersionIfEmpty?: boolean;
     /** A source sync: the source's settled parts go first, in the order they settled. */
     sourceId?: string;
+    /** A provider sync built its rows against exactly this version. */
+    expectedVersion?: number;
   }): Promise<{ dataset: Dataset; orphanKeys: string[]; created: boolean }>;
   /**
    * A source sync whose version waits (version_interval): its attempt's
@@ -702,6 +710,7 @@ export interface ImportPayload {
   detected_scores: string[];
   drop_reasons: string[];
   dataset_version: number | null;
+  sync?: ImportJob["sync"];
   /** Set for artifact imports (their dataset fields are empty). */
   artifact: ArtifactImportPayload | null;
 }
@@ -2226,6 +2235,7 @@ export interface DatasetJobPayload {
     filter?: Record<string, unknown>;
     sample?: { size: number; seed: number } | null;
     format?: "jsonl" | "parquet";
+    include_raw?: boolean;
   } | null;
   /** Export jobs: the files written (job blobs), once completed. */
   result: {

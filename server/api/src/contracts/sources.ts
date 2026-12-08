@@ -1,7 +1,13 @@
 import { z } from "@hono/zod-openapi";
 
-import { IsoTimestampSchema, nullable, SlugSchema } from "./common.js";
+import {
+  IsoTimestampSchema,
+  nullable,
+  Sha256HexSchema,
+  SlugSchema,
+} from "./common.js";
 import { IntegrationRefSchema, type RemovedProvider } from "./integrations.js";
+import { SourceSyncStatsSchema } from "./source-sync.js";
 
 // --- Sources ------------------------------------------------------------------
 
@@ -104,7 +110,7 @@ const RecordCapSchema = (period: string) =>
     .nullable()
     .optional()
     .openapi({
-      description: `At most this many new traces ${period}; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap.`,
+      description: `At most this many new visible records ${period}. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap.`,
     });
 
 const VersionIntervalSchema = z
@@ -114,7 +120,7 @@ const VersionIntervalSchema = z
   .max(7 * 86_400)
   .openapi({
     description:
-      "Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing.",
+      "Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes together with their checkpoint on every sync.",
     example: 900,
   });
 
@@ -145,7 +151,7 @@ export const UpdateSourceRequestSchema = z
   })
   .openapi("UpdateSourceRequest", {
     description:
-      "Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings).",
+      "Fields left out keep their value. Changes apply from the next sync. A full rescan merges provider history with the new settings.",
   });
 
 export const SourceSyncSchema = z
@@ -157,6 +163,7 @@ export const SourceSyncSchema = z
     error: z.string().nullable(),
     created_at: IsoTimestampSchema,
     finished_at: IsoTimestampSchema.nullable(),
+    sync: SourceSyncStatsSchema.optional(),
   })
   .openapi("SourceSync");
 
@@ -200,7 +207,7 @@ export const SourceSchema = z
     }),
     version_interval: z.number().int().min(0).openapi({
       description:
-        "Seconds between the dataset versions scheduled syncs commit (0: every sync).",
+        "Legacy scheduled-worker publish interval in seconds. Current workers publish their changes on every sync.",
     }),
     pending_records: z.number().int().min(0).openapi({
       description:
@@ -234,6 +241,10 @@ export const SourceSchema = z
     last_synced_at: IsoTimestampSchema.nullable().openapi({
       description: "When the last successful sync finished.",
     }),
+    reconciliation_seconds: z.number().int().min(0).optional().openapi({
+      description:
+        "How far back incremental syncs periodically reread time-ordered streams. Zero for providers with change cursors.",
+    }),
     last_sync: nullable(SourceSyncSchema).openapi({
       description: "The most recent sync, running or finished.",
     }),
@@ -247,11 +258,50 @@ export const SourceSchema = z
 
 export type Source = z.infer<typeof SourceSchema>;
 
+const SourceManifestFileSchema = z
+  .strictObject({
+    key: z.string().min(1).max(1024),
+    upload_id: Sha256HexSchema,
+  })
+  .openapi("SourceManifestFile");
+
+export const SourceManifestSchema = z
+  .strictObject({
+    key: z
+      .string()
+      .min(1)
+      .max(1024)
+      .openapi({ description: "The original Langfuse manifest object key." }),
+    upload_id: Sha256HexSchema,
+    files: z.array(SourceManifestFileSchema).max(16).openapi({
+      description:
+        "Staged uploads of the manifest's nonempty enriched observation and score files, matched by exact object key.",
+    }),
+  })
+  .openapi("SourceManifest");
+
+export type SourceManifest = z.infer<typeof SourceManifestSchema>;
+
 export const SyncSourceRequestSchema = z
   .strictObject({
     full: z.boolean().default(false).openapi({
       description:
-        "Rebuild the dataset from the provider as a new version (ignores the stored watermark).",
+        "Rescan the entire provider history using the same merge rules. A missing provider object does not remove a dataset record.",
+    }),
+    from: IsoTimestampSchema.optional().openapi({
+      description:
+        "Repair events with provider query timestamps at or after this time. Requires to; does not move the forward checkpoint.",
+    }),
+    to: IsoTimestampSchema.optional().openapi({
+      description: "Exclusive end of a repair range. Requires from.",
+    }),
+    replay: z.boolean().optional().openapi({
+      description:
+        "Remap raw provider objects stored in the dataset without fetching them from the provider.",
+    }),
+    manifest: SourceManifestSchema.optional().openapi({
+      description:
+        "Import a completed Langfuse blob export. Stage its JSON manifest and data files through POST /v1/uploads with purpose dataset_import. Repeat the same manifest to continue a bounded batch.",
     }),
   })
   .openapi("SyncSourceRequest");

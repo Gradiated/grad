@@ -1,6 +1,9 @@
 //! `grad sources`.
 
-use grad_sdk::{Client, Source, SourceOptions, SourceProvider, SourceUpdate, WaitOptions};
+use grad_sdk::{
+    Client, ImportJob, Source, SourceOptions, SourceProvider, SourceSyncOptions, SourceUpdate,
+    WaitOptions,
+};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -151,7 +154,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                         .map(when)
                         .unwrap_or_else(|| "-".into())
                 )),
-                None => out.line(format!("  Sync it with: grad sources sync {}", s.id)),
+                None => out.line(format!("  Sync it with: grad sources sync {} --wait", s.id)),
             }
             if limits(&s) != "-" {
                 out.line(format!("  Filters: {}", limits(&s)));
@@ -178,6 +181,12 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                 ),
                 ("status", status(&s)),
                 ("filters", limits(&s)),
+                (
+                    "recovery",
+                    s.reconciliation_seconds
+                        .map(|seconds| format!("last {seconds}s"))
+                        .unwrap_or_else(|| "-".into()),
+                ),
                 (
                     "today",
                     match s.max_records_per_day {
@@ -246,7 +255,7 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
             out.line(format!("✓ Updated source {} (from its next sync)", s.id));
             out.line(format!("  Filters: {}", limits(&s)));
             out.line(format!(
-                "  Traces already synced stay; rebuild with: grad sources sync {} --full",
+                "  Rescan all provider history with: grad sources sync {} --full",
                 s.id
             ));
             out.done(&s)
@@ -307,12 +316,47 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
         SourcesCmd::Sync {
             id,
             full,
+            from,
+            to,
+            replay,
             wait,
             timeout,
         } => {
             let c = ctx.client().await?;
-            let job = c.sources().sync(&id, full).await?;
-            if !wait {
+            let job = c
+                .sources()
+                .sync_with(
+                    &id,
+                    &SourceSyncOptions {
+                        full,
+                        range: from.zip(to),
+                        replay,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if let Some(request) = &job.sync_request {
+                match request.disposition.as_str() {
+                    "queued" => out.line(format!(
+                        "Queued sync {} for source {} into {}",
+                        job.id, id, job.dataset
+                    )),
+                    "active" => {
+                        out.line(format!("Source {} already has active sync {}", id, job.id))
+                    }
+                    "reused" => match request.retry_after_seconds {
+                        Some(seconds) => out.line(format!(
+                            "Sync cooldown returned existing job {} ({}). Retry in {}s.",
+                            job.id, job.status, seconds
+                        )),
+                        None => out.line(format!(
+                            "Sync cooldown returned existing job {} ({}).",
+                            job.id, job.status
+                        )),
+                    },
+                    _ => {}
+                }
+            } else if !wait {
                 match job.status.as_str() {
                     "queued" => out.line(format!(
                         "✓ {} sync {} of source {} into {}",
@@ -336,10 +380,12 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                         job.id, id, other
                     )),
                 }
+            }
+            if !wait {
                 out.line(format!("  Check it with: grad imports get {}", job.id));
                 return out.done(&job);
             }
-            wait_sync(ctx, &c, &job.id, timeout).await
+            wait_sync(ctx, &c, job, timeout).await
         }
         SourcesCmd::Delete { id } => {
             let c = ctx.client().await?;
@@ -350,13 +396,22 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
     }
 }
 
-async fn wait_sync(ctx: &Ctx, c: &Client, job_id: &str, timeout: u64) -> CliResult {
+async fn wait_sync(ctx: &Ctx, c: &Client, job: ImportJob, timeout: u64) -> CliResult {
+    let job_id = &job.id;
     on_interrupt(format!(
         "stopped waiting; sync {} keeps running (check it with `grad imports get {}`)",
         job_id, job_id
     ));
     let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));
-    let done = c.imports().wait(job_id, &opts).await?;
+    let mut done = match c.imports().wait(job_id, &opts).await {
+        Ok(done) => done,
+        Err(grad_sdk::Error::ImportFailed(mut failed)) => {
+            failed.sync_request = job.sync_request;
+            return Err(grad_sdk::Error::ImportFailed(failed).into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    done.sync_request = job.sync_request;
     print_import(&ctx.out, &done);
     ctx.out.done(&done)
 }

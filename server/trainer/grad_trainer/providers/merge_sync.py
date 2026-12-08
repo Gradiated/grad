@@ -1,0 +1,504 @@
+"""Merge bounded provider pages into a pinned version's Parquet state."""
+
+from __future__ import annotations
+
+import itertools
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Protocol
+
+from ..errors import PaginationLoopError, SourceAPIChangedError, SourceUnavailableError, SourceUnreachableError
+from ..parts import record_error
+from ..records import SCORE_FILTER, is_usable
+from ..segments import passes_score_filter, record_to_row
+from .base import Page, Provider, Raw, iso, parse_time
+from .filters import sampled
+from .langfuse_manifest import LangfuseManifestProvider
+from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects, revision_key
+from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY
+
+PROBE = "_grad_provider_revisions"
+OWNER = "_grad_source_id"
+PROJECT = "_grad_provider_project"
+POLICY = "_grad_source_filter"
+MAX_BATCH_PAGES = int(os.environ.get("GRAD_SOURCE_BATCH_PAGES") or 32)
+MAX_BATCH_BYTES = int(os.environ.get("GRAD_SOURCE_BATCH_BYTES") or 64 * 1024 * 1024)
+PROBE_IDS = 128
+LOOKUP_IDS = 32
+
+
+class Lookup(Protocol):
+    def __call__(
+        self, ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None, /
+    ) -> dict[str, Any]: ...
+
+
+@dataclass
+class Result:
+    from_: str | None = None
+    to: str | None = None
+    reconciled_from: str | None = None
+    fetched_traces: int = 0
+    fetched_scores: int = 0
+    new_rows: int = 0
+    updated_rows: int = 0
+    filtered_rows: int = 0
+    deferred_rows: int = 0
+    sampled_out_rows: int = 0
+    capped_rows: int = 0
+    error_count: int = 0
+    has_more: bool = False
+    errors: list[str] = field(default_factory=list)
+    checkpoint: dict[str, Any] = field(default_factory=dict)
+    records: int = 0
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "from": self.from_,
+            "to": self.to,
+            "reconciled_from": self.reconciled_from,
+            "fetched_traces": self.fetched_traces,
+            "fetched_scores": self.fetched_scores,
+            "new_rows": self.new_rows,
+            "updated_rows": self.updated_rows,
+            "filtered_rows": self.filtered_rows,
+            "deferred_rows": self.deferred_rows,
+            "sampled_out_rows": self.sampled_out_rows,
+            "capped_rows": self.capped_rows,
+            "error_count": self.error_count,
+            "checkpoint": self.checkpoint,
+            "has_more": self.has_more,
+        }
+
+    def error(self, message: str) -> None:
+        self.error_count += 1
+        if len(self.errors) < MAX_ERRORS:
+            self.errors.append(message)
+
+
+class Spool:
+    def __init__(self, path: Path) -> None:
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA cache_size = -4096")
+        self.db.execute("PRAGMA temp_store = FILE")
+        self.db.execute("""
+            CREATE TABLE objects (
+                record_id TEXT, kind TEXT, id TEXT,
+                rev_kind INTEGER, rev_len INTEGER, rev TEXT, digest TEXT, data TEXT,
+                id_hash BLOB,
+                PRIMARY KEY (record_id, kind, id)
+            ) WITHOUT ROWID
+        """)
+        self.db.execute("CREATE INDEX grouped ON objects (id_hash, record_id, kind, id)")
+
+    def add(self, rid: str, obj: ProviderObject) -> int:
+        data = json.dumps(
+            {
+                "provider": obj.provider,
+                "project": obj.project,
+                "trace_id": obj.trace_id,
+                "objects": [obj.to_wire()],
+                "version": 1,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self.db.execute(
+            """
+            INSERT INTO objects VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT (record_id, kind, id) DO UPDATE SET
+                rev_kind = excluded.rev_kind, rev_len = excluded.rev_len,
+                rev = excluded.rev, digest = excluded.digest, data = excluded.data
+            WHERE (excluded.rev_kind, excluded.rev_len, excluded.rev, excluded.digest) >
+                (objects.rev_kind, objects.rev_len, objects.rev, objects.digest)
+        """,
+            (
+                rid,
+                obj.kind,
+                obj.id,
+                *revision_key(obj.revision),
+                obj.hash,
+                data,
+                hashlib.md5(rid.encode()).digest()[:8],
+            ),
+        )
+        return len(data.encode())
+
+    def groups(self) -> Iterator[tuple[str, list[ProviderObject]]]:
+        rows = self.db.execute("SELECT record_id, data FROM objects ORDER BY id_hash, record_id, kind, id")
+        for rid, group in itertools.groupby(rows, key=lambda row: row[0]):
+            yield rid, [obj for _, data in group for obj in read_objects(json.loads(data))]
+
+    def close(self) -> None:
+        self.db.close()
+
+
+def _visible(record: Raw | None) -> bool:
+    if not record:
+        return False
+    metadata = record.get("metadata") or {}
+    if metadata.get("score_update") is True:
+        return False
+    return passes_score_filter(record_to_row(record, 0))
+
+
+def _covered(existing: Raw | None, incoming: list[ProviderObject]) -> bool:
+    revisions = (existing or {}).get("metadata", {}).get(PROBE)
+    if not isinstance(revisions, list):
+        return False
+    previous = {(kind, ident): (revision_key(rev), digest) for kind, ident, rev, digest in revisions}
+    return all((prior := previous.get((obj.kind, obj.id))) is not None and prior >= obj.order for obj in incoming)
+
+
+def _batched(items: Iterable[Any], n: int) -> Iterator[list[Any]]:
+    feed = iter(items)
+    while chunk := list(itertools.islice(feed, n)):
+        yield chunk
+
+
+class MergeSync:
+    def __init__(
+        self,
+        provider: Provider,
+        source: Raw,
+        lookup: Lookup,
+        emit_batch: Callable[[list[Raw]], None],
+        workdir: Path,
+        *,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        max_pages: int = MAX_BATCH_PAGES,
+        max_bytes: int = MAX_BATCH_BYTES,
+    ) -> None:
+        self.provider = provider
+        self.source = source
+        self.lookup = lookup
+        self.emit_batch = emit_batch
+        self.workdir = workdir
+        self.now = now()
+        self.max_pages = max(1, max_pages)
+        self.max_bytes = max(1, max_bytes)
+        self.watermark = dict(source.get("merge_watermark", source.get("watermark")) or {})
+        self.result = Result(checkpoint=dict(self.watermark))
+        self.deadline = time.monotonic() + MAX_SYNC_SECONDS
+        self.sample_rate = float(source.get("sample_rate", 1.0))
+        self.cap = source.get("max_records")
+        self.scope = source.get("source_id")
+        self.policy = content_hash(provider.spec.filters)
+        self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
+
+    def _ensure_time(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise SourceUnreachableError(
+                f"{self.provider.name} sync exceeded its job time limit; the checkpoint is unchanged"
+            )
+
+    def run(self) -> Result:
+        if self.source.get("replay"):
+            self._replay()
+            return self.result
+        if self.source.get("dataset_version"):
+            self.lookup([], True, None)
+        self.provider.set_deadline(self.deadline)
+        repair = self.source.get("from") is not None
+        full = self.source.get("full") is True
+        manifest = self.source.get("manifest")
+        explicit = repair or full or manifest is not None
+        key = "manifest_batch" if manifest is not None else "requested_batch" if explicit else "forward_batch"
+        mode = "manifest" if manifest is not None else "repair" if repair else "full" if full else "incremental"
+        batch = self.watermark.get(key)
+        targets = {"mode": mode, "from": self.source.get("from"), "to": self.source.get("to")}
+        if manifest is None:
+            targets["filter_policy"] = self.policy
+        if manifest is not None:
+            targets["manifest"] = {
+                "key": manifest["key"],
+                "upload_id": manifest["upload_id"],
+                "files": {file["key"]: file["upload_id"] for file in manifest["files"]},
+            }
+            if isinstance(batch, dict) and batch.get("request") != targets:
+                raise SourceUnavailableError(
+                    "Finish the previous manifest's batches before submitting a different export"
+                )
+        if not isinstance(batch, dict) or batch.get("request") != targets:
+            batch = self._start_batch(explicit, targets)
+        self.result.to = batch["until"] if not self.provider.cursor_watermark else None
+        self.result.from_ = batch["trace_since"] if not self.provider.cursor_watermark else None
+        if isinstance(self.provider, LangfuseManifestProvider):
+            self.result.from_, self.result.to = self.provider.window
+        self.result.reconciled_from = batch.get("reconciled_from")
+        until = parse_time(batch["until"])
+        assert until is not None
+        self.provider.set_sync_window(until)
+
+        spool = Spool(self.workdir / "provider-objects.sqlite")
+        try:
+            progressed = dict(batch)
+            for name in ("trace", "score"):
+                if not batch.get(f"{name}_done"):
+                    progressed.update(self._fetch(spool, batch, name, until))
+            for groups in _batched(spool.groups(), PROBE_IDS):
+                self._ensure_time()
+                self._merge(groups)
+        finally:
+            spool.close()
+
+        # When capped, repeat just this bounded page group. Already-published identities
+        # are free on retry, so raising the cap or a new UTC day drains the backlog.
+        if self.result.capped_rows:
+            progressed = batch
+        done = bool(progressed.get("trace_done") and progressed.get("score_done"))
+        self.result.has_more = not done
+        checkpoint = self.result.checkpoint
+        checkpoint["format"] = 2
+        if self.legacy:
+            checkpoint["legacy_ids"] = True
+        if not done:
+            checkpoint[key] = progressed
+        else:
+            checkpoint.pop(key, None)
+            if not repair and (not full or not checkpoint.get("traces")):
+                if self.provider.cursor_watermark:
+                    for name, stream in (("trace", "traces"), ("score", "scores")):
+                        if resume := progressed.get(f"{name}_resume"):
+                            checkpoint[f"manifest_{stream}" if manifest is not None else stream] = resume
+                else:
+                    checkpoint["traces"] = checkpoint["scores"] = batch["until"]
+                    if batch.get("reconciled_from") is not None or not batch["trace_since"]:
+                        checkpoint["rescanned"] = batch["until"]
+        return self.result
+
+    def _start_batch(self, explicit: bool, targets: Raw) -> Raw:
+        if targets.get("mode") == "manifest":
+            traces, scores = self.watermark.get("manifest_traces"), self.watermark.get("manifest_scores")
+        else:
+            traces = self.watermark.get("traces") if not explicit else targets.get("from")
+            scores = self.watermark.get("scores") if not explicit else targets.get("from")
+        until = parse_time(targets.get("to")) or self.now
+        reconciled_from = None
+        seconds = float(self.source.get("reconciliation_seconds", 3600))
+        last = parse_time(self.watermark.get("rescanned"))
+        every = min(RESCAN_EVERY, timedelta(seconds=seconds / 2))
+        if (
+            not explicit
+            and not self.provider.cursor_watermark
+            and seconds > 0
+            and (last is None or self.now - last >= every)
+        ):
+            horizon = self.now - timedelta(seconds=seconds)
+            trace_at, score_at = parse_time(traces), parse_time(scores)
+            traces = iso(min(trace_at, horizon)) if trace_at else None
+            scores = iso(min(score_at, horizon)) if score_at else None
+            if trace_at or score_at:
+                reconciled_from = iso(horizon)
+        return {
+            "request": targets,
+            "trace_since": traces,
+            "score_since": scores,
+            "until": iso(until),
+            "reconciled_from": reconciled_from,
+        }
+
+    def _fetch(self, spool: Spool, batch: Raw, stream: str, until: datetime) -> Raw:
+        scores = stream == "score"
+        fetch = self.provider.fetch_scores if scores else self.provider.fetch_traces
+        convert = self.provider.score_object if scores else self.provider.trace_object
+        cursor = batch.get(f"{stream}_cursor")
+        since = batch.get(f"{stream}_since")
+        lower = parse_time(since) if not self.provider.cursor_watermark else None
+        resume = batch.get(f"{stream}_resume")
+        seen: set[str] = set()
+        empty = 0
+        size = 0
+        restarted = False
+        for _ in range(self.max_pages):
+            self._ensure_time()
+            try:
+                page: Page = fetch(since, cursor)
+            except SourceAPIChangedError:
+                if cursor is None or restarted or self.provider.cursor_watermark:
+                    raise
+                # Some vendors expire pagination tokens. The pinned window can restart;
+                # a replay of objects it already published costs no rows or new versions.
+                cursor, resume, restarted = None, None, True
+                seen.clear()
+                page = fetch(since, None)
+            if scores:
+                self.result.fetched_scores += len(page.items)
+            else:
+                self.result.fetched_traces += len(page.items)
+            for raw in page.items:
+                try:
+                    item = convert(raw)
+                    if item is None:
+                        if not scores:
+                            self.result.error(f"{self.provider.name} observation has no trace identity")
+                        continue
+                    at = parse_time(self.provider.object_time(item)) if not self.provider.cursor_watermark else None
+                    if at is not None and ((lower is not None and at < lower) or at >= until):
+                        continue
+                    ident = self.provider.record_id(item.trace_id, project=item.project)
+                    size += spool.add(ident, item)
+                except (ValueError, KeyError, TypeError) as error:
+                    self.result.error(f"{self.provider.name} {stream}: {type(error).__name__}")
+            resume = page.resume or resume
+            if not page.cursor:
+                return {f"{stream}_done": True, f"{stream}_resume": resume}
+            if page.cursor == cursor or page.cursor in seen:
+                raise PaginationLoopError(f"{self.provider.name} {stream} cursor did not advance")
+            seen.add(page.cursor)
+            cursor = page.cursor
+            empty = 0 if page.items or page.resume else empty + 1
+            if empty >= MAX_EMPTY_PAGES:
+                raise PaginationLoopError(f"{self.provider.name} returned too many empty {stream} pages")
+            if size >= self.max_bytes:
+                break
+        return {f"{stream}_cursor": cursor, f"{stream}_resume": resume}
+
+    def _map(self, rid: str, objects: list[ProviderObject], old: Raw | None) -> Raw | None:
+        content = self.provider.map_objects(objects, record_id=rid)
+        if content is None and old and is_usable(old):
+            # Older datasets and early score pages can have content with no stored trace object.
+            content = {**old, "raw": raw_record(objects)}
+            self.provider.map_scores(content, objects)
+        if content is not None and not self.provider.filters.matches(content):
+            self.result.filtered_rows += 1
+            return None
+        rule = self.provider.filters.score_rule() if content is not None else {"provider_pending": True}
+        record = content or {"id": rid, "raw": raw_record(objects), "source": self.provider.name}
+        metadata = {k: v for k, v in (record.get("metadata") or {}).items() if k != SCORE_FILTER}
+        prior = (old or {}).get("metadata", {})
+        owner, policy = self.scope, self.policy
+        if prior.get(OWNER) is not None and prior[OWNER] != self.scope and _visible(old):
+            # Several sources may select the same trace; keep the admitting source's rule.
+            rule = prior.get(SCORE_FILTER)
+            owner, policy = prior[OWNER], prior.get(POLICY)
+        metadata[PROBE] = [[obj.kind, obj.id, obj.revision, obj.hash] for obj in objects]
+        metadata[OWNER] = owner
+        metadata[PROJECT] = objects[0].project
+        metadata[POLICY] = policy
+        metadata[SCORE_FILTER] = {**(rule or {}), "provider_snapshot": True}
+        return {**record, "metadata": metadata}
+
+    def _candidate(self, rid: str, objects: list[ProviderObject], old: Raw | None) -> Raw | None:
+        old_objects = read_objects((old or {}).get("raw"))
+        record = self._map(rid, merge_objects(old_objects, objects), old)
+        if record is None:
+            return None
+        if old is not None and _visible(old):
+            # Retain feedback written through Grad independently of these provider objects.
+            mapped = self.provider.map_objects(old_objects, record_id=rid) or {}
+            old_scores = old.get("scores") or {}
+            mapped_scores = mapped.get("scores") or {}
+            external = {name: score for name, score in old_scores.items() if mapped_scores.get(name) != score}
+            if external:
+                record["scores"] = {**external, **(record.get("scores") or {})}
+            if old.get("expected_output") != mapped.get("expected_output") and "expected_output" in old:
+                record.setdefault("expected_output", old["expected_output"])
+        if record == old:
+            return None
+        if error := record_error(record):
+            self.result.error(f"{self.provider.name} mapped an invalid dataset field: {error.partition(':')[0]}")
+            return None
+        was_visible, is_visible = _visible(old), _visible(record)
+        if is_visible and not was_visible:
+            if self.cap is not None and self.result.new_rows >= self.cap:
+                self.result.capped_rows += 1
+                return None
+            self.result.new_rows += 1
+        elif was_visible:
+            self.result.updated_rows += 1
+        if not is_visible:
+            if record["metadata"][SCORE_FILTER].get("provider_pending"):
+                self.result.deferred_rows += 1
+            else:
+                self.result.filtered_rows += 1
+        return record
+
+    def _emit(self, records: list[Raw]) -> None:
+        if records:
+            self.emit_batch(records)
+            self.result.records += len(records)
+
+    def _merge(self, groups: list[tuple[str, list[ProviderObject]]]) -> None:
+        ids = [rid for rid, _ in groups]
+        if self.legacy:
+            ids.extend(objects[0].trace_id for _, objects in groups if len(objects[0].trace_id) <= 2048)
+        probe = (
+            {r["id"]: r for r in self.lookup(ids, True, None)["records"]} if self.source.get("dataset_version") else {}
+        )
+        changed: list[tuple[str, list[ProviderObject]]] = []
+        for rid, objects in groups:
+            # Keep preexisting IDs when importing the old single-provider trace format.
+            original = objects[0].trace_id
+            legacy = probe.get(original, {}).get("metadata", {})
+            if (
+                rid not in probe
+                and self.legacy
+                and legacy.get("source") == self.provider.name
+                and legacy.get(PROJECT, objects[0].project) == objects[0].project
+            ):
+                rid = original
+            if not sampled(rid if not self.legacy else original, self.sample_rate):
+                self.result.sampled_out_rows += 1
+                continue
+            previous = probe.get(rid, {}).get("metadata", {})
+            policy_changed = previous.get(OWNER) == self.scope and previous.get(POLICY) != self.policy
+            if policy_changed or not _covered(probe.get(rid), objects):
+                changed.append((rid, objects))
+        for batch in _batched(changed, LOOKUP_IDS):
+            ids = [rid for rid, _ in batch if rid in probe]
+            known = {r["id"]: r for r in self.lookup(ids, False, None)["records"]} if ids else {}
+            self._emit(
+                [
+                    record
+                    for rid, objects in batch
+                    if (record := self._candidate(rid, objects, known.get(rid))) is not None
+                ]
+            )
+
+    def _replay(self) -> None:
+        checkpoint = self.result.checkpoint
+        batch = checkpoint.get("replay_batch")
+        if not isinstance(batch, dict) or batch.get("policy") != self.policy:
+            batch = {"version": int(self.source["dataset_version"]), "cursor": None, "policy": self.policy}
+        cursor = batch["cursor"]
+        seen: set[str] = set()
+        for _ in range(self.max_pages):
+            self._ensure_time()
+            page = self.lookup([], False, cursor, batch["version"])
+            ids = [r["id"] for r in page["records"] if self._owns_raw(r)]
+            for group in _batched(ids, LOOKUP_IDS):
+                current = self.lookup(group, False, None)["records"]
+                changed = [
+                    item
+                    for record in current
+                    if self._owns_raw(record)
+                    if (item := self._candidate(record["id"], read_objects(record["raw"]), record))
+                ]
+                self._emit(changed)
+            if self.result.capped_rows:
+                break
+            next_cursor = page.get("cursor")
+            if not next_cursor:
+                checkpoint.pop("replay_batch", None)
+                return
+            if next_cursor == cursor or next_cursor in seen:
+                raise PaginationLoopError("stored provider data cursor did not advance")
+            seen.add(next_cursor)
+            cursor = next_cursor
+        self.result.has_more = True
+        checkpoint["replay_batch"] = {**batch, "cursor": cursor}
+
+    def _owns_raw(self, record: Raw) -> bool:
+        raw = record.get("raw")
+        return (
+            isinstance(raw, dict)
+            and raw.get("provider") == self.provider.name
+            and record.get("metadata", {}).get(OWNER) == self.scope
+        )

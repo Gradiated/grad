@@ -85,3 +85,5 @@ class ImportSummary:
     # Source syncs only: the provider watermark to store when the job completes.
     watermark: dict[str, Any] | None = None
     traces: int = 0  # source syncs: new trace records (what the source's record caps count)
+    sync: dict[str, Any] | None = None
+    dataset_version: int | None = None

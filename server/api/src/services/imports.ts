@@ -9,6 +9,7 @@ import type {
   ImportJob,
   TrainerJob,
   UploadTicket,
+  SourceManifest,
   StoredSourceProvider,
 } from "../contracts.js";
 import type {
@@ -126,6 +127,10 @@ export interface SyncPayload {
   source_id: string;
   provider: StoredSourceProvider;
   full: boolean;
+  from?: string;
+  to?: string;
+  replay?: boolean;
+  manifest?: SourceManifest;
   /** Started by the schedule: its version may wait for version_interval. */
   scheduled?: boolean;
 }
@@ -155,6 +160,7 @@ export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   connector: job.connector,
   attempt: job.attempt,
   imported_count: job.imported_count,
+  ...(job.sync ? { sync: job.sync } : {}),
   dropped_count: job.dropped_count,
   detected_scores: job.detected_scores,
   drop_reasons: job.drop_reasons,
@@ -714,6 +720,8 @@ export const createImportService = (
         dropped_count: 0,
         detected_scores: [],
         drop_reasons: [],
+        sync: undefined,
+        dataset_version: undefined,
       };
       const staged = await store.datasets.listStaged(job.id, job.attempt);
       const sourceId = isSyncPayload(job.source)
@@ -722,10 +730,20 @@ export const createImportService = (
       const { completed, orphans, dataset } = await store.transaction(
         async () => {
           await lockSyncSource(job);
+          if (sourceId !== undefined && summary.sync) {
+            const source = await store.sources.getById(sourceId);
+            if (!source || source.sync_job_id !== job.id) {
+              throw conflict(
+                "source_removed",
+                "The source no longer owns this sync.",
+              );
+            }
+          }
           const benchmark = benchmarkMetadata(job.source);
           // A scheduled sync's parts may wait for the source's next version.
           const deferred =
             sourceId !== undefined &&
+            !summary.sync &&
             (await collaborators.sources.defersVersion(job, staged.count));
           const { dataset, orphanKeys, created } = deferred
             ? {
@@ -745,6 +763,9 @@ export const createImportService = (
                 // A sync that found nothing new adds no empty version.
                 keepVersionIfEmpty: sourceId !== undefined,
                 ...(sourceId !== undefined ? { sourceId } : {}),
+                ...(summary.dataset_version !== undefined
+                  ? { expectedVersion: summary.dataset_version }
+                  : {}),
               });
           const updated = await store.imports.update(
             id,
@@ -752,7 +773,8 @@ export const createImportService = (
               ...RELEASE,
               status: "completed",
               finished_at: now,
-              imported_count: staged.count,
+              imported_count: summary.sync?.new_rows ?? staged.count,
+              ...(summary.sync ? { sync: summary.sync } : {}),
               dropped_count: staged.dropped + summary.dropped_count,
               detected_scores: [
                 ...new Set([
@@ -765,7 +787,8 @@ export const createImportService = (
                 ...summary.drop_reasons,
               ].slice(0, MAX_DROP_REASONS),
               // Null while a scheduled sync's parts wait for the next version.
-              dataset_version: dataset?.version ?? null,
+              dataset_version:
+                summary.sync && !created ? null : (dataset?.version ?? null),
               error: null,
             },
             fenceOf(job, ["running"]),

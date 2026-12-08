@@ -109,6 +109,34 @@ class IntegrationsTests(unittest.TestCase):
 
 
 class SourcesTests(unittest.TestCase):
+    def test_repairs_and_inspects_a_published_feedback_version(self) -> None:
+        version = {"version": 2, "state": "ready", "kind": "sync", "job_id": JOB["id"],
+                   "record_count": 10, "record_count_exact": True, "counts": {"new_rows": 0, "updated_rows": 1}}
+        done = {**JOB, "status": "completed", "dataset_version": 2, "imported_count": 0,
+                "sync": {"new_rows": 0, "updated_rows": 1}}
+        client, sender, _ = make_client({
+            "GET /v1/integrations/langfuse-prod": json_reply(INTEGRATION),
+            "POST /v1/datasets/support-prod/sources": json_reply(SOURCE, 201),
+            "POST /v1/sources/src_01J9X/sync": json_reply({**JOB, "sync_request": {"disposition": "queued", "retry_after_seconds": None}}, 202),
+            "GET /v1/imports/imp_7c1d": json_reply(done),
+            "GET /v1/datasets/support-prod": json_reply(DATASET),
+            "GET /v1/datasets/support-prod/versions": json_reply({"data": [version], "next_cursor": None}),
+            "GET /v1/datasets/support-prod/records": json_reply({"data": [{"id": "trace-1", "raw": {"mapper_version": 1}}]}),
+        })
+        source = client.sources.create("support-prod", integration=client.integrations.get("langfuse-prod"))
+        start, end = "2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z"
+        job = source.sync(from_time=start, to_time=end)
+        self.assertEqual(sender.sent[-1].json, {"full": False, "from": start, "to": end})
+        outcome = job.wait()
+        self.assertEqual(outcome.sync_request.disposition, "queued")
+        self.assertEqual(outcome.sync.updated_rows, 1)
+        dataset = outcome.get_dataset()
+        self.assertEqual(dataset.versions().data[0].counts.updated_rows, 1)
+        self.assertEqual(dataset.record("trace-1", version=2, include_raw=True)["raw"], {"mapper_version": 1})
+        self.assertEqual(sender.sent[-1].query, {"id": ["trace-1"], "version": ["2"], "limit": ["1"], "include_raw": ["true"]})
+        source.sync(replay=True)
+        self.assertEqual(sender.sent[-1].json, {"full": False, "replay": True})
+
     def test_providers_serialise_integrations_and_filters(self) -> None:
         ref = grad.Integration.from_api(INTEGRATION)
         self.assertEqual(

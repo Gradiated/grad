@@ -13,6 +13,8 @@ import {
 import {
   SourcePageRequestSchema,
   SourcePageResponseSchema,
+  SourceRecordsRequestSchema,
+  SourceRecordsResponseSchema,
 } from "../contracts/trainer-jobs.js";
 import { idempotencyOf, replayAware } from "../idempotency.js";
 import type { Services } from "../services/index.js";
@@ -206,14 +208,20 @@ export const registerSourceRoutes = (
       const workspaceId = workspaceOf(c, "sources:write");
       const input = await optionalJson(c, SyncSourceRequestSchema);
 
-      const { job, retryAfter } = await services.sources.sync(
+      const { job, retryAfter, disposition } = await services.sources.sync(
         workspaceId,
         c.req.valid("param").id,
-        input.full,
+        input,
       );
       if (retryAfter !== null) c.header("Retry-After", String(retryAfter));
 
-      return c.json(job, 202);
+      return c.json(
+        {
+          ...job,
+          sync_request: { disposition, retry_after_seconds: retryAfter },
+        },
+        202,
+      );
     },
   );
 
@@ -246,5 +254,36 @@ export const registerSourceRoutes = (
         200,
       );
     },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/trainer-jobs/{id}/source-records",
+      operationId: "readTrainerSourceRecords",
+      summary: "Read a source sync's pinned dataset state",
+      tags: ["TrainerJobs"],
+      "x-internal": true,
+      request: {
+        params: IdParamSchema,
+        ...jsonBody(SourceRecordsRequestSchema),
+      },
+      responses: {
+        200: jsonResponse(
+          SourceRecordsResponseSchema,
+          "Provider merge inputs.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.sources.readRecordsFor(
+          requireScope(c, "trainer:worker"),
+          c.req.valid("param").id,
+          c.req.valid("json"),
+        ),
+        200,
+      ),
   );
 };

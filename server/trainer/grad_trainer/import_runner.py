@@ -20,6 +20,7 @@ skipped and reported in ``errors`` (capped), never fatal; an unreadable source r
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -27,6 +28,8 @@ from typing import Any, Callable, Iterable
 from .errors import SourceUnavailableError
 from .formats import FORMATS, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
+from .providers.langfuse_manifest import LangfuseManifestProvider
+from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
 from .sources import file_rows, hf_rows
@@ -80,8 +83,49 @@ def normalize_traces(rows: Iterable[Any], *, source: str = "auto") -> list[dict[
     return normalize_traces_with_stats(rows, source=source)[0]
 
 
-def _sync(source: dict[str, Any], emit_batch: Callable[[list[dict[str, Any]]], None], source_page: Any) -> ImportSummary:
+def _sync(
+    source: dict[str, Any], emit_batch: Callable[[list[dict[str, Any]]], None], source_page: Any,
+    source_records: Lookup | None, workdir: Path, manifest_download: Callable[[str, Path], None] | None,
+) -> ImportSummary:
     provider = build_provider(source, pull=source_page)
+    if source.get("manifest") is not None:
+        if source_records is None or manifest_download is None or provider.name != "langfuse":
+            raise SourceUnavailableError("A Langfuse manifest needs a staged source sync job")
+        manifest = source["manifest"]
+        staging = workdir / "langfuse-manifest"
+        staging.mkdir()
+        index = {entry["key"]: (seq, entry) for seq, entry in enumerate(manifest["files"])}
+
+        def staged(entry: dict[str, Any], path: Path) -> Path:
+            if not path.exists():
+                manifest_download(entry["download_url"], path)
+                if path.stat().st_size != entry["size_bytes"]:
+                    raise SourceUnavailableError("The staged Langfuse file changed size during download")
+            return path
+
+        def open_file(key: str) -> Path:
+            try:
+                seq, entry = index[key]
+            except KeyError:
+                raise SourceUnavailableError("The Langfuse manifest references a file that has not been staged") from None
+            return staged(entry, staging / f"file-{seq}")
+
+        path = staged(manifest, staging / "manifest.json")
+        try:
+            contents = json.loads(path.read_bytes())
+        except ValueError:
+            raise SourceUnavailableError("The staged Langfuse manifest is not valid JSON") from None
+        if not isinstance(contents, dict):
+            raise SourceUnavailableError("The staged Langfuse manifest must be a JSON object")
+        provider = LangfuseManifestProvider(provider.spec, manifest["key"], contents, open_file)
+    if source_records is not None:
+        result = MergeSync(provider, source, source_records, emit_batch, workdir).run()
+        return ImportSummary(
+            records=result.records, skipped=result.error_count, errors=result.errors,
+            watermark=result.checkpoint, traces=result.new_rows, sync=result.stats(),
+            dataset_version=int(source["dataset_version"]),
+        )
+
     batch_size = int(source.get("batch_size", DEFAULT_BATCH_SIZE))
     max_records = source.get("max_records")
     engine = SyncEngine(
@@ -108,12 +152,14 @@ def run(
     emit_batch: Callable[[list[dict[str, Any]]], None],
     workdir: Path,
     source_page: Callable[[str | None], dict[str, Any]] | None = None,
+    source_records: Lookup | None = None,
+    manifest_download: Callable[[str, Path], None] | None = None,
 ) -> ImportSummary:
     if connector is not None and connector not in SUPPORTED_CONNECTORS:
         raise SourceUnavailableError(f"Unknown connector '{connector}'. Supported: {', '.join(SUPPORTED_CONNECTORS)}.")
     kind = str(source.get("type") or source.get("kind") or "file").lower()
     if kind == "provider":
-        return _sync(source, emit_batch, source_page)
+        return _sync(source, emit_batch, source_page, source_records, workdir, manifest_download)
     if kind == "file":
         if not source.get("path"):
             raise SourceUnavailableError("File source needs a local 'path'.")

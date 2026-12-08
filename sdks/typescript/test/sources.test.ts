@@ -95,6 +95,32 @@ describe("integrations", () => {
 });
 
 describe("sources", () => {
+  it("repairs a range, preserves its submission, and inspects a pinned feedback version", async () => {
+    const done = { ...JOB, imported_count: 0, sync: { new_rows: 0, updated_rows: 1 } };
+    const server = new FakeServer()
+      .on("GET", "/v1/integrations/langfuse-prod", json(INTEGRATION))
+      .on("POST", "/v1/datasets/support-prod/sources", json(SOURCE, 201))
+      .on("POST", "/v1/sources/src_01J9X/sync", json({ ...JOB, sync_request: { disposition: "queued", retry_after_seconds: null } }, 202))
+      .on("GET", "/v1/imports/imp_7c1d", json(done))
+      .on("GET", "/v1/datasets/support-prod", json({ ...DATASET, ready_version: 3 }))
+      .on("GET", "/v1/datasets/support-prod/versions", json({ data: [{ version: 3, state: "ready", kind: "sync", counts: { new_rows: 0, updated_rows: 1 } }], next_cursor: null }))
+      .on("GET", "/v1/datasets/support-prod/records", json({ data: [{ id: "trace-1", raw: { mapper_version: 1 } }] }));
+    const { grad } = makeGrad(server);
+    const source = await grad.sources.create("support-prod", { integration: await grad.integrations.get("langfuse-prod") });
+    const from = new Date("2026-12-01T10:00:00Z");
+    const to = "2026-12-01T11:00:00Z";
+    const job = await source.sync({ from, to }).wait();
+    expect(server.lastBody("POST", "/v1/sources/src_01J9X/sync")).toEqual({ full: false, from: from.toISOString(), to });
+    expect(job.syncRequest?.disposition).toBe("queued");
+    expect(job.sync?.updatedRows).toBe(1);
+    const dataset = await grad.datasets.get(source.dataset);
+    expect((await dataset.versions().all())[0]?.counts?.updatedRows).toBe(1);
+    expect((await dataset.record("trace-1", { version: 3, includeRaw: true }))?.raw).toEqual({ mapper_version: 1 });
+    expect(Object.fromEntries(server.calls.at(-1)!.url.searchParams)).toEqual({ id: "trace-1", version: "3", include_raw: "true", limit: "1" });
+    await source.sync({ replay: true });
+    expect(server.lastBody("POST", "/v1/sources/src_01J9X/sync")).toEqual({ full: false, replay: true });
+  });
+
   it("builds every provider body", () => {
     const bt = new Integration(undefined as never, { name: "bt" } as never);
     expect(sources.braintrust({ integration: bt, project: "support-bot" })).toEqual({ kind: "braintrust", integration: "bt", project: "support-bot" });
