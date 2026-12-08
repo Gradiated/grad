@@ -206,7 +206,10 @@ export const startFakeLangfuse = async (
         .filter((t) => !to || Date.parse(t.timestamp) < Date.parse(to))
         .sort(byTime("timestamp.desc"))
         .map(observation)
-        .filter((item) => root === null || item.isRootObservation === (root === "true"));
+        .filter(
+          (item) =>
+            root === null || item.isRootObservation === (root === "true"),
+        );
 
       return [200, cursorPage(items, query, 1000)];
     }
