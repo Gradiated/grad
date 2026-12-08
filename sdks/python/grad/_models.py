@@ -393,11 +393,13 @@ class Dataset(APIObject):
 
     def versions(self, *, limit: int | None = None) -> Page[DatasetVersion]:
         """Dataset versions, newest first. Iteration follows every page."""
-        return self._need_client().datasets.versions(self.name, limit=limit)
+        versions: Page[DatasetVersion] = self._need_client().datasets.versions(self.name, limit=limit)
+        return versions
 
     def record(self, record_id: str, *, version: int | None = None, include_raw: bool = False) -> AttrDict | None:
         """Look up one record. Missing record IDs return ``None``."""
-        return self._need_client().datasets.record(self.name, record_id, version=version, include_raw=include_raw)
+        record: AttrDict | None = self._need_client().datasets.record(self.name, record_id, version=version, include_raw=include_raw)
+        return record
 
     def score(self, rubric: Any, **kwargs: Any) -> DatasetScoring:
         """Score the records with a ``Judge``/``Scorer``/``Rubric`` server-side; ``.wait()`` returns

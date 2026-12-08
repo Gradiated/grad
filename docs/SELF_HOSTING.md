@@ -100,6 +100,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `GRAD_MAX_QUEUED_PER_WORKSPACE` | `500` | Max queued jobs per workspace before returning `429 queue_limit` (source syncs exempt). |
 | `GRAD_WORKER_AUTOSCALING` | `false` | Set `true` when GPU workers scale from zero (KEDA) so waiting runs report autoscaling status. |
 | `SOURCE_SYNC_INTERVAL_SECONDS` | `60` | Minimum interval between syncs of the same trace source. |
+| `SOURCE_RECONCILIATION_SECONDS` | `3600` | How far back scheduled reconciliation rereads timestamp-based sources. Set `0` to disable these rereads. Providers with change cursors use their own checkpoints. |
 | `MAINTENANCE_INTERVAL_MS` | `15000` | Interval for background lease expiry, retention sweeps, and metric gauge refreshes. |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
