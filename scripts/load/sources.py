@@ -129,6 +129,8 @@ class FakeLangfuse:
                     start = max(lo, cursor)
                     rows = [fake.trace(i) for i in range(start, min(hi, start + limit))]
                     nxt = start + limit
+                elif url.path == "/api/public/projects":  # the key's project, named on objects without one
+                    rows, nxt, hi = [{"id": "proj_load", "name": "load"}], 0, 0
                 elif url.path == "/api/public/v3/scores":
                     lo = bisect.bisect_left(fake.score_at, epoch(q.get("fromTimestamp")) or 0)
                     hi = fake.scores_due(now)

@@ -567,11 +567,23 @@ impl Datasets<'_> {
         version: Option<u64>,
         p: &ListParams,
     ) -> Result<DatasetRecordsPage> {
+        self.records_with_raw(name, version, p, false).await
+    }
+
+    /// [`Self::records`], with each record's stored provider payloads when `include_raw`.
+    pub async fn records_with_raw(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        p: &ListParams,
+        include_raw: bool,
+    ) -> Result<DatasetRecordsPage> {
         check_path_param("dataset name", name)?;
         get(
             self.c,
             Req::get(format!("/v1/datasets/{}/records", seg(name)))
                 .opt_param("version", version)
+                .opt_param("include_raw", include_raw.then_some(true))
                 .query(p.query()),
         )
         .await

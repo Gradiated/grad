@@ -1051,7 +1051,7 @@ class TrainerWorker:
         self.telemetry.observe_upload(kind, size, time.monotonic() - started)
         return str(ticket["upload_id"])
 
-    def _retry_later(self, state: _JobState, why: str) -> dict[str, Any]:
+    def _retry_later(self, state: _JobState, why: str, error_code: str | None = None) -> dict[str, Any]:
         """Hand back an attempt that failed for a reason another attempt may not hit (grad-server
         or storage unreachable, a download cut short, the Hub down). It counts toward
         max_attempts, so an outage that outlasts them still fails the job."""
@@ -1059,8 +1059,16 @@ class TrainerWorker:
         self._note(state, "warning", f"Attempt {state.attempt} hit a transient error and will be retried: {why}")
         return self._complete(
             state,
-            {"status": "abandoned", "reason": "worker_error", "error": why[:4000], "tokens_processed": state.max_tokens},
+            {
+                "status": "abandoned", "reason": "worker_error", "error": why[:4000],
+                "tokens_processed": state.max_tokens, **({"error_code": error_code} if error_code else {}),
+            },
         )
+
+    def _dataset_changed(self, state: _JobState) -> dict[str, Any]:
+        """A sync handed back because its dataset changed meanwhile: when no attempt is left,
+        grad-server fails it as busy, without counting it against the source."""
+        return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
     def _complete(self, state: _JobState, payload: dict[str, Any]) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
@@ -1644,7 +1652,7 @@ class TrainerWorker:
             return self._complete(state, {"status": "abandoned"})
         except Exception as exc:
             if isinstance(exc, ServerError) and exc.code == "source_dataset_version_changed":
-                return self._retry_later(state, "the dataset changed during the sync")
+                return self._dataset_changed(state)
             if _transient(exc):  # another attempt restages from scratch (this one's parts are dropped)
                 return self._retry_later(state, redact(str(exc), *secrets))
             # A staged manifest that can't be read (bad JSON, a file it names isn't staged, a
@@ -1675,7 +1683,7 @@ class TrainerWorker:
             })
         except ServerError as exc:
             if exc.code == "source_dataset_version_changed":
-                return self._retry_later(state, "the dataset changed during the sync")
+                return self._dataset_changed(state)
             if exc.code == "source_removed":
                 return self._complete(state, {"status": "failed", "error": exc.detail})
             raise

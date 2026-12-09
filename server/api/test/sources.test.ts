@@ -849,6 +849,59 @@ describe("sources", () => {
     });
   });
 
+  it("fails a sync whose dataset kept changing uncounted, and says what reruns it", async () => {
+    const source = (await addSource()).body;
+    const path = `/v1/sources/${source.id}/sync`;
+    // Every attempt is handed back because the dataset changed meanwhile.
+    const exhaust = async () => {
+      let job = await claimImport();
+      for (;;) {
+        const done = await worker.complete(job, {
+          status: "abandoned",
+          reason: "worker_error",
+          error: "the dataset changed during the sync",
+          error_code: "source_dataset_busy",
+        });
+        if (done.body.import?.status === "failed") return done;
+        job = await claimImport();
+      }
+    };
+
+    t.clock.advanceSeconds(61);
+    await t.json(path, { body: { full: true } });
+    const full = await exhaust();
+    expect(full.body.import?.error).toContain(
+      "A full sync is the source's next sync",
+    );
+    expect(await getSource(source.id)).toMatchObject({
+      consecutive_failures: 0,
+      status: "active",
+      pending_full: true,
+      last_sync: { status: "failed" },
+    });
+    // The next sync is the full one again.
+    t.clock.advanceSeconds(61);
+    const next = await t.json<{ source: Record<string, unknown> }>(path, {
+      body: {},
+    });
+    expect(next.body.source).toMatchObject({ full: true });
+    await worker.complete(await claimImport(), {
+      status: "completed",
+      import_summary: { dataset_version: 0, sync: SYNC_STATS },
+    });
+
+    // A repair is rerun by hand.
+    t.clock.advanceSeconds(61);
+    await t.json(path, {
+      body: { from: "2026-12-01T09:00:00Z", to: "2026-12-01T10:00:00Z" },
+    });
+    await exhaust();
+    expect(await getSource(source.id)).toMatchObject({
+      consecutive_failures: 0,
+      last_error: expect.stringContaining("Run the same sync again."),
+    });
+  });
+
   it("fails a sync uncounted when too much was written since its pin to rebase it", async () => {
     const source = (await addSource()).body;
     await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
@@ -890,7 +943,7 @@ describe("sources", () => {
       consecutive_failures: 0,
       status: "active",
       last_error:
-        "The dataset changed too much during this sync to merge safely; the next sync will retry.",
+        "The dataset changed too much during this sync to merge it safely. The source's next scheduled sync resumes it (run 'grad sources sync' again if it has no schedule).",
     });
     // The watermark stays, so the next sync fetches the same objects again.
     expect(

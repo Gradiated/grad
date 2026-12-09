@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from fixtures.provider_server import FakeProviderServer
-from fixtures.providers import PostHogFixture
+from fixtures.providers import LangfuseFixture, PostHogFixture
 from fixtures.providers.base import NOW, iso
 from grad_trainer.errors import SourceAPIChangedError
 from grad_trainer.import_runner import run
@@ -428,3 +428,43 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(InvalidManifestError):
             run({"kind": "provider", "provider": "langfuse", "manifest": {"key": "k", "files": []}}, None,
                 emit_batch=lambda _: None, workdir=Path("."))
+
+    def test_api_and_export_objects_without_a_project_share_the_keys_project_record(self):
+        fixture = LangfuseFixture()
+        with FakeProviderServer(fixture) as server:
+            api = LangfuseProvider(SourceSpec(host=server.url, secret=fixture.secret, project_scope="integration-1"),
+                                   policy=EgressPolicy(allow=(ipaddress.ip_network("127.0.0.0/8"),)), sleep=lambda _: None)
+            feedback = api.score_object({"id": "s", "subject": {"kind": "trace", "id": "t"}, "name": "review",
+                                         "dataType": "NUMERIC", "value": 1, "timestamp": iso(NOW)})
+            self.assertEqual(feedback.project, "proj")
+            self.assertEqual(api.score_object({"id": "s2", "projectId": "proj", "subject": {"kind": "trace", "id": "t"}}).project, "proj")
+            self.assertEqual([r.path for r in server.requests].count("/api/public/projects"), 1, "resolved once")
+        manifest = {"version": 1, "projectId": "proj", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)},
+                    "files": [{"key": "exports/proj/observations_v2/a.jsonl", "table": "observations_v2", "format": "jsonl-raw",
+                               "rowCount": 0, "sizeBytes": 0}]}
+        export = LangfuseManifestProvider(SourceSpec(host=server.url), "exports/proj/manifests/m.json", manifest, lambda key: None)
+        row = export.trace_object({"id": "root", "trace_id": "t", "start_time": iso(NOW), "input": "q", "output": "a"})
+        self.assertEqual(export.record_id("t", project=row.project), api.record_id("t", project=feedback.project))
+
+    def test_a_merge_sync_fails_when_the_langfuse_project_is_unknown(self):
+        from grad_trainer.errors import SourceUnreachableError
+        from grad_trainer.providers.merge_sync import MergeSync
+
+        for projects in ({"data": []}, SourceAPIChangedError("HTTP 500")):
+            class Http:
+                def get(self, path, **params):
+                    if path == "/api/public/projects":
+                        if isinstance(projects, Exception):
+                            raise projects
+                        return projects
+                    if path.endswith("/observations"):
+                        return {"data": [{"id": "root", "traceId": "t", "startTime": iso(NOW), "input": "q", "output": "a"}]}
+                    return {"data": []}
+
+            p = LangfuseProvider(SourceSpec(project_scope="integration-1"))
+            p.__dict__["http"] = Http()
+            with self.subTest(projects=projects), TemporaryDirectory() as directory:
+                sync = MergeSync(p, {"source_id": "s", "from": iso(NOW - timedelta(hours=1)), "to": iso(NOW + timedelta(hours=1))},
+                                 lambda *_: {"records": [], "cursor": None}, lambda _: None, Path(directory))
+                with self.assertRaisesRegex(SourceUnreachableError, "project"):
+                    sync.run()

@@ -917,6 +917,21 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(complete["import_summary"]["dropped_count"], 1)
         self.assertIn("invalid JSON", complete["import_summary"]["drop_reasons"][0])
 
+    def test_a_sync_whose_dataset_changed_is_handed_back_as_busy(self) -> None:
+        # Out of attempts, grad-server then fails it without counting it against the source.
+        class Changed:
+            def run(self, source, connector, **_):  # type: ignore[no-untyped-def]
+                raise ServerError(409, "source_dataset_version_changed", "moved", "/x")
+
+        srv = self.server(jobs=[import_job({"kind": "provider", "provider": "langfuse"})])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.worker(srv, importer=Changed()).run_once()
+        complete = srv.bodies("complete")[0]
+        self.assertEqual(
+            (complete["status"], complete["reason"], complete["error_code"]),
+            ("abandoned", "worker_error", "source_dataset_busy"),
+        )
+
     def test_an_unreadable_manifest_fails_with_its_own_code(self) -> None:
         # grad-server doesn't count it against the source (no back-off, no pause); any other
         # failure of a manifest sync (its time limit, say) still counts.

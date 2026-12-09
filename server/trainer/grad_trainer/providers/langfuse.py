@@ -17,9 +17,10 @@ from __future__ import annotations
 import base64
 import json
 import math
+from functools import cached_property
 from typing import Any
 
-from ..errors import SourceAuthError
+from ..errors import SourceAuthError, SourceUnavailableError, SourceUnreachableError
 from ..records import coerce_messages, coerce_scores, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none
 from .raw import ProviderObject
@@ -91,6 +92,25 @@ class LangfuseProvider(Provider):
 
     def trace_id(self, raw: Raw) -> str | None:
         return identifier(_field(raw, "traceId") or raw.get("id"))
+
+    def object_project(self, raw: Raw) -> str:
+        # An object without its project belongs to the key's: the same ID a blob export's
+        # key names, so the API and an export give a trace one record ID.
+        return str(raw.get("projectId") or raw.get("project_id") or self.langfuse_project)
+
+    @cached_property
+    def langfuse_project(self) -> str:
+        """The Langfuse project of the source's key pair (keys are scoped to one project)."""
+        try:
+            projects = self.items(self.http.get("/api/public/projects"), "data")
+        except SourceAuthError:
+            raise
+        except SourceUnavailableError as error:
+            raise SourceUnreachableError(f"Couldn't read the Langfuse key's project to name its records: {error}") from error
+        ids = {str(project["id"]) for project in projects if identifier(project.get("id"))}
+        if len(ids) != 1:
+            raise SourceUnreachableError("Langfuse didn't name exactly one project for this key, so the sync stopped")
+        return ids.pop()
 
     def trace_object(self, raw: Raw) -> ProviderObject | None:
         trace_id = self.trace_id(raw)

@@ -3823,6 +3823,15 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let request = srv.last("GET", "/v1/datasets/legacy/records").unwrap();
     assert!(request.query().contains("cursor=second"));
     assert!(request.query().contains("version=3"));
+    // With --raw, every page it scans asks for the raw payloads.
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_2", "--raw", "--json"],
+    );
+    expect(&r, 0);
+    let request = srv.last("GET", "/v1/datasets/legacy/records").unwrap();
+    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("include_raw=true"));
     let r = run(
         sb.grad(url),
         &["datasets", "record", "legacy", "rec_9", "--json"],

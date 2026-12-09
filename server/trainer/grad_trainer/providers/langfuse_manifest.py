@@ -72,6 +72,10 @@ class LangfuseManifestProvider(LangfuseProvider):
     def object_project(self, raw: Raw) -> str:
         return str(raw.get("project_id") or self.project_id)
 
+    @property
+    def langfuse_project(self) -> str:  # the export key's
+        return self.project_id
+
     # Export rows carry fewer fields than the API's: they add to a stored revision.
     def trace_object(self, raw: Raw) -> ProviderObject | None:
         obj = super().trace_object(raw)

@@ -324,7 +324,7 @@ async fn inspect_record(
             ));
         }
         res = datasets
-            .records(name, Some(res.version as u64), &params)
+            .records_with_raw(name, Some(res.version as u64), &params, raw)
             .await?;
     }
 }

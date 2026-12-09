@@ -303,6 +303,30 @@ const SYNC_FAILURES: ReadonlySet<string> = new Set<string>([
 ]);
 
 /** The sync's failure reason from its claim error, if it is one of those. */
+/**
+ * Why a sync failed busy (its dataset changed too much meanwhile to merge
+ * safely), and what reruns it.
+ */
+export const busyError = (payload: SyncPayload): string => {
+  const what =
+    "The dataset changed too much during this sync to merge it safely";
+  if (payload.full) {
+    return `${what}. A full sync is the source's next sync (its schedule's, or run 'grad sources sync' again).`;
+  }
+  if (payload.from || payload.replay || payload.manifest) {
+    return `${what}. Run the same sync again.`;
+  }
+  return `${what}. The source's next scheduled sync resumes it (run 'grad sources sync' again if it has no schedule).`;
+};
+
+/** last_error when an uncounted failure's job has no error of its own. */
+const UNCOUNTED_FALLBACK: Readonly<Record<string, string>> = {
+  integrations_unavailable: "Integrations were unavailable.",
+  invalid_source_manifest: "The staged manifest can't be read.",
+  upload_incomplete: "A staged manifest file is missing.",
+  upload_integrity_error: "A staged manifest file doesn't match its checksum.",
+};
+
 export const syncFailureOf = (error: unknown): SyncFailure | undefined =>
   error instanceof ApiError && SYNC_FAILURES.has(error.code)
     ? (error.code as SyncFailure)
@@ -1222,16 +1246,25 @@ export const createSourceService = (
           reason === "integrations_unavailable" ||
           (reason !== undefined && MANIFEST_FAILURES.has(reason))
         ) {
-          // The main API was down, or a staged manifest can't be read: not
-          // the source's fault, not counted (no back-off, no pause).
-          await store.sources.update(source.id, {
-            last_error: (job.error ?? "Integrations were unavailable.").slice(
-              0,
-              MAX_ERROR_LENGTH,
-            ),
+          // The main API was down, a staged manifest can't be read, or the
+          // dataset was busy: not the source's fault, not counted (no
+          // back-off, no pause). A busy full sync stays the source's next.
+          const updated = await store.sources.update(source.id, {
+            last_error: (
+              job.error ??
+              (reason === "source_dataset_busy"
+                ? busyError(payload)
+                : UNCOUNTED_FALLBACK[reason]) ??
+              "The sync failed."
+            ).slice(0, MAX_ERROR_LENGTH),
             last_error_at: now.toISOString(),
+            ...(reason === "source_dataset_busy" && payload.full
+              ? { pending_full: true }
+              : {}),
           });
-          await enqueuePendingFull(source);
+          if (reason !== "source_dataset_busy") {
+            await enqueuePendingFull(updated ?? source);
+          }
           return;
         }
         if (reason === "source_provider_removed") {

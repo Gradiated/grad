@@ -282,7 +282,7 @@ CompleteTrainerJobRequest = TypedDict(
         "examples": "NotRequired[list[Any]]",
         "tokens_processed": "NotRequired[int]",
         "error": "NotRequired[str]",
-        "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable', 'invalid_source_manifest']]",
+        "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable', 'invalid_source_manifest', 'source_dataset_busy']]",
         "stop_reason": "NotRequired[Literal['budget', 'insufficient_balance']]",
         "fold": "NotRequired[dict[str, Any]]",
         "dataset_result": "NotRequired[dict[str, Any]]",

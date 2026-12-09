@@ -89,7 +89,9 @@ source checkpoint. When other writers (another source, a push, scores) committed
 rebases: it commits on top of them when none of their parts wrote an id it staged. An overlap is a
 lost race, which retries against a newer dataset version. When the check can't be decided cheaply
 (more than 100k rows on either side, a reset, legacy JSONL parts), the sync fails without counting
-against the source, keeps its checkpoint, and the next sync retries it. An identical replay commits no parts and
+against the source and keeps its checkpoint: the source's next sync resumes it (a full rescan stays
+pending as the next sync; a repair, replay or manifest import is run again by hand). So does a sync
+whose attempts all ran out because the dataset kept changing. An identical replay commits no parts and
 creates no dataset version. Timestamp repairs and recent reconciliation ranges use the same merge.
 Staged Langfuse manifests have an independent checkpoint.
 

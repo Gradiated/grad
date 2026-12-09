@@ -705,11 +705,12 @@ export const CompleteJobRequestSchema = z
         "invalid_artifact",
         "source_unavailable",
         "invalid_source_manifest",
+        "source_dataset_busy",
       ])
       .optional()
       .openapi({
         description:
-          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable. Failed Langfuse manifest syncs: invalid_source_manifest (the staged manifest or its files can't be read), which isn't counted against the source.",
+          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable. Failed Langfuse manifest syncs: invalid_source_manifest (the staged manifest or its files can't be read), which isn't counted against the source. Source syncs handing an attempt back because the dataset changed meanwhile: source_dataset_busy (when no attempt is left, the sync fails without counting against the source).",
       }),
     stop_reason: z.enum(["budget", "insufficient_balance"]).optional().openapi({
       description:

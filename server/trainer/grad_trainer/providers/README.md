@@ -53,7 +53,10 @@ implement `fetch_scores` and `to_score_update`. Adapt `trace_id`, `score_trace_i
 fields. Use `Page.resume` and `cursor_watermark` for a provider change feed. The generic
 adapter stores original payloads in the versioned `raw` field. Raw observations and scores
 carry their original IDs. Per-project identity includes the provider, endpoint, native
-project, and trace. `map_stored` reapplies the mapper to raw and keeps the Grad record ID.
+project, and trace. A Langfuse object without its project takes the key's project (`GET
+/api/public/projects`, read at most once per sync; the sync fails if it can't be read),
+which is also the project a blob export's key names. `map_stored` reapplies the mapper to
+raw and keeps the Grad record ID.
 
 Map messages, session ID, and supported metadata through the common helpers in
 `records.py`. Apply provider-supported filters before fetching and the common filters on

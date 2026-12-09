@@ -1,4 +1,5 @@
-"""Langfuse public API: GET /api/public/v2/observations and GET /api/public/v3/scores.
+"""Langfuse public API: GET /api/public/v2/observations, GET /api/public/v3/scores and
+GET /api/public/projects.
 Shapes from the OpenAPI spec (ObservationsV2Response, GetScoresV3Response): ``data`` plus
 ``meta.cursor`` (omitted on the last page); observations newest first; io fields are strings."""
 
@@ -78,6 +79,8 @@ class LangfuseFixture(ProviderFixture):
 
     def respond(self, req: Req) -> tuple[int, Any, dict[str, str]]:
         limit = int(req.arg("limit", "50") or 50)
+        if req.path == "/api/public/projects":  # the key pair's one project
+            return 200, {"data": [{"id": "proj", "name": "fixture", "metadata": {}}]}, {}
         if req.path == "/api/public/v2/observations":
             fields = req.arg("fields") or ""
             assert "io" in fields and "time" in fields and "usage" in fields

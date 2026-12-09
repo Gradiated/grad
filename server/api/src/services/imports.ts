@@ -59,6 +59,7 @@ import {
 } from "./jobs.js";
 import type { IntegrationService, IntegrationUse } from "./integrations.js";
 import {
+  busyError,
   syncFailureOf,
   type SourceService,
   type SyncFailure,
@@ -698,20 +699,32 @@ export const createImportService = (
           body.error_code === "invalid_source_manifest" &&
           isSyncPayload(job.source) &&
           job.source.manifest !== undefined;
+        // A sync handed back because its dataset kept changing: if that was
+        // its last attempt, it fails uncounted (busy), not as the source's fault.
+        const busy =
+          body.status === "abandoned" &&
+          body.error_code === "source_dataset_busy" &&
+          isSyncPayload(job.source);
+        const requeued =
+          body.status === "abandoned"
+            ? requeuePatch(
+                job,
+                `Attempt ${job.attempt} was abandoned by its worker`,
+                now,
+                body.reason === "compute_reclaimed"
+                  ? {
+                      maxPreemptions: settings.maxPreemptions,
+                    }
+                  : undefined,
+              )
+            : null;
         return done(
           await close(
             job,
-            body.status === "abandoned"
-              ? requeuePatch(
-                  job,
-                  `Attempt ${job.attempt} was abandoned by its worker`,
-                  now,
-                  body.reason === "compute_reclaimed"
-                    ? {
-                        maxPreemptions: settings.maxPreemptions,
-                      }
-                    : undefined,
-                )
+            requeued
+              ? busy && requeued.status === "failed"
+                ? { ...requeued, error: busyError(syncPayloadOf(job)) }
+                : requeued
               : {
                   status: "failed",
                   finished_at: now,
@@ -729,7 +742,9 @@ export const createImportService = (
                 },
             manifestFailure
               ? { syncFailure: "invalid_source_manifest" as const }
-              : {},
+              : busy
+                ? { syncFailure: "source_dataset_busy" as const }
+                : {},
           ),
         );
       }
@@ -867,8 +882,7 @@ export const createImportService = (
               {
                 status: "failed",
                 finished_at: now,
-                error:
-                  "The dataset changed too much during this sync to merge safely; the next sync will retry.",
+                error: busyError(syncPayloadOf(job)),
               },
               { syncFailure: "source_dataset_busy" },
             ),
