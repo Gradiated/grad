@@ -1,0 +1,55 @@
+# Parallel Claude Code + Codex AI review gate via Gradiated/ai-review.
+# See https://github.com/Gradiated/ai-review for full behavior and rules.
+name: AI review gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      mode:
+        description: Execution mode
+        type: choice
+        default: review
+        options:
+          - review
+          - gate-only
+      force:
+        description: Force re-running Claude and Codex even if already reviewed on head
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Put issue_comment triggers in per-comment groups so unauthorized or unrelated
+  # PR comments can never cancel an in-flight pull_request_target review.
+  group: >-
+    ${{
+      github.event_name == 'schedule' && 'ai-review-sweep' ||
+      (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
+        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+
+jobs:
+  ai-review:
+    uses: Gradiated/ai-review/.github/workflows/review.yml@0c0f4433c658d63b08b7ec7f87b2342e789b9a79 # v1.0.1
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+      pull-requests: read
+      statuses: write
+    with:
+      pr: ${{ inputs.pr || '' }}
+      mode: ${{ inputs.mode || 'review' }}
+      force: ${{ inputs.force || false }}
+    secrets: inherit
