@@ -232,7 +232,8 @@ class LangfuseSyncLiveTests(_SourcesLive):
         source.update(filters={"version": "v41"}, sample_rate=1)
         self.assertEqual((source.filters, source.max_records_per_sync), ({"version": ["v41"]}, None))
         self.assertEqual(source.sync(full=True).wait(timeout=120).status, "completed")
-        self.assertEqual(sorted(self.records(client, "filtered")), ["trace-11", "trace-12", "trace-13", "trace-14"])
+        # A full rescan applies the new filters to what it rereads: the v42 traces are hidden.
+        self.assertEqual(sorted(self.records(client, "filtered")), ["trace-11"])
         source.delete()
         client.integrations.delete("langfuse-filtered")
 
