@@ -30,19 +30,20 @@ on:
 permissions: {}
 
 concurrency:
-  # Put issue_comment triggers in per-comment groups so unauthorized or unrelated
-  # PR comments can never cancel an in-flight PR review.
+  # Isolate issue_comment and fork/unlinked workflow_run events so unauthorized or
+  # unrelated activity can never collide with or cancel an in-flight PR review.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
-        format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr))
+        (github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0] == null && format('ai-review-run-{0}', github.event.workflow_run.id) ||
+          format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr)))
     }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0] != null }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0] != null && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.actor.login != 'dependabot[bot]' }}
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@e3bee7cd98bbe8d7872192c100e15a7823b1a555 # v1.1.1
+    uses: Gradiated/ai-review/.github/workflows/review.yml@80dc35d33affa5f8aa2fb7a828c76b12f1f6d231 # v1.1.2
     permissions:
       actions: write
       contents: read
@@ -50,7 +51,7 @@ jobs:
       pull-requests: read
       statuses: write
     with:
-      pr: ${{ inputs.pr || '' }}
+      pr: ${{ inputs.pr || github.event.workflow_run.pull_requests[0].number || '' }}
       mode: ${{ inputs.mode || 'review' }}
       force: ${{ inputs.force || false }}
     secrets: inherit

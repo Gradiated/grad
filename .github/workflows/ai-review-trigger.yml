@@ -9,10 +9,15 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ai-review-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   trigger:
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: echo "Triggering AI review gate for PR #${{ github.event.pull_request.number }}"
+      - name: Emit trigger signal
+        run: echo "Triggering AI review gate for PR ${{ github.event.pull_request.number }}"
