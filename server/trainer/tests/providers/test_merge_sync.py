@@ -204,7 +204,7 @@ class MergeSyncTests(unittest.TestCase):
         filter_ = {"min_score": 0.5}
         provider = Provider([trace("a"), trace("b"), trace("c")], [score("a", 0.6), score("b", 0.9)], filters=filter_)
         assert dataset.sync(self.path, provider, max_records=1).capped_rows == 1
-        assert "forward_batch" in dataset.checkpoint
+        assert len(dataset.checkpoint["capped_ids"]) == 1
         second = dataset.sync(self.path, provider, max_records=2)
         assert (second.new_rows, second.capped_rows, second.has_more) == (1, 0, False)
         assert sum(passes_score_filter(record_to_row(r, 0)) for r in dataset.records.values()) == 2
@@ -526,15 +526,41 @@ class MergeSyncTests(unittest.TestCase):
         later = NOW + timedelta(minutes=1)
         capped = dataset.sync(self.path, provider, now=later, max_records=0, reconciliation_seconds=0)
         assert (capped.capped_rows, capped.updated_rows, capped.new_rows) == (1, 1, 0)
-        batch = dataset.checkpoint["forward_batch"]
-        assert batch["score_done"] and "trace_done" not in batch
         ident = Provider().record_id
+        assert "forward_batch" not in dataset.checkpoint
+        assert dataset.checkpoint["capped_ids"] == [ident("n", project="production")]
         assert dataset.records[ident("v", project="production")]["scores"] == {"review": 0.5}
         assert not passes_score_filter(record_to_row(dataset.records[ident("n", project="production")], 0))
-        assert dataset.sync(self.path, provider, now=later, max_records=0, reconciliation_seconds=0).records == 0
-        provider.calls.clear()
-        retry = dataset.sync(self.path, provider, now=later, max_records=1, reconciliation_seconds=0)
+        again = dataset.sync(self.path, Provider(), now=later, max_records=0, reconciliation_seconds=0)
+        assert (again.records, again.capped_rows) == (0, 1)
+        retry = dataset.sync(self.path, Provider(), now=later, max_records=1, reconciliation_seconds=0)
         assert (retry.new_rows, retry.capped_rows, retry.has_more) == (1, 0, False)
-        assert [call[0] for call in provider.calls] == ["traces"]
+        assert "capped_ids" not in dataset.checkpoint
         admitted = dataset.records[ident("n", project="production")]
         assert passes_score_filter(record_to_row(admitted, 0)) and admitted["scores"] == {"review": 0.9}
+
+    def test_late_feedback_admission_held_by_the_cap_is_retried_without_provider_data(self) -> None:
+        dataset = Dataset()
+        filters = {"min_score": 0.5}
+        assert dataset.sync(self.path, Provider([trace("h")], [score("h", 0.2)], filters=filters)).filtered_rows == 1
+        later = NOW + timedelta(minutes=1)
+        feedback = Provider(scores=[{**score("h", 0.9, edited=5), "timestamp": iso(NOW + timedelta(seconds=10))}], filters=filters)
+        capped = dataset.sync(self.path, feedback, now=later, max_records=0, reconciliation_seconds=0)
+        assert (capped.capped_rows, capped.fetched_traces, capped.has_more) == (1, 0, False)
+        assert "forward_batch" not in dataset.checkpoint
+        ident = Provider().record_id("h", project="production")
+        assert not passes_score_filter(record_to_row(dataset.records[ident], 0))
+        retry = dataset.sync(self.path, Provider(filters=filters), now=later, max_records=1, reconciliation_seconds=0)
+        assert (retry.new_rows, retry.fetched_traces, retry.fetched_scores) == (1, 0, 0)
+        assert passes_score_filter(record_to_row(dataset.records[ident], 0))
+        assert dataset.records[ident]["scores"] == {"review": 0.9}
+
+    def test_a_pushed_row_with_a_trace_id_is_not_taken_over_by_a_legacy_sync(self) -> None:
+        dataset = Dataset()
+        dataset.records["a"] = {"id": "a", "source": "langfuse", "prompt": "pushed"}
+        dataset.version = 1
+        dataset.checkpoint = {"traces": iso(NOW), "scores": iso(NOW)}
+        result = dataset.sync(self.path, Provider([trace("a")]), **{"from": STARTED, "to": iso(NOW)})
+        assert result.new_rows == 1
+        assert dataset.records["a"] == {"id": "a", "source": "langfuse", "prompt": "pushed"}
+        assert Provider().record_id("a", project="production") in dataset.records

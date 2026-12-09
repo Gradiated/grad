@@ -2254,11 +2254,9 @@ fn sources_api() -> MockServer {
                 )
             }
             ("POST", "/v1/sources/src_01J9X/sync") => Reply::json(202, job("queued")),
-            ("POST", "/v1/sources/src_recent/sync") => {
-                let mut reused = job("completed");
-                reused["sync_request"] = json!({"disposition": "reused", "retry_after_seconds": 30});
-                Reply::json(202, reused)
-            }
+            // An older server: no sync_request, the job's status tells.
+            ("POST", "/v1/sources/src_recent/sync") => Reply::json(202, job("completed")),
+            ("POST", "/v1/sources/src_old_busy/sync") => Reply::json(202, job("running")),
             ("POST", "/v1/sources/src_busy/sync") => {
                 let mut active = job("running");
                 active["sync_request"] = json!({"disposition": "active", "retry_after_seconds": null});
@@ -3038,7 +3036,7 @@ fn source_repair_replay_and_feedback_counts() {
 }
 
 #[test]
-fn source_sync_wait_follows_continuations_and_reports_incomplete_batches() {
+fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     let srv = MockServer::start(|r| {
         let job = |id: &str, has_more: bool, capped: i64| {
             json!({
@@ -3051,32 +3049,28 @@ fn source_sync_wait_follows_continuations_and_reports_incomplete_batches() {
                          "reconciled_from": null, "checkpoint": {}, "has_more": has_more},
             })
         };
-        let source =
-            |last: &str| json!({"id": "src", "last_sync": {"import_id": last, "status": "queued"}});
+        let queued = |mut job: Value, disposition: &str| {
+            job["status"] = json!(if disposition == "active" {
+                "running"
+            } else {
+                "queued"
+            });
+            job["sync_request"] = json!({"disposition": disposition, "retry_after_seconds": null});
+            job
+        };
         match (r.method.as_str(), r.path()) {
-            ("POST", "/v1/sources/src_more/sync") => Reply::json(202, job("imp_1", true, 0)),
+            ("POST", "/v1/sources/src_more/sync") => {
+                Reply::json(202, queued(job("imp_1", true, 0), "queued"))
+            }
             ("GET", "/v1/imports/imp_1") => Reply::json(200, job("imp_1", true, 0)),
-            ("GET", "/v1/sources/src_more") => Reply::json(200, source("imp_2")),
-            ("GET", "/v1/imports/imp_2") => Reply::json(200, job("imp_2", false, 0)),
-            ("POST", "/v1/sources/src_capped/sync") => Reply::json(202, job("imp_c", true, 4)),
+            ("POST", "/v1/sources/src_capped/sync") => {
+                Reply::json(202, queued(job("imp_c", true, 4), "queued"))
+            }
             ("GET", "/v1/imports/imp_c") => Reply::json(200, job("imp_c", true, 4)),
-            ("POST", "/v1/sources/src_stalled/sync") => Reply::json(202, job("imp_s", true, 0)),
-            ("GET", "/v1/imports/imp_s") => Reply::json(200, job("imp_s", true, 0)),
-            ("GET", "/v1/sources/src_stalled") => Reply::json(200, source("imp_s")),
             ("POST", "/v1/sources/src_busy/sync") => {
-                let mut active = job("imp_a", false, 0);
-                active["status"] = json!("running");
-                active["sync_request"] =
-                    json!({"disposition": "active", "retry_after_seconds": null});
-                Reply::json(202, active)
+                Reply::json(202, queued(job("imp_a", false, 0), "active"))
             }
             ("GET", "/v1/imports/imp_a") => Reply::json(200, job("imp_a", false, 0)),
-            ("GET", "/v1/sources/src_busy") => Reply::json(200, source("imp_f")),
-            ("GET", "/v1/imports/imp_f") => {
-                let mut full = job("imp_f", false, 0);
-                full["source"]["full"] = json!(true);
-                Reply::json(200, full)
-            }
             ("GET", "/v1/datasets/support-prod") => Reply::json(
                 200,
                 json!({"name": "support-prod", "version": 3, "ready_version": 3}),
@@ -3087,42 +3081,47 @@ fn source_sync_wait_follows_continuations_and_reports_incomplete_batches() {
     let sb = Sandbox::new("source-continue");
     let url = Some(srv.url.as_str());
 
-    // The batch stopped early: --wait follows the sync the server queued after it.
+    // The batch stopped early: --wait reports the job it got and where the rest runs.
+    let r = run(sb.grad(url), &["sources", "sync", "src_more", "--wait"]);
+    expect(&r, 0);
+    assert!(r.stderr.contains("follow-up sync jobs"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("grad sources get src_more"),
+        "{}",
+        r.stderr
+    );
     let r = run(
         sb.grad(url),
         &["sources", "sync", "src_more", "--wait", "--json"],
     );
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["id"], "imp_2");
-    assert_eq!(r.json()["warnings"], Value::Null);
-    assert_eq!(srv.count("GET", "/v1/imports/imp_2"), 1);
+    assert_eq!(r.json()["data"]["id"], "imp_1");
+    assert_eq!(r.json()["data"]["sync"]["has_more"], true);
 
     // Stopped at the record cap: incomplete, but not a failure.
-    let r = run(sb.grad(url), &["sources", "sync", "src_capped", "--wait"]);
-    expect(&r, 0);
-    assert!(r.stderr.contains("record cap"), "{}", r.stderr);
-    assert_eq!(srv.count("GET", "/v1/sources/src_capped"), 0);
-
-    // More to fetch and nothing queued after it.
     let r = run(
         sb.grad(url),
-        &["sources", "sync", "src_stalled", "--wait", "--json"],
+        &["sources", "sync", "src_capped", "--wait", "--json"],
     );
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["id"], "imp_s");
     assert!(r.json()["warnings"][0]
         .as_str()
         .unwrap()
-        .contains("no continuation was queued"));
+        .contains("record cap"));
 
-    // --full while an incremental sync runs: wait for it, then for the full sync after it.
+    // --full while an incremental sync runs: waits for that one, then says the full one follows.
     let r = run(
         sb.grad(url),
-        &["sources", "sync", "src_busy", "--full", "--wait", "--json"],
+        &["sources", "sync", "src_busy", "--full", "--wait"],
     );
     expect(&r, 0);
-    assert_eq!(r.json()["data"]["id"], "imp_f");
-    assert_eq!(r.json()["data"]["source"]["full"], true);
+    assert!(
+        r.stdout.contains("the full sync is queued to run after it"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stderr.contains("The full sync is queued"), "{}", r.stderr);
+    assert_eq!(srv.count("GET", "/v1/sources/src_busy"), 0);
 }
 
 #[test]
@@ -3241,7 +3240,10 @@ fn sources_add_list_sync_and_remove() {
     );
     let r = run(sb.grad(u), &["sources", "sync", "src_recent"]);
     expect(&r, 0);
-    assert!(r.stdout.contains("Retry in 30s"), "{}", r.stdout);
+    assert!(r.stdout.contains("Synced recently"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["sources", "sync", "src_old_busy"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Already running"), "{}", r.stdout);
     let r = run(sb.grad(u), &["sources", "sync", "src_busy", "--full"]);
     expect(&r, 0);
     assert!(

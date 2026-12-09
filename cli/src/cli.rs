@@ -2250,7 +2250,7 @@ pub enum SourcesCmd {
         /// Reapply the current mapping to stored provider payloads
         #[arg(long, conflicts_with = "full")]
         replay: bool,
-        /// Wait for the sync to finish, and for the syncs that continue a batch that stopped early
+        /// Wait for the returned sync job to finish (later jobs that continue it run on their own)
         #[arg(long)]
         wait: bool,
         /// Give up waiting after this many seconds (the sync keeps running)

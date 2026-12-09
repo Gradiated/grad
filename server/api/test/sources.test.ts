@@ -1288,6 +1288,29 @@ describe("sources", () => {
       dataset_version: 0,
       watermark: SYNC_STATS.checkpoint,
     });
+    const closed = await other.complete(late!, {
+      status: "completed",
+      import_summary: { dataset_version: 0, sync: SYNC_STATS },
+    });
+    expect(closed.status).toBe(200);
+
+    // A mapping replay rereads the whole latest snapshot: it waits for the
+    // fold however long that takes.
+    t.clock.advanceSeconds(61);
+    const replay = await t.json(`/v1/sources/${source.id}/sync`, {
+      body: { replay: true },
+    });
+    expect(replay.status).toBe(202);
+    t.clock.advanceSeconds(3600);
+    expect(await other.claim({ kinds: ["import"] })).toBeNull();
+    await sql(
+      "UPDATE grad_datasets SET ready_version = version WHERE name = 'support-prod'",
+    );
+    const replaying = await other.claim({ kinds: ["import"] });
+    expect(replaying?.import?.source).toMatchObject({
+      replay: true,
+      dataset_version: 1,
+    });
   });
 
   it("completes or fails a sync whose pending full sync can't be queued (workspace suspended meanwhile)", async () => {

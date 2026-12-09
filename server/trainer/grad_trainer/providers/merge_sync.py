@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable, Iterator, Protocol
 
 from ..errors import PaginationLoopError, SourceAPIChangedError, SourceUnreachableError
 from ..parts import record_error
-from ..records import SCORE_FILTER, is_usable
+from ..records import SCORE_FILTER, SCORE_UPDATE, is_usable
 from ..segments import passes_score_filter, record_to_row
 from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
@@ -30,6 +30,9 @@ POLICY = "_grad_source_filter"
 MAX_BATCH_PAGES = int(os.environ.get("GRAD_SOURCE_BATCH_PAGES") or 32)
 MAX_BATCH_BYTES = int(os.environ.get("GRAD_SOURCE_BATCH_BYTES") or 64 * 1024 * 1024)
 PROBE_IDS = 128
+# Record IDs the cap kept hidden, retried first by the next sync (the oldest are dropped).
+CAPPED = "capped_ids"
+MAX_CAPPED = 10_000
 LOOKUP_IDS = 32
 
 
@@ -201,6 +204,7 @@ class MergeSync:
         # A changed policy rereads and remaps this source's stored records it meets again.
         self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
         self.stalled = False
+        self.capped: list[str] = []
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
@@ -216,7 +220,10 @@ class MergeSync:
             self.deadline = time.monotonic() + MAX_SYNC_SECONDS
         if self.source.get("replay"):
             self._replay()
+            self._keep_capped()
             return self.result
+        # Admissions the cap held back, whether or not their objects come back.
+        self._remap(self.result.checkpoint.pop(CAPPED, None) or [])
         self.provider.set_deadline(self.deadline)
         repair = self.source.get("from") is not None
         full = self.source.get("full") is True
@@ -261,12 +268,9 @@ class MergeSync:
         finally:
             spool.close()
 
-        # When capped, reread just this bounded trace page group; a capped trace is stored
-        # hidden with its feedback, so the score stream moves on. Already-published
-        # identities are free on retry, so raising the cap or a new UTC day drains the backlog.
-        if self.result.capped_rows:
-            progressed = {k: v for k, v in progressed.items() if not k.startswith("trace_")}
-            progressed.update({k: v for k, v in batch.items() if k.startswith("trace_")})
+        # A capped record is stored hidden with its feedback and retried by ID, so both
+        # streams move on; raising the cap or a new UTC day drains the backlog.
+        self._keep_capped()
         done = bool(progressed.get("trace_done") and progressed.get("score_done"))
         self.result.has_more = not done and not self.stalled
         checkpoint = self.result.checkpoint
@@ -462,7 +466,8 @@ class MergeSync:
         if is_visible and not was_visible:
             if self.cap is not None and self.result.new_rows >= self.cap:
                 self.result.capped_rows += 1
-                # Hidden with no policy: the retry rereads it and admits it under the cap.
+                self.capped.append(rid)
+                # Hidden with no policy, so a reread of its objects also retries it.
                 metadata = record["metadata"]
                 metadata[SCORE_FILTER] = {"provider_pending": True, "provider_excluded": "cap", "provider_snapshot": True}
                 metadata[POLICY] = None
@@ -495,7 +500,7 @@ class MergeSync:
             # top-level source, which the metadata probe doesn't return.
             unknown = sorted(
                 {objects[0].trace_id for _, objects in groups}
-                & {rid for rid, r in probe.items() if "source" not in r and "source" not in r.get("metadata", {})}
+                & {rid for rid, r in probe.items() if r.get("metadata", {}).get(SCORE_UPDATE) is True}
             )
             for record in self.lookup(unknown, False, None)["records"] if unknown else ():
                 probe[record["id"]] = {**probe[record["id"]], "source": record.get("source")}
@@ -508,7 +513,7 @@ class MergeSync:
             if (
                 rid not in probe
                 and self.legacy
-                and (legacy.get("source") or stored.get("source")) == self.provider.name
+                and (legacy.get("source") or legacy.get(SCORE_UPDATE) is True and stored.get("source")) == self.provider.name
                 and legacy.get(PROJECT, objects[0].project) == objects[0].project
             ):
                 rid = original
@@ -548,19 +553,7 @@ class MergeSync:
         for _ in range(self.max_pages):
             self._ensure_time()
             page = self.lookup([], False, cursor, batch["version"])
-            ids = [r["id"] for r in page["records"] if self._owns_raw(r)]
-            for group in _batched(ids, LOOKUP_IDS):
-                changed = []
-                for record in self.lookup(group, False, None)["records"]:
-                    if not self._owns_raw(record):
-                        continue
-                    excluded = None
-                    if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
-                        self.result.sampled_out_rows += 1
-                        excluded = "sample"
-                    if item := self._candidate(record["id"], read_objects(record["raw"]), record, excluded):
-                        changed.append(item)
-                self._emit(changed)
+            self._remap([r["id"] for r in page["records"] if self._owns_raw(r)])
             if self.result.capped_rows:
                 break
             next_cursor = page.get("cursor")
@@ -573,6 +566,33 @@ class MergeSync:
             cursor = next_cursor
         self.result.has_more = True
         checkpoint["replay_batch"] = {**batch, "cursor": cursor}
+
+    def _remap(self, ids: list[str]) -> None:
+        """Maps this source's stored records again under the current mapper and policy."""
+        for group in _batched(ids, LOOKUP_IDS):
+            self._ensure_time()
+            changed = []
+            for record in self.lookup(group, False, None)["records"]:
+                if not self._owns_raw(record):
+                    continue
+                excluded = None
+                if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
+                    self.result.sampled_out_rows += 1
+                    excluded = "sample"
+                if item := self._candidate(record["id"], read_objects(record["raw"]), record, excluded):
+                    changed.append(item)
+            self._emit(changed)
+
+    def _keep_capped(self) -> None:
+        checkpoint = self.result.checkpoint
+        capped = list(dict.fromkeys([*(checkpoint.pop(CAPPED, None) or []), *self.capped]))
+        if len(capped) > MAX_CAPPED:
+            self.result.note(
+                f"{len(capped) - MAX_CAPPED} capped records are no longer retried by ID; a full rescan admits them"
+            )
+            capped = capped[-MAX_CAPPED:]
+        if capped:
+            checkpoint[CAPPED] = capped
 
     def _owns_raw(self, record: Raw) -> bool:
         raw = record.get("raw")

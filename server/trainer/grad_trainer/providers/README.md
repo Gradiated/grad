@@ -36,10 +36,11 @@ are resolved when the worker claims a source sync.
   Parquet deltas for changed records. A successful publish commits those deltas and their
   checkpoint together. Missing provider objects never delete dataset records.
 - Stable sampling happens on the trace key. The record cap applies to newly visible rows.
-  A capped trace is stored hidden with its feedback. The batch rereads its trace pages
-  until the cap admits it, while the score stream moves on. Feedback can wait on a trace
-  or on a score filter until the row becomes visible. Sync counters distinguish fetched objects, new and updated
-  rows, filtered or deferred rows, sampling, caps, and errors.
+  A capped record is stored hidden with its feedback, and its ID is kept in the checkpoint
+  (`capped_ids`, at most 10,000). The next sync retries those IDs first, so a record the
+  cap held back is admitted later without new provider data. Feedback can wait on a trace
+  or on a score filter until the row becomes visible. Sync counters distinguish fetched
+  objects, new and updated rows, filtered or deferred rows, sampling, caps, and errors.
 
 ## Mapping
 

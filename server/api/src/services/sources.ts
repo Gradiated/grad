@@ -9,6 +9,7 @@ import {
   type UpdateSourceRequestSchema,
   type ImportJob,
   type Source,
+  type SourceManifest,
   type SourceProviderKind,
   type SyncSourceRequestSchema,
 } from "../contracts.js";
@@ -47,7 +48,7 @@ import { leased } from "./jobs.js";
 import { createPlanReader, START } from "../segments/read.js";
 import { rowToRecord } from "../segments/format.js";
 import { storeSegment, versionPlan } from "./dataset-plan.js";
-import { stagingKey, type UploadService } from "./uploads.js";
+import { stagingKey, uploadIncomplete, type UploadService } from "./uploads.js";
 
 type CreateSourceBody = z.infer<typeof CreateSourceRequestSchema>;
 type UpdateSourceBody = z.infer<typeof UpdateSourceRequestSchema>;
@@ -358,6 +359,34 @@ export const createSourceService = (
     return resolved;
   };
 
+  const MANIFEST_LIMIT = 64 * 1024;
+  const assertManifestSize = (sizeBytes: number) => {
+    if (sizeBytes > MANIFEST_LIMIT) {
+      throw invalid(
+        "invalid_source_manifest",
+        "The staged Langfuse manifest exceeds 64 KiB.",
+      );
+    }
+  };
+
+  /**
+   * Refuses a manifest whose staged uploads aren't all there (a HEAD each;
+   * the claim verifies their checksums).
+   */
+  const assertStaged = async (
+    workspaceId: string,
+    manifest: SourceManifest,
+  ) => {
+    for (const [i, uploadId] of [
+      manifest.upload_id,
+      ...manifest.files.map((file) => file.upload_id),
+    ].entries()) {
+      const head = await deps.storage.head(stagingKey(workspaceId, uploadId));
+      if (!head) throw uploadIncomplete(uploadId);
+      if (i === 0) assertManifestSize(head.sizeBytes);
+    }
+  };
+
   /** A staged manifest's upload, received and intact (the manifest itself at most 64 KiB). */
   const stagedUpload = async (
     workspaceId: string,
@@ -367,12 +396,7 @@ export const createSourceService = (
     const blob = await uploads.commit(uploadId, (sha) =>
       stagingKey(workspaceId, sha),
     );
-    if (limit !== undefined && blob.sizeBytes > limit) {
-      throw invalid(
-        "invalid_source_manifest",
-        "The staged Langfuse manifest exceeds 64 KiB.",
-      );
-    }
+    if (limit !== undefined) assertManifestSize(blob.sizeBytes);
     return blob;
   };
 
@@ -919,10 +943,7 @@ export const createSourceService = (
         if (!(await resolveIntegration(source))) {
           throw integrationDeleted(source);
         }
-        await stagedUpload(workspaceId, manifest.upload_id, 64 * 1024);
-        for (const file of manifest.files) {
-          await stagedUpload(workspaceId, file.upload_id);
-        }
+        await assertStaged(workspaceId, manifest);
       }
       const removed = removedReason(source);
       if (removed) {
@@ -1005,7 +1026,7 @@ export const createSourceService = (
       const manifestClaim = manifest
         ? {
             ...manifest,
-            ...(await staged(manifest.upload_id, 64 * 1024)),
+            ...(await staged(manifest.upload_id, MANIFEST_LIMIT)),
             files: await Promise.all(
               manifest.files.map(async (file) => ({
                 ...file,
