@@ -1,0 +1,488 @@
+# Parallel Claude Code + Codex AI review gate for pull requests to main.
+#
+# How it works:
+# 1. On PR open/push/reopen/ready_for_review (same-repo non-draft PRs to main),
+#    or when someone with write/maintain/admin access comments
+#    `@gradiated-review` or `/review` (or via workflow_dispatch):
+#    - `prepare` checks permissions, skips drafts/forks on automatic triggers,
+#      and skips any reviewer that already completed a review of the current
+#      head commit (unless `--force` / `force: true` is requested).
+#    - `claude-review` and `codex-review` run in parallel on the PR diff using
+#      the built-in review commands (`claude --bare -p "/code-review ..."` and
+#      `codex exec review --base ...`) routed through the tailnet Internal AI
+#      Gateway (`tag:ai-review` -> `tag:internal-ai-gateway:8317`).
+#    - Each reviewer posts its review and inline comments as
+#      `gradiated-review[bot]` immediately upon completion, without waiting for
+#      the other reviewer.
+# 2. Once both reviewer jobs complete, `gate` evaluates the PR and posts as the
+#    `gradiated-review` GitHub App (app id 5394141):
+#    - Updates the `AI review passed` commit status on the PR head.
+#    - APPROVES only when ALL of these hold:
+#      a. Claude completed a passing review (no blocking P0/P1 findings) on a PR
+#         commit, and every earlier Claude P0/P1 finding was followed by a clean
+#         Claude review of a newer PR commit.
+#      b. Codex completed a passing review (no blocking P0/P1 findings) on a PR
+#         commit, and every earlier Codex P0/P1 finding was followed by a clean
+#         Codex review of a newer PR commit.
+#      c. Neither reviewer failed on the current head commit.
+#      d. No review thread of any author is unresolved (total <= 100).
+#    - Otherwise posts a deduplicated COMMENT review (never CHANGES_REQUESTED)
+#      listing what is outstanding, dismissing any stale approval first.
+# 3. A scheduled sweep (every 15 minutes) dispatches `mode=gate-only` for open
+#    PRs whose `AI review passed` status is green and whose review threads are
+#    all resolved, so resolving threads leads to approval automatically.
+#    Comment `@gradiated-review` to skip the wait, or `/review --force` to
+#    re-run both reviewers on the current commit.
+#
+# Security boundaries:
+# - Every trigger executes this workflow and `tools/ci/ai_review.py` from the
+#   trusted `main` revision (`github.workflow_sha`), never from PR code.
+# - Fork PRs do not run automatically; a maintainer must explicitly comment
+#   `@gradiated-review` or `/review` after inspecting the PR.
+# - Both reviewers run in isolated subprocesses with no GitHub token, no App
+#   private key, no persisted git credentials, and read-only tool/sandbox
+#   restrictions.
+# - Tailscale OIDC (`tag:ai-review`, restricted to `environment: ai-review-gate`)
+#   grants TCP/8317 access solely to `tag:internal-ai-gateway`.
+name: AI review gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      mode:
+        description: Execution mode
+        type: choice
+        default: review
+        options:
+          - review
+          - gate-only
+      force:
+        description: Force re-running Claude and Codex even if already reviewed on head
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Put issue_comment triggers in per-comment groups so unauthorized or unrelated
+  # PR comments can never cancel an in-flight pull_request_target review.
+  group: >-
+    ${{
+      github.event_name == 'schedule' && 'ai-review-sweep' ||
+      (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
+        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
+    }}
+  cancel-in-progress: >-
+    ${{
+      github.event_name == 'pull_request_target' &&
+      !github.event.pull_request.head.repo.fork &&
+      github.actor != 'dependabot[bot]'
+    }}
+
+env:
+  CLAUDE_CODE_VERSION: "2.1.337"
+  CODEX_VERSION: "0.175.0"
+
+jobs:
+  # Re-evaluates PRs that may have become approvable after resolving review threads.
+  sweep:
+    name: AI review approval sweep
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Dispatch gate-only check for approvable PRs and review for Dependabot PRs
+        run: |
+          set -euo pipefail
+          gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, baseRefName: "main", first: 100) {
+                  nodes {
+                    number
+                    isDraft
+                    author { login }
+                    reviewThreads(first: 100) { totalCount nodes { isResolved } }
+                    latestOpinionatedReviews(first: 100) { nodes { author { login } state } }
+                    commits(last: 1) { nodes { commit { status { context(name: "AI review passed") { state } } } } }
+                  }
+                }
+              }
+            }' > prs.json
+          jq -r '.data.repository.pullRequests.nodes[]
+            | select(.commits.nodes[0].commit.status.context.state == "SUCCESS")
+            | select(.reviewThreads.totalCount <= 100 and all(.reviewThreads.nodes[]; .isResolved))
+            | select(any(.latestOpinionatedReviews.nodes[];
+                .author.login == "gradiated-review" and .state == "APPROVED") | not)
+            | .number' prs.json > gate_prs.txt
+          while read -r pr; do
+            [ -n "$pr" ] || continue
+            echo "Dispatching gate-only check for PR #$pr"
+            gh workflow run ai-review-gate.yml --repo "$REPO" --ref main -f pr="$pr" -f mode=gate-only < /dev/null
+          done < gate_prs.txt
+          jq -r '.data.repository.pullRequests.nodes[]
+            | select(.isDraft | not)
+            | select(.author.login == "dependabot")
+            | select(.commits.nodes[0].commit.status.context == null)
+            | .number' prs.json > dependabot_prs.txt
+          while read -r pr; do
+            [ -n "$pr" ] || continue
+            echo "Dispatching AI review for Dependabot PR #$pr"
+            gh workflow run ai-review-gate.yml --repo "$REPO" --ref main -f pr="$pr" -f mode=review < /dev/null
+          done < dependabot_prs.txt
+
+  prepare:
+    name: Prepare AI review
+    if: >-
+      (github.event_name == 'pull_request_target' && github.actor != 'dependabot[bot]' &&
+        github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.type == 'User' &&
+        (contains(github.event.comment.body, '@gradiated-review') ||
+          startsWith(github.event.comment.body, '/review')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: ai-review-gate
+      deployment: false
+    permissions:
+      contents: read
+      statuses: write
+    outputs:
+      pr: ${{ steps.prepare.outputs.pr }}
+      run_gate: ${{ steps.prepare.outputs.run_gate }}
+      run_claude: ${{ steps.prepare.outputs.run_claude }}
+      run_codex: ${{ steps.prepare.outputs.run_codex }}
+      requested: ${{ steps.prepare.outputs.requested }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      base_ref: ${{ steps.prepare.outputs.base_ref }}
+      pr_title: ${{ steps.prepare.outputs.pr_title }}
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Create review app token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Load trusted review runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/review-work"
+          gh api "repos/$REPO/contents/tools/ci/ai_review.py?ref=$WORKFLOW_SHA" \
+            --jq .content | base64 --decode > "$RUNNER_TEMP/review-work/ai_review.py"
+
+      - name: Prepare PR review plan
+        id: prepare
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          STATUS_TOKEN: ${{ vars.AI_REVIEW_STATUS_AS_APP == 'true' && steps.app-token.outputs.token || github.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          EVENT: ${{ github.event_name }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENTER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          MODE: ${{ inputs.mode || 'review' }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: python3 "$RUNNER_TEMP/review-work/ai_review.py" prepare
+
+  claude-review:
+    name: Claude Code review
+    needs: prepare
+    if: needs.prepare.outputs.run_claude == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ai-review-gate
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ needs.prepare.outputs.pr }}
+      HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      PR_TITLE: ${{ needs.prepare.outputs.pr_title }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Load trusted review runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/review-work"
+          gh api "repos/$REPO/contents/tools/ci/ai_review.py?ref=$WORKFLOW_SHA" \
+            --jq .content | base64 --decode > "$RUNNER_TEMP/review-work/ai_review.py"
+
+      - name: Checkout PR code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ needs.prepare.outputs.pr }}/head
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr-checkout
+
+      - name: Pin exact PR base and head commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -C pr-checkout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
+            git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags origin "${BASE_SHA}"
+          git -C pr-checkout cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || \
+            git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags origin "refs/pull/${PR}/head"
+          git -C pr-checkout checkout --detach "${HEAD_SHA}"
+          test "$(git -C pr-checkout rev-parse HEAD)" = "${HEAD_SHA}"
+          git -C pr-checkout config --local core.fsmonitor false
+          git -C pr-checkout config --local --unset-all diff.external || true
+          chmod -R a-w pr-checkout
+
+      - name: Install Claude Code CLI
+        run: npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: Join tailnet for Internal AI Gateway
+        uses: tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4.3.0
+        with:
+          oauth-client-id: ${{ vars.TAILSCALE_AI_REVIEW_CLIENT_ID }}
+          audience: ${{ vars.TAILSCALE_AI_REVIEW_AUDIENCE }}
+          tags: tag:ai-review
+
+      - name: Run Claude /code-review
+        env:
+          INTERNAL_AI_GATEWAY_API_KEY: ${{ secrets.INTERNAL_AI_GATEWAY_API_KEY }}
+          INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
+          AI_REVIEW_CLAUDE_MODEL: ${{ vars.AI_REVIEW_CLAUDE_MODEL || 'claude-opus-5-5' }}
+          AI_REVIEW_CLAUDE_EFFORT: ${{ vars.AI_REVIEW_CLAUDE_EFFORT || 'high' }}
+        run: |
+          python3 "$RUNNER_TEMP/review-work/ai_review.py" run-reviewer \
+            --reviewer claude \
+            --checkout "$GITHUB_WORKSPACE/pr-checkout" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --title "$PR_TITLE" \
+            --output "$RUNNER_TEMP/review-work/claude-result.json" \
+            --diff-lines "$RUNNER_TEMP/review-work/claude-diff.json"
+
+      - name: Create review app token
+        id: app-token
+        if: always() && !cancelled()
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Post Claude review immediately
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          MODEL: ${{ vars.AI_REVIEW_CLAUDE_MODEL || 'claude-opus-5-5' }}
+        run: |
+          [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0
+          python3 "$RUNNER_TEMP/review-work/ai_review.py" post-review \
+            --reviewer claude \
+            --head-sha "$HEAD_SHA" \
+            --model "$MODEL" \
+            --result "$RUNNER_TEMP/review-work/claude-result.json" \
+            --diff-lines "$RUNNER_TEMP/review-work/claude-diff.json"
+
+  codex-review:
+    name: Codex review
+    needs: prepare
+    if: needs.prepare.outputs.run_codex == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ai-review-gate
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ needs.prepare.outputs.pr }}
+      HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+      BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      PR_TITLE: ${{ needs.prepare.outputs.pr_title }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Load trusted review runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/review-work"
+          gh api "repos/$REPO/contents/tools/ci/ai_review.py?ref=$WORKFLOW_SHA" \
+            --jq .content | base64 --decode > "$RUNNER_TEMP/review-work/ai_review.py"
+
+      - name: Checkout PR code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ needs.prepare.outputs.pr }}/head
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr-checkout
+
+      - name: Pin exact PR base and head commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -C pr-checkout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || \
+            git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags origin "${BASE_SHA}"
+          git -C pr-checkout cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || \
+            git -C pr-checkout -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+              fetch --no-tags origin "refs/pull/${PR}/head"
+          git -C pr-checkout checkout --detach "${HEAD_SHA}"
+          test "$(git -C pr-checkout rev-parse HEAD)" = "${HEAD_SHA}"
+          git -C pr-checkout config --local core.fsmonitor false
+          git -C pr-checkout config --local --unset-all diff.external || true
+          chmod -R a-w pr-checkout
+
+      - name: Install Codex CLI
+        run: npm install --global --no-audit --no-fund "@openai/codex@${CODEX_VERSION}"
+
+      - name: Join tailnet for Internal AI Gateway
+        uses: tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4.3.0
+        with:
+          oauth-client-id: ${{ vars.TAILSCALE_AI_REVIEW_CLIENT_ID }}
+          audience: ${{ vars.TAILSCALE_AI_REVIEW_AUDIENCE }}
+          tags: tag:ai-review
+
+      - name: Run Codex exec review
+        env:
+          INTERNAL_AI_GATEWAY_API_KEY: ${{ secrets.INTERNAL_AI_GATEWAY_API_KEY }}
+          INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
+          AI_REVIEW_CODEX_MODEL: ${{ vars.AI_REVIEW_CODEX_MODEL || 'gpt-6.2-sol' }}
+          AI_REVIEW_CODEX_EFFORT: ${{ vars.AI_REVIEW_CODEX_EFFORT || 'high' }}
+        run: |
+          python3 "$RUNNER_TEMP/review-work/ai_review.py" run-reviewer \
+            --reviewer codex \
+            --checkout "$GITHUB_WORKSPACE/pr-checkout" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --title "$PR_TITLE" \
+            --output "$RUNNER_TEMP/review-work/codex-result.json" \
+            --diff-lines "$RUNNER_TEMP/review-work/codex-diff.json"
+
+      - name: Create review app token
+        id: app-token
+        if: always() && !cancelled()
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Post Codex review immediately
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          MODEL: ${{ vars.AI_REVIEW_CODEX_MODEL || 'gpt-6.2-sol' }}
+        run: |
+          [ -f "$RUNNER_TEMP/review-work/ai_review.py" ] || exit 0
+          python3 "$RUNNER_TEMP/review-work/ai_review.py" post-review \
+            --reviewer codex \
+            --head-sha "$HEAD_SHA" \
+            --model "$MODEL" \
+            --result "$RUNNER_TEMP/review-work/codex-result.json" \
+            --diff-lines "$RUNNER_TEMP/review-work/codex-diff.json"
+
+  gate:
+    name: AI review gate
+    needs: [prepare, claude-review, codex-review]
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.run_gate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ai-review-gate-eval-${{ needs.prepare.outputs.pr }}
+      cancel-in-progress: false
+    environment:
+      name: ai-review-gate
+      deployment: false
+    permissions:
+      statuses: write
+      contents: read
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ needs.prepare.outputs.pr }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Create review app token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.AI_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AI_REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Load trusted review runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          mkdir -p "$RUNNER_TEMP/review-work"
+          gh api "repos/$REPO/contents/tools/ci/ai_review.py?ref=$WORKFLOW_SHA" \
+            --jq .content | base64 --decode > "$RUNNER_TEMP/review-work/ai_review.py"
+
+      - name: Evaluate AI reviews and approve
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          STATUS_TOKEN: ${{ vars.AI_REVIEW_STATUS_AS_APP == 'true' && steps.app-token.outputs.token || github.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          REQUESTED: ${{ needs.prepare.outputs.requested }}
+          CLAUDE_JOB_RESULT: ${{ needs.claude-review.result }}
+          CODEX_JOB_RESULT: ${{ needs.codex-review.result }}
+        run: python3 "$RUNNER_TEMP/review-work/ai_review.py" evaluate-gate
