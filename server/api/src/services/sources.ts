@@ -429,6 +429,8 @@ export const createSourceService = (
     staged: readonly DatasetPart[],
     between: readonly DatasetPart[],
   ): Promise<boolean> => {
+    // A sync that staged nothing overlaps nothing, whatever was written since.
+    if (staged.every((part) => part.rows === 0)) return true;
     const parts = [...staged, ...between];
     if (parts.some((part) => part.resets || part.format !== "parquet")) {
       return false;

@@ -351,3 +351,47 @@ class ManifestTests(unittest.TestCase):
                                     revision=None, payload=payload)
         self.assertEqual(obj.payload, {"total_cost": None, "usage": [None, 1.0], "nested": {"x": None}})
         json.dumps(obj.to_wire(), allow_nan=False)
+
+    def test_manifest_scores_add_to_the_api_score_of_the_same_revision(self):
+        from grad_trainer.providers.raw import merge_objects
+
+        manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)},
+                    "files": [{"key": "exports/project/observations_v2/a.jsonl", "table": "observations_v2", "format": "jsonl-raw",
+                               "rowCount": 0, "sizeBytes": 0}]}
+        export = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, lambda key: None)
+        api_score = LangfuseProvider().score_object(score("score", "NUMERIC", 0.4, comment="api only", authorUserId="u1"))
+        file_score = export.score_object({"id": "score", "trace_id": "trace", "project_id": "project", "name": "review",
+                                          "data_type": "NUMERIC", "value": 0.4, "timestamp": iso(NOW), "updated_at": iso(NOW)})
+        self.assertEqual(api_score.revision, file_score.revision)
+        (merged,) = merge_objects([api_score], [file_score])
+        self.assertEqual((merged.payload["comment"], merged.payload["authorUserId"], merged.payload["data_type"]),
+                         ("api only", "u1", "NUMERIC"))
+
+    def test_a_corrupt_export_file_of_the_declared_size_is_an_invalid_manifest(self):
+        rows = gzip.compress(b'{"id": "a", "trace_id": "a", "project_id": "project"}\n' * 50)
+        for name, body in (("truncated", rows[:-12]), ("garbled", rows[:10] + b"\xff" * (len(rows) - 10))):
+            with self.subTest(name), TemporaryDirectory() as directory:
+                path = Path(directory) / "a.jsonl.gz"
+                path.write_bytes(body)
+                key = "exports/project/observations_v2/a.jsonl.gz"
+                manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)},
+                            "files": [{"key": key, "table": "observations_v2", "format": "jsonl-gzip", "rowCount": 50,
+                                       "sizeBytes": path.stat().st_size}]}
+                p = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, {key: path}.__getitem__)
+                with self.assertRaisesRegex(SourceAPIChangedError, "corrupt"):
+                    p.fetch_traces(None, None)
+
+    def test_gradiated_feedback_keeps_its_score_id_across_revisions(self):
+        from grad_trainer.providers.gradiated import GradiatedProvider
+        from grad_trainer.providers.raw import merge_objects
+
+        p = GradiatedProvider()
+        row = {"type": "score", "trace_id": "t", "name": "review", "value": 0.2, "updated_at": iso(NOW), "score_id": "s1"}
+        first = p.score_object(row)
+        edited = p.score_object({**row, "value": 0.9, "updated_at": iso(NOW + timedelta(minutes=1))})
+        self.assertEqual((first.id, edited.id), ("s1", "s1"))
+        self.assertEqual(merge_objects([first], [edited]), [edited])
+        record = p.map_objects([p.trace_object({"type": "trace", "trace_id": "t", "messages": [{"role": "user", "content": "q"}]}),
+                                first, edited])
+        self.assertEqual(record["scores"], {"review": 0.9})
+        self.assertEqual(LangfuseProvider().score_object(score("ls", "NUMERIC", 1)).id, "ls")

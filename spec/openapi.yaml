@@ -6409,7 +6409,7 @@ components:
             maxLength: 64
           maxItems: 32
           description: What the worker supports beyond the base protocol. Provider syncs go only to workers declaring
-            `source_merge_sync`; dataset jobs (folds, filters, exports) only to workers declaring
+            `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring
             `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown
             values are ignored.
       required:

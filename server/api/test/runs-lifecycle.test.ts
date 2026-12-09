@@ -927,11 +927,19 @@ describe("run lifecycle and worker protocol", () => {
     expect(done.body.run).toMatchObject({ status: "completed" });
   });
 
+  it("hands train jobs only to workers whose dataset reads honor provider snapshots", async () => {
+    const run = await createSftRun(t);
+    // A worker from before provider snapshots would train on hidden rows.
+    expect(await worker.claim({ capabilities: [] })).toBeNull();
+    expect((await worker.claim())?.id).toBe(run.id);
+  });
+
   it("a transient error while building a claimed run requeues it (spending the attempt) and fails the claim; an unbuildable run fails", async () => {
     const claim = () =>
       worker.call<{ job: ClaimedJob | null }>("/v1/trainer-jobs/claim", {
         worker_id: worker.workerId,
         lease_seconds: 60,
+        capabilities: ["dataset_provider_snapshots"],
       });
     const run = await createSftRun(t);
     const versions = vi.spyOn(t.deps.store.datasets, "getVersion");

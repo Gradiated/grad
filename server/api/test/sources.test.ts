@@ -788,6 +788,43 @@ describe("sources", () => {
     ).toBe(2);
   });
 
+  it("commits a sync that staged nothing over any write since its pin", async () => {
+    const source = (await addSource()).body;
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    const job = await claimImport();
+    const dataset = await t.deps.store.datasets.get(
+      WORKSPACE_A,
+      "support-prod",
+    );
+    // A write no rebase can read ids from (a legacy JSONL part with a reset).
+    await t.deps.store.datasets.appendVersion({
+      datasetId: dataset!.id,
+      parts: [
+        {
+          key: `ws/${WORKSPACE_A}/datasets/legacy.jsonl.gz`,
+          count: 1,
+          resets: true,
+          sha256: "0".repeat(64),
+          bytes: 1,
+          format: "jsonl",
+          rows: 1,
+          updates: 0,
+          min_ts: null,
+          max_ts: null,
+          score_names: [],
+        },
+      ],
+    });
+    const done = await worker.complete(job, {
+      status: "completed",
+      import_summary: {
+        dataset_version: 0,
+        sync: { ...SYNC_STATS, new_rows: 0 },
+      },
+    });
+    expect([done.status, done.body.import?.status]).toEqual([200, "completed"]);
+  });
+
   it("rebases again when a write lands between the rebase check and the commit", async () => {
     const source = (await addSource()).body;
     await t.json(`/v1/sources/${source.id}/sync`, { body: {} });

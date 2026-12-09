@@ -25,7 +25,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .errors import SourceUnavailableError
+from .errors import InvalidManifestError, SourceUnavailableError
 from .formats import FORMATS, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .providers.langfuse_manifest import LangfuseManifestProvider
@@ -100,23 +100,23 @@ def _sync(
             if not path.exists():
                 manifest_download(entry["download_url"], path)
                 if path.stat().st_size != entry["size_bytes"]:
-                    raise SourceUnavailableError("The staged Langfuse file changed size during download")
+                    raise InvalidManifestError("The staged Langfuse file changed size during download")
             return path
 
         def open_file(key: str) -> Path:
             try:
                 seq, entry = index[key]
             except KeyError:
-                raise SourceUnavailableError("The Langfuse manifest references a file that has not been staged") from None
+                raise InvalidManifestError("The Langfuse manifest references a file that has not been staged") from None
             return staged(entry, staging / f"file-{seq}")
 
         path = staged(manifest, staging / "manifest.json")
         try:
             contents = json.loads(path.read_bytes())
         except ValueError:
-            raise SourceUnavailableError("The staged Langfuse manifest is not valid JSON") from None
+            raise InvalidManifestError("The staged Langfuse manifest is not valid JSON") from None
         if not isinstance(contents, dict):
-            raise SourceUnavailableError("The staged Langfuse manifest must be a JSON object")
+            raise InvalidManifestError("The staged Langfuse manifest must be a JSON object")
         provider = LangfuseManifestProvider(provider.spec, manifest["key"], contents, open_file)
     if source_records is not None:
         result = MergeSync(provider, source, source_records, emit_batch, workdir).run()

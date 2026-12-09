@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
 import itertools
 import json
+import zlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterator
 
-from ..errors import SourceAPIChangedError
-from ..sources import file_rows
+import pyarrow as pa
+
+from ..errors import InvalidManifestError
+from ..sources import Row, file_rows
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import LangfuseProvider
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
@@ -35,27 +39,27 @@ class LangfuseManifestProvider(LangfuseProvider):
         folder, separator, leaf = key.rpartition("/manifests/")
         window = manifest.get("window")
         if not (separator and folder and leaf.endswith(".json") and "/" not in leaf and isinstance(window, dict)):
-            raise SourceAPIChangedError("Expected a completed Langfuse export manifest and its object key")
+            raise InvalidManifestError("Expected a completed Langfuse export manifest and its object key")
         start, end = parse_time(window.get("minTimestamp")), parse_time(window.get("maxTimestamp"))
         if start is None or end is None or start > end:
-            raise SourceAPIChangedError("Langfuse export manifest has an invalid time window")
+            raise InvalidManifestError("Langfuse export manifest has an invalid time window")
         self.key = key
         self.digest = content_hash(manifest)
         self.window = (iso(start), iso(end))
         self.project_id = folder.rsplit("/", 1)[-1]
         if manifest.get("version") != 1 or manifest.get("projectId") != self.project_id:
-            raise SourceAPIChangedError("Langfuse manifest version or project does not match the export key")
+            raise InvalidManifestError("Langfuse manifest version or project does not match the export key")
         if spec.project and spec.project != self.project_id:
-            raise SourceAPIChangedError("Langfuse manifest project does not match the configured source project")
+            raise InvalidManifestError("Langfuse manifest project does not match the configured source project")
         prefix = folder + "/"
         entries = manifest.get("files")
         if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
-            raise SourceAPIChangedError("Langfuse manifest is missing its files list")
+            raise InvalidManifestError("Langfuse manifest is missing its files list")
         self.files = [_manifest_file(prefix, entry) for entry in entries]
         if not any(f.table == "observations_v2" for f in self.files):
-            raise SourceAPIChangedError("The Langfuse manifest does not include enriched observations")
+            raise InvalidManifestError("The Langfuse manifest does not include enriched observations")
         if len({f.key for f in self.files}) != len(self.files):
-            raise SourceAPIChangedError("Langfuse manifest names a file more than once")
+            raise InvalidManifestError("Langfuse manifest names a file more than once")
         self.open_file = open_file
         self._streams: dict[str, tuple[int, Iterator[Raw]]] = {}
 
@@ -68,20 +72,25 @@ class LangfuseManifestProvider(LangfuseProvider):
     def object_project(self, raw: Raw) -> str:
         return str(raw.get("project_id") or self.project_id)
 
+    # Export rows carry fewer fields than the API's: they add to a stored revision.
     def trace_object(self, raw: Raw) -> ProviderObject | None:
         obj = super().trace_object(raw)
+        return replace(obj, omissions=(FIELDS_LIMITED,)) if obj is not None else None
+
+    def score_object(self, raw: Raw) -> ProviderObject | None:
+        obj = super().score_object(raw)
         return replace(obj, omissions=(FIELDS_LIMITED,)) if obj is not None else None
 
     def _page(self, table: str, since: str | None, cursor: str | None) -> Page:
         checkpoint = self._decode(since)
         if checkpoint and checkpoint["key"] == self.key:
             if checkpoint["digest"] != self.digest:
-                raise SourceAPIChangedError("A completed Langfuse export manifest changed at the same key")
+                raise InvalidManifestError("A completed Langfuse export manifest changed at the same key")
             return Page([], resume=since)
 
         prior = self._decode(cursor)
         if cursor and (prior is None or prior["key"] != self.key or prior["digest"] != self.digest):
-            raise SourceAPIChangedError("Langfuse manifest cursor does not match this export")
+            raise InvalidManifestError("Langfuse manifest cursor does not match this export")
         # The file and the rows read in it; a cursor of the earlier table-wide form restarts.
         position = (prior["file"], prior["row"]) if prior and "file" in prior else (0, 0)
         cached = self._streams.get(table)
@@ -114,14 +123,14 @@ class LangfuseManifestProvider(LangfuseProvider):
                 continue
             path = self.open_file(entry.key)
             if path.stat().st_size != entry.size:
-                raise SourceAPIChangedError(f"Langfuse {table} export size differs from the completed manifest")
+                raise InvalidManifestError(f"Langfuse {table} export size differs from the completed manifest")
             count = 0
             held: Raw | None = None
-            for at, row, error in file_rows(path, entry.format):
+            for at, row, error in _decoded(path, entry.format, table):
                 if error or not isinstance(row, dict):
-                    raise SourceAPIChangedError(f"Invalid Langfuse {table} export object at {at}")
+                    raise InvalidManifestError(f"Invalid Langfuse {table} export object at {at}")
                 if row.get("project_id", self.project_id) != self.project_id:
-                    raise SourceAPIChangedError("Langfuse export contains a row from a different project")
+                    raise InvalidManifestError("Langfuse export contains a row from a different project")
                 count += 1
                 if index == first and count <= skip:
                     continue
@@ -130,7 +139,7 @@ class LangfuseManifestProvider(LangfuseProvider):
                 # Arrow exports can contain timestamps and fixed-precision decimals.
                 held = json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
             if entry.row_count is not None and count != entry.row_count:
-                raise SourceAPIChangedError(f"Langfuse {table} export row count differs from the completed manifest")
+                raise InvalidManifestError(f"Langfuse {table} export row count differs from the completed manifest")
             if held is not None:
                 yield (index + 1, 0), held
 
@@ -157,20 +166,28 @@ class LangfuseManifestProvider(LangfuseProvider):
         return None
 
 
+def _decoded(path: Path, fmt: str, table: str) -> Iterator[Row]:
+    """``file_rows``, with a corrupt file (of its declared size) as an invalid manifest."""
+    try:
+        yield from file_rows(path, fmt)
+    except (gzip.BadGzipFile, EOFError, zlib.error, pa.ArrowException) as error:
+        raise InvalidManifestError(f"A Langfuse {table} export file is corrupt: {type(error).__name__}") from error
+
+
 def _manifest_file(prefix: str, entry: Raw) -> ManifestFile:
     key, table = entry.get("key"), entry.get("table")
     if not isinstance(key, str) or not key.startswith(prefix) or {"..", ""} & set(key.split("/")):
-        raise SourceAPIChangedError("Langfuse manifest file key is outside its project prefix")
+        raise InvalidManifestError("Langfuse manifest file key is outside its project prefix")
     if not isinstance(table, str) or not table:
-        raise SourceAPIChangedError("Langfuse manifest file is missing its table")
+        raise InvalidManifestError("Langfuse manifest file is missing its table")
 
     fmt = str(entry.get("format") or "").lower()
     if table in ("scores", "observations_v2") and fmt not in ("jsonl-raw", "jsonl-gzip", "parquet"):
-        raise SourceAPIChangedError("Configure Langfuse to export manifest files as JSONL or Parquet")
+        raise InvalidManifestError("Configure Langfuse to export manifest files as JSONL or Parquet")
     count = entry.get("rowCount")
     if count is not None and (type(count) is not int or count < 0):
-        raise SourceAPIChangedError("Langfuse manifest file has an invalid row count")
+        raise InvalidManifestError("Langfuse manifest file has an invalid row count")
     size = entry.get("sizeBytes")
     if type(size) is not int or size < 0:
-        raise SourceAPIChangedError("Langfuse manifest file has an invalid byte size")
+        raise InvalidManifestError("Langfuse manifest file has an invalid byte size")
     return ManifestFile(key, table, fmt.split("-", 1)[0], count, size)

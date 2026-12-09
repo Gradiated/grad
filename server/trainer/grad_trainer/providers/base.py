@@ -181,7 +181,8 @@ class Provider(ABC):
             project=self.object_project(raw),
             trace_id=trace_id,
             kind=kind,
-            object_id=identifier(raw.get("id") or raw.get("uuid")),
+            # Gradiated Cloud feedback carries its ID as score_id.
+            object_id=identifier(raw.get("id") or raw.get("uuid") or raw.get("score_id")),
             revision=self.object_revision(raw),
             payload=raw,
             omissions=omissions,

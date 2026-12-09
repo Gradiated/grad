@@ -48,7 +48,7 @@ from . import dataset_jobs
 from . import limits, logs
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
-from .errors import GPUOutOfMemoryError, SourceUnavailableError
+from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
@@ -1650,7 +1650,7 @@ class TrainerWorker:
             # A staged manifest that can't be read (bad JSON, a file it names isn't staged, a
             # shape the reader refuses) is the request's fault: grad-server doesn't count it
             # against the source.
-            manifest_error = source.get("manifest") is not None and isinstance(exc, SourceUnavailableError)
+            manifest_error = source.get("manifest") is not None and isinstance(exc, InvalidManifestError)
             return self._complete(
                 state,
                 {

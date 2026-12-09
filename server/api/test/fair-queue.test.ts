@@ -82,6 +82,7 @@ describe("fair claims (store)", () => {
       workerId,
       workerKey: "k",
       leaseSeconds: 60,
+      capabilities: ["dataset_provider_snapshots"],
       now: clock.now(),
       kinds: ["train"],
       maxRunning: caps(8),

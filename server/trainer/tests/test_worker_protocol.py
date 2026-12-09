@@ -918,18 +918,28 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("invalid JSON", complete["import_summary"]["drop_reasons"][0])
 
     def test_an_unreadable_manifest_fails_with_its_own_code(self) -> None:
-        # grad-server doesn't count it against the source (no back-off, no pause).
-        from grad_trainer.errors import SourceAPIChangedError
+        # grad-server doesn't count it against the source (no back-off, no pause); any other
+        # failure of a manifest sync (its time limit, say) still counts.
+        from grad_trainer.errors import InvalidManifestError, SourceUnreachableError
 
-        class BadManifest:
-            def run(self, source, connector, **_):  # type: ignore[no-untyped-def]
-                raise SourceAPIChangedError("Langfuse manifest is missing its files list")
+        def failing(error: Exception) -> Any:
+            class Importer:
+                def run(self, source, connector, **_):  # type: ignore[no-untyped-def]
+                    raise error
+
+            return Importer()
 
         manifest = {"kind": "provider", "provider": "langfuse", "manifest": {"key": "m", "files": []}}
-        for source, code in ((manifest, "invalid_source_manifest"), ({**manifest, "manifest": None}, None)):
+        invalid = InvalidManifestError("Langfuse manifest is missing its files list")
+        cases = (
+            (manifest, invalid, "invalid_source_manifest"),
+            ({**manifest, "manifest": None}, invalid, None),
+            (manifest, SourceUnreachableError("The sync reached its time limit"), None),
+        )
+        for source, error, code in cases:
             srv = self.server(jobs=[import_job(source)])
             with contextlib.redirect_stdout(io.StringIO()):
-                self.worker(srv, importer=BadManifest()).run_once()
+                self.worker(srv, importer=failing(error)).run_once()
             complete = srv.bodies("complete")[0]
             self.assertEqual(complete["status"], "failed")
             self.assertEqual(complete.get("error_code"), code)
