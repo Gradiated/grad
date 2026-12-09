@@ -33,7 +33,7 @@ grad datasets records support-prod --table
 
 Take `SOURCE_ID` from `data.id` in the `sources add` response or the `id` column in `grad sources list --dataset support-prod`. Adding a source creates the destination dataset if needed. An active integration passed its connection test. The source sync separately reports its fetch, row changes, and dataset version.
 
-Inspect the recent recovery window with `grad sources get SOURCE_ID` and a sync result with `grad imports get IMPORT_ID --json`. `sync_request` identifies an existing job returned due to cooldown or concurrent work. The `sync` object on a finished job reports fetched traces and scores, new and updated rows, skipped rows, and its checkpoint. An unchanged sync creates no version.
+Inspect the recent recovery window with `grad sources get SOURCE_ID` and a sync result with `grad imports get IMPORT_ID --json`. `sync_request` identifies an existing job returned due to cooldown or concurrent work. A repair, replay, or manifest sync is never answered with another job: while a sync runs or within its cooldown, it fails with `409 source_sync_active` or `409 source_sync_cooldown`, so repeat it later. A sync that stops early with `has_more` continues on its own, unless it reached the source's record cap. The `sync` object on a finished job reports fetched traces and scores, new and updated rows, skipped rows, and its checkpoint. An unchanged sync creates no version.
 
 ```sh
 grad sources sync SOURCE_ID --from 2026-12-01T10:00:00Z --to 2026-12-01T11:00:00Z --wait

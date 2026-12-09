@@ -616,6 +616,72 @@ describe("sources", () => {
     ).toBe(before);
   });
 
+  it("continues a sync whose batch stopped early and refuses repairs it can't queue", async () => {
+    const source = (await addSource()).body;
+    const path = `/v1/sources/${source.id}/sync`;
+    await t.json(path, { body: {} });
+    const job = await claimImport();
+    const repair = {
+      from: "2026-12-01T09:00:00Z",
+      to: "2026-12-01T10:00:00Z",
+    };
+    // A repair asked for while a sync runs is refused, not answered with that job.
+    const busy = await t.json<{ code: string }>(path, { body: repair });
+    expect(busy.status).toBe(409);
+    expect(busy.body.code).toBe("source_sync_active");
+
+    expect((await worker.records(job, 0, [record("early")])).status).toBe(200);
+    const sync = {
+      fetched_traces: 1,
+      fetched_scores: 0,
+      new_rows: 1,
+      updated_rows: 0,
+      deferred_rows: 0,
+      filtered_rows: 0,
+      sampled_out_rows: 0,
+      capped_rows: 0,
+      error_count: 0,
+      from: null,
+      to: "2026-12-01T10:00:00Z",
+      reconciled_from: null,
+      checkpoint: { forward_batch: { trace_cursor: "2" } },
+      has_more: true,
+    };
+    const done = await worker.complete(job, {
+      status: "completed",
+      import_summary: {
+        watermark: sync.checkpoint,
+        dataset_version: job.import?.source.dataset_version,
+        sync,
+      },
+    });
+    expect(done.status).toBe(200);
+    // The rest of the batch is queued at once, inside the cooldown.
+    const next = await claimImport();
+    expect(next.id).not.toBe(job.id);
+    expect(next.import?.source).toMatchObject({
+      full: false,
+      watermark: sync.checkpoint,
+    });
+    expect(next.import?.source.from ?? null).toBeNull();
+
+    const last = await worker.complete(next, {
+      status: "completed",
+      import_summary: {
+        watermark: { traces: "2026-12-01T10:00:00Z" },
+        dataset_version: next.import?.source.dataset_version,
+        sync: { ...sync, new_rows: 0, has_more: false },
+      },
+    });
+    expect(last.status).toBe(200);
+    expect(await worker.claim({ kinds: ["import"] })).toBeNull();
+    const cooling = await t.json<{ code: string }>(path, { body: repair });
+    expect(cooling.status).toBe(409);
+    expect(cooling.body.code).toBe("source_sync_cooldown");
+    t.clock.advanceSeconds(61);
+    expect((await t.json(path, { body: repair })).status).toBe(202);
+  });
+
   it("fences sparse source publication to its snapshot and keeps no-op versions unchanged", async () => {
     const source = (await addSource()).body;
     const path = `/v1/sources/${source.id}/sync`;

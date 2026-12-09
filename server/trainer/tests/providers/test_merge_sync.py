@@ -163,11 +163,35 @@ class MergeSyncTests(unittest.TestCase):
         lazy = Provider([trace("late")])
         assert dataset.sync(self.path, lazy, now=NOW + timedelta(minutes=1)).records == 0
         result = dataset.sync(self.path, lazy, now=NOW + timedelta(minutes=16))
-        assert result.reconciled_from == iso(NOW - timedelta(minutes=44))
+        # The reread starts a window before the previous checkpoint (NOW + 1 minute).
+        assert result.reconciled_from == iso(NOW - timedelta(minutes=59))
         assert result.new_rows == 1
         checkpoint = dict(dataset.checkpoint)
         assert dataset.sync(self.path, lazy, **{"from": STARTED, "to": iso(NOW)}).records == 0
         assert dataset.checkpoint == checkpoint
+
+
+    def test_hourly_schedule_reconciles_trace_that_arrived_after_the_last_sync(self) -> None:
+        dataset = Dataset()
+        assert dataset.sync(self.path, Provider()).records == 0
+        # Started five minutes before that sync, readable only after it.
+        late = Provider([trace("late", time=iso(NOW - timedelta(minutes=5)))])
+        result = dataset.sync(self.path, late, now=NOW + timedelta(minutes=61))
+        assert result.new_rows == 1
+        assert result.reconciled_from == iso(NOW - timedelta(hours=1))
+
+
+    def test_changed_object_with_unchanged_revision_replaces_the_stored_one(self) -> None:
+        dataset = Dataset()
+        ident = Provider().record_id("a", project="production")
+        repair = {"from": STARTED, "to": iso(NOW)}
+        for output in ("partial", "final", "edited", "x", "y", "z"):
+            changed = dataset.sync(self.path, Provider([{**trace("a"), "output": output}]), **repair)
+            assert changed.records == 1, output
+            (stored,) = [obj for obj in dataset.records[ident]["raw"]["objects"] if obj["kind"] == "observation"]
+            assert stored["payload"]["output"] == output
+        # The same content again is covered by the stored revision probe.
+        assert dataset.sync(self.path, Provider([{**trace("a"), "output": "z"}]), **repair).records == 0
 
 
     def test_score_filter_and_cap_backlog_and_replay(self) -> None:

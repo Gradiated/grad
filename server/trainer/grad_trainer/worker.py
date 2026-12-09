@@ -1014,7 +1014,7 @@ class TrainerWorker:
         except WorkerAuthError:
             raise
         except ServerError as exc:
-            if exc.status in (404, 409) and (
+            if exc.status in (404, 409) and exc.code not in _SOURCE_SYNC_CONFLICTS and (
                 suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
                 or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
             ):
@@ -1567,15 +1567,28 @@ class TrainerWorker:
         def source_records(
             ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None,
         ) -> dict[str, Any]:
-            if state.stop.is_set():
-                raise _StopImport()
-            return self._post(state, "source-records", {
+            body = {
                 "version": source["dataset_version"],
                 "ids": ids,
                 "metadata_only": metadata_only,
                 "cursor": cursor,
                 **({"replay_version": replay_version} if replay_version is not None else {}),
-            }, attempts=5)
+            }
+            waited = 0.0
+            delays = backoff_delays(2.0, 30.0)
+            while True:
+                if state.stop.is_set():
+                    raise _StopImport()
+                try:
+                    return self._post(state, "source-records", body, attempts=5)
+                except ServerError as exc:
+                    # The pinned version is committed but not folded yet: wait with the
+                    # lease held (the heartbeat renews it) instead of spending an attempt.
+                    if exc.code != "source_dataset_pending" or waited >= SOURCE_PENDING_WAIT_S:
+                        raise
+                delay = next(delays)
+                waited += delay
+                state.stop.wait(delay)
 
         work = job_dir / "work"
         work.mkdir()
@@ -1650,6 +1663,15 @@ class TrainerWorker:
             if exc.code == "source_removed":
                 return self._complete(state, {"status": "failed", "error": exc.detail})
             raise
+
+
+# A provider sync's own 409s: the attempt still holds its lease, and the sync handler
+# decides (retry from the new version, or fail the job), so these never mean LeaseLost.
+_SOURCE_SYNC_CONFLICTS = frozenset({"source_dataset_version_changed", "source_removed"})
+
+# How long a sync waits for its pinned dataset version to fold before handing the attempt
+# back: a large dataset's fold is throttled, and waiting must not spend attempts.
+SOURCE_PENDING_WAIT_S = 15 * 60
 
 
 def _transient(exc: BaseException) -> bool:

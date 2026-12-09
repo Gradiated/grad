@@ -116,6 +116,47 @@ const lruOf = <V>(max: number) => {
   };
 };
 
+/** Rows of base-file id indexes one reader keeps: 8 bytes each. */
+const INDEX_ROWS = 4_000_000;
+/** Rows apart that one ranged read still covers when reading matches. */
+const RUN_GAP = 64;
+
+/** FNV-1a: a cheap 32-bit hash for the id index (collisions are verified). */
+const idKey = (id: string): number => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i += 1) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+};
+
+/** A base file's ids as sorted 32-bit keys, each with its row. */
+interface IdIndex {
+  keys: Uint32Array;
+  rows: Uint32Array;
+}
+
+/** Rows of `index` whose key matches one of `ids`, ascending. */
+const candidateRows = (index: IdIndex, ids: Iterable<string>): number[] => {
+  const found = new Set<number>();
+  for (const id of ids) {
+    const key = idKey(id);
+    let lo = 0;
+    let hi = index.keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (index.keys[mid]! < key) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < index.keys.length && index.keys[i] === key; i += 1) {
+      found.add(index.rows[i]!);
+    }
+  }
+
+  return [...found].sort((a, b) => a - b);
+};
+
 /** One id of a bucket's delta: whether it has content, and its facts. */
 interface DeltaHead {
   content: boolean;
@@ -137,6 +178,8 @@ export const START: PlanCursor = { bucket: 0, phase: 0, file: 0, row: 0 };
 
 /** Rows read at a time. */
 const CHUNK = 2048;
+/** Id-column rows read at a time when looking ids up. */
+const SCAN_ROWS = 16_384;
 
 /**
  * Reads plans' merged records bucket by bucket: holds one bucket's delta
@@ -147,6 +190,10 @@ const CHUNK = 2048;
 export const createPlanReader = (options: { open: OpenSegment }) => {
   const footers = lruOf<FileMetaData>(512);
   const deltas = lruOf<Map<string, DeltaHead>>(16);
+  // Base files are immutable (keyed by content), so an id index built once
+  // serves every later lookup: a probe for ids a file lacks costs no scan.
+  const indexes = new Map<string, { rows: number; index: Promise<IdIndex> }>();
+  let indexedRows = 0;
 
   const read = async (
     ref: SegmentRef,
@@ -208,10 +255,88 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
       return heads;
     });
 
+  const buildIndex = async (
+    ref: SegmentRef,
+    file: AsyncBuffer,
+  ): Promise<IdIndex> => {
+    const keys = new Uint32Array(ref.rows);
+    for (let at = 0; at < ref.rows; at += SCAN_ROWS) {
+      const rows = await read(
+        ref,
+        ["id"],
+        at,
+        Math.min(ref.rows, at + SCAN_ROWS),
+        file,
+      );
+      rows.forEach(({ id }, offset) => {
+        keys[at + offset] = idKey(id);
+      });
+    }
+    const order = new Uint32Array(ref.rows);
+    for (let row = 0; row < ref.rows; row += 1) order[row] = row;
+    order.sort((a, b) => keys[a]! - keys[b]!);
+
+    return { keys: order.map((row) => keys[row]!), rows: order };
+  };
+
+  const indexOf = (ref: SegmentRef, file: AsyncBuffer): Promise<IdIndex> => {
+    const hit = indexes.get(ref.key);
+    if (hit) {
+      indexes.delete(ref.key);
+      indexes.set(ref.key, hit);
+      return hit.index;
+    }
+    const entry = { rows: ref.rows, index: buildIndex(ref, file) };
+    indexes.set(ref.key, entry);
+    indexedRows += entry.rows;
+    entry.index.catch(() => {
+      if (indexes.get(ref.key) !== entry) return;
+      indexes.delete(ref.key);
+      indexedRows -= entry.rows;
+    });
+    for (const [key, oldest] of indexes) {
+      if (indexedRows <= INDEX_ROWS || key === ref.key) break;
+      indexes.delete(key);
+      indexedRows -= oldest.rows;
+    }
+
+    return entry.index;
+  };
+
+  /** Rows of an indexed file with one of `remaining`'s ids (found ones are removed). */
+  const indexedRowsOf = async (
+    ref: SegmentRef,
+    remaining: Set<string>,
+    columns: string[],
+    file: AsyncBuffer,
+  ): Promise<SegmentRow[]> => {
+    const positions = candidateRows(await indexOf(ref, file), remaining);
+    const matches: SegmentRow[] = [];
+    for (let first = 0; first < positions.length; ) {
+      let last = first;
+      while (
+        last + 1 < positions.length &&
+        positions[last + 1]! - positions[last]! <= RUN_GAP
+      )
+        last += 1;
+      const start = positions[first]!;
+      const wanted = new Set(positions.slice(first, last + 1));
+      const rows = await read(ref, columns, start, positions[last]! + 1, file);
+      rows.forEach((row, offset) => {
+        if (wanted.has(start + offset) && remaining.delete(row.id))
+          matches.push(row);
+      });
+      first = last + 1;
+    }
+
+    return matches;
+  };
+
   const matchingRows = async (
     ref: SegmentRef,
     remaining: Set<string>,
     columns: string[],
+    { indexed = false }: { indexed?: boolean } = {},
   ): Promise<SegmentRow[]> => {
     const source = options.open(ref);
     const ranges = new Map<string, Promise<ArrayBuffer>>();
@@ -236,14 +361,15 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
         return data;
       },
     };
+    if (indexed && ref.rows <= INDEX_ROWS)
+      return indexedRowsOf(ref, remaining, columns, file);
     const matches: SegmentRow[] = [];
-    const scanRows = 16_384;
-    for (let at = 0; at < ref.rows; at += scanRows) {
+    for (let at = 0; at < ref.rows; at += SCAN_ROWS) {
       const rows = await read(
         ref,
         ["id"],
         at,
-        Math.min(ref.rows, at + scanRows),
+        Math.min(ref.rows, at + SCAN_ROWS),
         file,
       );
       const positions = rows.flatMap(({ id }, index) =>
@@ -303,7 +429,9 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
     for (const [bucket, wanted] of buckets) {
       const remaining = new Set(wanted);
       for (const ref of plan.base[bucket] ?? []) {
-        for (const row of await matchingRows(ref, remaining, columns)) {
+        for (const row of await matchingRows(ref, remaining, columns, {
+          indexed: true,
+        })) {
           records.set(row.id, row);
         }
         if (remaining.size === 0) break;

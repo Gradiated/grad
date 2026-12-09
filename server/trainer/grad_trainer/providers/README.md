@@ -56,8 +56,9 @@ through `POST /v1/uploads` with `purpose: "dataset_import"`. Supply the manifest
 object key and upload ID, then each file's original object key and upload ID in `files`.
 The worker resolves the manifest's file keys against those staged uploads. It supports
 Parquet and JSONL, including gzip. Importing uses the same mapper and Parquet merge as the
-API. Its checkpoint is separate from the forward API checkpoint. If `has_more` is true,
-submit the same manifest once the sync can retry. Langfuse blob exports do not contain
+API. Its checkpoint is separate from the forward API checkpoint. A sync whose batch stops
+early (`has_more`) is continued with the same manifest at once, unless it hit the source's
+record cap. Langfuse blob exports do not contain
 correction scores, so continue API reconciliation when you use corrections.
 
 ## Adding an adapter

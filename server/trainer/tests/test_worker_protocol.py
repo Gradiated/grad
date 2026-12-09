@@ -592,6 +592,36 @@ class WorkerProtocolTests(unittest.TestCase):
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
 
+    def test_source_sync_conflicts_are_not_a_lost_lease(self) -> None:
+        class Client:
+            def __init__(self, code: str) -> None:
+                self.code = code
+
+            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+                raise ServerError(409, self.code, "conflict", url)
+
+        for code in ("source_dataset_version_changed", "source_removed"):
+            worker = TrainerWorker(
+                server_url="http://grad.invalid", worker_id="w-test", workdir=self.tmp.name,
+                recipe_runner_factory=lambda _kind: StubRunner(), import_runner=StubImporter(),
+                recipes=["sft"], client=Client(code),
+            )
+            state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+            for suffix in ("complete", "source-records"):
+                with self.assertRaises(ServerError) as raised:
+                    worker._post(state, suffix, {})
+                self.assertEqual(raised.exception.code, code)
+            self.assertFalse(state.lease_lost)
+        worker = TrainerWorker(
+            server_url="http://grad.invalid", worker_id="w-test", workdir=self.tmp.name,
+            recipe_runner_factory=lambda _kind: StubRunner(), import_runner=StubImporter(),
+            recipes=["sft"], client=Client("lease_lost"),
+        )
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(worker_module.LeaseLost):
+            worker._post(state, "complete", {})
+        self.assertTrue(state.lease_lost)
+
     def test_a_result_the_server_never_takes_is_handed_back_after_the_bound(self) -> None:
         # Heartbeats go through but the artifact's upload ticket answers 5xx for good (a
         # server bug for one payload): the attempt used to hold its lease and GPU forever.

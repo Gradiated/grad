@@ -58,6 +58,8 @@ interface SyncSummary {
   watermark?: Record<string, unknown> | null | undefined;
   /** New traces taken: what the record caps count. */
   traces?: number | undefined;
+  /** The provider sync's counts; has_more means its bounded batch stopped early. */
+  sync?: { has_more: boolean; capped_rows: number } | undefined;
 }
 
 /** What the sync's completion did with its parts. */
@@ -422,7 +424,18 @@ export const createSourceService = (
     disposition: SyncDisposition;
   }> => {
     const current = await lastSync(source);
+    // A repair, replay or manifest is never remembered like a pending full
+    // sync: refuse it rather than answer with another sync's job.
+    const explicit = Boolean(
+      options.from || options.replay || options.manifest,
+    );
     if (current && ACTIVE.has(current.status)) {
+      if (explicit) {
+        throw conflict(
+          "source_sync_active",
+          `Sync ${current.id} is still running. Repeat this request once it finishes.`,
+        );
+      }
       if (full && current.source.full !== true && !source.pending_full) {
         await store.sources.update(source.id, { pending_full: true });
       }
@@ -434,12 +447,19 @@ export const createSourceService = (
         Date.parse(current.created_at) +
         interval * 1000 -
         clock.now().getTime();
-      if (wait > 0)
+      if (wait > 0) {
+        if (explicit) {
+          throw conflict(
+            "source_sync_cooldown",
+            `A sync of this source started under ${interval}s ago. Repeat this request in ${Math.ceil(wait / 1000)}s.`,
+          );
+        }
         return {
           job: current,
           retryAfter: Math.ceil(wait / 1000),
           disposition: "reused",
         };
+      }
     }
 
     const payload: SyncPayload = {
@@ -946,7 +966,7 @@ export const createSourceService = (
       );
     },
 
-    completeSync: async (job, { watermark, traces }, outcome) => {
+    completeSync: async (job, { watermark, traces, sync }, outcome) => {
       const payload = syncPayloadOf(job);
       const source = await store.sources.lock(
         job.workspace_id,
@@ -972,6 +992,32 @@ export const createSourceService = (
           ? { next_sync_at: nextScheduledSync(source.schedule, now, 0) }
           : {}),
       });
+      // A bounded batch stopped early: continue it now rather than at the next
+      // scheduled sync, or a busy project falls further behind every interval.
+      // A capped batch waits for a raised cap or the next UTC day instead.
+      if (
+        updated?.status === "active" &&
+        sync?.has_more &&
+        sync.capped_rows === 0
+      ) {
+        await store
+          .transaction(() =>
+            enqueue(updated, payload.full, true, payload.scheduled === true, {
+              ...(payload.from && payload.to
+                ? { from: payload.from, to: payload.to }
+                : {}),
+              ...(payload.replay ? { replay: true } : {}),
+              ...(payload.manifest ? { manifest: payload.manifest } : {}),
+            }),
+          )
+          .catch((error: unknown) => {
+            log("warn", "source sync continuation not queued", {
+              source_id: source.id,
+              workspace_id: source.workspace_id,
+              error,
+            });
+          });
+      }
       await enqueuePendingFull(updated);
     },
 

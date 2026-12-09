@@ -287,6 +287,54 @@ describe("dataset segments", () => {
     expect(visibleRecord(row!)).not.toHaveProperty("raw");
   });
 
+  it("indexes a base file's ids once, so later probes for missing ids read no rows", async () => {
+    const rows = Array.from({ length: 5_000 }, (_, i) =>
+      recordToRow({ id: `trace-${i}`, prompt: `p${i}` }, i),
+    ).sort((a, b) => (a.id_hash < b.id_hash ? -1 : 1));
+    const segs = memorySegments();
+    const ref = segs.add("indexed-base", encodeSegment(rows), rows.length);
+    let slices = 0;
+    const reader = createPlanReader({
+      open: (target) => {
+        const file = segs.open(target);
+        return {
+          byteLength: file.byteLength,
+          slice: (start: number, end?: number) => {
+            slices += 1;
+            return file.slice(start, end);
+          },
+        };
+      },
+    });
+    const plan: ReadPlan = {
+      key: "indexed",
+      bits: 0,
+      base: [[ref]],
+      delta: [null],
+    };
+
+    const wanted = ["trace-7", "trace-4999", "trace-2500", "missing-1"];
+    const found = await reader.byIds(plan, wanted, { metadataOnly: true });
+    expect(found.map((row) => row.id).sort()).toEqual([
+      "trace-2500",
+      "trace-4999",
+      "trace-7",
+    ]);
+    const full = await reader.byIds(plan, ["trace-42"]);
+    expect(visibleRecord(full[0]!)).toMatchObject({
+      id: "trace-42",
+      prompt: "p42",
+    });
+
+    // Ids the file lacks: answered from the index without reading the file.
+    slices = 0;
+    const missing = Array.from({ length: 500 }, (_, i) => `absent-${i}`);
+    expect(await reader.byIds(plan, missing, { metadataOnly: true })).toEqual(
+      [],
+    );
+    expect(slices).toBe(0);
+  });
+
   it("writes the segment grad_trainer reads (fixtures/segments/ts_segment.parquet)", () => {
     const rows = RECORDS.map((r, i) => recordToRow(r, i));
     const bytes = encodeSegment(rows);

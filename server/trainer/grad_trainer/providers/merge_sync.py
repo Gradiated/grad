@@ -115,8 +115,8 @@ class Spool:
             ON CONFLICT (record_id, kind, id) DO UPDATE SET
                 rev_kind = excluded.rev_kind, rev_len = excluded.rev_len,
                 rev = excluded.rev, digest = excluded.digest, data = excluded.data
-            WHERE (excluded.rev_kind, excluded.rev_len, excluded.rev, excluded.digest) >
-                (objects.rev_kind, objects.rev_len, objects.rev, objects.digest)
+            WHERE (excluded.rev_kind, excluded.rev_len, excluded.rev) >=
+                (objects.rev_kind, objects.rev_len, objects.rev)
         """,
             (
                 rid,
@@ -153,7 +153,13 @@ def _covered(existing: Raw | None, incoming: list[ProviderObject]) -> bool:
     if not isinstance(revisions, list):
         return False
     previous = {(kind, ident): (revision_key(rev), digest) for kind, ident, rev, digest in revisions}
-    return all((prior := previous.get((obj.kind, obj.id))) is not None and prior >= obj.order for obj in incoming)
+    # Covered: a newer revision is stored, or this exact one. An equal revision with other
+    # content is a change the provider didn't version (an unfinished run, then finished).
+    return all(
+        (prior := previous.get((obj.kind, obj.id))) is not None
+        and (prior[0] > obj.order[0] or prior == obj.order)
+        for obj in incoming
+    )
 
 
 def _batched(items: Iterable[Any], n: int) -> Iterator[list[Any]]:
@@ -199,11 +205,13 @@ class MergeSync:
             )
 
     def run(self) -> Result:
+        if self.source.get("dataset_version"):
+            # Waits until the pinned version is readable; the job's time limit starts after.
+            self.lookup([], True, None)
+            self.deadline = time.monotonic() + MAX_SYNC_SECONDS
         if self.source.get("replay"):
             self._replay()
             return self.result
-        if self.source.get("dataset_version"):
-            self.lookup([], True, None)
         self.provider.set_deadline(self.deadline)
         repair = self.source.get("from") is not None
         full = self.source.get("full") is True
@@ -290,12 +298,16 @@ class MergeSync:
             and seconds > 0
             and (last is None or self.now - last >= every)
         ):
-            horizon = self.now - timedelta(seconds=seconds)
+            # Reread the window before the previous checkpoint, not just before now: an
+            # object that became visible after that sync ran is older than its checkpoint,
+            # however long ago the sync was (an hourly or daily schedule).
+            window = timedelta(seconds=seconds)
             trace_at, score_at = parse_time(traces), parse_time(scores)
-            traces = iso(min(trace_at, horizon)) if trace_at else None
-            scores = iso(min(score_at, horizon)) if score_at else None
-            if trace_at or score_at:
-                reconciled_from = iso(horizon)
+            traces = iso(min(trace_at, self.now) - window) if trace_at else None
+            scores = iso(min(score_at, self.now) - window) if score_at else None
+            starts = [parse_time(at) for at in (traces, scores) if at]
+            if starts:
+                reconciled_from = iso(min(starts))
         return {
             "request": targets,
             "trace_since": traces,
