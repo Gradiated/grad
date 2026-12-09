@@ -25,6 +25,7 @@ import {
 } from "../errors.js";
 import { createOnce, type Created } from "../idempotency.js";
 import type {
+  DatasetPart,
   IdempotencyInput,
   ImportJobRecord,
   Page,
@@ -92,6 +93,10 @@ const syncBudget = (source: SourceRecord, now: Date): number | null => {
 
   return caps.length > 0 ? Math.min(...caps) : null;
 };
+
+/** Ids a rebase holds in memory at most (its smaller side); past it the sync retries. */
+const MAX_REBASE_IDS = 1_000_000;
+const REBASE_CHUNK_ROWS = 16_384;
 
 /** Sources due per transaction; a tick takes up to TICK_BATCHES of them. */
 const TICK_BATCH = 50;
@@ -217,6 +222,17 @@ export interface SourceService {
    */
   defersVersion(job: ImportJobRecord, records: number): Promise<boolean>;
   /**
+   * The version a merge sync that pinned `pinned` commits on top of: the
+   * dataset's current one when nothing written since (another source, a
+   * push, scores) touches an id the sync staged, else `pinned` (the commit
+   * then refuses it with 409 source_dataset_version_changed).
+   */
+  commitVersion(
+    job: ImportJobRecord,
+    pinned: number,
+    staged: readonly DatasetPart[],
+  ): Promise<number>;
+  /**
    * A sync ended failed: record the error, back the schedule off, pause the
    * source after PAUSE_AFTER_FAILURES in a row, else queue a pending full sync.
    */
@@ -307,6 +323,47 @@ export const createSourceService = (
     usesChangeCursor(source.provider)
       ? 0
       : settings.sourceReconciliationSeconds;
+
+  /** The ids a stored Parquet part writes (records and score updates). */
+  async function* partIds(part: DatasetPart): AsyncGenerator<string> {
+    for (let at = 0; at < part.rows; at += REBASE_CHUNK_ROWS) {
+      const rows = await reader.read(
+        part,
+        ["id"],
+        at,
+        Math.min(part.rows, at + REBASE_CHUNK_ROWS),
+      );
+      for (const { id } of rows) yield id;
+    }
+  }
+
+  /**
+   * Whether `staged` and `between` write no id in common. A reset or a legacy
+   * JSONL part in either, or too many ids to hold, counts as an overlap.
+   */
+  const disjoint = async (
+    staged: readonly DatasetPart[],
+    between: readonly DatasetPart[],
+  ): Promise<boolean> => {
+    const parts = [...staged, ...between];
+    if (parts.some((part) => part.resets || part.format !== "parquet")) {
+      return false;
+    }
+    const rows = (side: readonly DatasetPart[]) =>
+      side.reduce((sum, part) => sum + part.rows, 0);
+    const [small, large] =
+      rows(staged) <= rows(between) ? [staged, between] : [between, staged];
+    if (rows(small) > MAX_REBASE_IDS) return false;
+    const ids = new Set<string>();
+    for (const part of small) {
+      for await (const id of partIds(part)) ids.add(id);
+    }
+    if (ids.size === 0) return true;
+    for (const part of large) {
+      for await (const id of partIds(part)) if (ids.has(id)) return false;
+    }
+    return true;
+  };
 
   const lastSync = async (
     source: SourceRecord,
@@ -966,6 +1023,21 @@ export const createSourceService = (
       );
     },
 
+    commitVersion: async (job, pinned, staged) => {
+      const dataset = await store.datasets.getById(
+        job.workspace_id,
+        job.dataset_id,
+      );
+      if (!dataset || dataset.version <= pinned) return pinned;
+      const between = await store.datasets.partsOf(
+        dataset.id,
+        dataset.version,
+        pinned,
+      );
+
+      return (await disjoint(staged, between)) ? dataset.version : pinned;
+    },
+
     completeSync: async (job, { watermark, traces, sync }, outcome) => {
       const payload = syncPayloadOf(job);
       const source = await store.sources.lock(
@@ -995,12 +1067,14 @@ export const createSourceService = (
       // A bounded batch stopped early: continue it now rather than at the next
       // scheduled sync, or a busy project falls further behind every interval.
       // A capped batch waits for a raised cap or the next UTC day instead.
-      if (
+      // One successor only (the source's lock is held throughout): a pending
+      // full sync waits for the end of the chain, unless the continuation
+      // already became that full sync.
+      const continued =
         updated?.status === "active" &&
-        sync?.has_more &&
-        sync.capped_rows === 0
-      ) {
-        await store
+        sync?.has_more === true &&
+        sync.capped_rows === 0 &&
+        (await store
           .transaction(() =>
             enqueue(updated, payload.full, true, payload.scheduled === true, {
               ...(payload.from && payload.to
@@ -1010,15 +1084,16 @@ export const createSourceService = (
               ...(payload.manifest ? { manifest: payload.manifest } : {}),
             }),
           )
+          .then(() => true)
           .catch((error: unknown) => {
             log("warn", "source sync continuation not queued", {
               source_id: source.id,
               workspace_id: source.workspace_id,
               error,
             });
-          });
-      }
-      await enqueuePendingFull(updated);
+            return false;
+          }));
+      if (!continued) await enqueuePendingFull(updated);
     },
 
     failSync: async (job, reason) => {
@@ -1138,13 +1213,25 @@ export const createSourceService = (
         job.workspace_id,
         job.dataset_id,
       );
-      if (!dataset || dataset.version !== input.version) {
+      if (!dataset || dataset.version < input.version) {
         throw conflict(
           "source_dataset_version_changed",
           "Retry against the latest dataset version.",
         );
       }
-      if (dataset.ready_version !== dataset.version) {
+      // Writes after the pinned version don't stop the sync: it reads the
+      // pinned version, and its commit rebases over writes to other ids.
+      const pinned =
+        dataset.version === input.version
+          ? null
+          : await store.datasets.getVersion(job.dataset_id, input.version);
+      if (pinned && pinned.state !== "ready") {
+        throw conflict(
+          "source_dataset_version_changed",
+          "Retry against the latest dataset version.",
+        );
+      }
+      if (!pinned && dataset.ready_version !== dataset.version) {
         await requestFold?.(dataset);
         throw unavailable(
           "source_dataset_pending",

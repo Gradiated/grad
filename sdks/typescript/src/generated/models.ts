@@ -2536,7 +2536,7 @@ export interface StableReinforceLoss {
 }
 
 export interface SyncSourceRequest {
-  /** Rescan the entire provider history using the same merge rules. A missing provider object does not remove a dataset record. */
+  /** Rescan the entire provider history using the same merge rules, applying the source's current filters and sample rate to every record it rereads. A record that no longer matches is hidden in the new version; a missing provider object does not remove a dataset record. */
   full?: boolean | undefined;
   /** Repair events with provider query timestamps at or after this time. Requires to; does not move the forward checkpoint. */
   from?: string | undefined;

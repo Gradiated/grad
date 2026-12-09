@@ -19,6 +19,7 @@ import type {
 } from "../contracts/trainer-jobs.js";
 import type { AppDependencies } from "../deps.js";
 import {
+  ApiError,
   conflict,
   errorMessage,
   invalid,
@@ -727,8 +728,27 @@ export const createImportService = (
       const sourceId = isSyncPayload(job.source)
         ? job.source.source_id
         : undefined;
-      const { completed, orphans, dataset } = await store.transaction(
-        async () => {
+      if (sourceId !== undefined && staged.parts.some((part) => part.resets)) {
+        // A worker from before merge syncs (it claimed this before an upgrade)
+        // rescanned with a reset marker, which would drop what the dataset
+        // holds beyond the provider's records: another attempt reruns it.
+        return done(
+          await close(
+            job,
+            requeuePatch(
+              job,
+              `Attempt ${job.attempt} ran on a worker without merge syncs (it reset the dataset)`,
+              now,
+            ),
+          ),
+        );
+      }
+      // A merge sync commits on top of writes made since its pinned version
+      // when they touch none of its ids (a lost race retries the rebase).
+      const pinned =
+        sourceId !== undefined ? summary.dataset_version : undefined;
+      const commit = (expectedVersion: number | undefined) =>
+        store.transaction(async () => {
           await lockSyncSource(job);
           if (sourceId !== undefined && summary.sync) {
             const source = await store.sources.getById(sourceId);
@@ -763,9 +783,7 @@ export const createImportService = (
                 // A sync that found nothing new adds no empty version.
                 keepVersionIfEmpty: sourceId !== undefined,
                 ...(sourceId !== undefined ? { sourceId } : {}),
-                ...(summary.dataset_version !== undefined
-                  ? { expectedVersion: summary.dataset_version }
-                  : {}),
+                ...(expectedVersion !== undefined ? { expectedVersion } : {}),
               });
           const updated = await store.imports.update(
             id,
@@ -803,8 +821,29 @@ export const createImportService = (
           }
 
           return { completed: updated, orphans: orphanKeys, dataset };
-        },
-      );
+        });
+      let committed: Awaited<ReturnType<typeof commit>> | undefined;
+      for (let tries = 1; committed === undefined; tries += 1) {
+        const expected =
+          pinned === undefined
+            ? summary.dataset_version
+            : await collaborators.sources.commitVersion(
+                job,
+                pinned,
+                staged.parts,
+              );
+        try {
+          committed = await commit(expected);
+        } catch (error) {
+          const raced =
+            error instanceof ApiError &&
+            error.code === "source_dataset_version_changed" &&
+            expected !== pinned &&
+            tries < 3;
+          if (!raced) throw error;
+        }
+      }
+      const { completed, orphans, dataset } = committed;
       // Parts staged by earlier attempts are never visible: drop them.
       await deleteObjects(orphans);
       // The new version is readable once a fold job folds it (best effort

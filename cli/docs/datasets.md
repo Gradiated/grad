@@ -40,4 +40,4 @@ grad sources sync SOURCE_ID --from 2026-12-01T10:00:00Z --to 2026-12-01T11:00:00
 grad sources sync SOURCE_ID --replay --wait
 ```
 
-Repair merges a half-open provider time range. Replay applies the current mapper to stored raw payloads without calling the provider. Use `grad sources sync --help` for the sync options.
+Repair merges a half-open provider time range. A scheduled or full sync reads up to 10 minutes before it starts, because providers expose new data late. A full rescan (`--full`) and reconciliation apply the source's current filters and sample rate to every record they reread: a record of this source that no longer matches is hidden, not deleted, and shows again if it matches later. Records the provider no longer returns are kept. Replay applies the current mapper to stored raw payloads without calling the provider. Use `grad sources sync --help` for the sync options.

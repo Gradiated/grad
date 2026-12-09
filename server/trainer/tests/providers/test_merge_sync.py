@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import json
 import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest import mock
 
 from grad_trainer.errors import SourceAPIChangedError
 from grad_trainer.providers.base import Page, SourceSpec, iso
 from grad_trainer.providers.filters import sampled
 from grad_trainer.providers.langfuse import LangfuseProvider
+from grad_trainer.providers.langfuse_manifest import LangfuseManifestProvider
 from grad_trainer.providers.merge_sync import MergeSync, PROBE
 from grad_trainer.segments import record_to_row, passes_score_filter
 
@@ -112,6 +115,8 @@ class Dataset:
 class MergeSyncTests(unittest.TestCase):
     def setUp(self) -> None:
         self.path = Path(self.enterContext(TemporaryDirectory()))
+        # These fakes are consistent at once; test_forward_sync_leaves_the_settle_window covers it.
+        self.enterContext(mock.patch("grad_trainer.providers.merge_sync.SETTLE", timedelta(0)))
 
     def test_fresh_trace_and_identical_retry_only_reads_revision_probe(self) -> None:
         dataset = Dataset()
@@ -310,3 +315,160 @@ class MergeSyncTests(unittest.TestCase):
         assert rescan.records == 0
         assert set(dataset.records) == selected
         assert dataset.version == version
+
+    def test_rescan_applies_current_filters_and_sample_to_reread_records(self) -> None:
+        dataset = Dataset()
+        traces = [{**trace(str(i)), "environment": "prod" if i % 2 else "dev"} for i in range(13)]
+        provider = Provider(traces)
+        ids = {str(i): provider.record_id(str(i), project="production") for i in range(len(traces))}
+        assert dataset.sync(self.path, provider).new_rows == 13
+
+        def visible() -> set[str]:
+            return {rid for rid, row in dataset.records.items() if passes_score_filter(record_to_row(row, 0))}
+
+        prod = Provider(traces, filters={"environment": "prod"})
+        tightened = dataset.sync(self.path, prod, full=True)
+        assert (tightened.filtered_rows, tightened.updated_rows, tightened.new_rows) == (7, 6, 0)
+        assert visible() == {ids[str(i)] for i in range(1, 13, 2)}
+        hidden = dataset.records[ids["0"]]
+        assert hidden["raw"]["objects"] and hidden["metadata"][PROBE] and hidden["metadata"]["_grad_source_id"] == "source"
+        version = dataset.version
+        assert dataset.sync(self.path, prod, full=True).records == 0
+        assert dataset.version == version
+
+        selected = {ids[str(i)] for i in range(1, 13, 2) if sampled(ids[str(i)], 0.5)}
+        sampled_down = dataset.sync(self.path, prod, full=True, sample_rate=0.5)
+        assert sampled_down.sampled_out_rows == 13 - len({rid for rid in ids.values() if sampled(rid, 0.5)})
+        assert visible() == selected
+        assert not sampled_down.new_rows
+        assert dataset.sync(self.path, prod, full=True, sample_rate=0.5).records == 0
+
+        restored = dataset.sync(self.path, provider, full=True)
+        assert restored.new_rows == 13 - len(selected)
+        assert visible() == set(ids.values())
+
+    def test_a_reconciled_record_that_no_longer_matches_becomes_hidden(self) -> None:
+        dataset = Dataset()
+        provider = Provider([trace("a")], [score("a", 0.6)])
+        assert dataset.sync(self.path, provider).new_rows == 1
+        ident = provider.record_id("a", project="production")
+        dataset.records[ident]["scores"]["human"] = 1.0  # feedback written through Grad
+        strict = Provider([trace("a")], [score("a", 0.6)], filters={"min_score": 0.9})
+        result = dataset.sync(self.path, strict, now=NOW + timedelta(minutes=16))
+        assert result.reconciled_from and (result.filtered_rows, result.updated_rows) == (1, 0)
+        record = dataset.records[ident]
+        assert not passes_score_filter(record_to_row(record, 0))
+        assert record["scores"] == {"review": 0.6, "human": 1.0}
+        relaxed = Provider([trace("a")], [score("a", 0.6)], filters={"min_score": 0.5})
+        assert dataset.sync(self.path, relaxed, **{"from": STARTED, "to": iso(NOW)}).new_rows == 1
+        assert dataset.records[ident]["scores"] == {"review": 0.6, "human": 1.0}
+
+    def test_grad_feedback_on_a_hidden_record_survives_a_provider_revision(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW)}
+        root = {**trace("a"), "type": "SPAN", "model": None}
+        assert dataset.sync(self.path, Provider([root], filters={"model": "gpt"}), **repair).filtered_rows == 1
+        ident = Provider().record_id("a", project="production")
+        dataset.records[ident]["scores"] = {"human": 1.0}
+        dataset.records[ident]["expected_output"] = "better"
+        edited = Provider([{**root, "output": "Edited"}], filters={"model": "gpt"})
+        assert dataset.sync(self.path, edited, **repair).filtered_rows == 1
+        record = dataset.records[ident]
+        assert (record["scores"], record["expected_output"]) == ({"human": 1.0}, "better")
+        assert record["messages"][-1]["content"] == "Edited"
+
+    def test_a_root_without_the_filtered_model_waits_for_its_generation(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW)}
+        filters = {"model": "gpt"}
+        root = {**trace("a"), "type": "SPAN", "model": None}
+        generation = {**trace("a"), "id": "generation", "parentObservationId": "root-a", "model": "gpt", "input": None, "output": None}
+        first = dataset.sync(self.path, Provider([root], filters=filters), **repair)
+        assert (first.filtered_rows, first.new_rows, first.records) == (1, 0, 1)
+        ident = Provider().record_id("a", project="production")
+        assert not passes_score_filter(record_to_row(dataset.records[ident], 0))
+        later = dataset.sync(self.path, Provider([generation], filters=filters), **repair)
+        assert (later.new_rows, later.filtered_rows) == (1, 0)
+        record = dataset.records[ident]
+        assert record["metadata"]["model"] == "gpt" and record["messages"][0]["content"] == "Question"
+
+        other = {**trace("b"), "model": "other"}
+        definite = dataset.sync(self.path, Provider([other], filters=filters), **repair)
+        assert (definite.filtered_rows, definite.records) == (1, 0)
+        assert Provider().record_id("b", project="production") not in dataset.records
+
+    def test_forward_sync_leaves_the_settle_window_for_the_next_sync(self) -> None:
+        settle = timedelta(minutes=10)
+        self.enterContext(mock.patch("grad_trainer.providers.merge_sync.SETTLE", settle))
+        dataset = Dataset()
+        provider = Provider([trace("recent"), trace("older", time=iso(NOW - timedelta(minutes=20)))])
+        first = dataset.sync(self.path, provider, reconciliation_seconds=0)
+        assert (first.new_rows, first.to) == (1, iso(NOW - settle))
+        assert dataset.checkpoint["traces"] == iso(NOW - settle)
+        later = dataset.sync(self.path, provider, now=NOW + timedelta(minutes=11), reconciliation_seconds=0)
+        assert later.new_rows == 1 and later.from_ == iso(NOW - settle)
+        repair = dataset.sync(self.path, Provider([trace("now")]), **{"from": STARTED, "to": iso(NOW)})
+        assert repair.to == iso(NOW) and repair.new_rows == 1
+
+    def test_an_expiring_cursor_that_cannot_pass_its_last_page_stops_continuing(self) -> None:
+        class ExpiringProvider(Provider):
+            def fetch_traces(self, since, cursor):
+                if cursor and not self.calls:
+                    self.calls.append(("expired", since, cursor))
+                    raise SourceAPIChangedError("expired provider cursor")
+                return super().fetch_traces(since, cursor)
+
+        dataset = Dataset()
+        traces = [trace(str(i)) for i in range(5)]
+        interval = {"from": STARTED, "to": iso(NOW)}
+        assert dataset.sync(self.path, ExpiringProvider(traces), max_pages=1, **interval).has_more
+        stuck = dataset.sync(self.path, ExpiringProvider(traces), max_pages=1, **interval)
+        assert not stuck.has_more and not stuck.error_count
+        assert "expired again" in stuck.errors[0]
+        assert dataset.checkpoint["requested_batch"]["trace_pages"] == 1
+        finished = dataset.sync(self.path, ExpiringProvider(traces), max_pages=3, **interval)
+        assert not finished.has_more and not finished.errors
+        assert len(dataset.records) == 5
+
+    def test_a_different_manifest_replaces_an_unfinished_one(self) -> None:
+        def export(name: str, count: int) -> tuple[LangfuseManifestProvider, dict[str, Any]]:
+            folder = self.path / name
+            folder.mkdir()
+            rows = [{"id": f"{name}-{i}", "trace_id": f"{name}-{i}", "project_id": "production", "type": "GENERATION",
+                     "start_time": STARTED, "input": "Question", "output": "Answer"} for i in range(count)]
+            data = folder / "observations.jsonl"
+            data.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            key = f"exports/production/observations_v2/{name}.jsonl"
+            manifest = {
+                "version": 1, "projectId": "production", "window": {"minTimestamp": STARTED, "maxTimestamp": iso(NOW)},
+                "files": [{"key": key, "table": "observations_v2", "format": "jsonl-raw", "rowCount": count,
+                           "sizeBytes": data.stat().st_size}],
+            }
+            provider = LangfuseManifestProvider(
+                SourceSpec(project_scope="production"), f"exports/production/manifests/{name}.json", manifest, {key: data}.__getitem__
+            )
+            provider.page_size = 1
+            claim = {"key": provider.key, "upload_id": name, "files": [{"key": key, "upload_id": f"{name}-file"}]}
+            return provider, claim
+
+        dataset = Dataset()
+        stale, stale_claim = export("stale", 3)
+        assert dataset.sync(self.path, stale, max_pages=1, manifest=stale_claim).has_more
+        assert "manifest_batch" in dataset.checkpoint
+        fresh, fresh_claim = export("fresh", 2)
+        result = dataset.sync(self.path, fresh, manifest=fresh_claim)
+        assert (result.new_rows, result.has_more, result.error_count) == (2, False, 0)
+        assert "Abandoned the unfinished import" in result.errors[0]
+        assert "manifest_batch" not in dataset.checkpoint and "manifest_traces" in dataset.checkpoint
+
+    def test_a_trace_another_source_keeps_hidden_is_admitted_by_this_source(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW)}
+        traces = [{**trace("a"), "environment": "dev"}]
+        hidden = dataset.sync(self.path, Provider(traces, [score("a", 0.2)], filters={"min_score": 0.5}), source_id="strict", **repair)
+        assert (hidden.filtered_rows, hidden.new_rows) == (1, 0)
+        admitted = dataset.sync(self.path, Provider(traces, [score("a", 0.2)]), source_id="open", **repair)
+        assert admitted.new_rows == 1
+        record = next(iter(dataset.records.values()))
+        assert passes_score_filter(record_to_row(record, 0)) and record["metadata"]["_grad_source_id"] == "open"
+        assert dataset.sync(self.path, Provider(traces, [score("a", 0.2)], filters={"min_score": 0.5}), source_id="strict", **repair).records == 0

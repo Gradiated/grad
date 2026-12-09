@@ -6394,6 +6394,16 @@ components:
             - gpu
           description: What the worker computes on. A GPU worker sends `gpu`; a CPU worker sends `cpu` and no `gpu` (it is not
             GPU-filtered). Recorded so a run no online worker fits can say so.
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          maxItems: 32
+          description: What the worker supports beyond the base protocol. Provider syncs go only to workers declaring
+            `source_merge_sync`, and dataset exports only to workers declaring `export_include_raw`; other jobs are
+            unaffected. Unknown values are ignored.
       required:
         - worker_id
     TrainerHeartbeatResponse:
@@ -9032,8 +9042,9 @@ components:
         full:
           type: boolean
           default: false
-          description: Rescan the entire provider history using the same merge rules. A missing provider object does not remove a
-            dataset record.
+          description: Rescan the entire provider history using the same merge rules, applying the source's current filters and
+            sample rate to every record it rereads. A record that no longer matches is hidden in the new version; a
+            missing provider object does not remove a dataset record.
         from:
           type: string
           format: date-time

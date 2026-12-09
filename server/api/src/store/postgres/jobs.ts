@@ -7,6 +7,7 @@ import {
   metrics,
   PREEMPTION_LIMIT_MARK,
 } from "../../telemetry/metrics.js";
+import { WORKER_CAPABILITIES as CAPABILITIES } from "../../contracts.js";
 import { currentTraceparent } from "../../telemetry/tracing.js";
 import type {
   IdempotencyInput,
@@ -312,9 +313,25 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
      OR ${j}.min_gpu_memory_gb <= ${gpuMemory}::float8)`;
 
 /**
+ * A worker may run job `j` (alias) given its declared capabilities
+ * (`caps`, text[]): provider syncs and exports only on workers that declare
+ * them. A provider sync also waits in the queue, not on a lease, while its
+ * dataset has a committed version still to fold: it pins that version, and on
+ * a single worker it would otherwise hold the slot the fold needs.
+ */
+const capableOf = (j: string, caps: string): string =>
+  `(${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
+     OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
+         AND NOT EXISTS (SELECT 1 FROM grad_datasets d
+           WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version)))
+   AND (${j}.kind <> 'dataset' OR ${j}.payload->>'op' IS DISTINCT FROM 'export'
+     OR '${CAPABILITIES.exportIncludeRaw}' = ANY(${caps}::text[]))`;
+
+/**
  * The job a claim takes (CTE chain ending in `pick`; $1 kinds, $2 recipes,
  * $3 the worker's GPU memory, $4 running caps per kind, $5 smallest online
- * train worker GPU memory in GB from `WorkerPresence` or null). Fair share:
+ * train worker GPU memory in GB from `WorkerPresence` or null, $6 the
+ * worker's capabilities). Fair share:
  * among workspaces below their running cap for the kind, the one with the
  * fewest running jobs (ties: its oldest job this worker can run), then that
  * job. A GPU worker first takes runs no smaller online GPU fits (fair share
@@ -346,6 +363,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
+         AND ${capableOf("j", "$6")}
          AND $3::float8 > $5::float8
          AND j.min_gpu_memory_gb > $5::float8
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
@@ -354,6 +372,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
+         AND ${capableOf("j", "$6")}
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
       LIMIT 1
     ) h
@@ -431,6 +450,7 @@ export const createJobRepository = (
     recipes,
     gpuMemoryGb,
     maxRunning,
+    capabilities,
   }) => {
     const smallestOnlineGpuGb =
       kinds.includes("train") &&
@@ -448,6 +468,7 @@ export const createJobRepository = (
       gpuMemoryGb ?? null,
       JSON.stringify(maxRunning ?? UNCAPPED),
       smallestOnlineGpuGb,
+      [...(capabilities ?? [])],
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -479,9 +500,9 @@ export const createJobRepository = (
                FOR UPDATE SKIP LOCKED
              )
              UPDATE grad_jobs
-             SET status = 'running', attempt = attempt + 1, worker_id = $7, worker_key = $8,
-                 lease_expires_at = $9::timestamptz, lease_seconds = $10, updated_at = $6::timestamptz,
-                 billed_through = 0, billed_cost = 0, billed_at = $6::timestamptz,
+             SET status = 'running', attempt = attempt + 1, worker_id = $8, worker_key = $9,
+                 lease_expires_at = $10::timestamptz, lease_seconds = $11, updated_at = $7::timestamptz,
+                 billed_through = 0, billed_cost = 0, billed_at = $7::timestamptz,
                  payload = payload - '${WAITING_MARK}'
              WHERE id = (SELECT id FROM locked)
              RETURNING *`,

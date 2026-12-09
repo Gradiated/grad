@@ -7,10 +7,27 @@ are resolved when the worker claims a source sync.
 
 ## Sync rules
 
-- Time-ordered sources read up to an exclusive upper bound fixed at the start of the batch.
-  They periodically reread a recent range for objects that became readable after their
-  first pass. Repair ranges use the same merge and keep the forward checkpoint. A full
-  rescan reads the available history and keeps existing objects absent from the response.
+- Time-ordered sources read up to an exclusive upper bound fixed at the start of the batch:
+  the repair range's `to`, otherwise now minus `GRAD_SOURCES_SETTLE_SECONDS` (10 minutes),
+  because providers expose writes late. They periodically reread a recent range for objects
+  that became readable after their first pass. Repair ranges use the same merge and keep the
+  forward checkpoint. A full rescan reads the available history and keeps existing objects
+  absent from the response.
+- Every reread applies the source's current filters and `sample_rate`. A record of this
+  source that no longer matches its content filters, score rule, or sample is written as a
+  hidden snapshot (`provider_pending` with `provider_excluded`), not deleted. It keeps its
+  raw objects and Grad-written feedback, so a later revision or policy can show it again,
+  and then it counts as new. Records the provider no longer returns are kept as they are.
+  A record another source shows keeps that source's rule; one it hides follows this
+  source's. A changed filter or sample rate remaps the stored records of this source as
+  syncs meet them again.
+- A trace that fails a content filter is stored hidden only when it is stored already or a
+  filtered field is still missing, such as a Langfuse root whose generation carries the
+  model. With a model filter, that stores most roots of the project as hidden raw objects.
+  A definite mismatch is not stored.
+- When a provider expires a saved page cursor, the batch restarts from its lower bound. If
+  the restart can't get past the pages read before, the sync stops continuing on its own
+  and reports it; the next sync resumes from the newest cursor.
 - Braintrust and Gradiated Cloud use provider change cursors. Langfuse observation queries
   use `startTime` and scores use `timestamp`. Their `updatedAt` values order revisions of
   each native ID. A pagination cursor belongs to the bounds that produced it.
@@ -58,7 +75,8 @@ The worker resolves the manifest's file keys against those staged uploads. It su
 Parquet and JSONL, including gzip. Importing uses the same mapper and Parquet merge as the
 API. Its checkpoint is separate from the forward API checkpoint. A sync whose batch stops
 early (`has_more`) is continued with the same manifest at once, unless it hit the source's
-record cap. Langfuse blob exports do not contain
+record cap. A different manifest replaces an unfinished one, and the sync reports the
+abandoned manifest. Langfuse blob exports do not contain
 correction scores, so continue API reconciliation when you use corrections.
 
 ## Adding an adapter

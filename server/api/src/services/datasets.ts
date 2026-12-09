@@ -580,7 +580,8 @@ export const createDatasetService = (
     );
     const plan = versionPlan(version);
     if (input.id) {
-      const [row] = await reader.byIds(plan, [input.id]);
+      // Read as the listing reads it, so one record never differs between the two.
+      const [row] = await reader.byIds(plan, [input.id], { provisional: true });
       const data =
         row?.kind === "record" && passesScoreFilter(row)
           ? [visibleRecord(row, input.include_raw)]

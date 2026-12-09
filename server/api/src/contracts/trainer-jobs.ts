@@ -37,6 +37,18 @@ import {
 
 export const TRAINER_PROTOCOL_VERSION = "grad.trainer-protocol/1";
 
+/**
+ * Claim capabilities: a worker gets provider syncs and dataset exports only
+ * when it declares them, so a worker from before a protocol change (a rolling
+ * upgrade) never runs a job it would get wrong.
+ */
+export const WORKER_CAPABILITIES = {
+  /** Provider syncs merge into a pinned version (`dataset_version`, `merge_watermark`). */
+  sourceMergeSync: "source_merge_sync",
+  /** Exports honor `include_raw` (raw provider payloads only on request). */
+  exportIncludeRaw: "export_include_raw",
+} as const;
+
 export const JOB_KINDS = [
   "train",
   "import",
@@ -81,6 +93,14 @@ export const ClaimJobRequestSchema = z
       description:
         "What the worker computes on. A GPU worker sends `gpu`; a CPU worker sends `cpu` and no `gpu` (it is not GPU-filtered). Recorded so a run no online worker fits can say so.",
     }),
+    capabilities: z
+      .array(z.string().min(1).max(64))
+      .max(32)
+      .optional()
+      .openapi({
+        description:
+          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`, and dataset exports only to workers declaring `export_include_raw`; other jobs are unaffected. Unknown values are ignored.",
+      }),
   })
   .openapi("ClaimJobRequest");
 

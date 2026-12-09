@@ -286,7 +286,7 @@ export const SyncSourceRequestSchema = z
   .strictObject({
     full: z.boolean().default(false).openapi({
       description:
-        "Rescan the entire provider history using the same merge rules. A missing provider object does not remove a dataset record.",
+        "Rescan the entire provider history using the same merge rules, applying the source's current filters and sample rate to every record it rereads. A record that no longer matches is hidden in the new version; a missing provider object does not remove a dataset record.",
     }),
     from: IsoTimestampSchema.optional().openapi({
       description:

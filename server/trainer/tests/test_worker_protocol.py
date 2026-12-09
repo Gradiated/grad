@@ -140,6 +140,8 @@ class WorkerProtocolTests(unittest.TestCase):
             {
                 "lease_seconds": 180,
                 "kinds": ["train", "import", "trainer", "dataset"],
+                # Without it grad-server hands this worker no provider syncs or exports.
+                "capabilities": ["source_merge_sync", "export_include_raw"],
                 "recipes": ["sft"],
                 "device": "cpu",
             },
@@ -621,6 +623,21 @@ class WorkerProtocolTests(unittest.TestCase):
         with self.assertRaises(worker_module.LeaseLost):
             worker._post(state, "complete", {})
         self.assertTrue(state.lease_lost)
+        # A lookup that lost the lease stops the sync; a missing pinned version is its error.
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(worker_module.LeaseLost):
+            worker._post(state, "source-records", {})
+        self.assertTrue(state.lease_lost)
+
+        class Missing:
+            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+                raise ServerError(404, "dataset_version_not_found", "not found", url)
+
+        worker.client = Missing()  # type: ignore[assignment]
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(ServerError):
+            worker._post(state, "source-records", {})
+        self.assertFalse(state.lease_lost)
 
     def test_a_result_the_server_never_takes_is_handed_back_after_the_bound(self) -> None:
         # Heartbeats go through but the artifact's upload ticket answers 5xx for good (a

@@ -14,7 +14,7 @@ import {
   sortByHash,
   type SegmentRow,
 } from "../src/segments/format.js";
-import { visibleRecord } from "../src/segments/merge.js";
+import { passesScoreFilter, visibleRecord } from "../src/segments/merge.js";
 import {
   createPlanReader,
   START,
@@ -242,6 +242,21 @@ describe("dataset segments", () => {
     expect(
       byId(await readAll(createPlanReader({ open: segs.open }), plan)),
     ).toEqual(byId(provisional));
+    // An exact lookup by id reads each record as the listing does; a provider
+    // sync's lookup merges base and delta exactly.
+    const ids = [...new Set(rows.map((row) => row.id))];
+    const lookup = async (provisional: boolean) =>
+      byId(
+        (
+          await createPlanReader({ open: segs.open }).byIds(plan, ids, {
+            provisional,
+          })
+        )
+          .filter((row) => row.kind === "record" && passesScoreFilter(row))
+          .map((row) => visibleRecord(row)),
+      );
+    expect(await lookup(true)).toEqual(byId(provisional));
+    expect(await lookup(false)).toEqual(byId(reference));
     // A major fold (base and delta merged) restores the exact merge.
     expect(
       byId(mergeRows([...base, ...delta]).map((row) => visibleRecord(row))),

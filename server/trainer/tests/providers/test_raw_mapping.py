@@ -18,7 +18,7 @@ from fixtures.providers import PostHogFixture
 from fixtures.providers.base import NOW, iso
 from grad_trainer.errors import SourceAPIChangedError
 from grad_trainer.import_runner import run
-from grad_trainer.providers.base import SourceSpec
+from grad_trainer.providers.base import SourceSpec, parse_time
 from grad_trainer.providers.braintrust import BraintrustProvider
 from grad_trainer.providers.http import EgressPolicy
 from grad_trainer.providers.langfuse import LangfuseProvider
@@ -142,6 +142,22 @@ class ProviderMappingTests(unittest.TestCase):
             raw = p.score_object(feedback.items[0])
             self.assertEqual(raw.trace_id, fixture.trace_id(0))
             self.assertEqual(json.loads(raw.payload["properties"])["$survey_response_why"], "raw text only")
+
+
+    def test_posthog_converts_offset_bounds_to_utc(self):
+        queries = []
+
+        class Http:
+            def post(self, path, body):
+                queries.append(body["query"]["query"])
+                return {"results": [], "columns": []}
+
+        p = PostHogProvider(SourceSpec(project="1"))
+        p.__dict__["http"] = Http()
+        p.set_sync_window(parse_time("2026-12-01T12:00:00+02:00"))
+        p.fetch_traces("2026-12-01T10:00:00+02:00", None)
+        self.assertIn("timestamp >= '2026-12-01 08:00:00.000000'", queries[0])
+        self.assertIn("timestamp < '2026-12-01 10:00:00.000000'", queries[0])
 
 
 class ManifestTests(unittest.TestCase):

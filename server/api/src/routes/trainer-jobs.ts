@@ -114,6 +114,7 @@ export const registerTrainerJobRoutes = (
         recipes: input.recipes,
         gpu: input.gpu,
         device: input.device,
+        capabilities: input.capabilities,
       });
 
       return c.json(

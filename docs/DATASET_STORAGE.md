@@ -76,15 +76,22 @@ The provider snapshot replaces the previous provider mapping. Scores added by Gr
 continue to fold according to their write order. Rows with feedback but no eligible trace stay
 hidden until the sync can merge them with trace content.
 
-The worker stages bounded batches. The publish transaction checks that the dataset still matches
-the version the worker used, commits the changed Parquet parts, and advances the source checkpoint.
-A lost race retries against a newer dataset version. An identical replay commits no parts and
+A sync is claimed only once its dataset's latest version is folded, and pins that version: it
+waits in the queue, not on a worker, so the fold it needs can run on the same worker. Only workers
+that declare the `source_merge_sync` claim capability get syncs (and only `export_include_raw`
+workers get exports), so an older worker never runs one during an upgrade. The worker stages
+bounded batches and reads existing records from the pinned version. The publish transaction checks
+that the dataset still matches that version, commits the changed Parquet parts, and advances the
+source checkpoint. When other writers (another source, a push, scores) committed since, the sync
+rebases: it commits on top of them when none of their parts wrote an id it staged. An overlap is a
+lost race, which retries against a newer dataset version. An identical replay commits no parts and
 creates no dataset version. Timestamp repairs and recent reconciliation ranges use the same merge.
 Staged Langfuse manifests have an independent checkpoint.
 
 The version list reads the catalog and import outcome. Versions that never folded have no ready
 row count. A minor fold over a base can report an estimate, which the API marks as such.
-Record inspection can target one ID in a ready version. Default responses and exports omit `raw`.
+Record inspection can target one ID in a ready version, read as the listing reads it
+(see Provisional reads); a sync's own lookups merge base and delta exactly. Default responses and exports omit `raw`.
 An explicit `include_raw` lets a caller retrieve the provider objects without changing the model input.
 
 ## Segment file format (`grad.dataset/2`)

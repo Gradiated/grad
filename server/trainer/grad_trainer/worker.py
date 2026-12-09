@@ -60,6 +60,10 @@ from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summa
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
+#: What this worker supports beyond the base protocol, sent on every claim: grad-server hands
+#: provider syncs (merge syncs pinned to a dataset version) and exports (which honor
+#: ``include_raw``) only to workers that declare them, so an older worker never runs them.
+CAPABILITIES = ("source_merge_sync", "export_include_raw")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
@@ -830,6 +834,7 @@ class TrainerWorker:
             "worker_id": self.worker_id,
             "lease_seconds": self.lease_seconds,
             "kinds": self.kinds,
+            "capabilities": list(CAPABILITIES),
         }
         if self.recipes:
             payload["recipes"] = self.recipes
@@ -1017,6 +1022,8 @@ class TrainerWorker:
             if exc.status in (404, 409) and exc.code not in _SOURCE_SYNC_CONFLICTS and (
                 suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
                 or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
+                # A missing pinned version (404 dataset_version_not_found) is the sync's error.
+                or (suffix == "source-records" and exc.code in ("lease_lost", "trainer_job_not_found"))
             ):
                 state.lease_lost = True
                 state.request_stop("lease_lost")

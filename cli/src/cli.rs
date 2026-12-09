@@ -386,7 +386,7 @@ Examples:
   grad sources add support-prod --provider gradiated --schedule \"0 * * * *\"
   grad sources list
   grad sources sync src_01J9X --wait
-  grad sources sync src_01J9X --full     # rebuild the dataset as a new version
+  grad sources sync src_01J9X --full     # reread history under the current filters
 
 --from names an integration (`grad integrations list`); --provider alone uses
 the workspace's only integration of that provider. Providers: langfuse,

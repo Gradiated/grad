@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
-from ..errors import PaginationLoopError, SourceAPIChangedError, SourceUnavailableError, SourceUnreachableError
+from ..errors import PaginationLoopError, SourceAPIChangedError, SourceUnreachableError
 from ..parts import record_error
 from ..records import SCORE_FILTER, is_usable
 from ..segments import passes_score_filter, record_to_row
@@ -21,7 +21,7 @@ from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
 from .langfuse_manifest import LangfuseManifestProvider
 from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects, revision_key
-from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY
+from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY, SETTLE
 
 PROBE = "_grad_provider_revisions"
 OWNER = "_grad_source_id"
@@ -78,6 +78,9 @@ class Result:
 
     def error(self, message: str) -> None:
         self.error_count += 1
+        self.note(message)
+
+    def note(self, message: str) -> None:
         if len(self.errors) < MAX_ERRORS:
             self.errors.append(message)
 
@@ -195,7 +198,9 @@ class MergeSync:
         self.sample_rate = float(source.get("sample_rate", 1.0))
         self.cap = source.get("max_records")
         self.scope = source.get("source_id")
-        self.policy = content_hash(provider.spec.filters)
+        # A changed policy rereads and remaps this source's stored records it meets again.
+        self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
+        self.stalled = False
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
@@ -230,9 +235,9 @@ class MergeSync:
                 "files": {file["key"]: file["upload_id"] for file in manifest["files"]},
             }
             if isinstance(batch, dict) and batch.get("request") != targets:
-                raise SourceUnavailableError(
-                    "Finish the previous manifest's batches before submitting a different export"
-                )
+                # A different export replaces an unfinished one (its staged files may be gone).
+                previous = (batch.get("request") or {}).get("manifest") or {}
+                self.result.note(f"Abandoned the unfinished import of Langfuse manifest {previous.get('key')}")
         if not isinstance(batch, dict) or batch.get("request") != targets:
             batch = self._start_batch(explicit, targets)
         self.result.to = batch["until"] if not self.provider.cursor_watermark else None
@@ -261,7 +266,7 @@ class MergeSync:
         if self.result.capped_rows:
             progressed = batch
         done = bool(progressed.get("trace_done") and progressed.get("score_done"))
-        self.result.has_more = not done
+        self.result.has_more = not done and not self.stalled
         checkpoint = self.result.checkpoint
         checkpoint["format"] = 2
         if self.legacy:
@@ -278,7 +283,7 @@ class MergeSync:
                 else:
                     checkpoint["traces"] = checkpoint["scores"] = batch["until"]
                     if batch.get("reconciled_from") is not None or not batch["trace_since"]:
-                        checkpoint["rescanned"] = batch["until"]
+                        checkpoint["rescanned"] = batch.get("started", batch["until"])
         return self.result
 
     def _start_batch(self, explicit: bool, targets: Raw) -> Raw:
@@ -287,7 +292,11 @@ class MergeSync:
         else:
             traces = self.watermark.get("traces") if not explicit else targets.get("from")
             scores = self.watermark.get("scores") if not explicit else targets.get("from")
-        until = parse_time(targets.get("to")) or self.now
+        until = parse_time(targets.get("to"))
+        if until is None:
+            # Providers expose writes late: leave the newest SETTLE to the next sync.
+            until = self.now if self.provider.cursor_watermark else self.now - SETTLE
+            until = max([until, *(at for at in (parse_time(traces), parse_time(scores)) if at)])
         reconciled_from = None
         seconds = float(self.source.get("reconciliation_seconds", 3600))
         last = parse_time(self.watermark.get("rescanned"))
@@ -314,6 +323,7 @@ class MergeSync:
             "score_since": scores,
             "until": iso(until),
             "reconciled_from": reconciled_from,
+            "started": iso(self.now),
         }
 
     def _fetch(self, spool: Spool, batch: Raw, stream: str, until: datetime) -> Raw:
@@ -324,6 +334,7 @@ class MergeSync:
         since = batch.get(f"{stream}_since")
         lower = parse_time(since) if not self.provider.cursor_watermark else None
         resume = batch.get(f"{stream}_resume")
+        pages = reached = int(batch.get(f"{stream}_pages") or 0)
         seen: set[str] = set()
         empty = 0
         size = 0
@@ -338,8 +349,10 @@ class MergeSync:
                 # Some vendors expire pagination tokens. The pinned window can restart;
                 # a replay of objects it already published costs no rows or new versions.
                 cursor, resume, restarted = None, None, True
+                reached, pages = pages, 0
                 seen.clear()
                 page = fetch(since, None)
+            pages += 1
             if scores:
                 self.result.fetched_scores += len(page.items)
             else:
@@ -370,26 +383,44 @@ class MergeSync:
                 raise PaginationLoopError(f"{self.provider.name} returned too many empty {stream} pages")
             if size >= self.max_bytes:
                 break
-        return {f"{stream}_cursor": cursor, f"{stream}_resume": resume}
+        if restarted and pages <= reached:
+            # Restarting again would reread the same pages: don't continue automatically.
+            self.stalled = True
+            self.result.note(
+                f"{self.provider.name} {stream} page cursor expired again before this sync passed page {reached} "
+                "of its window; it stopped continuing, and the next sync resumes from the newest cursor"
+            )
+        return {f"{stream}_cursor": cursor, f"{stream}_resume": resume, f"{stream}_pages": pages}
 
-    def _map(self, rid: str, objects: list[ProviderObject], old: Raw | None) -> Raw | None:
+    def _map(self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None) -> Raw | None:
         content = self.provider.map_objects(objects, record_id=rid)
         if content is None and old and is_usable(old):
             # Older datasets and early score pages can have content with no stored trace object.
             content = {**old, "raw": raw_record(objects)}
             self.provider.map_scores(content, objects)
-        if content is not None and not self.provider.filters.matches(content):
-            self.result.filtered_rows += 1
-            return None
-        rule = self.provider.filters.score_rule() if content is not None else {"provider_pending": True}
-        record = content or {"id": rid, "raw": raw_record(objects), "source": self.provider.name}
-        metadata = {k: v for k, v in (record.get("metadata") or {}).items() if k != SCORE_FILTER}
         prior = (old or {}).get("metadata", {})
+        # Several sources may select the same trace; keep the admitting source's rule.
+        foreign = prior.get(OWNER) is not None and prior[OWNER] != self.scope and _visible(old)
+        filters = self.provider.filters
+        if content is not None and excluded is None and not filters.matches(content):
+            # Hide a stored record and keep a trace a later object may still qualify (its
+            # generation with the model). A definite miss with nothing stored stays out.
+            if foreign or (old is None and not filters.undecided(content)):
+                self.result.filtered_rows += 1
+                return None
+            excluded = "filters"
+        rule = filters.score_rule()
         owner, policy = self.scope, self.policy
-        if prior.get(OWNER) is not None and prior[OWNER] != self.scope and _visible(old):
-            # Several sources may select the same trace; keep the admitting source's rule.
+        if excluded is not None:
+            # Hidden in every reader; a later revision or policy can admit it again.
+            rule = {"provider_pending": True, "provider_excluded": excluded}
+        elif content is None:
+            rule = {"provider_pending": True}
+        elif foreign:
             rule = prior.get(SCORE_FILTER)
             owner, policy = prior[OWNER], prior.get(POLICY)
+        record = content or {"id": rid, "raw": raw_record(objects), "source": self.provider.name}
+        metadata = {k: v for k, v in (record.get("metadata") or {}).items() if k != SCORE_FILTER}
         metadata[PROBE] = [[obj.kind, obj.id, obj.revision, obj.hash] for obj in objects]
         metadata[OWNER] = owner
         metadata[PROJECT] = objects[0].project
@@ -397,13 +428,16 @@ class MergeSync:
         metadata[SCORE_FILTER] = {**(rule or {}), "provider_snapshot": True}
         return {**record, "metadata": metadata}
 
-    def _candidate(self, rid: str, objects: list[ProviderObject], old: Raw | None) -> Raw | None:
+    def _candidate(
+        self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
+    ) -> Raw | None:
         old_objects = read_objects((old or {}).get("raw"))
-        record = self._map(rid, merge_objects(old_objects, objects), old)
+        record = self._map(rid, merge_objects(old_objects, objects), old, excluded)
         if record is None:
             return None
-        if old is not None and _visible(old):
-            # Retain feedback written through Grad independently of these provider objects.
+        if old is not None:
+            # Retain feedback written through Grad independently of these provider objects,
+            # hidden or not, so it is there when the record is visible again.
             mapped = self.provider.map_objects(old_objects, record_id=rid) or {}
             old_scores = old.get("scores") or {}
             mapped_scores = mapped.get("scores") or {}
@@ -423,12 +457,13 @@ class MergeSync:
                 self.result.capped_rows += 1
                 return None
             self.result.new_rows += 1
-        elif was_visible:
+        elif is_visible:
             self.result.updated_rows += 1
-        if not is_visible:
-            if record["metadata"][SCORE_FILTER].get("provider_pending"):
+        else:
+            rule = record["metadata"][SCORE_FILTER]
+            if rule.get("provider_excluded") is None and rule.get("provider_pending"):
                 self.result.deferred_rows += 1
-            else:
+            elif rule.get("provider_excluded") != "sample":  # the caller counts sampling
                 self.result.filtered_rows += 1
         return record
 
@@ -456,23 +491,31 @@ class MergeSync:
                 and legacy.get(PROJECT, objects[0].project) == objects[0].project
             ):
                 rid = original
-            if not sampled(rid if not self.legacy else original, self.sample_rate):
-                self.result.sampled_out_rows += 1
-                continue
             previous = probe.get(rid, {}).get("metadata", {})
             policy_changed = previous.get(OWNER) == self.scope and previous.get(POLICY) != self.policy
-            if policy_changed or not _covered(probe.get(rid), objects):
-                changed.append((rid, objects))
+            if not self._sampled(rid, original):
+                self.result.sampled_out_rows += 1
+                # Under its current policy, a stored record of this source is hidden already.
+                if rid in probe and previous.get(OWNER, self.scope) == self.scope and previous.get(POLICY) != self.policy:
+                    changed.append((rid, objects, "sample"))
+                continue
+            # Another source's record may be hidden under its rules; ours apply then.
+            shared = previous.get(OWNER, self.scope) != self.scope
+            if policy_changed or shared or not _covered(probe.get(rid), objects):
+                changed.append((rid, objects, None))
         for batch in _batched(changed, LOOKUP_IDS):
-            ids = [rid for rid, _ in batch if rid in probe]
+            ids = [rid for rid, _, _ in batch if rid in probe]
             known = {r["id"]: r for r in self.lookup(ids, False, None)["records"]} if ids else {}
             self._emit(
                 [
                     record
-                    for rid, objects in batch
-                    if (record := self._candidate(rid, objects, known.get(rid))) is not None
+                    for rid, objects, excluded in batch
+                    if (record := self._candidate(rid, objects, known.get(rid), excluded)) is not None
                 ]
             )
+
+    def _sampled(self, rid: str, trace_id: str) -> bool:
+        return sampled(rid if not self.legacy else trace_id, self.sample_rate)
 
     def _replay(self) -> None:
         checkpoint = self.result.checkpoint
@@ -486,13 +529,16 @@ class MergeSync:
             page = self.lookup([], False, cursor, batch["version"])
             ids = [r["id"] for r in page["records"] if self._owns_raw(r)]
             for group in _batched(ids, LOOKUP_IDS):
-                current = self.lookup(group, False, None)["records"]
-                changed = [
-                    item
-                    for record in current
-                    if self._owns_raw(record)
-                    if (item := self._candidate(record["id"], read_objects(record["raw"]), record))
-                ]
+                changed = []
+                for record in self.lookup(group, False, None)["records"]:
+                    if not self._owns_raw(record):
+                        continue
+                    excluded = None
+                    if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
+                        self.result.sampled_out_rows += 1
+                        excluded = "sample"
+                    if item := self._candidate(record["id"], read_objects(record["raw"]), record, excluded):
+                        changed.append(item)
                 self._emit(changed)
             if self.result.capped_rows:
                 break

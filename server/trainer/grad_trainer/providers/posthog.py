@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import timezone
 from typing import Any
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
@@ -48,8 +49,9 @@ def _quote(value: str) -> str:
 
 
 def _literal(value: str | None) -> str:
+    """A HogQL UTC datetime literal; an RFC 3339 offset is converted, not dropped."""
     when = parse_time(value)
-    return when.strftime("%Y-%m-%d %H:%M:%S.%f") if when else "1970-01-01 00:00:00.000000"
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f") if when else "1970-01-01 00:00:00.000000"
 
 
 class PostHogProvider(Provider):

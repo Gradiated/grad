@@ -636,6 +636,36 @@ class FilterExportTest(FoldTest):
                 self.assertEqual(exported, record if include_raw else {"id": "r1", "prompt": "text"})
 
 
+    def test_parquet_exports_omit_provider_sync_bookkeeping_like_jsonl(self) -> None:
+        import gzip
+        import json
+
+        import pyarrow.parquet as pq
+
+        bookkeeping = {"_grad_provider_revisions": [["observation", "o", None, "h"]], "_grad_provider_project": "p",
+                       "_grad_source_id": "s", "_grad_source_filter": "f"}
+        synced = {"id": "r1", "prompt": "text", "scores": {"q": 0.9},
+                  "metadata": {"env": "prod", **bookkeeping, "score_filter": {"min_score": 0.5, "provider_snapshot": True}}}
+        plain = {"id": "r2", "prompt": "text"}
+        self._fold([self._part([synced, plain])], "major", 0)
+        exported = {}
+        for fmt in ("jsonl", "parquet"):
+            result = dataset_jobs.run_export(
+                {"plan": self._wire(), "format": fmt}, self.dir / f"export-{fmt}", download=self._download, upload=self._upload
+            )
+            path = self.uploads[result.payload["files"][0]["upload_id"]]
+            if fmt == "jsonl":
+                with gzip.open(path, "rt") as stream:
+                    exported[fmt] = {r["id"]: r for r in map(json.loads, stream)}
+            else:
+                rows = pq.read_table(path).to_pylist()
+                self.assertEqual({r["id"]: (r["metadata"], r["score_filter"]) for r in rows},
+                                 {"r1": ([("env", '"prod"')], None), "r2": (None, None)})
+                exported[fmt] = {r["id"]: segments.row_to_record(r) for r in rows}
+        self.assertEqual(exported["parquet"], exported["jsonl"])
+        self.assertEqual(exported["jsonl"]["r1"]["metadata"], {"env": "prod"})
+
+
     def test_a_jsonl_exports_close_error_reaches_the_job(self) -> None:
         """The close writes the last block and the gzip trailer: its error (a full disk) fails
         the export instead of uploading a truncated file as complete."""

@@ -210,6 +210,8 @@ describe("sources", () => {
     );
 
   const claimImport = async (): Promise<ClaimedJob> => {
+    // A sync waits in the queue while its dataset's last version folds.
+    await settleFolds(t.deps.store);
     const job = await worker.claim({ kinds: ["import"] });
     if (!job) throw new Error("expected an import job");
     return job;
@@ -695,15 +697,13 @@ describe("sources", () => {
     expect(
       (await worker.records(job, 0, [record("provider-first")])).status,
     ).toBe(200);
-    const dataset = await t.deps.store.datasets.get(
-      WORKSPACE_A,
-      "support-prod",
-    );
-    expect(dataset).not.toBeNull();
-    await t.deps.store.datasets.appendVersion({
-      datasetId: dataset!.id,
-      parts: [],
+    // A push writes the same record meanwhile: the sync's merge is stale.
+    const pushed = await t.json("/v1/datasets/support-prod/records", {
+      body: {
+        records: [{ ...record("provider-first"), metadata: { by: "push" } }],
+      },
     });
+    expect(pushed.status).toBe(200);
 
     const sync = {
       fetched_traces: 1,
@@ -788,6 +788,63 @@ describe("sources", () => {
     ).toBe(2);
   });
 
+  it("rebases a sync over writes to other records since its pinned version", async () => {
+    const source = (await addSource()).body;
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    const job = await claimImport();
+    expect(job.import?.source.dataset_version).toBe(0);
+    // Another writer (a push here; another source or a score eval alike)
+    // commits version 1 while the sync runs.
+    const pushed = await t.json("/v1/datasets/support-prod/records", {
+      body: { records: [record("pushed")] },
+    });
+    expect(pushed.status).toBe(200);
+    await settleFolds(t.deps.store);
+    // Lookups still read the pinned version.
+    const lookup = await worker.call<{ records: Array<{ id: string }> }>(
+      `/v1/trainer-jobs/${job.id}/source-records`,
+      { ...worker.ref(job), version: 0, ids: ["pushed", "synced"] },
+    );
+    expect([lookup.status, lookup.body.records]).toEqual([200, []]);
+
+    expect((await worker.records(job, 0, [record("synced")])).status).toBe(200);
+    const done = await worker.complete(job, {
+      status: "completed",
+      import_summary: {
+        dataset_version: 0,
+        sync: {
+          fetched_traces: 1,
+          fetched_scores: 0,
+          new_rows: 1,
+          updated_rows: 0,
+          deferred_rows: 0,
+          filtered_rows: 0,
+          sampled_out_rows: 0,
+          capped_rows: 0,
+          error_count: 0,
+          from: null,
+          to: "2026-12-01T10:00:00Z",
+          reconciled_from: null,
+          checkpoint: { traces: "2026-12-01T10:00:00Z" },
+          has_more: false,
+        },
+      },
+    });
+    expect(done.status).toBe(200);
+    expect(done.body.import).toMatchObject({
+      status: "completed",
+      dataset_version: 2,
+    });
+    await settleFolds(t.deps.store);
+    const page = await t.json<{ data: Array<{ id: string }> }>(
+      "/v1/datasets/support-prod/records",
+    );
+    expect(page.body.data.map((r) => r.id).sort()).toEqual([
+      "pushed",
+      "synced",
+    ]);
+  });
+
   it("counts merged records: score updates add none, a full sync restarts the count", async () => {
     const source = (await addSource()).body;
     const syncWith = async (
@@ -830,18 +887,27 @@ describe("sources", () => {
     await syncWith([record("t3"), record("t6")]);
     expect(await dataset()).toBe(5);
     expect(await total()).toBe(5);
-    // A full resync: the reset marker, then what the provider holds now.
-    await syncWith(
-      [
-        { id: "grad:reset", metadata: { dataset_reset: true } },
-        record("t2"),
-        record("t5"),
-        update("t5"),
-      ],
-      true,
-    );
-    expect(await dataset()).toBe(2);
-    expect(await total()).toBe(2);
+    // A legacy full resync (a worker from before merge syncs) starts with a
+    // reset marker, which would drop what the dataset holds beyond the
+    // provider's records: its completion is refused and the job requeued.
+    t.clock.advanceSeconds(61);
+    await t.json(`/v1/sources/${source.id}/sync`, { body: { full: true } });
+    const legacy = await claimImport();
+    await worker.records(legacy, 0, [
+      { id: "grad:reset", metadata: { dataset_reset: true } },
+      record("t2"),
+    ]);
+    const refused = await worker.complete(legacy, {
+      status: "completed",
+      import_summary: { watermark: null },
+    });
+    expect(refused.status).toBe(200);
+    expect(refused.body.import).toMatchObject({
+      status: "queued",
+      dataset_version: null,
+    });
+    expect(await dataset()).toBe(5);
+    expect(await total()).toBe(5);
   });
 
   it("validates filters per provider and stores the effective ones (r8-sources)", async () => {
@@ -1072,6 +1138,117 @@ describe("sources", () => {
     expect((await claimImport()).import?.source.full).toBe(true);
   });
 
+  const SYNC_STATS = {
+    fetched_traces: 1,
+    fetched_scores: 0,
+    new_rows: 1,
+    updated_rows: 0,
+    deferred_rows: 0,
+    filtered_rows: 0,
+    sampled_out_rows: 0,
+    capped_rows: 0,
+    error_count: 0,
+    from: null,
+    to: "2026-12-01T10:00:00Z",
+    reconciled_from: null,
+    checkpoint: { traces: "2026-12-01T10:00:00Z" },
+    has_more: false,
+  };
+
+  it("queues one successor when a batch stops early with a full sync pending", async () => {
+    const source = (await addSource()).body;
+    const path = `/v1/sources/${source.id}/sync`;
+    const repair = { from: "2026-12-01T09:00:00Z", to: "2026-12-01T10:00:00Z" };
+    t.clock.advanceSeconds(61);
+    expect((await t.json(path, { body: repair })).status).toBe(202);
+    const job = await claimImport();
+    // A full sync asked for meanwhile waits for the repair's whole chain.
+    await t.json(path, { body: { full: true } });
+    expect((await getSource(source.id)).pending_full).toBe(true);
+    await worker.records(job, 0, [record("r1")]);
+    const done = await worker.complete(job, {
+      status: "completed",
+      import_summary: {
+        dataset_version: job.import?.source.dataset_version,
+        sync: { ...SYNC_STATS, has_more: true },
+      },
+    });
+    expect(done.status).toBe(200);
+    const queued = async () =>
+      sql(
+        `SELECT id FROM grad_jobs WHERE kind = 'import' AND status = 'queued'
+           AND payload->'source'->>'source_id' = $1`,
+        [source.id],
+      );
+    // Only the repair's continuation: a second job would take the source's
+    // ownership and fail the continuation with source_removed.
+    expect(await queued()).toHaveLength(1);
+    const next = await claimImport();
+    expect(next.import?.source).toMatchObject(repair);
+    expect(await getSource(source.id)).toMatchObject({
+      pending_full: true,
+      last_sync: { import_id: next.id },
+    });
+    // The chain ends: the full sync goes next.
+    await worker.complete(next, {
+      status: "completed",
+      import_summary: {
+        dataset_version: next.import?.source.dataset_version,
+        sync: { ...SYNC_STATS, new_rows: 0 },
+      },
+    });
+    expect(await queued()).toHaveLength(1);
+    expect((await claimImport()).import?.source).toMatchObject({ full: true });
+  });
+
+  it("hands provider syncs only to merge-sync workers, and only once their dataset is folded", async () => {
+    await t.close();
+    t = await makeTestApp({
+      secrets: createSecretsCipher({ key: randomBytes(32).toString("base64") }),
+      foldWorker: false,
+    });
+    worker = new FakeWorker(t);
+    await connectLangfuse(t);
+    const source = (await addSource()).body;
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    // A worker from before merge syncs (no capabilities) would ignore the
+    // pinned version: it gets no provider sync.
+    expect(
+      await worker.claim({ kinds: ["import"], capabilities: [] }),
+    ).toBeNull();
+    // A first sync has no version to fold.
+    const job = await worker.claim({ kinds: ["import"] });
+    expect(job?.import?.source.dataset_version).toBe(0);
+    await worker.records(job!, 0, [record("t1")]);
+    const done = await worker.complete(job!, {
+      status: "completed",
+      import_summary: {
+        watermark: SYNC_STATS.checkpoint,
+        dataset_version: 0,
+        sync: { ...SYNC_STATS, has_more: true },
+      },
+    });
+    expect(done.body.import).toMatchObject({ dataset_version: 1 });
+    // The continuation was queued before the fold, but a single worker
+    // taking both kinds gets the fold: the sync waits in the queue, not on a lease.
+    const first = (await worker.claim({ kinds: ["import", "dataset"] })) as {
+      kind: string;
+      dataset_job: { op: string };
+    } | null;
+    expect([first?.kind, first?.dataset_job.op]).toEqual(["dataset", "fold"]);
+    const other = new FakeWorker(t, "worker-2");
+    expect(await other.claim({ kinds: ["import"] })).toBeNull();
+    // Folded: the continuation goes, pinned to the new version.
+    await sql(
+      "UPDATE grad_datasets SET ready_version = version WHERE name = 'support-prod'",
+    );
+    const next = await other.claim({ kinds: ["import"] });
+    expect(next?.import?.source).toMatchObject({
+      dataset_version: 1,
+      watermark: SYNC_STATS.checkpoint,
+    });
+  });
+
   it("completes or fails a sync whose pending full sync can't be queued (workspace suspended meanwhile)", async () => {
     const source = (await addSource()).body;
     const askFullThenSuspend = async () => {
@@ -1093,8 +1270,10 @@ describe("sources", () => {
       last_sync: { import_id: job.id, status: "completed" },
     });
 
-    // Reinstated: the next sync is the full one.
+    // Reinstated: the next sync is the full one, once maintenance has queued
+    // the fold the suspension refused (a sync waits for its dataset's fold).
     await t.services.workspaces.set(WORKSPACE_A, "active");
+    await t.services.datasetJobs.tick(t.clock.now());
     await syncNow(source.id);
     const full = await claimImport();
     expect(full.import?.source).toMatchObject({ full: true, watermark: null });
@@ -1448,6 +1627,8 @@ describe("sources", () => {
         const trainer = new FakeWorker(t, "trainer-1");
         expect((await trainer.claim({ kinds: ["train"] }))?.kind).toBe("train");
       }
+      // A sync waits for its dataset's last version to fold.
+      await settleFolds(t.deps.store);
       for (const n of [1, 2]) {
         const w = new FakeWorker(t, `importer-${i}-${n}`);
         const job = await w.claim({ kinds: ["import"] });

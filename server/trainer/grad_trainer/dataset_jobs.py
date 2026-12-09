@@ -540,9 +540,17 @@ def _run_export_once(
     try:
         plan = _plan(spec["plan"], inputs, download, con if remote else None)
         columns = dataset_sql.MERGED_COLUMNS
-        if fmt == "parquet" and not include_raw:
-            without_raw = "CASE WHEN json_exists(payload, '$.raw') THEN CAST(json_merge_patch(payload, '{\"raw\":null}') AS VARCHAR) ELSE payload END AS payload"
-            columns = tuple(without_raw if field == "payload" else field for field in columns)
+        if fmt == "parquet":
+            # As in JSONL (segments.row_to_record(admitted=True)): no provider sync bookkeeping,
+            # and no score filter, which every exported record passed.
+            internal = ", ".join(f"'{key}'" for key in _SYNC_METADATA)
+            exported = {
+                "metadata": f"map_from_entries(list_filter(map_entries(metadata), e -> e.key NOT IN ({internal}))) AS metadata",
+                "score_filter": "NULL::VARCHAR AS score_filter",
+            }
+            if not include_raw:
+                exported["payload"] = "CASE WHEN json_exists(payload, '$.raw') THEN CAST(json_merge_patch(payload, '{\"raw\":null}') AS VARCHAR) ELSE payload END AS payload"
+            columns = tuple(exported.get(field, field) for field in columns)
         for batch in dataset_sql.iter_merged(con, plan, columns=columns, batch_rows=8192):
             if should_stop():
                 raise InterruptedError("stopped")
@@ -633,6 +641,7 @@ class _GzipPipe:
 
 
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
+_SYNC_METADATA = ("_grad_provider_revisions", "_grad_provider_project", "_grad_source_id", "_grad_source_filter")
 _EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})
 
 

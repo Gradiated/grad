@@ -411,10 +411,19 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
     return matches;
   };
 
+  /**
+   * The merged rows of `ids`. `provisional` reads them as `rows` does: a
+   * delta record as the delta has it, without its base row's scores (docs/
+   * DATASET_STORAGE.md, "Provisional reads"); otherwise base and delta merge
+   * exactly (what a provider sync merges with).
+   */
   const byIds = async (
     plan: ReadPlan,
     ids: readonly string[],
-    { metadataOnly = false }: { metadataOnly?: boolean } = {},
+    {
+      metadataOnly = false,
+      provisional = false,
+    }: { metadataOnly?: boolean; provisional?: boolean } = {},
   ): Promise<SegmentRow[]> => {
     const buckets = new Map<number, Set<string>>();
     for (const id of ids) {
@@ -441,7 +450,7 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
       if (!ref) continue;
       for (const row of await matchingRows(ref, wanted, columns)) {
         const base = records.get(row.id);
-        if (!base) {
+        if (!base || (provisional && row.kind === "record")) {
           records.set(row.id, row);
           continue;
         }

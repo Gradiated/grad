@@ -349,6 +349,35 @@ describe("dataset storage (Parquet segments)", () => {
     ]);
   });
 
+  it("hands exports only to workers that honor include_raw", async () => {
+    await t.close();
+    t = await makeTestApp({ foldWorker: false });
+    const dataset = await t.deps.store.datasets.getOrCreate({
+      workspaceId: WORKSPACE_A,
+      name: "out",
+      metadata: {},
+    });
+    const created = await t.services.datasetJobs.createExport(
+      WORKSPACE_A,
+      { dataset_id: dataset.id, version: 0 },
+      "jsonl",
+    );
+    // A worker from before include_raw (no capabilities) would copy raw
+    // provider payloads into the files: it gets nothing.
+    const worker = new FakeWorker(t);
+    expect(
+      await worker.claim({ kinds: ["dataset"], capabilities: [] }),
+    ).toBeNull();
+    expect(
+      await worker.claim({
+        kinds: ["dataset"],
+        capabilities: ["source_merge_sync", "future_feature"],
+      }),
+    ).toBeNull();
+    const job = await worker.claim({ kinds: ["dataset"] });
+    expect(job?.id).toBe(created.id);
+  });
+
   it("refuses to train on a dataset bigger than a trainer copies locally", async () => {
     await t.json("/v1/datasets/huge/records", {
       body: { records: sftRecords(3) },

@@ -291,8 +291,15 @@ export interface DatasetRepository {
     rows: number;
     records: number;
   }): Promise<boolean>;
-  /** Every ingest part up to `version`, in order (maintenance and tests; readers use folds). */
-  partsOf(datasetId: string, version: number): Promise<DatasetPart[]>;
+  /**
+   * Every ingest part after version `after` (default 0) up to `version`, in
+   * order (maintenance, a provider sync's rebase, tests; readers use folds).
+   */
+  partsOf(
+    datasetId: string,
+    version: number,
+    after?: number,
+  ): Promise<DatasetPart[]>;
   /** When the oldest pending version was committed (null when none): the fold backlog's age. */
   oldestPending(): Promise<string | null>;
   /** Datasets with pending versions and no queued or running fold, oldest first. */
@@ -476,6 +483,8 @@ interface ClaimInput {
   gpuMemoryGb?: number | null | undefined;
   /** Running jobs per workspace and kind past which its queued jobs wait (absent: no cap). */
   maxRunning?: QueueCaps | undefined;
+  /** What the worker declared (`WORKER_CAPABILITIES`): provider syncs and exports need theirs. */
+  capabilities?: readonly string[] | undefined;
 }
 
 /** A per-workspace limit for each job kind. */

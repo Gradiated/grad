@@ -860,7 +860,8 @@ export const createDatasetRepository = (
         workspace_id: String(r.workspace_id),
         since: iso(r.since),
       })),
-    partsOf: (datasetId, version) => partsBetween(datasetId, 0, version),
+    partsOf: (datasetId, version, after = 0) =>
+      partsBetween(datasetId, after, version),
     oldestPending: async () => {
       const [row] = await db.query(
         // A view's empty version 1 waits for its filter job, not a fold.

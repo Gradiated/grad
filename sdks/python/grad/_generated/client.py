@@ -222,6 +222,7 @@ ClaimJobRequest = TypedDict(
         "recipes": "NotRequired[list[RecipeKind]]",
         "gpu": "NotRequired[GpuInfo | None]",
         "device": "NotRequired[Literal['cpu', 'gpu']]",
+        "capabilities": "NotRequired[list[str]]",
     },
 )
 
@@ -3265,7 +3266,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CheckpointEvalResult": frozenset({"checkpoint_id", "cost_usd", "dataset", "dataset_version", "error", "eval_id", "name", "score", "status", "step"}),
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
     "CispoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
-    "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
+    "ClaimJobRequest": frozenset({"capabilities", "device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
