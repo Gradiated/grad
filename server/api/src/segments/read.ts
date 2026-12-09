@@ -448,7 +448,9 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
 
       const ref = plan.delta[bucket];
       if (!ref) continue;
-      for (const row of await matchingRows(ref, wanted, columns)) {
+      for (const row of await matchingRows(ref, wanted, columns, {
+        indexed: true,
+      })) {
         const base = records.get(row.id);
         if (!base || (provisional && row.kind === "record")) {
           records.set(row.id, row);

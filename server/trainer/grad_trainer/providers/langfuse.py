@@ -3,8 +3,10 @@ from ``GET /api/public/v3/scores``. The v1 ``GET /api/public/traces`` read API w
 Langfuse Cloud on 2026-11-16; file exports of v1 trace objects still import through
 ``to_record``.
 
-Only trace-level conditions are pushed to observations so a child span's own
-metadata or version cannot hide it. All common filters run on the mapped trace.
+Only trace-level conditions (tags, trace name, user, session, environment, time) are pushed
+to observations so a child span's own metadata or version cannot hide it. All observations
+are fetched, not just roots, for the generations' usage and cost. All common filters run on
+the mapped trace.
 
 Secret: ``PUBLIC_KEY:SECRET_KEY`` (HTTP Basic). Keys are scoped to one project.
 Docs: https://langfuse.com/docs/api-and-data-platform/features/public-api
@@ -40,7 +42,7 @@ class LangfuseProvider(Provider):
     default_host = "https://cloud.langfuse.com"
     page_size = 1000  # v2 observations max; v3 scores max is 100
     requests_per_minute = 30  # the Hobby tier's general API limit (Core 100, Pro 1000)
-    pushdown_filters = frozenset({"tags", *OPTION_COLUMNS, "from", "to"})
+    pushdown_filters = frozenset({"tags", "environment", *OPTION_COLUMNS, "from", "to"})
 
     def auth_headers(self, secret: str) -> dict[str, str]:
         public, sep, private = secret.partition(":")
@@ -55,6 +57,7 @@ class LangfuseProvider(Provider):
             limit=self.page_size,
             fromStartTime=self.window_start(since),
             toStartTime=self.window_end(),
+            environment=list(self.filters.get("environment")) or None,
             expandMetadata=",".join(key for key in self.filters.metadata if "," not in key) or None,
             filter=self._conditions(),
             cursor=cursor,

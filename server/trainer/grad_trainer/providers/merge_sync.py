@@ -272,7 +272,8 @@ class MergeSync:
         # streams move on; raising the cap or a new UTC day drains the backlog.
         self._keep_capped()
         done = bool(progressed.get("trace_done") and progressed.get("score_done"))
-        self.result.has_more = not done and not self.stalled
+        # Records held back by the cap are more to come: the API waits for the cap, not a continuation.
+        self.result.has_more = (not done and not self.stalled) or bool(self.capped)
         checkpoint = self.result.checkpoint
         checkpoint["format"] = 2
         if self.legacy:

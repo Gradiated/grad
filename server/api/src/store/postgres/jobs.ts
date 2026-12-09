@@ -319,7 +319,8 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  * snapshot and pending rows). A provider sync also waits in the queue, not on a lease, while its
  * dataset has a committed version still to fold, so it commits over its
  * predecessor's version rather than rebasing past it. Only for
- * SYNC_FOLD_WAIT_SECONDS from its creation: a fold that keeps failing must
+ * SYNC_FOLD_WAIT_SECONDS from when it was last queued (a requeue sets
+ * updated_at, and waits again): a fold that keeps failing must
  * not hold the sync forever (it then runs, and fails visibly if it must).
  * A mapping replay always waits: it rereads the whole latest snapshot.
  */
@@ -327,7 +328,7 @@ const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
   `(${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
-         AND ((${j}.created_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
+         AND ((${j}.updated_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
                AND ${j}.payload->'source'->>'replay' IS DISTINCT FROM 'true')
            OR NOT EXISTS (SELECT 1 FROM grad_datasets d
              WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version))))

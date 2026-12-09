@@ -8,6 +8,7 @@ use grad_sdk::{
     ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions, RecipeKind,
     RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
 };
+use grad_sdk::{CursorTrail, ListParams};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -293,27 +294,39 @@ async fn inspect_record(
     raw: bool,
 ) -> CliResult {
     let c = ctx.client().await?;
-    let res = c.datasets().record(name, id, version, raw).await?;
-    let record = res
-        .data
-        .iter()
-        .find(|r| r.id.as_deref() == Some(id))
-        .ok_or_else(|| {
-            CliError::new(
+    let datasets = c.datasets();
+    let mut res = datasets.record(name, id, version, raw).await?;
+    // An older server ignores `id` and pages from the start: scan its pages.
+    let mut trail = CursorTrail::new(format!("GET /v1/datasets/{name}/records"));
+    let mut params = ListParams::default();
+    loop {
+        if let Some(record) = res.data.iter().find(|r| r.id.as_deref() == Some(id)) {
+            ctx.out
+                .line(format!("{} · version {}", res.dataset, res.version));
+            ctx.out.line(format!("{:#}", json!(record)));
+            return ctx.out.done(&json!({
+                "dataset": res.dataset, "version": res.version, "record": record,
+            }));
+        }
+        params.cursor = trail.advance(
+            params.cursor.as_deref(),
+            res.data.len(),
+            res.next_cursor.as_deref(),
+        )?;
+        if params.cursor.is_none() {
+            return Err(CliError::new(
                 EXIT_NOT_FOUND,
                 "record_not_found",
                 format!(
                     "no record '{id}' in dataset '{}' version {}",
                     res.dataset, res.version
                 ),
-            )
-        })?;
-    ctx.out
-        .line(format!("{} · version {}", res.dataset, res.version));
-    ctx.out.line(format!("{:#}", json!(record)));
-    ctx.out.done(&json!({
-        "dataset": res.dataset, "version": res.version, "record": record,
-    }))
+            ));
+        }
+        res = datasets
+            .records(name, Some(res.version as u64), &params)
+            .await?;
+    }
 }
 
 pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {

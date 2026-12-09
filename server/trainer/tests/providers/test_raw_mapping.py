@@ -144,6 +144,25 @@ class ProviderMappingTests(unittest.TestCase):
             self.assertEqual(json.loads(raw.payload["properties"])["$survey_response_why"], "raw text only")
 
 
+    def test_langfuse_pushes_environment_down_and_reads_child_observations(self):
+        calls = []
+
+        class Http:
+            def get(self, path, **params):
+                calls.append(params)
+                return {"data": [], "meta": {}}
+
+        p = LangfuseProvider(SourceSpec(filters={"environment": ["prod", "staging"], "model": "m", "version": "v1"}))
+        p.__dict__["http"] = Http()
+        p.fetch_traces(None, None)
+        self.assertEqual(calls[0]["environment"], ["prod", "staging"])
+        self.assertNotIn("isRootObservation", calls[0])
+        self.assertIsNone(calls[0]["filter"], "model and version are judged on the mapped trace")
+        p = LangfuseProvider(SourceSpec())
+        p.__dict__["http"] = Http()
+        p.fetch_traces(None, None)
+        self.assertIsNone(calls[1]["environment"])
+
     def test_posthog_converts_offset_bounds_to_utc(self):
         queries = []
 

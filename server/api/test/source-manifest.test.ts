@@ -109,6 +109,69 @@ describe("staged Langfuse source manifests", () => {
     ).toBe(bytes);
   });
 
+  it("hashes a staged file once: a continuation trusts its unchanged ETag", async () => {
+    const manifest = {
+      key: manifestKey,
+      upload_id: await stage(t, '{"version":1}'),
+      files: [{ key: observationsKey, upload_id: await stage(t, "{}\n") }],
+    };
+    // A backend that keeps no checksum: the claim hashes the bytes itself.
+    const storage = t.deps.storage;
+    const { head, getStream } = storage;
+    let streamed = 0;
+    storage.head = async (key) => {
+      const found = await head(key);
+      return found && { ...found, sha256: null };
+    };
+    storage.getStream = (key) => {
+      streamed += 1;
+      return getStream(key);
+    };
+    try {
+      expect(
+        (await t.json(`/v1/sources/${sourceId}/sync`, { body: { manifest } }))
+          .status,
+      ).toBe(202);
+      const worker = new FakeWorker(t);
+      const job = await worker.claim({ kinds: ["import"] });
+      expect(streamed).toBe(2);
+      const done = await worker.complete(job!, {
+        status: "completed",
+        import_summary: {
+          dataset_version: job!.import!.source.dataset_version,
+          sync: {
+            fetched_traces: 0,
+            fetched_scores: 0,
+            new_rows: 0,
+            updated_rows: 0,
+            deferred_rows: 0,
+            filtered_rows: 0,
+            sampled_out_rows: 0,
+            capped_rows: 0,
+            error_count: 0,
+            from: null,
+            to: null,
+            reconciled_from: null,
+            checkpoint: {},
+            has_more: true,
+          },
+        },
+      });
+      expect(done.status).toBe(200);
+      // The continuation copies the manifest and what was verified.
+      const next = await worker.claim({ kinds: ["import"] });
+      expect(next?.id).not.toBe(job!.id);
+      expect(next?.import?.source.manifest).toMatchObject({
+        key: manifestKey,
+      });
+      expect(next?.import?.source.manifest).not.toHaveProperty("verified");
+      expect(streamed).toBe(2);
+    } finally {
+      storage.head = head;
+      storage.getStream = getStream;
+    }
+  });
+
   it("keys a manifest by its integration's host like an API sync, or fails when the integration is gone", async () => {
     const queue = async () => {
       const manifest = {

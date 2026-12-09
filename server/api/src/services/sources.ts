@@ -48,7 +48,12 @@ import { leased } from "./jobs.js";
 import { createPlanReader, START } from "../segments/read.js";
 import { rowToRecord } from "../segments/format.js";
 import { storeSegment, versionPlan } from "./dataset-plan.js";
-import { stagingKey, uploadIncomplete, type UploadService } from "./uploads.js";
+import {
+  stagingKey,
+  uploadIncomplete,
+  type UploadService,
+  type VerifiedUpload,
+} from "./uploads.js";
 
 type CreateSourceBody = z.infer<typeof CreateSourceRequestSchema>;
 type UpdateSourceBody = z.infer<typeof UpdateSourceRequestSchema>;
@@ -392,9 +397,12 @@ export const createSourceService = (
     workspaceId: string,
     uploadId: string,
     limit?: number,
+    verified?: VerifiedUpload,
   ) => {
-    const blob = await uploads.commit(uploadId, (sha) =>
-      stagingKey(workspaceId, sha),
+    const blob = await uploads.commit(
+      uploadId,
+      (sha) => stagingKey(workspaceId, sha),
+      verified,
     );
     if (limit !== undefined) assertManifestSize(blob.sizeBytes);
     return blob;
@@ -1014,27 +1022,49 @@ export const createSourceService = (
       }
       if (payload.manifest && host === null) throw integrationDeleted(source);
 
-      const manifest = payload.manifest;
+      const { verified: known = {}, ...manifest } = payload.manifest ?? {};
+      // Each upload is hashed once (a backend without checksums): the job
+      // records what it verified, and its continuations inherit the record.
+      const verified: Record<string, VerifiedUpload> = { ...known };
       const staged = async (uploadId: string, limit?: number) => {
-        const blob = await stagedUpload(job.workspace_id, uploadId, limit);
+        const blob = await stagedUpload(
+          job.workspace_id,
+          uploadId,
+          limit,
+          known[uploadId],
+        );
+        if (blob.etag !== null) {
+          verified[uploadId] = { size_bytes: blob.sizeBytes, etag: blob.etag };
+        }
         return {
           download_url: await uploads.downloadUrl(blob.key),
           size_bytes: blob.sizeBytes,
         };
       };
 
-      const manifestClaim = manifest
+      const manifestClaim = payload.manifest
         ? {
             ...manifest,
-            ...(await staged(manifest.upload_id, MANIFEST_LIMIT)),
+            ...(await staged(payload.manifest.upload_id, MANIFEST_LIMIT)),
             files: await Promise.all(
-              manifest.files.map(async (file) => ({
+              payload.manifest.files.map(async (file) => ({
                 ...file,
                 ...(await staged(file.upload_id)),
               })),
             ),
           }
         : null;
+      if (
+        payload.manifest &&
+        JSON.stringify(verified) !== JSON.stringify(known)
+      ) {
+        await store.imports.update(job.id, {
+          source: {
+            ...job.source,
+            manifest: { ...payload.manifest, verified },
+          },
+        });
+      }
 
       return {
         kind: "provider",

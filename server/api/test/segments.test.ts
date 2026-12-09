@@ -393,6 +393,22 @@ describe("dataset segments", () => {
       [],
     );
     expect(slices).toBe(0);
+
+    // A delta file is content-keyed too: indexed the same way.
+    const delta = segs.add("indexed-delta", encodeSegment(rows), rows.length);
+    const overDelta: ReadPlan = {
+      key: "indexed-delta",
+      bits: 0,
+      base: [[]],
+      delta: [delta],
+    };
+    const inDelta = await reader.byIds(overDelta, ["trace-9"]);
+    expect(inDelta.map((row) => row.id)).toEqual(["trace-9"]);
+    slices = 0;
+    expect(
+      await reader.byIds(overDelta, missing, { metadataOnly: true }),
+    ).toEqual([]);
+    expect(slices).toBe(0);
   });
 
   it("writes the segment grad_trainer reads (fixtures/segments/ts_segment.parquet)", () => {

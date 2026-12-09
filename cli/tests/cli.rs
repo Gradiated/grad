@@ -3610,6 +3610,17 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
             json!({"dataset": "empty", "version": 0, "total": 0,
                    "data": [], "next_cursor": null}),
         ),
+        // An older server ignores `id` and pages from the start.
+        "/v1/datasets/legacy/records" if request.query().contains("cursor=second") => Reply::json(
+            200,
+            json!({"dataset": "legacy", "version": 3, "total": 2,
+                       "data": [target.clone()], "next_cursor": null}),
+        ),
+        "/v1/datasets/legacy/records" => Reply::json(
+            200,
+            json!({"dataset": "legacy", "version": 3, "total": 2,
+                   "data": [{"id": "rec_1"}], "next_cursor": "second"}),
+        ),
         _ => Reply::problem(404, "not_found", "nope"),
     });
     let sb = Sandbox::new("dataset-drilldown");
@@ -3738,6 +3749,23 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let r = run(sb.grad(url), &["datasets", "records", "empty", "--table"]);
     expect(&r, 0);
     assert!(r.stdout.contains("No records in this version."));
+
+    // An older server ignores `id`: the lookup falls back to scanning its pages.
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_2", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["record"], record);
+    let request = srv.last("GET", "/v1/datasets/legacy/records").unwrap();
+    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("version=3"));
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_9", "--json"],
+    );
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "record_not_found");
 }
 
 #[test]

@@ -287,6 +287,7 @@ export class S3ObjectStore implements ObjectStore {
         sha256: response.ChecksumSHA256
           ? base64ToHex(response.ChecksumSHA256)
           : null,
+        etag: response.ETag ?? null,
       };
     } catch (error) {
       if (isNotFound(error)) return null;

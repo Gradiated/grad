@@ -1283,11 +1283,21 @@ describe("sources", () => {
     t.clock.advanceSeconds(599);
     expect(await other.claim({ kinds: ["import"] })).toBeNull();
     t.clock.advanceSeconds(2);
-    const late = await other.claim({ kinds: ["import"] });
-    expect(late?.import?.source).toMatchObject({
+    const handedBack = await other.claim({ kinds: ["import"] });
+    expect(handedBack?.import?.source).toMatchObject({
       dataset_version: 0,
       watermark: SYNC_STATS.checkpoint,
     });
+    // Handed back 10 minutes after it was queued: it waits for the fold again.
+    await other.complete(handedBack!, {
+      status: "abandoned",
+      reason: "worker_error",
+    });
+    t.clock.advanceSeconds(599);
+    expect(await other.claim({ kinds: ["import"] })).toBeNull();
+    t.clock.advanceSeconds(2);
+    const late = await other.claim({ kinds: ["import"] });
+    expect(late?.id).toBe(handedBack?.id);
     const closed = await other.complete(late!, {
       status: "completed",
       import_summary: { dataset_version: 0, sync: SYNC_STATS },

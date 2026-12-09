@@ -68,6 +68,7 @@ import {
   jobBlobKey,
   stagingKey,
   type UploadService,
+  type VerifiedUpload,
 } from "./uploads.js";
 import { metricKind, metrics } from "../telemetry/metrics.js";
 
@@ -92,6 +93,10 @@ const publicSource = (
   source: Record<string, unknown>,
 ): Record<string, unknown> => {
   const { integration_id: _id, ...rest } = source;
+  if (isSyncPayload(rest) && rest.manifest?.verified) {
+    const { verified: _verified, ...manifest } = rest.manifest;
+    return { ...rest, manifest };
+  }
 
   return rest;
 };
@@ -131,7 +136,8 @@ export interface SyncPayload {
   from?: string;
   to?: string;
   replay?: boolean;
-  manifest?: SourceManifest;
+  /** `verified`: what a claim hashed (sha256 checked), by upload id. */
+  manifest?: SourceManifest & { verified?: Record<string, VerifiedUpload> };
   /** Started by the schedule: its version may wait for version_interval. */
   scheduled?: boolean;
 }

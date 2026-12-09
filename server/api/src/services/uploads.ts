@@ -47,6 +47,13 @@ interface VerifiedBlob {
   key: string;
   sha256: string;
   sizeBytes: number;
+  etag: string | null;
+}
+
+/** An upload verified before: unchanged while its size and ETag match a HEAD. */
+export interface VerifiedUpload {
+  size_bytes: number;
+  etag: string;
 }
 
 export interface UploadService {
@@ -66,6 +73,7 @@ export interface UploadService {
   commit(
     uploadId: string,
     keyFor: (sha256: string) => string,
+    verified?: VerifiedUpload,
   ): Promise<VerifiedBlob>;
   /** Presigned GET URL (for workers). */
   downloadUrl(key: string, expiresInSeconds?: number): Promise<string>;
@@ -118,7 +126,7 @@ export const createUploadService = (deps: AppDependencies): UploadService => {
       };
     },
 
-    commit: async (uploadId, keyFor) => {
+    commit: async (uploadId, keyFor, verified) => {
       if (!SHA256_RE.test(uploadId)) {
         throw invalid(
           "unknown_upload",
@@ -129,9 +137,17 @@ export const createUploadService = (deps: AppDependencies): UploadService => {
       const head = await storage.head(key);
       if (!head) throw uploadIncomplete(uploadId);
       // The store verified the signed checksum on PUT and HEAD reports it
-      // back; a backend that keeps no checksum gets the bytes hashed here.
+      // back; a backend that keeps no checksum gets the bytes hashed here,
+      // once: an object verified before is unchanged while its ETag is.
+      const unchanged =
+        verified !== undefined &&
+        head.etag === verified.etag &&
+        head.sizeBytes === verified.size_bytes;
       const sha =
-        head.sha256 ?? (await sha256OfStream(await storage.getStream(key)));
+        head.sha256 ??
+        (unchanged
+          ? uploadId
+          : await sha256OfStream(await storage.getStream(key)));
       if (sha !== uploadId) {
         throw invalid(
           "upload_integrity_error",
@@ -139,7 +155,12 @@ export const createUploadService = (deps: AppDependencies): UploadService => {
         );
       }
 
-      return { key, sha256: uploadId, sizeBytes: head.sizeBytes };
+      return {
+        key,
+        sha256: uploadId,
+        sizeBytes: head.sizeBytes,
+        etag: head.etag,
+      };
     },
 
     downloadUrl: async (key, expiresInSeconds = DOWNLOAD_URL_TTL_SECONDS) =>

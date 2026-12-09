@@ -546,7 +546,7 @@ class MergeSyncTests(unittest.TestCase):
         later = NOW + timedelta(minutes=1)
         feedback = Provider(scores=[{**score("h", 0.9, edited=5), "timestamp": iso(NOW + timedelta(seconds=10))}], filters=filters)
         capped = dataset.sync(self.path, feedback, now=later, max_records=0, reconciliation_seconds=0)
-        assert (capped.capped_rows, capped.fetched_traces, capped.has_more) == (1, 0, False)
+        assert (capped.capped_rows, capped.fetched_traces, capped.has_more) == (1, 0, True)
         assert "forward_batch" not in dataset.checkpoint
         ident = Provider().record_id("h", project="production")
         assert not passes_score_filter(record_to_row(dataset.records[ident], 0))
