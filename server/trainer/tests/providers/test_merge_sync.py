@@ -85,8 +85,8 @@ class Dataset:
             end = at + self.replay_page_size
             return {"records": snapshot[at:end], "cursor": str(end) if end < len(snapshot) else None}
         results = [self.records[rid] for rid in ids if rid in self.records]
-        if metadata_only:
-            results = [{k: v for k, v in record.items() if k != "raw"} for record in results]
+        if metadata_only:  # as the API's probe: id, kind (as the score_update flag) and metadata
+            results = [{"id": record["id"], "metadata": record.get("metadata") or {}} for record in results]
         return {"records": results, "cursor": None}
 
     def sync(self, path: Path, provider: Provider, *, now=NOW, max_pages=32, publish=True, **options):
@@ -506,3 +506,35 @@ class MergeSyncTests(unittest.TestCase):
         assert merged.payload["model"] == "model" and merged.omissions == api.omissions
         (replaced,) = merge_objects([api], [export])
         assert replaced == export
+
+    def test_a_legacy_score_update_stored_before_its_trace_keeps_its_id(self) -> None:
+        dataset = Dataset()
+        dataset.records["a"] = {"id": "a", "source": "langfuse", "metadata": {"score_update": True}, "scores": {"review": 0.7}}
+        dataset.version = 1
+        dataset.checkpoint = {"traces": iso(NOW), "scores": iso(NOW)}
+        result = dataset.sync(self.path, Provider([trace("a")]), **{"from": STARTED, "to": iso(NOW)})
+        assert result.new_rows == 1 and list(dataset.records) == ["a"]
+        record = dataset.records["a"]
+        assert record["scores"] == {"review": 0.7} and record["messages"][0]["content"] == "Question"
+
+    def test_a_sustained_cap_still_advances_feedback_and_keeps_capped_feedback(self) -> None:
+        dataset = Dataset()
+        assert dataset.sync(self.path, Provider([trace("v")])).new_rows == 1
+        fresh = iso(NOW + timedelta(seconds=10))
+        scores = [{**score("v", 0.5), "timestamp": fresh}, {**score("n", 0.9), "timestamp": fresh}]
+        provider = Provider([trace("n", time=fresh)], scores)
+        later = NOW + timedelta(minutes=1)
+        capped = dataset.sync(self.path, provider, now=later, max_records=0, reconciliation_seconds=0)
+        assert (capped.capped_rows, capped.updated_rows, capped.new_rows) == (1, 1, 0)
+        batch = dataset.checkpoint["forward_batch"]
+        assert batch["score_done"] and "trace_done" not in batch
+        ident = Provider().record_id
+        assert dataset.records[ident("v", project="production")]["scores"] == {"review": 0.5}
+        assert not passes_score_filter(record_to_row(dataset.records[ident("n", project="production")], 0))
+        assert dataset.sync(self.path, provider, now=later, max_records=0, reconciliation_seconds=0).records == 0
+        provider.calls.clear()
+        retry = dataset.sync(self.path, provider, now=later, max_records=1, reconciliation_seconds=0)
+        assert (retry.new_rows, retry.capped_rows, retry.has_more) == (1, 0, False)
+        assert [call[0] for call in provider.calls] == ["traces"]
+        admitted = dataset.records[ident("n", project="production")]
+        assert passes_score_filter(record_to_row(admitted, 0)) and admitted["scores"] == {"review": 0.9}

@@ -104,19 +104,19 @@ class LangfuseManifestProvider(LangfuseProvider):
 
     def _rows(self, table: str, start: tuple[int, int]) -> Iterator[tuple[tuple[int, int], Raw]]:
         """The table's rows from ``start`` (file index, rows read in it), each with the
-        position after it. Files before ``start`` are not opened."""
+        position after it. A file's last row points past the file only once its end was
+        read, so files before ``start`` are complete and not opened again."""
         first, skip = start
         for index, entry in enumerate(self.files):
             if entry.table != table or index < first:
                 continue
             if entry.size == 0 and entry.row_count == 0 and entry.format == "jsonl":
                 continue
-            if index == first and entry.row_count is not None and skip >= entry.row_count:
-                continue
             path = self.open_file(entry.key)
             if path.stat().st_size != entry.size:
                 raise SourceAPIChangedError(f"Langfuse {table} export size differs from the completed manifest")
             count = 0
+            held: Raw | None = None
             for at, row, error in file_rows(path, entry.format):
                 if error or not isinstance(row, dict):
                     raise SourceAPIChangedError(f"Invalid Langfuse {table} export object at {at}")
@@ -125,10 +125,14 @@ class LangfuseManifestProvider(LangfuseProvider):
                 count += 1
                 if index == first and count <= skip:
                     continue
+                if held is not None:
+                    yield (index, count - 1), held
                 # Arrow exports can contain timestamps and fixed-precision decimals.
-                yield (index, count), json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
+                held = json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
             if entry.row_count is not None and count != entry.row_count:
                 raise SourceAPIChangedError(f"Langfuse {table} export row count differs from the completed manifest")
+            if held is not None:
+                yield (index + 1, 0), held
 
     def _encode(self, position: tuple[int, int]) -> str:
         file, row = position

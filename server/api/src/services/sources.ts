@@ -263,12 +263,26 @@ export interface SourceService {
 export type SyncFailure =
   | "integration_deleted"
   | "integrations_unavailable"
-  | "source_provider_removed";
+  | "source_provider_removed"
+  | ManifestFailure;
 
-const SYNC_FAILURES: ReadonlySet<string> = new Set<SyncFailure>([
+/** A staged manifest that can't be read: the request's fault, not the source's. */
+type ManifestFailure =
+  | "invalid_source_manifest"
+  | "upload_incomplete"
+  | "upload_integrity_error";
+
+const MANIFEST_FAILURES: ReadonlySet<string> = new Set<ManifestFailure>([
+  "invalid_source_manifest",
+  "upload_incomplete",
+  "upload_integrity_error",
+]);
+
+const SYNC_FAILURES: ReadonlySet<string> = new Set<string>([
   "integration_deleted",
   "integrations_unavailable",
   "source_provider_removed",
+  ...MANIFEST_FAILURES,
 ]);
 
 /** The sync's failure reason from its claim error, if it is one of those. */
@@ -324,6 +338,43 @@ export const createSourceService = (
     usesChangeCursor(source.provider)
       ? 0
       : settings.sourceReconciliationSeconds;
+
+  /** The source's integration by id (its host keys every record): null without one. */
+  const resolveIntegration = async (source: SourceRecord) => {
+    if (source.integration_id === null) return null;
+    const resolved = await integrations
+      .credentials(source.workspace_id, source.integration_id, {
+        use: `${source.provider} source`,
+      })
+      .catch((error: unknown) => {
+        if (isTransient(error)) throw error;
+        throw conflict(
+          "integration_unreadable",
+          `The source's integration '${source.integration_name ?? source.integration_id}' can't be read: ${errorMessage(error)}`,
+        );
+      });
+    if (!resolved) throw integrationDeleted(source);
+
+    return resolved;
+  };
+
+  /** A staged manifest's upload, received and intact (the manifest itself at most 64 KiB). */
+  const stagedUpload = async (
+    workspaceId: string,
+    uploadId: string,
+    limit?: number,
+  ) => {
+    const blob = await uploads.commit(uploadId, (sha) =>
+      stagingKey(workspaceId, sha),
+    );
+    if (limit !== undefined && blob.sizeBytes > limit) {
+      throw invalid(
+        "invalid_source_manifest",
+        "The staged Langfuse manifest exceeds 64 KiB.",
+      );
+    }
+    return blob;
+  };
 
   /** The ids a stored Parquet part writes (records and score updates). */
   async function* partIds(part: DatasetPart): AsyncGenerator<string> {
@@ -861,6 +912,18 @@ export const createSourceService = (
       }
       if (source.provider === "gradiated" && !deps.traces)
         throw sourceUnavailable();
+      if (manifest) {
+        // Refused now rather than queued to fail as the source's own failure:
+        // its integration (by id, whose host keys the records) and every
+        // staged file must be there.
+        if (!(await resolveIntegration(source))) {
+          throw integrationDeleted(source);
+        }
+        await stagedUpload(workspaceId, manifest.upload_id, 64 * 1024);
+        for (const file of manifest.files) {
+          await stagedUpload(workspaceId, file.upload_id);
+        }
+      }
       const removed = removedReason(source);
       if (removed) {
         await store.transaction(async () => {
@@ -923,35 +986,16 @@ export const createSourceService = (
       // A manifest's records are keyed by the integration's host like an API
       // sync's, so it resolves the integration the same way (by id); it reads
       // staged files, never the provider, so it gets no key.
-      if (source.integration_id !== null && !payload.replay) {
-        const resolved = await integrations
-          .credentials(source.workspace_id, source.integration_id, {
-            use: `${source.provider} source`,
-          })
-          .catch((error: unknown) => {
-            if (isTransient(error)) throw error;
-            throw conflict(
-              "integration_unreadable",
-              `The source's integration '${source.integration_name ?? source.integration_id}' can't be read: ${errorMessage(error)}`,
-            );
-          });
-        if (!resolved) throw integrationDeleted(source);
-        host = resolved.record.host;
-        secret = payload.manifest ? null : resolved.value;
+      if (!payload.replay) {
+        const resolved = await resolveIntegration(source);
+        host = resolved?.record.host ?? null;
+        secret = payload.manifest ? null : (resolved?.value ?? null);
       }
       if (payload.manifest && host === null) throw integrationDeleted(source);
 
       const manifest = payload.manifest;
       const staged = async (uploadId: string, limit?: number) => {
-        const blob = await uploads.commit(uploadId, (sha) =>
-          stagingKey(job.workspace_id, sha),
-        );
-        if (limit !== undefined && blob.sizeBytes > limit) {
-          throw invalid(
-            "invalid_source_manifest",
-            "The staged Langfuse manifest exceeds 64 KiB.",
-          );
-        }
+        const blob = await stagedUpload(job.workspace_id, uploadId, limit);
         return {
           download_url: await uploads.downloadUrl(blob.key),
           size_bytes: blob.sizeBytes,
@@ -989,7 +1033,10 @@ export const createSourceService = (
         to: payload.to ?? null,
         replay: payload.replay ?? false,
         ...(manifestClaim ? { manifest: manifestClaim } : {}),
-        dataset_version: dataset.version,
+        // The latest readable version: a write committed since the claim
+        // query leased this job (or any unfolded one) is after the pin, which
+        // the commit rebases over, so the worker never waits on a fold.
+        dataset_version: dataset.ready_version,
         reconciliation_seconds: reconciliationSeconds(source),
       };
     },
@@ -1099,8 +1146,12 @@ export const createSourceService = (
         );
         if (!source || source.sync_job_id !== job.id) return;
         const now = clock.now();
-        if (reason === "integrations_unavailable") {
-          // The main API was down: not the source's fault, not counted.
+        if (
+          reason === "integrations_unavailable" ||
+          (reason !== undefined && MANIFEST_FAILURES.has(reason))
+        ) {
+          // The main API was down, or a staged manifest can't be read: not
+          // the source's fault, not counted (no back-off, no pause).
           await store.sources.update(source.id, {
             last_error: (job.error ?? "Integrations were unavailable.").slice(
               0,
@@ -1196,8 +1247,10 @@ export const createSourceService = (
       }
       // Records a legacy scheduled sync left waiting (version_interval) are
       // published now, after this sync pinned its version: it repins, or it
-      // couldn't see their ids and would stage the same traces again.
-      if (current.pending_records > 0) {
+      // couldn't see their ids and would stage the same traces again (or its
+      // snapshot would land before an older score part that undoes it). The
+      // parts themselves decide: score-only ones add no pending_records.
+      if (await store.datasets.hasSettled(current.id)) {
         const published = await store.transaction(async () => {
           const locked = await store.sources.lock(
             job.workspace_id,

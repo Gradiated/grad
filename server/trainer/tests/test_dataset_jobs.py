@@ -185,6 +185,28 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(merged["scores"], {"new": 0.6, "manual": 1.0})
         self.assertNotIn("expected_output", merged)
 
+    def test_a_push_after_a_provider_snapshot_keeps_dropped_scores_dropped(self) -> None:
+        old = {"id": "p", "prompt": "question", "expected_output": "old correction", "scores": {"old": 0.9}}
+        self._fold([self._part([old])], "major", 0)
+        snapshot = {"id": "p", "prompt": "question", "scores": {"new": 0.6},
+                    "metadata": {"score_filter": {"provider_snapshot": True}}}
+        self._fold([self._part([snapshot])], "minor", 0)
+        pushed = {"id": "p", "prompt": "edited"}  # no score filter
+        self._fold([self._part([pushed])], "minor", 0)
+        # API readers overlay this delta row on the base: it must still mark the snapshot.
+        (row,) = [r for f in self.delta for r in segments.read_records(f["url"]) if r["id"] == "p"]
+        self.assertEqual(row["metadata"]["score_filter"], {"provider_snapshot": True})
+        rows = [segments.record_to_row(r, i) for i, r in enumerate([old, snapshot, pushed])]
+        exact = _as_records(segments.merge_rows(rows))["p"]
+        self.assertEqual((exact["scores"], exact["prompt"]), ({"new": 0.6}, "edited"))
+        self.assertNotIn("expected_output", exact)
+        for fold in ("minor", "major"):
+            if fold == "major":
+                self._fold([], "major", 0)
+            merged = self._read()["p"]
+            self.assertEqual((merged["scores"], merged["prompt"]), ({"new": 0.6}, "edited"), fold)
+            self.assertNotIn("expected_output", merged, fold)
+
     def test_a_minor_fold_counts_base_records_a_late_score_admits(self) -> None:
         # 100 traces shown only once they have feedback: none visible in the base.
         traces = [{"id": f"t{i}", "prompt": "p", "metadata": {"score_filter": {"has_feedback": True}}} for i in range(100)]

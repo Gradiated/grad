@@ -834,12 +834,15 @@ type DatasetVersionSummary struct {
 	CreatedAt string                     `json:"created_at"`
 	ReadyAt   *string                    `json:"ready_at"`
 	// RecordCount Total after folding, or null when the version never folded.
-	RecordCount      *int                         `json:"record_count"`
-	RecordCountExact bool                         `json:"record_count_exact"`
-	Kind             DatasetVersionSummaryKind    `json:"kind"`
-	JobID            *string                      `json:"job_id"`
-	Provider         *string                      `json:"provider"`
-	Counts           *DatasetVersionSummaryCounts `json:"counts"`
+	RecordCount      *int                      `json:"record_count"`
+	RecordCountExact bool                      `json:"record_count_exact"`
+	Kind             DatasetVersionSummaryKind `json:"kind"`
+	// JobID The import, sync or filter job that wrote the version, or null.
+	JobID *string `json:"job_id"`
+	// EvalID The eval whose scores wrote the version, or null.
+	EvalID   *string                      `json:"eval_id"`
+	Provider *string                      `json:"provider"`
+	Counts   *DatasetVersionSummaryCounts `json:"counts"`
 }
 
 // DatasetVersionSummaryCounts is generated from the OpenAPI schema.

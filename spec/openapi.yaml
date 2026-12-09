@@ -794,6 +794,12 @@ components:
           anyOf:
             - type: string
             - type: "null"
+          description: The import, sync or filter job that wrote the version, or null.
+        eval_id:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: The eval whose scores wrote the version, or null.
         provider:
           anyOf:
             - type: string
@@ -821,6 +827,7 @@ components:
         - record_count_exact
         - kind
         - job_id
+        - eval_id
         - provider
         - counts
     EvalRun:

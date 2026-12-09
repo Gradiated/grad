@@ -303,3 +303,22 @@ class ManifestTests(unittest.TestCase):
             self.assertIsNone(provider().fetch_traces(None, cursor).cursor)
             legacy = json.dumps({**json.loads(cursor), "offset": 2, "file": None})
             self.assertEqual([row["id"] for row in provider().fetch_traces(None, legacy).items], ["a0"])
+
+    def test_a_continuation_reads_a_file_to_its_end_before_passing_it(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "a.jsonl"
+            rows = [{"id": f"a{i}", "trace_id": f"a{i}", "project_id": "project", "start_time": iso(NOW)} for i in range(2)]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            key = "exports/project/observations_v2/a.jsonl"
+            files = [{"key": key, "table": "observations_v2", "format": "jsonl-raw", "rowCount": 1, "sizeBytes": path.stat().st_size}]
+            manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)}, "files": files}
+
+            def provider():
+                p = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, {key: path}.__getitem__)
+                p.page_size = 1
+                return p
+
+            first = provider().fetch_traces(None, None)
+            self.assertEqual([row["id"] for row in first.items], ["a0"])
+            with self.assertRaisesRegex(SourceAPIChangedError, "row count differs"):
+                provider().fetch_traces(None, first.cursor)

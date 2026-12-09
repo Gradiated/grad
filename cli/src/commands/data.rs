@@ -381,7 +381,10 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                             kind,
                             count(v.counts.as_ref().and_then(|c| c.new_rows)),
                             count(v.counts.as_ref().and_then(|c| c.updated_rows)),
-                            v.job_id.clone().unwrap_or_else(|| "-".into()),
+                            v.job_id
+                                .clone()
+                                .or_else(|| v.eval_id.clone())
+                                .unwrap_or_else(|| "-".into()),
                             when(&v.created_at),
                         ]
                     })

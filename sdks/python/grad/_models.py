@@ -315,6 +315,7 @@ class DatasetVersion(APIObject):
     created_at: str
     ready_at: str | None = None
     job_id: str | None = None
+    eval_id: str | None = None
     provider: str | None = None
     record_count: int | None = None
     record_count_exact: bool = False

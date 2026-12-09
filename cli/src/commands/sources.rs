@@ -5,7 +5,7 @@ use grad_sdk::{
     WaitOptions,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::data::print_import;
 use super::{more_hint, on_interrupt, page, Ctx};
@@ -335,57 +335,38 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                     },
                 )
                 .await?;
-            if let Some(request) = &job.sync_request {
-                match request.disposition.as_str() {
-                    "queued" => out.line(format!(
-                        "Queued sync {} for source {} into {}",
-                        job.id, id, job.dataset
+            let request = job.sync_request.clone().unwrap_or_default();
+            // A full sync asked for while another runs is queued to run right after it.
+            let full_after = full && request.disposition.as_str() == "active" && !is_full(&job);
+            match request.disposition.as_str() {
+                "active" if full_after => out.line(format!(
+                    "Source {} already has active sync {}; the full sync is queued to run after it",
+                    id, job.id
+                )),
+                "active" => out.line(format!("Source {} already has active sync {}", id, job.id)),
+                "reused" => match request.retry_after_seconds {
+                    Some(seconds) => out.line(format!(
+                        "Sync cooldown returned existing job {} ({}). Retry in {}s.",
+                        job.id, job.status, seconds
                     )),
-                    "active" => {
-                        out.line(format!("Source {} already has active sync {}", id, job.id))
-                    }
-                    "reused" => match request.retry_after_seconds {
-                        Some(seconds) => out.line(format!(
-                            "Sync cooldown returned existing job {} ({}). Retry in {}s.",
-                            job.id, job.status, seconds
-                        )),
-                        None => out.line(format!(
-                            "Sync cooldown returned existing job {} ({}).",
-                            job.id, job.status
-                        )),
-                    },
-                    _ => {}
-                }
-            } else if !wait {
-                match job.status.as_str() {
-                    "queued" => out.line(format!(
-                        "✓ {} sync {} of source {} into {}",
-                        if full { "Full" } else { "Queued" },
-                        job.id,
-                        id,
-                        job.dataset
+                    None => out.line(format!(
+                        "Sync cooldown returned existing job {} ({}).",
+                        job.id, job.status
                     )),
-                    "running" => out.line(format!(
-                        "✓ Sync {} of source {} is already running{}",
-                        job.id,
-                        id,
-                        if full {
-                            "; the full sync starts when it ends"
-                        } else {
-                            ""
-                        }
-                    )),
-                    other => out.line(format!(
-                        "! Sync {} of source {} started under a minute ago ({}); a source syncs at most once a minute, so try again shortly",
-                        job.id, id, other
-                    )),
-                }
+                },
+                _ => out.line(format!(
+                    "Queued {}sync {} for source {} into {}",
+                    if full { "full " } else { "" },
+                    job.id,
+                    id,
+                    job.dataset
+                )),
             }
             if !wait {
                 out.line(format!("  Check it with: grad imports get {}", job.id));
                 return out.done(&job);
             }
-            wait_sync(ctx, &c, job, timeout).await
+            wait_sync(ctx, &c, &id, job, full_after, timeout).await
         }
         SourcesCmd::Delete { id } => {
             let c = ctx.client().await?;
@@ -396,24 +377,84 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
     }
 }
 
-async fn wait_sync(ctx: &Ctx, c: &Client, job: ImportJob, timeout: u64) -> CliResult {
-    let job_id = &job.id;
-    on_interrupt(format!(
-        "stopped waiting; sync {} keeps running (check it with `grad imports get {}`)",
-        job_id, job_id
-    ));
-    let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));
-    let mut done = match c.imports().wait(job_id, &opts).await {
-        Ok(done) => done,
-        Err(grad_sdk::Error::ImportFailed(mut failed)) => {
-            failed.sync_request = job.sync_request;
-            return Err(grad_sdk::Error::ImportFailed(failed).into());
+/// Waits for the sync and the continuations the server queues while its bounded batches stop
+/// early (`has_more`), all within `timeout`; with `full_after`, then for the full sync queued
+/// after it. A batch stopped at a record cap, or work left with no successor queued, is
+/// reported as incomplete (exit 0).
+async fn wait_sync(
+    ctx: &Ctx,
+    c: &Client,
+    source: &str,
+    job: ImportJob,
+    full_after: bool,
+    timeout: u64,
+) -> CliResult {
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let request = job.sync_request;
+    let mut job_id = job.id;
+    loop {
+        on_interrupt(format!(
+            "stopped waiting; sync {} keeps running (check it with `grad imports get {}`)",
+            job_id, job_id
+        ));
+        let left = deadline.saturating_duration_since(Instant::now());
+        let opts = WaitOptions::default().timeout(left);
+        let mut done = match c.imports().wait(&job_id, &opts).await {
+            Ok(done) => done,
+            Err(grad_sdk::Error::ImportFailed(mut failed)) => {
+                failed.sync_request = request;
+                return Err(grad_sdk::Error::ImportFailed(failed).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        done.sync_request = request.clone();
+        print_import(&ctx.out, &done);
+        let more = done.sync.as_ref().is_some_and(|s| s.has_more);
+        let capped = done.sync.as_ref().is_some_and(|s| s.capped_rows > 0);
+        let (next, missing) = if more && capped {
+            ctx.out.warn(format!(
+                "sync incomplete: it stopped at the source's record cap; the rest syncs after the cap is raised or on the next UTC day (`grad sources get {}`)",
+                source
+            ));
+            return ctx.out.done(&done);
+        } else if more {
+            (
+                continuation(c, source, &done.id).await?,
+                format!("sync incomplete: it has more to fetch but no continuation was queued; run `grad sources sync {}` again", source),
+            )
+        } else if full_after && !is_full(&done) {
+            (
+                continuation(c, source, &done.id).await?,
+                format!("the full sync was not queued (is the source paused?); run `grad sources sync {} --full` again", source),
+            )
+        } else {
+            return ctx.out.done(&done);
+        };
+        match next {
+            Some(id) => {
+                ctx.out.note(format!("  Following sync {}", id));
+                job_id = id;
+            }
+            None => {
+                ctx.out.warn(missing);
+                return ctx.out.done(&done);
+            }
         }
-        Err(error) => return Err(error.into()),
-    };
-    done.sync_request = job.sync_request;
-    print_import(&ctx.out, &done);
-    ctx.out.done(&done)
+    }
+}
+
+/// Whether the import is a full source sync.
+fn is_full(job: &ImportJob) -> bool {
+    job.source.get("full").and_then(Value::as_bool) == Some(true)
+}
+
+/// The sync the server queued to continue `finished`: the source's current one, if newer.
+async fn continuation(c: &Client, source: &str, finished: &str) -> CliResult<Option<String>> {
+    let source = c.sources().get(source).await?;
+    Ok(source
+        .last_sync
+        .map(|last| last.import_id)
+        .filter(|id| id != finished))
 }
 
 #[cfg(test)]

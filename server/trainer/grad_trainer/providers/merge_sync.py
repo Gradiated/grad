@@ -261,10 +261,12 @@ class MergeSync:
         finally:
             spool.close()
 
-        # When capped, repeat just this bounded page group. Already-published identities
-        # are free on retry, so raising the cap or a new UTC day drains the backlog.
+        # When capped, reread just this bounded trace page group; a capped trace is stored
+        # hidden with its feedback, so the score stream moves on. Already-published
+        # identities are free on retry, so raising the cap or a new UTC day drains the backlog.
         if self.result.capped_rows:
-            progressed = batch
+            progressed = {k: v for k, v in progressed.items() if not k.startswith("trace_")}
+            progressed.update({k: v for k, v in batch.items() if k.startswith("trace_")})
         done = bool(progressed.get("trace_done") and progressed.get("score_done"))
         self.result.has_more = not done and not self.stalled
         checkpoint = self.result.checkpoint
@@ -460,7 +462,11 @@ class MergeSync:
         if is_visible and not was_visible:
             if self.cap is not None and self.result.new_rows >= self.cap:
                 self.result.capped_rows += 1
-                return None
+                # Hidden with no policy: the retry rereads it and admits it under the cap.
+                metadata = record["metadata"]
+                metadata[SCORE_FILTER] = {"provider_pending": True, "provider_excluded": "cap", "provider_snapshot": True}
+                metadata[POLICY] = None
+                return record if record != old else None
             self.result.new_rows += 1
         elif is_visible:
             self.result.updated_rows += 1
@@ -484,15 +490,25 @@ class MergeSync:
         probe = (
             {r["id"]: r for r in self.lookup(ids, True, None)["records"]} if self.source.get("dataset_version") else {}
         )
+        if self.legacy:
+            # A legacy score update stored before its trace names its provider only in the
+            # top-level source, which the metadata probe doesn't return.
+            unknown = sorted(
+                {objects[0].trace_id for _, objects in groups}
+                & {rid for rid, r in probe.items() if "source" not in r and "source" not in r.get("metadata", {})}
+            )
+            for record in self.lookup(unknown, False, None)["records"] if unknown else ():
+                probe[record["id"]] = {**probe[record["id"]], "source": record.get("source")}
         changed: list[tuple[str, list[ProviderObject]]] = []
         for rid, objects in groups:
             # Keep preexisting IDs when importing the old single-provider trace format.
             original = objects[0].trace_id
-            legacy = probe.get(original, {}).get("metadata", {})
+            stored = probe.get(original, {})
+            legacy = stored.get("metadata", {})
             if (
                 rid not in probe
                 and self.legacy
-                and legacy.get("source") == self.provider.name
+                and (legacy.get("source") or stored.get("source")) == self.provider.name
                 and legacy.get(PROJECT, objects[0].project) == objects[0].project
             ):
                 rid = original

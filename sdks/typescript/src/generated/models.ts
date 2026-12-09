@@ -508,7 +508,10 @@ export interface DatasetVersionSummary {
   recordCount: number | null;
   recordCountExact: boolean;
   kind: "created" | "push" | "import" | "sync" | "score" | "filter" | "unknown";
+  /** The import, sync or filter job that wrote the version, or null. */
   jobId: string | null;
+  /** The eval whose scores wrote the version, or null. */
+  evalId: string | null;
   provider: string | null;
   counts: {
     newRows?: number | undefined;

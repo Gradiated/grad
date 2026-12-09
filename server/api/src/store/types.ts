@@ -371,6 +371,8 @@ export interface DatasetRepository {
     attempt: number;
     sourceId: string;
   }): Promise<{ orphanKeys: string[] }>;
+  /** Whether the source has settled parts waiting for a version (score-only ones too). */
+  hasSettled(sourceId: string): Promise<boolean>;
   /** The source's settled parts as a new version, if it has any (the source is going away). */
   commitSettled(input: {
     datasetId: string;

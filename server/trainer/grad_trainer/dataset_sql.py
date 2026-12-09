@@ -439,8 +439,9 @@ def _merged_scores(earlier: str, later: str) -> str:
 
 def _carried_score_filter() -> str:
     rule = "struct_extract(d.c, 'score_filter')"
+    # A later content row without a rule (a push) still carries the snapshot marker.
     return f"""CASE WHEN d.snapshot THEN
-      json_merge_patch({rule}, '{{"provider_snapshot":true}}'::JSON)::VARCHAR
+      json_merge_patch(coalesce({rule}, '{{}}'), '{{"provider_snapshot":true}}'::JSON)::VARCHAR
       ELSE {rule} END"""
 
 

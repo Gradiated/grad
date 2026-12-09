@@ -597,7 +597,8 @@ export const createDatasetRepository = (
            ORDER BY version DESC LIMIT $3
          )
          SELECT v.*, p.written_rows, j.payload->'sync' AS sync_counts,
-                COALESCE(j.id, e.id, f.id) AS job_id, j.payload->'source'->>'provider' AS provider,
+                COALESCE(j.id, f.id) AS job_id, e.id AS eval_id,
+                j.payload->'source'->>'provider' AS provider,
                 CASE WHEN v.version = 0 THEN 'created'
                      WHEN f.id IS NOT NULL THEN 'filter'
                      WHEN p.is_sync THEN 'sync'
@@ -655,6 +656,7 @@ export const createDatasetRepository = (
             row.record_count !== null && row.count_exact === true,
           kind: row.kind,
           job_id: row.job_id,
+          eval_id: row.eval_id,
           provider: row.provider,
           counts,
         });
@@ -1017,6 +1019,14 @@ export const createDatasetRepository = (
           orphanKeys: orphans.flatMap((r) => (r.key ? [r.key] : [])),
         };
       }),
+    hasSettled: async (sourceId) =>
+      (
+        await db.query(
+          `SELECT 1 FROM grad_dataset_parts
+           WHERE source_id = $1 AND settled_at IS NOT NULL AND version IS NULL LIMIT 1`,
+          [sourceId],
+        )
+      ).length > 0,
     commitSettled: ({ datasetId, sourceId }) =>
       db.atomic(async () => {
         const settled = await db.query(

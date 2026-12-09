@@ -317,14 +317,18 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  * (`caps`, text[]): provider syncs and dataset jobs only on workers that
  * declare them (an older worker's fold would ignore a provider sync's
  * snapshot and pending rows). A provider sync also waits in the queue, not on a lease, while its
- * dataset has a committed version still to fold: it pins that version, and on
- * a single worker it would otherwise hold the slot the fold needs.
+ * dataset has a committed version still to fold, so it commits over its
+ * predecessor's version rather than rebasing past it. Only for
+ * SYNC_FOLD_WAIT_SECONDS from its creation: a fold that keeps failing must
+ * not hold the sync forever (it then runs, and fails visibly if it must).
  */
-const capableOf = (j: string, caps: string): string =>
+const SYNC_FOLD_WAIT_SECONDS = 600;
+const capableOf = (j: string, caps: string, now: string): string =>
   `(${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
-         AND NOT EXISTS (SELECT 1 FROM grad_datasets d
-           WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version)))
+         AND (${j}.created_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
+           OR NOT EXISTS (SELECT 1 FROM grad_datasets d
+             WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version))))
    AND (${j}.kind <> 'dataset'
      OR ('${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[])
          AND (${j}.payload->>'op' IS DISTINCT FROM 'export'
@@ -334,7 +338,7 @@ const capableOf = (j: string, caps: string): string =>
  * The job a claim takes (CTE chain ending in `pick`; $1 kinds, $2 recipes,
  * $3 the worker's GPU memory, $4 running caps per kind, $5 smallest online
  * train worker GPU memory in GB from `WorkerPresence` or null, $6 the
- * worker's capabilities). Fair share:
+ * worker's capabilities, $7 now). Fair share:
  * among workspaces below their running cap for the kind, the one with the
  * fewest running jobs (ties: its oldest job this worker can run), then that
  * job. A GPU worker first takes runs no smaller online GPU fits (fair share
@@ -366,7 +370,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
-         AND ${capableOf("j", "$6")}
+         AND ${capableOf("j", "$6", "$7")}
          AND $3::float8 > $5::float8
          AND j.min_gpu_memory_gb > $5::float8
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
@@ -375,7 +379,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
-         AND ${capableOf("j", "$6")}
+         AND ${capableOf("j", "$6", "$7")}
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
       LIMIT 1
     ) h
@@ -472,6 +476,7 @@ export const createJobRepository = (
       JSON.stringify(maxRunning ?? UNCAPPED),
       smallestOnlineGpuGb,
       [...(capabilities ?? [])],
+      now.toISOString(),
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -511,7 +516,6 @@ export const createJobRepository = (
              RETURNING *`,
             [
               ...params,
-              now.toISOString(),
               workerId,
               workerKey,
               addSeconds(now, leaseSeconds).toISOString(),

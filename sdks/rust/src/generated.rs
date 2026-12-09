@@ -677,7 +677,10 @@ pub struct DatasetVersionSummary {
     pub record_count: Option<i64>,
     pub record_count_exact: bool,
     pub kind: DatasetVersionSummaryKind,
+    /// The import, sync or filter job that wrote the version, or null.
     pub job_id: Option<String>,
+    /// The eval whose scores wrote the version, or null.
+    pub eval_id: Option<String>,
     pub provider: Option<String>,
     pub counts: Option<DatasetVersionSummaryCounts>,
 }

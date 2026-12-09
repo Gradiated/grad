@@ -157,7 +157,13 @@ export const DatasetVersionSummarySchema = z
       "filter",
       "unknown",
     ]),
-    job_id: nullable(z.string()),
+    job_id: nullable(z.string()).openapi({
+      description:
+        "The import, sync or filter job that wrote the version, or null.",
+    }),
+    eval_id: nullable(z.string()).openapi({
+      description: "The eval whose scores wrote the version, or null.",
+    }),
     provider: nullable(z.string()),
     counts: nullable(
       z.object({

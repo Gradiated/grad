@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { UploadTicket } from "../src/contracts.js";
 import { createSecretsCipher } from "../src/secrets.js";
-import { makeTestApp, type TestApp } from "./fixtures/app.js";
+import { stagingKey } from "../src/services/uploads.js";
+import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { sql } from "./fixtures/postgres.js";
 import { FakeWorker, sha256Hex } from "./fixtures/worker.js";
 
@@ -136,11 +137,27 @@ describe("staged Langfuse source manifests", () => {
     });
     await worker.complete(claim!, { status: "failed", error: "stop" });
 
+    // Gone before the request: refused, never queued.
+    t.clock.advanceSeconds(61);
+    const queuedLater = await queue();
     await sql(
       "DELETE FROM grad_integrations WHERE name = 'langfuse-manifest-fixture'",
     );
-    t.clock.advanceSeconds(61);
-    const id = await queue();
+    const refused = await t.json(`/v1/sources/${sourceId}/sync`, {
+      body: {
+        manifest: {
+          key: manifestKey,
+          upload_id: await stage(t, '{"version":2}'),
+          files: [],
+        },
+      },
+    });
+    expect([refused.status, refused.body.code]).toEqual([
+      409,
+      "integration_deleted",
+    ]);
+    // Gone after it was queued: the sync fails at claim.
+    const id = queuedLater;
     expect(await worker.claim({ kinds: ["import"] })).toBeNull();
     const job = await t.json<{ status: string; error: string }>(
       `/v1/imports/${id}`,
@@ -161,13 +178,58 @@ describe("staged Langfuse source manifests", () => {
         },
       ],
     };
-    const queued = await t.json(`/v1/sources/${sourceId}/sync`, {
+    const refused = await t.json(`/v1/sources/${sourceId}/sync`, {
       body: { manifest },
     });
-    expect(queued.status).toBe(202);
+    // Refused before it is queued, so it never counts against the source.
+    expect([refused.status, refused.body.code]).toEqual([
+      409,
+      "upload_incomplete",
+    ]);
+    const oversized = await t.json(`/v1/sources/${sourceId}/sync`, {
+      body: {
+        manifest: {
+          ...manifest,
+          upload_id: await stage(
+            t,
+            JSON.stringify({ pad: "x".repeat(70_000) }),
+          ),
+          files: [],
+        },
+      },
+    });
+    expect([oversized.status, oversized.body.code]).toEqual([
+      422,
+      "invalid_source_manifest",
+    ]);
     expect(await new FakeWorker(t).claim({ kinds: ["import"] })).toBeNull();
-    const job = await t.json(`/v1/imports/${String(queued.body.id)}`);
+  });
+
+  it("fails a sync whose staged file vanished before its claim without counting it against the source", async () => {
+    const body = '{"trace_id":"trace-1"}\n';
+    const manifest = {
+      key: manifestKey,
+      upload_id: await stage(t, '{"version":1}'),
+      files: [{ key: observationsKey, upload_id: await stage(t, body) }],
+    };
+    const queued = await t.json<{ id: string }>(
+      `/v1/sources/${sourceId}/sync`,
+      { body: { manifest } },
+    );
+    expect(queued.status).toBe(202);
+    await t.deps.storage.delete(stagingKey(WORKSPACE_A, sha256Hex(body)));
+
+    expect(await new FakeWorker(t).claim({ kinds: ["import"] })).toBeNull();
+    const job = await t.json<{ status: string; error: string }>(
+      `/v1/imports/${queued.body.id}`,
+    );
     expect(job.body.status).toBe("failed");
     expect(job.body.error).toContain("has not been received");
+    const source = await t.json(`/v1/sources/${sourceId}`);
+    expect(source.body).toMatchObject({
+      status: "active",
+      consecutive_failures: 0,
+    });
+    expect(source.body.last_error).toContain("has not been received");
   });
 });
