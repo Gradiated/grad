@@ -416,6 +416,11 @@ async fn wait_sync(
     done.sync_request = job.sync_request;
     print_import(&ctx.out, &done);
     match done.sync.as_ref().map(|s| (s.has_more, s.capped_rows > 0)) {
+        // The schedule resumes only incremental syncs: a full rescan, repair or replay is
+        // repeated by hand, and resumes from its saved cursor.
+        Some((true, true)) if is_full(&done) || is_explicit(&done) => ctx.out.warn(
+            "sync incomplete: it stopped at the source's record cap with pages left; repeat the same command when capacity is available, and it resumes from the saved cursor",
+        ),
         Some((true, true)) => ctx.out.warn(format!(
             "sync incomplete: it stopped at the source's record cap; the rest syncs after the cap is raised or on the next UTC day (`grad sources get {}`)",
             source
@@ -438,6 +443,12 @@ async fn wait_sync(
 /// Whether the import is a full source sync.
 fn is_full(job: &ImportJob) -> bool {
     job.source.get("full").and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether the import is a repair (`--from`/`--to`) or a replay.
+fn is_explicit(job: &ImportJob) -> bool {
+    job.source.get("from").is_some_and(|from| !from.is_null())
+        || job.source.get("replay").and_then(Value::as_bool) == Some(true)
 }
 
 #[cfg(test)]

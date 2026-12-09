@@ -3067,6 +3067,16 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
                 Reply::json(202, queued(job("imp_c", true, 4), "queued"))
             }
             ("GET", "/v1/imports/imp_c") => Reply::json(200, job("imp_c", true, 4)),
+            ("POST", "/v1/sources/src_repair/sync") => {
+                let mut repair = queued(job("imp_r", true, 4), "queued");
+                repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
+                Reply::json(202, repair)
+            }
+            ("GET", "/v1/imports/imp_r") => {
+                let mut repair = job("imp_r", true, 4);
+                repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
+                Reply::json(200, repair)
+            }
             ("POST", "/v1/sources/src_busy/sync") => {
                 Reply::json(202, queued(job("imp_a", false, 0), "active"))
             }
@@ -3104,10 +3114,27 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
         &["sources", "sync", "src_capped", "--wait", "--json"],
     );
     expect(&r, 0);
-    assert!(r.json()["warnings"][0]
-        .as_str()
-        .unwrap()
-        .contains("record cap"));
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("next UTC day"), "{warning}");
+    // A repair (or full rescan, or replay) the schedule won't resume: repeat it.
+    let r = run(
+        sb.grad(url),
+        &[
+            "sources",
+            "sync",
+            "src_repair",
+            "--from",
+            "2026-11-25T00:00:00Z",
+            "--to",
+            "2026-11-26T00:00:00Z",
+            "--wait",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("repeat the same command"), "{warning}");
+    assert!(warning.contains("saved cursor"), "{warning}");
 
     // --full while an incremental sync runs: waits for that one, then says the full one follows.
     let r = run(

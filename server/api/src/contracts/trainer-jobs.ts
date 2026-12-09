@@ -699,11 +699,15 @@ export const CompleteJobRequestSchema = z
     tokens_processed: z.number().int().min(0).default(0),
     error: z.string().max(4000).optional(),
     error_code: z
-      .enum(["invalid_artifact", "source_unavailable"])
+      .enum([
+        "invalid_artifact",
+        "source_unavailable",
+        "invalid_source_manifest",
+      ])
       .optional()
       .openapi({
         description:
-          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable.",
+          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable. Failed Langfuse manifest syncs: invalid_source_manifest (the staged manifest or its files can't be read), which isn't counted against the source.",
       }),
     stop_reason: z.enum(["budget", "insufficient_balance"]).optional().openapi({
       description:

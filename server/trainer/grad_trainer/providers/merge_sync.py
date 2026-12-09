@@ -188,6 +188,7 @@ class MergeSync:
         max_bytes: int = MAX_BATCH_BYTES,
     ) -> None:
         self.provider = provider
+        provider.whole_traces = True
         self.source = source
         self.lookup = lookup
         self.emit_batch = emit_batch
@@ -205,6 +206,8 @@ class MergeSync:
         self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
         self.stalled = False
         self.capped: list[str] = []
+        # Records the capped retry staged: later pages of this sync merge with them.
+        self.staged: dict[str, Raw] = {}
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
@@ -223,7 +226,7 @@ class MergeSync:
             self._keep_capped()
             return self.result
         # Admissions the cap held back, whether or not their objects come back.
-        self._remap(self.result.checkpoint.pop(CAPPED, None) or [])
+        self._remap(self.result.checkpoint.pop(CAPPED, None) or [], stage=True)
         self.provider.set_deadline(self.deadline)
         repair = self.source.get("from") is not None
         full = self.source.get("full") is True
@@ -376,7 +379,7 @@ class MergeSync:
                         continue
                     ident = self.provider.record_id(item.trace_id, project=item.project)
                     size += spool.add(ident, item)
-                except (ValueError, KeyError, TypeError) as error:
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
                     self.result.error(f"{self.provider.name} {stream}: {type(error).__name__}")
             resume = page.resume or resume
             if not page.cursor:
@@ -505,6 +508,8 @@ class MergeSync:
             )
             for record in self.lookup(unknown, False, None)["records"] if unknown else ():
                 probe[record["id"]] = {**probe[record["id"]], "source": record.get("source")}
+        wanted = set(ids)
+        probe.update((rid, record) for rid, record in self.staged.items() if rid in wanted)
         changed: list[tuple[str, list[ProviderObject]]] = []
         for rid, objects in groups:
             # Keep preexisting IDs when importing the old single-provider trace format.
@@ -531,15 +536,24 @@ class MergeSync:
             if policy_changed or shared or not _covered(probe.get(rid), objects):
                 changed.append((rid, objects, None))
         for batch in _batched(changed, LOOKUP_IDS):
-            ids = [rid for rid, _, _ in batch if rid in probe]
+            ids = [rid for rid, _, _ in batch if rid in probe and rid not in self.staged]
             known = {r["id"]: r for r in self.lookup(ids, False, None)["records"]} if ids else {}
+            known.update(self.staged)
             self._emit(
                 [
                     record
                     for rid, objects, excluded in batch
-                    if (record := self._candidate(rid, objects, known.get(rid), excluded)) is not None
+                    if (record := self._guarded(rid, objects, known.get(rid), excluded)) is not None
                 ]
             )
+
+    def _guarded(self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None) -> Raw | None:
+        """``_candidate``, skipping a record whose provider data the mapper can't read."""
+        try:
+            return self._candidate(rid, objects, old, excluded)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            self.result.error(f"{self.provider.name} record could not be mapped: {type(error).__name__}")
+            return None
 
     def _sampled(self, rid: str, trace_id: str) -> bool:
         return sampled(rid if not self.legacy else trace_id, self.sample_rate)
@@ -568,7 +582,7 @@ class MergeSync:
         self.result.has_more = True
         checkpoint["replay_batch"] = {**batch, "cursor": cursor}
 
-    def _remap(self, ids: list[str]) -> None:
+    def _remap(self, ids: list[str], stage: bool = False) -> None:
         """Maps this source's stored records again under the current mapper and policy."""
         for group in _batched(ids, LOOKUP_IDS):
             self._ensure_time()
@@ -580,8 +594,10 @@ class MergeSync:
                 if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
                     self.result.sampled_out_rows += 1
                     excluded = "sample"
-                if item := self._candidate(record["id"], read_objects(record["raw"]), record, excluded):
+                if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded):
                     changed.append(item)
+                    if stage:
+                        self.staged[item["id"]] = item
             self._emit(changed)
 
     def _keep_capped(self) -> None:

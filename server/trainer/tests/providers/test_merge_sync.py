@@ -564,3 +564,38 @@ class MergeSyncTests(unittest.TestCase):
         assert result.new_rows == 1
         assert dataset.records["a"] == {"id": "a", "source": "langfuse", "prompt": "pushed"}
         assert Provider().record_id("a", project="production") in dataset.records
+
+    def test_a_capped_retry_and_a_newer_revision_in_one_sync_admit_once(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW + timedelta(hours=1))}
+        assert dataset.sync(self.path, Provider([trace("n")]), max_records=0, **repair).capped_rows == 1
+        revised = {**trace("n"), "output": "Edited", "updatedAt": iso(NOW + timedelta(minutes=5))}
+        result = dataset.sync(self.path, Provider([revised]), max_records=1, **repair)
+        assert (result.new_rows, result.updated_rows, result.capped_rows) == (1, 1, 0)
+        record = dataset.records[Provider().record_id("n", project="production")]
+        assert passes_score_filter(record_to_row(record, 0)) and record["messages"][-1]["content"] == "Edited"
+        assert "capped_ids" not in dataset.checkpoint
+
+    def test_a_malformed_provider_record_is_skipped_not_the_batch(self) -> None:
+        from grad_trainer.providers.langsmith import LangSmithProvider
+
+        class Runs(LangSmithProvider):
+            def __init__(self, runs):
+                super().__init__(SourceSpec(project_scope="production"))
+                self.runs = runs
+
+            def fetch_traces(self, since, cursor):
+                return Page(self.runs)
+
+            def fetch_scores(self, since, cursor):
+                return Page([])
+
+        def run(ident, **extra):
+            return {"id": ident, "trace_id": ident, "start_time": STARTED, "inputs": {"question": "Q"},
+                    "outputs": {"answer": "A"}, **extra}
+
+        dataset = Dataset()
+        result = dataset.sync(self.path, Runs([run("good"), run("bad", extra={"metadata": ["not", "a", "map"]})]),
+                              **{"from": STARTED, "to": iso(NOW)})
+        assert (result.new_rows, result.error_count) == (1, 1)
+        assert "could not be mapped: AttributeError" in result.errors[0]

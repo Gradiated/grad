@@ -268,6 +268,43 @@ describe("staged Langfuse source manifests", () => {
     expect(await new FakeWorker(t).claim({ kinds: ["import"] })).toBeNull();
   });
 
+  it("doesn't count a manifest the worker can't read against the source", async () => {
+    const queue = async () => {
+      const manifest = {
+        key: manifestKey,
+        upload_id: await stage(t, "not json"),
+        files: [],
+      };
+      const queued = await t.json(`/v1/sources/${sourceId}/sync`, {
+        body: { manifest },
+      });
+      expect(queued.status).toBe(202);
+    };
+    const worker = new FakeWorker(t);
+    await queue();
+    const job = await worker.claim({ kinds: ["import"] });
+    const failed = await worker.complete(job!, {
+      status: "failed",
+      error: "The staged Langfuse manifest is not valid JSON",
+      error_code: "invalid_source_manifest",
+    });
+    expect(failed.status).toBe(200);
+    expect((await t.json(`/v1/sources/${sourceId}`)).body).toMatchObject({
+      status: "active",
+      consecutive_failures: 0,
+      last_error: "The staged Langfuse manifest is not valid JSON",
+    });
+
+    // Any other failure of the sync counts.
+    t.clock.advanceSeconds(61);
+    await queue();
+    const next = await worker.claim({ kinds: ["import"] });
+    await worker.complete(next!, { status: "failed", error: "boom" });
+    expect((await t.json(`/v1/sources/${sourceId}`)).body).toMatchObject({
+      consecutive_failures: 1,
+    });
+  });
+
   it("fails a sync whose staged file vanished before its claim without counting it against the source", async () => {
     const body = '{"trace_id":"trace-1"}\n';
     const manifest = {

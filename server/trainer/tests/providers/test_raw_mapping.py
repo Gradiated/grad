@@ -154,14 +154,15 @@ class ProviderMappingTests(unittest.TestCase):
 
         p = LangfuseProvider(SourceSpec(filters={"environment": ["prod", "staging"], "model": "m", "version": "v1"}))
         p.__dict__["http"] = Http()
+        p.whole_traces = True  # a merge sync
         p.fetch_traces(None, None)
         self.assertEqual(calls[0]["environment"], ["prod", "staging"])
-        self.assertNotIn("isRootObservation", calls[0])
+        self.assertIsNone(calls[0]["isRootObservation"])
         self.assertIsNone(calls[0]["filter"], "model and version are judged on the mapped trace")
-        p = LangfuseProvider(SourceSpec())
+        p = LangfuseProvider(SourceSpec())  # the legacy SyncEngine maps each row on its own
         p.__dict__["http"] = Http()
         p.fetch_traces(None, None)
-        self.assertIsNone(calls[1]["environment"])
+        self.assertEqual((calls[1]["environment"], calls[1]["isRootObservation"]), (None, "true"))
 
     def test_posthog_converts_offset_bounds_to_utc(self):
         queries = []
@@ -341,3 +342,12 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in first.items], ["a0"])
             with self.assertRaisesRegex(SourceAPIChangedError, "row count differs"):
                 provider().fetch_traces(None, first.cursor)
+
+    def test_non_finite_numbers_in_provider_objects_become_null(self):
+        from grad_trainer.providers.raw import ProviderObject
+
+        payload = {"total_cost": float("nan"), "usage": [float("inf"), 1.0], "nested": {"x": float("-inf")}}
+        obj = ProviderObject.create(provider="langfuse", project="p", trace_id="t", kind="observation", object_id="o",
+                                    revision=None, payload=payload)
+        self.assertEqual(obj.payload, {"total_cost": None, "usage": [None, 1.0], "nested": {"x": None}})
+        json.dumps(obj.to_wire(), allow_nan=False)

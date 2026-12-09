@@ -5,7 +5,7 @@ Langfuse Cloud on 2026-11-16; file exports of v1 trace objects still import thro
 
 Only trace-level conditions (tags, trace name, user, session, environment, time) are pushed
 to observations so a child span's own metadata or version cannot hide it. All observations
-are fetched, not just roots, for the generations' usage and cost. All common filters run on
+are fetched for a merge sync, not just roots, for the generations' usage and cost. All common filters run on
 the mapped trace.
 
 Secret: ``PUBLIC_KEY:SECRET_KEY`` (HTTP Basic). Keys are scoped to one project.
@@ -53,6 +53,7 @@ class LangfuseProvider(Provider):
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         body = self.http.get(
             "/api/public/v2/observations",
+            isRootObservation=None if self.whole_traces else "true",
             fields=OBSERVATION_FIELDS,
             limit=self.page_size,
             fromStartTime=self.window_start(since),

@@ -1647,9 +1647,17 @@ class TrainerWorker:
                 return self._retry_later(state, "the dataset changed during the sync")
             if _transient(exc):  # another attempt restages from scratch (this one's parts are dropped)
                 return self._retry_later(state, redact(str(exc), *secrets))
+            # A staged manifest that can't be read (bad JSON, a file it names isn't staged, a
+            # shape the reader refuses) is the request's fault: grad-server doesn't count it
+            # against the source.
+            manifest_error = source.get("manifest") is not None and isinstance(exc, SourceUnavailableError)
             return self._complete(
                 state,
-                {"status": "failed", "error": redact(str(exc), *secrets)[:4000] or type(exc).__name__},
+                {
+                    "status": "failed",
+                    "error": redact(str(exc), *secrets)[:4000] or type(exc).__name__,
+                    **({"error_code": "invalid_source_manifest"} if manifest_error else {}),
+                },
             )
         try:
             return self._complete(state, {

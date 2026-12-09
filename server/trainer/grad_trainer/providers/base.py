@@ -131,6 +131,9 @@ class Provider(ABC):
     # The filter keys this provider accepts (grad-server returns 422 for any other), and the
     # ones it sends to the provider's API. The engine applies every common key after fetching.
     filter_keys: ClassVar[frozenset[str]] = COMMON_FILTERS
+    # MergeSync merges a trace's objects into one record, so a provider may fetch child
+    # objects; the legacy SyncEngine maps each row on its own and needs trace roots only.
+    whole_traces: bool = False
     pushdown_filters: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, spec: SourceSpec | None = None, **http_options: Any) -> None:

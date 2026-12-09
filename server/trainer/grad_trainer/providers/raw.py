@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
@@ -16,6 +17,17 @@ FIELDS_LIMITED = "fields_limited_by_export"
 def content_hash(payload: Any) -> str:
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def finite(value: Any) -> Any:
+    """``value`` with NaN and infinities as null (Parquet exports carry them; JSON can't)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [finite(v) for v in value]
+    return value
 
 
 def revision_key(revision: str | None) -> tuple[int, int, str]:
@@ -52,6 +64,7 @@ class ProviderObject:
         payload: dict[str, Any],
         omissions: tuple[str, ...] = (),
     ) -> ProviderObject:
+        payload = finite(payload)
         digest = content_hash(payload)
         return cls(provider, project, trace_id, kind, object_id or f"unidentified:{digest}", revision, digest, payload, omissions)
 

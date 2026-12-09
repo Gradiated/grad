@@ -683,6 +683,12 @@ export const createImportService = (
         observeInterruption(job, body.reason ?? "worker_error");
       }
       if (body.status !== "completed") {
+        // A manifest sync's unreadable manifest: the request's fault, not counted.
+        const manifestFailure =
+          body.status === "failed" &&
+          body.error_code === "invalid_source_manifest" &&
+          isSyncPayload(job.source) &&
+          job.source.manifest !== undefined;
         return done(
           await close(
             job,
@@ -712,6 +718,9 @@ export const createImportService = (
                       }
                     : {}),
                 },
+            manifestFailure
+              ? { syncFailure: "invalid_source_manifest" as const }
+              : {},
           ),
         );
       }
