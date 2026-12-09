@@ -1,0 +1,25 @@
+# Lightweight pull_request trigger for ai-review-gate.yml on public repositories
+# where GitHub blocks pull_request_target by default. Only targets main because
+# the reusable gate protects PRs into main; trust/origin/draft/Dependabot checks
+# are enforced in ai-review-gate.yml and Gradiated/ai-review on main.
+name: AI review trigger
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ai-review-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Emit trigger signal
+        run: echo "Triggering AI review gate for PR ${{ github.event.pull_request.number }}"
