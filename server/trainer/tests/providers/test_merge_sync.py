@@ -89,7 +89,7 @@ class Dataset:
             results = [{"id": record["id"], "metadata": record.get("metadata") or {}} for record in results]
         return {"records": results, "cursor": None}
 
-    def sync(self, path: Path, provider: Provider, *, now=NOW, max_pages=32, publish=True, **options):
+    def sync(self, path: Path, provider: Provider, *, now=NOW, max_pages=32, max_bytes=64 << 20, publish=True, **options):
         out = []
         work = path / str(len(list(path.iterdir())))
         work.mkdir()
@@ -101,6 +101,7 @@ class Dataset:
             work,
             now=lambda: now,
             max_pages=max_pages,
+            max_bytes=max_bytes,
         )
         result = engine.run()
         if publish:
@@ -479,20 +480,30 @@ class MergeSyncTests(unittest.TestCase):
         fix = score("a", "provider fix", score_id="fix", kind="CORRECTION")
         assert dataset.sync(self.path, Provider([trace("a")], [score("a", 0.8), fix]), **repair).new_rows == 1
         ident = Provider().record_id("a", project="production")
-        dataset.records[ident]["scores"]["review"] = 0.3  # Grad scoring overwrote the provider name
+        # Grad scoring overwrote the provider's name and wrote one of its own.
+        dataset.records[ident]["scores"].update(review=0.3, human=1.0)
         dataset.records[ident]["expected_output"] = "grad fix"
         edited = dataset.sync(self.path, Provider([{**trace("a"), "output": "Edited"}]), **repair)
         assert edited.updated_rows == 1
         record = dataset.records[ident]
-        assert (record["scores"], record["expected_output"]) == ({"review": 0.3}, "grad fix")
-        for row in dataset.records.values():
-            row["raw"]["mapper_version"] = 0
-        dataset.sync(self.path, Provider(), replay=True)
-        assert (dataset.records[ident]["scores"], dataset.records[ident]["expected_output"]) == ({"review": 0.3}, "grad fix")
+        assert (record["scores"], record["expected_output"]) == ({"review": 0.3, "human": 1.0}, "grad fix")
         newer = [score("a", 0.9, edited=10), {**fix, "value": "newer fix", "updatedAt": iso(NOW + timedelta(minutes=10))}]
         assert dataset.sync(self.path, Provider(scores=newer), **repair).updated_rows == 1
         record = dataset.records[ident]
-        assert (record["scores"], record["expected_output"]) == ({"review": 0.9}, "newer fix")
+        assert (record["scores"], record["expected_output"]) == ({"review": 0.9, "human": 1.0}, "newer fix")
+
+    def test_a_mapping_replay_applies_provider_values_and_keeps_grad_only_feedback(self) -> None:
+        dataset = Dataset()
+        fix = score("a", "provider fix", score_id="fix", kind="CORRECTION")
+        assert dataset.sync(self.path, Provider([trace("a")], [score("a", 0.8), fix])).new_rows == 1
+        ident = Provider().record_id("a", project="production")
+        record = dataset.records[ident]
+        record["scores"].update(review=0.3, human=1.0)  # stored under an older mapper, plus Grad's own
+        record["expected_output"] = "older mapping"
+        record["raw"]["mapper_version"] = 0
+        assert dataset.sync(self.path, Provider(), replay=True).updated_rows == 1
+        record = dataset.records[ident]
+        assert (record["scores"], record["expected_output"]) == ({"review": 0.8, "human": 1.0}, "provider fix")
 
     def test_a_field_limited_export_of_the_same_revision_keeps_api_fields(self) -> None:
         from dataclasses import replace
@@ -599,3 +610,53 @@ class MergeSyncTests(unittest.TestCase):
                               **{"from": STARTED, "to": iso(NOW)})
         assert (result.new_rows, result.error_count) == (1, 1)
         assert "could not be mapped: AttributeError" in result.errors[0]
+
+    def test_a_capped_backlog_drains_in_byte_bounded_batches(self) -> None:
+        dataset = Dataset()
+        traces = [trace(str(i)) for i in range(5)]
+        repair = {"from": STARTED, "to": iso(NOW)}
+        assert dataset.sync(self.path, Provider(traces), max_records=0, **repair).capped_rows == 5
+        backlog = list(dataset.checkpoint["capped_ids"])
+        self.enterContext(mock.patch("grad_trainer.providers.merge_sync.LOOKUP_IDS", 2))
+        progress = []
+        for _ in range(3):
+            result = dataset.sync(self.path, Provider(), max_bytes=1, now=NOW + timedelta(minutes=1), reconciliation_seconds=0)
+            progress.append((result.new_rows, result.capped_rows, result.has_more))
+        # Unfinished but not capped: grad-server continues the sync at once.
+        assert progress == [(2, 0, True), (2, 0, True), (1, 0, False)]
+        assert "capped_ids" not in dataset.checkpoint
+        assert all(passes_score_filter(record_to_row(dataset.records[rid], 0)) for rid in backlog)
+
+    def test_a_trace_revision_without_content_is_hidden_not_kept_from_the_old_record(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW)}
+        assert dataset.sync(self.path, Provider([trace("a")]), **repair).new_rows == 1
+        cleared = {**trace("a"), "input": None, "output": None, "updatedAt": iso(NOW + timedelta(minutes=1))}
+        result = dataset.sync(self.path, Provider([cleared]), **repair)
+        assert (result.updated_rows, result.deferred_rows) == (0, 1)
+        record = dataset.records[Provider().record_id("a", project="production")]
+        assert not passes_score_filter(record_to_row(record, 0))
+
+    def test_a_full_rescan_sends_only_provider_specific_filters(self) -> None:
+        calls = []
+
+        class Http:
+            def get(self, path, **params):
+                calls.append(params)
+                return {"data": [], "meta": {}}
+
+        filters = {"environment": "prod", "tags": ["t"], "name": "n", "from": STARTED}
+        for options in ({}, {"full": True}, {"from": STARTED, "to": iso(NOW)}):
+            provider = LangfuseProvider(SourceSpec(project_scope="production", filters=filters))
+            provider.__dict__["http"] = Http()
+            Dataset().sync(self.path, provider, **options)
+        incremental, full, repair = (call for call in calls if "fields" in call and "environment" in call)
+        for pushed in (incremental, repair):
+            assert pushed["environment"] == ["prod"] and pushed["filter"] and pushed["fromStartTime"] >= STARTED
+        assert (full["environment"], full["filter"], full["fromStartTime"]) == (None, None, None)
+
+        from grad_trainer.providers.langsmith import LangSmithProvider
+
+        own = LangSmithProvider(SourceSpec(filters={"filter": "eq(status, 'success')", "tags": ["t"]}))
+        own.full_rescan = True
+        assert own._filter() == "eq(status, 'success')"

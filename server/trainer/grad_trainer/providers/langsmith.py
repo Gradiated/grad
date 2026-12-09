@@ -64,7 +64,7 @@ class LangSmithProvider(Provider):
         return Page(self.items(body, "items"), body.get("next_cursor"))
 
     def _filter(self) -> str | None:
-        f = self.filters
+        f = self.query_filters
         terms = [f"has(tags, {json.dumps(tag)})" for tag in f.get("tags")]
         if f.get("name"):
             terms.append(f"in(name, {json.dumps(list(f.get('name')))})")

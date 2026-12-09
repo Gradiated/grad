@@ -12,7 +12,7 @@ from typing import Callable, Iterator
 
 import pyarrow as pa
 
-from ..errors import InvalidManifestError
+from ..errors import InvalidManifestError, SourceUnavailableError
 from ..sources import Row, file_rows
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import LangfuseProvider
@@ -172,6 +172,8 @@ def _decoded(path: Path, fmt: str, table: str) -> Iterator[Row]:
         yield from file_rows(path, fmt)
     except (gzip.BadGzipFile, EOFError, zlib.error, pa.ArrowException) as error:
         raise InvalidManifestError(f"A Langfuse {table} export file is corrupt: {type(error).__name__}") from error
+    except SourceUnavailableError as error:  # a Parquet footer that can't be read, say
+        raise InvalidManifestError(str(error)) from error
 
 
 def _manifest_file(prefix: str, entry: Raw) -> ManifestFile:

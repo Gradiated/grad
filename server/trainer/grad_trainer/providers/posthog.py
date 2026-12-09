@@ -69,7 +69,7 @@ class PostHogProvider(Provider):
         return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor)
 
     def _where(self) -> list[str]:
-        f = self.filters
+        f = self.query_filters
         where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in COLUMNS_BY_FILTER.items() if f.get(key)]
         where += [f"properties.{k} = {_quote(v)}" for k, v in f.metadata.items() if IDENTIFIER.match(k)]
         return where

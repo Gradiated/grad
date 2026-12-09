@@ -58,7 +58,7 @@ class LangfuseProvider(Provider):
             limit=self.page_size,
             fromStartTime=self.window_start(since),
             toStartTime=self.window_end(),
-            environment=list(self.filters.get("environment")) or None,
+            environment=list(self.query_filters.get("environment")) or None,
             expandMetadata=",".join(key for key in self.filters.metadata if "," not in key) or None,
             filter=self._conditions(),
             cursor=cursor,
@@ -66,7 +66,7 @@ class LangfuseProvider(Provider):
         return Page(self.items(body, "data"), (body.get("meta") or {}).get("cursor"))
 
     def _conditions(self) -> str | None:
-        f = self.filters
+        f = self.query_filters
         conditions: list[dict[str, Any]] = []
         if f.get("tags"):
             conditions.append({"type": "arrayOptions", "column": "tags", "operator": "all of", "value": list(f.get("tags"))})

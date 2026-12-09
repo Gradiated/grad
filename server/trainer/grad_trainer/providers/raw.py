@@ -93,14 +93,24 @@ def merge_objects(existing: Iterable[ProviderObject], incoming: Iterable[Provide
     for obj in incoming:
         previous = merged.get(obj.identity)
         if previous is not None and obj.order[0] == previous.order[0] and FIELDS_LIMITED in obj.omissions:
-            # A field-limited export of the same revision adds to the stored object.
-            payload = {**previous.payload, **{k: v for k, v in obj.payload.items() if v is not None}}
+            # A field-limited export of the same revision adds to the stored object, under
+            # the stored key where the export spells it in snake case (total_cost: totalCost).
+            payload = dict(previous.payload)
+            for key, value in obj.payload.items():
+                if value is not None:
+                    camel = _camel(key)
+                    payload[camel if camel in payload and key not in payload else key] = value
             merged[obj.identity] = replace(previous, hash=content_hash(payload), payload=payload)
         # On an equal revision the incoming (later fetched) object wins: providers don't
         # always bump the revision when an object changes (a run that finished).
         elif previous is None or obj.order[0] >= previous.order[0]:
             merged[obj.identity] = obj
     return sorted(merged.values(), key=lambda obj: obj.identity)
+
+
+def _camel(key: str) -> str:
+    head, *rest = key.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in rest)
 
 
 def raw_record(objects: list[ProviderObject]) -> dict[str, Any]:

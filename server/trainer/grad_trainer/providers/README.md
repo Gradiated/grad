@@ -20,7 +20,9 @@ are resolved when the worker claims a source sync.
   and then it counts as new. Records the provider no longer returns are kept as they are.
   A record another source shows keeps that source's rule; one it hides follows this
   source's. A changed filter or sample rate remaps the stored records of this source as
-  syncs meet them again.
+  syncs meet them again. A full rescan sends only provider-specific filters (such as
+  LangSmith's `filter`) to the API, so it rereads the traces the common filters now
+  exclude and hides them.
 - A trace that fails a content filter is stored hidden only when it is stored already or a
   filtered field is still missing, such as a Langfuse root whose generation carries the
   model. With a model filter, that stores most roots of the project as hidden raw objects.
@@ -37,10 +39,11 @@ are resolved when the worker claims a source sync.
   checkpoint together. Missing provider objects never delete dataset records.
 - Stable sampling happens on the trace key. The record cap applies to newly visible rows.
   A capped record is stored hidden with its feedback, and its ID is kept in the checkpoint
-  (`capped_ids`, at most 10,000). The next sync retries those IDs first, so a record the
-  cap held back is admitted later without new provider data. Feedback can wait on a trace
-  or on a score filter until the row becomes visible. Sync counters distinguish fetched
-  objects, new and updated rows, filtered or deferred rows, sampling, caps, and errors.
+  (`capped_ids`, at most 10,000). The next sync retries those IDs first, within its byte
+  budget, so a record the cap held back is admitted later without new provider data.
+  Feedback can wait on a trace or on a score filter until the row becomes visible. Sync
+  counters distinguish fetched objects, new and updated rows, filtered or deferred rows,
+  sampling, caps, and errors.
 
 ## Mapping
 

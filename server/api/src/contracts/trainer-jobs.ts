@@ -38,9 +38,10 @@ import {
 export const TRAINER_PROTOCOL_VERSION = "grad.trainer-protocol/1";
 
 /**
- * Claim capabilities: a worker gets provider syncs and dataset exports only
- * when it declares them, so a worker from before a protocol change (a rolling
- * upgrade) never runs a job it would get wrong.
+ * Claim capabilities, so a worker from before a protocol change (a rolling
+ * upgrade) never runs a job it would get wrong: train, eval and dataset jobs
+ * need `dataset_provider_snapshots`, provider syncs `source_merge_sync`, and
+ * exports also `export_include_raw`.
  */
 export const WORKER_CAPABILITIES = {
   /** Provider syncs merge into a pinned version (`dataset_version`, `merge_watermark`). */

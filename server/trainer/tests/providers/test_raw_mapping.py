@@ -364,8 +364,9 @@ class ManifestTests(unittest.TestCase):
                                           "data_type": "NUMERIC", "value": 0.4, "timestamp": iso(NOW), "updated_at": iso(NOW)})
         self.assertEqual(api_score.revision, file_score.revision)
         (merged,) = merge_objects([api_score], [file_score])
-        self.assertEqual((merged.payload["comment"], merged.payload["authorUserId"], merged.payload["data_type"]),
+        self.assertEqual((merged.payload["comment"], merged.payload["authorUserId"], merged.payload["dataType"]),
                          ("api only", "u1", "NUMERIC"))
+        self.assertNotIn("data_type", merged.payload)
 
     def test_a_corrupt_export_file_of_the_declared_size_is_an_invalid_manifest(self):
         rows = gzip.compress(b'{"id": "a", "trace_id": "a", "project_id": "project"}\n' * 50)
@@ -395,3 +396,35 @@ class ManifestTests(unittest.TestCase):
                                 first, edited])
         self.assertEqual(record["scores"], {"review": 0.9})
         self.assertEqual(LangfuseProvider().score_object(score("ls", "NUMERIC", 1)).id, "ls")
+
+    def test_a_field_limited_export_updates_the_api_spelling_of_a_field(self):
+        from grad_trainer.providers.raw import merge_objects
+
+        api = LangfuseProvider().trace_object(root(totalCost=0.001))
+        manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)},
+                    "files": [{"key": "exports/project/observations_v2/a.jsonl", "table": "observations_v2", "format": "jsonl-raw",
+                               "rowCount": 0, "sizeBytes": 0}]}
+        export = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, lambda key: None)
+        row = {"id": "ob-root", "trace_id": "trace", "project_id": "project", "start_time": iso(NOW), "updated_at": iso(NOW),
+               "total_cost": 0.002, "export_only": 1}
+        (merged,) = merge_objects([api], [export.trace_object(row)])
+        self.assertEqual((merged.payload["totalCost"], merged.payload["export_only"]), (0.002, 1))
+        self.assertNotIn("total_cost", merged.payload)
+        self.assertEqual(LangfuseProvider().map_objects([merged])["metrics"]["cost_usd"], 0.002)
+
+    def test_an_unreadable_parquet_export_is_an_invalid_manifest(self):
+        from grad_trainer.errors import InvalidManifestError
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "a.parquet"
+            path.write_bytes(b"PAR1" + b"\0" * 64 + b"PAR1")
+            key = "exports/project/observations_v2/a.parquet"
+            manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)},
+                        "files": [{"key": key, "table": "observations_v2", "format": "parquet", "rowCount": 1,
+                                   "sizeBytes": path.stat().st_size}]}
+            p = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, {key: path}.__getitem__)
+            with self.assertRaises(InvalidManifestError):
+                p.fetch_traces(None, None)
+        with self.assertRaises(InvalidManifestError):
+            run({"kind": "provider", "provider": "langfuse", "manifest": {"key": "k", "files": []}}, None,
+                emit_batch=lambda _: None, workdir=Path("."))

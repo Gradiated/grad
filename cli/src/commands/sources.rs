@@ -421,8 +421,9 @@ async fn wait_sync(
         Some((true, true)) if is_full(&done) || is_explicit(&done) => ctx.out.warn(
             "sync incomplete: it stopped at the source's record cap with pages left; repeat the same command when capacity is available, and it resumes from the saved cursor",
         ),
+        // A capped batch queues no successor.
         Some((true, true)) => ctx.out.warn(format!(
-            "sync incomplete: it stopped at the source's record cap; the rest syncs after the cap is raised or on the next UTC day (`grad sources get {}`)",
+            "sync incomplete: it stopped at the source's record cap; once the cap allows (raise it, or wait for the next UTC day), the source's next scheduled sync picks up the rest, or rerun `grad sources sync {}` if it has no schedule",
             source
         )),
         Some((true, false)) => ctx.out.note(format!(

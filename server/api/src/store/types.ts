@@ -485,7 +485,11 @@ interface ClaimInput {
   gpuMemoryGb?: number | null | undefined;
   /** Running jobs per workspace and kind past which its queued jobs wait (absent: no cap). */
   maxRunning?: QueueCaps | undefined;
-  /** What the worker declared (`WORKER_CAPABILITIES`): provider syncs and exports need theirs. */
+  /**
+   * What the worker declared (`WORKER_CAPABILITIES`): train, eval and dataset
+   * jobs need `dataset_provider_snapshots`, provider syncs
+   * `source_merge_sync`, and exports also `export_include_raw`.
+   */
   capabilities?: readonly string[] | undefined;
 }
 

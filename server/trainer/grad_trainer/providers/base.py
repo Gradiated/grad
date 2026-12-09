@@ -134,6 +134,9 @@ class Provider(ABC):
     # MergeSync merges a trace's objects into one record, so a provider may fetch child
     # objects; the legacy SyncEngine maps each row on its own and needs trace roots only.
     whole_traces: bool = False
+    # A full rescan sends only the provider's own filter keys, so traces the common filters
+    # now exclude come back and the merge hides them.
+    full_rescan: bool = False
     pushdown_filters: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, spec: SourceSpec | None = None, **http_options: Any) -> None:
@@ -248,14 +251,21 @@ class Provider(ABC):
     def filters(self) -> Filters:
         return Filters(self.spec.filters)
 
+    @property
+    def query_filters(self) -> Filters:
+        """The filters a fetch sends to the provider's API (see ``full_rescan``)."""
+        if not self.full_rescan:
+            return self.filters
+        return Filters({k: v for k, v in self.filters.raw.items() if k not in COMMON_FILTERS})
+
     def window_start(self, since: str | None) -> str | None:
         """Where a time-ordered trace fetch starts: ``since``, raised to the ``from`` filter."""
-        start, at = self.filters.start, parse_time(since)
+        start, at = self.query_filters.start, parse_time(since)
         return iso(start) if start and (at is None or at < start) else since
 
     def window_end(self) -> str | None:
         """The ``to`` filter (exclusive), for the provider's upper time bound."""
-        end = self.filters.end
+        end = self.query_filters.end
         if self._sync_until is not None:
             end = min(end, self._sync_until) if end else self._sync_until
         return iso(end) if end else None

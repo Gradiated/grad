@@ -90,7 +90,7 @@ def _sync(
     provider = build_provider(source, pull=source_page)
     if source.get("manifest") is not None:
         if source_records is None or manifest_download is None or provider.name != "langfuse":
-            raise SourceUnavailableError("A Langfuse manifest needs a staged source sync job")
+            raise InvalidManifestError("A Langfuse manifest needs a staged source sync job")
         manifest = source["manifest"]
         staging = workdir / "langfuse-manifest"
         staging.mkdir()

@@ -788,41 +788,60 @@ describe("sources", () => {
     ).toBe(2);
   });
 
-  it("commits a sync that staged nothing over any write since its pin", async () => {
+  it("commits a sync that staged nothing over writes since its pin, unless one was a reset", async () => {
     const source = (await addSource()).body;
-    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
-    const job = await claimImport();
     const dataset = await t.deps.store.datasets.get(
       WORKSPACE_A,
       "support-prod",
     );
-    // A write no rebase can read ids from (a legacy JSONL part with a reset).
-    await t.deps.store.datasets.appendVersion({
-      datasetId: dataset!.id,
-      parts: [
-        {
-          key: `ws/${WORKSPACE_A}/datasets/legacy.jsonl.gz`,
-          count: 1,
-          resets: true,
-          sha256: "0".repeat(64),
-          bytes: 1,
-          format: "jsonl",
-          rows: 1,
-          updates: 0,
-          min_ts: null,
-          max_ts: null,
-          score_names: [],
+    // Writes no rebase can read ids from: legacy JSONL parts.
+    const legacy = (name: string, resets: boolean) =>
+      t.deps.store.datasets.appendVersion({
+        datasetId: dataset!.id,
+        parts: [
+          {
+            key: `ws/${WORKSPACE_A}/datasets/${name}.jsonl.gz`,
+            count: 1,
+            resets,
+            sha256: "0".repeat(64),
+            bytes: 1,
+            format: "jsonl",
+            rows: 1,
+            updates: 0,
+            min_ts: null,
+            max_ts: null,
+            score_names: [],
+          },
+        ],
+      });
+    const emptySync = (job: ClaimedJob) =>
+      worker.complete(job, {
+        status: "completed",
+        import_summary: {
+          dataset_version: 0,
+          sync: { ...SYNC_STATS, new_rows: 0 },
         },
-      ],
-    });
-    const done = await worker.complete(job, {
-      status: "completed",
-      import_summary: {
-        dataset_version: 0,
-        sync: { ...SYNC_STATS, new_rows: 0 },
-      },
-    });
+      });
+
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    const first = await claimImport();
+    await legacy("appended", false);
+    const done = await emptySync(first);
     expect([done.status, done.body.import?.status]).toEqual([200, "completed"]);
+
+    // A reset since the pin dropped what the sync read: it repins. (The
+    // unfolded legacy version holds the sync in the queue for 10 minutes.)
+    t.clock.advanceSeconds(61);
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    t.clock.advanceSeconds(601);
+    const second = (await worker.claim({ kinds: ["import"] }))!;
+    expect(second.import?.source.dataset_version).toBe(0);
+    await legacy("reset", true);
+    const refused = await emptySync(second);
+    expect([
+      refused.status,
+      (refused.body as unknown as { code: string }).code,
+    ]).toEqual([409, "source_dataset_version_changed"]);
   });
 
   it("rebases again when a write lands between the rebase check and the commit", async () => {

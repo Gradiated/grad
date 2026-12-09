@@ -79,7 +79,7 @@ class BraintrustProvider(Provider):
         return Page(rows, next_cursor if rows else None, resume)
 
     def _where(self) -> list[str]:
-        f = self.filters
+        f = self.query_filters
         where = [_in("tags", (tag,)) for tag in f.get("tags")]
         if f.get("name"):
             where.append(_in("span_attributes.name", f.get("name")))

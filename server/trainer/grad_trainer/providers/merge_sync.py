@@ -206,8 +206,8 @@ class MergeSync:
         self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
         self.stalled = False
         self.capped: list[str] = []
-        # Records the capped retry staged: later pages of this sync merge with them.
-        self.staged: dict[str, Raw] = {}
+        # Records the capped retry admitted: a later page of this sync updates them, uncharged.
+        self.admitted: set[str] = set()
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
@@ -225,11 +225,12 @@ class MergeSync:
             self._replay()
             self._keep_capped()
             return self.result
-        # Admissions the cap held back, whether or not their objects come back.
-        self._remap(self.result.checkpoint.pop(CAPPED, None) or [], stage=True)
+        # Admissions the cap held back, whether or not their objects come back, oldest first.
+        self.capped.extend(self._remap(self.result.checkpoint.pop(CAPPED, None) or [], retry=True))
         self.provider.set_deadline(self.deadline)
         repair = self.source.get("from") is not None
         full = self.source.get("full") is True
+        self.provider.full_rescan = full
         manifest = self.source.get("manifest")
         explicit = repair or full or manifest is not None
         key = "manifest_batch" if manifest is not None else "requested_batch" if explicit else "forward_batch"
@@ -404,8 +405,9 @@ class MergeSync:
 
     def _map(self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None) -> Raw | None:
         content = self.provider.map_objects(objects, record_id=rid)
-        if content is None and old and is_usable(old):
-            # Older datasets and early score pages can have content with no stored trace object.
+        if content is None and old and is_usable(old) and all(obj.kind == "score" for obj in objects):
+            # A legacy record's feedback: its content has no stored trace object. A trace
+            # whose current revision has no content is stored hidden instead.
             content = {**old, "raw": raw_record(objects)}
             self.provider.map_scores(content, objects)
         prior = (old or {}).get("metadata", {})
@@ -446,27 +448,30 @@ class MergeSync:
         if record is None:
             return None
         if old is not None:
-            # Retain feedback written through Grad independently of these provider objects,
-            # hidden or not, so it is there when the record is visible again.
-            # A provider value replaces it only when the provider's own value changed.
-            mapped = self.provider.map_objects(old_objects, record_id=rid) or {}
+            # Keep feedback written through Grad, hidden or not: a score name the provider
+            # doesn't produce, and (outside a replay, which applies a mapper change) a value
+            # the provider has overwritten unless the provider's own value changed since.
+            replay = self.source.get("replay") is True
+            mapped = {} if replay else self.provider.map_objects(old_objects, record_id=rid) or {}
             before, after = mapped.get("scores") or {}, record.get("scores") or {}
             scores = dict(after)
             for name, score in (old.get("scores") or {}).items():
-                if before.get(name) != score and (name not in after or after[name] == before.get(name)):
+                if name not in after or not replay and before.get(name) != score and after[name] == before.get(name):
                     scores[name] = score
             if scores:
                 record["scores"] = scores
-            expected = old.get("expected_output")
-            if "expected_output" in old and expected != mapped.get("expected_output"):
-                if record.get("expected_output") in (None, mapped.get("expected_output")):
+            if "expected_output" in old:
+                expected, theirs = old["expected_output"], mapped.get("expected_output")
+                if record.get("expected_output") is None or (
+                    not replay and expected != theirs and record["expected_output"] == theirs
+                ):
                     record["expected_output"] = expected
         if record == old:
             return None
         if error := record_error(record):
             self.result.error(f"{self.provider.name} mapped an invalid dataset field: {error.partition(':')[0]}")
             return None
-        was_visible, is_visible = _visible(old), _visible(record)
+        was_visible, is_visible = _visible(old) or rid in self.admitted, _visible(record)
         if is_visible and not was_visible:
             if self.cap is not None and self.result.new_rows >= self.cap:
                 self.result.capped_rows += 1
@@ -508,8 +513,6 @@ class MergeSync:
             )
             for record in self.lookup(unknown, False, None)["records"] if unknown else ():
                 probe[record["id"]] = {**probe[record["id"]], "source": record.get("source")}
-        wanted = set(ids)
-        probe.update((rid, record) for rid, record in self.staged.items() if rid in wanted)
         changed: list[tuple[str, list[ProviderObject]]] = []
         for rid, objects in groups:
             # Keep preexisting IDs when importing the old single-provider trace format.
@@ -531,14 +534,15 @@ class MergeSync:
                 if rid in probe and previous.get(OWNER, self.scope) == self.scope and previous.get(POLICY) != self.policy:
                     changed.append((rid, objects, "sample"))
                 continue
+            if rid in self.admitted and _covered(probe.get(rid), objects):
+                continue  # the retry this run admitted it with these objects
             # Another source's record may be hidden under its rules; ours apply then.
             shared = previous.get(OWNER, self.scope) != self.scope
             if policy_changed or shared or not _covered(probe.get(rid), objects):
                 changed.append((rid, objects, None))
         for batch in _batched(changed, LOOKUP_IDS):
-            ids = [rid for rid, _, _ in batch if rid in probe and rid not in self.staged]
+            ids = [rid for rid, _, _ in batch if rid in probe]
             known = {r["id"]: r for r in self.lookup(ids, False, None)["records"]} if ids else {}
-            known.update(self.staged)
             self._emit(
                 [
                     record
@@ -582,12 +586,19 @@ class MergeSync:
         self.result.has_more = True
         checkpoint["replay_batch"] = {**batch, "cursor": cursor}
 
-    def _remap(self, ids: list[str], stage: bool = False) -> None:
-        """Maps this source's stored records again under the current mapper and policy."""
-        for group in _batched(ids, LOOKUP_IDS):
+    def _remap(self, ids: list[str], retry: bool = False) -> list[str]:
+        """Maps this source's stored records again under the current mapper and policy. A
+        capped retry stops at the byte budget or the cap and returns the IDs left."""
+        size = 0
+        for start in range(0, len(ids), LOOKUP_IDS):
+            if retry and (size >= self.max_bytes or self.cap is not None and self.result.new_rows >= self.cap):
+                if self.cap is not None and self.result.new_rows >= self.cap:
+                    self.result.capped_rows += len(ids) - start
+                return ids[start:]
             self._ensure_time()
             changed = []
-            for record in self.lookup(group, False, None)["records"]:
+            for record in self.lookup(ids[start : start + LOOKUP_IDS], False, None)["records"]:
+                size += len(json.dumps(record, ensure_ascii=False, default=str))
                 if not self._owns_raw(record):
                     continue
                 excluded = None
@@ -596,9 +607,10 @@ class MergeSync:
                     excluded = "sample"
                 if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded):
                     changed.append(item)
-                    if stage:
-                        self.staged[item["id"]] = item
+                    if retry and _visible(item):
+                        self.admitted.add(item["id"])
             self._emit(changed)
+        return []
 
     def _keep_capped(self) -> None:
         checkpoint = self.result.checkpoint

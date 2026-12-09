@@ -3116,6 +3116,11 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     expect(&r, 0);
     let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
     assert!(warning.contains("next UTC day"), "{warning}");
+    assert!(warning.contains("next scheduled sync"), "{warning}");
+    assert!(
+        warning.contains("rerun `grad sources sync src_capped` if it has no schedule"),
+        "{warning}"
+    );
     // A repair (or full rescan, or replay) the schedule won't resume: repeat it.
     let r = run(
         sb.grad(url),
