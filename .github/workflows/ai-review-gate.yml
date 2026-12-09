@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@0c0f4433c658d63b08b7ec7f87b2342e789b9a79 # v1.0.1
+    uses: Gradiated/ai-review/.github/workflows/review.yml@817066b96e4f015d6ca1dcc86d0786afac3434b6 # v1.1.0
     permissions:
       actions: write
       contents: read
