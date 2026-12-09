@@ -3,8 +3,9 @@
 name: AI review gate
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["AI review trigger"]
+    types: [completed]
   issue_comment:
     types: [created]
   schedule:
@@ -30,18 +31,18 @@ permissions: {}
 
 concurrency:
   # Put issue_comment triggers in per-comment groups so unauthorized or unrelated
-  # PR comments can never cancel an in-flight pull_request_target review.
+  # PR comments can never cancel an in-flight PR review.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
-        format('ai-review-gate-{0}', github.event.pull_request.number || inputs.pr))
+        format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr))
     }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && github.actor != 'dependabot[bot]' }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0] != null }}
 
 jobs:
   ai-review:
-    uses: Gradiated/ai-review/.github/workflows/review.yml@817066b96e4f015d6ca1dcc86d0786afac3434b6 # v1.1.0
+    uses: Gradiated/ai-review/.github/workflows/review.yml@e3bee7cd98bbe8d7872192c100e15a7823b1a555 # v1.1.1
     permissions:
       actions: write
       contents: read
