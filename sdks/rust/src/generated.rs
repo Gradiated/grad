@@ -3528,7 +3528,6 @@ pub struct SourceSyncStats {
     pub from: Option<String>,
     pub to: Option<String>,
     pub reconciled_from: Option<String>,
-    pub checkpoint: BTreeMap<String, Value>,
     pub has_more: bool,
 }
 

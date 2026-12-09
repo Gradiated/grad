@@ -9,7 +9,7 @@ import {
   Sha256HexSchema,
 } from "./common.js";
 import { CompletionEvalReportSchema } from "./eval-report.js";
-import { SourceSyncStatsSchema } from "./source-sync.js";
+import { WorkerSourceSyncStatsSchema } from "./source-sync.js";
 import {
   EvalModeSchema,
   EvalRubricItemSchema,
@@ -793,7 +793,7 @@ export const CompleteJobRequestSchema = z
           description:
             "Source syncs: the new traces taken, which the source's max_records_per_day counts.",
         }),
-        sync: SourceSyncStatsSchema.optional(),
+        sync: WorkerSourceSyncStatsSchema.optional(),
         dataset_version: z.number().int().min(0).optional(),
       })
       .optional(),

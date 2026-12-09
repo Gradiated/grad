@@ -2518,7 +2518,6 @@ export interface SourceSyncStats {
   from: string | null;
   to: string | null;
   reconciledFrom: string | null;
-  checkpoint: Record<string, unknown>;
   hasMore: boolean;
 }
 

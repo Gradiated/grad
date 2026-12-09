@@ -39,6 +39,7 @@ import { log } from "../telemetry/log.js";
 import {
   isSyncPayload,
   syncPayloadOf,
+  syncStats,
   toPublicImport,
   type SyncPayload,
 } from "./imports.js";
@@ -100,8 +101,11 @@ const syncBudget = (source: SourceRecord, now: Date): number | null => {
   return caps.length > 0 ? Math.min(...caps) : null;
 };
 
-/** Ids a rebase holds in memory at most (its smaller side); past it the sync retries. */
-const MAX_REBASE_IDS = 1_000_000;
+/**
+ * Rows a rebase reads at most on each side (the sync's parts, the writes
+ * since its pin), inside POST /complete; past it the rebase is undecided.
+ */
+const MAX_REBASE_IDS = 100_000;
 const REBASE_CHUNK_ROWS = 16_384;
 
 /** Sources due per transaction; a tick takes up to TICK_BATCHES of them. */
@@ -232,13 +236,14 @@ export interface SourceService {
    * dataset's current one when nothing written since (another source, a
    * push, scores) touches an id the sync staged. On an `overlap` it is
    * `pinned`, and the commit refuses it with 409
-   * source_dataset_version_changed.
+   * source_dataset_version_changed (the worker repins). `busy` when that
+   * can't be decided (too much written since, a reset, legacy parts).
    */
   commitVersion(
     job: ImportJobRecord,
     pinned: number,
     staged: readonly DatasetPart[],
-  ): Promise<{ version: number; overlap: boolean }>;
+  ): Promise<{ version: number; overlap: boolean; busy: boolean }>;
   /**
    * A sync ended failed: record the error, back the schedule off, pause the
    * source after PAUSE_AFTER_FAILURES in a row, else queue a pending full sync.
@@ -272,16 +277,22 @@ export type SyncFailure =
   | "source_provider_removed"
   | ManifestFailure;
 
-/** A staged manifest that can't be read: the request's fault, not the source's. */
+/**
+ * Not the source's fault, so not counted (no back-off, no pause): a staged
+ * manifest that can't be read, or a dataset that changed too much during the
+ * sync to merge it safely (the next sync retries it; the watermark stays).
+ */
 type ManifestFailure =
   | "invalid_source_manifest"
   | "upload_incomplete"
-  | "upload_integrity_error";
+  | "upload_integrity_error"
+  | "source_dataset_busy";
 
 const MANIFEST_FAILURES: ReadonlySet<string> = new Set<ManifestFailure>([
   "invalid_source_manifest",
   "upload_incomplete",
   "upload_integrity_error",
+  "source_dataset_busy",
 ]);
 
 const SYNC_FAILURES: ReadonlySet<string> = new Set<string>([
@@ -422,39 +433,36 @@ export const createSourceService = (
   }
 
   /**
-   * Whether `staged` and `between` write no id in common. A reset or a legacy
-   * JSONL part in either, or too many ids to hold, counts as an overlap.
+   * Whether `staged` and `between` write an id in common. Undecided (null)
+   * when a part since the pin is a reset or legacy JSONL, or either side has
+   * more than MAX_REBASE_IDS rows.
    */
-  const disjoint = async (
+  const overlaps = async (
     staged: readonly DatasetPart[],
     between: readonly DatasetPart[],
-  ): Promise<boolean> => {
+  ): Promise<boolean | null> => {
+    const resets = between.some((part) => part.resets);
     // A sync that staged nothing overlaps nothing, unless a reset since
-    // dropped what it read (it then repins).
-    if (
-      staged.every((part) => part.rows === 0) &&
-      !between.some((part) => part.resets)
-    ) {
-      return true;
-    }
-    const parts = [...staged, ...between];
-    if (parts.some((part) => part.resets || part.format !== "parquet")) {
-      return false;
-    }
+    // dropped what it read.
+    if (staged.every((part) => part.rows === 0)) return resets ? null : false;
     const rows = (side: readonly DatasetPart[]) =>
       side.reduce((sum, part) => sum + part.rows, 0);
-    const [small, large] =
-      rows(staged) <= rows(between) ? [staged, between] : [between, staged];
-    if (rows(small) > MAX_REBASE_IDS) return false;
+    if (
+      resets ||
+      [...staged, ...between].some((part) => part.format !== "parquet") ||
+      rows(staged) > MAX_REBASE_IDS ||
+      rows(between) > MAX_REBASE_IDS
+    ) {
+      return null;
+    }
     const ids = new Set<string>();
-    for (const part of small) {
+    for (const part of staged) {
       for await (const id of partIds(part)) ids.add(id);
     }
-    if (ids.size === 0) return true;
-    for (const part of large) {
-      for await (const id of partIds(part)) if (ids.has(id)) return false;
+    for (const part of between) {
+      for await (const id of partIds(part)) if (ids.has(id)) return true;
     }
-    return true;
+    return false;
   };
 
   const lastSync = async (
@@ -504,7 +512,7 @@ export const createSourceService = (
             error: job.error,
             created_at: job.created_at,
             finished_at: job.finished_at,
-            ...(job.sync ? { sync: job.sync } : {}),
+            ...(job.sync ? { sync: syncStats(job.sync) } : {}),
           }
         : null,
       created_at: source.created_at,
@@ -1125,17 +1133,22 @@ export const createSourceService = (
         job.dataset_id,
       );
       if (!dataset || dataset.version <= pinned) {
-        return { version: pinned, overlap: false };
+        return { version: pinned, overlap: false, busy: false };
       }
       const between = await store.datasets.partsOf(
         dataset.id,
         dataset.version,
         pinned,
       );
+      const overlap = await overlaps(staged, between);
 
-      return (await disjoint(staged, between))
-        ? { version: dataset.version, overlap: false }
-        : { version: pinned, overlap: true };
+      return overlap === false
+        ? { version: dataset.version, overlap: false, busy: false }
+        : {
+            version: pinned,
+            overlap: overlap === true,
+            busy: overlap === null,
+          };
     },
 
     completeSync: async (job, { watermark, traces, sync }, outcome) => {

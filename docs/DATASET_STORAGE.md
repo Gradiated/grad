@@ -76,7 +76,7 @@ The provider snapshot replaces the previous provider mapping. Scores added by Gr
 continue to fold according to their write order. Rows with feedback but no eligible trace stay
 hidden until the sync can merge them with trace content.
 
-A sync waits in the queue (not on a worker, for at most 10 minutes; a replay always) until its
+A sync waits in the queue (not on a worker, for at most 10 minutes) until its
 dataset's latest version is folded, and pins the latest readable version. Only workers that
 declare the `source_merge_sync` claim capability get syncs, and only `dataset_provider_snapshots`
 workers get the jobs that read records (training runs, evals, folds, filters and exports): an
@@ -87,7 +87,9 @@ bounded batches and reads existing records from the pinned version. The publish 
 that the dataset still matches that version, commits the changed Parquet parts, and advances the
 source checkpoint. When other writers (another source, a push, scores) committed since, the sync
 rebases: it commits on top of them when none of their parts wrote an id it staged. An overlap is a
-lost race, which retries against a newer dataset version. An identical replay commits no parts and
+lost race, which retries against a newer dataset version. When the check can't be decided cheaply
+(more than 100k rows on either side, a reset, legacy JSONL parts), the sync fails without counting
+against the source, keeps its checkpoint, and the next sync retries it. An identical replay commits no parts and
 creates no dataset version. Timestamp repairs and recent reconciliation ranges use the same merge.
 Staged Langfuse manifests have an independent checkpoint.
 

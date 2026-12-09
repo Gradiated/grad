@@ -819,13 +819,16 @@ pub(crate) fn print_import(out: &Out, j: &ImportJob) {
         ));
         if j.status == ImportStatus::Completed && j.dataset_version.is_none() {
             out.line(if sync.deferred_rows > 0 {
-                "  Changes are deferred until the next publication."
+                format!(
+                    "  {} records wait for their trace content.",
+                    thousands(sync.deferred_rows)
+                )
             } else if sync.fetched_traces == 0 && sync.fetched_scores == 0 {
-                "  No provider objects matched the range and filters."
+                "  No provider objects matched the range and filters.".into()
             } else if sync.filtered_rows + sync.sampled_out_rows + sync.capped_rows > 0 {
-                "  No eligible dataset rows changed."
+                "  No eligible dataset rows changed.".into()
             } else {
-                "  The provider data did not change any dataset rows."
+                "  The provider data did not change any dataset rows.".into()
             });
         }
         out.line(format!(
@@ -843,9 +846,6 @@ pub(crate) fn print_import(out: &Out, j: &ImportJob) {
         }
         if let Some(from) = &sync.reconciled_from {
             out.line(format!("  Reconciled from: {from}"));
-        }
-        if !sync.checkpoint.is_empty() {
-            out.line(format!("  Checkpoint: {}", json!(sync.checkpoint)));
         }
         if sync.has_more {
             out.line("  More records remain in this sync range. The source can resume from its checkpoint.");

@@ -325,7 +325,9 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  * SYNC_FOLD_WAIT_SECONDS from when it was last queued (a requeue sets
  * updated_at, and waits again): a fold that keeps failing must not hold the
  * sync forever (it then runs, and fails visibly if it must). A mapping replay
- * always waits: it rereads the whole latest snapshot.
+ * too: it then replays the readable version, whose provider data the versions
+ * still to fold don't change (their syncs mapped with the current mapper, and
+ * pushes carry no provider data).
  */
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
@@ -333,8 +335,7 @@ const capableOf = (j: string, caps: string, now: string): string =>
      OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
    AND (${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
-         AND ((${j}.updated_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
-               AND ${j}.payload->'source'->>'replay' IS DISTINCT FROM 'true')
+         AND (${j}.updated_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
            OR NOT EXISTS (SELECT 1 FROM grad_datasets d
              WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version))))
    AND (${j}.kind <> 'dataset' OR ${j}.payload->>'op' IS DISTINCT FROM 'export'

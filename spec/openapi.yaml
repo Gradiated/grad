@@ -1737,9 +1737,6 @@ components:
             - string
             - "null"
           format: date-time
-        checkpoint:
-          type: object
-          additionalProperties: {}
         has_more:
           type: boolean
       required:
@@ -1755,7 +1752,6 @@ components:
         - from
         - to
         - reconciled_from
-        - checkpoint
         - has_more
     SourceSyncInvocation:
       type: object
@@ -7798,7 +7794,7 @@ components:
               minimum: 0
               description: "Source syncs: the new traces taken, which the source's max_records_per_day counts."
             sync:
-              $ref: "#/components/schemas/SourceSyncStats"
+              $ref: "#/components/schemas/WorkerSourceSyncStats"
             dataset_version:
               type: integer
               minimum: 0
@@ -7824,6 +7820,14 @@ components:
           additionalProperties: {}
       description: EvalReport as a worker sends it on completion. Optional sections that don't match the contract (or exceed
         64 KiB) are dropped with a warning instead of failing the run.
+    WorkerSourceSyncStats:
+      allOf:
+        - $ref: "#/components/schemas/SourceSyncStats"
+        - type: object
+          properties:
+            checkpoint:
+              type: object
+              additionalProperties: {}
     ArtifactDownloadUrl:
       type: object
       properties:

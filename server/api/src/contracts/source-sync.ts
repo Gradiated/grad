@@ -18,10 +18,14 @@ export const SourceSyncStatsSchema = z
     from: IsoTimestampSchema.nullable(),
     to: IsoTimestampSchema.nullable(),
     reconciled_from: IsoTimestampSchema.nullable(),
-    checkpoint: z.record(z.string(), z.unknown()),
     has_more: z.boolean(),
   })
   .openapi("SourceSyncStats");
+
+/** What a worker reports: the counts and its checkpoint (internal, never returned). */
+export const WorkerSourceSyncStatsSchema = SourceSyncStatsSchema.extend({
+  checkpoint: z.record(z.string(), z.unknown()).optional(),
+}).openapi("WorkerSourceSyncStats");
 
 export const SourceSyncInvocationSchema = z
   .object({

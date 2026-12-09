@@ -3072,6 +3072,22 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
                 repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
                 Reply::json(202, repair)
             }
+            ("POST", "/v1/sources/src_manifest/sync") => {
+                let mut manifest = queued(job("imp_m", true, 4), "active");
+                manifest["source"]["manifest"] = json!({"key": "m.json", "files": []});
+                Reply::json(202, manifest)
+            }
+            ("GET", "/v1/imports/imp_m") => {
+                let mut manifest = job("imp_m", true, 4);
+                manifest["source"]["manifest"] = json!({"key": "m.json", "files": []});
+                Reply::json(200, manifest)
+            }
+            ("GET", "/v1/imports/imp_d") => {
+                let mut deferred = job("imp_d", false, 0);
+                deferred["dataset_version"] = Value::Null;
+                deferred["sync"]["deferred_rows"] = json!(3);
+                Reply::json(200, deferred)
+            }
             ("GET", "/v1/imports/imp_r") => {
                 let mut repair = job("imp_r", true, 4);
                 repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
@@ -3140,6 +3156,21 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
     assert!(warning.contains("repeat the same command"), "{warning}");
     assert!(warning.contains("saved cursor"), "{warning}");
+    // A manifest import too; and feedback ahead of its traces waits for them.
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_manifest", "--wait", "--json"],
+    );
+    expect(&r, 0);
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("repeat the same command"), "{warning}");
+    let r = run(sb.grad(url), &["imports", "get", "imp_d"]);
+    expect(&r, 0);
+    assert!(
+        r.stdout.contains("3 records wait for their trace content"),
+        "{}",
+        r.stdout
+    );
 
     // --full while an incremental sync runs: waits for that one, then says the full one follows.
     let r = run(

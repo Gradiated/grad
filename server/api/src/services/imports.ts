@@ -158,6 +158,15 @@ export const syncPayloadOf = (
   return job.source;
 };
 
+/** A sync's counts without its checkpoint (internal: cursors, capped ids). */
+export const syncStats = (
+  sync: NonNullable<ImportJob["sync"]> & { checkpoint?: unknown },
+): NonNullable<ImportJob["sync"]> => {
+  const { checkpoint: _checkpoint, ...stats } = sync;
+
+  return stats;
+};
+
 export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   id: job.id,
   workspace_id: job.workspace_id,
@@ -167,7 +176,7 @@ export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   connector: job.connector,
   attempt: job.attempt,
   imported_count: job.imported_count,
-  ...(job.sync ? { sync: job.sync } : {}),
+  ...(job.sync ? { sync: syncStats(job.sync) } : {}),
   dropped_count: job.dropped_count,
   detected_scores: job.detected_scores,
   drop_reasons: job.drop_reasons,
@@ -807,7 +816,7 @@ export const createImportService = (
               status: "completed",
               finished_at: now,
               imported_count: summary.sync?.new_rows ?? staged.count,
-              ...(summary.sync ? { sync: summary.sync } : {}),
+              ...(summary.sync ? { sync: syncStats(summary.sync) } : {}),
               dropped_count: staged.dropped + summary.dropped_count,
               detected_scores: [
                 ...new Set([
@@ -843,12 +852,28 @@ export const createImportService = (
         // moved again) checks again; only an overlap refuses the sync.
         const rebase =
           pinned === undefined
-            ? { version: summary.dataset_version, overlap: true }
+            ? { version: summary.dataset_version, overlap: true, busy: false }
             : await collaborators.sources.commitVersion(
                 job,
                 pinned,
                 staged.parts,
               );
+        if (rebase.busy) {
+          // Not decidable within bounds: the sync fails uncounted, keeping
+          // its watermark, and the next sync fetches the same objects again.
+          return done(
+            await close(
+              job,
+              {
+                status: "failed",
+                finished_at: now,
+                error:
+                  "The dataset changed too much during this sync to merge safely; the next sync will retry.",
+              },
+              { syncFailure: "source_dataset_busy" },
+            ),
+          );
+        }
         try {
           committed = await commit(rebase.version);
         } catch (error) {

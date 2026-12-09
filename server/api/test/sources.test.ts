@@ -754,11 +754,14 @@ describe("sources", () => {
       import_summary: { watermark: sync.checkpoint, dataset_version: 1, sync },
     });
     expect(applied.status).toBe(200);
+    // Its counts, without the checkpoint (cursors and capped ids stay internal).
+    const { checkpoint: _checkpoint, ...counts } = sync;
     expect(applied.body.import).toMatchObject({
       imported_count: 1,
       dataset_version: 2,
-      sync,
+      sync: counts,
     });
+    expect(applied.body.import?.sync).not.toHaveProperty("checkpoint");
     expect(
       (
         await sql("SELECT watermark FROM grad_sources WHERE id = $1", [
@@ -829,19 +832,74 @@ describe("sources", () => {
     const done = await emptySync(first);
     expect([done.status, done.body.import?.status]).toEqual([200, "completed"]);
 
-    // A reset since the pin dropped what the sync read: it repins. (The
-    // unfolded legacy version holds the sync in the queue for 10 minutes.)
+    // A reset since the pin dropped what the sync read: the rebase can't be
+    // decided, so the sync fails without counting against the source.
     t.clock.advanceSeconds(61);
     await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
     t.clock.advanceSeconds(601);
     const second = (await worker.claim({ kinds: ["import"] }))!;
     expect(second.import?.source.dataset_version).toBe(0);
     await legacy("reset", true);
-    const refused = await emptySync(second);
-    expect([
-      refused.status,
-      (refused.body as unknown as { code: string }).code,
-    ]).toEqual([409, "source_dataset_version_changed"]);
+    const busy = await emptySync(second);
+    expect([busy.status, busy.body.import?.status]).toEqual([200, "failed"]);
+    expect(busy.body.import?.error).toContain("changed too much");
+    expect(await getSource(source.id)).toMatchObject({
+      consecutive_failures: 0,
+      status: "active",
+    });
+  });
+
+  it("fails a sync uncounted when too much was written since its pin to rebase it", async () => {
+    const source = (await addSource()).body;
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    const job = await claimImport();
+    await worker.records(job, 0, [record("synced")]);
+    const dataset = await t.deps.store.datasets.get(
+      WORKSPACE_A,
+      "support-prod",
+    );
+    // More rows written since the pin than a rebase reads in a request.
+    await t.deps.store.datasets.appendVersion({
+      datasetId: dataset!.id,
+      parts: [
+        {
+          key: `ws/${WORKSPACE_A}/datasets/big.parquet`,
+          count: 200_001,
+          resets: false,
+          sha256: "1".repeat(64),
+          bytes: 1,
+          format: "parquet",
+          rows: 200_001,
+          updates: 0,
+          min_ts: null,
+          max_ts: null,
+          score_names: [],
+        },
+      ],
+    });
+    const done = await worker.complete(job, {
+      status: "completed",
+      import_summary: {
+        watermark: SYNC_STATS.checkpoint,
+        dataset_version: 0,
+        sync: SYNC_STATS,
+      },
+    });
+    expect([done.status, done.body.import?.status]).toEqual([200, "failed"]);
+    expect(await getSource(source.id)).toMatchObject({
+      consecutive_failures: 0,
+      status: "active",
+      last_error:
+        "The dataset changed too much during this sync to merge safely; the next sync will retry.",
+    });
+    // The watermark stays, so the next sync fetches the same objects again.
+    expect(
+      (
+        await sql("SELECT watermark FROM grad_sources WHERE id = $1", [
+          source.id,
+        ])
+      )[0]?.watermark,
+    ).toBeNull();
   });
 
   it("rebases again when a write lands between the rebase check and the commit", async () => {
@@ -856,7 +914,11 @@ describe("sources", () => {
     // The check finds the dataset unmoved; then another writer commits.
     const sources = t.services.sources;
     const check = sources.commitVersion;
-    const checks: Array<{ version: number; overlap: boolean }> = [];
+    const checks: Array<{
+      version: number;
+      overlap: boolean;
+      busy: boolean;
+    }> = [];
     sources.commitVersion = async (...args) => {
       const result = await check(...args);
       checks.push(result);
@@ -879,8 +941,8 @@ describe("sources", () => {
       sources.commitVersion = check;
     }
     expect(checks).toEqual([
-      { version: 0, overlap: false },
-      { version: 1, overlap: false },
+      { version: 0, overlap: false, busy: false },
+      { version: 1, overlap: false, busy: false },
     ]);
   });
 
@@ -1032,6 +1094,24 @@ describe("sources", () => {
     expect(
       (await addSource({ provider: LANGFUSE, sample_rate: 0 })).body.code,
     ).toBe("validation_error");
+    // Langfuse can't be asked for a metadata key with a comma: refused, on
+    // create and update, rather than a filter that never matches.
+    const comma = { metadata: { "team,region": "eu" } };
+    const refused = await bad({ ...LANGFUSE, filters: comma });
+    expect(refused).toMatchObject({
+      status: 422,
+      code: "source_filter_invalid",
+    });
+    expect(refused.detail).toContain("'team,region'");
+    const plain = (await addSource({ provider: LANGFUSE })).body;
+    const patched = await t.json<{ code: string }>(`/v1/sources/${plain.id}`, {
+      method: "PATCH",
+      body: { filters: comma },
+    });
+    expect([patched.status, patched.body.code]).toEqual([
+      422,
+      "source_filter_invalid",
+    ]);
 
     const created = await addSource({
       provider: {
@@ -1360,22 +1440,19 @@ describe("sources", () => {
     });
     expect(closed.status).toBe(200);
 
-    // A mapping replay rereads the whole latest snapshot: it waits for the
-    // fold however long that takes.
+    // A mapping replay too: past the bound it replays the readable version.
     t.clock.advanceSeconds(61);
     const replay = await t.json(`/v1/sources/${source.id}/sync`, {
       body: { replay: true },
     });
     expect(replay.status).toBe(202);
-    t.clock.advanceSeconds(3600);
+    t.clock.advanceSeconds(599);
     expect(await other.claim({ kinds: ["import"] })).toBeNull();
-    await sql(
-      "UPDATE grad_datasets SET ready_version = version WHERE name = 'support-prod'",
-    );
+    t.clock.advanceSeconds(2);
     const replaying = await other.claim({ kinds: ["import"] });
     expect(replaying?.import?.source).toMatchObject({
       replay: true,
-      dataset_version: 1,
+      dataset_version: 0,
     });
   });
 

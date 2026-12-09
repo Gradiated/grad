@@ -5192,20 +5192,19 @@ const (
 
 // SourceSyncStats is generated from the OpenAPI schema.
 type SourceSyncStats struct {
-	FetchedTraces  int            `json:"fetched_traces"`
-	FetchedScores  int            `json:"fetched_scores"`
-	NewRows        int            `json:"new_rows"`
-	UpdatedRows    int            `json:"updated_rows"`
-	FilteredRows   int            `json:"filtered_rows"`
-	DeferredRows   int            `json:"deferred_rows"`
-	SampledOutRows int            `json:"sampled_out_rows"`
-	CappedRows     int            `json:"capped_rows"`
-	ErrorCount     int            `json:"error_count"`
-	From           *string        `json:"from"`
-	To             *string        `json:"to"`
-	ReconciledFrom *string        `json:"reconciled_from"`
-	Checkpoint     map[string]any `json:"checkpoint"`
-	HasMore        bool           `json:"has_more"`
+	FetchedTraces  int     `json:"fetched_traces"`
+	FetchedScores  int     `json:"fetched_scores"`
+	NewRows        int     `json:"new_rows"`
+	UpdatedRows    int     `json:"updated_rows"`
+	FilteredRows   int     `json:"filtered_rows"`
+	DeferredRows   int     `json:"deferred_rows"`
+	SampledOutRows int     `json:"sampled_out_rows"`
+	CappedRows     int     `json:"capped_rows"`
+	ErrorCount     int     `json:"error_count"`
+	From           *string `json:"from"`
+	To             *string `json:"to"`
+	ReconciledFrom *string `json:"reconciled_from"`
+	HasMore        bool    `json:"has_more"`
 }
 
 // SourceSyncStatus is an enumeration of allowed values.

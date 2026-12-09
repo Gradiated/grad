@@ -2288,7 +2288,6 @@ SourceSyncStats = TypedDict(
         "from": "str | None",
         "to": "str | None",
         "reconciled_from": "str | None",
-        "checkpoint": "dict[str, Any]",
         "has_more": "bool",
     },
 )
@@ -3088,6 +3087,8 @@ WhoamiResponse = TypedDict(
     },
 )
 
+WorkerSourceSyncStats: TypeAlias = "SourceSyncStats"
+
 ListApiKeysResponse = TypedDict(
     "ListApiKeysResponse",
     {
@@ -3421,7 +3422,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SourceRecordsResponse": frozenset({"cursor", "records"}),
     "SourceSync": frozenset({"created_at", "dataset_version", "error", "finished_at", "full", "import_id", "status", "sync"}),
     "SourceSyncInvocation": frozenset({"disposition", "retry_after_seconds"}),
-    "SourceSyncStats": frozenset({"capped_rows", "checkpoint", "deferred_rows", "error_count", "fetched_scores", "fetched_traces", "filtered_rows", "from", "has_more", "new_rows", "reconciled_from", "sampled_out_rows", "to", "updated_rows"}),
+    "SourceSyncStats": frozenset({"capped_rows", "deferred_rows", "error_count", "fetched_scores", "fetched_traces", "filtered_rows", "from", "has_more", "new_rows", "reconciled_from", "sampled_out_rows", "to", "updated_rows"}),
     "SplitSpec": frozenset({"eval_fraction", "seed", "strategy"}),
     "StableReinforceLoss": frozenset({"clip_high", "clip_low", "kl_coef", "scale", "type"}),
     "SyncSourceRequest": frozenset({"from", "full", "manifest", "replay", "to"}),
