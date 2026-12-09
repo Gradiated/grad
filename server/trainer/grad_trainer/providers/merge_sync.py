@@ -438,14 +438,19 @@ class MergeSync:
         if old is not None:
             # Retain feedback written through Grad independently of these provider objects,
             # hidden or not, so it is there when the record is visible again.
+            # A provider value replaces it only when the provider's own value changed.
             mapped = self.provider.map_objects(old_objects, record_id=rid) or {}
-            old_scores = old.get("scores") or {}
-            mapped_scores = mapped.get("scores") or {}
-            external = {name: score for name, score in old_scores.items() if mapped_scores.get(name) != score}
-            if external:
-                record["scores"] = {**external, **(record.get("scores") or {})}
-            if old.get("expected_output") != mapped.get("expected_output") and "expected_output" in old:
-                record.setdefault("expected_output", old["expected_output"])
+            before, after = mapped.get("scores") or {}, record.get("scores") or {}
+            scores = dict(after)
+            for name, score in (old.get("scores") or {}).items():
+                if before.get(name) != score and (name not in after or after[name] == before.get(name)):
+                    scores[name] = score
+            if scores:
+                record["scores"] = scores
+            expected = old.get("expected_output")
+            if "expected_output" in old and expected != mapped.get("expected_output"):
+                if record.get("expected_output") in (None, mapped.get("expected_output")):
+                    record["expected_output"] = expected
         if record == old:
             return None
         if error := record_error(record):

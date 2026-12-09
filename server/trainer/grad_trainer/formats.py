@@ -152,6 +152,9 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
                 record[k] = row[k]
     else:
         record = {k: row[k] for k in NATIVE_FIELDS if row.get(k) is not None}
+    if isinstance(row.get("raw"), dict):
+        # Provider payloads of an export made with include_raw; other "raw" columns are data.
+        record["raw"] = row["raw"]
     if "messages" in record:
         raw_msgs = record["messages"]
         record["messages"] = (

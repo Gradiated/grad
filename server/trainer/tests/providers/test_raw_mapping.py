@@ -272,3 +272,34 @@ class ManifestTests(unittest.TestCase):
                     self.assertEqual(summary.watermark, published)
             self.assertEqual(downloads.count(key), 2)
             self.assertEqual([url for url in downloads if url != key], [file["key"] for file in files])
+
+    def test_a_continuation_does_not_reopen_completed_export_files(self):
+        with TemporaryDirectory() as directory:
+            paths, files = {}, []
+            for name, count in (("a", 1), ("b", 2)):
+                path = Path(directory) / f"{name}.jsonl"
+                rows = [{"id": f"{name}{i}", "trace_id": f"{name}{i}", "project_id": "project", "start_time": iso(NOW)} for i in range(count)]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                key = f"exports/project/observations_v2/{name}.jsonl"
+                paths[key] = path
+                files.append({"key": key, "table": "observations_v2", "format": "jsonl-raw", "rowCount": count, "sizeBytes": path.stat().st_size})
+            manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)}, "files": files}
+            opened = []
+
+            def provider():
+                p = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, lambda key: opened.append(key) or paths[key])
+                p.page_size = 1
+                return p
+
+            cursor, ids, per_page = None, [], []
+            for _ in range(3):
+                opened.clear()
+                page = provider().fetch_traces(None, cursor)
+                ids += [row["id"] for row in page.items]
+                per_page.append(list(opened))
+                cursor = page.cursor
+            self.assertEqual(ids, ["a0", "b0", "b1"])
+            self.assertEqual(per_page[1:], [[files[1]["key"]]] * 2)
+            self.assertIsNone(provider().fetch_traces(None, cursor).cursor)
+            legacy = json.dumps({**json.loads(cursor), "offset": 2, "file": None})
+            self.assertEqual([row["id"] for row in provider().fetch_traces(None, legacy).items], ["a0"])

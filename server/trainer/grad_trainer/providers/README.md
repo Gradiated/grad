@@ -69,15 +69,18 @@ holds its own costs.
 
 The `manifest` option of `POST /v1/sources/{id}/sync` accepts a completed enriched
 Langfuse manifest. Stage its JSON and the nonempty `observations_v2` and `scores` files
-through `POST /v1/uploads` with `purpose: "dataset_import"`. Supply the manifest's original
-object key and upload ID, then each file's original object key and upload ID in `files`.
-The worker resolves the manifest's file keys against those staged uploads. It supports
-Parquet and JSONL, including gzip. Importing uses the same mapper and Parquet merge as the
-API. Its checkpoint is separate from the forward API checkpoint. A sync whose batch stops
-early (`has_more`) is continued with the same manifest at once, unless it hit the source's
+through `POST /v1/uploads` with `purpose: "dataset_import"`. Supply the manifest's
+original object key and upload ID, then each file's original object key and upload ID in
+`files`. The worker resolves the manifest's file keys against those staged uploads. It
+supports Parquet and JSONL, including gzip. Importing uses the same mapper and Parquet
+merge as the API. Its checkpoint is separate from the forward API checkpoint and records
+the file and row reached, so a continuation does not reopen completed files. Export rows
+carry fewer fields than the API: an export object of a revision already stored adds its
+fields to the stored object instead of replacing it. A sync whose batch stops early
+(`has_more`) is continued with the same manifest at once, unless it hit the source's
 record cap. A different manifest replaces an unfinished one, and the sync reports the
-abandoned manifest. Langfuse blob exports do not contain
-correction scores, so continue API reconciliation when you use corrections.
+abandoned manifest. Langfuse blob exports do not contain correction scores, so continue
+API reconciliation when you use corrections.
 
 ## Adding an adapter
 

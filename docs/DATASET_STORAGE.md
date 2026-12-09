@@ -78,8 +78,11 @@ hidden until the sync can merge them with trace content.
 
 A sync is claimed only once its dataset's latest version is folded, and pins that version: it
 waits in the queue, not on a worker, so the fold it needs can run on the same worker. Only workers
-that declare the `source_merge_sync` claim capability get syncs (and only `export_include_raw`
-workers get exports), so an older worker never runs one during an upgrade. The worker stages
+that declare the `source_merge_sync` claim capability get syncs, only `dataset_provider_snapshots`
+workers get folds, filters and exports (an older fold would ignore a sync's provider snapshot
+and pending rows), and exports also need `export_include_raw`, so an older worker never runs one during an
+upgrade. Records a legacy scheduled sync left waiting are published at a merge sync's first
+lookup, which then repins to the new version. The worker stages
 bounded batches and reads existing records from the pinned version. The publish transaction checks
 that the dataset still matches that version, commits the changed Parquet parts, and advances the
 source checkpoint. When other writers (another source, a push, scores) committed since, the sync

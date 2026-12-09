@@ -2246,9 +2246,13 @@ export interface DatasetJobPayload {
     format?: "jsonl" | "parquet";
     include_raw?: boolean;
   } | null;
-  /** Export jobs: the files written (job blobs), once completed. */
+  /**
+   * Once completed: an export's files (job blobs); a filter's view version it
+   * published (no files).
+   */
   result: {
     files: Array<{ key: string; bytes: number; rows: number }>;
+    version?: number;
   } | null;
 }
 

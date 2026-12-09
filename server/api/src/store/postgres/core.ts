@@ -597,8 +597,9 @@ export const createDatasetRepository = (
            ORDER BY version DESC LIMIT $3
          )
          SELECT v.*, p.written_rows, j.payload->'sync' AS sync_counts,
-                COALESCE(j.id, e.id) AS job_id, j.payload->'source'->>'provider' AS provider,
+                COALESCE(j.id, e.id, f.id) AS job_id, j.payload->'source'->>'provider' AS provider,
                 CASE WHEN v.version = 0 THEN 'created'
+                     WHEN f.id IS NOT NULL THEN 'filter'
                      WHEN p.is_sync THEN 'sync'
                      WHEN j.kind = 'import' THEN 'import'
                      WHEN e.id IS NOT NULL OR p.only_updates THEN 'score'
@@ -621,6 +622,13 @@ export const createDatasetRepository = (
              AND dataset_version < scored_dataset_version
            ORDER BY id DESC LIMIT 1
          ) e ON p.only_updates
+         LEFT JOIN LATERAL (
+           -- A view's filter job publishes its matches as a version (grad_jobs_dataset_filter_idx).
+           SELECT id FROM grad_jobs
+           WHERE kind = 'dataset' AND payload->>'op' = 'filter' AND payload->>'dataset_id' = $1
+             AND status = 'completed' AND payload->'result'->>'version' = v.version::text
+           ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT 1
+         ) f ON d.metadata ? 'view'
          ORDER BY v.version DESC`,
         [datasetId, before, limit],
       );

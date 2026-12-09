@@ -224,14 +224,15 @@ export interface SourceService {
   /**
    * The version a merge sync that pinned `pinned` commits on top of: the
    * dataset's current one when nothing written since (another source, a
-   * push, scores) touches an id the sync staged, else `pinned` (the commit
-   * then refuses it with 409 source_dataset_version_changed).
+   * push, scores) touches an id the sync staged. On an `overlap` it is
+   * `pinned`, and the commit refuses it with 409
+   * source_dataset_version_changed.
    */
   commitVersion(
     job: ImportJobRecord,
     pinned: number,
     staged: readonly DatasetPart[],
-  ): Promise<number>;
+  ): Promise<{ version: number; overlap: boolean }>;
   /**
    * A sync ended failed: record the error, back the schedule off, pause the
    * source after PAUSE_AFTER_FAILURES in a row, else queue a pending full sync.
@@ -577,19 +578,22 @@ export const createSourceService = (
    * source's row lock): when no scheduled sync will (a removed schedule, a
    * paused or removed source), the records must not wait forever.
    */
-  const commitWaiting = async (source: SourceRecord): Promise<void> => {
-    if (source.pending_records === 0 && source.last_version_at === null) return;
+  const commitWaiting = async (source: SourceRecord): Promise<boolean> => {
+    if (source.pending_records === 0 && source.last_version_at === null) {
+      return false;
+    }
     const dataset = await store.datasets.commitSettled({
       datasetId: source.dataset_id,
       sourceId: source.id,
     });
-    if (dataset) {
-      await store.sources.update(source.id, {
-        pending_records: 0,
-        last_version_at: clock.now().toISOString(),
-      });
-      await requestFold?.(dataset);
-    }
+    if (!dataset) return false;
+    await store.sources.update(source.id, {
+      pending_records: 0,
+      last_version_at: clock.now().toISOString(),
+    });
+    await requestFold?.(dataset);
+
+    return true;
   };
 
   const resume = (source: SourceRecord) =>
@@ -916,25 +920,10 @@ export const createSourceService = (
         source.dataset_id,
       );
       if (!dataset) throw notFound("dataset", source.dataset_id);
-      if (payload.manifest && source.integration_name !== null) {
-        const integration = await integrations
-          .byName(source.workspace_id, source.integration_name)
-          .catch((error: unknown) => {
-            if (
-              error instanceof ApiError &&
-              error.code === "integration_not_found"
-            )
-              throw integrationDeleted(source);
-            throw error;
-          });
-        if (integration.id !== source.integration_id)
-          throw integrationDeleted(source);
-        host = integration.host;
-      } else if (
-        source.integration_id !== null &&
-        !payload.replay &&
-        !payload.manifest
-      ) {
+      // A manifest's records are keyed by the integration's host like an API
+      // sync's, so it resolves the integration the same way (by id); it reads
+      // staged files, never the provider, so it gets no key.
+      if (source.integration_id !== null && !payload.replay) {
         const resolved = await integrations
           .credentials(source.workspace_id, source.integration_id, {
             use: `${source.provider} source`,
@@ -948,8 +937,9 @@ export const createSourceService = (
           });
         if (!resolved) throw integrationDeleted(source);
         host = resolved.record.host;
-        secret = resolved.value;
+        secret = payload.manifest ? null : resolved.value;
       }
+      if (payload.manifest && host === null) throw integrationDeleted(source);
 
       const manifest = payload.manifest;
       const staged = async (uploadId: string, limit?: number) => {
@@ -1028,14 +1018,18 @@ export const createSourceService = (
         job.workspace_id,
         job.dataset_id,
       );
-      if (!dataset || dataset.version <= pinned) return pinned;
+      if (!dataset || dataset.version <= pinned) {
+        return { version: pinned, overlap: false };
+      }
       const between = await store.datasets.partsOf(
         dataset.id,
         dataset.version,
         pinned,
       );
 
-      return (await disjoint(staged, between)) ? dataset.version : pinned;
+      return (await disjoint(staged, between))
+        ? { version: dataset.version, overlap: false }
+        : { version: pinned, overlap: true };
     },
 
     completeSync: async (job, { watermark, traces, sync }, outcome) => {
@@ -1200,14 +1194,23 @@ export const createSourceService = (
           "The source no longer owns this sync.",
         );
       }
+      // Records a legacy scheduled sync left waiting (version_interval) are
+      // published now, after this sync pinned its version: it repins, or it
+      // couldn't see their ids and would stage the same traces again.
       if (current.pending_records > 0) {
-        await store.transaction(async () => {
+        const published = await store.transaction(async () => {
           const locked = await store.sources.lock(
             job.workspace_id,
             source.source_id,
           );
-          if (locked?.sync_job_id === job.id) await commitWaiting(locked);
+          return locked?.sync_job_id === job.id && commitWaiting(locked);
         });
+        if (published) {
+          throw conflict(
+            "source_dataset_version_changed",
+            "Records waiting for this source's next version were published. Retry against the latest dataset version.",
+          );
+        }
       }
       const dataset = await store.datasets.getById(
         job.workspace_id,

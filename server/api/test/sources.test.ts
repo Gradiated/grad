@@ -788,6 +788,46 @@ describe("sources", () => {
     ).toBe(2);
   });
 
+  it("rebases again when a write lands between the rebase check and the commit", async () => {
+    const source = (await addSource()).body;
+    await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
+    const job = await claimImport();
+    expect((await worker.records(job, 0, [record("synced")])).status).toBe(200);
+    const dataset = await t.deps.store.datasets.get(
+      WORKSPACE_A,
+      "support-prod",
+    );
+    // The check finds the dataset unmoved; then another writer commits.
+    const sources = t.services.sources;
+    const check = sources.commitVersion;
+    const checks: Array<{ version: number; overlap: boolean }> = [];
+    sources.commitVersion = async (...args) => {
+      const result = await check(...args);
+      checks.push(result);
+      if (checks.length === 1) {
+        await t.deps.store.datasets.appendVersion({
+          datasetId: dataset!.id,
+          parts: [],
+        });
+      }
+      return result;
+    };
+    try {
+      const done = await worker.complete(job, {
+        status: "completed",
+        import_summary: { dataset_version: 0, sync: SYNC_STATS },
+      });
+      expect(done.status).toBe(200);
+      expect(done.body.import).toMatchObject({ dataset_version: 2 });
+    } finally {
+      sources.commitVersion = check;
+    }
+    expect(checks).toEqual([
+      { version: 0, overlap: false },
+      { version: 1, overlap: false },
+    ]);
+  });
+
   it("rebases a sync over writes to other records since its pinned version", async () => {
     const source = (await addSource()).body;
     await t.json(`/v1/sources/${source.id}/sync`, { body: {} });
@@ -1696,6 +1736,54 @@ describe("sources", () => {
     );
     expect(failed.body.status).toBe("failed");
     expect(failed.body.error).toContain("was removed");
+  });
+
+  it("repins a merge sync after publishing what a legacy scheduled sync left waiting", async () => {
+    const source = (
+      await addSource({
+        provider: LANGFUSE,
+        schedule: "* * * * *",
+        version_interval: 600,
+      })
+    ).body as { id: string };
+    // Legacy scheduled syncs (no merge summary): the second one's record waits.
+    for (const id of ["t1", "legacy-1"]) {
+      t.clock.advanceSeconds(61);
+      expect(await t.services.sources.tick(t.clock.now())).toBe(1);
+      const job = await claimImport();
+      await worker.records(job, 0, [record(id)]);
+      await worker.complete(job, {
+        status: "completed",
+        import_summary: { watermark: null },
+      });
+    }
+    expect(await getSource(source.id)).toMatchObject({ pending_records: 1 });
+
+    // An upgraded worker's sync pins version 1, which lacks legacy-1: its
+    // first lookup publishes the waiting record and sends it back to repin.
+    t.clock.advanceSeconds(61);
+    await t.json(`/v1/sources/${source.id}/sync`, { body: { full: true } });
+    const job = await claimImport();
+    expect(job.import?.source.dataset_version).toBe(1);
+    const lookup = (version: number, j = job) =>
+      worker.call<{ code: string; records: Array<{ id: string }> }>(
+        `/v1/trainer-jobs/${j.id}/source-records`,
+        { ...worker.ref(j), version, ids: ["legacy-1"] },
+      );
+    const stale = await lookup(1);
+    expect([stale.status, stale.body.code]).toEqual([
+      409,
+      "source_dataset_version_changed",
+    ]);
+    expect(await getSource(source.id)).toMatchObject({ pending_records: 0 });
+    await worker.complete(job, { status: "abandoned", reason: "worker_error" });
+
+    const repinned = await claimImport();
+    expect(repinned.id).toBe(job.id);
+    expect(repinned.import?.source.dataset_version).toBe(2);
+    const found = await lookup(2, repinned);
+    expect(found.status).toBe(200);
+    expect(found.body.records.map((r) => r.id)).toEqual(["legacy-1"]);
   });
 
   it("commits a scheduled sync's version at most every version_interval; manual syncs and removal commit (r8-sources)", async () => {

@@ -824,21 +824,23 @@ export const createImportService = (
         });
       let committed: Awaited<ReturnType<typeof commit>> | undefined;
       for (let tries = 1; committed === undefined; tries += 1) {
-        const expected =
+        // A write that lands after the rebase check (the dataset moved, or
+        // moved again) checks again; only an overlap refuses the sync.
+        const rebase =
           pinned === undefined
-            ? summary.dataset_version
+            ? { version: summary.dataset_version, overlap: true }
             : await collaborators.sources.commitVersion(
                 job,
                 pinned,
                 staged.parts,
               );
         try {
-          committed = await commit(expected);
+          committed = await commit(rebase.version);
         } catch (error) {
           const raced =
             error instanceof ApiError &&
             error.code === "source_dataset_version_changed" &&
-            expected !== pinned &&
+            !rebase.overlap &&
             tries < 3;
           if (!raced) throw error;
         }

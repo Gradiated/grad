@@ -12,7 +12,7 @@ from ..errors import SourceAPIChangedError
 from ..sources import file_rows
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import LangfuseProvider
-from .raw import ProviderObject, content_hash
+from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 
@@ -70,7 +70,7 @@ class LangfuseManifestProvider(LangfuseProvider):
 
     def trace_object(self, raw: Raw) -> ProviderObject | None:
         obj = super().trace_object(raw)
-        return replace(obj, omissions=("fields_limited_by_export",)) if obj is not None else None
+        return replace(obj, omissions=(FIELDS_LIMITED,)) if obj is not None else None
 
     def _page(self, table: str, since: str | None, cursor: str | None) -> Page:
         checkpoint = self._decode(since)
@@ -82,17 +82,13 @@ class LangfuseManifestProvider(LangfuseProvider):
         prior = self._decode(cursor)
         if cursor and (prior is None or prior["key"] != self.key or prior["digest"] != self.digest):
             raise SourceAPIChangedError("Langfuse manifest cursor does not match this export")
-        offset = prior["offset"] if prior else 0
+        # The file and the rows read in it; a cursor of the earlier table-wide form restarts.
+        position = (prior["file"], prior["row"]) if prior and "file" in prior else (0, 0)
         cached = self._streams.get(table)
-        if cached and cached[0] == offset:
-            feed = cached[1]
-        else:
-            feed = self._rows(table)
-            if offset:
-                next(itertools.islice(feed, offset - 1, None), None)
+        feed = cached[1] if cached and cached[0] == position else self._rows(table, position)
         items = []
         size = 0
-        for item in itertools.islice(feed, self.page_size):
+        for position, item in itertools.islice(feed, self.page_size):
             items.append(item)
             size += len(json.dumps(item, ensure_ascii=False).encode())
             if size >= MAX_PAGE_BYTES:
@@ -100,18 +96,22 @@ class LangfuseManifestProvider(LangfuseProvider):
         else:
             if len(items) < self.page_size:
                 self._streams.pop(table, None)
-                resume = since if checkpoint and checkpoint.get("until", "") > self.window[1] else self._encode(0)
+                resume = since if checkpoint and checkpoint.get("until", "") > self.window[1] else self._encode((0, 0))
                 return Page(items, resume=resume)
 
-        offset += len(items)
-        self._streams[table] = (offset, feed)
-        return Page(items, self._encode(offset))
+        self._streams[table] = (position, feed)
+        return Page(items, self._encode(position))
 
-    def _rows(self, table: str) -> Iterator[Raw]:
-        for entry in self.files:
-            if entry.table != table:
+    def _rows(self, table: str, start: tuple[int, int]) -> Iterator[tuple[tuple[int, int], Raw]]:
+        """The table's rows from ``start`` (file index, rows read in it), each with the
+        position after it. Files before ``start`` are not opened."""
+        first, skip = start
+        for index, entry in enumerate(self.files):
+            if entry.table != table or index < first:
                 continue
             if entry.size == 0 and entry.row_count == 0 and entry.format == "jsonl":
+                continue
+            if index == first and entry.row_count is not None and skip >= entry.row_count:
                 continue
             path = self.open_file(entry.key)
             if path.stat().st_size != entry.size:
@@ -123,13 +123,18 @@ class LangfuseManifestProvider(LangfuseProvider):
                 if row.get("project_id", self.project_id) != self.project_id:
                     raise SourceAPIChangedError("Langfuse export contains a row from a different project")
                 count += 1
+                if index == first and count <= skip:
+                    continue
                 # Arrow exports can contain timestamps and fixed-precision decimals.
-                yield json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
+                yield (index, count), json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
             if entry.row_count is not None and count != entry.row_count:
                 raise SourceAPIChangedError(f"Langfuse {table} export row count differs from the completed manifest")
 
-    def _encode(self, offset: int) -> str:
-        return json.dumps({"key": self.key, "digest": self.digest, "offset": offset, "until": self.window[1]}, separators=(",", ":"))
+    def _encode(self, position: tuple[int, int]) -> str:
+        file, row = position
+        return json.dumps(
+            {"key": self.key, "digest": self.digest, "file": file, "row": row, "until": self.window[1]}, separators=(",", ":")
+        )
 
     @staticmethod
     def _decode(cursor: str | None) -> Raw | None:
@@ -139,11 +144,12 @@ class LangfuseManifestProvider(LangfuseProvider):
             value = json.loads(cursor)
         except ValueError:
             return None
-        if (
-            isinstance(value, dict) and isinstance(value.get("key"), str) and isinstance(value.get("digest"), str)
-            and type(value.get("offset")) is int and value["offset"] >= 0
-        ):
+        if not (isinstance(value, dict) and isinstance(value.get("key"), str) and isinstance(value.get("digest"), str)):
+            return None
+        if all(type(value.get(name)) is int and value[name] >= 0 for name in ("file", "row")):
             return value
+        if type(value.get("offset")) is int and value["offset"] >= 0:
+            return {k: v for k, v in value.items() if k not in ("file", "row")}  # the earlier form
         return None
 
 

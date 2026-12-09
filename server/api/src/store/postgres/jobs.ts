@@ -314,8 +314,9 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
 
 /**
  * A worker may run job `j` (alias) given its declared capabilities
- * (`caps`, text[]): provider syncs and exports only on workers that declare
- * them. A provider sync also waits in the queue, not on a lease, while its
+ * (`caps`, text[]): provider syncs and dataset jobs only on workers that
+ * declare them (an older worker's fold would ignore a provider sync's
+ * snapshot and pending rows). A provider sync also waits in the queue, not on a lease, while its
  * dataset has a committed version still to fold: it pins that version, and on
  * a single worker it would otherwise hold the slot the fold needs.
  */
@@ -324,8 +325,10 @@ const capableOf = (j: string, caps: string): string =>
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
          AND NOT EXISTS (SELECT 1 FROM grad_datasets d
            WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version)))
-   AND (${j}.kind <> 'dataset' OR ${j}.payload->>'op' IS DISTINCT FROM 'export'
-     OR '${CAPABILITIES.exportIncludeRaw}' = ANY(${caps}::text[]))`;
+   AND (${j}.kind <> 'dataset'
+     OR ('${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[])
+         AND (${j}.payload->>'op' IS DISTINCT FROM 'export'
+           OR '${CAPABILITIES.exportIncludeRaw}' = ANY(${caps}::text[]))))`;
 
 /**
  * The job a claim takes (CTE chain ending in `pick`; $1 kinds, $2 recipes,

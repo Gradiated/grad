@@ -47,6 +47,11 @@ export const WORKER_CAPABILITIES = {
   sourceMergeSync: "source_merge_sync",
   /** Exports honor `include_raw` (raw provider payloads only on request). */
   exportIncludeRaw: "export_include_raw",
+  /**
+   * Dataset jobs (folds, filters, exports) honor a provider sync's
+   * `provider_snapshot` and `provider_pending` score-filter keys.
+   */
+  datasetProviderSnapshots: "dataset_provider_snapshots",
 } as const;
 
 export const JOB_KINDS = [
@@ -99,7 +104,7 @@ export const ClaimJobRequestSchema = z
       .optional()
       .openapi({
         description:
-          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`, and dataset exports only to workers declaring `export_include_raw`; other jobs are unaffected. Unknown values are ignored.",
+          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; dataset jobs (folds, filters, exports) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown values are ignored.",
       }),
   })
   .openapi("ClaimJobRequest");

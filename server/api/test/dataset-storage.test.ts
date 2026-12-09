@@ -25,6 +25,7 @@ import pg from "pg";
 
 import { fileSchemaName, postgresUrl, sql } from "./fixtures/postgres.js";
 import { FakeWorker, sftRecords, sha256Hex } from "./fixtures/worker.js";
+import { WORKER_CAPABILITIES } from "../src/contracts.js";
 
 describe("dataset storage (Parquet segments)", () => {
   let t: TestApp;
@@ -282,6 +283,26 @@ describe("dataset storage (Parquet segments)", () => {
       body: { scores: { q: ">=0.5" }, metadata: { env: "prod" } },
     });
     expect([again.status, again.body.name]).toEqual([200, view.body.name]);
+    // Version history credits the filter job with the version it published.
+    const filterJob = await t.deps.store.datasetJobs.filterOf(
+      String(
+        (await t.deps.store.datasets.get(WORKSPACE_A, view.body.name))!.id,
+      ),
+    );
+    const history = await t.json<{
+      data: Array<{ version: number; kind: string; job_id: string | null }>;
+    }>(`/v1/datasets/${view.body.name}/versions`);
+    expect(
+      history.body.data.map(({ version, kind, job_id }) => ({
+        version,
+        kind,
+        job_id,
+      })),
+    ).toEqual([
+      { version: 2, kind: "filter", job_id: filterJob!.id },
+      { version: 1, kind: "filter", job_id: null },
+      { version: 0, kind: "created", job_id: null },
+    ]);
 
     const sampled = await t.json<{ name: string; record_count: number }>(
       "/v1/datasets/src/filter",
@@ -349,7 +370,7 @@ describe("dataset storage (Parquet segments)", () => {
     ]);
   });
 
-  it("hands exports only to workers that honor include_raw", async () => {
+  it("hands dataset jobs only to workers that honor provider snapshots, and exports only with include_raw", async () => {
     await t.close();
     t = await makeTestApp({ foldWorker: false });
     const dataset = await t.deps.store.datasets.getOrCreate({
@@ -365,17 +386,46 @@ describe("dataset storage (Parquet segments)", () => {
     // A worker from before include_raw (no capabilities) would copy raw
     // provider payloads into the files: it gets nothing.
     const worker = new FakeWorker(t);
+    const claim = (capabilities: string[]) =>
+      worker.claim({ kinds: ["dataset"], capabilities });
+    const { datasetProviderSnapshots, exportIncludeRaw } = WORKER_CAPABILITIES;
+    expect(await claim([])).toBeNull();
     expect(
-      await worker.claim({ kinds: ["dataset"], capabilities: [] }),
+      await claim([datasetProviderSnapshots, "future_feature"]),
     ).toBeNull();
-    expect(
-      await worker.claim({
-        kinds: ["dataset"],
-        capabilities: ["source_merge_sync", "future_feature"],
-      }),
-    ).toBeNull();
+    expect(await claim([exportIncludeRaw])).toBeNull();
     const job = await worker.claim({ kinds: ["dataset"] });
     expect(job?.id).toBe(created.id);
+
+    // Folds and filters too: an older worker would write back the scores a
+    // provider snapshot cleared and count its pending rows as visible.
+    const view = await t.deps.store.datasets.getOrCreate({
+      workspaceId: WORKSPACE_A,
+      name: "out-view",
+      metadata: {},
+    });
+    const filter = await t.services.datasetJobs.requestFilter({
+      workspaceId: WORKSPACE_A,
+      viewId: view.id,
+      source: { dataset_id: dataset.id, version: 0 },
+      filter: {},
+      sample: null,
+    });
+    const other = new FakeWorker(t, "worker-2");
+    expect(
+      await other.claim({
+        kinds: ["dataset"],
+        capabilities: [exportIncludeRaw],
+      }),
+    ).toBeNull();
+    expect(
+      (
+        await other.claim({
+          kinds: ["dataset"],
+          capabilities: [datasetProviderSnapshots],
+        })
+      )?.id,
+    ).toBe(filter.id);
   });
 
   it("refuses to train on a dataset bigger than a trainer copies locally", async () => {
@@ -482,6 +532,7 @@ describe("dataset storage (Parquet segments)", () => {
       worker_id: "fold-worker",
       lease_seconds: 600,
       kinds: ["dataset"],
+      capabilities: Object.values(WORKER_CAPABILITIES),
     });
     const job = claimed.job as {
       id: string;
@@ -803,7 +854,12 @@ describe("dataset storage (Parquet segments)", () => {
       job: { id: string; attempt: number; dataset_job: { op: string } };
     }>("/v1/trainer-jobs/claim", {
       token: TRAINER_KEY,
-      body: { worker_id: "w1", lease_seconds: 600, kinds: ["dataset"] },
+      body: {
+        worker_id: "w1",
+        lease_seconds: 600,
+        kinds: ["dataset"],
+        capabilities: Object.values(WORKER_CAPABILITIES),
+      },
     });
     const job = claim.body.job;
     expect(job.dataset_job.op).toBe("fold");

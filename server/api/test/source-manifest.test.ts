@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { UploadTicket } from "../src/contracts.js";
 import { createSecretsCipher } from "../src/secrets.js";
 import { makeTestApp, type TestApp } from "./fixtures/app.js";
+import { sql } from "./fixtures/postgres.js";
 import { FakeWorker, sha256Hex } from "./fixtures/worker.js";
 
 const manifestKey = "test-prefix/proj/manifests/2026-11-27T13-00-00.json";
@@ -105,6 +106,47 @@ describe("staged Langfuse source manifests", () => {
         })
       ).text(),
     ).toBe(bytes);
+  });
+
+  it("keys a manifest by its integration's host like an API sync, or fails when the integration is gone", async () => {
+    const queue = async () => {
+      const manifest = {
+        key: manifestKey,
+        upload_id: await stage(t, '{"version":1}'),
+        files: [{ key: observationsKey, upload_id: await stage(t, "{}\n") }],
+      };
+      const queued = await t.json<{ id: string }>(
+        `/v1/sources/${sourceId}/sync`,
+        { body: { manifest } },
+      );
+      expect(queued.status).toBe(202);
+      return queued.body.id;
+    };
+    // Resolved by id: the host never falls back to the default cloud host
+    // (which would key every record differently).
+    await sql("UPDATE grad_sources SET integration_name = NULL WHERE id = $1", [
+      sourceId,
+    ]);
+    await queue();
+    const worker = new FakeWorker(t);
+    const claim = await worker.claim({ kinds: ["import"] });
+    expect(claim?.import?.source).toMatchObject({
+      host: "https://cloud.langfuse.com",
+      secret: null,
+    });
+    await worker.complete(claim!, { status: "failed", error: "stop" });
+
+    await sql(
+      "DELETE FROM grad_integrations WHERE name = 'langfuse-manifest-fixture'",
+    );
+    t.clock.advanceSeconds(61);
+    const id = await queue();
+    expect(await worker.claim({ kinds: ["import"] })).toBeNull();
+    const job = await t.json<{ status: string; error: string }>(
+      `/v1/imports/${id}`,
+    );
+    expect(job.body.status).toBe("failed");
+    expect(job.body.error).toContain("was deleted");
   });
 
   it("refuses to resolve a manifest file staged in another workspace", async () => {

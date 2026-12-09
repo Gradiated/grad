@@ -465,6 +465,26 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
     return [...records.values()];
   };
 
+  /** Which of `ids` (all in `bucket`) the bucket's base files hold (id index reads). */
+  const baseIdsOf = async (
+    plan: ReadPlan,
+    bucket: number,
+    ids: readonly string[],
+  ): Promise<Set<string>> => {
+    const found = new Set<string>();
+    const remaining = new Set(ids);
+    for (const ref of plan.base[bucket] ?? []) {
+      if (remaining.size === 0) break;
+      for (const row of await matchingRows(ref, remaining, ["id"], {
+        indexed: true,
+      })) {
+        found.add(row.id);
+      }
+    }
+
+    return found;
+  };
+
   /**
    * Merged visible rows of the plan from `from`, each with the cursor just
    * after it. Order: bucket; its base files in order (a row the delta
@@ -479,7 +499,6 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
     for (let bucket = from.bucket; bucket < buckets; bucket += 1) {
       const heads = await delta(plan, bucket);
       const start = bucket === from.bucket ? from : { ...START, bucket };
-      const overlaid = includeHidden ? new Set<string>() : null;
 
       if (start.phase === 0) {
         const files = plan.base[bucket] ?? [];
@@ -500,7 +519,6 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
                 : applyRow(emptyFacts(), base);
               const merged = mergedRow(base, facts);
               if (!includeHidden && !passesScoreFilter(merged)) continue;
-              if (head) overlaid?.add(base.id);
               yield {
                 row: merged,
                 next: { bucket, phase: 0, file, row: at + i + 1 },
@@ -512,6 +530,16 @@ export const createPlanReader = (options: { open: OpenSegment }) => {
 
       const ref = plan.delta[bucket];
       if (!ref) continue;
+      // With hidden rows, a delta update of a base id was overlaid on that
+      // base row above, even when an earlier page did it (a resumed cursor):
+      // only the others are yielded on their own.
+      const overlaid = includeHidden
+        ? await baseIdsOf(
+            plan,
+            bucket,
+            [...heads].flatMap(([id, head]) => (head.content ? [] : [id])),
+          )
+        : null;
       const first = start.phase === 1 ? start.row : 0;
       for await (const { at, rows: chunk } of chunks(ref, ROW_COLUMNS, first)) {
         for (const [i, content] of chunk.entries()) {

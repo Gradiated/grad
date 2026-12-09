@@ -472,3 +472,37 @@ class MergeSyncTests(unittest.TestCase):
         record = next(iter(dataset.records.values()))
         assert passes_score_filter(record_to_row(record, 0)) and record["metadata"]["_grad_source_id"] == "open"
         assert dataset.sync(self.path, Provider(traces, [score("a", 0.2)], filters={"min_score": 0.5}), source_id="strict", **repair).records == 0
+
+    def test_grad_feedback_with_a_provider_name_wins_until_the_provider_value_changes(self) -> None:
+        dataset = Dataset()
+        repair = {"from": STARTED, "to": iso(NOW)}
+        fix = score("a", "provider fix", score_id="fix", kind="CORRECTION")
+        assert dataset.sync(self.path, Provider([trace("a")], [score("a", 0.8), fix]), **repair).new_rows == 1
+        ident = Provider().record_id("a", project="production")
+        dataset.records[ident]["scores"]["review"] = 0.3  # Grad scoring overwrote the provider name
+        dataset.records[ident]["expected_output"] = "grad fix"
+        edited = dataset.sync(self.path, Provider([{**trace("a"), "output": "Edited"}]), **repair)
+        assert edited.updated_rows == 1
+        record = dataset.records[ident]
+        assert (record["scores"], record["expected_output"]) == ({"review": 0.3}, "grad fix")
+        for row in dataset.records.values():
+            row["raw"]["mapper_version"] = 0
+        dataset.sync(self.path, Provider(), replay=True)
+        assert (dataset.records[ident]["scores"], dataset.records[ident]["expected_output"]) == ({"review": 0.3}, "grad fix")
+        newer = [score("a", 0.9, edited=10), {**fix, "value": "newer fix", "updatedAt": iso(NOW + timedelta(minutes=10))}]
+        assert dataset.sync(self.path, Provider(scores=newer), **repair).updated_rows == 1
+        record = dataset.records[ident]
+        assert (record["scores"], record["expected_output"]) == ({"review": 0.9}, "newer fix")
+
+    def test_a_field_limited_export_of_the_same_revision_keeps_api_fields(self) -> None:
+        from dataclasses import replace
+
+        from grad_trainer.providers.raw import FIELDS_LIMITED, merge_objects
+
+        api = Provider().trace_object({**trace("a"), "updatedAt": STARTED, "metadata": {"team": "support"}, "output": "Old"})
+        export = Provider().trace_object({**trace("a"), "updatedAt": STARTED, "output": "New", "model": None})
+        (merged,) = merge_objects([api], [replace(export, omissions=(FIELDS_LIMITED,))])
+        assert merged.payload["metadata"] == {"team": "support"} and merged.payload["output"] == "New"
+        assert merged.payload["model"] == "model" and merged.omissions == api.omissions
+        (replaced,) = merge_objects([api], [export])
+        assert replaced == export

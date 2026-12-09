@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
 RAW_VERSION = 1
 MAPPER_VERSION = 1
+# An export object that carries only some of the API object's fields.
+FIELDS_LIMITED = "fields_limited_by_export"
 
 
 def content_hash(payload: Any) -> str:
@@ -77,9 +79,13 @@ def merge_objects(existing: Iterable[ProviderObject], incoming: Iterable[Provide
     merged = {obj.identity: obj for obj in existing}
     for obj in incoming:
         previous = merged.get(obj.identity)
+        if previous is not None and obj.order[0] == previous.order[0] and FIELDS_LIMITED in obj.omissions:
+            # A field-limited export of the same revision adds to the stored object.
+            payload = {**previous.payload, **{k: v for k, v in obj.payload.items() if v is not None}}
+            merged[obj.identity] = replace(previous, hash=content_hash(payload), payload=payload)
         # On an equal revision the incoming (later fetched) object wins: providers don't
         # always bump the revision when an object changes (a run that finished).
-        if previous is None or obj.order[0] >= previous.order[0]:
+        elif previous is None or obj.order[0] >= previous.order[0]:
             merged[obj.identity] = obj
     return sorted(merged.values(), key=lambda obj: obj.identity)
 

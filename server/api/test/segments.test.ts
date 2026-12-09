@@ -302,6 +302,51 @@ describe("dataset segments", () => {
     expect(visibleRecord(row!)).not.toHaveProperty("raw");
   });
 
+  it("resumes a replay with hidden rows from any cursor without repeating overlaid updates", async () => {
+    const segs = memorySegments();
+    const row = (record: DatasetRecord, seq: number) =>
+      recordToRow(record, seq);
+    const base = [
+      row({ id: "a", prompt: "pa", scores: { x: 1 } }, 0),
+      row({ id: "b", prompt: "pb" }, 1),
+    ];
+    const delta = [
+      row({ id: "a", metadata: { score_update: true }, scores: { y: 2 } }, 0),
+      row({ id: "p", metadata: { score_update: true }, scores: { z: 3 } }, 1),
+      row({ id: "c", prompt: "pc" }, 2),
+    ];
+    const plan: ReadPlan = {
+      key: "resume",
+      bits: 0,
+      base: [[segs.add("base", encodeSegment(base), base.length)]],
+      delta: [segs.add("delta", encodeSegment(delta), delta.length)],
+    };
+    const reader = createPlanReader({ open: segs.open });
+    const all: Array<{ id: string; kind: string; next: PlanCursor }> = [];
+    for await (const { row: r, next } of reader.rows(plan, START, {
+      includeHidden: true,
+    })) {
+      all.push({ id: r.id, kind: r.kind, next });
+    }
+    // a's update is overlaid on a; p's (no base row) is yielded on its own.
+    expect(all.map(({ id, kind }) => `${id}:${kind}`)).toEqual([
+      "a:record",
+      "b:record",
+      "p:update",
+      "c:record",
+    ]);
+    // Paged one row at a time, every resume (phase 1 included) yields the rest.
+    for (const [i, item] of all.entries()) {
+      const rest: string[] = [];
+      for await (const { row: r } of reader.rows(plan, item.next, {
+        includeHidden: true,
+      })) {
+        rest.push(r.id);
+      }
+      expect(rest).toEqual(all.slice(i + 1).map(({ id }) => id));
+    }
+  });
+
   it("indexes a base file's ids once, so later probes for missing ids read no rows", async () => {
     const rows = Array.from({ length: 5_000 }, (_, i) =>
       recordToRow({ id: `trace-${i}`, prompt: `p${i}` }, i),

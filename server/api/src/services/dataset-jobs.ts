@@ -518,13 +518,18 @@ export const createDatasetJobService = (
         });
       }
       const done = await store.transaction(async () => {
-        const closed = await finish(job, { status: "completed", error: null });
-        if (!closed) throw leaseLost(job.id);
         // The matches (none: an empty version) fold into the view's first ready version.
-        await store.datasets.appendVersion({
+        const view = await store.datasets.appendVersion({
           datasetId: job.dataset_id,
           parts,
         });
+        // The version records its job (version history), parts or not.
+        const closed = await finish(job, {
+          status: "completed",
+          error: null,
+          result: { files: [], version: view.version },
+        });
+        if (!closed) throw leaseLost(job.id);
         return closed;
       });
       await requestFold({

@@ -61,9 +61,10 @@ from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summa
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
 #: What this worker supports beyond the base protocol, sent on every claim: grad-server hands
-#: provider syncs (merge syncs pinned to a dataset version) and exports (which honor
-#: ``include_raw``) only to workers that declare them, so an older worker never runs them.
-CAPABILITIES = ("source_merge_sync", "export_include_raw")
+#: provider syncs (merge syncs pinned to a dataset version), dataset jobs (which honor a
+#: sync's provider snapshot and pending rows) and exports (which honor ``include_raw``) only to
+#: workers that declare them, so an older worker never runs them.
+CAPABILITIES = ("source_merge_sync", "export_include_raw", "dataset_provider_snapshots")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
