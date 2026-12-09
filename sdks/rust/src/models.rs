@@ -784,9 +784,11 @@ pub struct SourceSync {
     pub error: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SourceSyncStats>,
 }
 
-/// An observability provider synced into a dataset; each sync adds a dataset version.
+/// An observability provider synced into a dataset.
 ///
 /// A source feeds exactly one dataset; a dataset can have several sources, and deleting the
 /// dataset deletes them. A source starts at most one sync a minute.
@@ -806,7 +808,7 @@ pub struct Source {
     pub max_records_per_day: Option<u64>,
     /// New traces synced so far this UTC day (what `max_records_per_day` counts).
     pub records_today: u64,
-    /// Seconds between the dataset versions scheduled syncs commit (0: every sync).
+    /// Publish interval in seconds for legacy scheduled workers.
     pub version_interval: u64,
     /// Records scheduled syncs fetched that wait for the next dataset version.
     pub pending_records: u64,
@@ -823,6 +825,9 @@ pub struct Source {
     pub consecutive_failures: u32,
     /// A full sync asked for while another ran; it starts when that one ends.
     pub pending_full: bool,
+    /// Seconds of recent provider history to reconcile automatically.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciliation_seconds: Option<i64>,
     pub last_synced_at: Option<String>,
     pub last_sync: Option<SourceSync>,
     pub created_at: String,

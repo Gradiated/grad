@@ -9,6 +9,7 @@ import {
   MAX_STAGED_PUSH_UNCOMPRESSED_BYTES,
   type Dataset,
   type DatasetRecord,
+  type DatasetVersionSummary,
   type FilterDatasetRequest,
   type PushDatasetFormat,
   type RenderDatasetRequest,
@@ -40,7 +41,7 @@ import type {
   ListFilter,
   PageRequest,
 } from "../store/types.js";
-import { visibleRecord } from "../segments/merge.js";
+import { passesScoreFilter, visibleRecord } from "../segments/merge.js";
 import { createPlanReader, START, type PlanCursor } from "../segments/read.js";
 import type { DatasetJobService } from "./dataset-jobs.js";
 import { canonicalJson, compileFilter, viewName } from "./dataset-filter.js";
@@ -77,6 +78,11 @@ export interface DatasetService {
     workspaceId: string,
     query: PageRequest & ListFilter,
   ): Promise<Page<Dataset>>;
+  listVersions(
+    workspaceId: string,
+    name: string,
+    page: PageRequest,
+  ): Promise<Page<DatasetVersionSummary>>;
   /**
    * Creates the dataset if needed and appends records as a new version; a
    * retry with the same Idempotency-Key returns the dataset, appending nothing.
@@ -157,6 +163,8 @@ export interface DatasetService {
       version?: number | undefined;
       limit: number;
       cursor?: string | undefined;
+      id?: string | undefined;
+      include_raw?: boolean | undefined;
     },
   ): Promise<{
     dataset: string;
@@ -550,6 +558,9 @@ export const createDatasetService = (
     name,
     input,
   ) => {
+    if (input.id && input.cursor) {
+      throw invalid("invalid_cursor", "Pass either id or cursor, not both.");
+    }
     // A cursor pages the version it started on, even after a newer one is ready.
     const cursor = decodePlanCursor(input.cursor);
     if (
@@ -567,10 +578,28 @@ export const createDatasetService = (
       name,
       input.version ?? cursor.version ?? undefined,
     );
+    const plan = versionPlan(version);
+    if (input.id) {
+      // Read as the listing reads it, so one record never differs between the two.
+      const [row] = await reader.byIds(plan, [input.id], { provisional: true });
+      const data =
+        row?.kind === "record" && passesScoreFilter(row)
+          ? [visibleRecord(row, input.include_raw)]
+          : [];
+
+      return {
+        dataset: dataset.name,
+        version: version.version,
+        total: data.length,
+        data,
+        next_cursor: null,
+      };
+    }
     const page = await reader.page(
-      versionPlan(version),
+      plan,
       cursor.at,
       input.limit,
+      input.include_raw,
     );
 
     return {
@@ -857,6 +886,32 @@ export const createDatasetService = (
         dataset:
           options?.wait === false ? dataset : await waitFiltered(dataset),
         created: true,
+      };
+    },
+    listVersions: async (workspaceId, name, page) => {
+      const before = page.cursor === undefined ? null : Number(page.cursor);
+      if (
+        before !== null &&
+        (!/^\d+$/.test(page.cursor!) || before > 2_147_483_647)
+      ) {
+        throw invalid(
+          "invalid_cursor",
+          "Use the cursor from a dataset version page.",
+        );
+      }
+      const dataset = await get(workspaceId, name);
+      const versions = await store.datasets.listVersions(
+        dataset.id,
+        before,
+        page.limit + 1,
+      );
+      const data = versions.slice(0, page.limit);
+      const tail = data.at(-1);
+
+      return {
+        data,
+        next_cursor:
+          versions.length > data.length && tail ? String(tail.version) : null,
       };
     },
     listRecords,

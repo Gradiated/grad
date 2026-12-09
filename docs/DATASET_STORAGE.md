@@ -33,8 +33,8 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 
 ## Records and the merge rule
 
-A `DatasetRecord` (`server/api/src/contracts/datasets.ts`) is unchanged on the wire. Stored
-rows are of two kinds:
+A `DatasetRecord` (`server/api/src/contracts/datasets.ts`) can include versioned provider data in
+`raw`. Stored rows are of two kinds:
 
 - `record`: a full record (content plus optional `scores` and `expected_output`).
 - `update`: a score update (`dataset.score()`, eval scoring, a source's late feedback). It has
@@ -53,9 +53,9 @@ A dataset's merged view holds one record per `id`:
    record is visible only once its merged scores pass the rule, and the key is removed from
    what readers see. Folds keep records that don't pass yet, since a later score may admit
    them.
-6. **Reset**: a full source resync drops everything before it. The writer drops rows before
-   the marker within its own part and sets `resets` on the part. The fold starts over from the
-   last resetting part.
+6. **Legacy reset**: the writer drops rows before a reset marker within its part and sets `resets`
+   on the part. The fold starts over from the last resetting part. A source's current full rescan
+   merges the fetched history and leaves records missing from the response alone.
 
 "Latest" means ingestion order: part order in the version, then `seq` within the part.
 
@@ -67,6 +67,39 @@ before the trace and by the trace itself.
 
 Every row has an id. Writers give id-less records a deterministic id (`pushRecordIds`,
 `PartWriter`).
+
+## Provider syncs
+
+Provider sync compares revision fingerprints from the affected IDs' Parquet buckets before
+reading payloads. A changed row holds the remapped training fields and versioned provider objects.
+The provider snapshot replaces the previous provider mapping. Scores added by Grad scoring jobs
+continue to fold according to their write order. Rows with feedback but no eligible trace stay
+hidden until the sync can merge them with trace content.
+
+A sync waits in the queue (not on a worker, for at most 10 minutes) until its
+dataset's latest version is folded, and pins the latest readable version. Only workers that
+declare the `source_merge_sync` claim capability get syncs, and only `dataset_provider_snapshots`
+workers get the jobs that read records (training runs, evals, folds, filters and exports): an
+older worker would ignore a sync's provider snapshot and pending rows. Exports also need
+`export_include_raw`. So an older worker never runs one during an upgrade. Records a legacy scheduled sync left waiting are published at a merge sync's first
+lookup, which then repins to the new version. The worker stages
+bounded batches and reads existing records from the pinned version. The publish transaction checks
+that the dataset still matches that version, commits the changed Parquet parts, and advances the
+source checkpoint. When other writers (another source, a push, scores) committed since, the sync
+rebases: it commits on top of them when none of their parts wrote an id it staged. An overlap is a
+lost race, which retries against a newer dataset version. When the check can't be decided cheaply
+(more than 100k rows on either side, a reset, legacy JSONL parts), the sync fails without counting
+against the source and keeps its checkpoint: the source's next sync resumes it (a full rescan stays
+pending as the next sync; a repair, replay or manifest import is run again by hand). So does a sync
+whose attempts all ran out because the dataset kept changing. An identical replay commits no parts and
+creates no dataset version. Timestamp repairs and recent reconciliation ranges use the same merge.
+Staged Langfuse manifests have an independent checkpoint.
+
+The version list reads the catalog and import outcome. Versions that never folded have no ready
+row count. A minor fold over a base can report an estimate, which the API marks as such.
+Record inspection can target one ID in a ready version, read as the listing reads it
+(see Provisional reads); a sync's own lookups merge base and delta exactly. Default responses and exports omit `raw`.
+An explicit `include_raw` lets a caller retrieve the provider objects without changing the model input.
 
 ## Segment file format (`grad.dataset/2`)
 

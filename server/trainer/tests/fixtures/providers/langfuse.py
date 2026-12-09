@@ -1,4 +1,5 @@
-"""Langfuse public API: GET /api/public/v2/observations and GET /api/public/v3/scores.
+"""Langfuse public API: GET /api/public/v2/observations, GET /api/public/v3/scores and
+GET /api/public/projects.
 Shapes from the OpenAPI spec (ObservationsV2Response, GetScoresV3Response): ``data`` plus
 ``meta.cursor`` (omitted on the last page); observations newest first; io fields are strings."""
 
@@ -29,6 +30,8 @@ class LangfuseFixture(ProviderFixture):
                 "traceId": self.trace_id(i),
                 "startTime": iso(at),
                 "endTime": iso(at),
+                "createdAt": iso(at),
+                "updatedAt": iso(at),
                 "projectId": "proj",
                 "parentObservationId": None,
                 "type": "SPAN",
@@ -76,15 +79,19 @@ class LangfuseFixture(ProviderFixture):
 
     def respond(self, req: Req) -> tuple[int, Any, dict[str, str]]:
         limit = int(req.arg("limit", "50") or 50)
+        if req.path == "/api/public/projects":  # the key pair's one project
+            return 200, {"data": [{"id": "proj", "name": "fixture", "metadata": {}}]}, {}
         if req.path == "/api/public/v2/observations":
-            assert req.arg("isRootObservation") == "true" and "io" in (req.arg("fields") or "")
+            fields = req.arg("fields") or ""
+            assert "io" in fields and "time" in fields and "usage" in fields
             since = parse(req.arg("fromStartTime"))
             rows = sorted((t for t in self.traces if since is None or parse(t["startTime"]) >= since), key=lambda t: t["startTime"], reverse=True)
             rows = self.admit(rows, lambda t: t["traceId"], self.conditions(req))
         elif req.path == "/api/public/v3/scores":
             assert limit <= 100
             since = parse(req.arg("fromTimestamp"))
-            rows = [s for s in self.scores if since is None or parse(s["timestamp"]) >= since]
+            until = parse(req.arg("toTimestamp"))
+            rows = [s for s in self.scores if (since is None or parse(s["timestamp"]) >= since) and (until is None or parse(s["timestamp"]) < until)]
         else:
             return 404, {"message": "not found"}, {}
         chunk, cursor = self.page(rows, req.arg("cursor"), limit)

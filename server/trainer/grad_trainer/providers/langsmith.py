@@ -64,7 +64,7 @@ class LangSmithProvider(Provider):
         return Page(self.items(body, "items"), body.get("next_cursor"))
 
     def _filter(self) -> str | None:
-        f = self.filters
+        f = self.query_filters
         terms = [f"has(tags, {json.dumps(tag)})" for tag in f.get("tags")]
         if f.get("name"):
             terms.append(f"in(name, {json.dumps(list(f.get('name')))})")
@@ -77,6 +77,9 @@ class LangSmithProvider(Provider):
         body = self.http.get("/api/v1/feedback", session=self.project_id, min_created_at=since, limit=limit, offset=offset)
         rows = self.items({"list": body}, "list")
         return Page(rows, str(offset + len(rows)) if len(rows) == limit else None)
+
+    def object_project(self, raw: Raw) -> str:
+        return self.__dict__.get("project_id") or super().object_project(raw)
 
     @classmethod
     def detect(cls, row: Raw) -> bool:

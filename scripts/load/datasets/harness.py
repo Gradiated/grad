@@ -857,6 +857,7 @@ class Run:
         deadline = time.monotonic() + 120
         while job is None and time.monotonic() < deadline:
             status, claimed = self.api.call("POST", "/v1/trainer-jobs/claim", {"worker_id": "ds-scale-reader", "kinds": ["train"],
+                                                                               "capabilities": ["dataset_provider_snapshots"],
                                                                                "device": "cpu", "lease_seconds": 3600}, key=self.stack_trainer_key)
             job = (claimed or {}).get("job")
             if not job:

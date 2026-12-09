@@ -87,6 +87,17 @@ export const effectiveFilters = (
       "Filter 'from' must be before 'to'.",
     );
   }
+  // Langfuse expands only the metadata keys it is asked for, as one
+  // comma-separated list: a key with a comma could never match.
+  const commaKey = Object.keys(
+    (out.metadata as Record<string, unknown> | undefined) ?? {},
+  ).find((key) => key.includes(","));
+  if (kind === "langfuse" && commaKey !== undefined) {
+    throw invalid(
+      "source_filter_invalid",
+      `Filter 'metadata': Langfuse can't match the key '${commaKey}', since metadata keys with a comma can't be requested from it. Rename the key in Langfuse, or filter on another one.`,
+    );
+  }
 
   return out;
 };

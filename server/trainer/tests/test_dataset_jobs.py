@@ -169,6 +169,44 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self._read(), exact())
         self.assertEqual(out["records"], len(exact()))
 
+    def test_provider_score_snapshot_replaces_changed_names_and_corrections(self) -> None:
+        old = {"id": "p", "prompt": "question", "expected_output": "old correction", "scores": {"old": 0.9}}
+        self._fold([self._part([old])], "major", 0)
+        patch = {"id": "p", "prompt": "question", "scores": {"new": 0.6},
+                 "metadata": {"score_filter": {"provider_snapshot": True}}}
+        self._fold([self._part([patch])], "minor", 0)
+        self.assertEqual(self._read()["p"]["scores"], {"new": 0.6})
+        self.assertNotIn("expected_output", self._read()["p"])
+
+        # A regular feedback overlay still merges after the provider's new complete snapshot.
+        score = {"id": "p", "scores": {"manual": 1.0}, "metadata": {"score_update": True}}
+        self._fold([self._part([score])], "major", 0)
+        merged = self._read()["p"]
+        self.assertEqual(merged["scores"], {"new": 0.6, "manual": 1.0})
+        self.assertNotIn("expected_output", merged)
+
+    def test_a_push_after_a_provider_snapshot_keeps_dropped_scores_dropped(self) -> None:
+        old = {"id": "p", "prompt": "question", "expected_output": "old correction", "scores": {"old": 0.9}}
+        self._fold([self._part([old])], "major", 0)
+        snapshot = {"id": "p", "prompt": "question", "scores": {"new": 0.6},
+                    "metadata": {"score_filter": {"provider_snapshot": True}}}
+        self._fold([self._part([snapshot])], "minor", 0)
+        pushed = {"id": "p", "prompt": "edited"}  # no score filter
+        self._fold([self._part([pushed])], "minor", 0)
+        # API readers overlay this delta row on the base: it must still mark the snapshot.
+        (row,) = [r for f in self.delta for r in segments.read_records(f["url"]) if r["id"] == "p"]
+        self.assertEqual(row["metadata"]["score_filter"], {"provider_snapshot": True})
+        rows = [segments.record_to_row(r, i) for i, r in enumerate([old, snapshot, pushed])]
+        exact = _as_records(segments.merge_rows(rows))["p"]
+        self.assertEqual((exact["scores"], exact["prompt"]), ({"new": 0.6}, "edited"))
+        self.assertNotIn("expected_output", exact)
+        for fold in ("minor", "major"):
+            if fold == "major":
+                self._fold([], "major", 0)
+            merged = self._read()["p"]
+            self.assertEqual((merged["scores"], merged["prompt"]), ({"new": 0.6}, "edited"), fold)
+            self.assertNotIn("expected_output", merged, fold)
+
     def test_a_minor_fold_counts_base_records_a_late_score_admits(self) -> None:
         # 100 traces shown only once they have feedback: none visible in the base.
         traces = [{"id": f"t{i}", "prompt": "p", "metadata": {"score_filter": {"has_feedback": True}}} for i in range(100)]
@@ -593,6 +631,61 @@ class FilterExportTest(FoldTest):
                 self.assertNotIn("kind", table.column_names)
                 got = [segments.row_to_record(r, admitted=True) for r in table.to_pylist()]
                 self.assertEqual({r["id"]: r for r in got}, merged)
+
+    def test_exports_provider_raw_only_when_requested(self) -> None:
+        import gzip
+        import json
+
+        import pyarrow.parquet as pq
+
+        raw = {"version": 1, "objects": [{"id": "vendor-1", "payload": {"observed": True}}]}
+        record = {"id": "r1", "prompt": "text", "raw": raw}
+        self._fold([self._part([record])], "major", 0)
+        for fmt in ("jsonl", "parquet"):
+            for include_raw in (False, True):
+                result = dataset_jobs.run_export(
+                    {"plan": self._wire(), "format": fmt, "include_raw": include_raw},
+                    self.dir / f"export-{fmt}-{include_raw}",
+                    download=self._download,
+                    upload=self._upload,
+                )
+                path = self.uploads[result.payload["files"][0]["upload_id"]]
+                if fmt == "jsonl":
+                    with gzip.open(path, "rt") as stream:
+                        exported = json.loads(stream.readline())
+                else:
+                    exported = segments.row_to_record(pq.read_table(path).to_pylist()[0], admitted=True)
+                self.assertEqual(exported, record if include_raw else {"id": "r1", "prompt": "text"})
+
+
+    def test_parquet_exports_omit_provider_sync_bookkeeping_like_jsonl(self) -> None:
+        import gzip
+        import json
+
+        import pyarrow.parquet as pq
+
+        bookkeeping = {"_grad_provider_revisions": [["observation", "o", None, "h"]], "_grad_provider_project": "p",
+                       "_grad_source_id": "s", "_grad_source_filter": "f"}
+        synced = {"id": "r1", "prompt": "text", "scores": {"q": 0.9},
+                  "metadata": {"env": "prod", **bookkeeping, "score_filter": {"min_score": 0.5, "provider_snapshot": True}}}
+        plain = {"id": "r2", "prompt": "text"}
+        self._fold([self._part([synced, plain])], "major", 0)
+        exported = {}
+        for fmt in ("jsonl", "parquet"):
+            result = dataset_jobs.run_export(
+                {"plan": self._wire(), "format": fmt}, self.dir / f"export-{fmt}", download=self._download, upload=self._upload
+            )
+            path = self.uploads[result.payload["files"][0]["upload_id"]]
+            if fmt == "jsonl":
+                with gzip.open(path, "rt") as stream:
+                    exported[fmt] = {r["id"]: r for r in map(json.loads, stream)}
+            else:
+                rows = pq.read_table(path).to_pylist()
+                self.assertEqual({r["id"]: (r["metadata"], r["score_filter"]) for r in rows},
+                                 {"r1": ([("env", '"prod"')], None), "r2": (None, None)})
+                exported[fmt] = {r["id"]: segments.row_to_record(r) for r in rows}
+        self.assertEqual(exported["parquet"], exported["jsonl"])
+        self.assertEqual(exported["jsonl"]["r1"]["metadata"], {"env": "prod"})
 
 
     def test_a_jsonl_exports_close_error_reaches_the_job(self) -> None:

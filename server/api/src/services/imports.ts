@@ -9,6 +9,7 @@ import type {
   ImportJob,
   TrainerJob,
   UploadTicket,
+  SourceManifest,
   StoredSourceProvider,
 } from "../contracts.js";
 import type {
@@ -18,6 +19,7 @@ import type {
 } from "../contracts/trainer-jobs.js";
 import type { AppDependencies } from "../deps.js";
 import {
+  ApiError,
   conflict,
   errorMessage,
   invalid,
@@ -57,6 +59,7 @@ import {
 } from "./jobs.js";
 import type { IntegrationService, IntegrationUse } from "./integrations.js";
 import {
+  busyError,
   syncFailureOf,
   type SourceService,
   type SyncFailure,
@@ -66,6 +69,7 @@ import {
   jobBlobKey,
   stagingKey,
   type UploadService,
+  type VerifiedUpload,
 } from "./uploads.js";
 import { metricKind, metrics } from "../telemetry/metrics.js";
 
@@ -90,6 +94,10 @@ const publicSource = (
   source: Record<string, unknown>,
 ): Record<string, unknown> => {
   const { integration_id: _id, ...rest } = source;
+  if (isSyncPayload(rest) && rest.manifest?.verified) {
+    const { verified: _verified, ...manifest } = rest.manifest;
+    return { ...rest, manifest };
+  }
 
   return rest;
 };
@@ -126,6 +134,11 @@ export interface SyncPayload {
   source_id: string;
   provider: StoredSourceProvider;
   full: boolean;
+  from?: string;
+  to?: string;
+  replay?: boolean;
+  /** `verified`: what a claim hashed (sha256 checked), by upload id. */
+  manifest?: SourceManifest & { verified?: Record<string, VerifiedUpload> };
   /** Started by the schedule: its version may wait for version_interval. */
   scheduled?: boolean;
 }
@@ -146,6 +159,15 @@ export const syncPayloadOf = (
   return job.source;
 };
 
+/** A sync's counts without its checkpoint (internal: cursors, capped ids). */
+export const syncStats = (
+  sync: NonNullable<ImportJob["sync"]> & { checkpoint?: unknown },
+): NonNullable<ImportJob["sync"]> => {
+  const { checkpoint: _checkpoint, ...stats } = sync;
+
+  return stats;
+};
+
 export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   id: job.id,
   workspace_id: job.workspace_id,
@@ -155,6 +177,7 @@ export const toPublicImport = (job: ImportJobRecord): ImportJob => ({
   connector: job.connector,
   attempt: job.attempt,
   imported_count: job.imported_count,
+  ...(job.sync ? { sync: syncStats(job.sync) } : {}),
   dropped_count: job.dropped_count,
   detected_scores: job.detected_scores,
   drop_reasons: job.drop_reasons,
@@ -670,20 +693,38 @@ export const createImportService = (
         observeInterruption(job, body.reason ?? "worker_error");
       }
       if (body.status !== "completed") {
+        // A manifest sync's unreadable manifest: the request's fault, not counted.
+        const manifestFailure =
+          body.status === "failed" &&
+          body.error_code === "invalid_source_manifest" &&
+          isSyncPayload(job.source) &&
+          job.source.manifest !== undefined;
+        // A sync handed back because its dataset kept changing: if that was
+        // its last attempt, it fails uncounted (busy), not as the source's fault.
+        const busy =
+          body.status === "abandoned" &&
+          body.error_code === "source_dataset_busy" &&
+          isSyncPayload(job.source);
+        const requeued =
+          body.status === "abandoned"
+            ? requeuePatch(
+                job,
+                `Attempt ${job.attempt} was abandoned by its worker`,
+                now,
+                body.reason === "compute_reclaimed"
+                  ? {
+                      maxPreemptions: settings.maxPreemptions,
+                    }
+                  : undefined,
+              )
+            : null;
         return done(
           await close(
             job,
-            body.status === "abandoned"
-              ? requeuePatch(
-                  job,
-                  `Attempt ${job.attempt} was abandoned by its worker`,
-                  now,
-                  body.reason === "compute_reclaimed"
-                    ? {
-                        maxPreemptions: settings.maxPreemptions,
-                      }
-                    : undefined,
-                )
+            requeued
+              ? busy && requeued.status === "failed"
+                ? { ...requeued, error: busyError(syncPayloadOf(job)) }
+                : requeued
               : {
                   status: "failed",
                   finished_at: now,
@@ -699,6 +740,11 @@ export const createImportService = (
                       }
                     : {}),
                 },
+            manifestFailure
+              ? { syncFailure: "invalid_source_manifest" as const }
+              : busy
+                ? { syncFailure: "source_dataset_busy" as const }
+                : {},
           ),
         );
       }
@@ -714,18 +760,49 @@ export const createImportService = (
         dropped_count: 0,
         detected_scores: [],
         drop_reasons: [],
+        sync: undefined,
+        dataset_version: undefined,
       };
       const staged = await store.datasets.listStaged(job.id, job.attempt);
       const sourceId = isSyncPayload(job.source)
         ? job.source.source_id
         : undefined;
-      const { completed, orphans, dataset } = await store.transaction(
-        async () => {
+      if (sourceId !== undefined && staged.parts.some((part) => part.resets)) {
+        // A worker from before merge syncs (it claimed this before an upgrade)
+        // rescanned with a reset marker, which would drop what the dataset
+        // holds beyond the provider's records: another attempt reruns it.
+        return done(
+          await close(
+            job,
+            requeuePatch(
+              job,
+              `Attempt ${job.attempt} ran on a worker without merge syncs (it reset the dataset)`,
+              now,
+            ),
+          ),
+        );
+      }
+      // A merge sync commits on top of writes made since its pinned version
+      // when they touch none of its ids (a lost race retries the rebase).
+      const pinned =
+        sourceId !== undefined ? summary.dataset_version : undefined;
+      const commit = (expectedVersion: number | undefined) =>
+        store.transaction(async () => {
           await lockSyncSource(job);
+          if (sourceId !== undefined && summary.sync) {
+            const source = await store.sources.getById(sourceId);
+            if (!source || source.sync_job_id !== job.id) {
+              throw conflict(
+                "source_removed",
+                "The source no longer owns this sync.",
+              );
+            }
+          }
           const benchmark = benchmarkMetadata(job.source);
           // A scheduled sync's parts may wait for the source's next version.
           const deferred =
             sourceId !== undefined &&
+            !summary.sync &&
             (await collaborators.sources.defersVersion(job, staged.count));
           const { dataset, orphanKeys, created } = deferred
             ? {
@@ -745,6 +822,7 @@ export const createImportService = (
                 // A sync that found nothing new adds no empty version.
                 keepVersionIfEmpty: sourceId !== undefined,
                 ...(sourceId !== undefined ? { sourceId } : {}),
+                ...(expectedVersion !== undefined ? { expectedVersion } : {}),
               });
           const updated = await store.imports.update(
             id,
@@ -752,7 +830,8 @@ export const createImportService = (
               ...RELEASE,
               status: "completed",
               finished_at: now,
-              imported_count: staged.count,
+              imported_count: summary.sync?.new_rows ?? staged.count,
+              ...(summary.sync ? { sync: syncStats(summary.sync) } : {}),
               dropped_count: staged.dropped + summary.dropped_count,
               detected_scores: [
                 ...new Set([
@@ -765,7 +844,8 @@ export const createImportService = (
                 ...summary.drop_reasons,
               ].slice(0, MAX_DROP_REASONS),
               // Null while a scheduled sync's parts wait for the next version.
-              dataset_version: dataset?.version ?? null,
+              dataset_version:
+                summary.sync && !created ? null : (dataset?.version ?? null),
               error: null,
             },
             fenceOf(job, ["running"]),
@@ -780,8 +860,46 @@ export const createImportService = (
           }
 
           return { completed: updated, orphans: orphanKeys, dataset };
-        },
-      );
+        });
+      let committed: Awaited<ReturnType<typeof commit>> | undefined;
+      for (let tries = 1; committed === undefined; tries += 1) {
+        // A write that lands after the rebase check (the dataset moved, or
+        // moved again) checks again; only an overlap refuses the sync.
+        const rebase =
+          pinned === undefined
+            ? { version: summary.dataset_version, overlap: true, busy: false }
+            : await collaborators.sources.commitVersion(
+                job,
+                pinned,
+                staged.parts,
+              );
+        if (rebase.busy) {
+          // Not decidable within bounds: the sync fails uncounted, keeping
+          // its watermark, and the next sync fetches the same objects again.
+          return done(
+            await close(
+              job,
+              {
+                status: "failed",
+                finished_at: now,
+                error: busyError(syncPayloadOf(job)),
+              },
+              { syncFailure: "source_dataset_busy" },
+            ),
+          );
+        }
+        try {
+          committed = await commit(rebase.version);
+        } catch (error) {
+          const raced =
+            error instanceof ApiError &&
+            error.code === "source_dataset_version_changed" &&
+            !rebase.overlap &&
+            tries < 3;
+          if (!raced) throw error;
+        }
+      }
+      const { completed, orphans, dataset } = committed;
       // Parts staged by earlier attempts are never visible: drop them.
       await deleteObjects(orphans);
       // The new version is readable once a fold job folds it (best effort

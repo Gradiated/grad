@@ -148,7 +148,7 @@ func optPositive[T int | float64](v T) *T {
 	return &v
 }
 
-// Source is an observability provider synced into a dataset; each sync adds a dataset version.
+// Source is an observability provider synced into a dataset.
 // A source feeds exactly one dataset; a dataset can have several sources, and deleting the
 // dataset deletes them. Status is "paused" after 10 failed syncs in a row (PausedReason and
 // LastError say why); Sync, or rotating its integration's credentials, resumes it.
@@ -158,10 +158,36 @@ type Source struct {
 }
 
 // SyncOption configures a sync.
-type SyncOption func(*bool)
+type SyncOption func(*generated.SyncSourceRequest)
 
-// FullSync rebuilds the dataset from the provider as a new version.
-func FullSync() SyncOption { return func(full *bool) { *full = true } }
+// SourceManifest lists staged uploads for one provider manifest import.
+type SourceManifest = generated.SourceManifest
+
+// SourceManifestFile refers to one staged provider object export by its exact key.
+type SourceManifestFile = generated.SourceManifestFile
+
+// FullSync rescans all provider history.
+func FullSync() SyncOption {
+	return func(o *generated.SyncSourceRequest) { o.Full = ptr(true) }
+}
+
+// RepairRange merges traces in a half-open range of RFC 3339 timestamps.
+func RepairRange(from, to string) SyncOption {
+	return func(o *generated.SyncSourceRequest) {
+		o.From = &from
+		o.To = &to
+	}
+}
+
+// ReplayMapping reapplies the current mapping to stored provider payloads.
+func ReplayMapping() SyncOption {
+	return func(o *generated.SyncSourceRequest) { o.Replay = ptr(true) }
+}
+
+// SyncManifest applies an export manifest and files staged with purpose dataset_import.
+func SyncManifest(manifest SourceManifest) SyncOption {
+	return func(o *generated.SyncSourceRequest) { o.Manifest = &manifest }
+}
 
 // Sync syncs now (a sync in progress is returned as is; a FullSync then runs right after it).
 // A source starts at most one sync a minute: within a minute of the last start this returns
@@ -295,18 +321,18 @@ func (s *SourcesService) List(ctx context.Context, dataset DatasetRef) iter.Seq2
 	})
 }
 
-// Sync queues a sync of source id, or returns the one in progress (a FullSync then runs right
-// after it), or the last one if it started under a minute ago. It resumes a paused source.
+// Sync queues a sync, repairs a range or replays the mapping for source id.
+// The job's SyncRequest.Disposition reports when an existing job was returned.
 func (s *SourcesService) Sync(ctx context.Context, id string, opts ...SyncOption) *ImportHandle {
-	full := false
+	request := generated.SyncSourceRequest{Full: ptr(false)}
 	for _, opt := range opts {
-		opt(&full)
+		opt(&request)
 	}
 	api, err := s.c.api()
 	if err != nil {
 		return &ImportHandle{c: s.c, err: err}
 	}
-	job, err := api.SyncSource(ctx, id, &generated.SyncSourceRequest{Full: &full})
+	job, err := api.SyncSource(ctx, id, &request)
 	return &ImportHandle{c: s.c, job: job, err: err}
 }
 

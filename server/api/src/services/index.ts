@@ -103,6 +103,7 @@ export const createServices = (deps: AppDependencies): Services => {
   });
   const sources = createSourceService(deps, {
     integrations,
+    uploads,
     requestFold: datasetJobs.requestFold,
   });
   const artifacts = createArtifactService(deps);

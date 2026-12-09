@@ -133,7 +133,13 @@ class PartWriter:
         if not record.get("id"):
             digest = hashlib.sha256(f"{self.id_prefix}:{self.seq}:{len(self._rows)}".encode()).hexdigest()
             record = {**record, "id": f"rec_{digest[:16]}"}
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        except ValueError:  # NaN or infinity: readers parse standard JSON only
+            self.dropped += 1
+            if len(self.reasons) < MAX_REASONS:
+                self.reasons.append("invalid record: a number is NaN or infinite")
+            return
         self._sha.update(line.encode())
         self._bytes += len(line)
         self._rows.append(segments.record_to_row(record, len(self._rows)))

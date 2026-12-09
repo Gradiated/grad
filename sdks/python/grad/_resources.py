@@ -46,6 +46,7 @@ from ._models import (
     CreatedApiKey,
     CursorTrail,
     Dataset,
+    DatasetVersion,
     DatasetScoring,
     ArtifactImport,
     Eval,
@@ -168,6 +169,18 @@ class Datasets(_Resource):
     def get(self, name: str) -> Dataset:
         """A dataset by name."""
         return Dataset.from_api(self._wire.get_dataset(h.dataset_name(name)), self._client)
+
+    def versions(self, dataset: Any, *, limit: int | None = None) -> Page[DatasetVersion]:
+        """Dataset versions, newest first. Iteration follows every page."""
+        name = h.dataset_name(dataset)
+        return self._page(DatasetVersion, lambda cursor: self._wire.list_dataset_versions(name, limit=limit, cursor=cursor))
+
+    def record(self, dataset: Any, record_id: str, *, version: int | None = None, include_raw: bool = False) -> AttrDict | None:
+        """Look up one record using its ID and optional pinned version."""
+        page = self._wire.list_dataset_records(
+            h.dataset_name(dataset), id=record_id, version=version, limit=1, include_raw=True if include_raw else None,
+        )
+        return next((AttrDict(record) for record in page["data"] if record.get("id") == record_id), None)
 
     def delete(self, name: Any) -> None:
         """Delete a dataset and its versions (raises :class:`grad.ConflictError` while referenced)."""
@@ -541,6 +554,7 @@ class Datasets(_Resource):
         *,
         format: str = "jsonl",
         version: int | None = None,
+        include_raw: bool = False,
         timeout: float | None = None,
         poll_interval: float = 1.0,
     ) -> Path:
@@ -550,13 +564,16 @@ class Datasets(_Resource):
         ``path`` ends in ``.gz``). ``format="parquet"`` writes the grad.dataset/2 columns
         (docs/DATASET_STORAGE.md): one file at ``path`` when the export has one file, else a
         directory of ``part-*.parquet``. The export runs as a dataset job on the server; this
-        waits for it, then streams its files from storage."""
+        waits for it, then streams its files from storage. ``include_raw=True`` exports original
+        provider payloads when available."""
         if format not in ("jsonl", "parquet"):
             raise ValueError(f"format must be 'jsonl' or 'parquet', got {format!r}.")
         ds = h.dataset_name(dataset)
         body: dict[str, Any] = {"format": format}
         if version is not None:
             body["version"] = version
+        if include_raw:
+            body["include_raw"] = True
         exp = self._wire.create_dataset_export(ds, body)
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
@@ -842,8 +859,8 @@ class Sources(_Resource):
         ``filters`` merge over the provider's. ``schedule`` is a five-field UTC cron, so it fires at
         most once a minute. ``sample_rate`` (0-1] keeps that share of traces, chosen by trace id;
         ``max_records_per_sync`` / ``max_records_per_day`` cap the new traces taken.
-        ``version_interval`` (seconds, default 900; 0: every sync) is how often scheduled syncs
-        commit a dataset version; manual and full syncs always do."""
+        ``version_interval`` applies to legacy scheduled workers. Current workers publish changes
+        and checkpoints together."""
         body: dict[str, Any] = {"provider": provider_body(provider, integration=integration, project=project, filters=filters)}
         for key, value in (
             ("schedule", schedule),
@@ -873,7 +890,7 @@ class Sources(_Resource):
         """Change a source from its next sync. Arguments left out (or ``None`` for ``filters``,
         ``sample_rate`` and ``version_interval``) keep their value; ``filters`` replaces all of
         them (``{}`` clears them), ``None`` clears the schedule or a cap. Traces already synced
-        stay; ``sync(full=True)`` rebuilds the dataset with the new settings."""
+        stay; ``sync(full=True)`` rescans provider history with the new settings."""
         body: dict[str, Any] = {
             key: value
             for key, value in (
@@ -898,14 +915,34 @@ class Sources(_Resource):
         name = None if dataset is None else h.dataset_name(dataset)
         return self._page(Source, lambda cursor: self._wire.list_sources(limit=limit, cursor=cursor, dataset=name))
 
-    def sync(self, source: Any, *, full: bool = False) -> ImportJob:
-        """Queue a sync (or get the one in progress); ``.wait()`` on the job to block.
+    def sync(
+        self,
+        source: Any,
+        *,
+        full: bool = False,
+        from_time: str | None = None,
+        to_time: str | None = None,
+        replay: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> ImportJob:
+        """Queue a sync. Call ``.wait()`` on the job to block.
 
-        A source starts at most one sync a minute: within a minute of the last start this
-        returns that sync. ``full=True`` while an incremental sync runs returns the running one
-        and queues the full sync right after it. Syncing a paused source resumes it."""
+        Pass both RFC 3339 timestamps for a half-open repair range, or ``replay=True`` to
+        reapply the mapping to stored payloads. The returned job's ``sync_request.disposition`` reports
+        when an active or recent job was returned instead. ``manifest`` supplies the keys and
+        upload IDs of an export manifest and its files staged with purpose ``dataset_import``.
+        """
         source_id = source.id if isinstance(source, Source) else str(source)
-        return ImportJob.from_api(self._wire.sync_source(source_id, {"full": full}), self._client)
+        body: dict[str, Any] = {"full": full}
+        if from_time is not None:
+            body["from"] = from_time
+        if to_time is not None:
+            body["to"] = to_time
+        if replay:
+            body["replay"] = True
+        if manifest is not None:
+            body["manifest"] = dict(manifest)
+        return ImportJob.from_api(self._wire.sync_source(source_id, body), self._client)
 
     def delete(self, source: Any) -> None:
         """Disconnect a source; its dataset and versions stay."""

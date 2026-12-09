@@ -8,8 +8,12 @@ import {
   type CacheBackend,
 } from "../../cache/index.js";
 import type { Clock } from "../../clock.js";
-import { ApiKeyScopeSchema } from "../../contracts.js";
+import {
+  ApiKeyScopeSchema,
+  DatasetVersionSummarySchema,
+} from "../../contracts.js";
 import { newId } from "../../ids.js";
+import { conflict } from "../../errors.js";
 import type {
   ApiKeyRepository,
   DatasetFold,
@@ -579,6 +583,85 @@ export const createDatasetRepository = (
         delta: state?.delta ?? null,
       };
     },
+    listVersions: async (datasetId, before, limit) => {
+      const versions = await db.query(
+        `WITH versions AS (
+           SELECT version, state, created_at, ready_at, record_count,
+                  base_fold IS NULL OR delta_fold IS NULL AS count_exact
+           FROM grad_dataset_versions WHERE dataset_id = $1
+           UNION ALL
+           SELECT 0, 'ready', created_at, created_at, 0, true
+           FROM grad_datasets WHERE id = $1
+         ), page AS (
+           SELECT * FROM versions WHERE $2::integer IS NULL OR version < $2
+           ORDER BY version DESC LIMIT $3
+         )
+         SELECT v.*, p.written_rows, j.payload->'sync' AS sync_counts,
+                COALESCE(j.id, f.id) AS job_id, e.id AS eval_id,
+                j.payload->'source'->>'provider' AS provider,
+                CASE WHEN v.version = 0 THEN 'created'
+                     WHEN f.id IS NOT NULL THEN 'filter'
+                     WHEN p.is_sync THEN 'sync'
+                     WHEN j.kind = 'import' THEN 'import'
+                     WHEN e.id IS NOT NULL OR p.only_updates THEN 'score'
+                     WHEN v.version = 1 AND d.metadata ? 'view' THEN 'filter'
+                     WHEN p.has_push THEN 'push'
+                     ELSE 'unknown' END AS kind
+         FROM page v JOIN grad_datasets d ON d.id = $1
+         LEFT JOIN LATERAL (
+           SELECT sum(rows) AS written_rows, bool_and(rows = updates) AS only_updates,
+                  bool_or(push_sha256 IS NOT NULL) AS has_push,
+                  bool_or(source_id IS NOT NULL) AS is_sync,
+                  (array_agg(job_id ORDER BY created_at DESC, id DESC)
+                    FILTER (WHERE job_id IS NOT NULL))[1] AS job_id
+           FROM grad_dataset_parts WHERE dataset_id = $1 AND version = v.version
+         ) p ON true
+         LEFT JOIN grad_jobs j ON j.id = p.job_id
+         LEFT JOIN LATERAL (
+           SELECT id FROM grad_evals
+           WHERE dataset_id = $1 AND scored_dataset_version = v.version
+             AND dataset_version < scored_dataset_version
+           ORDER BY id DESC LIMIT 1
+         ) e ON p.only_updates
+         LEFT JOIN LATERAL (
+           -- A view's filter job publishes its matches as a version (grad_jobs_dataset_filter_idx).
+           SELECT id FROM grad_jobs
+           WHERE kind = 'dataset' AND payload->>'op' = 'filter' AND payload->>'dataset_id' = $1
+             AND status = 'completed' AND payload->'result'->>'version' = v.version::text
+           ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT 1
+         ) f ON d.metadata ? 'view'
+         ORDER BY v.version DESC`,
+        [datasetId, before, limit],
+      );
+
+      return versions.map((row) => {
+        const sync = (row.sync_counts ?? {}) as Record<string, unknown>;
+        const counts =
+          row.written_rows === null
+            ? null
+            : {
+                new_rows: sync.new_rows,
+                updated_rows: sync.updated_rows,
+                written_rows: Number(row.written_rows),
+              };
+
+        return DatasetVersionSummarySchema.parse({
+          version: Number(row.version),
+          state: row.state,
+          created_at: iso(row.created_at),
+          ready_at: isoN(row.ready_at),
+          record_count:
+            row.record_count === null ? null : Number(row.record_count),
+          record_count_exact:
+            row.record_count !== null && row.count_exact === true,
+          kind: row.kind,
+          job_id: row.job_id,
+          eval_id: row.eval_id,
+          provider: row.provider,
+          counts,
+        });
+      });
+    },
     versionStateOf: async (datasetId, version) => {
       const row = first(
         await db.query(
@@ -787,7 +870,8 @@ export const createDatasetRepository = (
         workspace_id: String(r.workspace_id),
         since: iso(r.since),
       })),
-    partsOf: (datasetId, version) => partsBetween(datasetId, 0, version),
+    partsOf: (datasetId, version, after = 0) =>
+      partsBetween(datasetId, after, version),
     oldestPending: async () => {
       const [row] = await db.query(
         // A view's empty version 1 waits for its filter job, not a fold.
@@ -843,8 +927,24 @@ export const createDatasetRepository = (
       metadata,
       keepVersionIfEmpty,
       sourceId,
+      expectedVersion,
     }) =>
       db.atomic(async () => {
+        if (expectedVersion !== undefined) {
+          const current = first(
+            await db.query<{ version: number }>(
+              "SELECT version FROM grad_datasets WHERE id = $1 FOR UPDATE",
+              [datasetId],
+            ),
+          );
+          if (!current || Number(current.version) !== expectedVersion) {
+            throw conflict(
+              "source_dataset_version_changed",
+              "The dataset changed while the provider sync ran. Retry from the latest published version.",
+            );
+          }
+        }
+
         // A sync's own parts settle now, after the source's earlier ones.
         if (sourceId !== undefined) {
           await db.query(
@@ -919,6 +1019,14 @@ export const createDatasetRepository = (
           orphanKeys: orphans.flatMap((r) => (r.key ? [r.key] : [])),
         };
       }),
+    hasSettled: async (sourceId) =>
+      (
+        await db.query(
+          `SELECT 1 FROM grad_dataset_parts
+           WHERE source_id = $1 AND settled_at IS NOT NULL AND version IS NULL LIMIT 1`,
+          [sourceId],
+        )
+      ).length > 0,
     commitSettled: ({ datasetId, sourceId }) =>
       db.atomic(async () => {
         const settled = await db.query(

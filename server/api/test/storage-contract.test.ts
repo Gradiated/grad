@@ -102,7 +102,7 @@ describe("ObjectStore contract: S3 (SeaweedFS)", () => {
     await store.put(from, data);
     await store.copy(from, to);
 
-    expect(await store.head(to)).toEqual({
+    expect(await store.head(to)).toMatchObject({
       sizeBytes: data.byteLength,
       sha256: sha(data),
     });

@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 
-import type { DatasetReadPlan, DatasetRecord } from "../../src/contracts.js";
+import {
+  WORKER_CAPABILITIES,
+  type DatasetReadPlan,
+  type DatasetRecord,
+} from "../../src/contracts.js";
 import { visibleRecord } from "../../src/segments/merge.js";
 import { createPlanReader, planFromWire } from "../../src/segments/read.js";
 import { encodePart } from "../../src/services/dataset-records.js";
@@ -63,6 +67,8 @@ export class FakeWorker {
       {
         worker_id: this.workerId,
         lease_seconds: 60,
+        // A current worker: provider syncs and exports need these.
+        capabilities: Object.values(WORKER_CAPABILITIES),
         ...extra,
       },
     );

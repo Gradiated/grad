@@ -34,6 +34,64 @@ func problemWith(status int, code string, extra map[string]any) route {
 	}
 }
 
+func TestSourceRepairAndPinnedRecord(t *testing.T) {
+	ctx := context.Background()
+	job := map[string]any{"id": "imp_1", "dataset": "support-prod", "status": "completed",
+		"dataset_version": 3, "sync": map[string]any{"updated_rows": 1}}
+	start := "2026-12-01T10:00:00Z"
+	end := "2026-12-01T11:00:00Z"
+	f := newFake(t, map[string]route{
+		"GET /v1/integrations/langfuse-prod":     jsonValue(200, parityResponse(t, "integration")),
+		"POST /v1/datasets/support-prod/sources": jsonValue(201, parityResponse(t, "source")),
+		"POST /v1/sources/src_01J9X/sync":        jsonValue(202, map[string]any{"id": "imp_1", "dataset": "support-prod", "status": "queued", "sync_request": map[string]any{"disposition": "queued"}}),
+		"GET /v1/imports/imp_1":                  jsonValue(200, job),
+		"GET /v1/datasets/support-prod":          jsonValue(200, map[string]any{"name": "support-prod", "ready_version": 3}),
+		"GET /v1/datasets/support-prod/versions": jsonValue(200, map[string]any{"data": []any{map[string]any{"version": 3, "state": "ready", "kind": "sync", "counts": map[string]any{"updated_rows": 1}}}}),
+		"GET /v1/datasets/support-prod/records":  jsonValue(200, map[string]any{"data": []any{map[string]any{"id": "trace-1", "raw": map[string]any{"mapper_version": 1}}}}),
+	})
+	c, _ := f.client()
+	integration, err := c.Integrations.Get(ctx, "langfuse-prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := c.Sources.Create(ctx, grad.DatasetName("support-prod"), grad.SourceParams{Integration: integration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := source.Sync(ctx, grad.RepairRange(start, end)).Wait(ctx)
+	if err != nil || done.Sync == nil || done.Sync.UpdatedRows != 1 || done.SyncRequest == nil || done.SyncRequest.Disposition != "queued" {
+		t.Fatalf("repair: %+v, %v", done, err)
+	}
+	want := map[string]any{"from": start, "to": end, "full": false}
+	if got := f.last("POST", "/v1/sources/src_01J9X/sync").JSON(t); !reflect.DeepEqual(got, want) {
+		t.Fatalf("repair body %v", got)
+	}
+	versions := 0
+	for v, err := range c.Datasets.Versions(ctx, "support-prod") {
+		if err != nil || v.Counts == nil || v.Counts.UpdatedRows == nil || *v.Counts.UpdatedRows != 1 {
+			t.Fatalf("versions: %+v, %v", v, err)
+		}
+		versions++
+	}
+	if versions != 1 {
+		t.Fatalf("got %d versions", versions)
+	}
+	version := 3
+	record, err := c.Datasets.Record(ctx, "support-prod", "trace-1", grad.RecordOptions{Version: &version, IncludeRaw: true})
+	if err != nil || record == nil || record.Raw["mapper_version"] != float64(1) {
+		t.Fatalf("record: %+v, %v", record, err)
+	}
+	if got := f.last("GET", "/v1/datasets/support-prod/records").Query; got != "id=trace-1&include_raw=true&limit=1&version=3" {
+		t.Fatalf("record query %s", got)
+	}
+	if _, err := source.Sync(ctx, grad.ReplayMapping()).Result(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.last("POST", "/v1/sources/src_01J9X/sync").JSON(t); !reflect.DeepEqual(got, map[string]any{"full": false, "replay": true}) {
+		t.Fatalf("replay body %v", got)
+	}
+}
+
 func TestIntegrations(t *testing.T) {
 	ctx := context.Background()
 	integration := parityResponse(t, "integration")

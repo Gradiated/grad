@@ -226,6 +226,7 @@ export interface DatasetJobService {
     workspaceId: string,
     source: { dataset_id: string; version: number },
     format: "jsonl" | "parquet",
+    includeRaw?: boolean,
   ): Promise<DatasetJobRecord>;
   getExport(workspaceId: string, id: string): Promise<DatasetJobRecord>;
   /** An export's presigned download URLs (empty until it completes). */
@@ -395,7 +396,11 @@ export const createDatasetJobService = (
             sample: params.sample ?? null,
             max_part_rows: MAX_FILE_ROWS / 4,
           }
-        : { format: params.format ?? "jsonl", max_file_rows: MAX_FILE_ROWS }),
+        : {
+            format: params.format ?? "jsonl",
+            max_file_rows: MAX_FILE_ROWS,
+            include_raw: params.include_raw ?? false,
+          }),
     };
 
     return {
@@ -513,13 +518,18 @@ export const createDatasetJobService = (
         });
       }
       const done = await store.transaction(async () => {
-        const closed = await finish(job, { status: "completed", error: null });
-        if (!closed) throw leaseLost(job.id);
         // The matches (none: an empty version) fold into the view's first ready version.
-        await store.datasets.appendVersion({
+        const view = await store.datasets.appendVersion({
           datasetId: job.dataset_id,
           parts,
         });
+        // The version records its job (version history), parts or not.
+        const closed = await finish(job, {
+          status: "completed",
+          error: null,
+          result: { files: [], version: view.version },
+        });
+        if (!closed) throw leaseLost(job.id);
         return closed;
       });
       await requestFold({
@@ -565,7 +575,7 @@ export const createDatasetJobService = (
 
     filterOf: (datasetId) => store.datasetJobs.filterOf(datasetId),
 
-    createExport: (workspaceId, source, format) =>
+    createExport: (workspaceId, source, format, includeRaw = false) =>
       store.datasetJobs.create({
         workspaceId,
         datasetId: source.dataset_id,
@@ -575,6 +585,7 @@ export const createDatasetJobService = (
           source_dataset_id: source.dataset_id,
           version: source.version,
           format,
+          include_raw: includeRaw,
         },
       }),
 

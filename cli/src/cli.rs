@@ -386,7 +386,7 @@ Examples:
   grad sources add support-prod --provider gradiated --schedule \"0 * * * *\"
   grad sources list
   grad sources sync src_01J9X --wait
-  grad sources sync src_01J9X --full     # rebuild the dataset as a new version
+  grad sources sync src_01J9X --full     # reread history under the current filters
 
 --from names an integration (`grad integrations list`); --provider alone uses
 the workspace's only integration of that provider. Providers: langfuse,
@@ -610,6 +610,13 @@ pub enum DatasetsCmd {
         /// Dataset name
         name: String,
     },
+    /// List dataset versions, their readiness and the changes that produced them
+    Versions {
+        /// Dataset name
+        name: String,
+        #[command(flatten)]
+        page: PageArgs,
+    },
     /// Open this dataset in the web UI
     #[command(after_help = "\
 Examples:
@@ -669,7 +676,7 @@ Without --table or --json, prints one JSON record per line.")]
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Inspect one full dataset record by ID (scans the version's record pages)
+    /// Inspect one dataset record by ID
     Record {
         /// Dataset name
         name: String,
@@ -678,6 +685,9 @@ Without --table or --json, prints one JSON record per line.")]
         /// Dataset version (default: latest ready)
         #[arg(long)]
         version: Option<u64>,
+        /// Include original provider payloads, when available
+        #[arg(long)]
+        raw: bool,
     },
     /// Preview chat-template rendering and loss masks
     Render(RenderArgs),
@@ -774,6 +784,9 @@ A Parquet export of several files is written as a directory of part-NNNNN.parque
         /// Dataset version (default: the latest ready version)
         #[arg(long)]
         version: Option<i64>,
+        /// Include original provider payloads in the export
+        #[arg(long)]
+        raw: bool,
     },
 }
 
@@ -2225,10 +2238,19 @@ pub enum SourcesCmd {
     Sync {
         /// Source id
         id: String,
-        /// Rebuild the dataset from the provider as a new version
+        /// Rescan all available provider history
         #[arg(long)]
         full: bool,
-        /// Wait for the sync to finish
+        /// Repair traces starting at this RFC 3339 timestamp (inclusive)
+        #[arg(long, requires = "to", conflicts_with_all = ["full", "replay"])]
+        from: Option<String>,
+        /// Repair traces before this RFC 3339 timestamp (exclusive)
+        #[arg(long, requires = "from", conflicts_with_all = ["full", "replay"])]
+        to: Option<String>,
+        /// Reapply the current mapping to stored provider payloads
+        #[arg(long, conflicts_with = "full")]
+        replay: bool,
+        /// Wait for the returned sync job to finish (later jobs that continue it run on their own)
         #[arg(long)]
         wait: bool,
         /// Give up waiting after this many seconds (the sync keeps running)
@@ -2255,7 +2277,7 @@ pub struct SourceLimitArgs {
     /// At most N new traces per UTC day (`update`: 0 removes the cap)
     #[arg(long, value_name = "N")]
     pub max_records_per_day: Option<u64>,
-    /// Seconds between the dataset versions scheduled syncs commit (default 900; 0: every sync)
+    /// Legacy scheduled-worker publish interval in seconds
     #[arg(long, value_name = "SECS")]
     pub version_interval: Option<u64>,
 }

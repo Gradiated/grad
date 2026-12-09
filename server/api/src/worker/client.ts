@@ -13,6 +13,7 @@ import type {
   TrainerJob,
   WorkerListEvalOutputsResponseSchema,
 } from "../contracts.js";
+import { WORKER_CAPABILITIES } from "../contracts.js";
 import { errorMessage } from "../errors.js";
 import type { SegmentRef } from "../segments/read.js";
 
@@ -182,7 +183,13 @@ export const createWorkerClient = (
       (
         await json<z.infer<typeof ClaimJobResponseSchema>>(
           "/v1/trainer-jobs/claim",
-          { worker_id: workerId, lease_seconds: leaseSeconds, kinds },
+          {
+            worker_id: workerId,
+            lease_seconds: leaseSeconds,
+            kinds,
+            // Its reads honor provider snapshots (segments/read.ts).
+            capabilities: [WORKER_CAPABILITIES.datasetProviderSnapshots],
+          },
         )
       ).job,
 

@@ -286,6 +286,7 @@ export const buildDependencies = async (
       keysManagedByCloud: env.AUTH_MODE === "cloud",
       blockPrivateUrls: env.AUTH_MODE === "cloud",
       sourceSyncIntervalSeconds: env.SOURCE_SYNC_INTERVAL_SECONDS,
+      sourceReconciliationSeconds: env.SOURCE_RECONCILIATION_SECONDS,
       metrics: {
         enabled: env.METRICS_ENABLED,
         token: env.METRICS_TOKEN,

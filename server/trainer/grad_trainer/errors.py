@@ -75,6 +75,12 @@ class SourceAPIChangedError(SourceUnavailableError):
     code = "source_api_changed"
 
 
+class InvalidManifestError(SourceAPIChangedError):
+    """A staged Langfuse export manifest, or a file it names, can't be read as one."""
+
+    code = "invalid_source_manifest"
+
+
 class PaginationLoopError(SourceAPIChangedError):
     """The provider returned a cursor it already returned, or too many pages."""
 

@@ -40,6 +40,7 @@ def build_provider(
         project=str(source["project"]) if source.get("project") else None,
         filters=dict(source.get("filters") or {}),
         pull=pull,
+        project_scope=str(source["project_scope"]) if source.get("project_scope") else None,
     )
     return cls(spec, **http_options)
 

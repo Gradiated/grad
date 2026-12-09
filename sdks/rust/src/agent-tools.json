@@ -214,6 +214,16 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "Return just this exact record ID from the selected version."
+          },
+          "include_raw": {
+            "type": "boolean",
+            "description": "Include original provider objects when present."
           }
         },
         "required": [
@@ -240,6 +250,16 @@
         {
           "name": "cursor",
           "field": "cursor",
+          "location": "query"
+        },
+        {
+          "name": "id",
+          "field": "id",
+          "location": "query"
+        },
+        {
+          "name": "include_raw",
+          "field": "include_raw",
           "location": "query"
         }
       ],
@@ -845,6 +865,11 @@
                 "metadata": {
                   "type": "object",
                   "additionalProperties": {}
+                },
+                "raw": {
+                  "type": "object",
+                  "additionalProperties": {},
+                  "description": "Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested."
                 }
               },
               "additionalProperties": false

@@ -14,7 +14,7 @@ import {
   sortByHash,
   type SegmentRow,
 } from "../src/segments/format.js";
-import { visibleRecord } from "../src/segments/merge.js";
+import { passesScoreFilter, visibleRecord } from "../src/segments/merge.js";
 import {
   createPlanReader,
   START,
@@ -220,7 +220,7 @@ describe("dataset segments", () => {
       }
     }
     const rows = records.map((r, i) => recordToRow(r, i) as SegmentRow);
-    const reference = mergeRows(rows).map(visibleRecord);
+    const reference = mergeRows(rows).map((row) => visibleRecord(row));
     const byId = (rs: DatasetRecord[]) =>
       new Map(rs.map((r) => [r.id as string, r]));
     // The first half folded into a base, the second into a delta over it.
@@ -235,17 +235,180 @@ describe("dataset segments", () => {
       delta: [segs.add("delta", encodeSegment(delta), delta.length)],
     };
     // Before the next major fold, a record re-sent in the delta is read as the delta has it.
-    const provisional = provisionalRows(half, rows.slice(450)).map(
-      visibleRecord,
+    const provisional = provisionalRows(half, rows.slice(450)).map((row) =>
+      visibleRecord(row),
     );
     expect(byId(provisional)).not.toEqual(byId(reference));
     expect(
       byId(await readAll(createPlanReader({ open: segs.open }), plan)),
     ).toEqual(byId(provisional));
+    // An exact lookup by id reads each record as the listing does; a provider
+    // sync's lookup merges base and delta exactly.
+    const ids = [...new Set(rows.map((row) => row.id))];
+    const lookup = async (provisional: boolean) =>
+      byId(
+        (
+          await createPlanReader({ open: segs.open }).byIds(plan, ids, {
+            provisional,
+          })
+        )
+          .filter((row) => row.kind === "record" && passesScoreFilter(row))
+          .map((row) => visibleRecord(row)),
+      );
+    expect(await lookup(true)).toEqual(byId(provisional));
+    expect(await lookup(false)).toEqual(byId(reference));
     // A major fold (base and delta merged) restores the exact merge.
-    expect(byId(mergeRows([...base, ...delta]).map(visibleRecord))).toEqual(
-      byId(reference),
+    expect(
+      byId(mergeRows([...base, ...delta]).map((row) => visibleRecord(row))),
+    ).toEqual(byId(reference));
+  });
+
+  it("loads only the requested hash bucket and preserves score overlays", async () => {
+    const id = "r1";
+    const content = recordToRow(
+      { id, prompt: "hello", raw: { version: 1 }, scores: { first: 1 } },
+      0,
     );
+    const update = recordToRow(
+      { id, metadata: { score_update: true }, scores: { late: 2 } },
+      0,
+    );
+    const segs = memorySegments();
+    const bucket = Number(content.id_hash >> 63n);
+    const plan: ReadPlan = {
+      key: "target",
+      bits: 1,
+      base: [[], []],
+      delta: [null, null],
+    };
+    plan.base[bucket] = [segs.add("base", encodeSegment([content]), 1)];
+    plan.base[1 - bucket] = [{ key: "unreadable", bytes: 1, rows: 1 }];
+    plan.delta[bucket] = segs.add("delta", encodeSegment([update]), 1);
+    const reader = createPlanReader({ open: segs.open });
+
+    const [head] = await reader.byIds(plan, [id, id], { metadataOnly: true });
+    expect(head).toMatchObject({
+      id,
+      payload: null,
+      scores: null,
+    });
+    const [row] = await reader.byIds(plan, [id]);
+    expect(visibleRecord(row!, true)).toMatchObject({
+      id,
+      prompt: "hello",
+      raw: { version: 1 },
+      scores: { first: 1, late: 2 },
+    });
+    expect(visibleRecord(row!)).not.toHaveProperty("raw");
+  });
+
+  it("resumes a replay with hidden rows from any cursor without repeating overlaid updates", async () => {
+    const segs = memorySegments();
+    const row = (record: DatasetRecord, seq: number) =>
+      recordToRow(record, seq);
+    const base = [
+      row({ id: "a", prompt: "pa", scores: { x: 1 } }, 0),
+      row({ id: "b", prompt: "pb" }, 1),
+    ];
+    const delta = [
+      row({ id: "a", metadata: { score_update: true }, scores: { y: 2 } }, 0),
+      row({ id: "p", metadata: { score_update: true }, scores: { z: 3 } }, 1),
+      row({ id: "c", prompt: "pc" }, 2),
+    ];
+    const plan: ReadPlan = {
+      key: "resume",
+      bits: 0,
+      base: [[segs.add("base", encodeSegment(base), base.length)]],
+      delta: [segs.add("delta", encodeSegment(delta), delta.length)],
+    };
+    const reader = createPlanReader({ open: segs.open });
+    const all: Array<{ id: string; kind: string; next: PlanCursor }> = [];
+    for await (const { row: r, next } of reader.rows(plan, START, {
+      includeHidden: true,
+    })) {
+      all.push({ id: r.id, kind: r.kind, next });
+    }
+    // a's update is overlaid on a; p's (no base row) is yielded on its own.
+    expect(all.map(({ id, kind }) => `${id}:${kind}`)).toEqual([
+      "a:record",
+      "b:record",
+      "p:update",
+      "c:record",
+    ]);
+    // Paged one row at a time, every resume (phase 1 included) yields the rest.
+    for (const [i, item] of all.entries()) {
+      const rest: string[] = [];
+      for await (const { row: r } of reader.rows(plan, item.next, {
+        includeHidden: true,
+      })) {
+        rest.push(r.id);
+      }
+      expect(rest).toEqual(all.slice(i + 1).map(({ id }) => id));
+    }
+  });
+
+  it("indexes a base file's ids once, so later probes for missing ids read no rows", async () => {
+    const rows = Array.from({ length: 5_000 }, (_, i) =>
+      recordToRow({ id: `trace-${i}`, prompt: `p${i}` }, i),
+    ).sort((a, b) => (a.id_hash < b.id_hash ? -1 : 1));
+    const segs = memorySegments();
+    const ref = segs.add("indexed-base", encodeSegment(rows), rows.length);
+    let slices = 0;
+    const reader = createPlanReader({
+      open: (target) => {
+        const file = segs.open(target);
+        return {
+          byteLength: file.byteLength,
+          slice: (start: number, end?: number) => {
+            slices += 1;
+            return file.slice(start, end);
+          },
+        };
+      },
+    });
+    const plan: ReadPlan = {
+      key: "indexed",
+      bits: 0,
+      base: [[ref]],
+      delta: [null],
+    };
+
+    const wanted = ["trace-7", "trace-4999", "trace-2500", "missing-1"];
+    const found = await reader.byIds(plan, wanted, { metadataOnly: true });
+    expect(found.map((row) => row.id).sort()).toEqual([
+      "trace-2500",
+      "trace-4999",
+      "trace-7",
+    ]);
+    const full = await reader.byIds(plan, ["trace-42"]);
+    expect(visibleRecord(full[0]!)).toMatchObject({
+      id: "trace-42",
+      prompt: "p42",
+    });
+
+    // Ids the file lacks: answered from the index without reading the file.
+    slices = 0;
+    const missing = Array.from({ length: 500 }, (_, i) => `absent-${i}`);
+    expect(await reader.byIds(plan, missing, { metadataOnly: true })).toEqual(
+      [],
+    );
+    expect(slices).toBe(0);
+
+    // A delta file is content-keyed too: indexed the same way.
+    const delta = segs.add("indexed-delta", encodeSegment(rows), rows.length);
+    const overDelta: ReadPlan = {
+      key: "indexed-delta",
+      bits: 0,
+      base: [[]],
+      delta: [delta],
+    };
+    const inDelta = await reader.byIds(overDelta, ["trace-9"]);
+    expect(inDelta.map((row) => row.id)).toEqual(["trace-9"]);
+    slices = 0;
+    expect(
+      await reader.byIds(overDelta, missing, { metadataOnly: true }),
+    ).toEqual([]);
+    expect(slices).toBe(0);
   });
 
   it("writes the segment grad_trainer reads (fixtures/segments/ts_segment.parquet)", () => {

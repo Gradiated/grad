@@ -7,6 +7,7 @@ import {
   metrics,
   PREEMPTION_LIMIT_MARK,
 } from "../../telemetry/metrics.js";
+import { WORKER_CAPABILITIES as CAPABILITIES } from "../../contracts.js";
 import { currentTraceparent } from "../../telemetry/tracing.js";
 import type {
   IdempotencyInput,
@@ -312,9 +313,39 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
      OR ${j}.min_gpu_memory_gb <= ${gpuMemory}::float8)`;
 
 /**
+ * A worker may run job `j` (alias) given its declared capabilities (`caps`,
+ * text[]). Jobs that read dataset records (train, eval, dataset jobs) need
+ * `dataset_provider_snapshots`: an older worker would ignore a provider
+ * sync's snapshot and pending rows (and train on hidden ones). Provider syncs
+ * need `source_merge_sync`, exports also `export_include_raw`.
+ *
+ * A provider sync also waits in the queue, not on a lease, while its dataset
+ * has a committed version still to fold, so it commits over its
+ * predecessor's version rather than rebasing past it. Only for
+ * SYNC_FOLD_WAIT_SECONDS from when it was last queued (a requeue sets
+ * updated_at, and waits again): a fold that keeps failing must not hold the
+ * sync forever (it then runs, and fails visibly if it must). A mapping replay
+ * too: it then replays the readable version, whose provider data the versions
+ * still to fold don't change (their syncs mapped with the current mapper, and
+ * pushes carry no provider data).
+ */
+const SYNC_FOLD_WAIT_SECONDS = 600;
+const capableOf = (j: string, caps: string, now: string): string =>
+  `(${j}.kind NOT IN ('train', 'eval', 'dataset')
+     OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
+   AND (${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
+     OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
+         AND (${j}.updated_at < ${now}::timestamptz - make_interval(secs => ${SYNC_FOLD_WAIT_SECONDS})
+           OR NOT EXISTS (SELECT 1 FROM grad_datasets d
+             WHERE d.id = ${j}.payload->>'dataset_id' AND d.version > d.ready_version))))
+   AND (${j}.kind <> 'dataset' OR ${j}.payload->>'op' IS DISTINCT FROM 'export'
+     OR '${CAPABILITIES.exportIncludeRaw}' = ANY(${caps}::text[]))`;
+
+/**
  * The job a claim takes (CTE chain ending in `pick`; $1 kinds, $2 recipes,
  * $3 the worker's GPU memory, $4 running caps per kind, $5 smallest online
- * train worker GPU memory in GB from `WorkerPresence` or null). Fair share:
+ * train worker GPU memory in GB from `WorkerPresence` or null, $6 the
+ * worker's capabilities, $7 now). Fair share:
  * among workspaces below their running cap for the kind, the one with the
  * fewest running jobs (ties: its oldest job this worker can run), then that
  * job. A GPU worker first takes runs no smaller online GPU fits (fair share
@@ -346,6 +377,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
+         AND ${capableOf("j", "$6", "$7")}
          AND $3::float8 > $5::float8
          AND j.min_gpu_memory_gb > $5::float8
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
@@ -354,6 +386,7 @@ const pickJob = `WITH RECURSIVE running AS (
        WHERE j.kind = s.kind AND j.workspace_id = s.workspace_id
          AND j.status = 'queued' AND j.waiting_on IS NULL
          AND ${fitsWorker("j", "$2", "$3")}
+         AND ${capableOf("j", "$6", "$7")}
        ORDER BY j.created_at, j.id COLLATE "C" LIMIT 1)
       LIMIT 1
     ) h
@@ -431,6 +464,7 @@ export const createJobRepository = (
     recipes,
     gpuMemoryGb,
     maxRunning,
+    capabilities,
   }) => {
     const smallestOnlineGpuGb =
       kinds.includes("train") &&
@@ -448,6 +482,8 @@ export const createJobRepository = (
       gpuMemoryGb ?? null,
       JSON.stringify(maxRunning ?? UNCAPPED),
       smallestOnlineGpuGb,
+      [...(capabilities ?? [])],
+      now.toISOString(),
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -479,15 +515,14 @@ export const createJobRepository = (
                FOR UPDATE SKIP LOCKED
              )
              UPDATE grad_jobs
-             SET status = 'running', attempt = attempt + 1, worker_id = $7, worker_key = $8,
-                 lease_expires_at = $9::timestamptz, lease_seconds = $10, updated_at = $6::timestamptz,
-                 billed_through = 0, billed_cost = 0, billed_at = $6::timestamptz,
+             SET status = 'running', attempt = attempt + 1, worker_id = $8, worker_key = $9,
+                 lease_expires_at = $10::timestamptz, lease_seconds = $11, updated_at = $7::timestamptz,
+                 billed_through = 0, billed_cost = 0, billed_at = $7::timestamptz,
                  payload = payload - '${WAITING_MARK}'
              WHERE id = (SELECT id FROM locked)
              RETURNING *`,
             [
               ...params,
-              now.toISOString(),
               workerId,
               workerKey,
               addSeconds(now, leaseSeconds).toISOString(),

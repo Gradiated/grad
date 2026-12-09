@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from .._transport import Transport
 
-__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_INTEGRATIONS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_EXAMPLES_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
+__all__ = ["GeneratedApiClient", "GradApiError", "LIST_API_KEYS_LIMIT_MAX", "LIST_ARTIFACTS_LIMIT_MAX", "LIST_ARTIFACT_IMPORTS_LIMIT_MAX", "LIST_DATASETS_LIMIT_MAX", "LIST_DATASET_RECORDS_LIMIT_MAX", "LIST_DATASET_VERSIONS_LIMIT_MAX", "LIST_ENVIRONMENTS_LIMIT_MAX", "LIST_EVALS_LIMIT_MAX", "LIST_EVAL_FAILURES_LIMIT_MAX", "LIST_EVAL_OUTPUTS_LIMIT_MAX", "LIST_EVAL_RESULTS_LIMIT_MAX", "LIST_IMPORTS_LIMIT_MAX", "LIST_INTEGRATIONS_LIMIT_MAX", "LIST_RUNS_LIMIT_MAX", "LIST_RUN_CHECKPOINTS_LIMIT_MAX", "LIST_RUN_EVENTS_LIMIT_MAX", "LIST_RUN_EXAMPLES_LIMIT_MAX", "LIST_RUN_METRICS_LIMIT_MAX", "LIST_RUN_METRICS_MAX_POINTS_MAX", "LIST_SOURCES_LIMIT_MAX", "LIST_TRAINERS_LIMIT_MAX", "LIST_TRAINER_OPS_LIMIT_MAX", "LIST_USAGE_LIMIT_MAX", "OPERATIONS", "SCHEMA_ENUMS", "SCHEMA_FIELDS"]
 
 AdapterSpec: TypeAlias = "dict[str, Any]"
 
@@ -222,6 +222,7 @@ ClaimJobRequest = TypedDict(
         "recipes": "NotRequired[list[RecipeKind]]",
         "gpu": "NotRequired[GpuInfo | None]",
         "device": "NotRequired[Literal['cpu', 'gpu']]",
+        "capabilities": "NotRequired[list[str]]",
     },
 )
 
@@ -281,7 +282,7 @@ CompleteTrainerJobRequest = TypedDict(
         "examples": "NotRequired[list[Any]]",
         "tokens_processed": "NotRequired[int]",
         "error": "NotRequired[str]",
-        "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable']]",
+        "error_code": "NotRequired[Literal['invalid_artifact', 'source_unavailable', 'invalid_source_manifest', 'source_dataset_busy']]",
         "stop_reason": "NotRequired[Literal['budget', 'insufficient_balance']]",
         "fold": "NotRequired[dict[str, Any]]",
         "dataset_result": "NotRequired[dict[str, Any]]",
@@ -342,6 +343,7 @@ CreateDatasetExportRequest = TypedDict(
     {
         "version": "NotRequired[int]",
         "format": "NotRequired[DatasetExportFormat]",
+        "include_raw": "NotRequired[bool]",
     },
 )
 
@@ -473,6 +475,7 @@ DatasetExport = TypedDict(
         "dataset": "str",
         "version": "int",
         "format": "DatasetExportFormat",
+        "include_raw": "NotRequired[bool]",
         "status": "Literal['queued', 'running', 'completed', 'failed', 'cancelled']",
         "files": "list[dict[str, Any]]",
         "error": "str | None",
@@ -534,6 +537,7 @@ DatasetRecord = TypedDict(
         "scores": "NotRequired[dict[str, float]]",
         "metrics": "NotRequired[dict[str, float]]",
         "metadata": "NotRequired[dict[str, Any]]",
+        "raw": "NotRequired[dict[str, Any]]",
     },
 )
 
@@ -545,6 +549,23 @@ DatasetRecordsPage = TypedDict(
         "total": "int",
         "data": "list[DatasetRecord]",
         "next_cursor": "str | None",
+    },
+)
+
+DatasetVersionSummary = TypedDict(
+    "DatasetVersionSummary",
+    {
+        "version": "int",
+        "state": "Literal['pending', 'ready', 'superseded']",
+        "created_at": "str",
+        "ready_at": "str | None",
+        "record_count": "int | None",
+        "record_count_exact": "bool",
+        "kind": "Literal['created', 'push', 'import', 'sync', 'score', 'filter', 'unknown']",
+        "job_id": "str | None",
+        "eval_id": "str | None",
+        "provider": "str | None",
+        "counts": "dict[str, Any] | None",
     },
 )
 
@@ -1035,6 +1056,8 @@ ImportJob = TypedDict(
         "connector": "Literal['auto', 'grad_trajectories', 'openai_chat', 'gradiated', 'otel', 'langfuse', 'posthog', 'braintrust', 'langsmith']",
         "attempt": "int",
         "imported_count": "int",
+        "sync": "NotRequired[SourceSyncStats]",
+        "sync_request": "NotRequired[SourceSyncInvocation]",
         "dropped_count": "int",
         "detected_scores": "list[str]",
         "drop_reasons": "list[str]",
@@ -2155,9 +2178,27 @@ Source = TypedDict(
         "consecutive_failures": "int",
         "pending_full": "bool",
         "last_synced_at": "str | None",
+        "reconciliation_seconds": "NotRequired[int]",
         "last_sync": "SourceSync | None",
         "created_at": "str",
         "updated_at": "str",
+    },
+)
+
+SourceManifest = TypedDict(
+    "SourceManifest",
+    {
+        "key": "str",
+        "upload_id": "str",
+        "files": "list[SourceManifestFile]",
+    },
+)
+
+SourceManifestFile = TypedDict(
+    "SourceManifestFile",
+    {
+        "key": "str",
+        "upload_id": "str",
     },
 )
 
@@ -2189,6 +2230,27 @@ SourceProvider = TypedDict(
     },
 )
 
+SourceRecordsRequest = TypedDict(
+    "SourceRecordsRequest",
+    {
+        "worker_id": "str",
+        "attempt": "int",
+        "version": "int",
+        "replay_version": "NotRequired[int]",
+        "ids": "list[str]",
+        "metadata_only": "NotRequired[bool]",
+        "cursor": "NotRequired[str | None]",
+    },
+)
+
+SourceRecordsResponse = TypedDict(
+    "SourceRecordsResponse",
+    {
+        "records": "list[dict[str, Any]]",
+        "cursor": "str | None",
+    },
+)
+
 SourceSync = TypedDict(
     "SourceSync",
     {
@@ -2199,6 +2261,34 @@ SourceSync = TypedDict(
         "error": "str | None",
         "created_at": "str",
         "finished_at": "str | None",
+        "sync": "NotRequired[SourceSyncStats]",
+    },
+)
+
+SourceSyncInvocation = TypedDict(
+    "SourceSyncInvocation",
+    {
+        "disposition": "Literal['queued', 'active', 'reused']",
+        "retry_after_seconds": "int | None",
+    },
+)
+
+SourceSyncStats = TypedDict(
+    "SourceSyncStats",
+    {
+        "fetched_traces": "int",
+        "fetched_scores": "int",
+        "new_rows": "int",
+        "updated_rows": "int",
+        "filtered_rows": "int",
+        "deferred_rows": "int",
+        "sampled_out_rows": "int",
+        "capped_rows": "int",
+        "error_count": "int",
+        "from": "str | None",
+        "to": "str | None",
+        "reconciled_from": "str | None",
+        "has_more": "bool",
     },
 )
 
@@ -2226,6 +2316,10 @@ SyncSourceRequest = TypedDict(
     "SyncSourceRequest",
     {
         "full": "NotRequired[bool]",
+        "from": "NotRequired[str]",
+        "to": "NotRequired[str]",
+        "replay": "NotRequired[bool]",
+        "manifest": "NotRequired[SourceManifest]",
     },
 )
 
@@ -2993,6 +3087,8 @@ WhoamiResponse = TypedDict(
     },
 )
 
+WorkerSourceSyncStats: TypeAlias = "SourceSyncStats"
+
 ListApiKeysResponse = TypedDict(
     "ListApiKeysResponse",
     {
@@ -3021,6 +3117,14 @@ ListBaseModelsResponse = TypedDict(
     "ListBaseModelsResponse",
     {
         "data": "list[TrainableModel]",
+    },
+)
+
+ListDatasetVersionsResponse = TypedDict(
+    "ListDatasetVersionsResponse",
+    {
+        "data": "list[DatasetVersionSummary]",
+        "next_cursor": "str | None",
     },
 )
 
@@ -3164,7 +3268,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CheckpointEvalResult": frozenset({"checkpoint_id", "cost_usd", "dataset", "dataset_version", "error", "eval_id", "name", "score", "status", "step"}),
     "CheckpointEvent": frozenset({"attempt", "checkpoint_id", "eval_score", "format", "run_id", "seq", "step", "timestamp", "type"}),
     "CispoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
-    "ClaimJobRequest": frozenset({"device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
+    "ClaimJobRequest": frozenset({"capabilities", "device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
     "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
@@ -3174,7 +3278,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
     "CreateApiKeyRequest": frozenset({"name", "scopes"}),
     "CreateArtifactImportRequest": frozenset({"base_model", "format", "name", "source"}),
-    "CreateDatasetExportRequest": frozenset({"format", "version"}),
+    "CreateDatasetExportRequest": frozenset({"format", "include_raw", "version"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
@@ -3186,11 +3290,12 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
     "Dataset": frozenset({"console_url", "created_at", "id", "metadata", "name", "ready_version", "record_count", "updated_at", "version", "workspace_id"}),
-    "DatasetExport": frozenset({"created_at", "dataset", "error", "files", "finished_at", "format", "id", "status", "version"}),
+    "DatasetExport": frozenset({"created_at", "dataset", "error", "files", "finished_at", "format", "id", "include_raw", "status", "version"}),
     "DatasetFilter": frozenset({"created_after", "created_before", "ids", "metadata", "sample", "scores"}),
     "DatasetReadPlan": frozenset({"base", "bucket_bits", "deltas", "format", "record_count", "version"}),
-    "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
+    "DatasetRecord": frozenset({"chosen", "completion", "expected_output", "group_id", "id", "input", "messages", "metadata", "metrics", "negatives", "output", "positive", "prompt", "query", "questions", "raw", "rejected", "role", "schema", "scores", "session_id", "source", "state", "timestamp", "tools"}),
     "DatasetRecordsPage": frozenset({"data", "dataset", "next_cursor", "total", "version"}),
+    "DatasetVersionSummary": frozenset({"counts", "created_at", "eval_id", "job_id", "kind", "provider", "ready_at", "record_count", "record_count_exact", "state", "version"}),
     "DecisionAnswer": frozenset({"confidence", "correct", "expected", "gold", "gold_soft", "predicted", "probabilities"}),
     "DecisionExample": frozenset({"answers"}),
     "DecisionHeadReport": frozenset({"accuracy", "auroc", "brier", "confusion_matrix", "ece", "examples", "init", "macro_f1", "mae", "nll", "per_option", "qwk", "temperature", "type", "zero_shot"}),
@@ -3222,7 +3327,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ForwardResult": frozenset({"logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "GpuInfo": frozenset({"memory_gb", "name"}),
     "HfColumnMapping": frozenset({"answer", "chosen", "completion", "expected_output", "group_id", "id", "input", "label", "messages", "negatives", "output", "positive", "prompt", "query", "rejected", "scores", "session_id", "system", "tools"}),
-    "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "updated_at", "workspace_id"}),
+    "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "sync", "sync_request", "updated_at", "workspace_id"}),
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
     "Integration": frozenset({"created_at", "host", "id", "last_checked_at", "last_error", "name", "provider", "status", "updated_at", "used_by", "workspace_id"}),
     "IntegrationCredentials": frozenset({"api_key", "personal_api_key", "public_key", "secret_key", "token"}),
@@ -3307,14 +3412,20 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "SnapshotRequest": frozenset({"seq"}),
     "SnapshotResult": frozenset({"snapshot", "type"}),
     "SnapshotSampleRequest": frozenset({"deadline_s", "max_tokens", "num_samples", "prompt_logprobs", "prompts", "request_key", "seed", "stop", "stream", "temperature", "top_k", "top_logprobs", "top_p"}),
-    "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
+    "Source": frozenset({"consecutive_failures", "created_at", "dataset", "id", "last_error", "last_error_at", "last_sync", "last_synced_at", "max_records_per_day", "max_records_per_sync", "next_sync_at", "paused_reason", "pending_full", "pending_records", "provider", "reconciliation_seconds", "records_today", "sample_rate", "schedule", "status", "updated_at", "version_interval", "workspace_id"}),
+    "SourceManifest": frozenset({"files", "key", "upload_id"}),
+    "SourceManifestFile": frozenset({"key", "upload_id"}),
     "SourcePageRequest": frozenset({"attempt", "cursor", "worker_id"}),
     "SourcePageResponse": frozenset({"cursor", "has_more", "records"}),
     "SourceProvider": frozenset({"filters", "integration", "kind", "project"}),
-    "SourceSync": frozenset({"created_at", "dataset_version", "error", "finished_at", "full", "import_id", "status"}),
+    "SourceRecordsRequest": frozenset({"attempt", "cursor", "ids", "metadata_only", "replay_version", "version", "worker_id"}),
+    "SourceRecordsResponse": frozenset({"cursor", "records"}),
+    "SourceSync": frozenset({"created_at", "dataset_version", "error", "finished_at", "full", "import_id", "status", "sync"}),
+    "SourceSyncInvocation": frozenset({"disposition", "retry_after_seconds"}),
+    "SourceSyncStats": frozenset({"capped_rows", "deferred_rows", "error_count", "fetched_scores", "fetched_traces", "filtered_rows", "from", "has_more", "new_rows", "reconciled_from", "sampled_out_rows", "to", "updated_rows"}),
     "SplitSpec": frozenset({"eval_fraction", "seed", "strategy"}),
     "StableReinforceLoss": frozenset({"clip_high", "clip_low", "kl_coef", "scale", "type"}),
-    "SyncSourceRequest": frozenset({"full"}),
+    "SyncSourceRequest": frozenset({"from", "full", "manifest", "replay", "to"}),
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "default_pooling", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
@@ -3468,6 +3579,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_artifacts": ("GET", "/v1/artifacts"),
     "list_base_models": ("GET", "/v1/base-models"),
     "list_dataset_records": ("GET", "/v1/datasets/{name}/records"),
+    "list_dataset_versions": ("GET", "/v1/datasets/{name}/versions"),
     "list_datasets": ("GET", "/v1/datasets"),
     "list_environments": ("GET", "/v1/environments"),
     "list_eval_failures": ("GET", "/v1/evals/{id}/failures"),
@@ -3527,6 +3639,7 @@ LIST_API_KEYS_LIMIT_MAX = 200
 LIST_ARTIFACT_IMPORTS_LIMIT_MAX = 200
 LIST_ARTIFACTS_LIMIT_MAX = 200
 LIST_DATASET_RECORDS_LIMIT_MAX = 1000
+LIST_DATASET_VERSIONS_LIMIT_MAX = 200
 LIST_DATASETS_LIMIT_MAX = 200
 LIST_ENVIRONMENTS_LIMIT_MAX = 200
 LIST_EVAL_FAILURES_LIMIT_MAX = 200
@@ -3757,9 +3870,13 @@ class GeneratedApiClient:
         """List trainable base models (the server catalog and price source)."""
         return cast("ListBaseModelsResponse", self._t.request("GET", "/v1/base-models", timeout=timeout))
 
-    def list_dataset_records(self, name: str, *, version: int | None = None, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> DatasetRecordsPage:
+    def list_dataset_records(self, name: str, *, version: int | None = None, limit: int | None = None, cursor: str | None = None, id: str | None = None, include_raw: bool | None = None, timeout: float | None = None) -> DatasetRecordsPage:
         """Read records of a dataset version."""
-        return cast("DatasetRecordsPage", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}/records", query={"version": version, "limit": limit, "cursor": cursor}, timeout=timeout))
+        return cast("DatasetRecordsPage", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}/records", query={"version": version, "limit": limit, "cursor": cursor, "id": id, "include_raw": include_raw}, timeout=timeout))
+
+    def list_dataset_versions(self, name: str, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListDatasetVersionsResponse:
+        """List dataset versions and their publication status."""
+        return cast("ListDatasetVersionsResponse", self._t.request("GET", f"/v1/datasets/{quote_path_param(name, 'name')}/versions", query={"limit": limit, "cursor": cursor}, timeout=timeout))
 
     def list_datasets(self, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, timeout: float | None = None) -> ListDatasetsResponse:
         """List datasets (newest first)."""

@@ -108,6 +108,18 @@ class Filters:
                 return False
         return True
 
+    def undecided(self, record: Mapping[str, Any]) -> bool:
+        """Whether a filtered field is missing from the record, so a later provider object of
+        the same trace (a Langfuse generation with the model) can still make it match."""
+        meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        missing = [key for key in ("tags", *LIST_KEYS) if self.get(key) and meta.get(key) is None]
+        missing += [key for key in self.metadata if key not in meta]
+        if self.get("session_id") and record.get("session_id") is None:
+            missing.append("session_id")
+        if (self.start or self.end) and parse_time(record.get("timestamp")) is None:
+            missing.append("timestamp")
+        return bool(missing)
+
 
 def sampled(trace_id: str, rate: float) -> bool:
     """Deterministic per trace id: the same traces are kept on every sync and re-sync."""
