@@ -263,11 +263,11 @@ class SyncEngine:
         if not self._in_window(record.get("timestamp"), since):
             return
         rid = str(record["id"])
+        filters = self.provider.filters
         if self._seen.get(rid) == LEFT_OUT:
-            if rid in self._capped_rids and (record.get("scores") or record.get("expected_output") is not None):
+            if rid in self._capped_rids and filters.matches(record) and (record.get("scores") or record.get("expected_output") is not None):
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return  # a page boundary read again
-        filters = self.provider.filters
         if not filters.matches(record):
             self._leave_out(rid, "filtered")
             return
@@ -290,6 +290,8 @@ class SyncEngine:
         prev_ts = self._trace_times.get(rid)
         rec_ts = record.get("timestamp")
         if prev_ts and rec_ts and str(rec_ts) < prev_ts:
+            if record.get("scores") or record.get("expected_output") is not None:
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return
         rule = filters.score_rule()
         if rule:
@@ -310,6 +312,7 @@ class SyncEngine:
             self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
 
     def _leave_out(self, rid: str, why: str) -> None:
+        self._pending_skips.discard(rid)
         self._seen[rid] = LEFT_OUT
         setattr(self._result, why, getattr(self._result, why) + 1)
 

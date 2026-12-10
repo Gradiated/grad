@@ -29,10 +29,14 @@ SELECTS = [
     "THREAD_ID",
     "NAME",
     "RUN_TYPE",
+    "STATUS",
+    "ERROR",
     "START_TIME",
+    "END_TIME",
     "INPUTS",
     "OUTPUTS",
     "METADATA",
+    "EXTRA",
     "TAGS",
     "FEEDBACK_STATS",
     "PROMPT_TOKENS",
@@ -68,18 +72,23 @@ class LangSmithProvider(Provider):
             raise SourceUnavailableError(f"LangSmith has no tracing project named '{project}'.")
         return str(found[0]["id"])
 
-    def _min_start_time(self, since: str | None, cursor: str | None = None) -> str:
-        if cursor and getattr(self, "_pinned_min_start", None):
-            return self._pinned_min_start
+    def _min_start_time(self, since: str | None) -> str:
         end = parse_time(self.window_end()) or parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
         floor = end - MAX_LOOKBACK
         start = parse_time(self.window_start(since))
-        resolved = iso(max(start, floor) if start is not None else floor)
-        self._pinned_min_start = resolved
-        return resolved
+        return iso(max(start, floor) if start is not None else floor)
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
-        min_start = self._min_start_time(since, cursor)
+        raw_cursor = cursor
+        pinned_min: str | None = None
+        if cursor:
+            try:
+                decoded = json.loads(cursor)
+                if isinstance(decoded, list) and len(decoded) == 3 and decoded[0] == "ls":
+                    pinned_min, raw_cursor = decoded[1], decoded[2]
+            except ValueError:
+                pass
+        min_start = pinned_min or self._min_start_time(since)
         max_start = self.window_end()
         if max_start:
             lo, hi = parse_time(min_start), parse_time(max_start)
@@ -95,10 +104,12 @@ class LangSmithProvider(Provider):
                 "page_size": self.page_size,
                 **({"max_start_time": max_start} if max_start else {}),
                 **({"filter": self._filter()} if self._filter() else {}),
-                **({"cursor": cursor} if cursor else {}),
+                **({"cursor": raw_cursor} if raw_cursor else {}),
             },
         )
-        return Page(self.items(body, "items"), body.get("next_cursor"))
+        next_cursor = body.get("next_cursor")
+        wrapped = json.dumps(["ls", min_start, next_cursor]) if next_cursor else None
+        return Page(self.items(body, "items"), wrapped)
 
     def _filter(self) -> str | None:
         f = self.query_filters

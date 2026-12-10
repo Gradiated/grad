@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import shutil
 from itertools import accumulate
 from pathlib import Path
@@ -81,10 +82,10 @@ def record_metadata(source: str, extra: Any = None, **fields: Any) -> dict[str, 
 
 
 def score_value(value: Any) -> float | None:
-    """A numeric score: numbers and booleans (true = 1.0); anything else is not a score."""
+    """A numeric score: finite numbers and booleans (true = 1.0); anything else is not a score."""
     if isinstance(value, bool):
         return float(value)
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and math.isfinite(value):
         return float(value)
     return None
 
@@ -198,15 +199,20 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         for item in raw:
             if isinstance(item, dict) and item.get("name"):
                 val = item.get("value")
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                     out[str(item["name"])] = float(val)
         return out
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             out[str(k)] = float(v)
-        elif isinstance(v, dict) and isinstance(v.get("avg"), (int, float)):
+        elif (
+            isinstance(v, dict)
+            and isinstance(v.get("avg"), (int, float))
+            and not isinstance(v.get("avg"), bool)
+            and math.isfinite(v["avg"])
+        ):
             out[str(k)] = float(v["avg"])
     return out
 

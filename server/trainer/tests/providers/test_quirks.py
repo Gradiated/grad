@@ -207,6 +207,26 @@ class LangSmithQuirks(Served):
         self.assertEqual(page.items, [])
         self.assertNotIn("/api/v2/runs/query", server.paths())
 
+        # Continuation cursor preserves pinned min_start_time across fresh provider instances,
+        # and selects include EXTRA/STATUS/ERROR/END_TIME for raw fidelity.
+        fx2, server2 = self.serve(LangSmithFixture(), traces=3)
+        ls_a = self.provider(fx2, server2)
+        ls_a.page_size = 2
+        ls_a.set_sync_window(NOW)
+        pg1 = ls_a.fetch_traces(None, None)
+        self.assertIsNotNone(pg1.cursor)
+        q1 = next(r.body for r in server2.requests if r.path == "/api/v2/runs/query")
+        for col in ("STATUS", "ERROR", "END_TIME", "EXTRA"):
+            self.assertIn(col, q1["selects"])
+        server2.requests.clear()
+        ls_b = self.provider(fx2, server2)
+        ls_b.page_size = 2
+        ls_b.set_sync_window(NOW + timedelta(days=5))
+        pg2 = ls_b.fetch_traces(None, pg1.cursor)
+        q2 = next(r.body for r in server2.requests if r.path == "/api/v2/runs/query")
+        self.assertEqual(q2["min_start_time"], q1["min_start_time"])
+        self.assertEqual(len(pg1.items) + len(pg2.items), 3)
+
 
 class BraintrustQuirks(Served):
     def test_filters_are_quoted_sql(self) -> None:
@@ -393,6 +413,28 @@ class PostHogQuirks(Served):
         fx3.respond = empty_ai_events
         recs3, _ = self.sync(self.provider(fx3, server3))
         self.assertEqual(len(recs3), 1)
+
+        # Fresh PostHogProvider instance can resume a saved cursor without AttributeError.
+        fx4, server4 = self.serve(PostHogFixture(), traces=3)
+        p4_a = self.provider(fx4, server4)
+        p4_a.page_size = 2
+        page1 = p4_a.fetch_traces(None, None)
+        self.assertIsNotNone(page1.cursor)
+        p4_b = self.provider(fx4, server4)
+        p4_b.page_size = 2
+        page2 = p4_b.fetch_traces(None, page1.cursor)
+        self.assertEqual(len(page1.items) + len(page2.items), 3)
+
+        # Non-finite score values (NaN / Inf) are rejected across all providers and file imports.
+        from grad_trainer.records import coerce_scores, score_value
+
+        self.assertIsNone(score_value(float("nan")))
+        self.assertIsNone(score_value(float("inf")))
+        self.assertIsNone(score_value(float("-inf")))
+        self.assertEqual(
+            coerce_scores({"nan": float("nan"), "inf": float("inf"), "avg_nan": {"avg": float("nan")}, "ok": 0.5}),
+            {"ok": 0.5},
+        )
 
         # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
         fx, server = self.serve(PostHogFixture(), traces=1)

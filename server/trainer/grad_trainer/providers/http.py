@@ -97,21 +97,28 @@ class Response:
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int | None, ip: str, timeout: float) -> None:
+    def __init__(self, host: str, port: int | None, ip: str, timeout: float, read_timeout: float | None = None) -> None:
         super().__init__(host, port, timeout=timeout)
         self._ip = ip
-
-    def connect(self) -> None:
-        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, host: str, port: int | None, ip: str, timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
-        self._ip = ip
+        self._read_timeout = read_timeout
 
     def connect(self) -> None:
         sock = socket.create_connection((self._ip, self.port), self.timeout)
+        if self._read_timeout is not None:
+            sock.settimeout(self._read_timeout)
+        self.sock = sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int | None, ip: str, timeout: float, read_timeout: float | None = None) -> None:
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+        self._read_timeout = read_timeout
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        if self._read_timeout is not None:
+            sock.settimeout(self._read_timeout)
         self.sock = sock  # the watchdog can cut a dripped TLS handshake too
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
@@ -137,6 +144,7 @@ class HttpClient:
     # The trace and score streams share one client (and one requests_per_minute).
     _pace_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _preferred_ips: dict[tuple[str, int | None], str] = field(default_factory=dict, init=False, repr=False)
+    _attempt_offset: dict[tuple[str, int | None], int] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base = self._check_url(self.base_url)
@@ -219,12 +227,24 @@ class HttpClient:
             raise SourceHostBlockedError(f"source host {host} must use https")
         # Prefer IPv4 over IPv6 so IPv4-only clusters don't fail immediately with ENETUNREACH on
         # dual-stack hosts whose AAAA addresses sort ahead of their A records (e.g. 2600:... < 52....).
-        # Cap to at most 2 IPv4 + 2 IPv6 addresses per attempt so CDN-fronted hosts with many
-        # records don't starve or multiply connect timeouts, while keeping the last working IP first.
+        # Interleave families (IPv4 #1, IPv6 #1, IPv4 #2, IPv6 #2) and rotate on retries so both
+        # families and addresses beyond index 1 get a chance without multiplying connect timeouts.
         v4 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version == 4), key=str)]
         v6 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version != 4), key=str)]
-        ordered = v4[:2] + v6[:2]
-        preferred = self._preferred_ips.get((host, parts.port))
+        host_key = (host, parts.port)
+        shift = self._attempt_offset.get(host_key, 0)
+        if shift:
+            if v4:
+                v4 = v4[shift % len(v4) :] + v4[: shift % len(v4)]
+            if v6:
+                v6 = v6[shift % len(v6) :] + v6[: shift % len(v6)]
+        ordered: list[str] = []
+        for idx in range(2):
+            if idx < len(v4):
+                ordered.append(v4[idx])
+            if idx < len(v6):
+                ordered.append(v6[idx])
+        preferred = self._preferred_ips.get(host_key)
         if preferred and preferred in (v4 + v6):
             if preferred in ordered:
                 ordered.remove(preferred)
@@ -289,16 +309,17 @@ class HttpClient:
                 if expired.is_set() or remaining <= 0:
                     raise SourceUnreachableError(too_slow)
                 if idx > 0 and connect_left <= 0:
+                    self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
                     assert first_err is not None
                     raise first_err
                 per_ip_timeout = min(self.connect_timeout_s, remaining, connect_left)
-                conn = cls(str(parts.hostname), parts.port, ip, per_ip_timeout)
+                conn = cls(str(parts.hostname), parts.port, ip, per_ip_timeout, read_timeout=self.read_timeout_s)
                 active_conn[0] = conn
                 try:
                     conn.connect()
                     connected_ip = ip
                     break
-                except ssl.SSLError:
+                except ssl.SSLCertVerificationError:
                     conn.close()
                     active_conn[0] = None
                     raise
@@ -311,18 +332,19 @@ class HttpClient:
                     if expired.is_set():
                         raise SourceUnreachableError(too_slow) from None
                     if idx + 1 >= len(ips):
+                        self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
                         if type(exc) is not type(first_err) or str(exc) != str(first_err):
-                            raise OSError(f"{first_err}; last address failed with {type(exc).__name__}: {exc}") from None
+                            first_err.add_note(f"last address {ip} failed with {type(exc).__name__}: {exc}")
                         raise first_err
             assert conn is not None
             if expired.is_set() or (budget - (self.clock() - started)) <= 0:
                 raise SourceUnreachableError(too_slow)
+            if conn.sock is not None:
+                conn.sock.settimeout(self.read_timeout_s)
             send = dict(headers)
             if payload is not None:
                 send["Content-Type"] = "application/json"
             conn.request(method, target or "/", body=payload, headers=send)
-            if conn.sock is not None:
-                conn.sock.settimeout(self.read_timeout_s)
             raw = conn.getresponse()
             chunks, size = [], 0
             while chunk := raw.read1(64 * 1024):
@@ -334,11 +356,15 @@ class HttpClient:
                 raise SourceUnreachableError(too_slow)
             if raw.status in RETRY_STATUSES:
                 self._preferred_ips.pop(host_key, None)
+                self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
             elif connected_ip is not None:
                 self._preferred_ips[host_key] = connected_ip
+                self._attempt_offset.pop(host_key, None)
             return Response(raw.status, {k.lower(): v for k, v in raw.getheaders()}, b"".join(chunks))
         except (OSError, http.client.HTTPException):
             self._preferred_ips.pop(host_key, None)
+            if connected_ip is not None:
+                self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
             if expired.is_set():
                 raise SourceUnreachableError(too_slow) from None
             raise

@@ -270,6 +270,34 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(fallback.get("/fallback")["path"], "/base/fallback")
         self.assertEqual(attempts, ["127.0.0.2", "127.0.0.3"])
 
+        # Dual-stack hosts interleave families and rotate to 3rd+ addresses across retries.
+        interleaved = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2.2.2.2", "3.3.3.3", "2600::1", "2600::2"),
+        )
+        self.assertEqual(
+            interleaved._vetted_ips(interleaved.base),
+            ["1.1.1.1", "2600::1", "2.2.2.2", "2600::2"],
+        )
+        rot_attempts: list[str] = []
+
+        def third_ip_only(address: tuple[str, int], timeout: float | None = None) -> socket.socket:
+            rot_attempts.append(address[0])
+            if address[0] != "127.0.0.4":
+                raise OSError(101, "Network is unreachable")
+            return orig_connect(("127.0.0.1", address[1]), timeout)
+
+        rotating = HttpClient(
+            self.server.url + "/base",
+            policy=policy,
+            resolve=resolver("127.0.0.2", "127.0.0.3", "127.0.0.4"),
+            max_attempts=2,
+            sleep=self.sleeps.append,
+        )
+        with mock.patch("socket.create_connection", side_effect=third_ip_only):
+            self.assertEqual(rotating.get("/rotated")["path"], "/base/rotated")
+        self.assertIn("127.0.0.4", rot_attempts)
+
 
 if __name__ == "__main__":
     unittest.main()

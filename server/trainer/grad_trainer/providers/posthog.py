@@ -35,13 +35,13 @@ AI_EVENTS_COLUMNS = (
     "uuid, event, timestamp, distinct_id, properties, "
     "trace_id, session_id, span_name, model, provider, "
     "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, "
-    "input, output, output_choices"
+    "is_error, error, input, output, output_choices, input_state, output_state, tools"
 )
 _AI_EVENTS_RAW_KEYS = frozenset({
     "properties", "event", "uuid", "timestamp", "created_at", "distinct_id",
     "trace_id", "session_id", "span_name", "model", "provider",
     "input_tokens", "output_tokens", "total_tokens", "total_cost_usd", "latency",
-    "input", "output", "output_choices",
+    "is_error", "error", "input", "output", "output_choices", "input_state", "output_state", "tools",
 })
 _AI_EVENTS_RETENTION = timedelta(days=29)  # PostHog Cloud retains ai_events for 30 days
 _LEGACY_HAS_CONTENT = (
@@ -85,6 +85,9 @@ class PostHogProvider(Provider):
     page_size = 1000  # HogQL allows 50k; events carry whole conversations
     requests_per_minute = 40  # 2400 queries per hour per project
     pushdown_filters = frozenset({*COLUMNS_BY_FILTER, "metadata", "from", "to"})
+    _use_events_fallback: bool = False
+    _ai_events_earliest: str | None = None
+    _ai_events_seen: bool = False
 
     def auth_headers(self, secret: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {secret}"}
@@ -97,6 +100,9 @@ class PostHogProvider(Provider):
         # window extends past ai_events' 30-day retention and older events still hold content.
         window_start = self.window_start(since)
         window_end = self.window_end()
+        mode: str | None = None
+        earliest: str | None = None if cursor is None else self._ai_events_earliest
+        inner_cursor = cursor
         if cursor:
             parsed_cursor = json.loads(cursor)
             if isinstance(parsed_cursor, list) and len(parsed_cursor) >= 2 and parsed_cursor[0] == "events_legacy":
@@ -106,35 +112,43 @@ class PostHogProvider(Provider):
                 page = self._events(where, "timestamp", window_start, legacy_until, inner_cursor, table="events")
                 next_c = json.dumps(["events_legacy", legacy_until, *json.loads(page.cursor)]) if page.cursor else None
                 return Page(page.items, next_c)
+            if isinstance(parsed_cursor, list) and len(parsed_cursor) == 4 and parsed_cursor[0] == "ai":
+                mode = "ai"
+                earliest = parsed_cursor[1]
+                inner_cursor = json.dumps(parsed_cursor[2:])
+            elif isinstance(parsed_cursor, list) and len(parsed_cursor) == 3 and parsed_cursor[0] == "events":
+                mode = "events"
+                inner_cursor = json.dumps(parsed_cursor[1:])
 
-        if cursor is None:
-            self._ai_events_earliest: str | None = None
-
-        table = "events" if getattr(self, "_use_events_fallback", False) else "posthog.ai_events"
+        table = "events" if (mode == "events" or (mode != "ai" and self._use_events_fallback)) else "posthog.ai_events"
         where = " AND ".join(["event = '$ai_generation'", *self._where(table)])
         try:
-            page = self._events(where, "timestamp", window_start, window_end, cursor, table=table)
+            page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table=table)
         except SourceAPIChangedError as exc:
             # Only fall back to the legacy events table if the server actually lacks
             # posthog.ai_events (or one of its selected columns); do not mask real filter/query 400s.
             if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
-                return self._events(where, "timestamp", window_start, window_end, cursor, table="events")
+                ev_page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table="events")
+                next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
+                return Page(ev_page.items, next_c)
             raise
 
         if table != "posthog.ai_events":
-            return page
+            next_c = json.dumps(["events", *json.loads(page.cursor)]) if page.cursor else None
+            return Page(page.items, next_c)
 
         if page.items:
             self._ai_events_seen = True
-            if self._ai_events_earliest is None:
+            if earliest is None:
                 first_ts = iso_or_none(page.items[0].get("timestamp"))
                 if first_ts:
-                    self._ai_events_earliest = first_ts
+                    earliest = first_ts
+        self._ai_events_earliest = earliest
 
         if page.cursor is not None:
-            return page
+            return Page(page.items, json.dumps(["ai", earliest, *json.loads(page.cursor)]))
 
         # posthog.ai_events stream finished (either with rows or an empty final page after an exact
         # multiple of page_size). Check legacy events only when:
@@ -142,12 +156,12 @@ class PostHogProvider(Provider):
         # (b) the requested start predates the live 30-day ai_events retention horizon.
         now_dt = parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
         start_dt = parse_time(window_start)
-        unpopulated = cursor is None and not page.items and not getattr(self, "_ai_events_seen", False)
+        unpopulated = cursor is None and not page.items and not self._ai_events_seen
         spans_before_retention = start_dt is None or start_dt < now_dt - _AI_EVENTS_RETENTION
         if not unpopulated and not spans_before_retention:
             return page
 
-        cutoff = self._ai_events_earliest or window_end
+        cutoff = earliest or window_end
         cutoff_dt = parse_time(cutoff)
         if cutoff_dt is not None and start_dt is not None and start_dt >= cutoff_dt:
             return page
@@ -323,6 +337,9 @@ class PostHogProvider(Provider):
         timestamp = iso_or_none(raw.get("timestamp"))
         if timestamp:
             record["timestamp"] = timestamp
+        tools = maybe_json(props.get("$ai_tools") if props.get("$ai_tools") is not None else raw.get("tools"))
+        if isinstance(tools, list) and tools:
+            record["tools"] = tools
         own = {k: v for k, v in props.items() if not str(k).startswith("$")}
         provider_name = raw.get("provider") or props.get("$ai_provider")
         if provider_name and "provider" not in own:
