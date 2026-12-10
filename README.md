@@ -74,10 +74,10 @@ Let's pull in some Yoda sentences to train on. Much to learn, your model has. Yo
 ```bash
 grad train --plan \
   --dataset yoda_sentences --name yoda --recipe sft \
-  --model qwen/qwen3-0.6b --batch-size 8 --epochs 3 --thinking off
+  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 3 --thinking off
 ```
 
-This training run will use the SFT recipe, we'll train a 0.6B parameter Qwen model to talk like Yoda.
+This training run will use the SFT recipe, we'll train a 0.8B parameter Qwen 3.5 model to talk like Yoda.
 
 The `--plan` flag gives you the configuration for the run (learning rate, training data size, estimated cost etc.). This run would cost $0.01, but it's covered from your free credits.
 
@@ -88,7 +88,7 @@ Run the training job in your terminal, and watch the loss go down:
 ```bash
 grad train \
   --dataset yoda_sentences --name yoda --recipe sft \
-  --model qwen/qwen3-0.6b --batch-size 8 --epochs 3 --thinking off \
+  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 3 --thinking off \
   --max-cost-usd 1 --wait
 ```
 
@@ -104,7 +104,7 @@ or download the LoRA adapter weights to serve on your own GPUs using vLLM or SGL
 
 ```bash
 grad artifacts download yoda@latest --output ./yoda
-vllm serve Qwen/Qwen3-0.6B --enable-lora --lora-modules yoda=./yoda
+vllm serve Qwen/Qwen3.5-0.8B --enable-lora --lora-modules yoda=./yoda
 ```
 
 Use an SDK to automate training in CI or run it in a background job:
@@ -128,7 +128,7 @@ dataset = client.datasets.from_hf(
     completion="translation_extra",
 )
 
-recipe = SFTRecipe(model="qwen/qwen3-0.6b", batch_size=8, epochs=3, thinking="off")
+recipe = SFTRecipe(model="qwen/qwen3.5-0.8b", batch_size=8, epochs=3, thinking="off")
 print(client.runs.plan(dataset=dataset, name="yoda", recipe=recipe))
 
 run = client.runs.create(dataset=dataset, name="yoda", recipe=recipe, max_cost_usd=0.05).wait()
@@ -151,7 +151,7 @@ const dataset = await grad.datasets.fromHf("dvgodoy/yoda_sentences", {
 const params = {
   dataset,
   name: "yoda",
-  recipe: recipes.sft({ model: "qwen/qwen3-0.6b", batchSize: 8, epochs: 3, thinking: "off" }),
+  recipe: recipes.sft({ model: "qwen/qwen3.5-0.8b", batchSize: 8, epochs: 3, thinking: "off" }),
   maxCostUsd: 0.05,
 };
 
@@ -175,7 +175,7 @@ dataset, _ := client.Datasets.FromHF(ctx, "dvgodoy/yoda_sentences", grad.HFOptio
 params := grad.RunParams{
 	Dataset:    dataset,
 	Name:       "yoda",
-	Recipe:     grad.SFTRecipe{Common: grad.Common{Model: "qwen/qwen3-0.6b", BatchSize: 8, Epochs: 3}},
+	Recipe:     grad.SFTRecipe{Common: grad.Common{Model: "qwen/qwen3.5-0.8b", BatchSize: 8, Epochs: 3}},
 	MaxCostUSD: 0.05,
 }
 
@@ -193,7 +193,7 @@ use grad::{Client, CreateOptions, DownloadOptions, PlanRunRequest, RecipeKind, R
 
 let client = Client::builder().api_key(std::env::var("GRADIATED_API_KEY")?).build()?;
 
-let recipe = RecipeSpec::new(RecipeKind::Sft).model("qwen/qwen3-0.6b");
+let recipe = RecipeSpec::new(RecipeKind::Sft).model("qwen/qwen3.5-0.8b");
 let req = PlanRunRequest::new("yoda_sentences", "yoda", recipe).max_cost_usd(0.05);
 println!("~${:.2}", client.runs().plan(&req).await?.estimated_cost_usd);
 
@@ -238,7 +238,7 @@ from grad import Grad, losses, optim
 
 client = Grad(api_key=os.environ["GRADIATED_API_KEY"])
 
-with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
+with client.trainers.create(model="qwen/qwen3.5-0.8b", max_cost_usd=20) as trainer:
     fb = trainer.forward_backward(batch, loss=losses.CrossEntropy())
     trainer.optim_step(optim.AdamW(lr="auto"))
     print(fb.result().loss)
