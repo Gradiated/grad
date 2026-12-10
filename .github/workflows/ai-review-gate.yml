@@ -63,7 +63,7 @@ jobs:
         github.event.workflow_run.actor.login != 'dependabot[bot]' &&
         github.event.workflow_run.pull_requests[0] != null &&
         github.event.workflow_run.pull_requests[0].base.ref == 'main')
-    uses: Gradiated/ai-review/.github/workflows/review.yml@b10c7f84a06f39e9cb4b87cb08f4299c5f1ae15f # main, 2026-12-10
+    uses: Gradiated/ai-review/.github/workflows/review.yml@b10c7f84a06f39e9cb4b87cb08f4299c5f1ae15f # v1.3.0
     permissions:
       actions: write
       contents: read
