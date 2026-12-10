@@ -447,7 +447,7 @@ impl Client {
         Ok(check_decision(&questions, &contract))
     }
 
-    /// `GET /v1/whoami`: identify the authenticated workspace, auth kind, deployment mode, and capabilities.
+    /// `GET /v1/whoami`: identify the authenticated workspace, auth kind, and deployment mode.
     pub async fn whoami(&self) -> Result<WhoamiResponse> {
         self.transport.json(transport::Req::get("/v1/whoami")).await
     }

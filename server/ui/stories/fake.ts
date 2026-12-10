@@ -990,7 +990,6 @@ export const WHOAMI: Wire = {
   workspace_name: "Demo Workspace",
   deployment_mode: "self-hosted",
   auth_kind: "api_key",
-  capabilities: ["runs", "trainers", "evals", "environments", "integrations"],
 };
 
 export const TRAINERS = {

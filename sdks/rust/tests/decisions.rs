@@ -866,7 +866,7 @@ fn deploy_api(
         match (r.method.as_str(), r.path()) {
             ("GET", "/v1/whoami") => Reply::json(
                 200,
-                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": if cloud { "cloud" } else { "self-hosted" }, "capabilities": {"inference_evals": true}}),
+                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": if cloud { "cloud" } else { "self-hosted" }}),
             ),
             ("GET", "/api/v1/credentials/current") => Reply::json(
                 200,

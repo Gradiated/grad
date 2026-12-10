@@ -331,7 +331,7 @@ describe("Settings page", () => {
     await waitFor(() => expect(container.querySelector(".dialog")).toBeNull());
   });
 
-  it("parses whoami payloads (array & map capabilities) and describes integration usage", () => {
+  it("parses whoami payloads and describes integration usage", () => {
     expect(parseWhoami(null)).toBeNull();
     expect(parseWhoami({})).toBeNull();
     expect(
@@ -340,14 +340,12 @@ describe("Settings page", () => {
         workspace_name: "Prod",
         deployment_mode: "cloud",
         auth_kind: "oauth",
-        capabilities: { secrets: true, inference: false, max_gpus: 8, region: "us-east" },
       }),
     ).toEqual({
       workspaceId: "ws_1",
       workspaceName: "Prod",
       deploymentMode: "cloud",
       authKind: "oauth",
-      capabilities: ["secrets", "max_gpus: 8", "region: us-east"],
     });
     expect(describeUsage({ count: 0, sources: [], imports: [], runs: [] })).toBe("");
     expect(

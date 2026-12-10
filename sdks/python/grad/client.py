@@ -199,7 +199,7 @@ class Grad:
         )
 
     def whoami(self) -> Whoami:
-        """Identify the authenticated workspace, auth kind, deployment mode, and capabilities (``GET /v1/whoami``)."""
+        """Identify the authenticated workspace, auth kind, and deployment mode (``GET /v1/whoami``)."""
         return Whoami.from_api(self.wire.whoami(), self)
 
     def open_sampler(

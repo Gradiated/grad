@@ -1155,8 +1155,7 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                 Reply::json(
                     200,
                     json!({ "workspace_id": WS, "workspace_name": "Acme",
-                    "auth_kind": "session", "deployment_mode": "cloud",
-                    "capabilities": { "inference_evals": true } }),
+                    "auth_kind": "session", "deployment_mode": "cloud" }),
                 )
             }
             ("GET", "/v1/artifacts/ticket-triage%40latest") => Reply::json(
@@ -1407,7 +1406,6 @@ fn deploy_poll_refreshes_expired_access_token_mid_loop() {
                 "workspace_name": "Acme",
                 "auth_kind": "session",
                 "deployment_mode": "cloud",
-                "capabilities": { "inference_evals": true }
             }),
         ),
         ("GET", "/v1/artifacts/yoda%402026-12-10-1") => Reply::json(
@@ -1556,7 +1554,6 @@ fn deploy_refresher_does_not_leak_tokens_when_profile_rebinds_to_another_server(
                 "workspace_name": "Acme",
                 "auth_kind": "session",
                 "deployment_mode": "cloud",
-                "capabilities": { "inference_evals": true }
             }),
         ),
         ("GET", "/v1/artifacts/yoda%402026-12-10-1") => Reply::json(
@@ -1701,7 +1698,6 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
                 "workspace_name": "Acme A",
                 "auth_kind": "session",
                 "deployment_mode": "cloud",
-                "capabilities": { "inference_evals": true }
             }),
         ),
         ("GET", "/v1/artifacts/yoda%402026-12-10-1") => Reply::json(

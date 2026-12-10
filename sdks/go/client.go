@@ -442,14 +442,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// WhoamiResponse identifies the authenticated caller, workspace, deployment mode, and capabilities.
+// WhoamiResponse identifies the authenticated caller, workspace, and deployment mode.
 type (
-	WhoamiResponse     = generated.WhoamiResponse
-	WhoamiCapabilities = generated.WhoamiCapabilities
-	DeploymentMode     = generated.DeploymentMode
+	WhoamiResponse = generated.WhoamiResponse
+	DeploymentMode = generated.DeploymentMode
 )
 
-// Whoami identifies the authenticated workspace, auth kind, deployment mode, and capabilities (GET /v1/whoami).
+// Whoami identifies the authenticated workspace, auth kind, and deployment mode (GET /v1/whoami).
 func (c *Client) Whoami(ctx context.Context) (*WhoamiResponse, error) {
 	api, err := c.api()
 	if err != nil {

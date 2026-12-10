@@ -362,7 +362,7 @@ export class Grad {
     return deploy(this.#core, ref, options);
   }
 
-  /** Identifies the authenticated workspace, auth kind, deployment mode, and capabilities (`GET /v1/whoami`). */
+  /** Identifies the authenticated workspace, auth kind, and deployment mode (`GET /v1/whoami`). */
   whoami(options?: RequestOptions): Promise<WhoamiResponse> {
     return this.api.whoami(options);
   }

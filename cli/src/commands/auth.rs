@@ -464,17 +464,11 @@ pub async fn whoami(ctx: &Ctx) -> CliResult {
         Some(name) if !name.is_empty() => format!("{} ({})", name, me.workspace_id),
         _ => me.workspace_id.clone(),
     };
-    let evals = if me.capabilities.inference_evals {
-        "enabled"
-    } else {
-        "disabled"
-    };
     ctx.out.kv(&[
         ("workspace", workspace),
         ("auth", me.auth_kind.clone()),
         ("api", client.base_url().to_string()),
         ("mode", me.deployment_mode.as_str().to_string()),
-        ("inference_evals", evals.to_string()),
     ]);
     ctx.out.done(&json!({
         "base_url": client.base_url(),
@@ -482,7 +476,6 @@ pub async fn whoami(ctx: &Ctx) -> CliResult {
         "workspace_name": me.workspace_name,
         "auth_kind": me.auth_kind,
         "deployment_mode": me.deployment_mode,
-        "capabilities": me.capabilities,
     }))
 }
 

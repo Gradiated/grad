@@ -3068,13 +3068,6 @@ WarningEvent = TypedDict(
     },
 )
 
-WhoamiCapabilities = TypedDict(
-    "WhoamiCapabilities",
-    {
-        "inference_evals": "bool",
-    },
-)
-
 WhoamiResponse = TypedDict(
     "WhoamiResponse",
     {
@@ -3082,7 +3075,6 @@ WhoamiResponse = TypedDict(
         "workspace_name": "str | None",
         "auth_kind": "str",
         "deployment_mode": "DeploymentMode",
-        "capabilities": "WhoamiCapabilities",
         "console_url": "NotRequired[str | None]",
     },
 )
@@ -3485,8 +3477,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "UsageSummary": frozenset({"by_kind", "cost_usd", "from", "group_by", "groups", "records", "sampled_tokens", "to", "tokens", "top_evals", "top_runs"}),
     "WaitTrainerOpsRequest": frozenset({"ids", "wait_s"}),
     "WarningEvent": frozenset({"attempt", "message", "run_id", "seq", "step", "timestamp", "type"}),
-    "WhoamiCapabilities": frozenset({"inference_evals"}),
-    "WhoamiResponse": frozenset({"auth_kind", "capabilities", "console_url", "deployment_mode", "workspace_id", "workspace_name"}),
+    "WhoamiResponse": frozenset({"auth_kind", "console_url", "deployment_mode", "workspace_id", "workspace_name"}),
 }
 """Property names of every object schema (for client-side typo checks)."""
 

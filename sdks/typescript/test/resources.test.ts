@@ -338,7 +338,6 @@ describe("datasets and imports", () => {
       workspace_name: "TS Corp",
       auth_kind: "api_key",
       deployment_mode: "cloud",
-      capabilities: { inference_evals: false },
     }));
     const me = await grad.whoami();
     expect(me).toEqual({
@@ -346,7 +345,6 @@ describe("datasets and imports", () => {
       workspaceName: "TS Corp",
       authKind: "api_key",
       deploymentMode: "cloud",
-      capabilities: { inferenceEvals: false },
     });
 
     await ds.push([{ messages: [] }], { maxBatchBytes: 1 });

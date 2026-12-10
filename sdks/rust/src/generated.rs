@@ -4202,14 +4202,6 @@ pub struct UsageSummary {
     pub groups: Vec<UsageGroup>,
 }
 
-/// Generated from the OpenAPI schema `WhoamiCapabilities`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WhoamiCapabilities {
-    /// Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
-    pub inference_evals: bool,
-}
-
 /// Generated from the OpenAPI schema `WhoamiResponse`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -4221,7 +4213,6 @@ pub struct WhoamiResponse {
     /// How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
     pub auth_kind: String,
     pub deployment_mode: DeploymentMode,
-    pub capabilities: WhoamiCapabilities,
     /// The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_url: Option<String>,

@@ -6124,12 +6124,6 @@ const (
 	WarningEventTypeWarning WarningEventType = "warning"
 )
 
-// WhoamiCapabilities is generated from the OpenAPI schema.
-type WhoamiCapabilities struct {
-	// InferenceEvals Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
-	InferenceEvals bool `json:"inference_evals"`
-}
-
 // WhoamiResponse is generated from the OpenAPI schema.
 type WhoamiResponse struct {
 	// WorkspaceID Authenticated workspace id.
@@ -6137,9 +6131,8 @@ type WhoamiResponse struct {
 	// WorkspaceName Workspace display name when available, else null.
 	WorkspaceName *string `json:"workspace_name"`
 	// AuthKind How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
-	AuthKind       string             `json:"auth_kind"`
-	DeploymentMode DeploymentMode     `json:"deployment_mode"`
-	Capabilities   WhoamiCapabilities `json:"capabilities"`
+	AuthKind       string         `json:"auth_kind"`
+	DeploymentMode DeploymentMode `json:"deployment_mode"`
 	// ConsoleURL The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
