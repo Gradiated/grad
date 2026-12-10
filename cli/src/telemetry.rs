@@ -10,8 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::cli::{
@@ -31,9 +32,12 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryState {
     pub enabled: bool,
+    #[serde(default)]
     pub install_id: String,
     #[serde(default)]
     pub notice_shown: bool,
+    #[serde(default)]
+    pub first_event_sent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,14 @@ impl DisableReason {
             DisableReason::Config => "config",
         }
     }
+}
+
+enum LoadedState {
+    Existing(TelemetryState),
+    NotFound,
+    /// File exists on disk but could not be read or parsed (or had an invalid
+    /// install_id while enabled). Never overwrite a potentially opted-out file.
+    UnreadableOrCorrupt,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,8 +152,10 @@ pub struct TelemetrySession {
 }
 
 impl TelemetrySession {
-    /// Initialize telemetry for this invocation. Returns `None` when disabled or
-    /// when the command should not emit telemetry (e.g. `grad telemetry disable`).
+    /// Initialize telemetry for this invocation. Returns `None` when disabled,
+    /// when the command should not emit telemetry, when the state file cannot be
+    /// safely read/persisted, or on the first-run notice invocation (so users
+    /// can opt out before any event is sent).
     pub fn start(command: &Command, global: &Global, json: bool, plain: bool) -> Option<Self> {
         let meta = extract_command_meta(command, global);
         if meta.skip_telemetry {
@@ -152,21 +166,58 @@ impl TelemetrySession {
         }
 
         let path = state_path()?;
-        let (mut state, is_first_run) = load_or_create_state(&path);
-        if !state.enabled {
+        let stderr_tty = std::io::stderr().is_terminal();
+
+        let mut state = match load_state(&path) {
+            LoadedState::UnreadableOrCorrupt => return None,
+            LoadedState::NotFound => {
+                // First run on this machine: persist state and print the notice
+                // without sending telemetry yet, so the user can opt out first.
+                let install_id = generate_uuid_v4()?;
+                let fresh = TelemetryState {
+                    enabled: true,
+                    install_id,
+                    notice_shown: true,
+                    first_event_sent: false,
+                };
+                if save_state_atomic(&path, &fresh).is_err() {
+                    return None;
+                }
+                if stderr_tty && !json && !plain {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
+                    );
+                }
+                return None;
+            }
+            LoadedState::Existing(s) => s,
+        };
+
+        if !state.enabled || !is_valid_uuid(&state.install_id) {
             return None;
         }
 
-        let stderr_tty = std::io::stderr().is_terminal();
-        if !state.notice_shown && stderr_tty && !json && !plain {
-            let _ = writeln!(
-                std::io::stderr(),
-                "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
-            );
+        if !state.notice_shown {
             state.notice_shown = true;
-            let _ = save_state(&path, &state);
-        } else if is_first_run {
-            let _ = save_state(&path, &state);
+            if save_state_atomic(&path, &state).is_err() {
+                return None;
+            }
+            if stderr_tty && !json && !plain {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
+                );
+            }
+            return None;
+        }
+
+        let is_first_run = !state.first_event_sent;
+        if is_first_run {
+            state.first_event_sent = true;
+            if save_state_atomic(&path, &state).is_err() {
+                return None;
+            }
         }
 
         let target_mode = meta
@@ -185,9 +236,13 @@ impl TelemetrySession {
         })
     }
 
-    /// Record the command outcome and send the event with a tight timeout.
-    /// Never fails or propagates errors.
-    pub async fn finish(self, duration: Duration, result: &CliResult) {
+    /// Record the command outcome and send the event with a strict wall-clock
+    /// bound (300ms) on a detached OS thread so a hanging DNS lookup never
+    /// blocks `#[tokio::main]` shutdown. Never fails or propagates errors.
+    pub fn finish(self, duration: Duration, result: &CliResult) {
+        let Some(event_id) = generate_uuid_v4() else {
+            return;
+        };
         let (exit_code, outcome, error_kind) = match result {
             Ok(()) => (0u8, "ok", None),
             Err(err) => {
@@ -203,7 +258,7 @@ impl TelemetrySession {
 
         let envelope = TelemetryEnvelope {
             install_id: self.install_id,
-            event_id: generate_uuid_v4(),
+            event_id,
             event: "cli_command",
             properties: TelemetryProperties {
                 command: self.meta.command,
@@ -237,21 +292,43 @@ impl TelemetrySession {
             },
         };
 
-        if self.debug {
-            if let Ok(serialized) = serde_json::to_string(&envelope) {
-                let _ = writeln!(std::io::stderr(), "grad telemetry debug: {serialized}");
-            }
-        }
-
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(SEND_TIMEOUT)
-            .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
-            .build()
-        else {
+        let Ok(body) = serde_json::to_string(&envelope) else {
             return;
         };
 
-        let _ = client.post(&self.endpoint).json(&envelope).send().await;
+        if self.debug {
+            let _ = writeln!(std::io::stderr(), "grad telemetry debug: {body}");
+        }
+
+        let endpoint = self.endpoint;
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("grad-telemetry".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async {
+                        if let Ok(client) = reqwest::Client::builder()
+                            .timeout(SEND_TIMEOUT)
+                            .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+                            .build()
+                        {
+                            let _ = client
+                                .post(&endpoint)
+                                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                                .body(body)
+                                .send()
+                                .await;
+                        }
+                    });
+                }
+                let _ = tx.send(());
+            });
+        // Wait at most SEND_TIMEOUT; if DNS or network hangs, exit immediately
+        // and let the OS reap the detached thread.
+        let _ = rx.recv_timeout(SEND_TIMEOUT);
     }
 }
 
@@ -260,20 +337,28 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
     let path = state_path().ok_or_else(|| {
         CliError::usage("cannot find a config directory: set HOME or XDG_CONFIG_HOME")
     })?;
-    let (mut state, _) = load_or_create_state(&path);
 
     match action {
         TelemetryCmd::Status => {
+            let loaded = load_state(&path);
+            let (config_enabled, install_id) = match loaded {
+                LoadedState::Existing(s) => (
+                    s.enabled,
+                    is_valid_uuid(&s.install_id).then_some(s.install_id),
+                ),
+                LoadedState::NotFound => (true, None),
+                LoadedState::UnreadableOrCorrupt => (false, None),
+            };
             let env_reason = env_disable_reason();
-            let effective_enabled = state.enabled && env_reason.is_none();
-            let reason = env_reason.or_else(|| (!state.enabled).then_some(DisableReason::Config));
+            let effective_enabled = config_enabled && env_reason.is_none();
+            let reason = env_reason.or_else(|| (!config_enabled).then_some(DisableReason::Config));
             let endpoint = telemetry_url();
             if ctx.out.json {
                 return ctx.out.done(&json!({
                     "enabled": effective_enabled,
-                    "config_enabled": state.enabled,
+                    "config_enabled": config_enabled,
                     "disabled_by": reason.map(DisableReason::as_str),
-                    "install_id": state.install_id,
+                    "install_id": install_id,
                     "endpoint": endpoint,
                     "state_path": path,
                 }));
@@ -291,16 +376,37 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
                         .map(|r| r.as_str().to_string())
                         .unwrap_or_else(|| "-".to_string()),
                 ),
-                ("install_id", state.install_id),
+                ("install_id", install_id.unwrap_or_else(|| "-".to_string())),
                 ("endpoint", endpoint),
                 ("state_path", path.display().to_string()),
             ]);
             Ok(())
         }
         TelemetryCmd::Enable => {
+            let mut state = match load_state(&path) {
+                LoadedState::Existing(mut s) => {
+                    if !is_valid_uuid(&s.install_id) {
+                        s.install_id = generate_uuid_v4().ok_or_else(|| {
+                            CliError::general(
+                                "rng_error",
+                                "failed to generate anonymous install ID",
+                            )
+                        })?;
+                    }
+                    s
+                }
+                LoadedState::NotFound | LoadedState::UnreadableOrCorrupt => TelemetryState {
+                    enabled: true,
+                    install_id: generate_uuid_v4().ok_or_else(|| {
+                        CliError::general("rng_error", "failed to generate anonymous install ID")
+                    })?,
+                    notice_shown: true,
+                    first_event_sent: false,
+                },
+            };
             state.enabled = true;
             state.notice_shown = true;
-            save_state(&path, &state).map_err(|e| {
+            save_state_atomic(&path, &state).map_err(|e| {
                 CliError::general("io_error", format!("failed to save telemetry state: {e}"))
             })?;
             let env_reason = env_disable_reason();
@@ -324,17 +430,27 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
             Ok(())
         }
         TelemetryCmd::Disable => {
+            let mut state = match load_state(&path) {
+                LoadedState::Existing(s) => s,
+                LoadedState::NotFound | LoadedState::UnreadableOrCorrupt => TelemetryState {
+                    enabled: false,
+                    install_id: generate_uuid_v4().unwrap_or_default(),
+                    notice_shown: true,
+                    first_event_sent: false,
+                },
+            };
             state.enabled = false;
             state.notice_shown = true;
-            save_state(&path, &state).map_err(|e| {
+            save_state_atomic(&path, &state).map_err(|e| {
                 CliError::general("io_error", format!("failed to save telemetry state: {e}"))
             })?;
+            let install_id = is_valid_uuid(&state.install_id).then_some(state.install_id);
             if ctx.out.json {
                 return ctx.out.done(&json!({
                     "enabled": false,
                     "config_enabled": false,
                     "disabled_by": "config",
-                    "install_id": state.install_id,
+                    "install_id": install_id,
                     "state_path": path,
                 }));
             }
@@ -349,30 +465,48 @@ pub fn state_path() -> Option<PathBuf> {
     Some(cfg.parent()?.join("telemetry.json"))
 }
 
-fn load_or_create_state(path: &Path) -> (TelemetryState, bool) {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<TelemetryState>(&raw) {
-            if is_valid_uuid(&parsed.install_id) {
-                return (parsed, false);
+fn load_state(path: &Path) -> LoadedState {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<TelemetryState>(&raw) {
+            Ok(parsed) => {
+                // Respect explicit opt-out even if install_id is missing/empty.
+                if !parsed.enabled || is_valid_uuid(&parsed.install_id) {
+                    LoadedState::Existing(parsed)
+                } else {
+                    LoadedState::UnreadableOrCorrupt
+                }
             }
-        }
-    }
-    (
-        TelemetryState {
-            enabled: true,
-            install_id: generate_uuid_v4(),
-            notice_shown: false,
+            Err(_) => LoadedState::UnreadableOrCorrupt,
         },
-        true,
-    )
+        Err(err) if err.kind() == ErrorKind::NotFound => LoadedState::NotFound,
+        Err(_) => LoadedState::UnreadableOrCorrupt,
+    }
 }
 
-fn save_state(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn save_state_atomic(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
     let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
-    std::fs::write(path, format!("{body}\n"))
+    let suffix = generate_uuid_v4().unwrap_or_else(|| format!("{}", std::process::id()));
+    let tmp = parent.join(format!(".telemetry.{suffix}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn telemetry_url() -> String {
@@ -493,19 +627,19 @@ fn classify_error(err: &CliError) -> &'static str {
     }
 }
 
-fn generate_uuid_v4() -> String {
+fn generate_uuid_v4() -> Option<String> {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::getrandom(&mut bytes);
+    getrandom::getrandom(&mut bytes).ok()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Some(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3],
         bytes[4], bytes[5],
         bytes[6], bytes[7],
         bytes[8], bytes[9],
         bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    ))
 }
 
 fn is_valid_uuid(s: &str) -> bool {
@@ -611,6 +745,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 Some(DocsCmd::Show { .. }) => "docs show",
             },
             command_group: "docs",
+            skip_telemetry: true,
             target_mode_override: Some("none"),
             ..Default::default()
         },
@@ -852,6 +987,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "train",
                 ..Default::default()
             },
+            RunsCmd::Deployments { .. } => CommandMeta {
+                command: "runs deployments",
+                command_group: "train",
+                ..Default::default()
+            },
             RunsCmd::Metrics { .. } => CommandMeta {
                 command: "runs metrics",
                 command_group: "train",
@@ -859,11 +999,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             },
             RunsCmd::Events { .. } => CommandMeta {
                 command: "runs events",
-                command_group: "train",
-                ..Default::default()
-            },
-            RunsCmd::Deployments { .. } => CommandMeta {
-                command: "runs deployments",
                 command_group: "train",
                 ..Default::default()
             },
@@ -1143,6 +1278,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         Command::Completion { shell } => CommandMeta {
             command: "completion",
             command_group: "other",
+            skip_telemetry: true,
             target_mode_override: Some("none"),
             shell: Some(normalize_shell(*shell)),
             ..Default::default()
@@ -1214,8 +1350,8 @@ mod tests {
 
     #[test]
     fn uuid_v4_format_is_valid() {
-        let u1 = generate_uuid_v4();
-        let u2 = generate_uuid_v4();
+        let u1 = generate_uuid_v4().expect("uuid");
+        let u2 = generate_uuid_v4().expect("uuid");
         assert!(is_valid_uuid(&u1), "invalid uuid: {u1}");
         assert!(is_valid_uuid(&u2), "invalid uuid: {u2}");
         assert_ne!(u1, u2);
@@ -1250,5 +1386,30 @@ mod tests {
         assert_eq!(normalize_provider(Some("my-internal-host")), Some("other"));
         assert_eq!(normalize_format(Some("otel")), Some("otel"));
         assert_eq!(normalize_format(Some("/etc/passwd")), Some("other"));
+    }
+
+    #[test]
+    fn corrupt_or_opted_out_state_is_never_silently_reenabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "grad-telemetry-unit-{}",
+            generate_uuid_v4().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        assert!(matches!(
+            load_state(&corrupt),
+            LoadedState::UnreadableOrCorrupt
+        ));
+
+        let opted_out_no_id = dir.join("opted_out.json");
+        std::fs::write(&opted_out_no_id, r#"{"enabled": false}"#).unwrap();
+        match load_state(&opted_out_no_id) {
+            LoadedState::Existing(s) => assert!(!s.enabled),
+            _ => panic!("expected Existing(enabled=false)"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

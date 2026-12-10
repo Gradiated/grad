@@ -185,7 +185,7 @@ async fn main() -> ExitCode {
     };
     oauth::drain_in_flight_refreshes().await;
     if let Some(session) = telemetry_session {
-        session.finish(started.elapsed(), &result).await;
+        session.finish(started.elapsed(), &result);
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

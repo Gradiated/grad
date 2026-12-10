@@ -28,6 +28,13 @@ impl TelemetrySandbox {
         Self { dir }
     }
 
+    fn state_path(&self) -> PathBuf {
+        self.dir
+            .join("xdg")
+            .join("gradiated")
+            .join("telemetry.json")
+    }
+
     fn grad(&self, telemetry_url: &str) -> Command {
         let mut c = Command::cargo_bin("grad").unwrap();
         c.current_dir(&self.dir)
@@ -53,31 +60,40 @@ impl Drop for TelemetrySandbox {
 }
 
 #[test]
-fn emits_anonymous_cli_command_and_persists_install_id() {
+fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_id() {
     let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
 
     let sb = TelemetrySandbox::new("basic");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
 
-    // First run: `grad completion bash`
-    let out1 = sb.grad(&url).args(["completion", "bash"]).output().unwrap();
+    // Run 1 (fresh install): persists state and skips sending so user can opt out first.
+    let out0 = sb.grad(&url).args(["config", "path"]).output().unwrap();
+    assert!(out0.status.success());
+    assert!(server.requests().is_empty());
+
+    // Run 2: first event sent (`is_first_run: true`).
+    let out1 = sb
+        .grad(&url)
+        .args(["config", "path", "--json"])
+        .output()
+        .unwrap();
     assert!(
         out1.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
 
-    // Second run: `grad config path --json`
-    let out2 = sb
-        .grad(&url)
-        .args(["config", "path", "--json"])
-        .output()
-        .unwrap();
+    // Run 3: subsequent event (`is_first_run: false`, same install_id).
+    let out2 = sb.grad(&url).args(["config", "show"]).output().unwrap();
     assert!(
         out2.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
+
+    // Offline shell-startup command (`completion`) is skipped.
+    let out3 = sb.grad(&url).args(["completion", "bash"]).output().unwrap();
+    assert!(out3.status.success());
 
     let reqs = server.requests();
     assert_eq!(reqs.len(), 2);
@@ -86,11 +102,10 @@ fn emits_anonymous_cli_command_and_persists_install_id() {
     let body2: Value = serde_json::from_slice(&reqs[1].body).unwrap();
 
     assert_eq!(body1["event"], "cli_command");
-    assert_eq!(body1["properties"]["command"], "completion");
-    assert_eq!(body1["properties"]["command_group"], "other");
-    assert_eq!(body1["properties"]["shell"], "bash");
+    assert_eq!(body1["properties"]["command"], "config path");
+    assert_eq!(body1["properties"]["command_group"], "auth");
     assert_eq!(body1["properties"]["target_mode"], "none");
-    assert_eq!(body1["properties"]["output_format"], "human");
+    assert_eq!(body1["properties"]["output_format"], "json");
     assert_eq!(body1["properties"]["is_first_run"], true);
     assert_eq!(body1["properties"]["exit_code"], 0);
     assert_eq!(body1["properties"]["outcome"], "ok");
@@ -99,29 +114,32 @@ fn emits_anonymous_cli_command_and_persists_install_id() {
     assert!(body1["properties"].get("$ip").is_none());
 
     assert_eq!(body2["event"], "cli_command");
-    assert_eq!(body2["properties"]["command"], "config path");
+    assert_eq!(body2["properties"]["command"], "config show");
     assert_eq!(body2["properties"]["command_group"], "auth");
-    assert_eq!(body2["properties"]["output_format"], "json");
+    assert_eq!(body2["properties"]["output_format"], "human");
     assert_eq!(body2["properties"]["is_first_run"], false);
 
-    // Same anonymous install_id across runs, distinct event_id per run.
     assert_eq!(body1["install_id"], body2["install_id"]);
     assert_ne!(body1["event_id"], body2["event_id"]);
 }
 
 #[test]
-fn respects_do_not_track_and_env_disable() {
+fn respects_do_not_track_env_disable_and_corrupt_state() {
     let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
     let sb = TelemetrySandbox::new("optout");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
 
-    let out1 = sb
+    // Status on fresh install under DO_NOT_TRACK does not fabricate changing IDs.
+    let st1 = sb
         .grad(&url)
         .env("DO_NOT_TRACK", "1")
-        .args(["config", "path"])
+        .args(["telemetry", "status", "--json"])
         .output()
         .unwrap();
-    assert!(out1.status.success());
+    assert!(st1.status.success());
+    let st1_json: Value = serde_json::from_slice(&st1.stdout).unwrap();
+    assert_eq!(st1_json["data"]["enabled"], false);
+    assert!(st1_json["data"]["install_id"].is_null());
 
     let out2 = sb
         .grad(&url)
@@ -130,6 +148,16 @@ fn respects_do_not_track_and_env_disable() {
         .output()
         .unwrap();
     assert!(out2.status.success());
+
+    // Corrupt state file must never be overwritten or treated as enabled.
+    std::fs::create_dir_all(sb.state_path().parent().unwrap()).unwrap();
+    std::fs::write(sb.state_path(), "{corrupt").unwrap();
+    let out3 = sb.grad(&url).args(["config", "path"]).output().unwrap();
+    assert!(out3.status.success());
+    assert_eq!(
+        std::fs::read_to_string(sb.state_path()).unwrap(),
+        "{corrupt"
+    );
 
     assert!(server.requests().is_empty());
 }
@@ -157,7 +185,7 @@ fn telemetry_subcommands_toggle_and_report_status() {
     assert!(quiet.status.success());
     assert!(server.requests().is_empty());
 
-    // Re-enable (itself starts while disabled, so sends 0) and then check status (sends 1).
+    // Re-enable (starts while disabled, so sends 0) and then check status (sends 1).
     let en = sb
         .grad(&url)
         .args(["telemetry", "enable", "--json"])
@@ -185,9 +213,19 @@ fn telemetry_subcommands_toggle_and_report_status() {
 #[test]
 fn debug_mode_prints_payload_and_unreachable_endpoint_fails_silently() {
     let sb = TelemetrySandbox::new("debug-offline");
-    // Port 1 is unreachable immediately on loopback.
+    let url = "http://127.0.0.1:1/api/v1/cli/telemetry";
+
+    // Prime state file on run 1, then run 2 emits with debug output.
+    assert!(sb
+        .grad(url)
+        .args(["config", "path"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
     let out = sb
-        .grad("http://127.0.0.1:1/api/v1/cli/telemetry")
+        .grad(url)
         .env("GRAD_TELEMETRY_DEBUG", "1")
         .args(["config", "path"])
         .output()

@@ -75,4 +75,6 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 
 ## Performance & offline behavior
 
-Telemetry requests use a `300ms` timeout and ignore all network or server errors silently. Offline and air-gapped environments are never blocked or failed by telemetry.
+- On the very first run, `grad` initializes its local telemetry state and prints a one-time notice without sending an event, so you can opt out before any telemetry is sent.
+- Offline-only utility commands (`grad completion`, `grad docs`, and `grad telemetry disable`) do not emit telemetry.
+- Telemetry requests run on a detached thread with a `300ms` wall-clock bound and ignore all network or server errors silently. Offline and air-gapped environments are never blocked or failed by telemetry.
