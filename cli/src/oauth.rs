@@ -1233,6 +1233,7 @@ pub struct LoginSessionBinding {
     pub session_id: Option<String>,
     pub identity: Option<TokenIdentity>,
     in_memory_expires_at: std::sync::Mutex<Option<SystemTime>>,
+    disabled: std::sync::atomic::AtomicBool,
 }
 
 impl LoginSessionBinding {
@@ -1243,7 +1244,18 @@ impl LoginSessionBinding {
             session_id: non_empty(profile.oauth_session_id.as_deref()).map(str::to_string),
             identity: extract_token_identity(token),
             in_memory_expires_at: std::sync::Mutex::new(expires_at),
+            disabled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn disable(&self) {
+        self.disabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.record_expires_at(None);
     }
 
     fn matches_session_id(&self, profile: &Profile) -> bool {
@@ -1311,6 +1323,9 @@ pub async fn refresh_login_token(
     force: bool,
     current_token: Option<&str>,
 ) -> CliResult<Option<String>> {
+    if binding.is_disabled() {
+        return Ok(None);
+    }
     if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
         return Ok(None);
     }
@@ -1508,19 +1523,12 @@ async fn ensure_fresh_token_for(
         .unwrap_or_else(|| effective_base_url.clone());
 
     let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
-    if let Some(b) = binding {
-        if !b.matches_token_identity(&refreshed.access_token) {
-            return Ok((RefreshOutcome::NotApplicable, None));
-        }
-    }
     let new_access_token = refreshed.access_token.clone();
     let new_expires_at = compute_expires_at(refreshed.expires_in);
-    if let Some(b) = binding {
-        b.record_expires_at(new_expires_at.as_deref());
-    }
 
     // Reload right before writing to avoid clobbering unrelated concurrent profile updates
-    // or a concurrent `grad login` into another session.
+    // or a concurrent `grad login` into another session. Persist the rotated credentials
+    // before checking identity so a spent single-use refresh token is never discarded on disk.
     file = ConfigFile::load(&path)?;
     let still_same_session = file.profiles.get(&profile_name).is_none_or(|existing| {
         let existing_url = config::normalize_base_url(
@@ -1535,12 +1543,22 @@ async fn ensure_fresh_token_for(
         if let Some(rt) = non_empty(refreshed.refresh_token.as_deref()) {
             entry.refresh_token = Some(rt.to_string());
         }
-        entry.expires_at = new_expires_at;
+        entry.expires_at = new_expires_at.clone();
         if let Some(sc) = non_empty(refreshed.scope.as_deref()) {
             entry.oauth_scope = Some(sc.to_string());
         }
         file.save(&path)?;
         tighten_config_dir(&path);
+    }
+
+    if let Some(b) = binding {
+        if !b.matches_token_identity(&new_access_token) {
+            // Stop further mid-command refreshes on this client rather than switching
+            // identities or repeatedly rotating tokens.
+            b.disable();
+            return Ok((RefreshOutcome::NotApplicable, None));
+        }
+        b.record_expires_at(new_expires_at.as_deref());
     }
 
     Ok((RefreshOutcome::Refreshed, Some(new_access_token)))
