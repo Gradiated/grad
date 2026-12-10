@@ -89,7 +89,13 @@ fn timed_out(args: &DeployArgs) -> CliError {
     .hint(hint)
 }
 
-fn deploy_error(e: SdkError, reference: &str, model: &str, org_slug: &str) -> CliError {
+fn deploy_error(
+    e: SdkError,
+    reference: &str,
+    artifact: &Artifact,
+    model: &str,
+    org_slug: &str,
+) -> CliError {
     let served = format!("{}/{}", org_slug, model);
     if let Some(b) = e.api() {
         if is_model_name_taken(b) {
@@ -117,9 +123,25 @@ fn deploy_error(e: SdkError, reference: &str, model: &str, org_slug: &str) -> Cl
             ));
         }
         match b.code.as_str() {
-            "base_model_not_servable" | "format_not_servable" | "format_not_servable_yet" => {
+            "base_model_not_servable" => {
+                let download_cmd = format!(
+                    "grad artifacts download {} --output ./{}",
+                    artifact.id, model
+                );
+                let serve_note = match artifact.format {
+                    ArtifactFormat::PeftLora | ArtifactFormat::MergedSafetensors => {
+                        "Download the artifact to serve it on your own vLLM or SGLang GPU:"
+                    }
+                    _ => "Download the artifact to serve it elsewhere:",
+                };
                 return CliError::from(e).hint(format!(
-                    "Download the artifact to serve it yourself:\n  grad artifacts download {reference} --output ./{model}"
+                    "{serve_note}\n  {download_cmd}\nOr train on one of the hosted base models listed above."
+                ));
+            }
+            "format_not_servable" | "format_not_servable_yet" => {
+                return CliError::from(e).hint(format!(
+                    "Download the artifact to serve it elsewhere:\n  grad artifacts download {} --output ./{}",
+                    artifact.id, model
                 ));
             }
             "version_name_taken" => {
@@ -236,6 +258,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 return Err(deploy_error(
                     e,
                     &a.reference,
+                    &artifact,
                     &model,
                     &cred.organization_slug,
                 ));
@@ -346,6 +369,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                     return Err(deploy_error(
                         e,
                         &a.reference,
+                        &artifact,
                         &model,
                         &cred.organization_slug,
                     ));
@@ -603,6 +627,15 @@ mod tests {
 
     #[test]
     fn deploy_error_formats_model_name_conflict_and_unservable_base_clearly() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "id": "yoda@2026-12-10-1",
+            "name": "yoda",
+            "version": "2026-12-10-1",
+            "base_model": "qwen/qwen3-0.6b",
+            "recipe_kind": "sft",
+            "format": "peft_lora"
+        }))
+        .unwrap();
         let taken = SdkError::Conflict(Box::new(grad_sdk::ApiErrorBody {
             status: 409,
             code: "conflict".into(),
@@ -615,7 +648,7 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
-        let err = deploy_error(taken, "yoda@2026-12-10-1", "yoda", "acme");
+        let err = deploy_error(taken, "yoda@2026-12-10-1", &artifact, "yoda", "acme");
         let (headline, _) = err.human.as_ref().unwrap();
         assert!(
             headline.contains("acme/yoda") && headline.contains("another workspace"),
@@ -631,7 +664,7 @@ mod tests {
             status: 422,
             code: "base_model_not_servable".into(),
             title: "The artifact cannot be published".into(),
-            detail: "No Gradiated Cloud serving pool hosts adapters for Qwen/Qwen3-0.6B.".into(),
+            detail: "No Gradiated Cloud serving pool hosts adapters for Qwen/Qwen3-0.6B. Hosted adapter base models: deepseek/deepseek-v4.1-flash-1017, z-ai/glm-5.3-flash.".into(),
             request_id: Some("req_2".into()),
             errors: None,
             method: "POST".into(),
@@ -639,11 +672,13 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
-        let err = deploy_error(unservable, "yoda@2026-12-10-1", "wahle", "acme");
-        assert!(err
-            .hint
-            .as_deref()
-            .unwrap()
-            .contains("grad artifacts download yoda@2026-12-10-1 --output ./wahle"));
+        // Even when the user passed a run ID as `reference`, the download hint uses the resolved artifact ID.
+        let err = deploy_error(unservable, "run_123", &artifact, "wahle", "acme");
+        let hint = err.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("grad artifacts download yoda@2026-12-10-1 --output ./wahle"),
+            "{hint}"
+        );
+        assert!(hint.contains("vLLM or SGLang"), "{hint}");
     }
 }
