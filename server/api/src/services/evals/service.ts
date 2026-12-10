@@ -1202,7 +1202,10 @@ export const createEvalService = (
               [checkpoint.id]: {
                 inference_model: checkpoint.id,
                 price_per_million_tokens:
-                  deps.catalog.priceFor(run.resolved_config.model) ?? null,
+                  deps.catalog.priceFor(run.resolved_config.model) ??
+                  deps.catalog.findRetired?.(run.resolved_config.model)
+                    ?.price_per_million_tokens_usd ??
+                  null,
               },
             },
           },

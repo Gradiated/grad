@@ -84,6 +84,7 @@ LEGACY_MODELS: dict[str, CatalogModel] = {
 def _lookup_catalog(model_id: str) -> CatalogModel | None:
     return BUILTIN_MODELS.get(model_id) or LEGACY_MODELS.get(model_id)
 
+
 _ENCODER_TYPES = {"bert", "roberta", "xlm-roberta", "distilbert", "electra", "deberta-v2", "modernbert"}
 
 

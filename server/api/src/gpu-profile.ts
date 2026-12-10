@@ -36,6 +36,44 @@ const DEV_PROFILE: GpuProfile = {
 };
 
 const PROFILES: Record<string, GpuProfile> = {
+  // Measured profiles for retired bases kept so operators who re-register them via
+  // GRAD_EXTRA_MODELS_JSON get accurate GPU fit and merged-export checks.
+  "qwen/qwen3-0.6b": {
+    weights_gb: 1.5,
+    train_tokens_per_s: 19_700,
+    load_s: 25,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3-1.7b": {
+    weights_gb: 4.1,
+    train_tokens_per_s: 13_700,
+    load_s: 35,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3-4b": {
+    weights_gb: 8.8,
+    train_tokens_per_s: 7_500,
+    load_s: 55,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3-8b": {
+    weights_gb: 16.4,
+    train_tokens_per_s: 5_500,
+    load_s: 95,
+    checkpoint_s: 1,
+  },
+  "qwen/qwen3-14b": {
+    weights_gb: 29.5,
+    train_tokens_per_s: 3_600,
+    load_s: 135,
+    checkpoint_s: 2,
+  },
+  "qwen/qwen3-32b": {
+    weights_gb: 65.5,
+    train_tokens_per_s: 1_600,
+    load_s: 250,
+    checkpoint_s: 3,
+  },
   // p4 (H100 80 GB): train_tokens_per_s is the median step rate through the stack (batch 32,
   // fla-core kernels for Qwen3.5+, which train on padded rows); load_s is claim-to-first-step plus
   // last-step-to-completed (warm page cache).
@@ -69,6 +107,42 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 85,
     checkpoint_s: 3,
   },
+  "qwen/qwen3.6-35b-a3b": {
+    weights_gb: 71.9,
+    train_tokens_per_s: 4_400,
+    load_s: 80,
+    checkpoint_s: 3,
+  },
+  "google/gemma-4-e2b-it": {
+    weights_gb: 10.2,
+    train_tokens_per_s: 8_000,
+    load_s: 30,
+    checkpoint_s: 1,
+  },
+  "google/gemma-4-e4b-it": {
+    weights_gb: 16.0,
+    train_tokens_per_s: 5_500,
+    load_s: 35,
+    checkpoint_s: 1,
+  },
+  "google/gemma-4-12b-it": {
+    weights_gb: 23.9,
+    train_tokens_per_s: 2_900,
+    load_s: 60,
+    checkpoint_s: 2,
+  },
+  "google/gemma-4-26b-a4b-it": {
+    weights_gb: 51.6,
+    train_tokens_per_s: 4_600,
+    load_s: 35,
+    checkpoint_s: 2,
+  },
+  "google/gemma-4-31b-it": {
+    weights_gb: 62.5,
+    train_tokens_per_s: 1_350,
+    load_s: 200,
+    checkpoint_s: 3,
+  },
   // Forward only (frozen backbone, the decision recipe): estimated from the
   // 31B-class SFT rate, scaled by RECIPE_SPEED.decision.
   "gradiated/linden-1": {
@@ -82,6 +156,12 @@ const PROFILES: Record<string, GpuProfile> = {
   "test/tiny-qwen3": DEV_PROFILE,
   "test/tiny-qwen3-teacher": DEV_PROFILE,
   "test/tiny-bert": DEV_PROFILE,
+  "baai/bge-small-en-v1.5": {
+    weights_gb: 0.1,
+    train_tokens_per_s: 100_000,
+    load_s: 5,
+    checkpoint_s: 1,
+  },
 };
 
 /** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like a 9B. */

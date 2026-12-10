@@ -46,6 +46,12 @@ SMALL_CATALOG_MODELS: tuple[str, ...] = (
     "qwen/qwen3.5-0.8b",
     "qwen/qwen3.5-2b",
 )
+#: Retired small bases kept eligible for serving existing local artifacts without advertising them for new training.
+LEGACY_SMALL_CATALOG_MODELS: tuple[str, ...] = (
+    "qwen/qwen3-0.6b",
+    "qwen/qwen3-1.7b",
+    "google/gemma-4-e2b-it",
+)
 SERVABLE_FORMATS = ("peft_lora", "merged_safetensors")
 CONTEXT_TOKENS = 512
 WORKSPACE_HEADER = "X-Grad-Workspace"
@@ -109,16 +115,17 @@ def _extra_allowed_models() -> tuple[str, ...]:
     return tuple(m.strip().lower() for m in raw.split(",") if m.strip())
 
 
-def _is_servable_chat_model(model_id: str) -> bool:
-    from .models import BUILTIN_MODELS
+def _is_servable_chat_model(model_id: str, *, allow_legacy: bool = False) -> bool:
+    from .models import _lookup_catalog
 
     key = model_id.strip().lower()
     if key == dev_models.BERT_ID:
         return False
     if key in CHAT_MODELS:
         return True
-    if key in SMALL_CATALOG_MODELS or key in _extra_allowed_models():
-        entry = BUILTIN_MODELS.get(key)
+    allowed = SMALL_CATALOG_MODELS + (LEGACY_SMALL_CATALOG_MODELS if allow_legacy else ())
+    if key in allowed or key in _extra_allowed_models():
+        entry = _lookup_catalog(key)
         return entry is None or entry.family == "causal_lm"
     return False
 
@@ -138,8 +145,8 @@ def _load_base(model_id: str) -> tuple[Any, Any, str]:
     return model, tokenizer, resolved.template_revision
 
 
-def _need_chat_model(model_id: str, what: str) -> None:
-    if not _is_servable_chat_model(model_id):
+def _need_chat_model(model_id: str, what: str, *, allow_legacy: bool = False) -> None:
+    if not _is_servable_chat_model(model_id, allow_legacy=allow_legacy):
         allowed = (*CHAT_MODELS, *SMALL_CATALOG_MODELS, *_extra_allowed_models())
         raise InferenceRequestError(
             404,
@@ -191,7 +198,7 @@ class ModelStore:
                 "model_not_supported",
                 f"Artifact '{ref}' has format '{fmt}'; the dev inference service serves {' and '.join(SERVABLE_FORMATS)}.",
             )
-        _need_chat_model(base, f"Artifact '{ref}' (base model '{base}')")
+        _need_chat_model(base, f"Artifact '{ref}' (base model '{base}')", allow_legacy=True)
         with tempfile.TemporaryDirectory(prefix="grad-dev-inference-") as tmp:
             bundle = Path(tmp) / "artifact.grad.tar.gz"
             self.download(f"{path}/download", bundle)

@@ -124,7 +124,7 @@ export const createArtifactImportService = (
   };
 
   const checkBase = (baseModel: string, format: CreateBody["format"]) => {
-    const model = catalog.find(baseModel);
+    const model = catalog.find(baseModel) ?? catalog.findRetired?.(baseModel);
     if (!model) {
       throw invalid(
         "unknown_model",
