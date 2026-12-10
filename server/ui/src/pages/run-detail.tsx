@@ -4,15 +4,16 @@ import type { Artifact, Checkpoint, Run } from "@sdk/generated/models.js";
 
 import { ChartCard, LineChart, smooth } from "../components/chart.js";
 import { CheckpointEditor } from "../components/checkpoint-editor.js";
-import { ModelRunView } from "../components/run-report.js";
-import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRuns as IconChart, IconStop } from "../components/icons.js";
+import { DeployRunDialog, DownloadRunArtifactDialog } from "../components/run-model-dialogs.js";
+import { ModelRunView, type RecordedLossPoint } from "../components/run-report.js";
+import { IconChevron, IconDownload, IconEdit, IconPlay, IconPlayground, IconRocket, IconRuns as IconChart, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, DetailSkeleton, Empty, ErrorBanner, Kv, LoadMore, Meter, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { APIError, CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
 import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamState, type TimelineItem } from "../lib/events.js";
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
 import { useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
 import { renderReport } from "../lib/report.js";
-import { modelShapeOf } from "../lib/run-report.js";
+import { isRunStopping, modelShapeOf, runModelId } from "../lib/run-report.js";
 import { Link } from "../lib/router.js";
 import { useRunStream } from "../lib/stream.js";
 
@@ -26,12 +27,30 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   // the run itself is polled fast only while it waits (queue position) or the
   // stream is down.
   const polled = useResource((signal) => api.client.getRun(id, { signal }), [id], {
-    pollMs: (r) => (r?.phase === "stopping" ? 1000 : r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
+    pollMs: (r) => (r && isRunStopping(r) ? 1000 : r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
   });
   // The stream's final event is the freshest copy once the run ends.
   const newest = pickNewest(polled.data, stream.final);
   const run = newest && withLive(newest, stream);
-  const [dialog, setDialog] = useState<"cancel" | "resume" | null>(null);
+  const artifactId = run?.artifactId ?? null;
+  const artifactRes = useResource(
+    (signal) => (artifactId ? api.client.getArtifact(artifactId, { signal }) : Promise.resolve(null)),
+    [artifactId],
+  );
+  const [dialog, setDialog] = useState<"cancel" | "resume" | "download" | "deploy" | null>(null);
+  const recordedLoss = useMemo<RecordedLossPoint[]>(() => {
+    const out: RecordedLossPoint[] = [];
+    for (let i = 0; i < stream.series.step.length; i++) {
+      const loss = stream.series.loss[i];
+      if (loss !== null && loss !== undefined) {
+        out.push({ step: stream.series.step[i]!, loss, evalLoss: stream.series.evalLoss[i] ?? null });
+      }
+    }
+    if (out.length === 0 && run?.latestMetric && run.latestMetric.loss !== null && run.latestMetric.loss !== undefined) {
+      out.push({ step: run.latestMetric.step, loss: run.latestMetric.loss, evalLoss: evalLossOf(run.latestMetric) });
+    }
+    return out;
+  }, [stream.series.rev, run?.latestMetric]);
   useTitle(run?.name);
 
   if (!run) {
@@ -44,7 +63,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   }
 
   const active = !isTerminalRun(run);
-  const stopping = run.phase === "stopping";
+  const stopping = isRunStopping(run);
   const shape = modelShapeOf(run);
   const started = Date.parse(run.createdAt);
   const ended = run.finishedAt ? Date.parse(run.finishedAt) : now;
@@ -67,7 +86,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
             <span className="sep" />
             <span className="group">
               <span className="chip">{run.recipeKind}</span>
-              <span className="mono">{run.resolvedConfig.model}</span>
+              <span className="mono">{runModelId(run)}</span>
             </span>
             <span className="sep" />
             <span className="group">
@@ -86,7 +105,17 @@ export const RunDetailPage = ({ id }: { id: string }) => {
         </div>
         <div className="actions">
           <CopyLinkButton url={run.consoleUrl} label="Copy link" />
-          {active && (
+          {shape && run.status === "completed" && artifactRes.data && (
+            <>
+              <button type="button" className="btn" onClick={() => setDialog("download")}>
+                <IconDownload /> Download
+              </button>
+              <button type="button" className="btn primary" onClick={() => setDialog("deploy")}>
+                <IconRocket /> Deploy
+              </button>
+            </>
+          )}
+          {active && !stopping && (
             <button type="button" className="btn danger" onClick={() => setDialog("cancel")}>
               <IconStop /> Cancel
             </button>
@@ -109,23 +138,27 @@ export const RunDetailPage = ({ id }: { id: string }) => {
       )}
       {streamError ? <Banner tone="warn">Live updates stopped: {errorMessage(streamError)}</Banner> : null}
 
-      <Lifecycle run={run} stream={stream} now={now} />
+      {!(shape && run.status === "completed") && <Lifecycle run={run} stream={stream} now={now} />}
       {shape ? (
         <>
-          <ModelRunView run={run} shape={shape} />
-          <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} />
+          <ModelRunView run={run} shape={shape} recordedLoss={recordedLoss} />
+          <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} hideWhenEmpty />
           <div className="split">
             <div className="stack">
-              {run.artifactId && <ArtifactCard id={run.artifactId} />}
+              {run.artifactId && <ArtifactCard id={run.artifactId} prefetched={artifactRes.data ?? undefined} />}
               <ConfigCard run={run} />
             </div>
             <Timeline items={stream.timeline} />
           </div>
         </>
       ) : (
-        <GeneralRunBody run={run} stream={stream} active={active} onPromoted={polled.reload} />
+        <GeneralRunBody run={run} stream={stream} active={active} onPromoted={polled.reload} artifact={artifactRes.data ?? undefined} />
       )}
 
+      {dialog === "download" && shape && artifactRes.data && (
+        <DownloadRunArtifactDialog run={run} shape={shape} artifact={artifactRes.data} onClose={() => setDialog(null)} />
+      )}
+      {dialog === "deploy" && shape && <DeployRunDialog run={run} shape={shape} onClose={() => setDialog(null)} />}
       {dialog === "cancel" && (
         <Confirm
           title="Cancel this run?"
@@ -145,7 +178,19 @@ export const RunDetailPage = ({ id }: { id: string }) => {
 };
 
 /** Every other recipe's page body: step metrics, checkpoints, the eval report. */
-const GeneralRunBody = ({ run, stream, active, onPromoted }: { run: Run; stream: RunStreamState; active: boolean; onPromoted: () => void }) => (
+const GeneralRunBody = ({
+  run,
+  stream,
+  active,
+  onPromoted,
+  artifact,
+}: {
+  run: Run;
+  stream: RunStreamState;
+  active: boolean;
+  onPromoted: () => void;
+  artifact?: Artifact | undefined;
+}) => (
   <>
     <RunStats run={run} stream={stream} />
     {stream.series.step.length > 0 ? (
@@ -163,7 +208,7 @@ const GeneralRunBody = ({ run, stream, active, onPromoted }: { run: Run; stream:
     <div className="split">
       <div className="stack">
         {run.evalReport && <EvalReportCard run={run} />}
-        {run.artifactId && <ArtifactCard id={run.artifactId} />}
+        {run.artifactId && <ArtifactCard id={run.artifactId} prefetched={artifact} />}
         <ConfigCard run={run} />
       </div>
       <Timeline items={stream.timeline} />
@@ -387,7 +432,17 @@ const Charts = ({ run, stream }: { run: Run; stream: RunStreamState }) => {
 
 // ------------------------------------------------------------ checkpoints
 
-const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpointEvents: number; onPromoted: () => void }) => {
+const Checkpoints = ({
+  run,
+  checkpointEvents,
+  onPromoted,
+  hideWhenEmpty,
+}: {
+  run: Run;
+  checkpointEvents: number;
+  onPromoted: () => void;
+  hideWhenEmpty?: boolean;
+}) => {
   const { client } = useApi();
   const toast = useToast();
   const list = usePagedList((cursor, signal) => client.listRunCheckpoints(run.id, { limit: 50, cursor }, { signal }), [run.id], {
@@ -406,6 +461,7 @@ const Checkpoints = ({ run, checkpointEvents, onPromoted }: { run: Run; checkpoi
   const [editing, setEditing] = useState<Checkpoint | null>(null);
   const [name, setName] = useState("");
   const rows = [...list.items].sort((a, b) => b.step - a.step);
+  if (hideWhenEmpty && !list.loading && !list.error && rows.length === 0) return null;
   return (
     <Card title="Checkpoints" count={rows.length ? `${rows.length}${list.hasMore ? "+" : ""}` : undefined} tight>
       <ErrorBanner error={list.error} onRetry={list.reload} />
@@ -573,12 +629,12 @@ const EvalReportCard = ({ run }: { run: Run }) => {
 
 const LARGE_DOWNLOAD = 2 * 1024 ** 3;
 
-const ArtifactCard = ({ id }: { id: string }) => {
+const ArtifactCard = ({ id, prefetched }: { id: string; prefetched?: Artifact | undefined }) => {
   const { client } = useApi();
-  const res = useResource((signal) => client.getArtifact(id, { signal }), [id]);
+  const res = useResource((signal) => (prefetched ? Promise.resolve(prefetched) : client.getArtifact(id, { signal })), [id, prefetched]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const a = res.data;
+  const a = prefetched ?? res.data;
   const download = async (art: Artifact) => {
     setBusy(true);
     setError(null);

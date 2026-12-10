@@ -9,6 +9,7 @@ import { PHASE_LABEL } from "../lib/events.js";
 import { ago, duration, int, usd } from "../lib/format.js";
 import { compareHref, MAX_COMPARE } from "../lib/compare.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
+import { runModelId } from "../lib/run-report.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
 import { isEndedTrainer, trainerActivitySummary } from "./trainers.js";
 
@@ -323,9 +324,9 @@ const RunRow = ({ run, now, picked, full, onPick }: { run: Run; now: number; pic
           )}
         </div>
       </td>
-      <td className="clip" title={`${run.recipeKind} on ${run.resolvedConfig.model} with ${run.datasetName} v${run.datasetVersion}`}>
+      <td className="clip" title={`${run.recipeKind} on ${runModelId(run)} with ${run.datasetName} v${run.datasetVersion}`}>
         <div className="cell-main">
-          <span className="title mono">{run.resolvedConfig.model}</span>
+          <span className="title mono">{runModelId(run)}</span>
           <span className="sub">
             {run.recipeKind} · {run.datasetName} v{run.datasetVersion}
           </span>

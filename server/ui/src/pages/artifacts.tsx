@@ -222,6 +222,11 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
           <h1 className="page-title mono">{a ? `${a.name}@${a.version}` : id}</h1>
           {a && (
             <div className="page-sub">
+              <span className="group">
+                <span className="mono">{a.id}</span>
+                <CopyButton text={a.id} label="Copy artifact id" />
+              </span>
+              <span className="sep" />
               <span>{a.format ?? "training state"}</span>
               <span className="sep" />
               <span className="mono">{a.baseModel}</span>

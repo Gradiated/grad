@@ -33,12 +33,6 @@ export const IconArtifacts = () => (
     <path d="M2.5 4.75 8 7.75l5.5-3M8 7.75v6.5" />
   </Svg>
 );
-export const IconEnvironments = () => (
-  <Svg>
-    <rect x="2" y="2.5" width="12" height="11" rx="2" />
-    <path d="M2 5.75h12M5.25 8.5 7.25 10l-2 1.5M8.75 11.5h2.25" />
-  </Svg>
-);
 export const IconEvals = () => (
   <Svg>
     <path d="M3 13.25V8.5M8 13.25V2.75M13 13.25V6" />
@@ -192,6 +186,13 @@ export const IconPlus = () => (
 export const IconTrash = () => (
   <Svg>
     <path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.25 4.5l.6 8.5a1 1 0 0 0 1 .93h4.3a1 1 0 0 0 1-.93l.6-8.5" />
+  </Svg>
+);
+export const IconRocket = () => (
+  <Svg>
+    <path d="M9.5 6.5 13.75 2.25c.25 2.75-.75 5.25-2.75 7.25L8.75 11.75 4.25 7.25 6.5 5c2-2 4.5-3 7.25-2.75" />
+    <path d="M5.75 8.75 3.5 9l-1 2.25 2.25-1 .25-2.25" />
+    <path d="M7.25 10.25 7 12.5l-2.25 1 1-2.25" />
   </Svg>
 );
 

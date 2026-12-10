@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { Dataset, DatasetRecord, ImportJob, Source } from "@sdk/generated/models.js";
 
 import { IconChevron, IconDatasets, IconImport, IconRefresh, IconSearch } from "../components/icons.js";
-import { Badge, Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, CopyButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { errorMessage, useApi } from "../lib/api.js";
 import { ago, benchmarkLabel, dateTime, int, num, validatorLabel } from "../lib/format.js";
 import { Turns } from "../components/record.js";
@@ -129,7 +129,10 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
           </h1>
           {d && (
             <div className="page-sub">
-              <span className="mono">{d.id}</span>
+              <span className="group">
+                <span className="mono">{d.id}</span>
+                <CopyButton text={d.id} label="Copy dataset id" />
+              </span>
               <span className="sep" />
               <span>updated {ago(d.updatedAt, now)}</span>
             </div>

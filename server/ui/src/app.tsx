@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { IconArtifacts, IconDatasets, IconEnvironments, IconEvals, IconLogout, IconMoon, IconPlayground, IconRuns, IconSettings, IconSun, IconUsage, Wordmark } from "./components/icons.js";
+import { IconArtifacts, IconDatasets, IconLogout, IconMoon, IconPlayground, IconRuns, IconSettings, IconSun, IconUsage, Wordmark } from "./components/icons.js";
 import { Empty, ToastProvider } from "./components/ui.js";
 import { ApiContext, APIError, createApi, errorMessage, isUnauthorized, type Api } from "./lib/api.js";
 import { maskKey, sessionKeyStore, takeFragmentKey, type KeyStore } from "./lib/auth.js";
@@ -10,8 +10,6 @@ import { setTheme, useTheme } from "./lib/theme.js";
 import { ArtifactDetailPage, ArtifactsPage } from "./pages/artifacts.js";
 import { ComparePage } from "./pages/compare.js";
 import { DatasetDetailPage, DatasetsPage } from "./pages/datasets.js";
-import { EnvironmentDetailPage, EnvironmentsPage } from "./pages/environments.js";
-import { EvalDetailPage, EvalsPage } from "./pages/evals.js";
 import { readiness } from "./pages/health.js";
 import { LoginPage } from "./pages/login.js";
 import { PlaygroundPage } from "./pages/playground.js";
@@ -104,9 +102,7 @@ interface NavItem {
 
 const PRIMARY_NAV: NavItem[] = [
   { href: "/datasets", label: "Datasets", icon: <IconDatasets />, prefix: ["/datasets"] },
-  { href: "/environments", label: "Environments", icon: <IconEnvironments />, prefix: ["/environments"] },
   { href: "/runs", label: "Runs", icon: <IconRuns />, prefix: ["/", "/runs", "/trainers"] },
-  { href: "/evals", label: "Evals", icon: <IconEvals />, prefix: ["/evals"] },
   { href: "/artifacts", label: "Artifacts", icon: <IconArtifacts />, prefix: ["/artifacts"] },
   { href: "/playground", label: "Playground", icon: <IconPlayground />, prefix: ["/playground"] },
 ];
@@ -149,7 +145,6 @@ const Shell = ({ apiKey, onSignOut }: { apiKey: string | undefined; onSignOut: (
         <nav className="sidebar-inner" aria-label="Main">
           <Link href="/runs" className="brand" aria-label="grad: runs">
             <Wordmark />
-            <span className="brand-sub caps">Training</span>
           </Link>
           <div className="nav-list">
             {PRIMARY_NAV.map(renderNavItem)}
@@ -243,12 +238,8 @@ export const route = (path: string, ctx?: RouteContext): { node: ReactNode; titl
   if (path === "/playground") return { node: <PlaygroundPage />, title: "Playground" };
   if (path === "/datasets") return { node: <DatasetsPage />, title: "Datasets" };
   if ((m = match("/datasets/:name", path))) return { node: <DatasetDetailPage key={m.name} name={m.name as string} />, title: m.name as string };
-  if (path === "/environments") return { node: <EnvironmentsPage />, title: "Environments" };
-  if ((m = match("/environments/:id", path))) return { node: <EnvironmentDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/artifacts") return { node: <ArtifactsPage />, title: "Artifacts" };
   if ((m = match("/artifacts/:id", path))) return { node: <ArtifactDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
-  if (path === "/evals") return { node: <EvalsPage />, title: "Evals" };
-  if ((m = match("/evals/:id", path))) return { node: <EvalDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/usage") return { node: <UsagePage />, title: "Usage" };
   if (path === "/settings") return { node: <SettingsPage apiKey={ctx?.apiKey} onSignOut={ctx?.onSignOut} />, title: "Settings" };
   if (path === "/health") return { node: <Redirect to="/settings?section=health" />, title: "Settings" };

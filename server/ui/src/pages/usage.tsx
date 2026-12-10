@@ -52,13 +52,20 @@ const GROUPS: { value: UsageGroupBy; label: string }[] = [
 
 const isGroup = (v: string | null): v is UsageGroupBy => GROUPS.some((g) => g.value === v);
 
-const refHref = (kind: UsageKind, id: string): string => `/${kind === "training" ? "runs" : kind === "trainer" ? "trainers" : "evals"}/${encodeURIComponent(id)}`;
+const refHref = (kind: UsageKind, id: string): string | null =>
+  kind === "training" ? `/runs/${encodeURIComponent(id)}` : kind === "trainer" ? `/trainers/${encodeURIComponent(id)}` : null;
 
-const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => (
-  <Link className="link" href={refHref(kind, id)}>
-    {name ?? <span className="mono">{id}</span>}
-  </Link>
-);
+const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => {
+  const href = refHref(kind, id);
+  const label = name ?? <span className="mono">{id}</span>;
+  return href ? (
+    <Link className="link" href={href}>
+      {label}
+    </Link>
+  ) : (
+    <span>{label}</span>
+  );
+};
 
 const TopTable = ({ title, refs }: { title: string; refs: UsageRefTotal[] }) => (
   <Card title={title} tight>
@@ -121,7 +128,7 @@ export const UsagePage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Usage</h1>
-          <div className="page-sub">Token and cost usage in this workspace (UTC): training, trainers, evals, dataset scoring, labeling and teacher answers.</div>
+          <div className="page-sub">Token and cost usage in this workspace (UTC).</div>
         </div>
       </div>
 

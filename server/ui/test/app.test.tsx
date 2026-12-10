@@ -780,18 +780,6 @@ describe("datasets, evals, usage, health", () => {
     expect(byText(container, ".msg button", "Show less")?.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("shows eval summaries with CIs, deltas and failures", async () => {
-    const { container } = await boot(undefined, "/evals");
-    await waitFor(() => expect(byText(container, "tbody tr", "support-compare")).toBeTruthy());
-    await click(byText(container, "tbody tr", "support-compare"));
-    await waitFor(() => expect(container.textContent).toContain("Where is my invoice?"));
-    const text = container.textContent ?? "";
-    expect(text).toContain("+0.21");
-    expect(text).toContain("0.74–0.9");
-    expect(text).toContain("pass@1");
-    expect(container.querySelectorAll(".ci").length).toBe(2);
-  });
-
   it("summarises usage for a period and regroups it", async () => {
     const { container, server } = await boot(undefined, "/usage");
     await waitFor(() => expect(container.textContent).toContain("support-router-labels"));
@@ -871,17 +859,6 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).toContain("database reachable");
     expect(container.textContent).toContain("ready");
     expect(container.textContent).toContain("Queued behind 2 runs");
-  });
-
-  it("filters the evals list by name on the server", async () => {
-    const server = fakeServer(routes({ "GET /v1/evals": listed([EVAL, { ...EVAL, id: "eval_2", name: "nightly-score" }]) }));
-    const { container } = await boot(server, "/evals");
-    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(2));
-    await type(container.querySelector('input[aria-label="Filter evals"]'), "nightly");
-    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(1));
-    expect(server.calls.some((c) => c.path.startsWith("/v1/evals?") && c.path.includes("q=nightly"))).toBe(true);
-    await type(container.querySelector('input[aria-label="Filter evals"]'), "nothing-matches");
-    await waitFor(() => expect(container.textContent).toContain("No evals match"));
   });
 
   it("shows the health sections a key may read when it lacks one scope", async () => {
