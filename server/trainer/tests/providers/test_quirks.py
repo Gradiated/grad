@@ -414,7 +414,27 @@ class PostHogQuirks(Served):
         recs3, _ = self.sync(self.provider(fx3, server3))
         self.assertEqual(len(recs3), 1)
 
-        # Fresh PostHogProvider instance can resume a saved cursor without AttributeError.
+        # Partial ai_events row (input only) must not overwrite a complete events row (input + output).
+        partial_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "output": "", "output_choices": ""})
+        assert partial_ai_obj is not None
+        preserved_partial = p.map_objects(merge_objects([old_with_msgs], [partial_ai_obj]))
+        assert preserved_partial is not None
+        self.assertEqual(len(preserved_partial["messages"]), 2)
+
+        # Non-dict items in $ai_tools are ignored so invalid tool lists don't drop the trace,
+        # while valid object tool schemas map into record["tools"].
+        bad_tools_rec = p.to_record({**ai_row, "tools": json.dumps(["lookup"])})
+        assert bad_tools_rec is not None
+        self.assertNotIn("tools", bad_tools_rec)
+        good_tools_rec = p.to_record({**ai_row, "tools": json.dumps([{"type": "function", "function": {"name": "lookup"}}])})
+        assert good_tools_rec is not None
+        self.assertEqual(good_tools_rec["tools"], [{"type": "function", "function": {"name": "lookup"}}])
+
+        # Fresh PostHogProvider instance can resume a saved cursor without AttributeError,
+        # recent windows do not scan legacy events unnecessarily, and bare pre-upgrade 2-element
+        # cursors resume in events mode.
+        from datetime import datetime, timezone
+
         fx4, server4 = self.serve(PostHogFixture(), traces=3)
         p4_a = self.provider(fx4, server4)
         p4_a.page_size = 2
@@ -423,7 +443,24 @@ class PostHogQuirks(Served):
         p4_b = self.provider(fx4, server4)
         p4_b.page_size = 2
         page2 = p4_b.fetch_traces(None, page1.cursor)
-        self.assertEqual(len(page1.items) + len(page2.items), 3)
+        seen_uuids = {r["uuid"] for r in page1.items + page2.items}
+        if page2.cursor:
+            page3 = p4_b.fetch_traces(None, page2.cursor)
+            seen_uuids.update(r["uuid"] for r in page3.items)
+        self.assertEqual(len(seen_uuids), 3)
+
+        # Bare pre-upgrade [timestamp, uuid] cursor resumes against events table.
+        server4.requests.clear()
+        p4_legacy = self.provider(fx4, server4)
+        p4_legacy.fetch_traces(None, json.dumps(["2026-11-27T10:00:00.000000Z", "evt-0"]))
+        self.assertIn("FROM events ", server4.requests[-1].body["query"]["query"])
+
+        # Recent Cloud window with populated ai_events skips scanning legacy events.
+        recent_since = iso(datetime.now(timezone.utc) - timedelta(days=1))
+        server4.requests.clear()
+        p4_recent = self.provider(fx4, server4)
+        p4_recent.fetch_traces(recent_since, None)
+        self.assertFalse(any("FROM events " in r.body["query"]["query"] for r in server4.requests))
 
         # Non-finite score values (NaN / Inf) are rejected across all providers and file imports.
         from grad_trainer.records import coerce_scores, score_value

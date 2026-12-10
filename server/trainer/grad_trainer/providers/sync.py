@@ -209,8 +209,7 @@ class SyncEngine:
         scores = Prefetch(pages(p.fetch_scores, scores_since, max_pages=self.max_pages))
         try:
             trace_resume = self._drain(traces, lambda raw: self._take_trace(raw, traces_since))
-            for _ in self._pending_skips:
-                self._skip("no messages")
+            self._result.skipped += len(self._pending_skips)
             self._pending_skips.clear()
             score_resume = self._drain(scores, lambda raw: self._take_score(raw, wm.get("scores")))
         finally:
