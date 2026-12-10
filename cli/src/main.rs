@@ -11,7 +11,8 @@ mod output;
 mod trainfile;
 mod tui;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use cli::{Cli, Command};
@@ -50,7 +51,6 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Local { action } => local::local(ctx, action).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Completion { shell } => {
-            use clap::CommandFactory;
             // Into a buffer: clap_complete panics on a closed stdout (`grad completion zsh | head`).
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "grad", &mut script);
@@ -64,7 +64,40 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let json_requested = argv.iter().any(|a| a == "--json");
-    let cli = match Cli::try_parse_from(&argv) {
+    let plain_requested = argv.iter().any(|a| a == "--plain")
+        || std::env::var("GRAD_NO_TUI").ok().is_some_and(|v| {
+            !v.is_empty()
+                && !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "f" | "no" | "n" | "off"
+                )
+        });
+    let explicit_help = argv
+        .iter()
+        .skip(1)
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"));
+    let help_tty = if explicit_help {
+        std::io::stdout().is_terminal()
+    } else {
+        std::io::stderr().is_terminal()
+    };
+    let help_color = !json_requested
+        && !plain_requested
+        && help_tty
+        && !tui::inline::no_color()
+        && std::env::var("TERM").map_or(true, |t| t != "dumb");
+
+    let mut cmd = Cli::command().bin_name("grad");
+    if plain_requested || json_requested {
+        cmd = cmd.color(clap::ColorChoice::Never);
+    }
+    let root_help = cli::render_root_help(&cmd, tui::inline::Paint { color: help_color });
+    cmd = cmd.override_help(root_help);
+
+    let cli = match cmd
+        .try_get_matches_from_mut(&argv)
+        .and_then(|m| Cli::from_arg_matches(&m).map_err(|e| e.format(&mut cmd)))
+    {
         Ok(c) => c,
         Err(e) => {
             use clap::error::ErrorKind;
@@ -74,6 +107,17 @@ async fn main() -> ExitCode {
                     | ErrorKind::DisplayVersion
                     | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             ) {
+                if matches!(
+                    e.kind(),
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                ) && e.render().to_string().contains(cli::G_LOGO[0])
+                {
+                    if e.use_stderr() {
+                        let _ = writeln!(std::io::stderr());
+                    } else {
+                        let _ = writeln!(std::io::stdout());
+                    }
+                }
                 let _ = e.print();
                 let code = if matches!(
                     e.kind(),
@@ -96,6 +140,17 @@ async fn main() -> ExitCode {
                 print_error(
                     &CliError::usage(first).hint("Run with --help for usage."),
                     true,
+                );
+                return ExitCode::from(output::EXIT_USAGE as u8);
+            }
+            if e.kind() == ErrorKind::MissingSubcommand
+                && e.render()
+                    .to_string()
+                    .starts_with("error: 'grad' requires a subcommand")
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: 'grad' requires a subcommand but one was not provided\n\nUsage: grad [OPTIONS] <COMMAND>\n\nFor more information, try '--help'."
                 );
                 return ExitCode::from(output::EXIT_USAGE as u8);
             }

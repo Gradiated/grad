@@ -376,7 +376,10 @@ pub async fn sources(ctx: &Ctx, action: SourcesCmd) -> CliResult {
                 )),
             }
             if !wait {
-                out.line(format!("  Check it with: grad imports get {}", job.id));
+                out.line(format!(
+                    "  Check it with: grad datasets imports get {}",
+                    job.id
+                ));
                 return out.done(&job);
             }
             wait_sync(ctx, &c, &id, job, full_after, timeout).await
@@ -401,7 +404,7 @@ async fn wait_sync(
     timeout: u64,
 ) -> CliResult {
     on_interrupt(format!(
-        "stopped waiting; sync {} keeps running (check it with `grad imports get {}`)",
+        "stopped waiting; sync {} keeps running (check it with `grad datasets imports get {}`)",
         job.id, job.id
     ));
     let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));

@@ -505,13 +505,12 @@ fn handler(r: &Recorded) -> Reply {
 // ---------------------------------------------------------------- help & usage
 
 #[test]
-fn help_documents_exit_codes_and_every_command_has_help() {
+fn help_is_concise_and_every_command_has_help() {
     let sb = Sandbox::new("help");
     let r = run(sb.grad(None), &["--help"]);
     expect(&r, 0);
     for needle in [
-        "Exit codes:",
-        "130",
+        "Browse and search offline documentation",
         "grad login",
         "GRADIATED_API_KEY",
         "--json",
@@ -521,6 +520,39 @@ fn help_documents_exit_codes_and_every_command_has_help() {
             "missing {}: {}",
             needle,
             r.stdout
+        );
+    }
+    for removed in [
+        "Exit codes:",
+        "Quickstart:",
+        "Configuration (highest precedence first):",
+        "Pass --json to any command",
+        "Documentation:",
+        "  eval ",
+        "  evals ",
+        "  envs ",
+        "  proxy ",
+        "  tools ",
+        "  import ",
+        "  imports ",
+        "  render ",
+    ] {
+        assert!(
+            !r.stdout.contains(removed),
+            "unexpected {}: {}",
+            removed,
+            r.stdout
+        );
+    }
+    // Missing subcommand with global flags must not leak hidden commands either.
+    let missing = run(sb.grad(None), &["--plain"]);
+    expect(&missing, 2);
+    for hidden in ["eval", "evals", "envs", "proxy", "tools"] {
+        assert!(
+            !missing.stderr.contains(hidden),
+            "leaked hidden command {} in missing-subcommand error: {}",
+            hidden,
+            missing.stderr
         );
     }
     for cmd in [
@@ -2030,6 +2062,18 @@ fn import_uploads_streams_and_waits() {
     expect(&r, 0);
     let r = run(sb.grad(Some(&srv.url)), &["imports", "wait", "imp_1"]);
     expect(&r, 0);
+    let r = run(sb.grad(Some(&srv.url)), &["datasets", "imports", "list"]);
+    expect(&r, 0);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "imports", "get", "imp_1"],
+    );
+    expect(&r, 0);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "imports", "wait", "imp_1"],
+    );
+    expect(&r, 0);
 }
 
 #[test]
@@ -3326,7 +3370,7 @@ fn sources_add_list_sync_and_remove() {
     let r = run(sb.grad(u), &["sources", "sync", "src_01J9X"]);
     expect(&r, 0);
     assert!(
-        r.stdout.contains("grad imports get imp_7c1d"),
+        r.stdout.contains("grad datasets imports get imp_7c1d"),
         "{}",
         r.stdout
     );
