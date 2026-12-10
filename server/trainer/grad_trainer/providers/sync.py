@@ -39,7 +39,7 @@ from typing import Any, Callable, Iterator
 
 from ..errors import PaginationLoopError, SourceUnreachableError
 from ..records import RESET_RECORD, SCORE_FILTER, is_usable
-from .base import Page, Provider, ScoreUpdate, iso, parse_time
+from .base import Page, Provider, ScoreUpdate, identifier, iso, parse_time
 from .filters import sampled
 from .raw import revision_key
 
@@ -187,7 +187,7 @@ class SyncEngine:
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
         self._trace_times: dict[str, str] = {}
-        self._trace_revs: dict[str, tuple[int, int, str]] = {}
+        self._trace_objs: dict[str, tuple[str | None, tuple[int, int, str]]] = {}
         self._capped_rids: set[str] = set()
         self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
@@ -218,9 +218,6 @@ class SyncEngine:
             traces.close()
             scores.close()
         self._flush()
-        for message in getattr(p, "notes", ()):
-            if len(self._result.errors) < MAX_ERRORS and message not in self._result.errors:
-                self._result.errors.append(message)
         if p.cursor_watermark:
             self._result.watermark = {"traces": trace_resume or traces_since, "scores": score_resume or wm.get("scores")}
         else:
@@ -293,17 +290,27 @@ class SyncEngine:
             return
         prev_ts = self._trace_times.get(rid)
         rec_ts = record.get("timestamp")
+        obj_id = identifier(raw.get("id") or raw.get("uuid") or raw.get("score_id"))
         rec_rev = revision_key(self.provider.object_revision(raw))
-        prev_rev = self._trace_revs.get(rid)
-        if prev_ts and rec_ts and (str(rec_ts) < prev_ts or (str(rec_ts) == prev_ts and prev_rev is not None and rec_rev < prev_rev)):
+        prev_obj = self._trace_objs.get(rid)
+        same_obj_older_rev = (
+            prev_ts is not None
+            and rec_ts is not None
+            and str(rec_ts) == prev_ts
+            and obj_id is not None
+            and prev_obj is not None
+            and prev_obj[0] == obj_id
+            and rec_rev < prev_obj[1]
+        )
+        if (prev_ts and rec_ts and str(rec_ts) < prev_ts) or same_obj_older_rev:
             return
         rule = filters.score_rule()
         if rule:
             record["metadata"] = {**(record.get("metadata") or {}), SCORE_FILTER: rule}
         digest = _digest(record)
         if self._seen.get(rid) == digest:
-            if prev_rev is None or rec_rev > prev_rev:
-                self._trace_revs[rid] = rec_rev
+            if prev_obj is None or prev_obj[0] != obj_id or rec_rev > prev_obj[1]:
+                self._trace_objs[rid] = (obj_id, rec_rev)
             return
         self._pending_skips.discard(rid)
         if rid not in self._seen:
@@ -311,7 +318,7 @@ class SyncEngine:
         self._seen[rid] = digest
         if rec_ts:
             self._trace_times[rid] = str(rec_ts)
-        self._trace_revs[rid] = rec_rev
+        self._trace_objs[rid] = (obj_id, rec_rev)
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):

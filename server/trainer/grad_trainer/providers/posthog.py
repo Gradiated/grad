@@ -270,14 +270,17 @@ class PostHogProvider(Provider):
         # and merge_objects re-ranks pre-upgrade stored rows by their actual payload completeness
         # so partial ai_events rows repair stripped rows without overwriting complete ones.
         if raw.get("event") == "$ai_generation":
-            props = self._props(raw)
-            has_in = bool(_first_messages((props.get("$ai_input"), raw.get("input")), "user"))
-            has_out = bool(
-                _first_messages(
-                    (props.get("$ai_output_choices"), raw.get("output_choices"), props.get("$ai_output"), raw.get("output")),
-                    "assistant",
+            try:
+                props = self._props(raw)
+                has_in = bool(_first_messages((props.get("$ai_input"), raw.get("input")), "user"))
+                has_out = bool(
+                    _first_messages(
+                        (props.get("$ai_output_choices"), raw.get("output_choices"), props.get("$ai_output"), raw.get("output")),
+                        "assistant",
+                    )
                 )
-            )
+            except Exception:
+                return None
             ts = iso_or_none(raw.get("timestamp"))
             if has_in and has_out:
                 is_ai_row = "input" in raw or "output_choices" in raw or "tools" in raw
@@ -308,13 +311,23 @@ class PostHogProvider(Provider):
 
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
         # Compare across different generations by event timestamp first (so newer generations win
-        # regardless of table/revision tier), using revision tier only to break same-timestamp ties.
+        # regardless of table/revision tier), skipping malformed/unusable generations when a valid
+        # generation exists on the same trace.
         traces = [obj for obj in objects if obj.kind == "trace"]
         if not traces:
             return None
-        usable = [obj for obj in traces if (rec := self.to_record(obj.payload)) and rec.get("messages")]
-        pool = usable or traces
-        latest = max(pool, key=lambda obj: (self.object_time(obj) or "", obj.order))
+        mapped: list[tuple[ProviderObject, Raw]] = []
+        for obj in traces:
+            try:
+                rec = self.to_record(obj.payload)
+            except Exception:
+                continue
+            if rec and rec.get("messages"):
+                mapped.append((obj, rec))
+        if mapped:
+            _, winner = max(mapped, key=lambda pair: (self.object_time(pair[0]) or "", pair[0].order))
+            return winner
+        latest = max(traces, key=lambda obj: (self.object_time(obj) or "", obj.order))
         return self.to_record(latest.payload)
 
     def to_record(self, raw: Raw) -> Raw | None:
