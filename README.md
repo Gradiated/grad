@@ -226,7 +226,7 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 
 ## Interactive trainers and RL
 
-When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/custom-loops/).
+When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/trainer-api/).
 
 This splits the work into two: the training loop, data loading and any environment code run on your laptop or compute, and weight updates run on a cloud GPU - so you can do training runs without needing to manage your own training infrastructure.
 
@@ -299,7 +299,7 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 | [Trajectories & datasets](https://gradiated.com/docs/training/trajectories/) | Push chat logs, import from Hugging Face, and format datasets |
 | [Integrations](https://gradiated.com/docs/training/integrations/) | Sync traces and feedback from Langfuse, LangSmith, Braintrust, and PostHog |
 | [Deploying](https://gradiated.com/docs/training/deploying/) | Deploy to Gradiated Cloud or download weights for vLLM and SGLang |
-| [Trainer API](https://gradiated.com/docs/training/custom-loops/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
+| [Trainer API](https://gradiated.com/docs/training/trainer-api/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
 | [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
 | [Paper library](https://gradiated.com/papers) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
 | [Training API reference](https://gradiated.com/docs/reference/training-api/) | HTTP endpoints, request schemas, and response formats |
