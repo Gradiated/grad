@@ -1541,7 +1541,7 @@ fn deploy_poll_refreshes_expired_access_token_mid_loop() {
 fn deploy_refresher_does_not_leak_tokens_when_profile_rebinds_to_another_server() {
     const WS: &str = "0198ae5a-2529-7c1a-801b-dc9d5f876a94";
     let sb = Sandbox::new("deploy-rebind-guard");
-    let config_path = sb.dir.join("config.json");
+    let config_path = sb.config_path();
     let config_path_srv = config_path.clone();
     let seen_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_tokens_srv = seen_tokens.clone();
@@ -1593,7 +1593,7 @@ fn deploy_refresher_does_not_leak_tokens_when_profile_rebinds_to_another_server(
             let mut n = publish_calls_srv.lock().unwrap();
             *n += 1;
             if *n == 1 {
-                // Rebind the profile to a DIFFERENT server while deploy is polling!
+                // Rebind the profile in the real XDG config.json to a DIFFERENT server while deploy is polling!
                 let rebound = json!({
                     "profiles": {
                         "default": {
@@ -1650,10 +1650,169 @@ fn deploy_refresher_does_not_leak_tokens_when_profile_rebinds_to_another_server(
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        *publish_calls.lock().unwrap(),
+        2,
+        "command must have reached the post-rebind poll and stopped on 401"
+    );
     let seen = seen_tokens.lock().unwrap();
     assert!(
         seen.iter()
             .all(|h| !h.contains("OTHER_SERVER_SECRET_TOKEN")),
         "must never send another server's bearer token to the original server: {seen:?}"
+    );
+}
+
+#[test]
+fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    const WS_A: &str = "0198ae5a-2529-7c1a-801b-dc9d5f876a94";
+    const WS_B: &str = "0198ae5a-2529-7c1a-801b-000000000002";
+    let make_jwt = |sub: &str, ws: &str, org: &str| {
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({ "sub": sub, "ws": ws, "org": org })
+                .to_string()
+                .as_bytes(),
+        );
+        format!("grada_{hdr}.{payload}.sig")
+    };
+    let tok_ws_a = make_jwt("user_1", WS_A, "org_1");
+    let tok_ws_b = make_jwt("user_1", WS_B, "org_1");
+
+    let sb = Sandbox::new("deploy-same-server-ws-rebind-guard");
+    let config_path = sb.config_path();
+    let config_path_srv = config_path.clone();
+    let tok_ws_b_srv = tok_ws_b.clone();
+    let seen_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_tokens_srv = seen_tokens.clone();
+    let publish_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let publish_calls_srv = publish_calls.clone();
+    let srv_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let srv_url_inner = srv_url_slot.clone();
+
+    let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({
+                "workspace_id": WS_A,
+                "workspace_name": "Acme A",
+                "auth_kind": "session",
+                "deployment_mode": "cloud",
+                "capabilities": { "inference_evals": true }
+            }),
+        ),
+        ("GET", "/v1/artifacts/yoda%402026-12-10-1") => Reply::json(
+            200,
+            json!({
+                "id": "yoda@2026-12-10-1",
+                "name": "yoda",
+                "version": "2026-12-10-1",
+                "format": "peft_lora",
+                "base_model": "z-ai/glm-5.3-flash",
+                "recipe_kind": "sft",
+                "sha256": "ab".repeat(32),
+                "size_bytes": 2048,
+                "run_id": "run_1",
+                "manifest": { "format_version": 2 },
+                "created_at": "2026-12-10T14:30:00.000Z"
+            }),
+        ),
+        ("GET", "/v1/deployments/identity") => Reply::json(
+            200,
+            json!({
+                "user_id": "user_1",
+                "role": "admin",
+                "workspace_id": WS_A,
+                "workspace_name": "Acme A",
+                "organization_id": "org_1",
+                "organization_name": "Acme",
+                "organization_slug": "acme"
+            }),
+        ),
+        ("POST", "/v1/deployments/models/wahle/versions") => {
+            let auth = r.header("authorization").unwrap_or_default().to_string();
+            seen_tokens_srv.lock().unwrap().push(auth);
+            let mut n = publish_calls_srv.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                // Simulate `grad login` into workspace B on the SAME server & SAME profile mid-poll.
+                let base = srv_url_inner.lock().unwrap().clone();
+                let relogged = json!({
+                    "profiles": {
+                        "default": {
+                            "base_url": base,
+                            "access_token": tok_ws_b_srv,
+                            "refresh_token": "gradr_ws_b_rt",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                            "token_endpoint": format!("{base}/api/auth/oauth2/token"),
+                            "oauth_client_id": "grad-cli",
+                            "oauth_resource": base,
+                            "oauth_session_id": "sess_ws_b"
+                        }
+                    }
+                });
+                std::fs::write(&config_path_srv, serde_json::to_string(&relogged).unwrap())
+                    .unwrap();
+                Reply::json(
+                    201,
+                    json!({
+                        "id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774",
+                        "name": "2026-12-10-1",
+                        "task": "wahle",
+                        "base_model_id": "z-ai/glm-5.3-flash",
+                        "status": "unavailable",
+                        "is_production": false,
+                        "created_at": "2026-12-10T14:38:44.000Z",
+                        "adapter": { "format": "peft_lora" },
+                        "qualification": { "outcome": "pending" }
+                    }),
+                )
+            } else {
+                Reply::problem(401, "invalid_token", "expired")
+            }
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+    *srv_url_slot.lock().unwrap() = srv.url.clone();
+
+    sb.write_config(&json!({
+        "profiles": {
+            "default": {
+                "base_url": srv.url,
+                "access_token": tok_ws_a,
+                "refresh_token": "gradr_ws_a_rt",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "token_endpoint": format!("{}/api/auth/oauth2/token", srv.url),
+                "oauth_client_id": "grad-cli",
+                "oauth_resource": srv.url,
+                "oauth_session_id": "sess_ws_a"
+            }
+        }
+    }));
+
+    let out = sb
+        .grad()
+        .env("GRAD_DEPLOY_POLL_MS", "1")
+        .args(["deploy", "yoda@2026-12-10-1", "--model", "wahle", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(
+        *publish_calls.lock().unwrap(),
+        2,
+        "command must have reached the post-relogin poll and refused switching workspaces"
+    );
+    assert_eq!(
+        srv.count("POST", "/api/auth/oauth2/token"),
+        0,
+        "must not exchange workspace B's refresh token for workspace A's deploy"
+    );
+    let seen = seen_tokens.lock().unwrap();
+    assert!(
+        seen.iter().all(|h| !h.contains(&tok_ws_b)),
+        "must never send workspace B's bearer token during workspace A's deploy: {seen:?}"
     );
 }

@@ -89,29 +89,82 @@ fn timed_out(args: &DeployArgs) -> CliError {
     .hint(hint)
 }
 
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'/' | b':' | b'-')
+        })
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn push_global_target_flags(parts: &mut Vec<String>, global: &crate::cli::Global) {
+    if let Some(p) = global.profile.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("--profile".to_string());
+        parts.push(shell_quote(p));
+    }
+    if let Some(u) = global.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        parts.push("--base-url".to_string());
+        parts.push(shell_quote(u));
+    }
+}
+
+fn api_key_reminder(global: &crate::cli::Global) -> &'static str {
+    if global.api_key.is_some() {
+        " (re-include your --api-key flag)"
+    } else {
+        ""
+    }
+}
+
+fn artifact_download_command(
+    global: &crate::cli::Global,
+    artifact_id: &str,
+    model: &str,
+) -> String {
+    let mut parts = vec!["grad".to_string()];
+    push_global_target_flags(&mut parts, global);
+    parts.push("artifacts".to_string());
+    parts.push("download".to_string());
+    parts.push(shell_quote(artifact_id));
+    parts.push("--output".to_string());
+    parts.push(shell_quote(&format!("./{model}")));
+    parts.join(" ")
+}
+
 fn retry_deploy_command(
+    global: &crate::cli::Global,
     a: &DeployArgs,
     override_model: Option<&str>,
     override_version: Option<&str>,
 ) -> String {
-    let mut parts = vec![
-        "grad".to_string(),
-        "deploy".to_string(),
-        a.reference.clone(),
-    ];
+    let mut parts = vec!["grad".to_string()];
+    push_global_target_flags(&mut parts, global);
+    parts.push("deploy".to_string());
+    parts.push(shell_quote(&a.reference));
     if let Some(m) = override_model {
         parts.push("--model".to_string());
-        parts.push(m.to_string());
+        parts.push(if m.starts_with('<') && m.ends_with('>') {
+            m.to_string()
+        } else {
+            shell_quote(m)
+        });
     } else if let Some(m) = &a.model {
         parts.push("--model".to_string());
-        parts.push(m.clone());
+        parts.push(shell_quote(m));
     }
     if let Some(v) = override_version {
         parts.push("--version".to_string());
-        parts.push(v.to_string());
+        parts.push(if v.starts_with('<') && v.ends_with('>') {
+            v.to_string()
+        } else {
+            shell_quote(v)
+        });
     } else if let Some(v) = &a.version {
         parts.push("--version".to_string());
-        parts.push(v.clone());
+        parts.push(shell_quote(v));
     }
     if a.no_promote {
         parts.push("--no-promote".to_string());
@@ -121,22 +174,28 @@ fn retry_deploy_command(
     }
     if let Some(smoke) = &a.smoke_state {
         parts.push("--smoke-state".to_string());
-        parts.push(smoke.display().to_string());
+        parts.push(shell_quote(&smoke.display().to_string()));
     }
     if a.no_wait {
         parts.push("--no-wait".to_string());
+    }
+    if a.timeout != 900 {
+        parts.push("--timeout".to_string());
+        parts.push(a.timeout.to_string());
     }
     parts.join(" ")
 }
 
 fn deploy_error(
     e: SdkError,
+    global: &crate::cli::Global,
     args: &DeployArgs,
     artifact: &Artifact,
     model: &str,
     org_slug: &str,
 ) -> CliError {
     let served = format!("{}/{}", org_slug, model);
+    let key_note = api_key_reminder(global);
     if let Some(b) = e.api() {
         if is_model_name_taken(b) {
             let hosted = b
@@ -156,41 +215,39 @@ fn deploy_error(
                 )
             };
             err.human = Some((headline, None));
-            let cmd = retry_deploy_command(args, Some("<other-name>"), None);
+            let cmd = retry_deploy_command(global, args, Some("<other-name>"), None);
             return err.hint(format!(
-                "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name:\n  {cmd}"
+                "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name{key_note}:\n  {cmd}"
             ));
         }
         match b.code.as_str() {
             "base_model_not_servable" => {
-                let download_cmd = format!(
-                    "grad artifacts download {} --output ./{}",
-                    artifact.id, model
-                );
+                let download_cmd = artifact_download_command(global, &artifact.id, model);
                 let serve_note = match artifact.format {
                     ArtifactFormat::PeftLora | ArtifactFormat::MergedSafetensors => {
-                        "Download the artifact to serve it on your own vLLM or SGLang GPU:"
+                        "Download the artifact to serve it on your own vLLM or SGLang GPU"
                     }
-                    _ => "Download the artifact to serve it elsewhere:",
+                    _ => "Download the artifact to serve it elsewhere",
                 };
                 return CliError::from(e).hint(format!(
-                    "{serve_note}\n  {download_cmd}\nOr train on one of the hosted base models listed above."
+                    "{serve_note}{key_note}:\n  {download_cmd}\nOr train on one of the hosted base models listed above."
                 ));
             }
             "format_not_servable" | "format_not_servable_yet" => {
+                let download_cmd = artifact_download_command(global, &artifact.id, model);
                 return CliError::from(e).hint(format!(
-                    "Download the artifact to serve it elsewhere:\n  grad artifacts download {} --output ./{}",
-                    artifact.id, model
+                    "Download the artifact to serve it elsewhere{key_note}:\n  {download_cmd}"
                 ));
             }
             "version_name_taken" => {
-                let cmd = retry_deploy_command(args, Some(model), Some("<other-version>"));
-                return CliError::from(e).hint(format!("Pass a different version name:\n  {cmd}"));
+                let cmd = retry_deploy_command(global, args, Some(model), Some("<other-version>"));
+                return CliError::from(e)
+                    .hint(format!("Pass a different version name{key_note}:\n  {cmd}"));
             }
             "model_base_mismatch" => {
-                let cmd = retry_deploy_command(args, Some("<new-name>"), None);
+                let cmd = retry_deploy_command(global, args, Some("<new-name>"), None);
                 return CliError::from(e).hint(format!(
-                    "Each deployed model serves one base model. Deploy under a new model name:\n  {cmd}"
+                    "Each deployed model serves one base model. Deploy under a new model name{key_note}:\n  {cmd}"
                 ));
             }
             _ => {}
@@ -296,6 +353,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 spinner.finish();
                 return Err(deploy_error(
                     e,
+                    &ctx.global,
                     &a,
                     &artifact,
                     &model,
@@ -407,6 +465,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                     spinner.finish();
                     return Err(deploy_error(
                         e,
+                        &ctx.global,
                         &a,
                         &artifact,
                         &model,
@@ -697,10 +756,19 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
+        let mut global = crate::cli::Global {
+            base_url: Some("https://staging.example".into()),
+            api_key: Some("grad_live_secret_do_not_echo".into()),
+            profile: Some("staging".into()),
+            json: false,
+            plain: false,
+        };
         let mut safe_args = args("yoda@2026-12-10-1");
+        safe_args.version = Some("v1".into());
         safe_args.no_promote = true;
-        safe_args.smoke_state = Some(std::path::PathBuf::from("state.json"));
-        let err = deploy_error(taken, &safe_args, &artifact, "yoda", "acme");
+        safe_args.smoke_state = Some(std::path::PathBuf::from("state files/smoke.json"));
+        safe_args.timeout = 3600;
+        let err = deploy_error(taken, &global, &safe_args, &artifact, "yoda", "acme");
         let (headline, context) = err.human.as_ref().unwrap();
         assert!(
             context.is_none(),
@@ -712,8 +780,12 @@ mod tests {
         );
         let hint = err.hint.as_deref().unwrap();
         assert!(
-            hint.contains("grad deploy yoda@2026-12-10-1 --model <other-name> --no-promote --smoke-state state.json"),
+            hint.contains("grad --profile staging --base-url https://staging.example deploy yoda@2026-12-10-1 --model <other-name> --version v1 --no-promote --smoke-state 'state files/smoke.json' --timeout 3600"),
             "{hint}"
+        );
+        assert!(
+            hint.contains("--api-key") && !hint.contains("grad_live_secret_do_not_echo"),
+            "must remind about --api-key without echoing the secret: {hint}"
         );
 
         let version_taken = SdkError::Conflict(Box::new(grad_sdk::ApiErrorBody {
@@ -728,10 +800,17 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
-        let err = deploy_error(version_taken, &safe_args, &artifact, "yoda", "acme");
+        let err = deploy_error(
+            version_taken,
+            &global,
+            &safe_args,
+            &artifact,
+            "yoda",
+            "acme",
+        );
         let hint = err.hint.as_deref().unwrap();
         assert!(
-            hint.contains("grad deploy yoda@2026-12-10-1 --model yoda --version <other-version> --no-promote --smoke-state state.json"),
+            hint.contains("grad --profile staging --base-url https://staging.example deploy yoda@2026-12-10-1 --model yoda --version <other-version> --no-promote --smoke-state 'state files/smoke.json' --timeout 3600"),
             "{hint}"
         );
 
@@ -747,9 +826,11 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
-        // Even when the user passed a run ID as `reference`, the download hint uses the resolved artifact ID.
+        // Even when the user passed a run ID as `reference`, the download hint uses the resolved artifact ID
+        // and preserves the target server/profile flags.
+        global.api_key = None;
         let run_args = args("run_123");
-        let err = deploy_error(unservable, &run_args, &artifact, "wahle", "acme");
+        let err = deploy_error(unservable, &global, &run_args, &artifact, "wahle", "acme");
         let (_, context) = err.human.as_ref().unwrap();
         assert!(
             context.is_none(),
@@ -757,7 +838,7 @@ mod tests {
         );
         let hint = err.hint.as_deref().unwrap();
         assert!(
-            hint.contains("grad artifacts download yoda@2026-12-10-1 --output ./wahle"),
+            hint.contains("grad --profile staging --base-url https://staging.example artifacts download yoda@2026-12-10-1 --output ./wahle"),
             "{hint}"
         );
         assert!(hint.contains("vLLM or SGLang"), "{hint}");

@@ -169,6 +169,8 @@ pub(crate) struct Transport {
     pub api_key: Option<String>,
     /// Shared live OAuth access token for CLI sessions; updated in place when refreshed.
     pub live_token: Option<Arc<RwLock<String>>>,
+    /// True when `api_key` came from `ClientBuilder::cli_login_token` (bound to one server).
+    pub is_login_token: bool,
     /// Optional OAuth refresher for long-running CLI commands.
     pub token_refresher: Option<TokenRefresher>,
     pub timeout: Duration,

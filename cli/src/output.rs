@@ -186,10 +186,15 @@ impl From<SdkError> for CliError {
                     .to_string(),
             ),
             SdkError::RateLimit(b) => Some(match b.retry_after {
-                Some(d) if d.as_secs() > 0 => {
-                    format!("Rate limited; wait {}s before retrying.", d.as_secs())
+                Some(d) if !d.is_zero() => {
+                    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+                    format!(
+                        "Rate limited after automatic retries; wait {}s before trying again.",
+                        secs
+                    )
                 }
-                _ => "Rate limited; wait a moment and try again.".to_string(),
+                _ => "Rate limited after automatic retries; wait a moment and try again."
+                    .to_string(),
             }),
             SdkError::PermissionDenied(b)
                 if matches!(

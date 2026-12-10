@@ -236,6 +236,7 @@ impl ClientBuilder {
                 base_url: resolved.base_url.clone(),
                 api_key: resolved.api_key.clone(),
                 live_token,
+                is_login_token: self.login_token,
                 token_refresher: self.token_refresher,
                 timeout: self.timeout.unwrap_or(DEFAULT_TIMEOUT),
                 max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
@@ -280,6 +281,7 @@ impl Client {
                 base_url: config::DEFAULT_BASE_URL.into(),
                 api_key: None,
                 live_token: None,
+                is_login_token: false,
                 token_refresher: None,
                 timeout: DEFAULT_TIMEOUT,
                 max_retries: DEFAULT_MAX_RETRIES,
@@ -305,6 +307,7 @@ impl Client {
         let key = key.into();
         self.transport.api_key = Some(key.clone());
         self.transport.live_token = None;
+        self.transport.is_login_token = false;
         self.transport.token_refresher = None;
         self.transport.auth_hint = None;
         self.resolved.api_key = Some(key);
@@ -317,14 +320,15 @@ impl Client {
         let url = config::normalize_base_url(&url.into());
         match config::validate_base_url(&url) {
             Ok(base) => {
-                // A key or login refresher stays bound to the server it was configured for.
+                // A profile key or CLI login token/refresher stays bound to the server it was configured for.
                 if url != self.resolved.base_url {
                     self.transport.live_token = None;
                     self.transport.token_refresher = None;
-                }
-                if let ConfigSource::Profile(_) = self.resolved.api_key_source {
-                    if url != self.resolved.base_url {
+                    if matches!(self.resolved.api_key_source, ConfigSource::Profile(_))
+                        || self.transport.is_login_token
+                    {
                         self.transport.api_key = None;
+                        self.transport.is_login_token = false;
                         self.resolved.api_key = None;
                         self.resolved.api_key_source = ConfigSource::Unset;
                     }
@@ -535,5 +539,31 @@ mod tests {
         let c = c.with_base_url("http://127.0.0.1:9");
         assert!(c.transport.deferred.is_none());
         assert_eq!(c.base_url(), "http://127.0.0.1:9");
+    }
+
+    #[test]
+    fn with_base_url_clears_cli_login_token_and_refresher() {
+        let c = Client::builder()
+            .ignore_env(true)
+            .ignore_config_file(true)
+            .base_url("https://api.a.example")
+            .cli_login_token("grada_secret_for_a")
+            .cli_login_token_refresher(|_, _| async { Ok(Some("grada_other".into())) })
+            .build()
+            .unwrap();
+        assert_eq!(
+            c.resolved_config().api_key.as_deref(),
+            Some("grada_secret_for_a")
+        );
+        assert!(c.transport.live_token.is_some());
+        assert!(c.transport.token_refresher.is_some());
+
+        // Switching to a different server drops the CLI login token, live token, and refresher.
+        let moved = c.with_base_url("https://evil.example");
+        assert!(moved.resolved_config().api_key.is_none());
+        assert!(moved.transport.api_key.is_none());
+        assert!(moved.transport.live_token.is_none());
+        assert!(moved.transport.token_refresher.is_none());
+        assert_eq!(moved.resolved_config().api_key_source, ConfigSource::Unset);
     }
 }

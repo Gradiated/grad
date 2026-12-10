@@ -301,6 +301,7 @@ async fn login_oauth(
     profile.oauth_client_id = Some(outcome.client_id);
     profile.oauth_resource = Some(outcome.resource);
     profile.oauth_scope = saved_scope.clone();
+    profile.oauth_session_id = Some(crate::oauth::random_base64url(16));
     file.profiles.insert(name.clone(), profile);
     file.save(&path)?;
     tighten_config_dir(&path);
