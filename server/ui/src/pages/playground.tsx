@@ -1518,119 +1518,129 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         )}
       </div>
 
-      <Card title="Sampling & session controls">
-        <div className="pg-controls">
-          <label className="field pg-system">
-            System prompt
-            <textarea
-              id="pg-system-prompt"
-              className="input textarea"
-              rows={2}
-              placeholder="Optional system instruction…"
-              value={systemPrompt}
-              onChange={(e) => setSystemPrompt(e.target.value)}
-            />
-          </label>
-          <div className="pg-params">
-            <label className="field">
-              Temperature ({temperature.toFixed(1)})
-              <input
-                id="pg-temp"
-                className="input num"
-                type="number"
-                min={0}
-                max={2}
-                step={0.1}
-                value={temperature}
-                onChange={(e) => setTemperature(Math.min(2, Math.max(0, Number(e.target.value) || 0)))}
+      <details className="card disclosure">
+        <summary className="card-header">
+          <h2 className="card-title">
+            <IconChevron className="chev" />
+            Sampling &amp; session controls
+          </h2>
+          <span className="small muted mono">
+            temp {temperature.toFixed(1)} · top-p {topP} · max {maxTokens}
+            {systemPrompt.trim() ? " · system prompt" : ""}
+          </span>
+        </summary>
+        <div className="card-body">
+          <div className="pg-controls">
+            <label className="field pg-system">
+              System prompt
+              <textarea
+                id="pg-system-prompt"
+                className="input textarea"
+                rows={2}
+                placeholder="Optional system instruction…"
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
               />
             </label>
-            <label className="field">
-              Top-p
-              <input
-                id="pg-top-p"
-                className="input num"
-                type="number"
-                min={0.05}
-                max={1}
-                step={0.05}
-                value={topP}
-                onChange={(e) => setTopP(Math.min(1, Math.max(0.05, Number(e.target.value) || 1)))}
-              />
-            </label>
-            <label className="field">
-              Top-k
-              <input
-                id="pg-top-k"
-                className="input num"
-                type="number"
-                min={1}
-                max={1000}
-                placeholder="off"
-                value={topK}
-                onChange={(e) => setTopK(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              Max tokens
-              <input
-                id="pg-max-tokens"
-                className="input num"
-                type="number"
-                min={1}
-                max={maxTokensCap}
-                value={maxTokens}
-                onChange={(e) => setMaxTokens(Math.min(maxTokensCap, Math.max(1, Number(e.target.value) || 1)))}
-              />
-            </label>
-            <div className="field">
-              <span className="field-label">Top logprobs</span>
-              <Segmented<"0" | "5">
-                label="Top logprobs"
-                value={String(topLogprobs) as "0" | "5"}
-                onChange={(v) => setTopLogprobs(v === "5" ? 5 : 0)}
-                options={[
-                  { value: "0", label: "Off (0)" },
-                  { value: "5", label: "Top 5" },
-                ]}
-              />
+            <div className="pg-params">
+              <label className="field">
+                Temperature ({temperature.toFixed(1)})
+                <input
+                  id="pg-temp"
+                  className="input num"
+                  type="number"
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  value={temperature}
+                  onChange={(e) => setTemperature(Math.min(2, Math.max(0, Number(e.target.value) || 0)))}
+                />
+              </label>
+              <label className="field">
+                Top-p
+                <input
+                  id="pg-top-p"
+                  className="input num"
+                  type="number"
+                  min={0.05}
+                  max={1}
+                  step={0.05}
+                  value={topP}
+                  onChange={(e) => setTopP(Math.min(1, Math.max(0.05, Number(e.target.value) || 1)))}
+                />
+              </label>
+              <label className="field">
+                Top-k
+                <input
+                  id="pg-top-k"
+                  className="input num"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  placeholder="off"
+                  value={topK}
+                  onChange={(e) => setTopK(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                Max tokens
+                <input
+                  id="pg-max-tokens"
+                  className="input num"
+                  type="number"
+                  min={1}
+                  max={maxTokensCap}
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(Math.min(maxTokensCap, Math.max(1, Number(e.target.value) || 1)))}
+                />
+              </label>
+              <div className="field">
+                <span className="field-label">Top logprobs</span>
+                <Segmented<"0" | "5">
+                  label="Top logprobs"
+                  value={String(topLogprobs) as "0" | "5"}
+                  onChange={(v) => setTopLogprobs(v === "5" ? 5 : 0)}
+                  options={[
+                    { value: "0", label: "Off (0)" },
+                    { value: "5", label: "Top 5" },
+                  ]}
+                />
+              </div>
+              <label className="field">
+                Max cost ($)
+                <input
+                  id="pg-max-cost"
+                  className="input num"
+                  type="number"
+                  min={0.05}
+                  step={0.25}
+                  value={maxCostUsd}
+                  onChange={(e) => setMaxCostUsd(Math.max(0.05, Number(e.target.value) || 1))}
+                />
+              </label>
+              <label className="field">
+                Idle timeout (s)
+                <input
+                  id="pg-idle-timeout"
+                  className="input num"
+                  type="number"
+                  min={30}
+                  max={900}
+                  step={30}
+                  value={idleTimeoutS}
+                  onChange={(e) => setIdleTimeoutS(Math.min(900, Math.max(30, Number(e.target.value) || 300)))}
+                />
+              </label>
             </div>
-            <label className="field">
-              Max cost ($)
-              <input
-                id="pg-max-cost"
-                className="input num"
-                type="number"
-                min={0.05}
-                step={0.25}
-                value={maxCostUsd}
-                onChange={(e) => setMaxCostUsd(Math.max(0.05, Number(e.target.value) || 1))}
-              />
-            </label>
-            <label className="field">
-              Idle timeout (s)
-              <input
-                id="pg-idle-timeout"
-                className="input num"
-                type="number"
-                min={30}
-                max={900}
-                step={30}
-                value={idleTimeoutS}
-                onChange={(e) => setIdleTimeoutS(Math.min(900, Math.max(30, Number(e.target.value) || 300)))}
-              />
-            </label>
           </div>
         </div>
-      </Card>
+      </details>
 
       <Card title="Conversation" count={turns.length > 0 ? `${int(turns.length)} turn${turns.length === 1 ? "" : "s"}` : undefined}>
         <div className="pg-chat">
           {turns.length === 0 ? (
             <Empty title="Start a conversation" icon={<IconPlayground />}>
-              <div>
-                Pick a checkpoint, artifact, or base model above and send a prompt. Starting a session opens a <code>mode: &quot;sample&quot;</code> trainer.
-              </div>
+              <div>Pick a checkpoint, artifact, or base model above and send a prompt.</div>
               <div className="pg-starters" role="group" aria-label="Quick-start prompts">
                 {PLAYGROUND_EXAMPLES.map((ex) => (
                   <button key={ex.label} type="button" className="btn sm" onClick={() => applyExample(ex)}>
@@ -1726,7 +1736,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             <div className="pg-composer-foot">
               <label className="btn sm" title="Attach image (PNG/JPEG/WebP, max 5 MB) or audio (WAV, max 10 MB)">
                 {uploadingAttachments ? <span className="spinner" /> : <IconPaperclip />}
-                {uploadingAttachments ? "Uploading…" : "Attach image / WAV"}
+                {uploadingAttachments ? "Uploading…" : "Attach"}
                 <input
                   type="file"
                   className="sr-only"
@@ -1737,7 +1747,6 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
                   onChange={(e) => void onAttachFiles(e)}
                 />
               </label>
-              <span className="small faint">PNG/JPEG/WebP ≤ 5 MB · WAV ≤ 10 MB</span>
               <div className="grow" />
               {anyBusy && (
                 <button type="button" className="btn danger sm" onClick={stopStreaming}>

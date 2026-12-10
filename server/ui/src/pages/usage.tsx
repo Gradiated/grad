@@ -115,8 +115,8 @@ export const UsagePage = () => {
   const to = query.get("to") ?? fallback.to;
   const rawBy = query.get("by");
   const by: UsageGroupBy = isGroup(rawBy) ? rawBy : "day";
-  const summary = useResource((signal) => client.getUsageSummary({ from, to, groupBy: by }, { signal }), [from, to, by], { pollMs: 30_000 });
-  const rows = usePagedList((cursor, signal) => client.listUsage({ from, to, limit: ROWS, cursor }, { signal }), [from, to], { pollMs: 30_000 });
+  const summary = useResource((signal) => client.getUsageSummary({ from, to, groupBy: by }, { signal }), [from, to, by], { pollMs: 30_000, cacheKey: "usage-summary" });
+  const rows = usePagedList((cursor, signal) => client.listUsage({ from, to, limit: ROWS, cursor }, { signal }), [from, to], { pollMs: 30_000, cacheKey: "usage-rows" });
   const s = summary.data;
   const ranges = presets();
   const active = (Object.keys(ranges) as (keyof typeof ranges)[]).find((k) => ranges[k].from === from && ranges[k].to === to) ?? "custom";
@@ -215,17 +215,14 @@ export const UsagePage = () => {
         </div>
         {s && s.records === 0 && (
           <Empty title="No usage in this period" icon={<IconUsage />}>
-            Pick another range, or start a run or an eval.
+            Pick another range, or start a run.
           </Empty>
         )}
       </Card>
 
-      <div className="grid-2">
-        <TopTable title="Top runs" refs={s?.topRuns ?? []} />
-        <TopTable title="Top evals" refs={s?.topEvals ?? []} />
-      </div>
+      <TopTable title="Top runs" refs={s?.topRuns ?? []} />
 
-      <Card title="Usage ledger" count={rows.loading ? undefined : `${int(rows.items.length)}${rows.hasMore ? "+" : ""}`} tight>
+      <Card title="Usage" tight>
         <ErrorBanner error={rows.error} onRetry={rows.reload} />
         <div className="table-wrap" tabIndex={0}>
           <table className="table">
@@ -233,7 +230,7 @@ export const UsagePage = () => {
               <tr>
                 <th>Time</th>
                 <th>Kind</th>
-                <th>Run / eval</th>
+                <th>Run</th>
                 <th className="right">Attempt</th>
                 <th className="right">Tokens</th>
                 <th className="right">Sampled</th>
@@ -267,7 +264,7 @@ export const UsagePage = () => {
         </div>
         {!rows.loading && !rows.error && rows.items.length === 0 && (
           <Empty title="No usage rows in this period" icon={<IconUsage />}>
-            Recorded token and cost entries appear here as runs, trainers and evals flush usage.
+            Recorded token and cost entries appear here as runs and trainers flush usage.
           </Empty>
         )}
         <LoadMore list={rows} label="Show older rows" note="The totals above cover the whole period." />

@@ -782,10 +782,10 @@ describe("datasets, evals, usage, health", () => {
 
   it("summarises usage for a period and regroups it", async () => {
     const { container, server } = await boot(undefined, "/usage");
-    await waitFor(() => expect(container.textContent).toContain("support-router-labels"));
+    await waitFor(() => expect(container.textContent).toContain("support-sft"));
     const text = container.textContent ?? "";
-    for (const want of ["$0.0134", "4 rows", "Training", "Labeling", "2026-11-27", "support-sft", "Top evals"]) expect(text).toContain(want);
-    await waitFor(() => expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(3));
+    for (const want of ["$0.0134", "4 rows", "Training", "Labeling", "2026-11-27", "support-sft"]) expect(text).toContain(want);
+    await waitFor(() => expect(byText(container, ".card", "Usage")?.querySelectorAll("tbody tr").length).toBe(3));
     const asked = () => server.calls.filter((c) => c.path.startsWith("/v1/usage")).map((c) => c.path);
     expect(asked().some((p) => /^\/v1\/usage\/summary\?from=\d{4}-\d{2}-01&to=\d{4}-\d{2}-\d{2}&group_by=day$/.test(p))).toBe(true);
 
@@ -844,7 +844,7 @@ describe("datasets, evals, usage, health", () => {
     await waitFor(() => expect(byText(container, "button", "Show older rows")).toBeTruthy());
     await click(byText(container, "button", "Show older rows"));
     await waitFor(() => expect(container.textContent).toContain("ancient-run"));
-    expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(4);
+    expect(byText(container, ".card", "Usage")?.querySelectorAll("tbody tr").length).toBe(4);
     expect(byText(container, "button", "Show older rows")).toBeUndefined();
   });
 

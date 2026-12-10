@@ -45,7 +45,7 @@ describe("web UI against a live grad-server", () => {
     const ref = `${first.name}@${first.version}`;
     await waitFor(() => expect(byText(app!.container, "tbody tr", ref)).toBeTruthy(), 20_000);
     await click(byText(app.container, "tbody tr", ref));
-    await waitFor(() => expect(app?.container.textContent).toContain("Provenance"), 20_000);
+    await waitFor(() => expect(app?.container.textContent).toContain("Details"), 20_000);
     expect(app.container.querySelector("pre.code")?.textContent).toContain("grad.artifact/1");
   });
 });

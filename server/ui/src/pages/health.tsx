@@ -86,7 +86,7 @@ const CAP = 100;
 export const HealthSection = () => {
   const { client } = useApi();
   const now = useNow(5000);
-  const ready = useResource(readiness, [], { pollMs: 5000 });
+  const ready = useResource(readiness, [], { pollMs: 5000, cacheKey: "health-ready" });
   // Only what is in flight, filtered by the server: four small pages every 5 s however many jobs a workspace has finished.
   const work = useResource(
     async (signal) => {
@@ -99,7 +99,7 @@ export const HealthSection = () => {
       return { queued, running, runs: queued && running ? [...queued.data, ...running.data] : null, imports: imports?.data ?? null, evals };
     },
     [],
-    { pollMs: 5000 },
+    { pollMs: 5000, cacheKey: "health-work" },
   );
   const d = work.data;
   const train = d?.runs ? trainPool(d.runs, now) : null;

@@ -29,7 +29,7 @@ export const DatasetsPage = () => {
   const q = query.get("q") ?? "";
   const search = useDebounced(q.trim());
   const now = useNow();
-  const list = usePagedList((cursor, signal) => client.listDatasets({ limit: 50, cursor, q: search || undefined }, { signal }), [search]);
+  const list = usePagedList((cursor, signal) => client.listDatasets({ limit: 50, cursor, q: search || undefined }, { signal }), [search], { cacheKey: "datasets" });
   return (
     <div className="page">
       <div className="page-header">

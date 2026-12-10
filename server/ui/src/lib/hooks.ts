@@ -1,4 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+
+import { ApiContext, type Api } from "./api.js";
+
+const caches = new WeakMap<Api, Map<string, unknown>>();
+const cacheFor = (api: Api | null): Map<string, unknown> | null => {
+  if (!api) return null;
+  let m = caches.get(api);
+  if (!m) {
+    m = new Map();
+    caches.set(api, m);
+  }
+  return m;
+};
 
 export interface Resource<T> {
   data: T | undefined;
@@ -10,34 +23,42 @@ export interface Resource<T> {
 export interface ResourceOptions<T> {
   /** Re-fetch this often while the tab is visible; a function decides from the latest data. */
   pollMs?: number | ((data: T | undefined) => number | undefined) | undefined;
+  /** Optional key for instant stale-while-revalidate rendering across page navigations. */
+  cacheKey?: string | undefined;
 }
 
-/** Fetches on mount and when `deps` change; optionally polls while the tab is visible. */
+/** Fetches on mount and when `deps` change; keeps previous data while refreshing so clicks don't flicker. */
 export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[], options: ResourceOptions<T> = {}): Resource<T> => {
-  const [data, setData] = useState<T | undefined>(undefined);
+  const api = useContext(ApiContext);
+  const depsKey = JSON.stringify(deps);
+  const fullKey = options.cacheKey ? `${options.cacheKey}:${depsKey}` : undefined;
+  const cached = fullKey ? (cacheFor(api)?.get(fullKey) as T | undefined) : undefined;
+
+  const [data, setData] = useState<T | undefined>(() => cached);
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => cached === undefined);
   const [tick, setTick] = useState(0);
   const fetchRef = useRef(fetcher);
   fetchRef.current = fetcher;
   const pollRef = useRef(options.pollMs);
   pollRef.current = options.pollMs;
-  const depsKey = JSON.stringify(deps);
-  const lastKey = useRef(depsKey);
+  const dataRef = useRef<T | undefined>(data);
+  dataRef.current = data;
 
   useEffect(() => {
-    if (lastKey.current !== depsKey) {
-      lastKey.current = depsKey;
-      setData(undefined);
-    }
+    const store = cacheFor(api);
+    const hit = fullKey && store ? (store.get(fullKey) as T | undefined) : undefined;
+    if (hit !== undefined && dataRef.current === undefined) setData(hit);
+
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let latest: T | undefined;
+    let latest: T | undefined = hit ?? dataRef.current;
     const run = async () => {
       setLoading(true);
       try {
         latest = await fetchRef.current(ctrl.signal);
         if (ctrl.signal.aborted) return;
+        if (fullKey && store) store.set(fullKey, latest);
         setData(latest);
         setError(null);
       } catch (e) {
@@ -63,7 +84,7 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
       if (timer) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [depsKey, tick]);
+  }, [api, depsKey, fullKey, tick]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);
   return { data, error, loading, reload };

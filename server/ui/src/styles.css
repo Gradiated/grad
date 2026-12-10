@@ -1302,8 +1302,17 @@ label.field {
   border-radius: var(--radius-sm);
   background: linear-gradient(90deg, var(--hover) 25%, var(--active) 50%, var(--hover) 75%);
   background-size: 200% 100%;
-  animation: shimmer 1.4s ease-in-out infinite;
+  opacity: 0;
+  animation:
+    skeleton-in 0s linear 140ms forwards,
+    shimmer 1.4s ease-in-out 140ms infinite;
   height: 12px;
+}
+
+@keyframes skeleton-in {
+  to {
+    opacity: 1;
+  }
 }
 
 .skeleton.title {

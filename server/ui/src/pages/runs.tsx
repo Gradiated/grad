@@ -78,6 +78,7 @@ export const RunsPage = () => {
 
   const list = usePagedList((cursor, signal) => client.listRuns({ limit: PAGE, cursor, status: STATUS_QUERY[status], q: search || undefined }, { signal }), [status, search], {
     pollMs: (page) => (page?.data.some((r) => !isTerminalRun(r)) ? 3000 : 10_000),
+    cacheKey: "runs",
   });
   const trainers = usePagedList(
     (cursor, signal) =>
@@ -90,10 +91,12 @@ export const RunsPage = () => {
     [search, kind === "interactive"],
     {
       pollMs: (page) => (page?.data.some((t) => !isEndedTrainer(t)) ? 3000 : 15_000),
+      cacheKey: "trainers",
     },
   );
   const counts = useResource((signal) => client.countRuns({ q: search || undefined }, { signal }), [search], {
     pollMs: (c) => (c && c.byStatus.queued + c.byStatus.running > 0 ? 5000 : 15_000),
+    cacheKey: "run-counts",
   });
 
   const allTrainers = trainers.items;

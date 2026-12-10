@@ -33,7 +33,7 @@ export const ArtifactsPage = () => {
   const checkpointParam = query.get("checkpoint") ?? "";
   const now = useNow();
   const search = useDebounced(q.trim());
-  const list = usePagedList((cursor, signal) => client.listArtifacts({ limit: 50, cursor, q: search || undefined }, { signal }), [search]);
+  const list = usePagedList((cursor, signal) => client.listArtifacts({ limit: 50, cursor, q: search || undefined }, { signal }), [search], { cacheKey: "artifacts" });
   const [editingCkpt, setEditingCkpt] = useState(false);
   const [updatedCkpt, setUpdatedCkpt] = useState<Checkpoint | null>(null);
   const ckptCardRef = useRef<HTMLDivElement>(null);
@@ -251,56 +251,47 @@ export const ArtifactDetailPage = ({ id }: { id: string }) => {
       </div>
       <ErrorBanner error={res.error ?? downloadError} {...(res.error ? { onRetry: res.reload } : {})} />
       {a && (
-        <div className="split">
-          <div className="stack">
-            <Card title="Details">
-              <div className="stack">
-                <dl className="kv">
-                  <Kv label="Format" value={a.format ?? "—"} />
-                  <Kv label="Recipe" value={a.recipeKind} />
-                  <Kv label="Base model" value={<span className="mono">{a.baseModel}</span>} />
-                  <Kv label="Size" value={bytes(a.sizeBytes)} />
-                  <Kv label="SHA-256" value={<span className="mono faint">{a.sha256}</span>} />
-                  {a.checkpointId && (
-                    <Kv
-                      label="Checkpoint"
-                      value={
-                        <Link className="link mono" href={`/artifacts?checkpoint=${encodeURIComponent(a.checkpointId)}`}>
-                          {a.checkpointId}
-                        </Link>
-                      }
-                    />
-                  )}
-                  <Kv label="Created" value={dateTime(a.createdAt)} />
-                </dl>
-                <Command cmd={`grad artifacts download ${a.name}@${a.version} --output ./${a.name}`} />
-              </div>
-            </Card>
-            <details className="card disclosure" open>
-              <summary className="card-header">
-                <h2 className="card-title">
-                  <IconChevron className="chev" />
-                  Manifest
-                </h2>
-              </summary>
-              <div className="code-wrap">
-                <pre className="code" tabIndex={0}>
-                  {JSON.stringify(a.manifest, null, 2)}
-                </pre>
-                <CopyButton text={JSON.stringify(a.manifest, null, 2)} label="Copy manifest JSON" />
-              </div>
-            </details>
-          </div>
-          <div className="stack">
-            <Card title="Provenance">
+        <div className="stack">
+          <Card title="Details">
+            <div className="stack">
               <dl className="kv">
-                <Kv label="Source" value={a.provenance.source} />
+                <Kv label="Format" value={a.format ?? "—"} />
+                <Kv label="Recipe" value={a.recipeKind} />
+                <Kv label="Base model" value={<span className="mono">{a.baseModel}</span>} />
+                <Kv label="Size" value={bytes(a.sizeBytes)} />
+                <Kv label="SHA-256" value={<span className="mono faint">{a.sha256}</span>} />
                 {a.provenance.source === "run" && <Kv label="Run" value={<ProvenanceValue artifact={a} />} />}
                 {a.provenance.source === "upload" && <Kv label="Uploader" value={<ProvenanceValue artifact={a} />} />}
                 {a.provenance.source === "import" && <Kv label="From" value={<ProvenanceValue artifact={a} />} />}
+                {a.checkpointId && (
+                  <Kv
+                    label="Checkpoint"
+                    value={
+                      <Link className="link mono" href={`/artifacts?checkpoint=${encodeURIComponent(a.checkpointId)}`}>
+                        {a.checkpointId}
+                      </Link>
+                    }
+                  />
+                )}
+                <Kv label="Created" value={dateTime(a.createdAt)} />
               </dl>
-            </Card>
-          </div>
+              <Command cmd={`grad artifacts download ${a.name}@${a.version} --output ./${a.name}`} />
+            </div>
+          </Card>
+          <details className="card disclosure" open>
+            <summary className="card-header">
+              <h2 className="card-title">
+                <IconChevron className="chev" />
+                Manifest
+              </h2>
+            </summary>
+            <div className="code-wrap">
+              <pre className="code" tabIndex={0}>
+                {JSON.stringify(a.manifest, null, 2)}
+              </pre>
+              <CopyButton text={JSON.stringify(a.manifest, null, 2)} label="Copy manifest JSON" />
+            </div>
+          </details>
         </div>
       )}
       {!a && !res.error && <DetailSkeleton label="Loading artifact" />}
