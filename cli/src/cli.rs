@@ -45,6 +45,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "ui",
             "docs",
             "doctor",
+            "telemetry",
             "completion",
         ],
     ),
@@ -54,7 +55,15 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
 /// Subcommands intentionally hidden from root `--help` (and completions) while remaining callable.
 #[cfg(test)]
 const HIDDEN_ROOT_COMMANDS: &[&str] = &[
-    "eval", "evals", "envs", "proxy", "tools", "import", "imports", "render",
+    "eval",
+    "evals",
+    "envs",
+    "proxy",
+    "tools",
+    "import",
+    "imports",
+    "render",
+    "__telemetry-send",
 ];
 
 pub const G_LOGO: [&str; 6] = [
@@ -612,6 +621,34 @@ Point any agent or eval harness at the printed OPENAI_BASE_URL / ANTHROPIC_BASE_
 with 0% markup and are never logged or written to --out."
     )]
     Proxy(ProxyArgs),
+
+    /// Manage anonymous CLI usage telemetry
+    #[command(after_help = "\
+Examples:
+  grad telemetry status
+  grad telemetry disable
+  grad telemetry enable
+
+You can also disable telemetry with DO_NOT_TRACK=1 or GRAD_TELEMETRY_DISABLED=1.
+Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetryCmd,
+    },
+
+    /// Internal detached worker that delivers one anonymous telemetry event
+    #[command(name = "__telemetry-send", hide = true)]
+    InternalTelemetrySend,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TelemetryCmd {
+    /// Show whether anonymous telemetry is enabled and print the anonymous install ID
+    Status,
+    /// Enable anonymous CLI telemetry
+    Enable,
+    /// Disable anonymous CLI telemetry
+    Disable,
 }
 
 #[derive(Args, Debug)]

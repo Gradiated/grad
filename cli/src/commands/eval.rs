@@ -537,7 +537,18 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
             crate::output::EXIT_INTERRUPTED
         }
     });
-    std::process::exit(code);
+    if code == 0 {
+        Ok(())
+    } else {
+        // Clamp out-of-range codes (e.g. negative Windows NTSTATUS crash codes)
+        // to EXIT_ERROR so a non-zero child exit never maps to 0.
+        let exit = if (1..=255).contains(&code) {
+            code
+        } else {
+            crate::output::EXIT_ERROR
+        };
+        Err(CliError::silent_exit(exit))
+    }
 }
 
 async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {

@@ -8,6 +8,7 @@ mod docs;
 mod local;
 mod oauth;
 mod output;
+mod telemetry;
 mod trainfile;
 mod tui;
 
@@ -50,6 +51,11 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Doctor => doctor::doctor(ctx).await,
         Command::Local { action } => local::local(ctx, action).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
+        Command::Telemetry { action } => telemetry::run_command(ctx, action),
+        Command::InternalTelemetrySend => {
+            telemetry::run_detached_sender().await;
+            Ok(())
+        }
         Command::Completion { shell } => {
             // Into a buffer: clap_complete panics on a closed stdout (`grad completion zsh | head`).
             let mut script = Vec::new();
@@ -60,9 +66,24 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 2 && argv[1] == "__telemetry-send" {
+        telemetry::close_inherited_fds();
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(telemetry::run_detached_sender());
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+        }
+        return ExitCode::SUCCESS;
+    }
+    main_cli(argv)
+}
+
+#[tokio::main]
+async fn main_cli(argv: Vec<String>) -> ExitCode {
     let json_requested = argv.iter().any(|a| a == "--json");
     let plain_requested = argv.iter().any(|a| a == "--plain")
         || std::env::var("GRAD_NO_TUI").ok().is_some_and(|v| {
@@ -169,8 +190,16 @@ async fn main() -> ExitCode {
             }
         );
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
+    if matches!(cli.command, Command::InternalTelemetrySend) {
+        telemetry::run_detached_sender().await;
+        return ExitCode::SUCCESS;
+    }
+
     let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
+    let started = std::time::Instant::now();
+    let telemetry_session =
+        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain || json_errors);
     let result = tokio::select! {
         r = dispatch(cli, &ctx) => r,
         _ = tokio::signal::ctrl_c() => {
@@ -179,11 +208,22 @@ async fn main() -> ExitCode {
         }
     };
     oauth::drain_in_flight_refreshes().await;
-    match result {
+    let exit_code = match &result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            print_error_styled(&e, json_errors, plain);
-            ExitCode::from(e.exit.clamp(0, 255) as u8)
+            if !e.silent {
+                print_error_styled(e, json_errors, plain);
+            }
+            let code = if (1..=255).contains(&e.exit) {
+                e.exit as u8
+            } else {
+                output::EXIT_ERROR as u8
+            };
+            ExitCode::from(code)
         }
+    };
+    if let Some(session) = telemetry_session {
+        session.finish(started.elapsed(), &result);
     }
+    exit_code
 }

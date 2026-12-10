@@ -10,6 +10,7 @@ fn grad() -> assert_cmd::Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("grad");
     cmd.env_remove("GRADIATED_PROFILE")
         .env("GRAD_RETRY_BASE_MS", "1")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .timeout(Duration::from_secs(8));
     cmd
 }
