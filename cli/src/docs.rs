@@ -93,10 +93,20 @@ fn list(out: &Out) -> CliResult {
     )
 }
 
+const TOPIC_ALIASES: &[(&str, &str)] = &[("training/custom-loops", "training/trainer-api")];
+
+fn resolve_topic(topic: &str) -> &str {
+    TOPIC_ALIASES
+        .iter()
+        .find_map(|(alias, target)| (*alias == topic).then_some(*target))
+        .unwrap_or(topic)
+}
+
 fn show(out: &Out, topic: &str, section: Option<&str>) -> CliResult {
+    let resolved = resolve_topic(topic);
     let doc = articles()
         .iter()
-        .find(|doc| doc.topic == topic)
+        .find(|doc| doc.topic == resolved)
         .ok_or_else(|| {
             CliError::usage(format!("unknown article {topic}"))
                 .hint("Run grad docs list to list topics or grad docs search WORDS to search.")

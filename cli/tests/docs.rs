@@ -62,6 +62,10 @@ fn lists_and_opens_guides_reference_and_website_articles() {
         json(&["docs", "training"]),
         json(&["docs", "show", "training"])
     );
+    assert_eq!(
+        json(&["docs", "show", "training/custom-loops"]),
+        json(&["docs", "show", "training/trainer-api"])
+    );
     assert!(json(&["docs", "show", "training"])["markdown"]
         .as_str()
         .unwrap()

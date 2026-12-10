@@ -67,7 +67,7 @@ sys.path.insert(0, str(REPO / "sdks" / "python"))
 
 # Pages describing Wave 2 features: not run.
 WAVE2 = {
-    "environments.mdx", "custom-loops.mdx", "advanced-objectives.mdx", "recipes/rl-agents.mdx",
+    "environments.mdx", "trainer-api.mdx", "advanced-objectives.mdx", "recipes/rl-agents.mdx",
     "recipes/traces-to-environments.mdx",
 }
 

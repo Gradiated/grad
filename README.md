@@ -301,7 +301,7 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 | [Deploying](https://gradiated.com/docs/training/deploying/) | Deploy to Gradiated Cloud or download weights for vLLM and SGLang |
 | [Trainer API](https://gradiated.com/docs/training/trainer-api/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
 | [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
-| [Paper library](https://gradiated.com/papers) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
+| [Paper library](https://gradiated.com/papers/) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
 | [Training API reference](https://gradiated.com/docs/reference/training-api/) | HTTP endpoints, request schemas, and response formats |
 | [CLI reference](https://gradiated.com/docs/reference/cli/) | Commands for datasets, runs, trainers, integrations, and artifacts |
 
