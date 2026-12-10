@@ -218,6 +218,9 @@ class SyncEngine:
             traces.close()
             scores.close()
         self._flush()
+        for message in getattr(p, "notes", ()):
+            if len(self._result.errors) < MAX_ERRORS and message not in self._result.errors:
+                self._result.errors.append(message)
         if p.cursor_watermark:
             self._result.watermark = {"traces": trace_resume or traces_since, "scores": score_resume or wm.get("scores")}
         else:
@@ -293,14 +296,14 @@ class SyncEngine:
         rec_rev = revision_key(self.provider.object_revision(raw))
         prev_rev = self._trace_revs.get(rid)
         if prev_ts and rec_ts and (str(rec_ts) < prev_ts or (str(rec_ts) == prev_ts and prev_rev is not None and rec_rev < prev_rev)):
-            if record.get("scores") or record.get("expected_output") is not None:
-                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return
         rule = filters.score_rule()
         if rule:
             record["metadata"] = {**(record.get("metadata") or {}), SCORE_FILTER: rule}
         digest = _digest(record)
         if self._seen.get(rid) == digest:
+            if prev_rev is None or rec_rev > prev_rev:
+                self._trace_revs[rid] = rec_rev
             return
         self._pending_skips.discard(rid)
         if rid not in self._seen:

@@ -90,16 +90,21 @@ class LangSmithProvider(Provider):
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         raw_cursor: str | None = None
         pinned_min: str | None = None
+        pinned_max: str | None = None
+        has_pinned_max = False
         if cursor:
             try:
                 decoded = json.loads(cursor)
-                if isinstance(decoded, list) and len(decoded) == 3 and decoded[0] == "ls":
+                if isinstance(decoded, list) and len(decoded) == 4 and decoded[0] == "ls":
+                    pinned_min, pinned_max, raw_cursor = decoded[1], decoded[2], decoded[3]
+                    has_pinned_max = True
+                elif isinstance(decoded, list) and len(decoded) == 3 and decoded[0] == "ls":
                     pinned_min, raw_cursor = decoded[1], decoded[2]
             except ValueError:
                 pass
             # Unwrapped pre-upgrade cursors belong to a different min_start_time query; restart cleanly.
         min_start = pinned_min or self._min_start_time(since)
-        max_start = iso(self._effective_end()) if self.window_end() else None
+        max_start = pinned_max if has_pinned_max else (iso(self._effective_end()) if self.window_end() else None)
         if max_start:
             lo, hi = parse_time(min_start), parse_time(max_start)
             if lo is not None and hi is not None and lo >= hi:
@@ -118,7 +123,7 @@ class LangSmithProvider(Provider):
             },
         )
         next_cursor = body.get("next_cursor")
-        wrapped = json.dumps(["ls", min_start, next_cursor]) if next_cursor else None
+        wrapped = json.dumps(["ls", min_start, max_start, next_cursor]) if next_cursor else None
         return Page(self.items(body, "items"), wrapped)
 
     def _filter(self) -> str | None:

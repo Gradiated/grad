@@ -126,10 +126,12 @@ class PostHogProvider(Provider):
         try:
             page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table=table)
         except SourceAPIChangedError as exc:
-            # Only fall back to the legacy events table if the server actually lacks
-            # posthog.ai_events (or one of its selected columns); do not mask real filter/query 400s.
+            # Only fall back to the legacy events table if the host actually lacks the
+            # posthog.ai_events table; if the table exists and a column query returned 400,
+            # fail loudly instead of silently reading stripped Cloud events.
             if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
+                self.note("PostHog host does not expose posthog.ai_events; reading $ai_generation rows from events.")
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
                 ev_page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table="events")
                 next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
@@ -170,7 +172,7 @@ class PostHogProvider(Provider):
         try:
             self.http.post(
                 f"/api/projects/{project}/query/",
-                {"query": {"kind": "HogQLQuery", "query": f"SELECT {AI_EVENTS_COLUMNS} FROM posthog.ai_events LIMIT 0"}},
+                {"query": {"kind": "HogQLQuery", "query": "SELECT uuid FROM posthog.ai_events LIMIT 0"}},
             )
             self._ai_events_supported = True
             return True
@@ -292,11 +294,15 @@ class PostHogProvider(Provider):
         return identifier(self._props(raw).get("$ai_trace_id"))
 
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
-        latest = max(
-            (obj for obj in objects if obj.kind == "trace"),
-            key=lambda obj: (self.object_time(obj) or "", obj.order), default=None,
-        )
-        return self.to_record(latest.payload) if latest is not None else None
+        # Compare across different generations by event timestamp first (so newer generations win
+        # regardless of table/revision tier), using revision tier only to break same-timestamp ties.
+        traces = [obj for obj in objects if obj.kind == "trace"]
+        if not traces:
+            return None
+        usable = [obj for obj in traces if (rec := self.to_record(obj.payload)) and rec.get("messages")]
+        pool = usable or traces
+        latest = max(pool, key=lambda obj: (self.object_time(obj) or "", obj.order))
+        return self.to_record(latest.payload)
 
     def to_record(self, raw: Raw) -> Raw | None:
         props = self._props(raw)

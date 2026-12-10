@@ -454,6 +454,30 @@ class PostHogQuirks(Served):
         assert kept_enriched is not None
         self.assertEqual(kept_enriched["metadata"].get("provider"), "openai")
 
+        # Across different generations of one trace, newer timestamp wins regardless of revision tier.
+        older_ai_gen1 = p.trace_object({
+            **ai_row,
+            "uuid": "evt-gen-1",
+            "trace_id": "tr-multi-gen",
+            "timestamp": "2026-12-09T17:00:00Z",
+            "output": json.dumps([{"role": "assistant", "content": "turn 1"}]),
+        })
+        newer_legacy_gen2 = p.trace_object({
+            "uuid": "evt-gen-2",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:05:00Z",
+            "created_at": "2026-12-09T17:05:00Z",
+            "properties": json.dumps({
+                "$ai_trace_id": "tr-multi-gen",
+                "$ai_input": [{"role": "user", "content": "q2"}],
+                "$ai_output_choices": [{"role": "assistant", "content": "turn 2"}],
+            }),
+        })
+        assert older_ai_gen1 is not None and newer_legacy_gen2 is not None
+        multi_mapped = p.map_objects(merge_objects([older_ai_gen1], [newer_legacy_gen2]))
+        assert multi_mapped is not None
+        self.assertEqual(multi_mapped["messages"][-1]["content"], "turn 2")
+
         # Flat PostHog JSONL row without $ai_* keys still preserves custom fields (environment/release).
         flat_no_ai_keys = normalize_traces([{"event": "$ai_generation", "input": "hi", "output": "ok", "environment": "prod", "release": "v2"}])[0]
         self.assertEqual(flat_no_ai_keys["metadata"].get("environment"), "prod")
