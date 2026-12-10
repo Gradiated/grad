@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::Ctx;
 use crate::cli::DeployArgs;
 use crate::output::{CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_USAGE};
-use crate::tui::inline::{highlight_curl, kv_lines, Paint, Spinner};
+use crate::tui::inline::{highlight_curl, kv_lines, sanitize_inline_text, Paint, Spinner};
 
 mod examples;
 mod smoke;
@@ -155,9 +155,9 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         ctx.global.plain,
         format!(
             "Publishing {} {} {}",
-            artifact.id,
+            sanitize_inline_text(&artifact.id),
             paint_err.dim("→"),
-            served
+            sanitize_inline_text(&served)
         ),
     );
     if !spinner.is_active() {

@@ -21,7 +21,8 @@ use crate::cli::{
 };
 use crate::output::{bytes, join, thousands, usd, when, CliError, CliResult, Out, EXIT_NOT_FOUND};
 use crate::tui::inline::{
-    kv_lines, progress_bar, progress_fraction, spinner_enabled, Paint, Spinner,
+    kv_lines, progress_bar, progress_fraction, sanitize_inline_text, spinner_enabled, Paint,
+    Spinner,
 };
 
 /// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
@@ -696,7 +697,6 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     repo: repo.clone(),
                     split,
                     config,
-                    limit,
                 };
                 let spinner = if !wait.no_wait {
                     let paint = Paint::for_stderr(out, ctx.global.plain);
@@ -730,7 +730,6 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 });
                 let hint = ImportHint::Benchmark {
                     benchmark: benchmark.clone(),
-                    limit,
                 };
                 let spinner = if !wait.no_wait {
                     let paint = Paint::for_stderr(out, ctx.global.plain);
@@ -800,7 +799,7 @@ pub async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
             ctx.global.plain,
             format!(
                 "Uploading {} {}",
-                filename,
+                sanitize_inline_text(&filename),
                 paint.dim(format!("({})", bytes(size as i64)))
             ),
         ))
@@ -848,11 +847,9 @@ enum ImportHint {
         repo: String,
         split: Option<String>,
         config: Option<String>,
-        limit: Option<i64>,
     },
     Benchmark {
         benchmark: String,
-        limit: Option<i64>,
     },
     File {
         path: String,
@@ -866,19 +863,11 @@ impl ImportHint {
                 repo,
                 split,
                 config,
-                ..
             } => format_hf_fetching(repo, split.as_deref(), config.as_deref(), paint),
-            ImportHint::Benchmark { benchmark, .. } => {
-                format!("Fetching benchmark {benchmark}")
+            ImportHint::Benchmark { benchmark } => {
+                format!("Fetching benchmark {}", sanitize_inline_text(benchmark))
             }
-            ImportHint::File { path } => format!("Importing {path}"),
-        }
-    }
-
-    fn known_total(&self) -> Option<i64> {
-        match self {
-            ImportHint::Hf { limit, .. } | ImportHint::Benchmark { limit, .. } => *limit,
-            ImportHint::File { .. } => None,
+            ImportHint::File { path } => format!("Importing {}", sanitize_inline_text(path)),
         }
     }
 }
@@ -889,6 +878,9 @@ fn format_hf_fetching(
     config: Option<&str>,
     paint: Paint,
 ) -> String {
+    let repo = sanitize_inline_text(repo);
+    let config = config.map(sanitize_inline_text);
+    let split = split.map(sanitize_inline_text);
     match (config, split) {
         (Some(c), Some(s)) => {
             format!(
@@ -908,21 +900,21 @@ fn format_hf_fetching(
     }
 }
 
-fn import_known_total(job: &ImportJob, hint: Option<&ImportHint>) -> Option<i64> {
-    for key in ["total_rows", "total_records", "total", "limit"] {
+fn import_known_total(job: &ImportJob) -> Option<i64> {
+    for key in ["total_rows", "total_records", "total"] {
         if let Some(n) = job.source.get(key).and_then(Value::as_i64) {
             if n > 0 {
                 return Some(n);
             }
         }
     }
-    hint.and_then(ImportHint::known_total).filter(|&n| n > 0)
+    None
 }
 
 fn import_progress_label(job: &ImportJob, hint: Option<&ImportHint>, paint: Paint) -> String {
     if job.imported_count > 0 {
         let imported = job.imported_count;
-        if let Some(total) = import_known_total(job, hint).filter(|&t| t >= imported) {
+        if let Some(total) = import_known_total(job).filter(|&t| t >= imported) {
             return format!(
                 "Importing records   {}  {}",
                 progress_bar(imported, total, 24, paint),
@@ -951,7 +943,7 @@ fn import_progress_label(job: &ImportJob, hint: Option<&ImportHint>, paint: Pain
                 .get("benchmark")
                 .and_then(Value::as_str)
                 .unwrap_or(&job.dataset);
-            format!("Fetching benchmark {b}")
+            format!("Fetching benchmark {}", sanitize_inline_text(b))
         }
         Some("provider") => {
             let p = job
@@ -959,24 +951,49 @@ fn import_progress_label(job: &ImportJob, hint: Option<&ImportHint>, paint: Pain
                 .get("provider")
                 .and_then(Value::as_str)
                 .unwrap_or("source");
-            format!("Syncing {p} into {}", job.dataset)
+            format!(
+                "Syncing {} into {}",
+                sanitize_inline_text(p),
+                sanitize_inline_text(&job.dataset)
+            )
         }
-        _ => format!("Importing records into {}", job.dataset),
+        _ => format!(
+            "Importing records into {}",
+            sanitize_inline_text(&job.dataset)
+        ),
     }
 }
 
-fn import_poll_interval(attempt: u32) -> Duration {
-    if let Some(ms) = std::env::var("GRAD_IMPORT_POLL_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        return Duration::from_millis(ms);
+const MIN_IMPORT_POLL_MS: u64 = 10;
+
+fn parse_import_poll_override(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.max(MIN_IMPORT_POLL_MS)))
+}
+
+fn unit_random() -> f64 {
+    let mut buf = [0u8; 8];
+    if getrandom::getrandom(&mut buf).is_err() {
+        return 0.5;
     }
-    match attempt {
-        0..=4 => Duration::from_millis(250),
-        5..=12 => Duration::from_millis(500),
-        _ => Duration::from_secs(1),
+    (u64::from_le_bytes(buf) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn next_poll_sleep(
+    delay: &mut Duration,
+    max_interval: Duration,
+    remaining: Duration,
+    fixed: Option<Duration>,
+    jitter_unit: f64,
+) -> Duration {
+    if let Some(d) = fixed {
+        return d.min(remaining);
     }
+    let base = (*delay).min(remaining);
+    let jitter = 0.9 + jitter_unit.clamp(0.0, 1.0) * 0.2;
+    let sleep = base.mul_f64(jitter).min(remaining);
+    *delay = (*delay * 2).min(max_interval);
+    sleep
 }
 
 async fn wait_import_animated(
@@ -992,7 +1009,7 @@ async fn wait_import_animated(
     let paint = Paint::for_stderr(out, ctx.global.plain);
     let initial_label = initial
         .map(|job| import_progress_label(job, hint, paint))
-        .unwrap_or_else(|| format!("Waiting for import {id}"));
+        .unwrap_or_else(|| format!("Waiting for import {}", sanitize_inline_text(id)));
     let spinner = match existing_spinner {
         Some(s) => {
             s.set_message(initial_label);
@@ -1001,9 +1018,10 @@ async fn wait_import_animated(
         None => Spinner::start(out, ctx.global.plain, initial_label),
     };
     let wait_opts = WaitOptions::default().timeout(timeout);
+    let fixed_poll =
+        parse_import_poll_override(std::env::var("GRAD_IMPORT_POLL_MS").ok().as_deref());
     let started = Instant::now();
-    let deadline = started + timeout;
-    let mut attempt = 0u32;
+    let mut delay = wait_opts.interval;
     let mut transient_errors = 0u32;
     let mut last_status = initial
         .map(|job| job.status.as_str().to_string())
@@ -1016,26 +1034,15 @@ async fn wait_import_animated(
                 match job.status {
                     ImportStatus::Completed => {
                         if let Some(version) = job.dataset_version {
-                            let msg = if let Some(total) =
-                                import_known_total(&job, hint).filter(|&t| t >= job.imported_count)
-                            {
-                                format!(
-                                    "Importing records   {}  {}",
-                                    progress_bar(job.imported_count, total, 24, paint),
-                                    progress_fraction(job.imported_count, total, paint)
-                                )
-                            } else {
-                                format!(
-                                    "Finalizing {} {}",
-                                    job.dataset,
-                                    paint.dim(format!("(v{version})"))
-                                )
-                            };
-                            spinner.set_message(msg);
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            let opts = WaitOptions::default().timeout(remaining);
+                            spinner.set_message(format!(
+                                "Finalizing {} {}",
+                                sanitize_inline_text(&job.dataset),
+                                paint.dim(format!("(v{version})"))
+                            ));
+                            // Match SDK `Imports::wait`: the dataset fold phase gets the full
+                            // `--timeout` budget, independent of terminal mode.
                             c.datasets()
-                                .wait_ready(&job.dataset, version, &opts)
+                                .wait_ready(&job.dataset, version, &wait_opts)
                                 .await?;
                         }
                         spinner.finish();
@@ -1058,7 +1065,8 @@ async fn wait_import_animated(
                 return Err(e.into());
             }
         }
-        if Instant::now() >= deadline {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             spinner.finish();
             return Err(grad_sdk::Error::WaitTimeout {
                 what: "import".into(),
@@ -1068,8 +1076,14 @@ async fn wait_import_animated(
             }
             .into());
         }
-        tokio::time::sleep(import_poll_interval(attempt)).await;
-        attempt = attempt.saturating_add(1);
+        let sleep = next_poll_sleep(
+            &mut delay,
+            wait_opts.max_interval,
+            remaining,
+            fixed_poll,
+            unit_random(),
+        );
+        tokio::time::sleep(sleep).await;
     }
 }
 
@@ -1484,5 +1498,70 @@ mod tests {
         assert!(line.starts_with("Importing records   "), "{line}");
         assert!(line.contains('━'), "{line}");
         assert!(line.ends_with("  80/720"), "{line}");
+
+        let mut limit_only = BTreeMap::new();
+        limit_only.insert("kind".into(), json!("hf"));
+        limit_only.insert("repo".into(), json!("org/small"));
+        limit_only.insert("limit".into(), json!(1000));
+        let capped = ImportJob {
+            dataset: "small".into(),
+            status: ImportStatus::Running,
+            source: limit_only,
+            imported_count: 300,
+            ..Default::default()
+        };
+        assert_eq!(import_known_total(&capped), None);
+        assert_eq!(
+            import_progress_label(&capped, None, Paint::plain()),
+            "Importing records   300 imported"
+        );
+    }
+
+    #[test]
+    fn import_poll_backoff_matches_sdk_and_clamps_override_and_remaining() {
+        assert_eq!(
+            parse_import_poll_override(Some("0")),
+            Some(Duration::from_millis(MIN_IMPORT_POLL_MS))
+        );
+        assert_eq!(
+            parse_import_poll_override(Some("25")),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(parse_import_poll_override(None), None);
+
+        let opts = WaitOptions::default();
+        let mut delay = opts.interval;
+        let rem = Duration::from_secs(60);
+        // jitter_unit = 0.5 -> multiplier = 1.0
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(5)
+        );
+        // Never sleeps past remaining time, even with max positive jitter.
+        let short_rem = Duration::from_millis(120);
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, short_rem, None, 1.0),
+            short_rem
+        );
     }
 }

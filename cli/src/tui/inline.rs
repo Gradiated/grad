@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crossterm::terminal;
 use tokio::sync::watch;
+use unicode_width::UnicodeWidthChar;
 
 use crate::output::{thousands, Out};
 
@@ -34,8 +35,27 @@ fn term_supports_ansi() -> bool {
 }
 
 /// Whether transient single-line spinner / progress animations should render on stderr.
+///
+/// Requires both stdout and stderr to be interactive terminals so piped invocations
+/// (`grad ... | cat`) fall back to plain line-oriented output as documented.
 pub fn spinner_enabled(out: &Out, plain: bool) -> bool {
-    !out.json && !plain && std::io::stderr().is_terminal() && term_supports_ansi()
+    spinner_enabled_for(
+        out.json,
+        plain,
+        out.tty,
+        std::io::stderr().is_terminal(),
+        term_supports_ansi(),
+    )
+}
+
+fn spinner_enabled_for(
+    json: bool,
+    plain: bool,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    ansi_term: bool,
+) -> bool {
+    !json && !plain && stdout_tty && stderr_tty && ansi_term
 }
 
 /// Native-ANSI text styler. When `color` is false every method returns plain text.
@@ -189,8 +209,75 @@ pub fn highlight_curl(curl: &str, model: &str, paint: Paint) -> String {
         .join("\n")
 }
 
-/// Collapse line breaks / control chars to single spaces and truncate to `max_cols` visible
-/// columns while preserving complete ANSI SGR sequences (resetting if truncated mid-style).
+/// Consume an escape sequence after `\x1b` has been read.
+/// Returns `Some(sgr_seq)` if `preserve_sgr` is true and the sequence is a complete SGR
+/// (`ESC [ <0-9;>* m`); otherwise drops the sequence and returns `None`.
+fn consume_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    preserve_sgr: bool,
+) -> Option<String> {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            let mut seq = String::from("\x1b[");
+            let mut sgr_params = true;
+            let mut completed_sgr = false;
+            for sc in chars.by_ref() {
+                seq.push(sc);
+                if ('@'..='~').contains(&sc) {
+                    completed_sgr = sc == 'm' && sgr_params;
+                    break;
+                }
+                if !(sc.is_ascii_digit() || sc == ';') {
+                    sgr_params = false;
+                }
+            }
+            if preserve_sgr && completed_sgr {
+                Some(seq)
+            } else {
+                None
+            }
+        }
+        Some(']') => {
+            chars.next();
+            while let Some(sc) = chars.next() {
+                if sc == '\x07' {
+                    break;
+                }
+                if sc == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+            None
+        }
+        Some(_) => {
+            chars.next();
+            None
+        }
+        None => None,
+    }
+}
+
+/// Strip ANSI/terminal escape sequences and collapse control characters from untrusted user or
+/// server text before embedding it inside a styled single-line spinner label.
+pub(crate) fn sanitize_inline_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            let _ = consume_escape(&mut chars, false);
+        } else if matches!(c, '\r' | '\n' | '\t') {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Collapse line breaks / non-SGR terminal controls and truncate to `max_cols` terminal display
+/// columns while preserving complete ANSI SGR styling (resetting if truncated mid-style).
 pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
@@ -198,14 +285,9 @@ pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
     let mut sanitized = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            sanitized.push(c);
-            sanitized.push(chars.next().unwrap());
-            for sc in chars.by_ref() {
-                sanitized.push(sc);
-                if ('@'..='~').contains(&sc) {
-                    break;
-                }
+        if c == '\x1b' {
+            if let Some(sgr) = consume_escape(&mut chars, true) {
+                sanitized.push_str(&sgr);
             }
         } else if matches!(c, '\r' | '\n' | '\t') {
             sanitized.push(' ');
@@ -214,7 +296,7 @@ pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
         }
     }
 
-    let visible = count_visible(&sanitized);
+    let visible = visible_width(&sanitized);
     if visible <= max_cols {
         return sanitized;
     }
@@ -225,21 +307,19 @@ pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
     let mut has_ansi = false;
     let mut chars = sanitized.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            has_ansi = true;
-            out.push(c);
-            out.push(chars.next().unwrap());
-            for sc in chars.by_ref() {
-                out.push(sc);
-                if ('@'..='~').contains(&sc) {
-                    break;
-                }
+        if c == '\x1b' {
+            if let Some(sgr) = consume_escape(&mut chars, true) {
+                has_ansi = true;
+                out.push_str(&sgr);
             }
-        } else if seen < limit {
-            out.push(c);
-            seen += 1;
         } else {
-            break;
+            let w = c.width().unwrap_or(0);
+            if seen + w <= limit {
+                out.push(c);
+                seen += w;
+            } else {
+                break;
+            }
         }
     }
     if has_ansi {
@@ -249,22 +329,17 @@ pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
     out
 }
 
-fn count_visible(text: &str) -> usize {
-    let mut count = 0usize;
+fn visible_width(text: &str) -> usize {
+    let mut width = 0usize;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for sc in chars.by_ref() {
-                if ('@'..='~').contains(&sc) {
-                    break;
-                }
-            }
+        if c == '\x1b' {
+            let _ = consume_escape(&mut chars, false);
         } else {
-            count += 1;
+            width += c.width().unwrap_or(0);
         }
     }
-    count
+    width
 }
 
 fn spinner_max_msg_cols() -> usize {
@@ -484,7 +559,49 @@ mod tests {
         assert_eq!(fit_single_line("abcdefghij", 6), "abcde…");
         let styled = format!("Fetching {}", Paint::colored().dim("very-long-repo-name"));
         let fitted = fit_single_line(&styled, 16);
-        assert_eq!(count_visible(&fitted), 16);
+        assert_eq!(visible_width(&fitted), 16);
         assert!(fitted.ends_with("\x1b[0m…"), "{fitted:?}");
+    }
+
+    #[test]
+    fn fit_single_line_strips_non_sgr_controls_and_preserves_sgr() {
+        let evil = format!(
+            "Uploading \x1b[2J\x1b[1A\x1b]0;title\x07file.jsonl {}",
+            Paint::colored().dim("(1 KB)")
+        );
+        let fitted = fit_single_line(&evil, 60);
+        assert!(!fitted.contains("\x1b[2J"), "{fitted:?}");
+        assert!(!fitted.contains("\x1b[1A"), "{fitted:?}");
+        assert!(!fitted.contains("\x1b]0;"), "{fitted:?}");
+        assert!(fitted.contains("Uploading file.jsonl "), "{fitted:?}");
+        assert!(fitted.contains("\x1b[2m(1 KB)\x1b[0m"), "{fitted:?}");
+
+        assert_eq!(
+            sanitize_inline_text("split\x1b[31mred\x1b[2J\x1b]0;x\x07\nline"),
+            "splitred line"
+        );
+    }
+
+    #[test]
+    fn fit_single_line_truncates_double_width_cjk_by_display_columns() {
+        let label = "Uploading データセット_トレーニング_サンプル.jsonl";
+        assert!(visible_width(label) > 40);
+        let fitted = fit_single_line(label, 25);
+        assert!(
+            visible_width(&fitted) <= 25,
+            "width {} exceeded 25: {fitted:?}",
+            visible_width(&fitted)
+        );
+        assert!(fitted.ends_with('…'), "{fitted:?}");
+    }
+
+    #[test]
+    fn spinner_disabled_when_stdout_is_piped_even_if_stderr_is_tty() {
+        assert!(spinner_enabled_for(false, false, true, true, true));
+        assert!(!spinner_enabled_for(false, false, false, true, true));
+        assert!(!spinner_enabled_for(false, false, true, false, true));
+        assert!(!spinner_enabled_for(true, false, true, true, true));
+        assert!(!spinner_enabled_for(false, true, true, true, true));
+        assert!(!spinner_enabled_for(false, false, true, true, false));
     }
 }

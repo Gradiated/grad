@@ -25,7 +25,7 @@ use crate::output::{
 };
 use crate::trainfile::{self, RunFile};
 use crate::tui;
-use crate::tui::inline::{kv_lines, Paint, Spinner};
+use crate::tui::inline::{kv_lines, sanitize_inline_text, Paint, Spinner};
 
 /// Merge `-f FILE` with flags (flags win) into a typed request.
 pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
@@ -422,7 +422,11 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let req = build_request(&spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
-    let spinner = Spinner::start(out, ctx.global.plain, format!("Planning {}", req.name));
+    let spinner = Spinner::start(
+        out,
+        ctx.global.plain,
+        format!("Planning {}", sanitize_inline_text(&req.name)),
+    );
     let plan = c.runs().plan(&req).await?;
     spinner.finish();
     print_plan(out, ctx.global.plain, &req, &plan, from_flag);
@@ -453,7 +457,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         Some(Spinner::start(
             out,
             ctx.global.plain,
-            format!("Starting {}", req.name),
+            format!("Starting {}", sanitize_inline_text(&req.name)),
         ))
     } else {
         None
@@ -505,8 +509,8 @@ struct Live {
     waiting: Option<(PhaseEvent, Option<i64>)>,
     /// The last phase line printed, so repeats stay quiet.
     last_phase: Option<(i64, RunPhase)>,
-    /// Earliest finite held-out eval loss observed during the stream (step, eval_loss).
-    initial_eval_loss: Option<(i64, f64)>,
+    /// Held-out eval losses observed on the active attempt (step, eval_loss), truncated on replay.
+    eval_losses: Vec<(i64, f64)>,
 }
 
 /// Epoch seconds now (for "waiting since" readouts).
@@ -648,20 +652,29 @@ impl Live {
         }
     }
 
-    fn metric(&mut self, m: &MetricPoint) {
-        if self.initial_eval_loss.is_none() {
-            let eval_loss = m
-                .eval_loss
-                .or_else(|| {
-                    m.eval_metrics
-                        .as_ref()
-                        .and_then(|e| e.get("eval_loss").copied().flatten())
-                })
-                .filter(|v| v.is_finite() && *v > 0.0);
-            if let Some(v) = eval_loss {
-                self.initial_eval_loss = Some((m.step, v));
-            }
+    fn record_eval_loss(&mut self, m: &MetricPoint) {
+        // Mirror `tui::Model::push_metric`: a worker restart from an earlier checkpoint
+        // replays steps >= m.step, so discard overlapping samples from the old attempt.
+        self.eval_losses.retain(|&(s, _)| s < m.step);
+        let eval_loss = m
+            .eval_loss
+            .or_else(|| {
+                m.eval_metrics
+                    .as_ref()
+                    .and_then(|e| e.get("eval_loss").copied().flatten())
+            })
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(v) = eval_loss {
+            self.eval_losses.push((m.step, v));
         }
+    }
+
+    fn initial_eval_loss(&self) -> Option<(i64, f64)> {
+        self.eval_losses.first().copied()
+    }
+
+    fn metric(&mut self, m: &MetricPoint) {
+        self.record_eval_loss(m);
         if self.json {
             return;
         }
@@ -807,11 +820,11 @@ async fn follow_lines(
         open_line: false,
         waiting: None,
         last_phase: None,
-        initial_eval_loss: None,
+        eval_losses: Vec::new(),
     };
     let res = follow_events(c, &run.id, timeout, &mut live).await;
     live.end();
-    res.map(|finished| (finished, live.initial_eval_loss))
+    res.map(|finished| (finished, live.initial_eval_loss()))
 }
 
 /// Follow the run's event stream into `live` until `completed` (ticking the
@@ -2286,7 +2299,7 @@ mod tests {
             open_line: false,
             waiting: None,
             last_phase: None,
-            initial_eval_loss: None,
+            eval_losses: Vec::new(),
         };
         live.event(&RunEvent::Phase(p.clone()));
         assert!(live.waiting.is_some() && live.open_line);
@@ -2818,5 +2831,35 @@ mod tests {
         .join("\n");
         assert!(ref_text.contains("cannot be deployed"), "{ref_text}");
         assert!(!ref_text.contains("grad deploy"), "{ref_text}");
+    }
+
+    #[test]
+    fn line_follow_discards_replayed_eval_loss_baselines() {
+        let mut live = Live {
+            tty: false,
+            json: true,
+            progress_jsonl: false,
+            last_print: None,
+            total: 100,
+            open_line: false,
+            waiting: None,
+            last_phase: None,
+            eval_losses: Vec::new(),
+        };
+        let point = |step: i64, eval_loss: Option<f64>| MetricPoint {
+            step,
+            loss: 1.0,
+            eval_loss,
+            ..Default::default()
+        };
+        live.metric(&point(10, Some(2.9)));
+        assert_eq!(live.initial_eval_loss(), Some((10, 2.9)));
+        // Worker restarts from checkpoint before step 10 and replays step 5 without eval_loss.
+        live.metric(&point(5, None));
+        assert_eq!(live.initial_eval_loss(), None);
+        // New attempt records its first held-out eval at step 10.
+        live.metric(&point(10, Some(1.4)));
+        live.metric(&point(20, Some(0.9)));
+        assert_eq!(live.initial_eval_loss(), Some((10, 1.4)));
     }
 }
