@@ -382,7 +382,7 @@ class MergeSync:
                         continue
                     ident = self.provider.record_id(item.trace_id, project=item.project)
                     size += spool.add(ident, item)
-                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
                     self.result.error(f"{self.provider.name} {stream}: {type(error).__name__}")
             resume = page.resume or resume
             if not page.cursor:
@@ -557,7 +557,7 @@ class MergeSync:
         """``_candidate``, skipping a record whose provider data the mapper can't read."""
         try:
             return self._candidate(rid, objects, old, excluded)
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             self.result.error(f"{self.provider.name} record could not be mapped: {type(error).__name__}")
             return None
 

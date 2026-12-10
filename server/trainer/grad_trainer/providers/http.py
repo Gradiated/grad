@@ -234,6 +234,8 @@ class HttpClient:
             rot = shift % len(interleaved)
             interleaved = interleaved[rot:] + interleaved[:rot]
         ordered = interleaved[:4]
+        if v4 and not any(ip in v4 for ip in ordered):
+            ordered[-1] = v4[0]
         if preferred and preferred in interleaved:
             if preferred in ordered:
                 ordered.remove(preferred)

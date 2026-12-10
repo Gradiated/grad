@@ -95,10 +95,11 @@ def parse_time(value: Any) -> datetime | None:
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if not math.isfinite(value):
-            return None
         try:
-            return datetime.fromtimestamp(value / 1000 if value > 1e11 else value, timezone.utc)
+            f = float(value)
+            if not math.isfinite(f):
+                return None
+            return datetime.fromtimestamp(f / 1000 if f > 1e11 else f, timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
     try:

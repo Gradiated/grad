@@ -307,6 +307,14 @@ class ClientTests(unittest.TestCase):
         dual_503._attempt_offset[("api.braintrust.dev", None)] = 1
         self.assertEqual(dual_503._vetted_ips(dual_503.base), ["2600::1", "1.1.1.1"])
 
+        # Rotation with 1 IPv4 + 4 IPv6 still keeps an IPv4 address in the 4-entry window.
+        one_v4_four_v6 = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2600::1", "2600::2", "2600::3", "2600::4"),
+        )
+        one_v4_four_v6._attempt_offset[("api.braintrust.dev", None)] = 1
+        self.assertIn("1.1.1.1", one_v4_four_v6._vetted_ips(one_v4_four_v6.base))
+
 
 if __name__ == "__main__":
     unittest.main()

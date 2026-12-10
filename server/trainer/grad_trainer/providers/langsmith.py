@@ -217,11 +217,15 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return value if math.isfinite(value) else None
+        try:
+            f = float(value)
+        except OverflowError:
+            return None
+        return value if math.isfinite(f) else None
     if isinstance(value, str):
         try:
             parsed = float(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
         return parsed if math.isfinite(parsed) else None
     return None

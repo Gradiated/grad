@@ -536,10 +536,14 @@ class PostHogQuirks(Served):
         self.assertIsNone(score_value(float("nan")))
         self.assertIsNone(score_value(float("inf")))
         self.assertIsNone(score_value(float("-inf")))
+        self.assertIsNone(score_value(10**400))
         self.assertEqual(
-            coerce_scores({"nan": float("nan"), "inf": float("inf"), "avg_nan": {"avg": float("nan")}, "ok": 0.5}),
+            coerce_scores({"nan": float("nan"), "inf": float("inf"), "huge": 10**400, "avg_nan": {"avg": float("nan")}, "ok": 0.5}),
             {"ok": 0.5},
         )
+        huge_ls = LangSmithProvider().to_record({"id": "r-huge", "inputs": "q", "outputs": "a", "total_tokens": 10**400})
+        assert huge_ls is not None
+        self.assertNotIn("metrics", huge_ls)
 
         # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
         fx, server = self.serve(PostHogFixture(), traces=1)
