@@ -155,6 +155,99 @@ class LangSmithQuirks(Served):
         body = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
         self.assertEqual(body["filter"], 'and(in(name, ["answer"]), has(tags, "beta"))')
 
+    def test_metrics_and_provider_mapping(self) -> None:
+        llm_run = {
+            "id": "r-llm",
+            "run_type": "llm",
+            "inputs": {"messages": [{"role": "user", "content": "hi"}]},
+            "outputs": {"answer": "hello"},
+            "metadata": {"ls_model_name": "gpt-4o-mini", "ls_provider": "openai"},
+            "prompt_tokens": 20,
+            "completion_tokens": 5,
+            "total_tokens": 25,
+            "total_cost": 0.0005,
+        }
+        rec = LangSmithProvider().to_record(llm_run)
+        self.assertEqual(rec["metadata"]["provider"], "openai")
+        self.assertEqual(
+            rec["metrics"],
+            {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25, "cost_usd": 0.0005},
+        )
+        chain_rec = LangSmithProvider().to_record(
+            {**llm_run, "id": "r-chain", "run_type": "chain", "total_cost": "0.000135"}
+        )
+        self.assertEqual(
+            chain_rec["metrics"],
+            {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.000135},
+        )
+        # Missing run_type (e.g. JSONL file export) uses trace_* prefix matching Braintrust.
+        no_type_run = {k: v for k, v in llm_run.items() if k != "run_type"}
+        no_type_rec = LangSmithProvider().to_record(no_type_run)
+        self.assertEqual(no_type_rec["metrics"]["trace_input_tokens"], 20)
+
+    def test_min_start_time_respects_langsmith_401_day_limit(self) -> None:
+        from grad_trainer.providers.base import parse_time
+
+        fx, server = self.serve(LangSmithFixture(), traces=1)
+        self.sync(self.provider(fx, server))
+        body = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        start = parse_time(body["min_start_time"])
+        assert start is not None
+        self.assertLessEqual(NOW - start, timedelta(days=400))
+
+        server.requests.clear()
+        p_clipped = self.provider(fx, server, filters={"from": "2020-01-01T00:00:00Z"})
+        self.sync(p_clipped)
+        body2 = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        start2 = parse_time(body2["min_start_time"])
+        assert start2 is not None
+        self.assertLessEqual(NOW - start2, timedelta(days=400))
+        self.assertTrue(any("400 days" in n for n in p_clipped.notes))
+
+        # Future `to` filter does not push min_start_time floor into the future.
+        p_future = self.provider(fx, server, filters={"to": "2099-01-01T00:00:00Z"})
+        p_future.set_sync_window(NOW)
+        future_min = parse_time(p_future._min_start_time(None))
+        assert future_min is not None
+        self.assertLessEqual(future_min, NOW)
+
+        # Unwrapped pre-upgrade cursor restarts cleanly instead of sending a mismatched cursor.
+        server.requests.clear()
+        p_old_cur = self.provider(fx, server)
+        p_old_cur.set_sync_window(NOW)
+        p_old_cur.fetch_traces(None, "legacy-raw-cursor")
+        q_old = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        self.assertNotIn("cursor", q_old)
+
+        # When min_start_time >= max_start_time (e.g. a bounded window already synced), return empty
+        # instead of sending an invalid range that LangSmith rejects with HTTP 400.
+        server.requests.clear()
+        p = self.provider(fx, server, filters={"to": "2026-11-27T11:30:00Z"})
+        p.set_sync_window(NOW)
+        page = p.fetch_traces("2026-11-27T11:30:00Z", None)
+        self.assertEqual(page.items, [])
+        self.assertNotIn("/api/v2/runs/query", server.paths())
+
+        # Continuation cursor preserves pinned min_start_time across fresh provider instances,
+        # and selects include EXTRA/STATUS/ERROR/END_TIME for raw fidelity.
+        fx2, server2 = self.serve(LangSmithFixture(), traces=3)
+        ls_a = self.provider(fx2, server2)
+        ls_a.page_size = 2
+        ls_a.set_sync_window(NOW)
+        pg1 = ls_a.fetch_traces(None, None)
+        self.assertIsNotNone(pg1.cursor)
+        q1 = next(r.body for r in server2.requests if r.path == "/api/v2/runs/query")
+        for col in ("STATUS", "ERROR", "END_TIME", "EXTRA"):
+            self.assertIn(col, q1["selects"])
+        server2.requests.clear()
+        ls_b = self.provider(fx2, server2)
+        ls_b.page_size = 2
+        ls_b.set_sync_window(NOW + timedelta(days=5))
+        pg2 = ls_b.fetch_traces(None, pg1.cursor)
+        q2 = next(r.body for r in server2.requests if r.path == "/api/v2/runs/query")
+        self.assertEqual(q2["min_start_time"], q1["min_start_time"])
+        self.assertEqual(len(pg1.items) + len(pg2.items), 3)
+
 
 class BraintrustQuirks(Served):
     def test_filters_are_quoted_sql(self) -> None:
@@ -225,7 +318,7 @@ class PostHogQuirks(Served):
         fx, server = self.serve(PostHogFixture())
         self.sync(self.provider(fx, server, filters={"model": ["m-'1"], "to": "2026-11-27T11:30:00Z"}))
         sql = next(r.body["query"]["query"] for r in server.requests if "$ai_generation" in r.body["query"]["query"])
-        self.assertIn("properties.$ai_model IN ('m-\\'1')", sql)
+        self.assertIn("coalesce(nullIf(model, ''), properties.$ai_model) IN ('m-\\'1')", sql)
         self.assertIn("timestamp < '2026-11-27 11:30:00.000000'", sql)
 
     def test_unexpected_response_shape_is_typed(self) -> None:
@@ -233,6 +326,298 @@ class PostHogQuirks(Served):
         fx.respond = lambda req: (200, {"error": "nope"}, {})
         with self.assertRaisesRegex(SourceAPIChangedError, "results"):
             self.sync(self.provider(fx, server))
+
+    def test_ai_events_columns_force_blocking_and_events_fallback(self) -> None:
+        from grad_trainer.providers.raw import merge_objects
+
+        # 1. PostHog Cloud moves $ai_input/$ai_output_choices out of events.properties into posthog.ai_events columns.
+        ai_row = {
+            "uuid": "evt-ai-1",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "distinct_id": "user-1",
+            "trace_id": "tr-ai-1",
+            "session_id": "sess-1",
+            "span_name": "answer",
+            "model": "gpt-4o-mini",
+            "provider": "openai",
+            "input_tokens": 35,
+            "output_tokens": 12,
+            "total_tokens": 0,  # ClickHouse default 0 should derive 35 + 12 = 47
+            "total_cost_usd": 0.00071,
+            "latency": 0.42,
+            "input": json.dumps([{"role": "user", "content": "Capital of France?"}]),
+            "output_choices": "[]",  # empty choices should fall back to output
+            "output": json.dumps([{"role": "assistant", "content": "Paris."}]),
+            "properties": "",  # empty properties must not leak raw columns into metadata
+        }
+        self.assertEqual(detect_source(ai_row), "posthog")
+        rec = normalize_traces([ai_row])[0]
+        self.assertEqual(rec["id"], "tr-ai-1")
+        self.assertEqual(rec["session_id"], "sess-1")
+        self.assertEqual(rec["messages"], [{"role": "user", "content": "Capital of France?"}, {"role": "assistant", "content": "Paris."}])
+        self.assertEqual(rec["metadata"]["provider"], "openai")
+        self.assertEqual(rec["metadata"]["model"], "gpt-4o-mini")
+        self.assertNotIn("input", rec["metadata"])
+        self.assertNotIn("output", rec["metadata"])
+        self.assertEqual(
+            rec["metrics"],
+            {"input_tokens": 35.0, "output_tokens": 12.0, "total_tokens": 47.0, "cost_usd": 0.00071, "latency_s": 0.42},
+        )
+
+        # 2. An ai_events row with messages supersedes a previously-stored events row even when
+        # created_at > timestamp, while an empty ai_events row does not overwrite stored messages.
+        p = PostHogProvider()
+        old_events_obj = p.trace_object({
+            "uuid": "evt-ai-1",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "created_at": "2026-12-09T17:46:10Z",
+            "distinct_id": "user-1",
+            "properties": json.dumps({"$ai_trace_id": "tr-ai-1"}),
+        })
+        new_ai_obj = p.trace_object(ai_row)
+        assert old_events_obj is not None and new_ai_obj is not None
+        merged_objs = merge_objects([old_events_obj], [new_ai_obj])
+        repaired = p.map_objects(merged_objs)
+        assert repaired is not None
+        self.assertEqual(len(repaired["messages"]), 2)
+
+        old_with_msgs = p.trace_object({
+            "uuid": "evt-ai-2",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "created_at": "2026-12-09T17:46:10Z",
+            "properties": json.dumps({
+                "$ai_trace_id": "tr-ai-2",
+                "$ai_input": [{"role": "user", "content": "hi"}],
+                "$ai_output_choices": [{"role": "assistant", "content": "hello"}],
+            }),
+        })
+        empty_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "input": "", "output": "", "output_choices": ""})
+        assert old_with_msgs is not None and empty_ai_obj is not None
+        preserved = p.map_objects(merge_objects([old_with_msgs], [empty_ai_obj]))
+        assert preserved is not None
+        self.assertEqual(len(preserved["messages"]), 2)
+
+        # Flat JSONL upload with top-level $ai_* fields (even with properties: null or raw input/output
+        # columns) imports cleanly without leaking raw prompts into metadata.
+        flat_row = {
+            "event": "$ai_generation",
+            "properties": None,
+            "$ai_trace_id": "tr-flat-1",
+            "$ai_model": "gpt-4o-mini",
+            "$ai_input": [{"role": "user", "content": "ping"}],
+            "$ai_output_choices": [{"role": "assistant", "content": "pong"}],
+            "$ai_input_tokens": 0,
+            "$ai_output_tokens": 0,
+            "input": "raw-prompt-must-not-leak",
+            "custom_tag": "keep-me",
+        }
+        self.assertEqual(detect_source(flat_row), "posthog")
+        flat_rec = normalize_traces([flat_row])[0]
+        self.assertEqual(flat_rec["id"], "tr-flat-1")
+        self.assertEqual(len(flat_rec["messages"]), 2)
+        self.assertEqual(flat_rec["metadata"].get("custom_tag"), "keep-me")
+        self.assertNotIn("input", flat_rec["metadata"])
+        self.assertEqual(flat_rec["metrics"], {"input_tokens": 0.0, "output_tokens": 0.0, "total_tokens": 0.0})
+
+        # Empty posthog.ai_events table on self-hosted falls back to legacy events with $ai_input.
+        fx3, server3 = self.serve(PostHogFixture(), traces=1)
+        fx3.legacy_traces = list(fx3.traces)
+        orig3 = fx3.respond
+
+        def empty_ai_events(req: Any) -> tuple[int, Any, dict[str, str]]:
+            if "FROM posthog.ai_events" in req.body["query"]["query"]:
+                return 200, {"results": [], "columns": []}, {}
+            return orig3(req)
+
+        fx3.respond = empty_ai_events
+        recs3, _ = self.sync(self.provider(fx3, server3))
+        self.assertEqual(len(recs3), 1)
+
+        # Partial ai_events row (input only) must not overwrite a pre-upgrade complete events row
+        # even when created_at == timestamp, while a complete ai_events row supersedes a complete
+        # legacy events copy (preserving enriched tools/metrics).
+        from dataclasses import replace
+
+        pre_upgrade_complete = replace(old_with_msgs, revision="2026-12-09T17:28:10.000000Z")
+        partial_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "output": "", "output_choices": ""})
+        assert partial_ai_obj is not None
+        preserved_partial = p.map_objects(p.merge_objects([pre_upgrade_complete], [partial_ai_obj]))
+        assert preserved_partial is not None
+        self.assertEqual(len(preserved_partial["messages"]), 2)
+
+        # Conversely, a pre-upgrade stripped row (ISO revision, 0 messages) IS repaired by a partial ai_events row.
+        pre_upgrade_stripped = replace(old_events_obj, id="evt-ai-2", trace_id="tr-ai-2", revision="2026-12-09T17:46:10.000000Z")
+        repaired_partial = p.map_objects(p.merge_objects([pre_upgrade_stripped], [partial_ai_obj]))
+        assert repaired_partial is not None
+        self.assertEqual(len(repaired_partial["messages"]), 1)
+
+        enriched_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2"})
+        assert enriched_ai_obj is not None
+        kept_enriched = p.map_objects(merge_objects([enriched_ai_obj], [old_with_msgs]))
+        assert kept_enriched is not None
+        self.assertEqual(kept_enriched["metadata"].get("provider"), "openai")
+
+        # Across different generations of one trace, newer timestamp wins regardless of revision tier.
+        older_ai_gen1 = p.trace_object({
+            **ai_row,
+            "uuid": "evt-gen-1",
+            "trace_id": "tr-multi-gen",
+            "timestamp": "2026-12-09T17:00:00Z",
+            "output": json.dumps([{"role": "assistant", "content": "turn 1"}]),
+        })
+        newer_legacy_gen2 = p.trace_object({
+            "uuid": "evt-gen-2",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:05:00Z",
+            "created_at": "2026-12-09T17:05:00Z",
+            "properties": json.dumps({
+                "$ai_trace_id": "tr-multi-gen",
+                "$ai_input": [{"role": "user", "content": "q2"}],
+                "$ai_output_choices": [{"role": "assistant", "content": "turn 2"}],
+            }),
+        })
+        assert older_ai_gen1 is not None and newer_legacy_gen2 is not None
+        multi_mapped = p.map_objects(merge_objects([older_ai_gen1], [newer_legacy_gen2]))
+        assert multi_mapped is not None
+        self.assertEqual(multi_mapped["messages"][-1]["content"], "turn 2")
+
+        # Flat PostHog JSONL row without $ai_* keys still preserves custom fields (environment/release).
+        flat_no_ai_keys = normalize_traces([{"event": "$ai_generation", "input": "hi", "output": "ok", "environment": "prod", "release": "v2"}])[0]
+        self.assertEqual(flat_no_ai_keys["metadata"].get("environment"), "prod")
+        self.assertEqual(flat_no_ai_keys["metadata"].get("release"), "v2")
+
+        # ClickHouse non-nullable 0 defaults on posthog.ai_events must not invent zero metrics
+        # when properties carry no matching $ai_* value.
+        zero_defaults_rec = p.to_record({
+            **ai_row,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "total_cost_usd": 0,
+            "latency": 0,
+            "properties": "",
+        })
+        assert zero_defaults_rec is not None
+        self.assertNotIn("metrics", zero_defaults_rec)
+
+        # Non-dict items in $ai_tools are ignored so invalid tool lists don't drop the trace,
+        # while valid object tool schemas map into record["tools"].
+        bad_tools_rec = p.to_record({**ai_row, "tools": json.dumps(["lookup"])})
+        assert bad_tools_rec is not None
+        self.assertNotIn("tools", bad_tools_rec)
+        good_tools_rec = p.to_record({**ai_row, "tools": json.dumps([{"type": "function", "function": {"name": "lookup"}}])})
+        assert good_tools_rec is not None
+        self.assertEqual(good_tools_rec["tools"], [{"type": "function", "function": {"name": "lookup"}}])
+
+        # Fresh PostHogProvider instance can resume a saved cursor without AttributeError,
+        # and bare pre-upgrade 2-element cursors resume on posthog.ai_events.
+        fx4, server4 = self.serve(PostHogFixture(), traces=3)
+        p4_a = self.provider(fx4, server4)
+        p4_a.page_size = 2
+        page1 = p4_a.fetch_traces(None, None)
+        self.assertIsNotNone(page1.cursor)
+        p4_b = self.provider(fx4, server4)
+        p4_b.page_size = 2
+        page2 = p4_b.fetch_traces(None, page1.cursor)
+        self.assertEqual(len(page1.items) + len(page2.items), 3)
+        self.assertIsNone(page2.cursor)
+
+        server4.requests.clear()
+        p4_legacy = self.provider(fx4, server4)
+        p4_legacy.fetch_traces(None, json.dumps(["2026-11-27T10:00:00.000000Z", "evt-0"]))
+        legacy_sql = server4.requests[0].body["query"]["query"]
+        self.assertIn("FROM posthog.ai_events ", legacy_sql)
+        self.assertNotIn("evt-0", legacy_sql)
+
+        # Non-finite score values (NaN / Inf) are rejected across all providers and file imports.
+        from grad_trainer.records import coerce_scores, score_value
+
+        self.assertIsNone(score_value(float("nan")))
+        self.assertIsNone(score_value(float("inf")))
+        self.assertIsNone(score_value(float("-inf")))
+        self.assertIsNone(score_value(10**400))
+        self.assertEqual(
+            coerce_scores({"nan": float("nan"), "inf": float("inf"), "huge": 10**400, "avg_nan": {"avg": float("nan")}, "ok": 0.5}),
+            {"ok": 0.5},
+        )
+        huge_ls = LangSmithProvider().to_record({"id": "r-huge", "inputs": "q", "outputs": "a", "total_tokens": 10**400})
+        assert huge_ls is not None
+        self.assertNotIn("metrics", huge_ls)
+
+        # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
+        fx, server = self.serve(PostHogFixture(), traces=1)
+        seen_bodies: list[dict[str, Any]] = []
+        orig_respond = fx.respond
+
+        def reject_ai_events_and_refresh(req: Any) -> tuple[int, Any, dict[str, str]]:
+            seen_bodies.append(req.body)
+            sql = req.body["query"]["query"]
+            if req.body.get("refresh") == "force_blocking":
+                return 400, {"detail": "Invalid refresh value"}, {}
+            if "FROM posthog.ai_events" in sql:
+                return 400, {"detail": "Unknown table posthog.ai_events"}, {}
+            if "LIMIT 0" in sql:
+                return 200, {"results": [], "columns": ["1"]}, {}
+            return orig_respond(req)
+
+        fx.respond = reject_ai_events_and_refresh
+        provider = self.provider(fx, server)
+        records, _ = self.sync(provider)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(getattr(provider, "_no_force_refresh", False))
+        self.assertTrue(getattr(provider, "_use_events_fallback", False))
+
+        # Subsequent calls reuse the cached fallbacks cleanly.
+        seen_bodies.clear()
+        provider.fetch_traces(None, None)
+        self.assertEqual(len(seen_bodies), 1)
+        self.assertNotIn("refresh", seen_bodies[0])
+        self.assertIn("FROM events", seen_bodies[0]["query"]["query"])
+
+        # 4. When posthog.ai_events IS supported, a query 400 (e.g. bad filter) raises instead of silently falling back.
+        fx2, server2 = self.serve(PostHogFixture(), traces=1)
+
+        def reject_query_only(req: Any) -> tuple[int, Any, dict[str, str]]:
+            sql = req.body["query"]["query"]
+            if "LIMIT 0" in sql:
+                return 200, {"results": [], "columns": ["1"]}, {}
+            return 400, {"detail": "Bad filter"}, {}
+
+        fx2.respond = reject_query_only
+        with self.assertRaises(SourceAPIChangedError):
+            self.sync(self.provider(fx2, server2))
+
+        # 5. When posthog.ai_events exists with core message columns but lacks optional columns
+        # (e.g. input_state/output_state), retry against posthog.ai_events with the available subset.
+        fx3, server3 = self.serve(PostHogFixture(), traces=1)
+        reduced_cols = ["uuid", "event", "timestamp", "distinct_id", "properties", "trace_id", "model", "input", "output_choices"]
+        orig_respond3 = fx3.respond
+
+        def reject_optional_cols(req: Any) -> tuple[int, Any, dict[str, str]]:
+            sql = req.body["query"]["query"]
+            if "SELECT * FROM posthog.ai_events LIMIT 0" in sql:
+                return 200, {"results": [], "columns": reduced_cols}, {}
+            if "input_state" in sql:
+                return 400, {"detail": "Unknown column input_state"}, {}
+            return orig_respond3(req)
+
+        fx3.respond = reject_optional_cols
+        p3 = self.provider(fx3, server3)
+        recs3, _ = self.sync(p3)
+        self.assertEqual(len(recs3), 1)
+        self.assertFalse(p3._use_events_fallback)
+        self.assertEqual(getattr(p3, "_ai_events_columns", ()), tuple(reduced_cols))
+
+    def test_sync_engine_skips_empty_messages(self) -> None:
+        fx, server = self.serve(PostHogFixture(), traces=1)
+        fx.traces[0]["properties"].pop("$ai_input", None)
+        fx.traces[0]["properties"].pop("$ai_output_choices", None)
+        records, result = self.sync(self.provider(fx, server))
+        self.assertEqual(records, [])
+        self.assertEqual(result.skipped, 1)
 
 
 class GradiatedQuirks(unittest.TestCase):

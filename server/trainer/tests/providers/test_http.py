@@ -224,6 +224,102 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(client.redact("abcd1234 pk:sk-long sk-long pk"), "*** *** *** pk")
         self.assertNotIn("abcd1234", repr(client))
 
+    def test_prefers_ipv4_and_falls_back_across_vetted_ips(self) -> None:
+        # Dual-stack public host where IPv6 sorts ahead of IPv4 (2600:... < 52....):
+        # IPv4 is ordered first so IPv4-only clusters connect immediately without ENETUNREACH.
+        public_dual = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("2600:9000:2204:200:e:a922:ae40:93a1", "52.222.136.7"),
+        )
+        self.assertEqual(
+            public_dual._vetted_ips(public_dual.base),
+            ["52.222.136.7", "2600:9000:2204:200:e:a922:ae40:93a1"],
+        )
+
+        # Dual-stack allowlisted host: IPv4 127.0.0.1 is tried before IPv6 and connects cleanly.
+        policy = EgressPolicy(allow=(ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("fd00::/8")))
+        dual = HttpClient(
+            self.server.url + "/base",
+            policy=policy,
+            resolve=resolver("fd00::1", "127.0.0.1"),
+            sleep=self.sleeps.append,
+        )
+        self.assertEqual(dual._vetted_ips(dual.base), ["127.0.0.1", "fd00::1"])
+        self.assertEqual(dual.get("/dual")["path"], "/base/dual")
+
+        # If the first vetted IP raises OSError during connect(), _send tries the next vetted IP.
+        attempts: list[str] = []
+        orig_connect = socket.create_connection
+
+        def flaky_connect(address: tuple[str, int], timeout: float | None = None) -> socket.socket:
+            attempts.append(address[0])
+            if address[0] == "127.0.0.2":
+                raise OSError(101, "Network is unreachable")
+            return orig_connect(("127.0.0.1", address[1]), timeout)
+
+        fallback = HttpClient(
+            self.server.url + "/base",
+            policy=policy,
+            resolve=resolver("127.0.0.2", "127.0.0.3"),
+            max_attempts=1,
+            sleep=self.sleeps.append,
+        )
+        from unittest import mock
+
+        with mock.patch("socket.create_connection", side_effect=flaky_connect):
+            self.assertEqual(fallback.get("/fallback")["path"], "/base/fallback")
+        self.assertEqual(attempts, ["127.0.0.2", "127.0.0.3"])
+
+        # Dual-stack hosts interleave families and keep every vetted IP reachable across retries.
+        interleaved = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2.2.2.2", "3.3.3.3", "2600::1", "2600::2"),
+        )
+        self.assertEqual(
+            interleaved._vetted_ips(interleaved.base),
+            ["1.1.1.1", "2600::1", "2.2.2.2", "2600::2", "3.3.3.3"],
+        )
+        rot_attempts: list[str] = []
+
+        def third_ip_only(address: tuple[str, int], timeout: float | None = None) -> socket.socket:
+            rot_attempts.append(address[0])
+            if address[0] != "127.0.0.4":
+                raise OSError(101, "Network is unreachable")
+            return orig_connect(("127.0.0.1", address[1]), timeout)
+
+        rotating = HttpClient(
+            self.server.url + "/base",
+            policy=policy,
+            resolve=resolver("127.0.0.2", "127.0.0.3", "127.0.0.4"),
+            max_attempts=2,
+            sleep=self.sleeps.append,
+        )
+        with mock.patch("socket.create_connection", side_effect=third_ip_only):
+            self.assertEqual(rotating.get("/rotated")["path"], "/base/rotated")
+        self.assertIn("127.0.0.4", rot_attempts)
+
+        # After a post-connect transport failure, retry alternates leading family while keeping
+        # one IPv4 and one IPv6 in the first two slots (within the 2x connect budget).
+        dual_rot = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2600::1"),
+        )
+        self.assertEqual(dual_rot._vetted_ips(dual_rot.base), ["1.1.1.1", "2600::1"])
+        dual_rot._attempt_offset[("api.braintrust.dev", None)] = 1
+        self.assertEqual(dual_rot._vetted_ips(dual_rot.base), ["2600::1", "1.1.1.1"])
+
+        # Rotation with 1 IPv4 + 4 IPv6 keeps IPv4 at index 1 so a silently dropped IPv6
+        # cannot exhaust the 2x connect budget before IPv4 is tried.
+        one_v4_four_v6 = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2600::1", "2600::2", "2600::3", "2600::4"),
+        )
+        one_v4_four_v6._attempt_offset[("api.braintrust.dev", None)] = 1
+        self.assertEqual(
+            one_v4_four_v6._vetted_ips(one_v4_four_v6.base),
+            ["2600::1", "1.1.1.1", "2600::2", "2600::3", "2600::4"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

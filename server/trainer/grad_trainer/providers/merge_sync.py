@@ -20,7 +20,7 @@ from ..segments import passes_score_filter, record_to_row
 from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
 from .langfuse_manifest import LangfuseManifestProvider
-from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects, revision_key
+from .raw import ProviderObject, content_hash, raw_record, read_objects, revision_key
 from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY, SETTLE
 
 PROBE = "_grad_provider_revisions"
@@ -266,6 +266,8 @@ class MergeSync:
             for name in ("trace", "score"):
                 if not batch.get(f"{name}_done"):
                     progressed.update(self._fetch(spool, batch, name, until))
+            for message in getattr(self.provider, "notes", ()):
+                self.result.note(message)
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
                 self._merge(groups)
@@ -380,7 +382,7 @@ class MergeSync:
                         continue
                     ident = self.provider.record_id(item.trace_id, project=item.project)
                     size += spool.add(ident, item)
-                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
                     self.result.error(f"{self.provider.name} {stream}: {type(error).__name__}")
             resume = page.resume or resume
             if not page.cursor:
@@ -444,7 +446,7 @@ class MergeSync:
         self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
     ) -> Raw | None:
         old_objects = read_objects((old or {}).get("raw"))
-        record = self._map(rid, merge_objects(old_objects, objects), old, excluded)
+        record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
         if record is None:
             return None
         if old is not None:
@@ -555,7 +557,7 @@ class MergeSync:
         """``_candidate``, skipping a record whose provider data the mapper can't read."""
         try:
             return self._candidate(rid, objects, old, excluded)
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             self.result.error(f"{self.provider.name} record could not be mapped: {type(error).__name__}")
             return None
 

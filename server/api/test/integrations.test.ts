@@ -401,6 +401,37 @@ describe("integrations API", () => {
     );
     expect(probed.ok).toBe(false);
     expect(probed.error).toContain("may not connect to");
+
+    // Actionable 401/403 hints tell users which key type or permission to fix.
+    const fake401: typeof fetch = async () => new Response("", { status: 401 });
+    const fake403: typeof fetch = async () => new Response("", { status: 403 });
+    const phcProbe = await probeIntegration(
+      "posthog",
+      "http://127.0.0.1:9",
+      { personal_api_key: "phc_project_capture_token" },
+      { blockPrivate: false, fetchImpl: fake401 },
+    );
+    expect(phcProbe.ok).toBe(false);
+    expect(phcProbe.error).toContain("phc_");
+    expect(phcProbe.error).toContain("query:read");
+
+    const lsProbe = await probeIntegration(
+      "langsmith",
+      "http://127.0.0.1:9",
+      { api_key: "lsv2_tr_tracing_only" },
+      { blockPrivate: false, fetchImpl: fake403 },
+    );
+    expect(lsProbe.ok).toBe(false);
+    expect(lsProbe.error).toContain("tracing-only");
+
+    const btProbe = await probeIntegration(
+      "braintrust",
+      "http://127.0.0.1:9",
+      { api_key: "sk-bad" },
+      { blockPrivate: false, fetchImpl: fake401 },
+    );
+    expect(btProbe.ok).toBe(false);
+    expect(btProbe.error).toContain("BRAINTRUST_API_KEY");
   });
 
   it("rotates credentials field by field, and needs them all again for a new host", async () => {

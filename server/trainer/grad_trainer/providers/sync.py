@@ -38,9 +38,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
 from ..errors import PaginationLoopError, SourceUnreachableError
-from ..records import RESET_RECORD, SCORE_FILTER
-from .base import Page, Provider, ScoreUpdate, iso, parse_time
+from ..records import RESET_RECORD, SCORE_FILTER, is_usable
+from .base import Page, Provider, ScoreUpdate, identifier, iso, parse_time
 from .filters import sampled
+from .raw import revision_key
 
 # Langfuse documents ~10 min before reads see new data. GRAD_SOURCES_SETTLE_SECONDS overrides
 # it (the live tests' fake providers are consistent at once).
@@ -185,6 +186,12 @@ class SyncEngine:
         self._until = now - SETTLE
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
+        self._trace_times: dict[str, str] = {}
+        self._trace_revs: dict[str, dict[str, tuple[int, int, str]]] = {}
+        self._trace_score_keys: dict[str, set[str]] = {}
+        self._trace_has_expected: set[str] = set()
+        self._capped_rids: set[str] = set()
+        self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
         self._scores: dict[str, ScoreUpdate] = {}
         if full:
@@ -206,6 +213,8 @@ class SyncEngine:
         scores = Prefetch(pages(p.fetch_scores, scores_since, max_pages=self.max_pages))
         try:
             trace_resume = self._drain(traces, lambda raw: self._take_trace(raw, traces_since))
+            self._result.skipped += len(self._pending_skips)
+            self._pending_skips.clear()
             score_resume = self._drain(scores, lambda raw: self._take_score(raw, wm.get("scores")))
         finally:
             traces.close()
@@ -257,34 +266,95 @@ class SyncEngine:
         if not self._in_window(record.get("timestamp"), since):
             return
         rid = str(record["id"])
-        if self._seen.get(rid) == LEFT_OUT:
-            return  # a page boundary read again
         filters = self.provider.filters
+        if self._seen.get(rid) == LEFT_OUT:
+            if rid in self._capped_rids and filters.matches(record) and (record.get("scores") or record.get("expected_output") is not None):
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            return  # a page boundary read again
+        multi_gen = self.provider.multi_generation_traces
         if not filters.matches(record):
-            self._leave_out(rid, "filtered")
+            if not multi_gen or (rid not in self._seen and is_usable(record)):
+                self._leave_out(rid, "filtered")
             return
         if not sampled(rid, self.sample_rate):
-            self._leave_out(rid, "sampled_out")
+            if not multi_gen or rid not in self._seen:
+                self._leave_out(rid, "sampled_out")
+            return
+        if multi_gen and not is_usable(record):
+            prev_ts = self._trace_times.get(rid)
+            rec_ts = record.get("timestamp")
+            scores = record.get("scores") or {}
+            expected = record.get("expected_output")
+            if prev_ts and rec_ts and str(rec_ts) < prev_ts:
+                # Preserve non-conflicting score names without overwriting feedback from a newer trace row.
+                seen_keys = self._trace_score_keys.get(rid, ())
+                scores = {k: v for k, v in scores.items() if k not in seen_keys}
+                if rid in self._trace_has_expected:
+                    expected = None
+            if scores or expected is not None:
+                self._add_score(ScoreUpdate(rid, scores, expected, rec_ts))
+            if rid not in self._seen:
+                self._pending_skips.add(rid)
             return
         if rid not in self._seen and self.max_records is not None and self._result.traces >= self.max_records:
             # Over the budget: no new content, but feedback on a trace synced before still lands.
             if record.get("scores") or record.get("expected_output") is not None:
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            self._capped_rids.add(rid)
             self._leave_out(rid, "capped")
             return
+        prev_ts = self._trace_times.get(rid)
+        rec_ts = record.get("timestamp")
+        obj_id = identifier(raw.get("id") or raw.get("uuid") or raw.get("score_id"))
+        rec_rev = revision_key(self.provider.object_revision(raw))
+        if multi_gen:
+            same_ts = prev_ts is not None and rec_ts is not None and str(rec_ts) == prev_ts
+            revs_for_ts = self._trace_revs.get(rid) if same_ts else None
+            same_obj_older_rev = bool(
+                revs_for_ts and obj_id is not None and obj_id in revs_for_ts and rec_rev < revs_for_ts[obj_id]
+            )
+            if (prev_ts and rec_ts and str(rec_ts) < prev_ts) or same_obj_older_rev:
+                return
         rule = filters.score_rule()
         if rule:
             record["metadata"] = {**(record.get("metadata") or {}), SCORE_FILTER: rule}
         digest = _digest(record)
         if self._seen.get(rid) == digest:
+            if multi_gen:
+                self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
             return
+        self._pending_skips.discard(rid)
         if rid not in self._seen:
             self._result.traces += 1
         self._seen[rid] = digest
+        if multi_gen:
+            self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
+            if record.get("scores"):
+                self._trace_score_keys.setdefault(rid, set()).update(record["scores"])
+            if record.get("expected_output") is not None:
+                self._trace_has_expected.add(rid)
         self._traces.pop(rid, None)
         self._traces[rid] = record
+        if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
+            # Ensure a newer usable row's inline scores supersede any stale queued update.
+            self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+
+    def _record_trace_rev(
+        self, rid: str, rec_ts: Any, prev_ts: str | None, obj_id: str | None, rec_rev: tuple[int, int, str]
+    ) -> None:
+        if not rec_ts:
+            return
+        ts = str(rec_ts)
+        if prev_ts is None or ts > prev_ts:
+            self._trace_times[rid] = ts
+            self._trace_revs[rid] = {obj_id: rec_rev} if obj_id is not None else {}
+        elif ts == prev_ts and obj_id is not None:
+            cur = self._trace_revs.setdefault(rid, {})
+            if obj_id not in cur or rec_rev > cur[obj_id]:
+                cur[obj_id] = rec_rev
 
     def _leave_out(self, rid: str, why: str) -> None:
+        self._pending_skips.discard(rid)
         self._seen[rid] = LEFT_OUT
         setattr(self._result, why, getattr(self._result, why) + 1)
 

@@ -53,14 +53,26 @@ class PostHogFixture(ProviderFixture):
         }
         self.scores.append({"uuid": f"evt-s{len(self.scores)}", "event": "survey sent", "timestamp": iso(at), "created_at": iso(at), "distinct_id": "user-7", "properties": props})
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.legacy_traces: list[dict[str, Any]] = []
+
     def respond(self, req: Req) -> tuple[int, Any, dict[str, str]]:
         if req.path != f"/api/projects/{self.project}/query/":
             return 404, {"detail": "not found"}, {}
         query = req.body["query"]
         assert query["kind"] == "HogQLQuery"
         sql = query["query"]
-        events = self.traces if "event = '$ai_generation'" in sql else self.scores
-        field = "timestamp" if events is self.traces else "created_at"
+        if "event = '$ai_generation'" in sql:
+            # PostHog Cloud strips $ai_input/$ai_output_choices from events for rows already
+            # stored in posthog.ai_events; only legacy_traces carry content in the legacy scan.
+            if "FROM events " in sql and "properties.$ai_input IS NOT NULL" in sql:
+                events = self.legacy_traces
+            else:
+                events = self.traces
+        else:
+            events = self.scores
+        field = "timestamp" if "event = '$ai_generation'" in sql else "created_at"
         lower = re.search(rf"{field} (?:>=|>) '([^']+)'", sql)
         after = parse(lower.group(1)) if lower else None
         uuid_bound = re.search(r"toString\(uuid\) > '([^']+)'", sql)
@@ -74,18 +86,34 @@ class PostHogFixture(ProviderFixture):
                     parse(e[field]) == after and (uuid_bound is None or e["uuid"] > uuid_bound.group(1))
                 )
             )]
-        if events is self.traces:
+        if "event = '$ai_generation'" in sql:
+            if "properties.$ai_input IS NOT NULL" in sql:
+                rows = [
+                    e for e in rows
+                    if e["properties"].get("$ai_input") is not None
+                    or e["properties"].get("$ai_output_choices") is not None
+                    or e["properties"].get("$ai_output") is not None
+                ]
             rows = self.serve(self.admit(rows, lambda e: e["properties"]["$ai_trace_id"], self.conditions(sql))[:limit], lambda e: e["properties"]["$ai_trace_id"])
         rows = rows[:limit]
         # properties come back as a JSON string column
         results = [[e[c] if c != "properties" else json.dumps(e[c]) for c in COLUMNS] for e in rows]
         return 200, {"results": results, "columns": COLUMNS, "types": [], "hogql": sql}, {}
 
-    FIELDS = {"properties.$ai_model": "model", "properties.$ai_span_name": "name", "properties.$ai_session_id": "session_id", "distinct_id": "user_id"}
+    FIELDS = {
+        "properties.$ai_model": "model",
+        "properties.$ai_span_name": "name",
+        "properties.$ai_session_id": "session_id",
+        "span_name": "name",
+        "distinct_id": "user_id",
+    }
 
     def conditions(self, sql: str) -> list[Condition]:
         found: list[Condition] = []
-        for column, items in re.findall(r"([\w.$]+) IN \(([^)]*)\)", sql):
+        for col_coalesce, col_plain, items in re.findall(
+            r"(?:coalesce\(nullIf\(([\w.$]+),\s*''\),\s*[\w.$]+\)|([\w.$]+)) IN \(([^)]*)\)", sql
+        ):
+            column = col_coalesce or col_plain
             found.append((self.FIELDS.get(column, column.removeprefix("properties.")), "in", re.findall(r"'([^']*)'", items)))
         found += [(key, "=", value) for key, value in re.findall(r"properties\.(\w+) = '([^']*)'", sql)]
         found += [("start", "<", parse(when)) for when in re.findall(r"timestamp < '([^']+)'", sql)]

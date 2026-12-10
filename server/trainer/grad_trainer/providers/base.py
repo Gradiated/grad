@@ -17,6 +17,7 @@ lives in ``http.HttpClient`` and ``sync.SyncEngine``.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from abc import ABC, abstractmethod
@@ -29,7 +30,7 @@ from ..errors import SourceAPIChangedError, SourceUnavailableError
 from ..records import SCORE_UPDATE, is_usable
 from .filters import COMMON_FILTERS, Filters
 from .http import HttpClient
-from .raw import ProviderObject, content_hash, raw_record, read_objects
+from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects
 
 Raw = dict[str, Any]
 RESCAN_WINDOW = timedelta(seconds=float(os.environ.get("GRAD_SOURCES_RESCAN_SECONDS") or 3600))
@@ -94,7 +95,13 @@ def parse_time(value: Any) -> datetime | None:
     if value is None or value == "":
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return datetime.fromtimestamp(value / 1000 if value > 1e11 else value, timezone.utc)
+        try:
+            f = float(value)
+            if not math.isfinite(f):
+                return None
+            return datetime.fromtimestamp(f / 1000 if f > 1e11 else f, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T", 1))
     except ValueError:
@@ -128,6 +135,10 @@ class Provider(ABC):
     # True: the provider returns Page.resume (an opaque cursor) and the engine stores that as
     # the watermark instead of a timestamp.
     cursor_watermark: ClassVar[bool] = False
+    # True: a trace arrives as multiple per-generation rows (e.g. PostHog $ai_generation events
+    # streamed from ai_events followed by legacy events), so SyncEngine skips empty-message
+    # rows and prevents older/lower-revision generations from overwriting newer ones.
+    multi_generation_traces: ClassVar[bool] = False
     # The filter keys this provider accepts (grad-server returns 422 for any other), and the
     # ones it sends to the provider's API. The engine applies every common key after fetching.
     filter_keys: ClassVar[frozenset[str]] = COMMON_FILTERS
@@ -143,6 +154,11 @@ class Provider(ABC):
         self.spec = spec or SourceSpec()
         self._http_options = http_options
         self._sync_until: datetime | None = None
+        self.notes: list[str] = []
+
+    def note(self, message: str) -> None:
+        if message not in self.notes:
+            self.notes.append(message)
 
     # -- mapping (file imports and live sync) ----------------------------------------
 
@@ -198,6 +214,9 @@ class Provider(ABC):
     def score_object(self, raw: Raw) -> ProviderObject | None:
         trace_id = self.score_trace_id(raw)
         return self.provider_object(raw, trace_id, "score") if trace_id else None
+
+    def merge_objects(self, existing: list[ProviderObject], incoming: list[ProviderObject]) -> list[ProviderObject]:
+        return merge_objects(existing, incoming)
 
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
         latest = max((obj for obj in objects if obj.kind == "trace"), key=lambda obj: obj.order, default=None)
