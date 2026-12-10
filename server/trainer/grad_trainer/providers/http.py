@@ -354,10 +354,9 @@ class HttpClient:
                     self._attempt_offset.pop(host_key, None)
             return Response(raw.status, {k.lower(): v for k, v in raw.getheaders()}, b"".join(chunks))
         except (OSError, http.client.HTTPException):
-            with self._pace_lock:
-                self._preferred_ips.pop(host_key, None)
-                if connected_ip is not None:
-                    self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
+            if connected_ip is None:
+                with self._pace_lock:
+                    self._preferred_ips.pop(host_key, None)
             if expired.is_set():
                 raise SourceUnreachableError(too_slow) from None
             raise

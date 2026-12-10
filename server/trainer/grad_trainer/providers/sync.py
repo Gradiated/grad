@@ -41,6 +41,7 @@ from ..errors import PaginationLoopError, SourceUnreachableError
 from ..records import RESET_RECORD, SCORE_FILTER, is_usable
 from .base import Page, Provider, ScoreUpdate, iso, parse_time
 from .filters import sampled
+from .raw import revision_key
 
 # Langfuse documents ~10 min before reads see new data. GRAD_SOURCES_SETTLE_SECONDS overrides
 # it (the live tests' fake providers are consistent at once).
@@ -186,6 +187,7 @@ class SyncEngine:
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
         self._trace_times: dict[str, str] = {}
+        self._trace_revs: dict[str, tuple[int, int, str]] = {}
         self._capped_rids: set[str] = set()
         self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
@@ -209,8 +211,6 @@ class SyncEngine:
         scores = Prefetch(pages(p.fetch_scores, scores_since, max_pages=self.max_pages))
         try:
             trace_resume = self._drain(traces, lambda raw: self._take_trace(raw, traces_since))
-            for rid in self._pending_skips:
-                self._scores.pop(rid, None)
             self._result.skipped += len(self._pending_skips)
             self._pending_skips.clear()
             score_resume = self._drain(scores, lambda raw: self._take_score(raw, wm.get("scores")))
@@ -290,7 +290,9 @@ class SyncEngine:
             return
         prev_ts = self._trace_times.get(rid)
         rec_ts = record.get("timestamp")
-        if prev_ts and rec_ts and str(rec_ts) < prev_ts:
+        rec_rev = revision_key(self.provider.object_revision(raw))
+        prev_rev = self._trace_revs.get(rid)
+        if prev_ts and rec_ts and (str(rec_ts) < prev_ts or (str(rec_ts) == prev_ts and prev_rev is not None and rec_rev < prev_rev)):
             if record.get("scores") or record.get("expected_output") is not None:
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return
@@ -306,6 +308,7 @@ class SyncEngine:
         self._seen[rid] = digest
         if rec_ts:
             self._trace_times[rid] = str(rec_ts)
+        self._trace_revs[rid] = rec_rev
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):

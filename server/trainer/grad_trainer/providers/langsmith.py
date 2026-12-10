@@ -72,12 +72,14 @@ class LangSmithProvider(Provider):
             raise SourceUnavailableError(f"LangSmith has no tracing project named '{project}'.")
         return str(found[0]["id"])
 
-    def _min_start_time(self, since: str | None) -> str:
+    def _effective_end(self) -> datetime:
         real_now = datetime.now(timezone.utc)
         now_ref = min(parse_time(self.sync_window_end()) or real_now, real_now)
         raw_end = parse_time(self.window_end())
-        end = min(raw_end, now_ref) if raw_end is not None else now_ref
-        floor = end - MAX_LOOKBACK
+        return min(raw_end, now_ref) if raw_end is not None else now_ref
+
+    def _min_start_time(self, since: str | None) -> str:
+        floor = self._effective_end() - MAX_LOOKBACK
         start = parse_time(self.window_start(since))
         if start is not None and start < floor:
             self.note(
@@ -97,7 +99,7 @@ class LangSmithProvider(Provider):
                 pass
             # Unwrapped pre-upgrade cursors belong to a different min_start_time query; restart cleanly.
         min_start = pinned_min or self._min_start_time(since)
-        max_start = self.window_end()
+        max_start = iso(self._effective_end()) if self.window_end() else None
         if max_start:
             lo, hi = parse_time(min_start), parse_time(max_start)
             if lo is not None and hi is not None and lo >= hi:
