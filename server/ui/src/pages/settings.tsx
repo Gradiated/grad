@@ -177,7 +177,7 @@ export const SettingsPage = ({ apiKey, onSignOut }: SettingsPageProps) => {
 const ConnectionSection = ({ apiKey, onSignOut }: SettingsPageProps) => {
   const api = useApi();
   const theme = useTheme();
-  const whoami = useResource((signal) => fetchWhoami(api, signal), [api.baseURL, api.apiKey]);
+  const whoami = useResource((signal) => fetchWhoami(api, signal), [api.baseURL, api.apiKey], { cacheKey: "whoami" });
   const info = whoami.data;
 
   return (
@@ -273,6 +273,7 @@ const IntegrationsSection = () => {
       return { data: page.data, nextCursor: page.nextCursor };
     },
     [],
+    { cacheKey: "integrations" },
   );
   const [editing, setEditing] = useState<{ mode: "add" } | { mode: "rotate"; integration: Integration } | null>(null);
   const [deleting, setDeleting] = useState<Integration | null>(null);

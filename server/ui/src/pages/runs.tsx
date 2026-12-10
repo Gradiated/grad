@@ -9,6 +9,7 @@ import { PHASE_LABEL } from "../lib/events.js";
 import { ago, duration, int, usd } from "../lib/format.js";
 import { compareHref, MAX_COMPARE } from "../lib/compare.js";
 import { useDebounced, useNow, usePagedList, useResource } from "../lib/hooks.js";
+import { runModelId } from "../lib/run-report.js";
 import { Link, setQuery, useLocation } from "../lib/router.js";
 import { isEndedTrainer, trainerActivitySummary } from "./trainers.js";
 
@@ -22,6 +23,12 @@ export const STATUS_QUERY: Record<StatusFilter, string | undefined> = {
   completed: "completed",
   failed: "failed",
   stopped: "cancelled,stopped_budget,stopped_balance",
+};
+
+/** Maps a Run's lifecycle status onto the Runs page status tabs so tab switches don't double-jump while refreshing. */
+const runMatchesStatus = (r: Pick<Run, "status">, filter: StatusFilter): boolean => {
+  const allowed = STATUS_QUERY[filter];
+  return allowed === undefined || allowed.split(",").includes(r.status);
 };
 
 /** Maps a Trainer's lifecycle status onto the Runs page status tabs. */
@@ -77,6 +84,8 @@ export const RunsPage = () => {
 
   const list = usePagedList((cursor, signal) => client.listRuns({ limit: PAGE, cursor, status: STATUS_QUERY[status], q: search || undefined }, { signal }), [status, search], {
     pollMs: (page) => (page?.data.some((r) => !isTerminalRun(r)) ? 3000 : 10_000),
+    cacheKey: "runs",
+    keepPreviousData: true,
   });
   const trainers = usePagedList(
     (cursor, signal) =>
@@ -89,10 +98,13 @@ export const RunsPage = () => {
     [search, kind === "interactive"],
     {
       pollMs: (page) => (page?.data.some((t) => !isEndedTrainer(t)) ? 3000 : 15_000),
+      cacheKey: "trainers",
+      keepPreviousData: true,
     },
   );
   const counts = useResource((signal) => client.countRuns({ q: search || undefined }, { signal }), [search], {
     pollMs: (c) => (c && c.byStatus.queued + c.byStatus.running > 0 ? 5000 : 15_000),
+    cacheKey: "run-counts",
   });
 
   const allTrainers = trainers.items;
@@ -106,16 +118,19 @@ export const RunsPage = () => {
     [sampleFilteredTrainers, status],
   );
 
+  const visibleRuns = useMemo(() => list.items.filter((r) => runMatchesStatus(r, status)), [list.items, status]);
+
   const merged = useMemo<UnifiedItem[]>(() => {
     const items: UnifiedItem[] = [
-      ...(kind === "interactive" ? [] : list.items.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run }))),
+      ...(kind === "interactive" ? [] : visibleRuns.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run }))),
       ...(kind === "managed" ? [] : visibleTrainers.map((trainer) => ({ kind: "trainer" as const, createdAt: trainer.createdAt, trainer }))),
     ];
     items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return items;
-  }, [kind, list.items, visibleTrainers]);
+  }, [kind, visibleRuns, visibleTrainers]);
 
   const loading = kind === "interactive" ? trainers.loading : list.loading;
+  const stale = kind === "interactive" ? trainers.stale : list.stale;
   const activeError = kind === "interactive" ? trainers.error : list.error;
   const reloadActive = kind === "interactive" ? trainers.reload : list.reload;
   const filtered = status !== "all" || kind === "managed" || search !== "";
@@ -191,8 +206,8 @@ export const RunsPage = () => {
                 <th className="right">Created</th>
               </tr>
             </thead>
-            <tbody aria-busy={loading}>
-              {loading && <SkeletonRows cols={6} />}
+            <tbody aria-busy={loading || stale}>
+              {(loading || (stale && merged.length === 0)) && <SkeletonRows cols={6} />}
               {merged.map((item) =>
                 item.kind === "run" ? (
                   <RunRow key={item.run.id} run={item.run} now={now} picked={picked.includes(item.run.id)} full={picked.length >= MAX_COMPARE} onPick={() => toggle(item.run.id)} />
@@ -203,7 +218,7 @@ export const RunsPage = () => {
             </tbody>
           </table>
         </div>
-        {!loading && !activeError && merged.length === 0 && (
+        {!loading && !stale && !activeError && merged.length === 0 && (
           <Empty
             title={interactiveEmpty ? "No interactive runs yet" : filtered ? "No runs match" : "No runs yet"}
             icon={filtered && !interactiveEmpty ? <IconSearch /> : <IconRuns />}
@@ -323,9 +338,9 @@ const RunRow = ({ run, now, picked, full, onPick }: { run: Run; now: number; pic
           )}
         </div>
       </td>
-      <td className="clip" title={`${run.recipeKind} on ${run.resolvedConfig.model} with ${run.datasetName} v${run.datasetVersion}`}>
+      <td className="clip" title={`${run.recipeKind} on ${runModelId(run)} with ${run.datasetName} v${run.datasetVersion}`}>
         <div className="cell-main">
-          <span className="title mono">{run.resolvedConfig.model}</span>
+          <span className="title mono">{runModelId(run)}</span>
           <span className="sub">
             {run.recipeKind} · {run.datasetName} v{run.datasetVersion}
           </span>
