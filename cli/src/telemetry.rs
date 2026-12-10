@@ -1,0 +1,1254 @@
+//! Anonymous CLI usage telemetry.
+//!
+//! Emits a single `cli_command` event per invocation to Gradiated's public
+//! telemetry endpoint (`/api/v1/cli/telemetry`), keyed only by a random local
+//! UUIDv4 (`install_id`). Never sends IP addresses, user/account identifiers,
+//! file paths, dataset/model names, server URLs, or raw CLI arguments.
+//!
+//! Opt out via `grad telemetry disable`, `DO_NOT_TRACK=1`, or
+//! `GRAD_TELEMETRY_DISABLED=1`. Inspect payloads with `GRAD_TELEMETRY_DEBUG=1`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::cli::{
+    ArtifactsCmd, CheckpointsCmd, Command, ConfigCmd, DatasetImportCmd, DatasetsCmd, DocsCmd,
+    EnvsCmd, EvalsCmd, Global, ImportsCmd, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd,
+    ModelsCmd, RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
+};
+use crate::commands::Ctx;
+use crate::output::{
+    CliError, CliResult, EXIT_AUTH, EXIT_CONFLICT, EXIT_ERROR_RATE, EXIT_INTERRUPTED,
+    EXIT_NOT_FOUND, EXIT_REGRESSION, EXIT_RUN_FAILED, EXIT_UNAVAILABLE, EXIT_USAGE,
+};
+
+pub const DEFAULT_TELEMETRY_URL: &str = "https://api.gradiated.com/api/v1/cli/telemetry";
+const SEND_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryState {
+    pub enabled: bool,
+    pub install_id: String,
+    #[serde(default)]
+    pub notice_shown: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableReason {
+    DoNotTrack,
+    EnvVar,
+    Config,
+}
+
+impl DisableReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DisableReason::DoNotTrack => "DO_NOT_TRACK",
+            DisableReason::EnvVar => "GRAD_TELEMETRY_DISABLED",
+            DisableReason::Config => "config",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommandMeta {
+    pub command: &'static str,
+    pub command_group: &'static str,
+    pub skip_telemetry: bool,
+    pub target_mode_override: Option<&'static str>,
+    pub auth_method: Option<&'static str>,
+    pub local_detach: Option<bool>,
+    pub local_build: Option<bool>,
+    pub local_dev_models: Option<bool>,
+    pub local_gpu: Option<bool>,
+    pub format: Option<&'static str>,
+    pub provider: Option<&'static str>,
+    pub recipe: Option<&'static str>,
+    pub wait: Option<bool>,
+    pub has_max_cost: Option<bool>,
+    pub has_trainfile: Option<bool>,
+    pub shell: Option<&'static str>,
+    pub eval_mode: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemetryEnvelope {
+    install_id: String,
+    event_id: String,
+    event: &'static str,
+    properties: TelemetryProperties,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemetryProperties {
+    command: &'static str,
+    command_group: &'static str,
+    cli_version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    install_method: &'static str,
+    target_mode: &'static str,
+    is_ci: bool,
+    is_tty: bool,
+    is_first_run: bool,
+    output_format: &'static str,
+    duration_ms: u64,
+    exit_code: u8,
+    outcome: &'static str,
+    error_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_method: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_detach: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_build: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_dev_models: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_gpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_max_cost: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_trainfile: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eval_mode: Option<&'static str>,
+}
+
+/// Active telemetry session prepared before dispatching a command.
+pub struct TelemetrySession {
+    install_id: String,
+    is_first_run: bool,
+    meta: CommandMeta,
+    target_mode: &'static str,
+    output_format: &'static str,
+    is_tty: bool,
+    endpoint: String,
+    debug: bool,
+}
+
+impl TelemetrySession {
+    /// Initialize telemetry for this invocation. Returns `None` when disabled or
+    /// when the command should not emit telemetry (e.g. `grad telemetry disable`).
+    pub fn start(command: &Command, global: &Global, json: bool, plain: bool) -> Option<Self> {
+        let meta = extract_command_meta(command, global);
+        if meta.skip_telemetry {
+            return None;
+        }
+        if env_disable_reason().is_some() {
+            return None;
+        }
+
+        let path = state_path()?;
+        let (mut state, is_first_run) = load_or_create_state(&path);
+        if !state.enabled {
+            return None;
+        }
+
+        let stderr_tty = std::io::stderr().is_terminal();
+        if !state.notice_shown && stderr_tty && !json && !plain {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
+            );
+            state.notice_shown = true;
+            let _ = save_state(&path, &state);
+        } else if is_first_run {
+            let _ = save_state(&path, &state);
+        }
+
+        let target_mode = meta
+            .target_mode_override
+            .unwrap_or_else(|| resolve_target_mode(global));
+
+        Some(Self {
+            install_id: state.install_id,
+            is_first_run,
+            meta,
+            target_mode,
+            output_format: if json { "json" } else { "human" },
+            is_tty: std::io::stdout().is_terminal() && stderr_tty,
+            endpoint: telemetry_url(),
+            debug: env_truthy("GRAD_TELEMETRY_DEBUG"),
+        })
+    }
+
+    /// Record the command outcome and send the event with a tight timeout.
+    /// Never fails or propagates errors.
+    pub async fn finish(self, duration: Duration, result: &CliResult) {
+        let (exit_code, outcome, error_kind) = match result {
+            Ok(()) => (0u8, "ok", None),
+            Err(err) => {
+                let code = err.exit.clamp(0, 255) as u8;
+                let outcome = if err.exit == EXIT_INTERRUPTED {
+                    "interrupted"
+                } else {
+                    "error"
+                };
+                (code, outcome, Some(classify_error(err)))
+            }
+        };
+
+        let envelope = TelemetryEnvelope {
+            install_id: self.install_id,
+            event_id: generate_uuid_v4(),
+            event: "cli_command",
+            properties: TelemetryProperties {
+                command: self.meta.command,
+                command_group: self.meta.command_group,
+                cli_version: env!("CARGO_PKG_VERSION"),
+                os: current_os(),
+                arch: current_arch(),
+                install_method: detect_install_method(),
+                target_mode: self.target_mode,
+                is_ci: detect_ci(),
+                is_tty: self.is_tty,
+                is_first_run: self.is_first_run,
+                output_format: self.output_format,
+                duration_ms: duration.as_millis().min(604_800_000) as u64,
+                exit_code,
+                outcome,
+                error_kind,
+                auth_method: self.meta.auth_method,
+                local_detach: self.meta.local_detach,
+                local_build: self.meta.local_build,
+                local_dev_models: self.meta.local_dev_models,
+                local_gpu: self.meta.local_gpu,
+                format: self.meta.format,
+                provider: self.meta.provider,
+                recipe: self.meta.recipe,
+                wait: self.meta.wait,
+                has_max_cost: self.meta.has_max_cost,
+                has_trainfile: self.meta.has_trainfile,
+                shell: self.meta.shell,
+                eval_mode: self.meta.eval_mode,
+            },
+        };
+
+        if self.debug {
+            if let Ok(serialized) = serde_json::to_string(&envelope) {
+                let _ = writeln!(std::io::stderr(), "grad telemetry debug: {serialized}");
+            }
+        }
+
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(SEND_TIMEOUT)
+            .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+        else {
+            return;
+        };
+
+        let _ = client.post(&self.endpoint).json(&envelope).send().await;
+    }
+}
+
+/// Handle `grad telemetry status|enable|disable`.
+pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
+    let path = state_path().ok_or_else(|| {
+        CliError::usage("cannot find a config directory: set HOME or XDG_CONFIG_HOME")
+    })?;
+    let (mut state, _) = load_or_create_state(&path);
+
+    match action {
+        TelemetryCmd::Status => {
+            let env_reason = env_disable_reason();
+            let effective_enabled = state.enabled && env_reason.is_none();
+            let reason = env_reason.or_else(|| (!state.enabled).then_some(DisableReason::Config));
+            let endpoint = telemetry_url();
+            if ctx.out.json {
+                return ctx.out.done(&json!({
+                    "enabled": effective_enabled,
+                    "config_enabled": state.enabled,
+                    "disabled_by": reason.map(DisableReason::as_str),
+                    "install_id": state.install_id,
+                    "endpoint": endpoint,
+                    "state_path": path,
+                }));
+            }
+            let status_label = if effective_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            ctx.out.kv(&[
+                ("telemetry", status_label.to_string()),
+                (
+                    "disabled_by",
+                    reason
+                        .map(|r| r.as_str().to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
+                ("install_id", state.install_id),
+                ("endpoint", endpoint),
+                ("state_path", path.display().to_string()),
+            ]);
+            Ok(())
+        }
+        TelemetryCmd::Enable => {
+            state.enabled = true;
+            state.notice_shown = true;
+            save_state(&path, &state).map_err(|e| {
+                CliError::general("io_error", format!("failed to save telemetry state: {e}"))
+            })?;
+            let env_reason = env_disable_reason();
+            if ctx.out.json {
+                return ctx.out.done(&json!({
+                    "enabled": env_reason.is_none(),
+                    "config_enabled": true,
+                    "disabled_by": env_reason.map(DisableReason::as_str),
+                    "install_id": state.install_id,
+                    "state_path": path,
+                }));
+            }
+            if let Some(reason) = env_reason {
+                ctx.out.line(format!(
+                    "Anonymous telemetry enabled in config (currently overridden by {}).",
+                    reason.as_str()
+                ));
+            } else {
+                ctx.out.line("Anonymous telemetry enabled.");
+            }
+            Ok(())
+        }
+        TelemetryCmd::Disable => {
+            state.enabled = false;
+            state.notice_shown = true;
+            save_state(&path, &state).map_err(|e| {
+                CliError::general("io_error", format!("failed to save telemetry state: {e}"))
+            })?;
+            if ctx.out.json {
+                return ctx.out.done(&json!({
+                    "enabled": false,
+                    "config_enabled": false,
+                    "disabled_by": "config",
+                    "install_id": state.install_id,
+                    "state_path": path,
+                }));
+            }
+            ctx.out.line("Anonymous telemetry disabled.");
+            Ok(())
+        }
+    }
+}
+
+pub fn state_path() -> Option<PathBuf> {
+    let cfg = grad_sdk::ConfigFile::default_path()?;
+    Some(cfg.parent()?.join("telemetry.json"))
+}
+
+fn load_or_create_state(path: &Path) -> (TelemetryState, bool) {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<TelemetryState>(&raw) {
+            if is_valid_uuid(&parsed.install_id) {
+                return (parsed, false);
+            }
+        }
+    }
+    (
+        TelemetryState {
+            enabled: true,
+            install_id: generate_uuid_v4(),
+            notice_shown: false,
+        },
+        true,
+    )
+}
+
+fn save_state(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    std::fs::write(path, format!("{body}\n"))
+}
+
+fn telemetry_url() -> String {
+    std::env::var("GRAD_TELEMETRY_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_TELEMETRY_URL.to_string())
+}
+
+fn env_disable_reason() -> Option<DisableReason> {
+    if env_truthy("DO_NOT_TRACK") {
+        return Some(DisableReason::DoNotTrack);
+    }
+    if env_truthy("GRAD_TELEMETRY_DISABLED") {
+        return Some(DisableReason::EnvVar);
+    }
+    None
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "f" | "no" | "n" | "off"
+            )
+    })
+}
+
+fn detect_ci() -> bool {
+    const CI_VARS: &[&str] = &[
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "CIRCLECI",
+        "BUILDKITE",
+        "JENKINS_URL",
+        "TF_BUILD",
+    ];
+    CI_VARS.iter().any(|k| env_truthy(k))
+}
+
+fn current_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macos",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => "other",
+    }
+}
+
+fn current_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        "x86_64" => "x86_64",
+        _ => "other",
+    }
+}
+
+fn detect_install_method() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else {
+        return "unknown";
+    };
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("/cellar/") || lower.contains("/homebrew/") || lower.contains("/linuxbrew/") {
+        "homebrew"
+    } else if lower.contains("/.cargo/bin/") || lower.contains("\\.cargo\\bin\\") {
+        "cargo"
+    } else {
+        "binary"
+    }
+}
+
+fn resolve_target_mode(global: &Global) -> &'static str {
+    let resolved = match grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
+        base_url: global.base_url.clone(),
+        profile: global.profile.clone(),
+        ..Default::default()
+    }) {
+        Ok(r) => r,
+        Err(_) => return "none",
+    };
+    classify_target_url(&resolved.base_url)
+}
+
+fn classify_target_url(url: &str) -> &'static str {
+    if grad_sdk::config::is_loopback(url) {
+        return "local";
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if h == "gradiated.com" || h.ends_with(".gradiated.com") {
+                return "cloud";
+            }
+        }
+    }
+    "self_hosted"
+}
+
+fn classify_error(err: &CliError) -> &'static str {
+    if err.code == "connection_error" || err.code == "timeout" {
+        return "network";
+    }
+    match err.exit {
+        EXIT_USAGE => "usage",
+        EXIT_AUTH => "auth",
+        EXIT_NOT_FOUND => "not_found",
+        EXIT_CONFLICT => "conflict",
+        EXIT_UNAVAILABLE => "unavailable",
+        EXIT_RUN_FAILED => "run_failed",
+        EXIT_REGRESSION => "regression",
+        EXIT_ERROR_RATE => "error_rate",
+        EXIT_INTERRUPTED => "interrupted",
+        _ => "other",
+    }
+}
+
+fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_recipe(recipe: Option<&str>) -> Option<&'static str> {
+    let r = recipe?.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return None;
+    }
+    Some(match r.as_str() {
+        "router" => "router",
+        "sft" => "sft",
+        "dpo" => "dpo",
+        "rl" => "rl",
+        "grpo" => "grpo",
+        "embedding" => "embedding",
+        "classifier" => "classifier",
+        "decision-model" | "decision_model" | "decision" => "decision-model",
+        "cartridge" => "cartridge",
+        "distill" => "distill",
+        "reward-model" | "reward_model" | "reward" => "reward-model",
+        _ => "other",
+    })
+}
+
+fn normalize_provider(provider: Option<&str>) -> Option<&'static str> {
+    let p = provider?.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    Some(match p.as_str() {
+        "langfuse" => "langfuse",
+        "langsmith" => "langsmith",
+        "braintrust" => "braintrust",
+        "posthog" => "posthog",
+        "phoenix" => "phoenix",
+        "gradiated" => "gradiated",
+        "huggingface" | "hf" => "huggingface",
+        "wandb" => "wandb",
+        "mlflow" => "mlflow",
+        _ => "other",
+    })
+}
+
+fn normalize_format(format: Option<&str>) -> Option<&'static str> {
+    let f = format?.trim().to_ascii_lowercase();
+    if f.is_empty() {
+        return None;
+    }
+    Some(match f.as_str() {
+        "auto" => "auto",
+        "jsonl" => "jsonl",
+        "json" => "json",
+        "parquet" => "parquet",
+        "otel" => "otel",
+        "langfuse" => "langfuse",
+        "posthog" => "posthog",
+        "braintrust" => "braintrust",
+        "langsmith" => "langsmith",
+        "phoenix" => "phoenix",
+        "gradiated" => "gradiated",
+        "openai_chat" => "openai_chat",
+        "grad_trajectories" => "grad_trajectories",
+        "files" => "files",
+        "tar" => "tar",
+        "url" => "url",
+        _ => "other",
+    })
+}
+
+fn normalize_shell(shell: clap_complete::Shell) -> &'static str {
+    match shell {
+        clap_complete::Shell::Bash => "bash",
+        clap_complete::Shell::Zsh => "zsh",
+        clap_complete::Shell::Fish => "fish",
+        clap_complete::Shell::PowerShell => "powershell",
+        clap_complete::Shell::Elvish => "elvish",
+        _ => "other",
+    }
+}
+
+pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
+    match cmd {
+        Command::Docs { action, .. } => CommandMeta {
+            command: match action {
+                Some(DocsCmd::List) | None => "docs list",
+                Some(DocsCmd::Search { .. }) => "docs search",
+                Some(DocsCmd::Show { .. }) => "docs show",
+            },
+            command_group: "docs",
+            target_mode_override: Some("none"),
+            ..Default::default()
+        },
+        Command::Tools { action } => CommandMeta {
+            command: match action {
+                ToolsCmd::List => "tools list",
+                ToolsCmd::Describe { .. } => "tools describe",
+                ToolsCmd::Call { .. } => "tools call",
+            },
+            command_group: "tools",
+            ..Default::default()
+        },
+        Command::Login(a) => CommandMeta {
+            command: "login",
+            command_group: "auth",
+            auth_method: Some(if a.api_key_stdin || global.api_key.is_some() {
+                "api_key"
+            } else if a.device || a.no_browser {
+                "device"
+            } else {
+                "browser"
+            }),
+            ..Default::default()
+        },
+        Command::Logout => CommandMeta {
+            command: "logout",
+            command_group: "auth",
+            ..Default::default()
+        },
+        Command::Whoami => CommandMeta {
+            command: "whoami",
+            command_group: "auth",
+            ..Default::default()
+        },
+        Command::Config { action } => CommandMeta {
+            command: match action {
+                ConfigCmd::Show => "config show",
+                ConfigCmd::Path => "config path",
+            },
+            command_group: "auth",
+            target_mode_override: Some("none"),
+            ..Default::default()
+        },
+        Command::Models { action } => CommandMeta {
+            command: match action {
+                ModelsCmd::List { .. } => "models list",
+                ModelsCmd::Get { .. } => "models get",
+            },
+            command_group: "train",
+            recipe: match action {
+                ModelsCmd::List { recipe } => normalize_recipe(recipe.as_deref()),
+                ModelsCmd::Get { .. } => None,
+            },
+            ..Default::default()
+        },
+        Command::Datasets { action } => match action {
+            DatasetsCmd::List { .. } => CommandMeta {
+                command: "datasets list",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Get { .. } => CommandMeta {
+                command: "datasets get",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Versions { .. } => CommandMeta {
+                command: "datasets versions",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::View { .. } => CommandMeta {
+                command: "datasets view",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Create { .. } => CommandMeta {
+                command: "datasets create",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Delete { .. } => CommandMeta {
+                command: "datasets delete",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Push { .. } => CommandMeta {
+                command: "datasets push",
+                command_group: "data",
+                format: Some("jsonl"),
+                ..Default::default()
+            },
+            DatasetsCmd::Records { .. } => CommandMeta {
+                command: "datasets records",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Record { .. } => CommandMeta {
+                command: "datasets record",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Render { .. } => CommandMeta {
+                command: "datasets render",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Score { .. } => CommandMeta {
+                command: "datasets score",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Filter { .. } => CommandMeta {
+                command: "datasets filter",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Import { source } => match source {
+                DatasetImportCmd::File(a) => CommandMeta {
+                    command: "datasets import file",
+                    command_group: "data",
+                    format: normalize_format(a.connector.as_deref().or(a.format.as_deref()))
+                        .or(Some("auto")),
+                    wait: Some(!a.wait.no_wait),
+                    ..Default::default()
+                },
+                DatasetImportCmd::Hf { wait, .. } => CommandMeta {
+                    command: "datasets import hf",
+                    command_group: "data",
+                    provider: Some("huggingface"),
+                    wait: Some(!wait.no_wait),
+                    ..Default::default()
+                },
+                DatasetImportCmd::Benchmark { wait, .. } => CommandMeta {
+                    command: "datasets import benchmark",
+                    command_group: "data",
+                    wait: Some(!wait.no_wait),
+                    ..Default::default()
+                },
+            },
+            DatasetsCmd::Imports { .. } => CommandMeta {
+                command: "datasets imports",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Download { .. } => CommandMeta {
+                command: "datasets download",
+                command_group: "data",
+                ..Default::default()
+            },
+        },
+        Command::Envs { action } => CommandMeta {
+            command: match action {
+                EnvsCmd::Init { .. } => "envs init",
+                EnvsCmd::FromGit { .. } => "envs from-git",
+                EnvsCmd::List { .. } => "envs list",
+                EnvsCmd::Get { .. } => "envs get",
+                EnvsCmd::Push { .. } => "envs push",
+                EnvsCmd::Pull { .. } => "envs pull",
+                EnvsCmd::Verify { .. } => "envs verify",
+                EnvsCmd::Shell { .. } => "envs shell",
+                EnvsCmd::Delete { .. } => "envs delete",
+                EnvsCmd::Import { .. } => "envs import",
+            },
+            command_group: "envs",
+            ..Default::default()
+        },
+        Command::Import(a) => CommandMeta {
+            command: "import",
+            command_group: "data",
+            format: normalize_format(a.connector.as_deref().or(a.format.as_deref()))
+                .or(Some("auto")),
+            wait: Some(!a.wait.no_wait),
+            ..Default::default()
+        },
+        Command::Imports { action } => CommandMeta {
+            command: match action {
+                ImportsCmd::List { .. } => "imports list",
+                ImportsCmd::Get { .. } => "imports get",
+                ImportsCmd::Wait { .. } => "imports wait",
+            },
+            command_group: "data",
+            ..Default::default()
+        },
+        Command::Render(_) => CommandMeta {
+            command: "render",
+            command_group: "data",
+            ..Default::default()
+        },
+        Command::Train(a) => CommandMeta {
+            command: if a.plan { "train plan" } else { "train" },
+            command_group: "train",
+            recipe: normalize_recipe(a.spec.recipe.as_deref()),
+            wait: Some(a.wait),
+            has_max_cost: Some(a.spec.max_cost_usd.is_some()),
+            has_trainfile: Some(a.spec.file.is_some()),
+            ..Default::default()
+        },
+        Command::Runs { action } => match action {
+            RunsCmd::Plan(spec) => CommandMeta {
+                command: "runs plan",
+                command_group: "train",
+                recipe: normalize_recipe(spec.recipe.as_deref()),
+                has_max_cost: Some(spec.max_cost_usd.is_some()),
+                has_trainfile: Some(spec.file.is_some()),
+                ..Default::default()
+            },
+            RunsCmd::Create(a) => CommandMeta {
+                command: if a.plan { "runs plan" } else { "runs create" },
+                command_group: "train",
+                recipe: normalize_recipe(a.spec.recipe.as_deref()),
+                wait: Some(a.wait),
+                has_max_cost: Some(a.spec.max_cost_usd.is_some()),
+                has_trainfile: Some(a.spec.file.is_some()),
+                ..Default::default()
+            },
+            RunsCmd::List { .. } => CommandMeta {
+                command: "runs list",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Counts { .. } => CommandMeta {
+                command: "runs counts",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Get { .. } => CommandMeta {
+                command: "runs get",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Watch { .. } => CommandMeta {
+                command: "runs watch",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::View { .. } => CommandMeta {
+                command: "runs view",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Metrics { .. } => CommandMeta {
+                command: "runs metrics",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Events { .. } => CommandMeta {
+                command: "runs events",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Deployments { .. } => CommandMeta {
+                command: "runs deployments",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Examples { .. } => CommandMeta {
+                command: "runs examples",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Checkpoints { .. } => CommandMeta {
+                command: "runs checkpoints",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Snapshots { action } => CommandMeta {
+                command: match action {
+                    RunSnapshotsCmd::List { .. } => "runs snapshots list",
+                    RunSnapshotsCmd::Release { .. } => "runs snapshots release",
+                },
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Cancel { .. } => CommandMeta {
+                command: "runs cancel",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Resume { wait, .. } => CommandMeta {
+                command: "runs resume",
+                command_group: "train",
+                wait: Some(*wait),
+                ..Default::default()
+            },
+            RunsCmd::Promote { .. } => CommandMeta {
+                command: "runs promote",
+                command_group: "train",
+                ..Default::default()
+            },
+            RunsCmd::Wait { .. } => CommandMeta {
+                command: "runs wait",
+                command_group: "train",
+                wait: Some(true),
+                ..Default::default()
+            },
+        },
+        Command::Eval(top) => match &top.action {
+            Some(LegacyEvalCmd::Plan(_)) => CommandMeta {
+                command: "eval plan",
+                command_group: "eval",
+                eval_mode: Some("dataset"),
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Create(a)) => CommandMeta {
+                command: "eval create",
+                command_group: "eval",
+                wait: Some(a.wait),
+                eval_mode: Some("dataset"),
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::List { .. }) => CommandMeta {
+                command: "eval list",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Get { .. }) => CommandMeta {
+                command: "eval get",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::View { .. }) => CommandMeta {
+                command: "eval view",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Wait { .. }) => CommandMeta {
+                command: "eval wait",
+                command_group: "eval",
+                wait: Some(true),
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Cancel { .. }) => CommandMeta {
+                command: "eval cancel",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Results { .. }) => CommandMeta {
+                command: "eval results",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Outputs { .. }) => CommandMeta {
+                command: "eval outputs",
+                command_group: "eval",
+                ..Default::default()
+            },
+            Some(LegacyEvalCmd::Failures { .. }) => CommandMeta {
+                command: "eval failures",
+                command_group: "eval",
+                ..Default::default()
+            },
+            None => CommandMeta {
+                command: if top.run.plan { "eval plan" } else { "eval" },
+                command_group: "eval",
+                wait: Some(top.run.wait),
+                eval_mode: Some("dataset"),
+                ..Default::default()
+            },
+        },
+        Command::Evals { action } => CommandMeta {
+            command: match action {
+                EvalsCmd::Plan(_) => "evals plan",
+                EvalsCmd::Create(_) => "evals create",
+                EvalsCmd::List { .. } => "evals list",
+                EvalsCmd::Get { .. } => "evals get",
+                EvalsCmd::View { .. } => "evals view",
+                EvalsCmd::Wait { .. } => "evals wait",
+                EvalsCmd::Cancel { .. } => "evals cancel",
+                EvalsCmd::Results { .. } => "evals results",
+                EvalsCmd::Outputs { .. } => "evals outputs",
+                EvalsCmd::Failures { .. } => "evals failures",
+            },
+            command_group: "eval",
+            wait: match action {
+                EvalsCmd::Create(a) => Some(a.wait),
+                EvalsCmd::Wait { .. } => Some(true),
+                _ => None,
+            },
+            ..Default::default()
+        },
+        Command::Artifacts { action } => match action {
+            ArtifactsCmd::List { .. } => CommandMeta {
+                command: "artifacts list",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::Get { .. } => CommandMeta {
+                command: "artifacts get",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::View { .. } => CommandMeta {
+                command: "artifacts view",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::Download {
+                url,
+                archive,
+                output,
+                ..
+            } => CommandMeta {
+                command: "artifacts download",
+                command_group: "artifacts",
+                format: Some(if *url {
+                    "url"
+                } else if archive.is_some() && output.is_none() {
+                    "tar"
+                } else {
+                    "files"
+                }),
+                ..Default::default()
+            },
+            ArtifactsCmd::Upload { import, .. } => CommandMeta {
+                command: "artifacts upload",
+                command_group: "artifacts",
+                format: normalize_format(Some(import.format.as_str())),
+                wait: Some(!import.wait.no_wait),
+                ..Default::default()
+            },
+            ArtifactsCmd::Import { import, .. } => CommandMeta {
+                command: "artifacts import",
+                command_group: "artifacts",
+                provider: Some("huggingface"),
+                format: normalize_format(Some(import.format.as_str())),
+                wait: Some(!import.wait.no_wait),
+                ..Default::default()
+            },
+            ArtifactsCmd::ListImports { .. } => CommandMeta {
+                command: "artifacts list-imports",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::GetImport { .. } => CommandMeta {
+                command: "artifacts get-import",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::WaitImport { .. } => CommandMeta {
+                command: "artifacts wait-import",
+                command_group: "artifacts",
+                wait: Some(true),
+                ..Default::default()
+            },
+        },
+        Command::Deploy(a) => CommandMeta {
+            command: "deploy",
+            command_group: "deploy",
+            wait: Some(!a.no_wait),
+            ..Default::default()
+        },
+        Command::Check(_) => CommandMeta {
+            command: "check",
+            command_group: "deploy",
+            ..Default::default()
+        },
+        Command::Checkpoints { action } => CommandMeta {
+            command: match action {
+                CheckpointsCmd::Get { .. } => "checkpoints get",
+                CheckpointsCmd::View { .. } => "checkpoints view",
+                CheckpointsCmd::Update { .. } => "checkpoints update",
+                CheckpointsCmd::Promote { .. } => "checkpoints promote",
+            },
+            command_group: "train",
+            ..Default::default()
+        },
+        Command::Keys { action } => CommandMeta {
+            command: match action {
+                KeysCmd::List { .. } => "keys list",
+                KeysCmd::Get { .. } => "keys get",
+                KeysCmd::Create { .. } => "keys create",
+                KeysCmd::Revoke { .. } => "keys revoke",
+            },
+            command_group: "auth",
+            ..Default::default()
+        },
+        Command::Usage(_) => CommandMeta {
+            command: "usage",
+            command_group: "auth",
+            ..Default::default()
+        },
+        Command::Integrations { action } => CommandMeta {
+            command: match action {
+                IntegrationsCmd::Add { .. } => "integrations add",
+                IntegrationsCmd::List { .. } => "integrations list",
+                IntegrationsCmd::Get { .. } => "integrations get",
+                IntegrationsCmd::Test { .. } => "integrations test",
+                IntegrationsCmd::Update { .. } => "integrations update",
+                IntegrationsCmd::Rm { .. } => "integrations rm",
+            },
+            command_group: "integrations",
+            provider: match action {
+                IntegrationsCmd::Add { provider, .. } => normalize_provider(Some(provider)),
+                IntegrationsCmd::List { provider, .. } => normalize_provider(provider.as_deref()),
+                _ => None,
+            },
+            ..Default::default()
+        },
+        Command::Sources { action } => CommandMeta {
+            command: match action {
+                SourcesCmd::Add { .. } => "sources add",
+                SourcesCmd::Get { .. } => "sources get",
+                SourcesCmd::Update { .. } => "sources update",
+                SourcesCmd::List { .. } => "sources list",
+                SourcesCmd::Sync { .. } => "sources sync",
+                SourcesCmd::Delete { .. } => "sources delete",
+            },
+            command_group: "sources",
+            provider: match action {
+                SourcesCmd::Add { provider, .. } => normalize_provider(provider.as_deref()),
+                _ => None,
+            },
+            wait: match action {
+                SourcesCmd::Sync { wait, .. } => Some(*wait),
+                _ => None,
+            },
+            ..Default::default()
+        },
+        Command::Ui(_) => CommandMeta {
+            command: "ui",
+            command_group: "ui",
+            ..Default::default()
+        },
+        Command::Doctor => CommandMeta {
+            command: "doctor",
+            command_group: "local",
+            ..Default::default()
+        },
+        Command::Completion { shell } => CommandMeta {
+            command: "completion",
+            command_group: "other",
+            target_mode_override: Some("none"),
+            shell: Some(normalize_shell(*shell)),
+            ..Default::default()
+        },
+        Command::Local { action } => match action {
+            LocalCmd::Up {
+                detach,
+                build,
+                dev_models,
+                gpu,
+                ..
+            } => CommandMeta {
+                command: "local up",
+                command_group: "local",
+                target_mode_override: Some("local"),
+                local_detach: Some(*detach),
+                local_build: Some(*build),
+                local_dev_models: Some(*dev_models),
+                local_gpu: Some(*gpu),
+                ..Default::default()
+            },
+            LocalCmd::Down { .. } => CommandMeta {
+                command: "local down",
+                command_group: "local",
+                target_mode_override: Some("local"),
+                ..Default::default()
+            },
+            LocalCmd::Status { .. } => CommandMeta {
+                command: "local status",
+                command_group: "local",
+                target_mode_override: Some("local"),
+                ..Default::default()
+            },
+            LocalCmd::Logs { .. } => CommandMeta {
+                command: "local logs",
+                command_group: "local",
+                target_mode_override: Some("local"),
+                ..Default::default()
+            },
+            LocalCmd::Reset { .. } => CommandMeta {
+                command: "local reset",
+                command_group: "local",
+                target_mode_override: Some("local"),
+                ..Default::default()
+            },
+        },
+        Command::Proxy(_) => CommandMeta {
+            command: "proxy",
+            command_group: "proxy",
+            ..Default::default()
+        },
+        Command::Telemetry { action } => CommandMeta {
+            command: match action {
+                TelemetryCmd::Status => "telemetry status",
+                TelemetryCmd::Enable => "telemetry enable",
+                TelemetryCmd::Disable => "telemetry disable",
+            },
+            command_group: "telemetry",
+            skip_telemetry: matches!(action, TelemetryCmd::Disable),
+            target_mode_override: Some("none"),
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_v4_format_is_valid() {
+        let u1 = generate_uuid_v4();
+        let u2 = generate_uuid_v4();
+        assert!(is_valid_uuid(&u1), "invalid uuid: {u1}");
+        assert!(is_valid_uuid(&u2), "invalid uuid: {u2}");
+        assert_ne!(u1, u2);
+        assert_eq!(u1.as_bytes()[14], b'4');
+        assert!(matches!(u1.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    }
+
+    #[test]
+    fn classify_target_urls() {
+        assert_eq!(classify_target_url("https://api.gradiated.com"), "cloud");
+        assert_eq!(
+            classify_target_url("https://staging.gradiated.com"),
+            "cloud"
+        );
+        assert_eq!(classify_target_url("http://127.0.0.1:18787"), "local");
+        assert_eq!(classify_target_url("http://localhost:8080"), "local");
+        assert_eq!(
+            classify_target_url("https://grad.example.com"),
+            "self_hosted"
+        );
+    }
+
+    #[test]
+    fn normalize_enums_never_echo_arbitrary_text() {
+        assert_eq!(normalize_recipe(Some("router")), Some("router"));
+        assert_eq!(
+            normalize_recipe(Some("decision-model")),
+            Some("decision-model")
+        );
+        assert_eq!(normalize_recipe(Some("secret-custom-name")), Some("other"));
+        assert_eq!(normalize_provider(Some("LangFuse")), Some("langfuse"));
+        assert_eq!(normalize_provider(Some("my-internal-host")), Some("other"));
+        assert_eq!(normalize_format(Some("otel")), Some("otel"));
+        assert_eq!(normalize_format(Some("/etc/passwd")), Some("other"));
+    }
+}

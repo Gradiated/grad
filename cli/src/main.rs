@@ -8,6 +8,7 @@ mod docs;
 mod local;
 mod oauth;
 mod output;
+mod telemetry;
 mod trainfile;
 mod tui;
 
@@ -50,6 +51,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Doctor => doctor::doctor(ctx).await,
         Command::Local { action } => local::local(ctx, action).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
+        Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::Completion { shell } => {
             // Into a buffer: clap_complete panics on a closed stdout (`grad completion zsh | head`).
             let mut script = Vec::new();
@@ -171,6 +173,9 @@ async fn main() -> ExitCode {
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
     let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
+    let started = std::time::Instant::now();
+    let telemetry_session =
+        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain);
     let result = tokio::select! {
         r = dispatch(cli, &ctx) => r,
         _ = tokio::signal::ctrl_c() => {
@@ -179,6 +184,9 @@ async fn main() -> ExitCode {
         }
     };
     oauth::drain_in_flight_refreshes().await;
+    if let Some(session) = telemetry_session {
+        session.finish(started.elapsed(), &result).await;
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

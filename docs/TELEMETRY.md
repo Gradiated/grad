@@ -1,0 +1,78 @@
+# Anonymous CLI Telemetry
+
+`grad` collects minimal, anonymous usage telemetry to help improve the CLI and quickstart experience.
+
+## Opting out
+
+You can disable telemetry at any time using any of these controls:
+
+```bash
+grad telemetry disable
+```
+
+Or via environment variables:
+
+```bash
+export DO_NOT_TRACK=1
+# or
+export GRAD_TELEMETRY_DISABLED=1
+```
+
+Check your current status (and anonymous install ID) with:
+
+```bash
+grad telemetry status
+```
+
+To inspect the exact JSON payload `grad` sends on each command, set:
+
+```bash
+export GRAD_TELEMETRY_DEBUG=1
+```
+
+## What is collected
+
+Each CLI invocation sends a single `cli_command` event to `https://api.gradiated.com/api/v1/cli/telemetry`:
+
+```json
+{
+  "install_id": "550e8400-e29b-41d4-a716-446655440000",
+  "event_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "event": "cli_command",
+  "properties": {
+    "command": "train",
+    "command_group": "train",
+    "cli_version": "0.3.0",
+    "os": "macos",
+    "arch": "aarch64",
+    "install_method": "homebrew",
+    "target_mode": "cloud",
+    "is_ci": false,
+    "is_tty": true,
+    "is_first_run": false,
+    "output_format": "human",
+    "duration_ms": 1420,
+    "exit_code": 0,
+    "outcome": "ok",
+    "error_kind": null,
+    "recipe": "router",
+    "wait": true,
+    "has_max_cost": true
+  }
+}
+```
+
+- **`install_id`**: a random UUIDv4 generated locally on first run and stored in `$XDG_CONFIG_HOME/gradiated/telemetry.json` (default `~/.config/gradiated/telemetry.json`). It is never linked to a Gradiated account or person profile.
+- **Core properties**: canonical command name, command group, CLI version, OS, CPU architecture, install method (`homebrew`, `cargo`, `binary`, `unknown`), coarse target mode (`cloud`, `self_hosted`, `local`, `none`), CI/TTY/first-run booleans, output format (`human` or `json`), duration, exit code, outcome (`ok`, `error`, `interrupted`), and coarse error category.
+- **Optional command-specific properties**: strict allowlisted enums and booleans only (such as `auth_method` on `login`, `recipe`/`wait`/`has_max_cost`/`has_trainfile` on `train`, `format` on `import`/`artifacts download`, `provider` on `integrations`/`sources`, `local_detach`/`local_build` on `local up`, and `shell` on `completion`).
+
+## What is never collected
+
+- IP addresses (never sent by the CLI, and discarded at ingestion without creating person profiles)
+- User accounts, emails, organization/workspace IDs, API keys, or OAuth tokens
+- File paths, dataset names, model names, custom server URLs, prompts, or raw CLI arguments
+- Error messages or stack traces
+
+## Performance & offline behavior
+
+Telemetry requests use a `300ms` timeout and ignore all network or server errors silently. Offline and air-gapped environments are never blocked or failed by telemetry.
