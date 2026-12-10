@@ -3,14 +3,14 @@
 # permissions below, and reply.yml only dispatches ai-review-gate.yml on main.
 #
 # reply.yml's one job requests exactly those permissions. It skips replies that
-# aren't on a Claude or Codex finding, then dispatches the gate with only `pr` and
-# `mode=review`. That run reviews head if it hasn't been reviewed. Every gate run,
-# gate-only ones included, re-checks every finding with an unanswered reply from
-# the PR author or a collaborator, so a reply that one run misses is answered by
-# the next run on that PR.
-# Replies on drafts are skipped here, like pushes to drafts; the review that runs
-# when the PR is marked ready re-checks them. GitHub doesn't run this event while
-# a PR conflicts with main; those replies are re-checked on the next push.
+# aren't on a Claude or Codex finding or that come from someone the gate wouldn't
+# trust, then dispatches the gate with only `pr` and `mode=review`. That run
+# reviews head if it hasn't been reviewed. Every gate run, gate-only ones
+# included, re-checks every finding with an unanswered trusted reply, so a reply
+# that one run misses is answered by the next run on that PR.
+# Replies on drafts are skipped, like pushes to drafts; the review that runs when
+# the PR is marked ready re-checks them. GitHub doesn't run this event while a PR
+# conflicts with main; those replies are re-checked on the next push.
 # See https://github.com/Gradiated/ai-review for full behavior and rules.
 name: AI review reply
 
@@ -25,20 +25,17 @@ jobs:
     # Human replies on open, non-draft, same-repo PRs into main. Fork PRs get a
     # read-only token here, so maintainers post a top-level PR comment with
     # `@gradiated-review` on those instead. Dependabot PRs are included because the
-    # gate's sweep reviews them.
-    # Trust: in a private repo everyone who can comment is trusted. In a public or
-    # internal one, only OWNER, MEMBER and COLLABORATOR replies count, the same
-    # rule the gate uses for decisions when it reads a thread.
+    # gate's sweep reviews them. reply.yml checks who replied: everyone counts in a
+    # private repo; elsewhere owners, members, collaborators and anyone with write
+    # access do, the same rule the gate uses when it reads a thread.
     if: >-
       github.event.comment.in_reply_to_id &&
       github.event.comment.user.type == 'User' &&
       github.event.pull_request.state == 'open' &&
       !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.repository.visibility == 'private' ||
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@e88f86091fc0d973ea808abb139a938d0da631e8 # v1.3.5
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@3651540099cfccd089dfe219962b114117b7aa26 # v1.3.6
     permissions:
       actions: write
       pull-requests: read

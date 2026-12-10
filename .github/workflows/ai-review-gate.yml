@@ -61,12 +61,13 @@ jobs:
         github.event.workflow_run.actor.login != 'dependabot[bot]' &&
         github.event.workflow_run.pull_requests[0] != null &&
         github.event.workflow_run.pull_requests[0].base.ref == 'main')
-    uses: Gradiated/ai-review/.github/workflows/review.yml@e88f86091fc0d973ea808abb139a938d0da631e8 # v1.3.5
+    uses: Gradiated/ai-review/.github/workflows/review.yml@3651540099cfccd089dfe219962b114117b7aa26 # v1.3.6
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
-    # there before any caller pins it. Reviews, approvals and replies in finding
-    # threads are posted with the GitHub App token review.yml mints, not
-    # GITHUB_TOKEN, so `pull-requests: read` is enough here.
+    # there before any caller pins it. As in v1.2.1, reviews, approvals and
+    # replies are posted with the GitHub App token review.yml mints from this
+    # repo's existing AI_REVIEW_APP_* settings, not with GITHUB_TOKEN, so
+    # `pull-requests: read` is enough here.
     permissions:
       actions: write
       contents: read
