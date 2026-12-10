@@ -226,7 +226,7 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 
 ## Interactive trainers and RL
 
-When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](docs/TRAINER_API.md).
+When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/custom-loops/).
 
 This splits the work into two: the training loop, data loading and any environment code run on your laptop or compute, and weight updates run on a cloud GPU - so you can do training runs without needing to manage your own training infrastructure.
 
@@ -263,7 +263,7 @@ Self-hosted `grad` keeps all prompts, traces, checkpoints, and weights inside yo
 
 We try to keep the external infrastructure dependencies to a minimum to keep things simple - the `grad` stack depends on Postgres, S3 and Redis.
 
-Read through the [self-hosting docs](docs/SELF_HOSTING.md) to get `grad` setup in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
+Read through the [self-hosting guide](https://gradiated.com/docs/training/self-hosting/) to get `grad` set up in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
 
 ### Local development
 
@@ -284,7 +284,7 @@ Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-b
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.2.0-alpha.25`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [`docs/CLI_TUI.md`](docs/CLI_TUI.md) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.2.0-alpha.25`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 
@@ -292,17 +292,18 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 
 | Guide | What it covers |
 | --- | --- |
-| [SDKs overview](sdks/README.md) | Choosing an SDK, shared guarantees, cross-language cheatsheet |
-| [Trainer API](docs/TRAINER_API.md) | Custom training loops, RL losses, snapshots, streaming, distillation |
-| [Environments & agent evals](docs/ENVIRONMENTS.md) | Tool environments, MCP, `SnapshotProxy`, CI regression gates |
-| [Local BYO evals & GEPA](docs/BYO_EVALS.md) | `RolloutProxy` / `grad proxy`, BYOK evals, GEPA prompt optimization |
-| [CLI & terminal UI](docs/CLI_TUI.md) | Live run monitor, inspecting runs/datasets, plain/JSON modes |
-| [Integrations & sources](docs/INTEGRATIONS.md) | Langfuse, LangSmith, Braintrust, PostHog, Hugging Face, W&B, MLflow |
-| [Artifact formats](docs/ARTIFACT_FORMATS.md) | Bundle envelope, schemas, reference loaders, upload/import validation |
-| [Self-hosting](docs/SELF_HOSTING.md) | Docker Compose, Helm, worker auth, TLS, monitoring, runbooks |
-| [Cloud mode](docs/CLOUD_MODE.md) | Cloud auth, billing, gateway evals, KMS, internal API |
-| [Architecture](docs/ARCHITECTURE.md) | System components, scaling boundaries, failure modes |
-| [Cookbook](examples/README.md) | 8 runnable Python recipes with offline `--dry-run` mode |
+| [Training overview](https://gradiated.com/docs/training/) | Quickstart, installing the CLI, and running your first job |
+| [Model router](https://gradiated.com/docs/training/recipes/router/) | Train a router that picks the cheapest model for each prompt |
+| [Decision models](https://gradiated.com/docs/training/recipes/decision-model/) | Train a fast model for categories, yes/no checks, and scores |
+| [Supervised fine-tuning (SFT)](https://gradiated.com/docs/training/recipes/sft/) | Fine-tune a small model on curated input/output examples |
+| [Trajectories & datasets](https://gradiated.com/docs/training/trajectories/) | Push chat logs, import from Hugging Face, and format datasets |
+| [Integrations](https://gradiated.com/docs/training/integrations/) | Sync traces and feedback from Langfuse, LangSmith, Braintrust, and PostHog |
+| [Deploying](https://gradiated.com/docs/training/deploying/) | Deploy to Gradiated Cloud or download weights for vLLM and SGLang |
+| [Trainer API](https://gradiated.com/docs/training/custom-loops/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
+| [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
+| [Paper library](https://gradiated.com/papers) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
+| [Training API reference](https://gradiated.com/docs/reference/training-api/) | HTTP endpoints, request schemas, and response formats |
+| [CLI reference](https://gradiated.com/docs/reference/cli/) | Commands for datasets, runs, trainers, integrations, and artifacts |
 
 ## Contributing
 
