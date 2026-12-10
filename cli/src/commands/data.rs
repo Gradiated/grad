@@ -273,7 +273,7 @@ fn print_dataset(out: &Out, d: &grad_sdk::Dataset) {
     ));
     out.line(format!("grad datasets export {} --format csv", d.name));
     out.line(format!("grad sources list --dataset {}", d.name));
-    out.line(format!("grad imports list --dataset {}", d.name));
+    out.line(format!("grad datasets imports list --dataset {}", d.name));
 }
 
 fn table_text(text: Option<&str>) -> String {
@@ -660,6 +660,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             out.line(format!("✓ Wrote {} to {}", name, written.display()));
             out.done(&json!({ "dataset": name, "path": written, "format": format }))
         }
+        DatasetsCmd::Imports { action } => imports(ctx, action).await,
         DatasetsCmd::Import { source } => match source {
             DatasetImportCmd::File(a) => import(ctx, a).await,
             DatasetImportCmd::Hf {
@@ -1112,11 +1113,14 @@ async fn finish_import(
             s.finish();
         }
         out.line(format!("✓ Queued import {} into {}", job.id, job.dataset));
-        out.line(format!("  Check it with: grad imports get {}", job.id));
+        out.line(format!(
+            "  Check it with: grad datasets imports get {}",
+            job.id
+        ));
         return out.done(&job);
     }
     on_interrupt(format!(
-        "stopped waiting; import {} keeps running (check it with `grad imports get {}`)",
+        "stopped waiting; import {} keeps running (check it with `grad datasets imports get {}`)",
         job.id, job.id
     ));
     let timeout = Duration::from_secs(wait.timeout);

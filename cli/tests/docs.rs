@@ -24,11 +24,17 @@ fn standard_help_is_the_discovery_entry_point() {
     let root = grad().arg("--help").output().unwrap();
     assert!(root.status.success());
     let help = String::from_utf8(root.stdout).unwrap();
-    assert!(help.contains("grad docs list"));
-    assert!(help.contains("grad docs search"));
+    assert!(help.contains("docs"));
+    assert!(help.contains("Browse and search offline documentation"));
     assert!(!help
         .lines()
         .any(|line| line.trim_start().starts_with("commands ")));
+
+    let docs_help = grad().args(["docs", "--help"]).output().unwrap();
+    assert!(docs_help.status.success());
+    let docs_help = String::from_utf8(docs_help.stdout).unwrap();
+    assert!(docs_help.contains("grad docs list"));
+    assert!(docs_help.contains("grad docs search"));
 
     let child = grad()
         .args(["runs", "examples", "--help"])
