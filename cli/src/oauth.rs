@@ -1258,10 +1258,10 @@ impl Drop for InFlightRefreshGuard {
     }
 }
 
-/// Wait briefly for any in-flight OAuth refresh-and-persist tasks to finish saving rotated
+/// Wait for any in-flight OAuth refresh-and-persist tasks to finish saving rotated
 /// credentials to `config.json` before the CLI exits (for example after Ctrl-C).
 pub async fn drain_in_flight_refreshes() {
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    let _ = tokio::time::timeout(TOKEN_TIMEOUT + Duration::from_secs(2), async {
         loop {
             let notified = IN_FLIGHT_REFRESH_NOTIFY.notified();
             if IN_FLIGHT_REFRESH_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1281,6 +1281,9 @@ pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
     pub identity: Option<TokenIdentity>,
+    /// Fallback positive binding for legacy opaque-token profiles that have neither
+    /// `oauth_session_id` nor JWT identity claims.
+    expected_refresh_token: std::sync::Mutex<Option<String>>,
     proactive_refresh_at: std::sync::Mutex<Option<SystemTime>>,
     disabled: std::sync::atomic::AtomicBool,
     refresh_gate: tokio::sync::Mutex<()>,
@@ -1298,6 +1301,9 @@ impl LoginSessionBinding {
             base_url: config::normalize_base_url(&base_url),
             session_id: profile_session_id(profile).map(str::to_string),
             identity: extract_token_identity(token),
+            expected_refresh_token: std::sync::Mutex::new(
+                non_empty(profile.refresh_token.as_deref()).map(str::to_string),
+            ),
             proactive_refresh_at: std::sync::Mutex::new(refresh_at),
             disabled: std::sync::atomic::AtomicBool::new(false),
             refresh_gate: tokio::sync::Mutex::new(()),
@@ -1312,6 +1318,12 @@ impl LoginSessionBinding {
         self.disabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.record_expires_at(None);
+    }
+
+    fn record_refresh_token(&self, rt: &str) {
+        if let Ok(mut guard) = self.expected_refresh_token.lock() {
+            *guard = Some(rt.to_string());
+        }
     }
 
     fn matches_session_id(&self, profile: &Profile) -> bool {
@@ -1331,6 +1343,20 @@ impl LoginSessionBinding {
         }
         if let Some(disk_tok) = non_empty(profile.access_token.as_deref()) {
             if !self.matches_token_identity(disk_tok) {
+                return false;
+            }
+        }
+        // When neither `oauth_session_id` nor JWT identity claims exist (legacy opaque-token
+        // profile), require the on-disk refresh token to still match our session's refresh token
+        // so a re-login from an older CLI into another workspace is never adopted.
+        if self.session_id.is_none() && self.identity.is_none() {
+            let expected = self
+                .expected_refresh_token
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let disk_rt = non_empty(profile.refresh_token.as_deref());
+            if expected.is_none() || disk_rt != expected.as_deref() {
                 return false;
             }
         }
@@ -1673,11 +1699,13 @@ async fn ensure_fresh_token_for(
         return Ok((RefreshOutcome::NotApplicable, None));
     }
 
+    let mut saved_refresh_token = None;
     if let Some(entry) = file.profiles.get_mut(&profile_name) {
         entry.access_token = Some(refreshed.access_token);
         // Keep existing refresh_token if the server omits one per RFC 6749 §6.
         if let Some(rt) = non_empty(refreshed.refresh_token.as_deref()) {
             entry.refresh_token = Some(rt.to_string());
+            saved_refresh_token = Some(rt.to_string());
         }
         entry.expires_at = new_expires_at;
         if let Some(sc) = non_empty(refreshed.scope.as_deref()) {
@@ -1688,6 +1716,9 @@ async fn ensure_fresh_token_for(
     }
 
     if let Some(b) = binding {
+        if let Some(rt) = saved_refresh_token.as_deref() {
+            b.record_refresh_token(rt);
+        }
         if !b.matches_token_identity(&new_access_token) {
             // Stop further mid-command refreshes on this client rather than switching
             // identities or repeatedly rotating tokens.
@@ -2192,5 +2223,23 @@ mod tests {
         assert!(binding.needs_proactive_refresh(SystemTime::now()));
         binding.record_expires_at(None);
         assert!(!binding.needs_proactive_refresh(SystemTime::now()));
+
+        // Legacy opaque-token profile without session_id requires the refresh token to match.
+        let legacy = Profile {
+            base_url: Some("https://api.example".into()),
+            access_token: Some("grada_opaque_a".into()),
+            refresh_token: Some("gradr_legacy_a".into()),
+            ..Default::default()
+        };
+        let legacy_binding = LoginSessionBinding::from_profile(
+            "https://api.example".into(),
+            &legacy,
+            "grada_opaque_a",
+        );
+        assert!(legacy_binding.matches_profile(&legacy));
+        let mut legacy_relogged = legacy.clone();
+        legacy_relogged.access_token = Some("grada_opaque_b".into());
+        legacy_relogged.refresh_token = Some("gradr_legacy_b".into());
+        assert!(!legacy_binding.matches_profile(&legacy_relogged));
     }
 }
