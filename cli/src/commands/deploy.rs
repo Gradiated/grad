@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use super::Ctx;
 use crate::cli::DeployArgs;
 use crate::output::{CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_USAGE};
+use crate::tui::inline::{highlight_curl, kv_lines, sanitize_inline_text, Paint, Spinner};
 
 mod examples;
 mod smoke;
@@ -147,10 +148,24 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let cred = deployments().credential().await?;
     let deadline = Instant::now() + Duration::from_secs(a.timeout);
     let wait = !a.no_wait;
-    out.note(format!(
-        "Publishing {} as a version of {}/{}",
-        artifact.id, cred.organization_slug, model
-    ));
+    let served = format!("{}/{}", cred.organization_slug, model);
+    let paint_err = Paint::for_stderr(out, ctx.global.plain);
+    let spinner = Spinner::start(
+        out,
+        ctx.global.plain,
+        format!(
+            "Publishing {} {} {}",
+            sanitize_inline_text(&artifact.id),
+            paint_err.dim("→"),
+            sanitize_inline_text(&served)
+        ),
+    );
+    if !spinner.is_active() {
+        out.note(format!(
+            "Publishing {} as a version of {}",
+            artifact.id, served
+        ));
+    }
 
     // Publish, again while serving couldn't test it yet: each publish tests the version.
     let (mut version, created) = loop {
@@ -164,12 +179,22 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             .await?;
         let q = p.version.qualification.clone().unwrap_or_default();
         match q.outcome.as_str() {
-            "rejected" => return Err(rejected(&p.version.name, q.detail.as_deref())),
+            "rejected" => {
+                spinner.finish();
+                return Err(rejected(&p.version.name, q.detail.as_deref()));
+            }
             "pending" if wait && Instant::now() < deadline => {
-                out.note("Waiting for serving capacity to load and test it...");
+                if spinner.is_active() {
+                    spinner.set_message("Waiting for serving capacity to load and test it…");
+                } else {
+                    out.note("Waiting for serving capacity to load and test it...");
+                }
                 tokio::time::sleep(poll_interval()).await;
             }
-            "pending" if wait => return Err(timed_out(&a)),
+            "pending" if wait => {
+                spinner.finish();
+                return Err(timed_out(&a));
+            }
             _ => break (p.version, p.created),
         }
     };
@@ -184,10 +209,11 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     } else {
         "pending"
     };
-    let served = format!("{}/{}", cred.organization_slug, model);
     let pinned = format!("{}/{}", served, version.name);
+    let will_promote = a.promote || (a.smoke_state.is_none() && !a.no_promote);
     let smoke_result = if let Some((smoke, key)) = smoke {
         if a.version.as_deref() != Some(version.name.as_str()) || tested != "passed" {
+            spinner.finish();
             return Err(CliError::new(
                 EXIT_CONFLICT,
                 "deploy_smoke_target_unavailable",
@@ -196,11 +222,21 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 ),
             ));
         }
+        if spinner.is_active() {
+            spinner.set_message(if will_promote {
+                "Running serving smoke check & promoting to production"
+            } else {
+                "Running serving smoke check"
+            });
+        }
         Some(smoke.run(c.base_url(), key, &pinned, deadline).await?)
     } else {
         None
     };
-    if a.promote || (a.smoke_state.is_none() && !a.no_promote) {
+    if will_promote {
+        if spinner.is_active() {
+            spinner.set_message("Promoting to production");
+        }
         loop {
             match deployments()
                 .promote(&cred.workspace_id, &model, &version.id)
@@ -212,59 +248,63 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                     break;
                 }
                 Err(e) if e.status() == 409 => {
-                    return Err(rejected(&version.name, Some(&e.to_string())))
+                    spinner.finish();
+                    return Err(rejected(&version.name, Some(&e.to_string())));
                 }
                 Err(e) if e.status() == 503 && wait && Instant::now() < deadline => {
-                    out.note("Waiting for serving capacity to test it before promoting...");
+                    if spinner.is_active() {
+                        spinner.set_message(
+                            "Waiting for serving capacity to test it before promoting…",
+                        );
+                    } else {
+                        out.note("Waiting for serving capacity to test it before promoting...");
+                    }
                     tokio::time::sleep(poll_interval()).await;
                 }
-                Err(e) if e.status() == 503 && wait => return Err(timed_out(&a)),
+                Err(e) if e.status() == 503 && wait => {
+                    spinner.finish();
+                    return Err(timed_out(&a));
+                }
                 Err(e) if e.status() == 503 => {
                     status = "pending";
                     break;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    spinner.finish();
+                    return Err(e.into());
+                }
             }
         }
     }
+    spinner.finish();
 
     let call_as = if status == "production" && smoke_result.is_none() {
         &served
     } else {
         &pinned
     };
+    let endpoint = examples::endpoint_url(c.base_url(), &artifact);
     let (curl, python) = examples::call_snippets(c.base_url(), call_as, &artifact);
-    out.kv(&[
-        ("model", served.clone()),
-        (
-            "version",
-            format!(
-                "{} ({})",
-                version.name,
-                if created { "new" } else { "already published" }
-            ),
-        ),
-        ("artifact", artifact.id.clone()),
-        ("status", status.to_string()),
-    ]);
-    match status {
-        "production" => out.note(format!("✓ {} serves {} in production", served, version.name)),
-        "available" if smoke_result.is_some() => out.note(format!("✓ Pinned inference passed for {pinned}. Add --promote to the smoke command to make this version production.")),
-        "available" => out.note(format!(
-            "✓ Tested on serving; promote it with `grad deploy {}` (without --no-promote), or call it pinned as {}",
-            a.reference, pinned
-        )),
-        _ => out.note(format!(
-            "Serving hasn't tested it yet: run `grad deploy {}` again to wait for it.",
-            a.reference
-        )),
+    let paint = Paint::for_out(out, ctx.global.plain);
+    for line in format_deploy_lines(
+        &DeploySummary {
+            reference: &a.reference,
+            served: &served,
+            pinned: &pinned,
+            version: &version.name,
+            created,
+            artifact: &artifact,
+            endpoint: &endpoint,
+            status,
+            smoked: smoke_result.is_some(),
+            call_as,
+            curl: &curl,
+            python: &python,
+        },
+        paint,
+    ) {
+        out.line(line);
     }
-    out.line("");
-    out.line("Call it:");
-    out.line("");
-    out.line(&curl);
-    out.line("");
-    out.line(&python);
     let mut result = json!({
         "model": served,
         "pinned_model": pinned,
@@ -280,6 +320,207 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     out.done(&result)
 }
 
+struct DeploySummary<'a> {
+    reference: &'a str,
+    served: &'a str,
+    pinned: &'a str,
+    version: &'a str,
+    created: bool,
+    artifact: &'a Artifact,
+    endpoint: &'a str,
+    status: &'a str,
+    smoked: bool,
+    call_as: &'a str,
+    curl: &'a str,
+    python: &'a str,
+}
+
+fn format_deploy_lines(s: &DeploySummary<'_>, paint: Paint) -> Vec<String> {
+    let mut lines = Vec::new();
+    let headline = match s.status {
+        "production" => format!(
+            "  {} {} {}",
+            paint.green("✓"),
+            paint.bold(s.served),
+            paint.green("live in production")
+        ),
+        "available" if s.smoked => format!(
+            "  {} {} {}",
+            paint.green("✓"),
+            paint.bold(s.pinned),
+            paint.green("passed smoke check")
+        ),
+        "available" => format!(
+            "  {} {} {}",
+            paint.green("✓"),
+            paint.bold(s.served),
+            paint.cyan("tested on serving")
+        ),
+        _ => format!(
+            "  {} {} {}",
+            paint.yellow("•"),
+            paint.bold(s.served),
+            paint.yellow("pending serving check")
+        ),
+    };
+    lines.push(String::new());
+    lines.push(headline);
+    lines.push(String::new());
+
+    let version_note = if s.created {
+        "(new)"
+    } else {
+        "(already published)"
+    };
+    let artifact_meta = if s.artifact.base_model.is_empty() {
+        format!("({})", s.artifact.format)
+    } else {
+        format!("({} · {})", s.artifact.format, s.artifact.base_model)
+    };
+    let rows = vec![
+        ("model", s.served.to_string()),
+        (
+            "version",
+            format!("{} {}", s.version, paint.dim(version_note)),
+        ),
+        (
+            "artifact",
+            format!("{} {}", s.artifact.id, paint.dim(artifact_meta)),
+        ),
+        ("endpoint", paint.cyan(s.endpoint)),
+    ];
+    lines.extend(kv_lines(&rows, paint));
+
+    match s.status {
+        "production" => {}
+        "available" if s.smoked => {
+            lines.push(String::new());
+            lines.push(format!(
+                "  {}",
+                paint.dim("Add --promote to the smoke command to make this version production.")
+            ));
+        }
+        "available" => {
+            lines.push(String::new());
+            lines.push(format!(
+                "  {}",
+                paint.dim(format!(
+                    "Promote it with `grad deploy {}` (without --no-promote), or call it pinned as {}.",
+                    s.reference, s.pinned
+                ))
+            ));
+        }
+        _ => {
+            lines.push(String::new());
+            lines.push(format!(
+                "  {}",
+                paint.dim(format!(
+                    "Serving hasn't tested it yet: run `grad deploy {}` again to wait for it.",
+                    s.reference
+                ))
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!("  {}", paint.dim("Call it:")));
+    let highlighted = highlight_curl(s.curl, s.call_as, paint);
+    for line in highlighted.lines() {
+        lines.push(format!("    {line}"));
+    }
+
+    if !s.python.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("  {}", paint.dim("Python:")));
+        lines.push(String::new());
+        for line in s.python.lines() {
+            lines.push(line.to_string());
+        }
+    }
+
+    lines
+}
+
 fn version_json(v: &ModelVersion) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deploy_summary_matches_demo_layout() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "id": "yoda@2026-12-08-1",
+            "name": "yoda",
+            "version": "2026-12-08-1",
+            "base_model": "qwen/qwen3-0.6b",
+            "recipe_kind": "sft",
+            "format": "peft_lora"
+        }))
+        .unwrap();
+        let endpoint = examples::endpoint_url("https://api.gradiated.com", &artifact);
+        let (curl, python) =
+            examples::call_snippets("https://api.gradiated.com", "acme/yoda", &artifact);
+        let summary = DeploySummary {
+            reference: "yoda@latest",
+            served: "acme/yoda",
+            pinned: "acme/yoda/2026-12-08-1",
+            version: "2026-12-08-1",
+            created: true,
+            artifact: &artifact,
+            endpoint: &endpoint,
+            status: "production",
+            smoked: false,
+            call_as: "acme/yoda",
+            curl: &curl,
+            python: &python,
+        };
+
+        let plain = format_deploy_lines(&summary, Paint::plain()).join("\n");
+        assert!(
+            plain.contains("  ✓ acme/yoda live in production"),
+            "{plain}"
+        );
+        assert!(plain.contains("    model     acme/yoda"), "{plain}");
+        assert!(
+            plain.contains("    version   2026-12-08-1 (new)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("    artifact  yoda@2026-12-08-1 (peft_lora · qwen/qwen3-0.6b)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("    endpoint  https://api.gradiated.com/v1/chat/completions"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("  Call it:\n    curl https://api.gradiated.com/v1/chat/completions"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("      -d '{\"model\":\"acme/yoda\""),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("\nimport os\nfrom openai import OpenAI\n"),
+            "python snippet must be printed at column 0:\n{plain}"
+        );
+
+        let colored = format_deploy_lines(&summary, Paint::colored()).join("\n");
+        assert!(
+            colored.contains("\x1b[32mlive in production\x1b[0m"),
+            "{colored}"
+        );
+        assert!(
+            colored.contains("\x1b[36mhttps://api.gradiated.com/v1/chat/completions\x1b[0m"),
+            "{colored}"
+        );
+        assert!(
+            colored.contains("\x1b[33m$GRADIATED_API_KEY\x1b[0m"),
+            "{colored}"
+        );
+    }
 }

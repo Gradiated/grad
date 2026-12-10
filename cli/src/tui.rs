@@ -40,6 +40,7 @@ use crate::output::{compact, num, pct, thousands, usd, CliError};
 
 use wire::{AttemptKind, Gpu, Phase, RunEvent};
 
+pub mod inline;
 pub mod trainer;
 
 // ---------------------------------------------------------------- palette
@@ -828,6 +829,18 @@ impl Model {
             .iter()
             .filter_map(|s| s.eval.map(|e| (s.step, e)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Earliest finite held-out eval loss observed during the run (step, eval_loss).
+    pub(crate) fn initial_eval_loss(&self) -> Option<(i64, f64)> {
+        self.samples
+            .iter()
+            .filter_map(|s| {
+                s.eval
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| (s.step, v))
+            })
+            .next()
     }
 
     /// The server's pinned best checkpoint, or (mid-run, before it pins one)
@@ -1903,8 +1916,8 @@ fn confirm(f: &mut Frame, area: Rect, m: &Model) {
 
 /// How following ended.
 pub enum Outcome {
-    /// The run reached a terminal status.
-    Finished(Run),
+    /// The run reached a terminal status, along with the earliest observed held-out eval loss (step, loss).
+    Finished(Run, Option<(i64, f64)>),
     /// The user pressed `q` or Ctrl-C; the run keeps going.
     Detached(Run),
     /// `--timeout` elapsed first.
@@ -2181,7 +2194,10 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
             break Ok(Outcome::TimedOut(model.run.clone()));
         }
         if terminal_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
-            break Ok(Outcome::Finished(model.run.clone()));
+            break Ok(Outcome::Finished(
+                model.run.clone(),
+                model.initial_eval_loss(),
+            ));
         }
         let mut next = first;
         let mut out = None;
@@ -2191,7 +2207,10 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
                     let done = matches!(*ev, RunEvent::Completed { .. });
                     model.apply_event(*ev);
                     if done {
-                        out = Some(Ok(Outcome::Finished(model.run.clone())));
+                        out = Some(Ok(Outcome::Finished(
+                            model.run.clone(),
+                            model.initial_eval_loss(),
+                        )));
                     }
                 }
                 Msg::Run(r) => {

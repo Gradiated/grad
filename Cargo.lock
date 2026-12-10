@@ -673,6 +673,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tokio",
+ "unicode-width",
  "url",
 ]
 
