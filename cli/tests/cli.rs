@@ -1410,7 +1410,9 @@ fn progress_jsonl_watch_flushes_metrics_before_the_run_can_finish() {
         .env("HOME", &sb.dir)
         .env("XDG_CONFIG_HOME", sb.dir.join("xdg"))
         .env("GRADIATED_BASE_URL", &srv.url)
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("GRADIATED_API_KEY", "grad_cli_test")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_PROFILE")
         .args([
             "runs",
@@ -1489,7 +1491,9 @@ fn a_closed_stdout_pipe_neither_panics_nor_fails_grad() {
         .env("XDG_CONFIG_HOME", sb.dir.join("xdg"))
         .env("GRAD_RETRY_BASE_MS", "1")
         .env("GRADIATED_BASE_URL", &srv.url)
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("GRADIATED_API_KEY", "grad_cli_test")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_PROFILE")
         .args([
             "train",
@@ -5553,6 +5557,7 @@ fn ctrl_c_while_waiting_exits_130_and_says_the_run_continues() {
             "--wait",
         ])
         .env("GRADIATED_BASE_URL", &srv.url)
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("GRADIATED_API_KEY", "k")
         .env("XDG_CONFIG_HOME", sb.path("xdg"))
         .stdout(std::process::Stdio::piped())

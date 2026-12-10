@@ -20,6 +20,7 @@ fn grad(server: &MockServer, args: &[&str]) -> String {
         .env("XDG_CONFIG_HOME", &sandbox)
         .env_remove("GRADIATED_PROFILE")
         .env("GRAD_RETRY_BASE_MS", "1")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .args(["--base-url", &server.url, "--api-key", "grad_cli_test"])
         .args(["runs", "examples", "run_fixture"])
         .args(args)

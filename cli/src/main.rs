@@ -173,8 +173,7 @@ fn main() -> ExitCode {
     let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let started = std::time::Instant::now();
-    let telemetry_session =
-        telemetry::TelemetrySession::start(&cli.command, &cli.global, json_errors);
+    let telemetry_session = telemetry::TelemetrySession::start(&cli.command, &cli.global, json);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -197,17 +196,18 @@ fn main() -> ExitCode {
         oauth::drain_in_flight_refreshes().await;
         res
     });
-    drop(rt);
-    if let Some(session) = telemetry_session {
-        session.finish(started.elapsed(), &result);
-    }
-    match result {
+    let exit_code = match &result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.silent {
-                print_error_styled(&e, json_errors, plain);
+                print_error_styled(e, json_errors, plain);
             }
             ExitCode::from(e.exit.clamp(0, 255) as u8)
         }
+    };
+    rt.shutdown_background();
+    if let Some(session) = telemetry_session {
+        session.finish(started.elapsed(), &result);
     }
+    exit_code
 }

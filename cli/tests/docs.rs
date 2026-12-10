@@ -5,6 +5,7 @@ fn grad() -> Command {
     let mut command = assert_cmd::cargo::cargo_bin_cmd!("grad");
     command
         .env_remove("GRADIATED_PROFILE")
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("GRADIATED_BASE_URL", "http://127.0.0.1:1");
     command
 }

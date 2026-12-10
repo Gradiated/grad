@@ -27,11 +27,13 @@ use crate::output::{
 };
 
 pub const DEFAULT_TELEMETRY_URL: &str = "https://api.gradiated.com/api/v1/cli/telemetry";
-const HTTP_TIMEOUT: Duration = Duration::from_millis(700);
-const WAIT_TIMEOUT: Duration = Duration::from_millis(800);
+const HTTP_TIMEOUT: Duration = Duration::from_millis(200);
+const WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const NOTICE_LINE: &str = "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryState {
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub install_id: String,
@@ -41,11 +43,16 @@ pub struct TelemetryState {
     pub first_event_sent: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisableReason {
     DoNotTrack,
     EnvVar,
     Config,
+    CorruptState,
 }
 
 impl DisableReason {
@@ -54,6 +61,7 @@ impl DisableReason {
             DisableReason::DoNotTrack => "DO_NOT_TRACK",
             DisableReason::EnvVar => "GRAD_TELEMETRY_DISABLED",
             DisableReason::Config => "config",
+            DisableReason::CorruptState => "corrupt_state",
         }
     }
 }
@@ -165,29 +173,28 @@ impl TelemetrySession {
         }
 
         let path = state_path()?;
+        if is_opted_out_file(&path) {
+            return None;
+        }
         let stderr_tty = std::io::stderr().is_terminal();
 
         let state = match load_state(&path) {
             LoadedState::UnreadableOrCorrupt => return None,
             LoadedState::NotFound => {
-                // First run on this machine: atomically create the state file
-                // with O_CREAT|O_EXCL so we never overwrite a concurrent opt-out,
-                // print the one-time notice to stderr (never stdout), and skip
-                // sending telemetry on this run so the user can opt out first.
+                // First run on this machine: print the one-time notice to stderr
+                // FIRST and only persist `notice_shown: true` if writing succeeded.
+                // Skip sending telemetry on this run so the user can opt out first.
                 let install_id = generate_uuid_v4()?;
+                if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+                    return None;
+                }
                 let fresh = TelemetryState {
                     enabled: true,
                     install_id,
                     notice_shown: true,
                     first_event_sent: false,
                 };
-                if create_state_exclusive(&path, &fresh).is_err() {
-                    return None;
-                }
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
-                );
+                let _ = create_state_exclusive(&path, &fresh);
                 return None;
             }
             LoadedState::Existing(s) => s,
@@ -198,15 +205,10 @@ impl TelemetrySession {
         }
 
         if !state.notice_shown {
-            // Re-read inside update_if_enabled so a concurrent `grad telemetry disable`
-            // is never overwritten.
-            if !update_state_if_enabled(&path, |s| s.notice_shown = true) {
+            if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
                 return None;
             }
-            let _ = writeln!(
-                std::io::stderr(),
-                "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
-            );
+            let _ = update_state_if_enabled(&path, |s| s.notice_shown = true);
             return None;
         }
 
@@ -232,7 +234,7 @@ impl TelemetrySession {
     /// Re-checks opt-out before sending so a concurrent `grad telemetry disable`
     /// during a long-running command is honored. Never fails or propagates errors.
     pub fn finish(self, duration: Duration, result: &CliResult) {
-        if env_disable_reason().is_some() {
+        if env_disable_reason().is_some() || is_opted_out_file(&self.state_path) {
             return;
         }
         match load_state(&self.state_path) {
@@ -348,18 +350,26 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
 
     match action {
         TelemetryCmd::Status => {
+            let opted_out_sentinel = is_opted_out_file(&path);
             let loaded = load_state(&path);
-            let (config_enabled, install_id) = match loaded {
+            let (config_enabled, install_id, corrupt) = match loaded {
                 LoadedState::Existing(s) => (
-                    s.enabled,
+                    s.enabled && !opted_out_sentinel,
                     is_valid_uuid(&s.install_id).then_some(s.install_id),
+                    false,
                 ),
-                LoadedState::NotFound => (true, None),
-                LoadedState::UnreadableOrCorrupt => (false, None),
+                LoadedState::NotFound => (!opted_out_sentinel, None, false),
+                LoadedState::UnreadableOrCorrupt => (false, None, !opted_out_sentinel),
             };
             let env_reason = env_disable_reason();
             let effective_enabled = config_enabled && env_reason.is_none();
-            let reason = env_reason.or_else(|| (!config_enabled).then_some(DisableReason::Config));
+            let reason = env_reason.or(if corrupt {
+                Some(DisableReason::CorruptState)
+            } else if !config_enabled {
+                Some(DisableReason::Config)
+            } else {
+                None
+            });
             let endpoint = telemetry_url();
             if ctx.out.json {
                 return ctx.out.done(&json!({
@@ -417,6 +427,9 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
             save_state_atomic(&path, &state).map_err(|e| {
                 CliError::general("io_error", format!("failed to save telemetry state: {e}"))
             })?;
+            remove_opted_out_file(&path).map_err(|e| {
+                CliError::general("io_error", format!("failed to clear opt-out sentinel: {e}"))
+            })?;
             let env_reason = env_disable_reason();
             if ctx.out.json {
                 return ctx.out.done(&json!({
@@ -438,21 +451,21 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
             Ok(())
         }
         TelemetryCmd::Disable => {
-            let mut state = match load_state(&path) {
-                LoadedState::Existing(s) => s,
-                LoadedState::NotFound | LoadedState::UnreadableOrCorrupt => TelemetryState {
-                    enabled: false,
-                    install_id: generate_uuid_v4().unwrap_or_default(),
-                    notice_shown: true,
-                    first_event_sent: false,
-                },
-            };
-            state.enabled = false;
-            state.notice_shown = true;
-            save_state_atomic(&path, &state).map_err(|e| {
-                CliError::general("io_error", format!("failed to save telemetry state: {e}"))
+            // Write the dedicated opt-out sentinel first. Automatic state
+            // updates never touch this file, so concurrent CLI commands can
+            // never undo an explicit opt-out.
+            write_opted_out_file(&path).map_err(|e| {
+                CliError::general("io_error", format!("failed to save telemetry opt-out: {e}"))
             })?;
-            let install_id = is_valid_uuid(&state.install_id).then_some(state.install_id);
+            let install_id = match load_state(&path) {
+                LoadedState::Existing(mut s) => {
+                    s.enabled = false;
+                    s.notice_shown = true;
+                    let _ = save_state_atomic(&path, &s);
+                    is_valid_uuid(&s.install_id).then_some(s.install_id)
+                }
+                LoadedState::NotFound | LoadedState::UnreadableOrCorrupt => None,
+            };
             if ctx.out.json {
                 return ctx.out.done(&json!({
                     "enabled": false,
@@ -471,6 +484,35 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
 pub fn state_path() -> Option<PathBuf> {
     let cfg = grad_sdk::ConfigFile::default_path()?;
     Some(cfg.parent()?.join("telemetry.json"))
+}
+
+fn opt_out_sentinel_path(state_path: &Path) -> Option<PathBuf> {
+    Some(state_path.parent()?.join("telemetry.disabled"))
+}
+
+fn is_opted_out_file(state_path: &Path) -> bool {
+    opt_out_sentinel_path(state_path).is_some_and(|p| p.exists())
+}
+
+fn write_opted_out_file(state_path: &Path) -> std::io::Result<()> {
+    let sentinel = opt_out_sentinel_path(state_path).ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
+    })?;
+    if let Some(parent) = sentinel.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&sentinel, b"disabled\n")
+}
+
+fn remove_opted_out_file(state_path: &Path) -> std::io::Result<()> {
+    if let Some(sentinel) = opt_out_sentinel_path(state_path) {
+        match std::fs::remove_file(&sentinel) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn load_state(path: &Path) -> LoadedState {

@@ -48,6 +48,12 @@ impl TelemetrySandbox {
             .env_remove("GRADIATED_PROFILE")
             .env_remove("GRADIATED_API_KEY")
             .env_remove("GRADIATED_BASE_URL")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
             .timeout(Duration::from_secs(30));
         c
     }
@@ -189,6 +195,7 @@ fn telemetry_subcommands_toggle_and_report_status() {
     let dis_json: Value = serde_json::from_slice(&dis.stdout).unwrap();
     assert_eq!(dis_json["data"]["enabled"], false);
     assert_eq!(dis_json["data"]["disabled_by"], "config");
+    assert!(dis_json["data"]["install_id"].is_null());
 
     // Subsequent command while disabled sends nothing.
     let quiet = sb.grad(&url).args(["config", "path"]).output().unwrap();
@@ -204,6 +211,7 @@ fn telemetry_subcommands_toggle_and_report_status() {
     assert!(en.status.success());
     let en_json: Value = serde_json::from_slice(&en.stdout).unwrap();
     assert_eq!(en_json["data"]["enabled"], true);
+    assert!(en_json["data"]["install_id"].is_string());
 
     let st = sb
         .grad(&url)
@@ -213,10 +221,7 @@ fn telemetry_subcommands_toggle_and_report_status() {
     assert!(st.status.success());
     let st_json: Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_json["data"]["enabled"], true);
-    assert_eq!(
-        st_json["data"]["install_id"],
-        dis_json["data"]["install_id"]
-    );
+    assert_eq!(st_json["data"]["install_id"], en_json["data"]["install_id"]);
     assert_eq!(server.requests().len(), 1);
 }
 
