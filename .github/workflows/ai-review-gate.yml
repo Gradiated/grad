@@ -32,9 +32,13 @@ permissions: {}
 concurrency:
   # Isolate issue_comment and cancelled/fork/Dependabot/non-main workflow_run
   # events so unauthorized or skipped runs never collide with or cancel an
-  # in-flight PR review. The trade-off: an `@gradiated-review` run can overlap
-  # a run for the same PR, and if both re-check the same reply, it gets two
-  # answers. Nothing is lost, and the latest answer is the one the gate uses.
+  # in-flight PR review. Trust can't be checked in a concurrency key, so this is
+  # deliberate even though it allows rare overlaps:
+  # - An `@gradiated-review` run can run alongside another run for the same PR
+  #   and review a head, or answer a reply, a second time. The latest answer counts.
+  # - In the per-PR group, a newer dispatch (a push, a reply) replaces a queued
+  #   one, even a manual `force` dispatch. Every run re-checks open replies, and
+  #   a `/review --force` comment runs in its own group, so it can't be replaced.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
