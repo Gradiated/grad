@@ -838,14 +838,12 @@ export const createRunLifecycle = (
             plan.estimated_cost_usd - plan.cost_breakdown.eval_usd,
           );
           const precheckCostUsd =
-            request.max_cost_usd !== undefined
-              ? Number(
-                  (
-                    Math.min(trainingEstimateUsd, request.max_cost_usd) +
-                    plan.cost_breakdown.eval_usd
-                  ).toFixed(6),
-                )
-              : plan.estimated_cost_usd;
+            request.max_cost_usd === undefined
+              ? plan.estimated_cost_usd
+              : plan.cost_breakdown.eval_usd === 0
+                ? Math.min(plan.estimated_cost_usd, request.max_cost_usd)
+                : Math.min(trainingEstimateUsd, request.max_cost_usd) +
+                  plan.cost_breakdown.eval_usd;
           const check = await deps.billing.checkCanStartRun(
             workspaceId,
             precheckCostUsd,

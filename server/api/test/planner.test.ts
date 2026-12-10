@@ -1577,6 +1577,19 @@ describe("planRun", () => {
     expect(offPolicy.warnings.join(" ")).toMatch(
       /teacher 'anthropic\/claude-x' answers each prompt/,
     );
+    const crossFamilyOffPolicy = planRun(
+      request({
+        kind: "distill",
+        model: "qwen/qwen3.5-4b",
+        teacher: "qwen/qwen3-8b",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog, datasetVersion: 3, labeling },
+    );
+    expect(crossFamilyOffPolicy.warnings.join(" ")).not.toMatch(
+      /smaller than the student/,
+    );
     expect(() =>
       plan(
         { kind: "distill", teacher: "x/y", rollout: { kind: "off_policy" } },

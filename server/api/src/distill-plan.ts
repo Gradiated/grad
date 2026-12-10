@@ -128,13 +128,21 @@ const onPolicyTeacher = (
 const smallerTeacherWarning = (
   teacher: TrainableModel | undefined,
   student: TrainableModel,
-): string[] =>
-  teacher &&
-  teacher.price_per_million_tokens_usd < student.price_per_million_tokens_usd
+): string[] => {
+  if (!teacher) return [];
+
+  const smaller =
+    teacher.min_gpu_memory_gb !== null && student.min_gpu_memory_gb !== null
+      ? teacher.min_gpu_memory_gb < student.min_gpu_memory_gb
+      : teacher.price_per_million_tokens_usd <
+        student.price_per_million_tokens_usd;
+
+  return smaller
     ? [
         `Teacher '${teacher.id}' is smaller than the student '${student.id}'; distillation usually copies a larger model.`,
       ]
     : [];
+};
 
 export const planDistill = (
   request: PlanRunRequest,
@@ -210,7 +218,7 @@ export const planDistill = (
       model: teacher.id,
       price_per_million_tokens: teacher.price_per_million_tokens_usd,
       estimated_tokens: teacherTokens,
-      estimated_cost_usd: Number(teacherCost.toFixed(4)),
+      estimated_cost_usd: Number(teacherCost.toFixed(6)),
     },
     warnings: smallerTeacherWarning(teacher, student),
   };
