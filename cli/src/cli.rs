@@ -75,18 +75,18 @@ pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -
     let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
 
     let _ = writeln!(out);
-    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[0]));
-    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[1]));
+    let _ = writeln!(out, "  {}", paint.bold(G_LOGO[0]));
+    let _ = writeln!(out, "  {}", paint.bold(G_LOGO[1]));
     let _ = writeln!(
         out,
         "  {}    {}  {}",
-        paint.white_bold(G_LOGO[2]),
-        paint.white_bold("grad"),
+        paint.bold(G_LOGO[2]),
+        paint.bold("grad"),
         paint.dim(format!("v{version}"))
     );
-    let _ = writeln!(out, "  {}    {}", paint.white_bold(G_LOGO[3]), about);
-    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[4]));
-    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[5]));
+    let _ = writeln!(out, "  {}    {}", paint.bold(G_LOGO[3]), about);
+    let _ = writeln!(out, "  {}", paint.bold(G_LOGO[4]));
+    let _ = writeln!(out, "  {}", paint.bold(G_LOGO[5]));
     let _ = writeln!(out);
     let _ = writeln!(
         out,

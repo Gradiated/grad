@@ -12,7 +12,7 @@ mod trainfile;
 mod tui;
 
 use clap::{CommandFactory, FromArgMatches};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use cli::{Cli, Command};
@@ -69,7 +69,7 @@ async fn main() -> ExitCode {
             !v.is_empty()
                 && !matches!(
                     v.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
+                    "0" | "false" | "f" | "no" | "n" | "off"
                 )
         });
     let explicit_help = argv
@@ -87,7 +87,7 @@ async fn main() -> ExitCode {
         && !tui::inline::no_color()
         && std::env::var("TERM").map_or(true, |t| t != "dumb");
 
-    let mut cmd = Cli::command();
+    let mut cmd = Cli::command().bin_name("grad");
     if plain_requested || json_requested {
         cmd = cmd.color(clap::ColorChoice::Never);
     }
@@ -95,8 +95,8 @@ async fn main() -> ExitCode {
     cmd = cmd.override_help(root_help);
 
     let cli = match cmd
-        .try_get_matches_from(&argv)
-        .and_then(|m| Cli::from_arg_matches(&m))
+        .try_get_matches_from_mut(&argv)
+        .and_then(|m| Cli::from_arg_matches(&m).map_err(|e| e.format(&mut cmd)))
     {
         Ok(c) => c,
         Err(e) => {
@@ -113,9 +113,9 @@ async fn main() -> ExitCode {
                 ) && e.render().to_string().contains(cli::G_LOGO[0])
                 {
                     if e.use_stderr() {
-                        eprintln!();
+                        let _ = writeln!(std::io::stderr());
                     } else {
-                        println!();
+                        let _ = writeln!(std::io::stdout());
                     }
                 }
                 let _ = e.print();
@@ -148,9 +148,10 @@ async fn main() -> ExitCode {
                     .to_string()
                     .starts_with("error: 'grad' requires a subcommand")
             {
-                eprintln!("error: 'grad' requires a subcommand but one was not provided\n");
-                eprintln!("Usage: grad [OPTIONS] <COMMAND>\n");
-                eprintln!("For more information, try '--help'.");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: 'grad' requires a subcommand but one was not provided\n\nUsage: grad [OPTIONS] <COMMAND>\n\nFor more information, try '--help'."
+                );
                 return ExitCode::from(output::EXIT_USAGE as u8);
             }
             let _ = e.print();
