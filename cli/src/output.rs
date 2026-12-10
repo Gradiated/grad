@@ -29,9 +29,10 @@ pub struct CliError {
     pub hint: Option<String>,
     /// Extra machine-readable context (e.g. the failed run).
     pub data: Option<Value>,
-    /// For an API error, what a person reads first (the server's detail) and the
-    /// request it came from; `message` keeps the full text for JSON and logs.
-    pub human: Option<(String, String)>,
+    /// For an API error, what a person reads first (the server's detail) and optional
+    /// request metadata (`None` for known user-actionable errors so terminal output stays clean,
+    /// `Some(...)` for unknown or server errors); `message` keeps the full text for JSON and logs.
+    pub human: Option<(String, Option<String>)>,
 }
 
 impl CliError {
@@ -234,6 +235,7 @@ impl From<SdkError> for CliError {
             SdkError::Validation(b) => b.errors.clone().map(|e| json!({ "errors": e })),
             _ => None,
         };
+        let show_request_context = hint.is_none() || e.status() >= 500;
         let message = e.to_string();
         let human = e.api().map(|b| {
             let head = format!("{} {}: {} {}", b.method, b.url, b.status, b.code);
@@ -251,7 +253,7 @@ impl From<SdkError> for CliError {
             } else {
                 clean_error_text(text)
             };
-            (text, context)
+            (text, show_request_context.then_some(context))
         });
         CliError {
             exit,
@@ -566,6 +568,35 @@ pub fn print_error(e: &CliError, json_mode: bool) {
     print_error_styled(e, json_mode, false);
 }
 
+/// Format a CLI error into human-readable lines.
+pub fn format_error_lines(e: &CliError, paint: crate::tui::inline::Paint) -> Vec<String> {
+    let err_label = if paint.color {
+        paint.bold(paint.red("error:"))
+    } else {
+        "error:".to_string()
+    };
+    let hint_label = if paint.color {
+        paint.bold(paint.cyan("hint:"))
+    } else {
+        "hint:".to_string()
+    };
+    let mut lines = Vec::new();
+    match &e.human {
+        Some((text, Some(context))) => {
+            lines.push(format!("{} {}", err_label, text));
+            lines.push(format!("  {}", paint.dim(format!("({})", context))));
+        }
+        Some((text, None)) => {
+            lines.push(format!("{} {}", err_label, text));
+        }
+        None => lines.push(format!("{} {}", err_label, clean_error_text(&e.message))),
+    }
+    if let Some(h) = &e.hint {
+        lines.push(format!("{} {}", hint_label, h));
+    }
+    lines
+}
+
 /// Print an error to stderr with native ANSI styling when stderr is an interactive TTY
 /// and `plain` is false.
 pub fn print_error_styled(e: &CliError, json_mode: bool, plain: bool) {
@@ -578,25 +609,8 @@ pub fn print_error_styled(e: &CliError, json_mode: bool, plain: bool) {
     }
     let out = Out::new(false);
     let paint = crate::tui::inline::Paint::for_stderr(&out, plain);
-    let err_label = if paint.color {
-        paint.bold(paint.red("error:"))
-    } else {
-        "error:".to_string()
-    };
-    let hint_label = if paint.color {
-        paint.bold(paint.cyan("hint:"))
-    } else {
-        "hint:".to_string()
-    };
-    match &e.human {
-        Some((text, context)) => {
-            eprintln!("{} {}", err_label, text);
-            eprintln!("  {}", paint.dim(format!("({})", context)));
-        }
-        None => eprintln!("{} {}", err_label, clean_error_text(&e.message)),
-    }
-    if let Some(h) = &e.hint {
-        eprintln!("{} {}", hint_label, h);
+    for line in format_error_lines(e, paint) {
+        eprintln!("{}", line);
     }
 }
 
@@ -905,6 +919,63 @@ mod tests {
         assert_eq!(
             clean_error_text("something unexpected happened"),
             "something unexpected happened"
+        );
+    }
+
+    #[test]
+    fn known_errors_omit_bracketed_http_context_while_unknown_errors_keep_it() {
+        let mk = |status: u16, code: &str, detail: &str| {
+            Box::new(grad_sdk::ApiErrorBody {
+                status,
+                code: code.into(),
+                title: "err".into(),
+                detail: detail.into(),
+                request_id: Some("req_abc".into()),
+                errors: None,
+                method: "POST".into(),
+                url: "https://api.gradiated.com/v1/deployments/models/yoda/versions".into(),
+                retry_after: None,
+                problem: None,
+            })
+        };
+
+        let known = CliError::from(SdkError::Conflict(mk(
+            409,
+            "model_name_taken",
+            "Another workspace in this organization already has a model with this name.",
+        )));
+        let rendered_known =
+            format_error_lines(&known, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(!rendered_known.contains("(409"), "{rendered_known}");
+        assert!(!rendered_known.contains("request_id"), "{rendered_known}");
+        assert!(rendered_known.contains("hint:"), "{rendered_known}");
+
+        let unknown = CliError::from(SdkError::NotFound(mk(
+            404,
+            "artifact_not_found",
+            "Artifact 'missing@latest' not found.",
+        )));
+        let rendered_unknown =
+            format_error_lines(&unknown, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(
+            rendered_unknown.contains("(404 artifact_not_found from POST "),
+            "{rendered_unknown}"
+        );
+        assert!(
+            rendered_unknown.contains("request_id req_abc"),
+            "{rendered_unknown}"
+        );
+
+        let server = CliError::from(SdkError::Server(mk(
+            503,
+            "cloud_auth_unavailable",
+            "Gradiated Cloud authentication unavailable.",
+        )));
+        let rendered_server =
+            format_error_lines(&server, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(
+            rendered_server.contains("(503 cloud_auth_unavailable from POST "),
+            "{rendered_server}"
         );
     }
 }

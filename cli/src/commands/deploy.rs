@@ -104,20 +104,18 @@ fn deploy_error(
                 .to_ascii_lowercase()
                 .contains("already has a hosted model");
             let mut err = CliError::from(e);
-            if let Some((_, context)) = err.human.take() {
-                let headline = if hosted {
-                    format!(
-                        "Model name '{}' is already used by a hosted model in your organization.",
-                        served
-                    )
-                } else {
-                    format!(
-                        "Model name '{}' is already used by another workspace in your organization.",
-                        served
-                    )
-                };
-                err.human = Some((headline, context));
-            }
+            let headline = if hosted {
+                format!(
+                    "Model name '{}' is already used by a hosted model in your organization.",
+                    served
+                )
+            } else {
+                format!(
+                    "Model name '{}' is already used by another workspace in your organization.",
+                    served
+                )
+            };
+            err.human = Some((headline, None));
             return err.hint(format!(
                 "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name:\n  grad deploy {reference} --model <other-name>"
             ));
@@ -649,7 +647,11 @@ mod tests {
             problem: None,
         }));
         let err = deploy_error(taken, "yoda@2026-12-10-1", &artifact, "yoda", "acme");
-        let (headline, _) = err.human.as_ref().unwrap();
+        let (headline, context) = err.human.as_ref().unwrap();
+        assert!(
+            context.is_none(),
+            "known deploy error should omit HTTP context: {context:?}"
+        );
         assert!(
             headline.contains("acme/yoda") && headline.contains("another workspace"),
             "{headline}"
@@ -674,6 +676,11 @@ mod tests {
         }));
         // Even when the user passed a run ID as `reference`, the download hint uses the resolved artifact ID.
         let err = deploy_error(unservable, "run_123", &artifact, "wahle", "acme");
+        let (_, context) = err.human.as_ref().unwrap();
+        assert!(
+            context.is_none(),
+            "known deploy error should omit HTTP context: {context:?}"
+        );
         let hint = err.hint.as_deref().unwrap();
         assert!(
             hint.contains("grad artifacts download yoda@2026-12-10-1 --output ./wahle"),
