@@ -32,7 +32,9 @@ permissions: {}
 concurrency:
   # Isolate issue_comment and cancelled/fork/Dependabot/non-main workflow_run
   # events so unauthorized or skipped runs never collide with or cancel an
-  # in-flight PR review.
+  # in-flight PR review. The trade-off: an `@gradiated-review` run can overlap
+  # a run for the same PR, and if both re-check the same reply, it gets two
+  # answers. Nothing is lost, and the latest answer is the one the gate uses.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
@@ -62,7 +64,9 @@ jobs:
     uses: Gradiated/ai-review/.github/workflows/review.yml@e88f86091fc0d973ea808abb139a938d0da631e8 # v1.3.5
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
-    # there before any caller pins it.
+    # there before any caller pins it. Reviews, approvals and replies in finding
+    # threads are posted with the GitHub App token review.yml mints, not
+    # GITHUB_TOKEN, so `pull-requests: read` is enough here.
     permissions:
       actions: write
       contents: read
