@@ -69,6 +69,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
+        telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -198,7 +199,7 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let started = std::time::Instant::now();
     let telemetry_session =
-        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain);
+        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain || json_errors);
     let result = tokio::select! {
         r = dispatch(cli, &ctx) => r,
         _ = tokio::signal::ctrl_c() => {

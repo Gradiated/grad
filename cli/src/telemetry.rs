@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -475,6 +476,40 @@ struct DetachedSendJob {
     state_path: PathBuf,
     is_first_run: bool,
     body: String,
+}
+
+/// Close any inherited file descriptors > 2 on Unix before the detached
+/// telemetry worker builds its Tokio runtime or opens sockets, so callers
+/// holding extra pipes (e.g. FD 3+) do not wait on this worker for EOF.
+pub fn close_inherited_fds() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        let dir_path = if Path::new("/proc/self/fd").is_dir() {
+            "/proc/self/fd"
+        } else if Path::new("/dev/fd").is_dir() {
+            "/dev/fd"
+        } else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir_path) else {
+            return;
+        };
+        let fds: Vec<i32> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&fd| fd > 2)
+            .collect();
+        for fd in fds {
+            // SAFETY: closing inherited FDs > 2 at startup of a dedicated worker
+            // process before Tokio or reqwest opens any descriptors.
+            unsafe {
+                let _ = close(fd);
+            }
+        }
+    }
 }
 
 /// Internal entry point for `grad __telemetry-send`. Reads one serialized
