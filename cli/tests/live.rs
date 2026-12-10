@@ -675,6 +675,7 @@ fn grad_pty(
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("TERM", "xterm-256color")
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")

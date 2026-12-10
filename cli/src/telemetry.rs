@@ -22,7 +22,7 @@ use crate::cli::{
 };
 use crate::commands::Ctx;
 use crate::output::{
-    CliError, CliResult, EXIT_AUTH, EXIT_CONFLICT, EXIT_ERROR_RATE, EXIT_INTERRUPTED,
+    CliError, CliResult, EXIT_AUTH, EXIT_CONFLICT, EXIT_ERROR, EXIT_ERROR_RATE, EXIT_INTERRUPTED,
     EXIT_NOT_FOUND, EXIT_REGRESSION, EXIT_RUN_FAILED, EXIT_UNAVAILABLE, EXIT_USAGE,
 };
 
@@ -149,6 +149,11 @@ pub struct TelemetrySession {
     state_path: PathBuf,
     install_id: String,
     is_first_run: bool,
+    /// When true, this interactive run should print the one-time notice after
+    /// the command finishes (so full-screen TUI commands have exited alternate
+    /// screen) and persist `notice_shown: true` without sending an event yet.
+    show_notice_only: bool,
+    create_fresh_state: bool,
     meta: CommandMeta,
     target_mode: &'static str,
     output_format: &'static str,
@@ -159,9 +164,8 @@ pub struct TelemetrySession {
 
 impl TelemetrySession {
     /// Initialize telemetry for this invocation. Returns `None` when disabled,
-    /// when the command should not emit telemetry, when the state file cannot be
-    /// safely read/persisted, or on the first-run notice invocation (so users
-    /// can opt out before any event is sent).
+    /// when the command should not emit telemetry, or when non-interactive and
+    /// the first-run notice has not yet been displayed.
     pub fn start(command: &Command, global: &Global, json: bool, plain: bool) -> Option<Self> {
         let meta = extract_command_meta(command, global);
         if meta.skip_telemetry {
@@ -178,53 +182,35 @@ impl TelemetrySession {
         let stderr_tty = std::io::stderr().is_terminal();
         let can_show_notice = stderr_tty && !json && !plain;
 
-        let state = match load_state(&path) {
+        let (state, show_notice_only, create_fresh_state) = match load_state(&path) {
             LoadedState::UnreadableOrCorrupt => return None,
             LoadedState::NotFound => {
-                // Keep notice pending and suppress telemetry until it can be
-                // displayed on an interactive terminal (or the user explicitly
-                // runs `grad telemetry enable`).
                 if !can_show_notice {
                     return None;
                 }
                 let install_id = generate_uuid_v4()?;
-                // Ensure the config directory is writable (with 0700 on Unix)
-                // before printing so read-only environments don't repeat the notice.
-                if ensure_private_config_dir(&path).is_err() {
-                    return None;
-                }
-                if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
-                    return None;
-                }
                 let fresh = TelemetryState {
                     enabled: true,
                     install_id,
                     notice_shown: true,
                     first_event_sent: false,
                 };
-                let _ = create_state_exclusive(&path, &fresh);
-                return None;
+                (fresh, true, true)
             }
-            LoadedState::Existing(s) => s,
+            LoadedState::Existing(s) => {
+                if !s.enabled || !is_valid_uuid(&s.install_id) {
+                    return None;
+                }
+                if !s.notice_shown {
+                    if !can_show_notice {
+                        return None;
+                    }
+                    (s, true, false)
+                } else {
+                    (s, false, false)
+                }
+            }
         };
-
-        if !state.enabled || !is_valid_uuid(&state.install_id) {
-            return None;
-        }
-
-        if !state.notice_shown {
-            if !can_show_notice {
-                return None;
-            }
-            if ensure_private_config_dir(&path).is_err() {
-                return None;
-            }
-            if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
-                return None;
-            }
-            let _ = update_state_if_enabled(&path, |s| s.notice_shown = true);
-            return None;
-        }
 
         let target_mode = meta
             .target_mode_override
@@ -234,6 +220,8 @@ impl TelemetrySession {
             state_path: path,
             install_id: state.install_id,
             is_first_run: !state.first_event_sent,
+            show_notice_only,
+            create_fresh_state,
             meta,
             target_mode,
             output_format: if json { "json" } else { "human" },
@@ -250,6 +238,31 @@ impl TelemetrySession {
         if env_disable_reason().is_some() || is_opted_out_file(&self.state_path) {
             return;
         }
+
+        if self.show_notice_only {
+            // Print the notice AFTER the command finishes so full-screen TUI
+            // commands have restored the normal screen, and persist only after
+            // writing the notice succeeds.
+            if ensure_private_config_dir(&self.state_path).is_err() {
+                return;
+            }
+            if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+                return;
+            }
+            if self.create_fresh_state {
+                let fresh = TelemetryState {
+                    enabled: true,
+                    install_id: self.install_id,
+                    notice_shown: true,
+                    first_event_sent: false,
+                };
+                let _ = create_state_exclusive(&self.state_path, &fresh);
+            } else {
+                let _ = update_state_if_enabled(&self.state_path, |s| s.notice_shown = true);
+            }
+            return;
+        }
+
         match load_state(&self.state_path) {
             LoadedState::Existing(s) if s.enabled && is_valid_uuid(&s.install_id) => {}
             _ => return,
@@ -260,7 +273,11 @@ impl TelemetrySession {
         let (exit_code, outcome, error_kind) = match result {
             Ok(()) => (0u8, "ok", None),
             Err(err) => {
-                let code = err.exit.clamp(0, 255) as u8;
+                let code = if (1..=255).contains(&err.exit) {
+                    err.exit as u8
+                } else {
+                    EXIT_ERROR as u8
+                };
                 let outcome = if err.exit == EXIT_INTERRUPTED {
                     "interrupted"
                 } else {
@@ -1313,7 +1330,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             ArtifactsCmd::Upload { import, .. } => CommandMeta {
                 command: "artifacts upload",
                 command_group: "artifacts",
-                format: normalize_format(Some(import.format.as_str())),
                 wait: Some(!import.wait.no_wait),
                 ..Default::default()
             },
@@ -1321,7 +1337,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command: "artifacts import",
                 command_group: "artifacts",
                 provider: Some("huggingface"),
-                format: normalize_format(Some(import.format.as_str())),
                 wait: Some(!import.wait.no_wait),
                 ..Default::default()
             },

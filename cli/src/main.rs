@@ -66,7 +66,8 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let json_requested = argv.iter().any(|a| a == "--json");
     let plain_requested = argv.iter().any(|a| a == "--plain")
@@ -175,12 +176,7 @@ fn main() -> ExitCode {
         );
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
     if matches!(cli.command, Command::InternalTelemetrySend) {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            rt.block_on(telemetry::run_detached_sender());
-        }
+        telemetry::run_detached_sender().await;
         return ExitCode::SUCCESS;
     }
 
@@ -189,29 +185,14 @@ fn main() -> ExitCode {
     let started = std::time::Instant::now();
     let telemetry_session =
         telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain);
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = CliError::general("runtime_error", format!("failed to start runtime: {e}"));
-            print_error_styled(&err, json_errors, plain);
-            return ExitCode::from(output::EXIT_ERROR as u8);
+    let result = tokio::select! {
+        r = dispatch(cli, &ctx) => r,
+        _ = tokio::signal::ctrl_c() => {
+            let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
+            Err(CliError::interrupted(msg))
         }
     };
-    let result = rt.block_on(async {
-        let res = tokio::select! {
-            r = dispatch(cli, &ctx) => r,
-            _ = tokio::signal::ctrl_c() => {
-                let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
-                Err(CliError::interrupted(msg))
-            }
-        };
-        oauth::drain_in_flight_refreshes().await;
-        res
-    });
-    let interrupted = matches!(&result, Err(e) if e.exit == output::EXIT_INTERRUPTED);
+    oauth::drain_in_flight_refreshes().await;
     let exit_code = match &result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -228,11 +209,6 @@ fn main() -> ExitCode {
     };
     if let Some(session) = telemetry_session {
         session.finish(started.elapsed(), &result);
-    }
-    if interrupted {
-        rt.shutdown_timeout(std::time::Duration::from_millis(200));
-    } else {
-        drop(rt);
     }
     exit_code
 }
