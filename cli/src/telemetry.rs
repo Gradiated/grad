@@ -27,7 +27,8 @@ use crate::output::{
 };
 
 pub const DEFAULT_TELEMETRY_URL: &str = "https://api.gradiated.com/api/v1/cli/telemetry";
-const SEND_TIMEOUT: Duration = Duration::from_millis(300);
+const HTTP_TIMEOUT: Duration = Duration::from_millis(700);
+const WAIT_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryState {
@@ -82,7 +83,6 @@ pub struct CommandMeta {
     pub wait: Option<bool>,
     pub has_max_cost: Option<bool>,
     pub has_trainfile: Option<bool>,
-    pub shell: Option<&'static str>,
     pub eval_mode: Option<&'static str>,
 }
 
@@ -134,13 +134,12 @@ struct TelemetryProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     has_trainfile: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    shell: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     eval_mode: Option<&'static str>,
 }
 
 /// Active telemetry session prepared before dispatching a command.
 pub struct TelemetrySession {
+    state_path: PathBuf,
     install_id: String,
     is_first_run: bool,
     meta: CommandMeta,
@@ -156,7 +155,7 @@ impl TelemetrySession {
     /// when the command should not emit telemetry, when the state file cannot be
     /// safely read/persisted, or on the first-run notice invocation (so users
     /// can opt out before any event is sent).
-    pub fn start(command: &Command, global: &Global, json: bool, plain: bool) -> Option<Self> {
+    pub fn start(command: &Command, global: &Global, json: bool) -> Option<Self> {
         let meta = extract_command_meta(command, global);
         if meta.skip_telemetry {
             return None;
@@ -168,11 +167,13 @@ impl TelemetrySession {
         let path = state_path()?;
         let stderr_tty = std::io::stderr().is_terminal();
 
-        let mut state = match load_state(&path) {
+        let state = match load_state(&path) {
             LoadedState::UnreadableOrCorrupt => return None,
             LoadedState::NotFound => {
-                // First run on this machine: persist state and print the notice
-                // without sending telemetry yet, so the user can opt out first.
+                // First run on this machine: atomically create the state file
+                // with O_CREAT|O_EXCL so we never overwrite a concurrent opt-out,
+                // print the one-time notice to stderr (never stdout), and skip
+                // sending telemetry on this run so the user can opt out first.
                 let install_id = generate_uuid_v4()?;
                 let fresh = TelemetryState {
                     enabled: true,
@@ -180,15 +181,13 @@ impl TelemetrySession {
                     notice_shown: true,
                     first_event_sent: false,
                 };
-                if save_state_atomic(&path, &fresh).is_err() {
+                if create_state_exclusive(&path, &fresh).is_err() {
                     return None;
                 }
-                if stderr_tty && !json && !plain {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
-                    );
-                }
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
+                );
                 return None;
             }
             LoadedState::Existing(s) => s,
@@ -199,25 +198,16 @@ impl TelemetrySession {
         }
 
         if !state.notice_shown {
-            state.notice_shown = true;
-            if save_state_atomic(&path, &state).is_err() {
+            // Re-read inside update_if_enabled so a concurrent `grad telemetry disable`
+            // is never overwritten.
+            if !update_state_if_enabled(&path, |s| s.notice_shown = true) {
                 return None;
             }
-            if stderr_tty && !json && !plain {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
-                );
-            }
+            let _ = writeln!(
+                std::io::stderr(),
+                "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out."
+            );
             return None;
-        }
-
-        let is_first_run = !state.first_event_sent;
-        if is_first_run {
-            state.first_event_sent = true;
-            if save_state_atomic(&path, &state).is_err() {
-                return None;
-            }
         }
 
         let target_mode = meta
@@ -225,8 +215,9 @@ impl TelemetrySession {
             .unwrap_or_else(|| resolve_target_mode(global));
 
         Some(Self {
+            state_path: path,
             install_id: state.install_id,
-            is_first_run,
+            is_first_run: !state.first_event_sent,
             meta,
             target_mode,
             output_format: if json { "json" } else { "human" },
@@ -237,9 +228,17 @@ impl TelemetrySession {
     }
 
     /// Record the command outcome and send the event with a strict wall-clock
-    /// bound (300ms) on a detached OS thread so a hanging DNS lookup never
-    /// blocks `#[tokio::main]` shutdown. Never fails or propagates errors.
+    /// bound on a detached OS thread so a hanging DNS lookup never blocks exit.
+    /// Re-checks opt-out before sending so a concurrent `grad telemetry disable`
+    /// during a long-running command is honored. Never fails or propagates errors.
     pub fn finish(self, duration: Duration, result: &CliResult) {
+        if env_disable_reason().is_some() {
+            return;
+        }
+        match load_state(&self.state_path) {
+            LoadedState::Existing(s) if s.enabled && is_valid_uuid(&s.install_id) => {}
+            _ => return,
+        }
         let Some(event_id) = generate_uuid_v4() else {
             return;
         };
@@ -287,7 +286,6 @@ impl TelemetrySession {
                 wait: self.meta.wait,
                 has_max_cost: self.meta.has_max_cost,
                 has_trainfile: self.meta.has_trainfile,
-                shell: self.meta.shell,
                 eval_mode: self.meta.eval_mode,
             },
         };
@@ -301,34 +299,44 @@ impl TelemetrySession {
         }
 
         let endpoint = self.endpoint;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<bool>();
         let _ = std::thread::Builder::new()
             .name("grad-telemetry".into())
             .spawn(move || {
+                let mut sent_ok = false;
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     rt.block_on(async {
                         if let Ok(client) = reqwest::Client::builder()
-                            .timeout(SEND_TIMEOUT)
+                            .timeout(HTTP_TIMEOUT)
                             .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
                             .build()
                         {
-                            let _ = client
+                            if let Ok(resp) = client
                                 .post(&endpoint)
                                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                                 .body(body)
                                 .send()
-                                .await;
+                                .await
+                            {
+                                sent_ok = resp.status().is_success();
+                            }
                         }
                     });
                 }
-                let _ = tx.send(());
+                let _ = tx.send(sent_ok);
             });
-        // Wait at most SEND_TIMEOUT; if DNS or network hangs, exit immediately
+        // Wait at most WAIT_TIMEOUT; if DNS or network hangs, exit immediately
         // and let the OS reap the detached thread.
-        let _ = rx.recv_timeout(SEND_TIMEOUT);
+        if let Ok(true) = rx.recv_timeout(WAIT_TIMEOUT) {
+            if self.is_first_run {
+                let _ = update_state_if_enabled(&self.state_path, |s| {
+                    s.first_event_sent = true;
+                });
+            }
+        }
     }
 }
 
@@ -481,6 +489,35 @@ fn load_state(path: &Path) -> LoadedState {
         Err(err) if err.kind() == ErrorKind::NotFound => LoadedState::NotFound,
         Err(_) => LoadedState::UnreadableOrCorrupt,
     }
+}
+
+fn create_state_exclusive(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(body.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Re-read the current state file and apply `mutate` only if the file is still
+/// valid and `enabled == true`. Prevents overwriting a concurrent `grad telemetry disable`.
+fn update_state_if_enabled(path: &Path, mutate: impl FnOnce(&mut TelemetryState)) -> bool {
+    let LoadedState::Existing(mut current) = load_state(path) else {
+        return false;
+    };
+    if !current.enabled || !is_valid_uuid(&current.install_id) {
+        return false;
+    }
+    mutate(&mut current);
+    save_state_atomic(path, &current).is_ok()
 }
 
 fn save_state_atomic(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
@@ -723,17 +760,6 @@ fn normalize_format(format: Option<&str>) -> Option<&'static str> {
         "url" => "url",
         _ => "other",
     })
-}
-
-fn normalize_shell(shell: clap_complete::Shell) -> &'static str {
-    match shell {
-        clap_complete::Shell::Bash => "bash",
-        clap_complete::Shell::Zsh => "zsh",
-        clap_complete::Shell::Fish => "fish",
-        clap_complete::Shell::PowerShell => "powershell",
-        clap_complete::Shell::Elvish => "elvish",
-        _ => "other",
-    }
 }
 
 pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
@@ -1054,7 +1080,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command: "eval create",
                 command_group: "eval",
                 wait: Some(a.wait),
-                eval_mode: Some("dataset"),
+                eval_mode: Some(if a.env.is_some() { "env" } else { "dataset" }),
                 ..Default::default()
             },
             Some(LegacyEvalCmd::List { .. }) => CommandMeta {
@@ -1102,7 +1128,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command: if top.run.plan { "eval plan" } else { "eval" },
                 command_group: "eval",
                 wait: Some(top.run.wait),
-                eval_mode: Some("dataset"),
+                eval_mode: Some(if top.run.env.is_some() {
+                    "env"
+                } else {
+                    "dataset"
+                }),
                 ..Default::default()
             },
         },
@@ -1123,6 +1153,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             wait: match action {
                 EvalsCmd::Create(a) => Some(a.wait),
                 EvalsCmd::Wait { .. } => Some(true),
+                _ => None,
+            },
+            eval_mode: match action {
+                EvalsCmd::Plan(_) => Some("dataset"),
+                EvalsCmd::Create(a) => Some(if a.env.is_some() { "env" } else { "dataset" }),
                 _ => None,
             },
             ..Default::default()
@@ -1275,12 +1310,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "local",
             ..Default::default()
         },
-        Command::Completion { shell } => CommandMeta {
+        Command::Completion { .. } => CommandMeta {
             command: "completion",
             command_group: "other",
             skip_telemetry: true,
             target_mode_override: Some("none"),
-            shell: Some(normalize_shell(*shell)),
             ..Default::default()
         },
         Command::Local { action } => match action {

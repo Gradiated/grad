@@ -39,6 +39,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.dir.join("xdg"))
             .env("XDG_DATA_HOME", self.dir.join("data"))
             .env("GRAD_RETRY_BASE_MS", "1")
+            .env("GRAD_TELEMETRY_DISABLED", "1")
             .env_remove("GRADIATED_PROFILE")
             .env_remove("GRADIATED_API_KEY")
             .env_remove("GRADIATED_BASE_URL")

@@ -62,8 +62,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let json_requested = argv.iter().any(|a| a == "--json");
     let plain_requested = argv.iter().any(|a| a == "--plain")
@@ -175,22 +174,39 @@ async fn main() -> ExitCode {
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let started = std::time::Instant::now();
     let telemetry_session =
-        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain);
-    let result = tokio::select! {
-        r = dispatch(cli, &ctx) => r,
-        _ = tokio::signal::ctrl_c() => {
-            let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
-            Err(CliError::interrupted(msg))
+        telemetry::TelemetrySession::start(&cli.command, &cli.global, json_errors);
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let err = CliError::general("runtime_error", format!("failed to start runtime: {e}"));
+            print_error_styled(&err, json_errors, plain);
+            return ExitCode::from(output::EXIT_ERROR as u8);
         }
     };
-    oauth::drain_in_flight_refreshes().await;
+    let result = rt.block_on(async {
+        let res = tokio::select! {
+            r = dispatch(cli, &ctx) => r,
+            _ = tokio::signal::ctrl_c() => {
+                let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
+                Err(CliError::interrupted(msg))
+            }
+        };
+        oauth::drain_in_flight_refreshes().await;
+        res
+    });
+    drop(rt);
     if let Some(session) = telemetry_session {
         session.finish(started.elapsed(), &result);
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            print_error_styled(&e, json_errors, plain);
+            if !e.silent {
+                print_error_styled(&e, json_errors, plain);
+            }
             ExitCode::from(e.exit.clamp(0, 255) as u8)
         }
     }

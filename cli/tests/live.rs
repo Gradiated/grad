@@ -130,6 +130,7 @@ fn grad(home: &Home, args: &[&str], extra_env: &[(&str, &str)]) -> Out {
         .current_dir(&home.dir)
         .env("HOME", &home.dir)
         .env("XDG_CONFIG_HOME", home.dir.join("xdg"))
+        .env("GRAD_TELEMETRY_DISABLED", "1")
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")
         .env_remove("GRADIATED_PROFILE")

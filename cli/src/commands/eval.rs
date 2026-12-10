@@ -537,7 +537,11 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
             crate::output::EXIT_INTERRUPTED
         }
     });
-    std::process::exit(code);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(CliError::silent_exit(code))
+    }
 }
 
 async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {

@@ -66,9 +66,19 @@ fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_
     let sb = TelemetrySandbox::new("basic");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
 
-    // Run 1 (fresh install): persists state and skips sending so user can opt out first.
-    let out0 = sb.grad(&url).args(["config", "path"]).output().unwrap();
+    // Run 1 (fresh install): persists state, prints notice to stderr, and skips sending so user can opt out first.
+    let out0 = sb
+        .grad(&url)
+        .args(["config", "path", "--json"])
+        .output()
+        .unwrap();
     assert!(out0.status.success());
+    assert!(
+        String::from_utf8_lossy(&out0.stderr).contains("grad telemetry disable"),
+        "expected first-run notice on stderr"
+    );
+    // Stdout remains valid JSON even when stderr prints the one-time notice.
+    let _: Value = serde_json::from_slice(&out0.stdout).expect("valid json stdout");
     assert!(server.requests().is_empty());
 
     // Run 2: first event sent (`is_first_run: true`).

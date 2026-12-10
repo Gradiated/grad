@@ -64,7 +64,7 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 
 - **`install_id`**: a random UUIDv4 generated locally on first run and stored in `$XDG_CONFIG_HOME/gradiated/telemetry.json` (default `~/.config/gradiated/telemetry.json`). It is never linked to a Gradiated account or person profile.
 - **Core properties**: canonical command name, command group, CLI version, OS, CPU architecture, install method (`homebrew`, `cargo`, `binary`, `unknown`), coarse target mode (`cloud`, `self_hosted`, `local`, `none`), CI/TTY/first-run booleans, output format (`human` or `json`), duration, exit code, outcome (`ok`, `error`, `interrupted`), and coarse error category.
-- **Optional command-specific properties**: strict allowlisted enums and booleans only (such as `auth_method` on `login`, `recipe`/`wait`/`has_max_cost`/`has_trainfile` on `train`, `format` on `import`/`artifacts download`, `provider` on `integrations`/`sources`, `local_detach`/`local_build` on `local up`, and `shell` on `completion`).
+- **Optional command-specific properties**: strict allowlisted enums and booleans only (`auth_method` on `login`, `recipe`/`wait`/`has_max_cost`/`has_trainfile` on `train` and `runs`, `format` on `import`/`datasets`/`artifacts`, `provider` on `integrations`/`sources`/`datasets import hf`/`artifacts import`, `local_detach`/`local_build`/`local_dev_models`/`local_gpu` on `local up`, and `eval_mode` on `eval`/`evals`).
 
 ## What is never collected
 
@@ -75,6 +75,6 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 
 ## Performance & offline behavior
 
-- On the very first run, `grad` initializes its local telemetry state and prints a one-time notice without sending an event, so you can opt out before any telemetry is sent.
+- On the very first run, `grad` initializes its local telemetry state and prints a one-time notice to `stderr` without sending an event, so you can opt out before any telemetry is sent.
 - Offline-only utility commands (`grad completion`, `grad docs`, and `grad telemetry disable`) do not emit telemetry.
-- Telemetry requests run on a detached thread with a `300ms` wall-clock bound and ignore all network or server errors silently. Offline and air-gapped environments are never blocked or failed by telemetry.
+- Telemetry requests run on a detached thread with an `800ms` wall-clock bound (`700ms` HTTP timeout) and ignore all network or server errors silently. Offline and air-gapped environments are never blocked or failed by telemetry.

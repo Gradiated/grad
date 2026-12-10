@@ -33,6 +33,9 @@ pub struct CliError {
     /// request metadata (`None` for known user-actionable errors so terminal output stays clean,
     /// `Some(...)` for unknown or server errors); `message` keeps the full text for JSON and logs.
     pub human: Option<(String, Option<String>)>,
+    /// When true, the command already emitted its output (e.g. a delegated subprocess)
+    /// and `main` should exit with `self.exit` without printing another error line.
+    pub silent: bool,
 }
 
 impl CliError {
@@ -46,7 +49,14 @@ impl CliError {
             hint: None,
             data: None,
             human: None,
+            silent: false,
         }
+    }
+
+    pub fn silent_exit(exit: i32) -> Self {
+        let mut err = Self::new(exit, "subprocess_exit", "");
+        err.silent = true;
+        err
     }
 
     pub fn usage(message: impl Into<String>) -> Self {
@@ -273,6 +283,7 @@ impl From<SdkError> for CliError {
             hint,
             data,
             human,
+            silent: false,
         }
     }
 }
