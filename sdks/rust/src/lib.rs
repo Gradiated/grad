@@ -26,6 +26,9 @@ mod transport;
 pub mod usage;
 mod util;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub use config::{
@@ -112,6 +115,7 @@ pub struct ClientBuilder {
     max_retries: Option<u32>,
     retry_base: Option<Duration>,
     login_token: bool,
+    token_refresher: Option<transport::TokenRefresher>,
 }
 
 impl ClientBuilder {
@@ -133,6 +137,24 @@ impl ClientBuilder {
     pub fn cli_login_token(mut self, token: impl Into<String>) -> Self {
         self.inputs.api_key = Some(token.into());
         self.login_token = true;
+        self
+    }
+
+    /// The `grad` CLI's OAuth refresher for long-running commands: called before
+    /// authenticated requests (`force = false`) and once after a 401 (`force = true`),
+    /// receiving the currently held/sent access token so tokens rotated by another
+    /// process can be reused without another exchange.
+    #[doc(hidden)]
+    pub fn cli_login_token_refresher<F, Fut>(mut self, refresher: F) -> Self
+    where
+        F: Fn(bool, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
+    {
+        self.token_refresher = Some(transport::TokenRefresher(Arc::new(
+            move |force, current| {
+                Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
+            },
+        )));
         self
     }
 
@@ -202,12 +224,20 @@ impl ClientBuilder {
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
             transport::pool_idle_timeout(&resolved.base_url),
         );
+        let live_token = self
+            .token_refresher
+            .as_ref()
+            .and_then(|_| resolved.api_key.clone())
+            .map(|t| Arc::new(RwLock::new(t)));
         Ok(Client {
             transport: transport::Transport {
                 http,
                 base: Some(base),
                 base_url: resolved.base_url.clone(),
                 api_key: resolved.api_key.clone(),
+                live_token,
+                is_login_token: self.login_token,
+                token_refresher: self.token_refresher,
                 timeout: self.timeout.unwrap_or(DEFAULT_TIMEOUT),
                 max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
                 retry_base: self.retry_base.unwrap_or(Duration::from_millis(500)),
@@ -250,6 +280,9 @@ impl Client {
                 base: None,
                 base_url: config::DEFAULT_BASE_URL.into(),
                 api_key: None,
+                live_token: None,
+                is_login_token: false,
+                token_refresher: None,
                 timeout: DEFAULT_TIMEOUT,
                 max_retries: DEFAULT_MAX_RETRIES,
                 retry_base: Duration::from_millis(500),
@@ -273,6 +306,9 @@ impl Client {
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.transport.api_key = Some(key.clone());
+        self.transport.live_token = None;
+        self.transport.is_login_token = false;
+        self.transport.token_refresher = None;
         self.transport.auth_hint = None;
         self.resolved.api_key = Some(key);
         self.resolved.api_key_source = ConfigSource::Argument;
@@ -284,10 +320,15 @@ impl Client {
         let url = config::normalize_base_url(&url.into());
         match config::validate_base_url(&url) {
             Ok(base) => {
-                // A key that came from a profile stays bound to that profile's server.
-                if let ConfigSource::Profile(_) = self.resolved.api_key_source {
-                    if url != self.resolved.base_url {
+                // A profile key or CLI login token/refresher stays bound to the server it was configured for.
+                if url != self.resolved.base_url {
+                    self.transport.live_token = None;
+                    self.transport.token_refresher = None;
+                    if matches!(self.resolved.api_key_source, ConfigSource::Profile(_))
+                        || self.transport.is_login_token
+                    {
                         self.transport.api_key = None;
+                        self.transport.is_login_token = false;
                         self.resolved.api_key = None;
                         self.resolved.api_key_source = ConfigSource::Unset;
                     }
@@ -335,6 +376,13 @@ impl Client {
     /// How the configuration was resolved (sources, profile, config path).
     pub fn resolved_config(&self) -> &ResolvedConfig {
         &self.resolved
+    }
+
+    /// The current bearer token in use (the live refreshed OAuth token for CLI
+    /// login sessions, otherwise the configured API key).
+    #[doc(hidden)]
+    pub fn current_token(&self) -> Option<String> {
+        self.transport.current_token()
     }
 
     pub(crate) fn t(&self) -> &transport::Transport {
@@ -498,5 +546,31 @@ mod tests {
         let c = c.with_base_url("http://127.0.0.1:9");
         assert!(c.transport.deferred.is_none());
         assert_eq!(c.base_url(), "http://127.0.0.1:9");
+    }
+
+    #[test]
+    fn with_base_url_clears_cli_login_token_and_refresher() {
+        let c = Client::builder()
+            .ignore_env(true)
+            .ignore_config_file(true)
+            .base_url("https://api.a.example")
+            .cli_login_token("grada_secret_for_a")
+            .cli_login_token_refresher(|_, _| async { Ok(Some("grada_other".into())) })
+            .build()
+            .unwrap();
+        assert_eq!(
+            c.resolved_config().api_key.as_deref(),
+            Some("grada_secret_for_a")
+        );
+        assert!(c.transport.live_token.is_some());
+        assert!(c.transport.token_refresher.is_some());
+
+        // Switching to a different server drops the CLI login token, live token, and refresher.
+        let moved = c.with_base_url("https://evil.example");
+        assert!(moved.resolved_config().api_key.is_none());
+        assert!(moved.transport.api_key.is_none());
+        assert!(moved.transport.live_token.is_none());
+        assert!(moved.transport.token_refresher.is_none());
+        assert_eq!(moved.resolved_config().api_key_source, ConfigSource::Unset);
     }
 }

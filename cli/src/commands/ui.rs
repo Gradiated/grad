@@ -164,7 +164,7 @@ async fn target(client: &Client) -> CliResult<(Target, Option<String>)> {
     Ok((
         Target::Local {
             base: cfg.base_url.clone(),
-            key: cfg.api_key.clone(),
+            key: client.current_token(),
         },
         None,
     ))

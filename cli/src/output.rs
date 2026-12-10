@@ -29,9 +29,10 @@ pub struct CliError {
     pub hint: Option<String>,
     /// Extra machine-readable context (e.g. the failed run).
     pub data: Option<Value>,
-    /// For an API error, what a person reads first (the server's detail) and the
-    /// request it came from; `message` keeps the full text for JSON and logs.
-    pub human: Option<(String, String)>,
+    /// For an API error, what a person reads first (the server's detail) and optional
+    /// request metadata (`None` for known user-actionable errors so terminal output stays clean,
+    /// `Some(...)` for unknown or server errors); `message` keeps the full text for JSON and logs.
+    pub human: Option<(String, Option<String>)>,
 }
 
 impl CliError {
@@ -148,6 +149,77 @@ impl From<SdkError> for CliError {
                 "List models that support a recipe with `grad models list --recipe RECIPE`."
                     .to_string(),
             ),
+            SdkError::Conflict(b) if is_model_name_taken(b) => Some(
+                "Model names are shared across workspaces in your organization (<org>/<name>). Pass a different name with `--model <name>`."
+                    .to_string(),
+            ),
+            SdkError::Conflict(b) if b.code == "version_name_taken" => Some(
+                "Pass a different version name with `--version <name>`, or deploy the same artifact without renaming it."
+                    .to_string(),
+            ),
+            SdkError::Conflict(b) if b.code == "model_base_mismatch" => Some(
+                "Each deployed model serves one base model. Deploy under a new model name with `--model <new-name>`."
+                    .to_string(),
+            ),
+            SdkError::Conflict(b) if b.code == "artifact_pinned" => Some(
+                "This artifact backs a deployed model version. Delete or replace that version before deleting the artifact."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "base_model_not_servable" => Some(
+                "Download the artifact with `grad artifacts download <REF> --output ./model` to serve it on vLLM/SGLang, or train on a base model hosted on Gradiated Cloud."
+                    .to_string(),
+            ),
+            SdkError::Validation(b) if b.code == "base_revision_mismatch" => Some(
+                "Retrain on the current pinned base revision, then deploy the new artifact."
+                    .to_string(),
+            ),
+            SdkError::Validation(b)
+                if b.code == "format_not_servable" || b.code == "format_not_servable_yet" =>
+            {
+                Some(
+                    "Download the artifact with `grad artifacts download <REF> --output ./model` and serve it yourself (see docs/ARTIFACT_FORMATS.md)."
+                        .to_string(),
+                )
+            }
+            SdkError::QueueLimit(_) => Some(
+                "Wait for queued jobs to start, or cancel one with `grad runs cancel <RUN>` or `grad evals cancel <EVAL>`."
+                    .to_string(),
+            ),
+            SdkError::RateLimit(b) => Some(match b.retry_after {
+                Some(d) if !d.is_zero() => {
+                    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+                    format!(
+                        "Rate limited after automatic retries; wait {}s before trying again.",
+                        secs
+                    )
+                }
+                _ => "Rate limited after automatic retries; wait a moment and try again."
+                    .to_string(),
+            }),
+            SdkError::PermissionDenied(b) | SdkError::Api(b)
+                if matches!(
+                    b.code.as_str(),
+                    "insufficient_balance"
+                        | "payment_required"
+                        | "billing_error"
+                        | "billing_denied"
+                        | "workspace_suspended"
+                        | "organization_suspended"
+                ) =>
+            {
+                Some(
+                    "Check your organization's balance, billing settings, and workspace status in the Gradiated Console."
+                        .to_string(),
+                )
+            }
+            SdkError::Server(b) if b.code == "cloud_auth_unavailable" => Some(
+                "Gradiated Cloud authentication is temporarily unavailable. Retry shortly or run `grad doctor`."
+                    .to_string(),
+            ),
+            SdkError::NotFound(b) if b.code == "deploy_unavailable" => Some(
+                "Download the artifact with `grad artifacts download <REF> --output ./model` and serve it yourself."
+                    .to_string(),
+            ),
             SdkError::ImportFailed(job)
                 if job.error.as_deref().is_some_and(|err| {
                     let lower = err.to_ascii_lowercase();
@@ -172,6 +244,7 @@ impl From<SdkError> for CliError {
             SdkError::Validation(b) => b.errors.clone().map(|e| json!({ "errors": e })),
             _ => None,
         };
+        let show_request_context = hint.is_none() || e.status() >= 500;
         let message = e.to_string();
         let human = e.api().map(|b| {
             let head = format!("{} {}: {} {}", b.method, b.url, b.status, b.code);
@@ -185,11 +258,11 @@ impl From<SdkError> for CliError {
                 context.push_str(&format!(", request_id {}", id));
             }
             let text = if text.is_empty() {
-                b.code.as_str()
+                b.code.clone()
             } else {
-                text
+                clean_error_text(text)
             };
-            (text.to_string(), context)
+            (text, show_request_context.then_some(context))
         });
         CliError {
             exit,
@@ -202,6 +275,168 @@ impl From<SdkError> for CliError {
             human,
         }
     }
+}
+
+/// True when an API conflict indicates another workspace or hosted model in the
+/// same organization already owns the target model name.
+pub fn is_model_name_taken(b: &grad_sdk::ApiErrorBody) -> bool {
+    if b.code == "model_name_taken" {
+        return true;
+    }
+    if b.status != 409 {
+        return false;
+    }
+    let lower = b.detail.to_ascii_lowercase();
+    lower.contains("another workspace in this organization")
+        && lower.contains("model with this name")
+        || lower.contains("already has a hosted model with this name")
+}
+
+/// Try to parse an unknown or raw error string (e.g. JSON problem/OAuth/OpenAI
+/// payloads, embedded JSON after a prefix, or HTML gateway error pages) into a
+/// clear human message. Falls back to the original text unchanged when nothing
+/// structured is recognized.
+pub fn clean_error_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(parsed) = parse_json_error_str(trimmed) {
+        return parsed;
+    }
+    if let Some(parsed) = parse_prefixed_json_error(trimmed) {
+        return parsed;
+    }
+    if let Some(html) = parse_html_error_str(trimmed) {
+        return html;
+    }
+    raw.to_string()
+}
+
+fn parse_json_error_str(s: &str) -> Option<String> {
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(s).ok()?;
+    let obj = val.as_object()?;
+    extract_json_message(obj)
+}
+
+fn parse_prefixed_json_error(s: &str) -> Option<String> {
+    let idx = s.find('{')?;
+    if idx == 0 || !s.ends_with('}') {
+        return None;
+    }
+    let prefix = s[..idx].trim_end().trim_end_matches(':').trim();
+    let val: Value = serde_json::from_str(&s[idx..]).ok()?;
+    let obj = val.as_object()?;
+    let detail = extract_json_message(obj)?;
+    if prefix.is_empty() || detail.starts_with(prefix) {
+        Some(detail)
+    } else {
+        Some(format!("{}: {}", prefix, detail))
+    }
+}
+
+fn extract_json_message(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = obj
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(nested) = obj.get("error").and_then(Value::as_object) {
+        for key in ["message", "detail", "error_description"] {
+            if let Some(s) = nested
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    for key in ["error_description", "message", "msg", "reason", "error"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(list) = obj.get("detail").and_then(Value::as_array) {
+        let items: Vec<String> = list
+            .iter()
+            .take(5)
+            .filter_map(|item| {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+                let m = item.as_object()?;
+                let msg = m
+                    .get("msg")
+                    .or_else(|| m.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let loc = m
+                    .get("loc")
+                    .or_else(|| m.get("path"))
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|p| match p {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .filter(|s| !s.is_empty());
+                Some(match loc {
+                    Some(l) => format!("{}: {}", l, msg),
+                    None => msg.to_string(),
+                })
+            })
+            .collect();
+        if !items.is_empty() {
+            return Some(items.join("; "));
+        }
+    }
+    None
+}
+
+fn parse_html_error_str(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    if !(lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.contains("<head"))
+    {
+        return None;
+    }
+    for tag in ["title", "h1"] {
+        let open = format!("<{}", tag);
+        let close = format!("</{}>", tag);
+        if let Some(start_tag) = lower.find(&open) {
+            let after_open = lower[start_tag..].find('>')? + start_tag + 1;
+            if let Some(rel_end) = lower[after_open..].find(&close) {
+                let collapsed: String = s[after_open..after_open + rel_end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !collapsed.is_empty() {
+                    return Some(collapsed);
+                }
+            }
+        }
+    }
+    None
 }
 
 impl From<std::io::Error> for CliError {
@@ -339,6 +574,55 @@ impl Out {
 
 /// Print an error to stderr (JSON envelope in JSON mode).
 pub fn print_error(e: &CliError, json_mode: bool) {
+    print_error_styled(e, json_mode, false);
+}
+
+fn sanitize_multiline_text(text: &str) -> String {
+    text.split('\n')
+        .map(crate::tui::inline::sanitize_inline_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Format a CLI error into human-readable lines.
+pub fn format_error_lines(e: &CliError, paint: crate::tui::inline::Paint) -> Vec<String> {
+    let err_label = if paint.color {
+        paint.bold(paint.red("error:"))
+    } else {
+        "error:".to_string()
+    };
+    let hint_label = if paint.color {
+        paint.bold(paint.cyan("hint:"))
+    } else {
+        "hint:".to_string()
+    };
+    let mut lines = Vec::new();
+    match &e.human {
+        Some((text, Some(context))) => {
+            lines.push(format!("{} {}", err_label, sanitize_multiline_text(text)));
+            lines.push(format!(
+                "  {}",
+                paint.dim(format!("({})", sanitize_multiline_text(context)))
+            ));
+        }
+        Some((text, None)) => {
+            lines.push(format!("{} {}", err_label, sanitize_multiline_text(text)));
+        }
+        None => lines.push(format!(
+            "{} {}",
+            err_label,
+            sanitize_multiline_text(&clean_error_text(&e.message))
+        )),
+    }
+    if let Some(h) = &e.hint {
+        lines.push(format!("{} {}", hint_label, sanitize_multiline_text(h)));
+    }
+    lines
+}
+
+/// Print an error to stderr with native ANSI styling when stderr is an interactive TTY
+/// and `plain` is false.
+pub fn print_error_styled(e: &CliError, json_mode: bool, plain: bool) {
     if json_mode {
         eprintln!(
             "{}",
@@ -346,15 +630,10 @@ pub fn print_error(e: &CliError, json_mode: bool) {
         );
         return;
     }
-    match &e.human {
-        Some((text, context)) => {
-            eprintln!("error: {}", text);
-            eprintln!("  ({})", context);
-        }
-        None => eprintln!("error: {}", e.message),
-    }
-    if let Some(h) = &e.hint {
-        eprintln!("hint: {}", h);
+    let out = Out::new(false);
+    let paint = crate::tui::inline::Paint::for_stderr(&out, plain);
+    for line in format_error_lines(e, paint) {
+        eprintln!("{}", line);
     }
 }
 
@@ -619,5 +898,118 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("mode='train'"));
+
+        let name_taken = CliError::from(SdkError::Conflict(api(409, "model_name_taken")));
+        assert!(name_taken.hint.as_deref().unwrap().contains("--model"));
+
+        let mut legacy_taken_body = api(409, "conflict");
+        legacy_taken_body.detail =
+            "Another workspace in this organization has a model with this name.".into();
+        let legacy_taken = CliError::from(SdkError::Conflict(legacy_taken_body));
+        assert!(legacy_taken.hint.as_deref().unwrap().contains("--model"));
+
+        let not_servable =
+            CliError::from(SdkError::Validation(api(422, "base_model_not_servable")));
+        assert!(not_servable
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("grad artifacts download"));
+
+        let queue = CliError::from(SdkError::QueueLimit(api(429, "queue_limit")));
+        assert!(queue.hint.as_deref().unwrap().contains("grad runs cancel"));
+    }
+
+    #[test]
+    fn unknown_error_text_parses_structured_payloads_and_falls_back_cleanly() {
+        assert_eq!(
+            clean_error_text(r#"{"error":{"message":"Quota exceeded"}}"#),
+            "Quota exceeded"
+        );
+        assert_eq!(
+            clean_error_text(r#"{"error":"invalid_grant","error_description":"Token expired"}"#),
+            "Token expired"
+        );
+        assert_eq!(
+            clean_error_text(r#"upstream failed: {"detail":"bad gateway"}"#),
+            "upstream failed: bad gateway"
+        );
+        assert_eq!(
+            clean_error_text("<html><head><title>504 Gateway Timeout</title></head></html>"),
+            "504 Gateway Timeout"
+        );
+        // Unstructured errors fall back verbatim.
+        assert_eq!(
+            clean_error_text("something unexpected happened"),
+            "something unexpected happened"
+        );
+    }
+
+    #[test]
+    fn known_errors_omit_bracketed_http_context_while_unknown_errors_keep_it() {
+        let mk = |status: u16, code: &str, detail: &str| {
+            Box::new(grad_sdk::ApiErrorBody {
+                status,
+                code: code.into(),
+                title: "err".into(),
+                detail: detail.into(),
+                request_id: Some("req_abc".into()),
+                errors: None,
+                method: "POST".into(),
+                url: "https://api.gradiated.com/v1/deployments/models/yoda/versions".into(),
+                retry_after: None,
+                problem: None,
+            })
+        };
+
+        let known = CliError::from(SdkError::Conflict(mk(
+            409,
+            "model_name_taken",
+            "Another workspace in this organization already has a model with this name.",
+        )));
+        let rendered_known =
+            format_error_lines(&known, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(!rendered_known.contains("(409"), "{rendered_known}");
+        assert!(!rendered_known.contains("request_id"), "{rendered_known}");
+        assert!(rendered_known.contains("hint:"), "{rendered_known}");
+
+        let unknown = CliError::from(SdkError::NotFound(mk(
+            404,
+            "artifact_not_found",
+            "Artifact 'missing@latest' not found.",
+        )));
+        let rendered_unknown =
+            format_error_lines(&unknown, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(
+            rendered_unknown.contains("(404 artifact_not_found from POST "),
+            "{rendered_unknown}"
+        );
+        assert!(
+            rendered_unknown.contains("request_id req_abc"),
+            "{rendered_unknown}"
+        );
+
+        let server = CliError::from(SdkError::Server(mk(
+            503,
+            "cloud_auth_unavailable",
+            "Gradiated Cloud authentication unavailable.",
+        )));
+        let rendered_server =
+            format_error_lines(&server, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(
+            rendered_server.contains("(503 cloud_auth_unavailable from POST "),
+            "{rendered_server}"
+        );
+
+        let ansi_err = CliError::from(SdkError::Api(mk(
+            418,
+            "weird",
+            "\x1b[31mfake\x1b[0m\rspoof",
+        )));
+        let rendered_ansi =
+            format_error_lines(&ansi_err, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(!rendered_ansi.contains('\x1b'), "{rendered_ansi:?}");
+        assert!(!rendered_ansi.contains('\r'), "{rendered_ansi:?}");
+        assert!(rendered_ansi.contains("fake spoof"), "{rendered_ansi:?}");
     }
 }

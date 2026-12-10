@@ -1184,27 +1184,338 @@ fn tighten_config_dir(path: &Path) {
     }
 }
 
+/// Identity claims extracted from a `grada_` (or bare) JWT access token payload.
+/// Used only to ensure mid-command refreshes never switch users, workspaces, or orgs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenIdentity {
+    pub sub: Option<String>,
+    pub ws: Option<String>,
+    pub org: Option<String>,
+}
+
+/// Extract `(sub, ws, org)` from a `grada_` (or bare) JWT access token payload without
+/// verifying the signature; returns `None` for opaque non-JWT tokens.
+pub fn extract_token_identity(token: &str) -> Option<TokenIdentity> {
+    let jwt = token.strip_prefix("grada_").unwrap_or(token);
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload_b64 = payload_b64.trim_end_matches('=');
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = val.as_object()?;
+    let field = |k: &str| {
+        obj.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let sub = field("sub");
+    let ws = field("ws");
+    let org = field("org");
+    if sub.is_none() && ws.is_none() && org.is_none() {
+        return None;
+    }
+    Some(TokenIdentity { sub, ws, org })
+}
+
+/// Key inside `Profile::extra` storing the random CLI login session identifier so
+/// mid-command OAuth refreshes stay bound to one `grad login` without changing the SDK struct.
+pub const OAUTH_SESSION_ID_KEY: &str = "oauth_session_id";
+
+fn profile_session_id(profile: &Profile) -> Option<&str> {
+    profile
+        .extra
+        .get(OAUTH_SESSION_ID_KEY)
+        .and_then(|v| v.as_str())
+        .and_then(|s| non_empty(Some(s)))
+}
+
+static IN_FLIGHT_REFRESH_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static IN_FLIGHT_REFRESH_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+struct InFlightRefreshGuard;
+
+impl InFlightRefreshGuard {
+    fn enter() -> Self {
+        IN_FLIGHT_REFRESH_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if IN_FLIGHT_REFRESH_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            IN_FLIGHT_REFRESH_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+/// Wait for any in-flight OAuth refresh-and-persist tasks to finish saving rotated
+/// credentials to `config.json` before the CLI exits (for example after Ctrl-C).
+pub async fn drain_in_flight_refreshes() {
+    let _ = tokio::time::timeout(TOKEN_TIMEOUT + Duration::from_secs(2), async {
+        loop {
+            let notified = IN_FLIGHT_REFRESH_NOTIFY.notified();
+            if IN_FLIGHT_REFRESH_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await;
+}
+
+/// Captures the server, login session ID, JWT identity, and next proactive refresh time of
+/// the OAuth session that started a command so mid-command refreshes stay bound to the
+/// original server, user, and workspace and never loop when expiry is unknown or short-lived.
+#[derive(Debug)]
+pub struct LoginSessionBinding {
+    pub base_url: String,
+    pub session_id: Option<String>,
+    pub identity: Option<TokenIdentity>,
+    /// Fallback positive binding for legacy opaque-token profiles that have neither
+    /// `oauth_session_id` nor JWT identity claims.
+    expected_refresh_token: std::sync::Mutex<Option<String>>,
+    proactive_refresh_at: std::sync::Mutex<Option<SystemTime>>,
+    disabled: std::sync::atomic::AtomicBool,
+    refresh_gate: tokio::sync::Mutex<()>,
+}
+
+impl LoginSessionBinding {
+    pub fn from_profile(base_url: String, profile: &Profile, token: &str) -> Self {
+        let refresh_at = non_empty(profile.expires_at.as_deref())
+            .and_then(parse_rfc3339)
+            .map(|exp| {
+                exp.checked_sub(Duration::from_secs(REFRESH_LEEWAY_SECS))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            });
+        Self {
+            base_url: config::normalize_base_url(&base_url),
+            session_id: profile_session_id(profile).map(str::to_string),
+            identity: extract_token_identity(token),
+            expected_refresh_token: std::sync::Mutex::new(
+                non_empty(profile.refresh_token.as_deref()).map(str::to_string),
+            ),
+            proactive_refresh_at: std::sync::Mutex::new(refresh_at),
+            disabled: std::sync::atomic::AtomicBool::new(false),
+            refresh_gate: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn disable(&self) {
+        self.disabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.record_expires_at(None);
+    }
+
+    fn record_refresh_token(&self, rt: &str) {
+        if let Ok(mut guard) = self.expected_refresh_token.lock() {
+            *guard = Some(rt.to_string());
+        }
+    }
+
+    fn matches_session_id(&self, profile: &Profile) -> bool {
+        self.session_id.as_deref() == profile_session_id(profile)
+    }
+
+    fn matches_token_identity(&self, candidate_token: &str) -> bool {
+        match &self.identity {
+            Some(expected) => extract_token_identity(candidate_token).as_ref() == Some(expected),
+            None => true,
+        }
+    }
+
+    fn matches_profile(&self, profile: &Profile) -> bool {
+        if !self.matches_session_id(profile) {
+            return false;
+        }
+        if let Some(disk_tok) = non_empty(profile.access_token.as_deref()) {
+            if !self.matches_token_identity(disk_tok) {
+                return false;
+            }
+        }
+        // When neither `oauth_session_id` nor JWT identity claims exist (legacy opaque-token
+        // profile), require the on-disk refresh token to still match our session's refresh token
+        // so a re-login from an older CLI into another workspace is never adopted.
+        if self.session_id.is_none() && self.identity.is_none() {
+            let expected = self
+                .expected_refresh_token
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let disk_rt = non_empty(profile.refresh_token.as_deref());
+            if expected.is_none() || disk_rt != expected.as_deref() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn needs_proactive_refresh(&self, now: SystemTime) -> bool {
+        let refresh_at = self.proactive_refresh_at.lock().ok().and_then(|g| *g);
+        match refresh_at {
+            // Only refresh proactively when the scheduled refresh time is known and reached;
+            // when expiry is unknown (e.g. token endpoint omitted `expires_in`), reuse the
+            // token and fall back to refreshing on 401.
+            Some(at) => now >= at,
+            None => false,
+        }
+    }
+
+    fn record_expires_at(&self, expires_at: Option<&str>) {
+        let refresh_at = expires_at.and_then(parse_rfc3339).map(|exp| {
+            exp.checked_sub(Duration::from_secs(REFRESH_LEEWAY_SECS))
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        });
+        if let Ok(mut guard) = self.proactive_refresh_at.lock() {
+            *guard = refresh_at;
+        }
+    }
+
+    fn record_lifetime(&self, expires_in: Option<u64>, now: SystemTime) {
+        let refresh_at = expires_in.and_then(|secs| {
+            if secs == 0 {
+                return None;
+            }
+            // Scale the margin to at most half the token's lifetime so short-lived tokens
+            // (<= 60 s) do not immediately re-enter proactive refresh on every request.
+            let margin = (secs / 2).min(REFRESH_LEEWAY_SECS);
+            Some(now + Duration::from_secs(secs.saturating_sub(margin)))
+        });
+        if let Ok(mut guard) = self.proactive_refresh_at.lock() {
+            *guard = refresh_at;
+        }
+    }
+
+    fn defer_proactive_refresh(&self, now: SystemTime, delay: Duration) {
+        if let Ok(mut guard) = self.proactive_refresh_at.lock() {
+            *guard = Some(now + delay);
+        }
+    }
+}
+
 /// Transparently refresh an expiring OAuth profile before making API calls.
 ///
 /// Skips refresh when an explicit `--api-key` or `GRADIATED_API_KEY` / `GRAD_API_KEY`
 /// env override is active, when the profile uses an API key, when targeting a different
 /// `--base-url`, or when the current access token has more than 60 s remaining.
 pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
-    if ctx.global.api_key.is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+    let global = ctx.global.clone();
+    let guard = InFlightRefreshGuard::enter();
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        ensure_fresh_token_for(&global, None, false, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    });
+    match handle.await {
+        Ok(res) => res,
+        Err(e) => Err(CliError::general(
+            "oauth_refresh_failed",
+            format!("OAuth refresh task panicked: {}", e),
+        )),
+    }
+}
+
+/// Refresh the active OAuth profile's access token if expiring (or unconditionally when `force`
+/// is true, e.g. after a 401), bound strictly to `binding` (server, login session ID, and JWT
+/// user/workspace/org identity) so a profile re-bound to another server, user, or workspace
+/// mid-command never leaks or switches identities.
+///
+/// Runs the refresh-and-persist step in a tracked detached Tokio task (drained on CLI exit)
+/// so cancelling the caller's request future (e.g. Ctrl-C or `tokio::select!`) never discards
+/// a rotated single-use refresh token before it reaches `config.json`.
+pub async fn refresh_login_token(
+    global: crate::cli::Global,
+    binding: std::sync::Arc<LoginSessionBinding>,
+    force: bool,
+    current_token: Option<String>,
+) -> CliResult<Option<String>> {
+    if binding.is_disabled() {
+        return Ok(None);
+    }
+    if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
+        return Ok(None);
+    }
+    let guard = InFlightRefreshGuard::enter();
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        let _gate = binding.refresh_gate.lock().await;
+        if binding.is_disabled() {
+            return Ok(None);
+        }
+        if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
+            return Ok(None);
+        }
+        let result =
+            ensure_fresh_token_for(&global, Some(&binding), force, current_token.as_deref()).await;
+        match result {
+            Ok((RefreshOutcome::Refreshed, token)) => Ok(token),
+            Ok((RefreshOutcome::StillValid, token)) => {
+                if token.is_some() && token != current_token {
+                    Ok(token)
+                } else {
+                    Ok(None)
+                }
+            }
+            Ok((RefreshOutcome::NotApplicable, _)) => {
+                binding.disable();
+                Ok(None)
+            }
+            Err(err) => {
+                if matches!(
+                    err.code.as_str(),
+                    "invalid_grant" | "oauth_missing_token_endpoint"
+                ) {
+                    binding.disable();
+                } else {
+                    binding.defer_proactive_refresh(SystemTime::now(), Duration::from_secs(30));
+                }
+                Err(err)
+            }
+        }
+    });
+    match handle.await {
+        Ok(res) => res,
+        Err(e) => Err(CliError::general(
+            "oauth_refresh_failed",
+            format!("OAuth refresh task panicked: {}", e),
+        )),
+    }
+}
+
+async fn ensure_fresh_token_for(
+    global: &crate::cli::Global,
+    binding: Option<&LoginSessionBinding>,
+    force: bool,
+    sent_token: Option<&str>,
+) -> CliResult<(RefreshOutcome, Option<String>)> {
+    if global.api_key.is_some() {
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
     if env_non_empty(config::ENV_API_KEY).is_some()
         || env_non_empty(config::ENV_API_KEY_ALT).is_some()
     {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
 
     let Some(path) = ConfigFile::default_path() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
     let mut file = ConfigFile::load(&path)?;
-    let explicit_profile = ctx
-        .global
+    let explicit_profile = global
         .profile
         .as_deref()
         .and_then(|s| non_empty(Some(s)))
@@ -1215,44 +1526,69 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     // API-key profiles do not refresh.
     if non_empty(profile.api_key.as_deref()).is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
     let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
     else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     // Compute the effective target base_url using the exact same precedence as grad_sdk::config.
     let profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
-    let effective_base_url = config::normalize_base_url(
-        &ctx.global
-            .base_url
-            .as_deref()
-            .and_then(|s| non_empty(Some(s)))
-            .map(str::to_string)
-            .or_else(|| {
-                if explicit_profile.is_some() {
-                    profile_url.clone()
-                } else {
-                    None
-                }
-            })
-            .or_else(|| env_non_empty(config::ENV_BASE_URL))
-            .or_else(|| profile_url.clone())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
-    );
+    let effective_base_url = binding.map(|b| b.base_url.clone()).unwrap_or_else(|| {
+        config::normalize_base_url(
+            &global
+                .base_url
+                .as_deref()
+                .and_then(|s| non_empty(Some(s)))
+                .map(str::to_string)
+                .or_else(|| {
+                    if explicit_profile.is_some() {
+                        profile_url.clone()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| env_non_empty(config::ENV_BASE_URL))
+                .or_else(|| profile_url.clone())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+        )
+    });
     let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
     if owner_url != effective_base_url {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
+    }
+    if let Some(b) = binding {
+        if !b.matches_profile(&profile) {
+            return Ok((RefreshOutcome::NotApplicable, None));
+        }
     }
 
-    if !needs_refresh(&profile, SystemTime::now()) {
-        return Ok(RefreshOutcome::StillValid);
+    let now = SystemTime::now();
+    let initial_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
+    if !force && !needs_refresh(&profile, now) {
+        if let Some(b) = binding {
+            b.record_expires_at(profile.expires_at.as_deref());
+        }
+        return Ok((RefreshOutcome::StillValid, initial_access_token));
+    }
+    if force
+        && sent_token.is_some()
+        && initial_access_token.is_some()
+        && initial_access_token.as_deref() != sent_token
+        && non_empty(profile.expires_at.as_deref())
+            .and_then(parse_rfc3339)
+            .is_none_or(|exp| exp > now)
+    {
+        if let Some(b) = binding {
+            b.record_expires_at(profile.expires_at.as_deref());
+        }
+        return Ok((RefreshOutcome::Refreshed, initial_access_token));
     }
 
     let initial_refresh_token = refresh_token;
@@ -1268,30 +1604,58 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
             )
         })??;
 
-    // Re-read config.json under the lock: another process may already have refreshed or rotated.
+    // Re-read config.json under the lock: another process may already have refreshed, rotated,
+    // or re-bound this profile to another server, user, or workspace.
     file = ConfigFile::load(&path)?;
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
     if non_empty(profile.api_key.as_deref()).is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
+    }
+    let locked_profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
+    let locked_owner_url =
+        config::normalize_base_url(locked_profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    if locked_owner_url != effective_base_url {
+        return Ok((RefreshOutcome::NotApplicable, None));
+    }
+    if let Some(b) = binding {
+        if !b.matches_profile(&profile) {
+            return Ok((RefreshOutcome::NotApplicable, None));
+        }
     }
     let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
     else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     let now = SystemTime::now();
-    if !needs_refresh(&profile, now) {
-        return Ok(RefreshOutcome::StillValid);
+    let current_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
+    if !force && !needs_refresh(&profile, now) {
+        if let Some(b) = binding {
+            b.record_expires_at(profile.expires_at.as_deref());
+        }
+        let outcome = if current_access_token != initial_access_token {
+            RefreshOutcome::Refreshed
+        } else {
+            RefreshOutcome::StillValid
+        };
+        return Ok((outcome, current_access_token));
     }
-    let disk_rotated_usable = refresh_token != initial_refresh_token
-        && non_empty(profile.access_token.as_deref()).is_some()
+    let rotated_from_sent =
+        force && sent_token.is_some() && current_access_token.as_deref() != sent_token;
+    let disk_rotated_usable = (refresh_token != initial_refresh_token
+        || (force && current_access_token != initial_access_token)
+        || rotated_from_sent)
+        && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
             .is_none_or(|exp| exp > now);
     if disk_rotated_usable {
-        return Ok(RefreshOutcome::StillValid);
+        if let Some(b) = binding {
+            b.record_expires_at(profile.expires_at.as_deref());
+        }
+        return Ok((RefreshOutcome::Refreshed, current_access_token));
     }
 
     let Some(token_endpoint) = non_empty(profile.token_endpoint.as_deref()).map(str::to_string)
@@ -1311,24 +1675,60 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
         .unwrap_or_else(|| effective_base_url.clone());
 
     let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
+    let refresh_now = SystemTime::now();
+    let new_access_token = refreshed.access_token.clone();
     let new_expires_at = compute_expires_at(refreshed.expires_in);
 
-    // Reload right before writing to avoid clobbering unrelated concurrent profile updates.
+    // Reload right before writing to avoid clobbering unrelated concurrent profile updates
+    // or resurrecting a profile removed/cleared by `grad logout`. Persist rotated credentials
+    // before checking identity so a spent single-use refresh token is never discarded on disk.
     file = ConfigFile::load(&path)?;
-    let entry = file.profiles.entry(profile_name).or_default();
-    entry.access_token = Some(refreshed.access_token);
-    // Keep existing refresh_token if the server omits one per RFC 6749 §6.
-    if let Some(rt) = non_empty(refreshed.refresh_token.as_deref()) {
-        entry.refresh_token = Some(rt.to_string());
+    let still_same_session = file.profiles.get(&profile_name).is_some_and(|existing| {
+        let existing_url = config::normalize_base_url(
+            non_empty(existing.base_url.as_deref()).unwrap_or(DEFAULT_BASE_URL),
+        );
+        non_empty(existing.api_key.as_deref()).is_none()
+            && existing.has_oauth()
+            && existing_url == effective_base_url
+            && binding.is_none_or(|b| b.matches_profile(existing))
+    });
+    if !still_same_session {
+        if let Some(b) = binding {
+            b.disable();
+        }
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
-    entry.expires_at = new_expires_at;
-    if let Some(sc) = non_empty(refreshed.scope.as_deref()) {
-        entry.oauth_scope = Some(sc.to_string());
-    }
-    file.save(&path)?;
-    tighten_config_dir(&path);
 
-    Ok(RefreshOutcome::Refreshed)
+    let mut saved_refresh_token = None;
+    if let Some(entry) = file.profiles.get_mut(&profile_name) {
+        entry.access_token = Some(refreshed.access_token);
+        // Keep existing refresh_token if the server omits one per RFC 6749 §6.
+        if let Some(rt) = non_empty(refreshed.refresh_token.as_deref()) {
+            entry.refresh_token = Some(rt.to_string());
+            saved_refresh_token = Some(rt.to_string());
+        }
+        entry.expires_at = new_expires_at;
+        if let Some(sc) = non_empty(refreshed.scope.as_deref()) {
+            entry.oauth_scope = Some(sc.to_string());
+        }
+        file.save(&path)?;
+        tighten_config_dir(&path);
+    }
+
+    if let Some(b) = binding {
+        if let Some(rt) = saved_refresh_token.as_deref() {
+            b.record_refresh_token(rt);
+        }
+        if !b.matches_token_identity(&new_access_token) {
+            // Stop further mid-command refreshes on this client rather than switching
+            // identities or repeatedly rotating tokens.
+            b.disable();
+            return Ok((RefreshOutcome::NotApplicable, None));
+        }
+        b.record_lifetime(refreshed.expires_in, refresh_now);
+    }
+
+    Ok((RefreshOutcome::Refreshed, Some(new_access_token)))
 }
 
 /// Best-effort RFC 7009 token revocation on `grad logout`.
@@ -1761,5 +2161,85 @@ mod tests {
         assert!(html.contains("Signed in to grad"), "{html}");
         let code = server.await.unwrap().unwrap();
         assert_eq!(code, "auth_code_99");
+    }
+
+    #[test]
+    fn login_session_binding_checks_identity_session_and_unknown_expiry() {
+        let make_jwt = |sub: &str, ws: &str, org: &str| {
+            let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::json!({ "sub": sub, "ws": ws, "org": org })
+                    .to_string()
+                    .as_bytes(),
+            );
+            format!("grada_{hdr}.{payload}.sig")
+        };
+
+        let tok_a = make_jwt("user_1", "ws_a", "org_1");
+        let tok_a_rotated = make_jwt("user_1", "ws_a", "org_1");
+        let tok_b = make_jwt("user_1", "ws_b", "org_1");
+
+        let mut profile_a = Profile {
+            base_url: Some("https://api.example".into()),
+            access_token: Some(tok_a.clone()),
+            expires_at: None, // unknown expiry
+            ..Default::default()
+        };
+        profile_a.extra.insert(
+            OAUTH_SESSION_ID_KEY.to_string(),
+            serde_json::Value::String("sess_1".into()),
+        );
+        let binding =
+            LoginSessionBinding::from_profile("https://api.example".into(), &profile_a, &tok_a);
+        // Unknown expiry must NOT trigger proactive refresh on every request.
+        assert!(!binding.needs_proactive_refresh(SystemTime::now()));
+        assert!(binding.matches_token_identity(&tok_a_rotated));
+        assert!(!binding.matches_token_identity(&tok_b));
+
+        // Same session + same workspace/user identity passes.
+        assert!(binding.matches_profile(&profile_a));
+
+        // Different workspace JWT fails even with the same session ID.
+        let mut diff_ws = profile_a.clone();
+        diff_ws.access_token = Some(tok_b);
+        assert!(!binding.matches_profile(&diff_ws));
+
+        // Re-login with a new session ID fails even with the same workspace JWT.
+        let mut diff_sess = profile_a.clone();
+        diff_sess.extra.insert(
+            OAUTH_SESSION_ID_KEY.to_string(),
+            serde_json::Value::String("sess_2".into()),
+        );
+        assert!(!binding.matches_profile(&diff_sess));
+
+        // Short-lived tokens (<= 60 s) scale the refresh margin so they do not refresh immediately.
+        let now = SystemTime::now();
+        binding.record_lifetime(Some(30), now);
+        assert!(!binding.needs_proactive_refresh(now));
+        assert!(binding.needs_proactive_refresh(now + Duration::from_secs(16)));
+
+        // Recording a near-expiry time enables proactive refresh; clearing back to None disables it.
+        binding.record_expires_at(Some("2020-01-01T00:00:00Z"));
+        assert!(binding.needs_proactive_refresh(SystemTime::now()));
+        binding.record_expires_at(None);
+        assert!(!binding.needs_proactive_refresh(SystemTime::now()));
+
+        // Legacy opaque-token profile without session_id requires the refresh token to match.
+        let legacy = Profile {
+            base_url: Some("https://api.example".into()),
+            access_token: Some("grada_opaque_a".into()),
+            refresh_token: Some("gradr_legacy_a".into()),
+            ..Default::default()
+        };
+        let legacy_binding = LoginSessionBinding::from_profile(
+            "https://api.example".into(),
+            &legacy,
+            "grada_opaque_a",
+        );
+        assert!(legacy_binding.matches_profile(&legacy));
+        let mut legacy_relogged = legacy.clone();
+        legacy_relogged.access_token = Some("grada_opaque_b".into());
+        legacy_relogged.refresh_token = Some("gradr_legacy_b".into());
+        assert!(!legacy_binding.matches_profile(&legacy_relogged));
     }
 }

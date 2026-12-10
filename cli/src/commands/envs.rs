@@ -319,7 +319,7 @@ fn run_python_envs(
     cmd.args(["-m", "grad.cli", "envs"]).args(args);
     if let Ok(c) = ctx.client_sync() {
         cmd.env("GRADIATED_BASE_URL", c.base_url());
-        if let Some(key) = &c.resolved_config().api_key {
+        if let Some(key) = c.current_token() {
             cmd.env("GRADIATED_API_KEY", key);
         }
     }
