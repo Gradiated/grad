@@ -66,9 +66,23 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 2 && argv[1] == "__telemetry-send" {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(telemetry::run_detached_sender());
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+        }
+        return ExitCode::SUCCESS;
+    }
+    main_cli(argv)
+}
+
+#[tokio::main]
+async fn main_cli(argv: Vec<String>) -> ExitCode {
     let json_requested = argv.iter().any(|a| a == "--json");
     let plain_requested = argv.iter().any(|a| a == "--plain")
         || std::env::var("GRAD_NO_TUI").ok().is_some_and(|v| {
