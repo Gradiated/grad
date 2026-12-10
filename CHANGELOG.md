@@ -7,6 +7,27 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-10
+
+First stable `0.3.0` release of `grad`, consolidating the `0.2.0-alpha` series alongside new CLI, OAuth, and local console UI improvements. No new database migrations since `0.2.0-alpha.27`.
+
+### New since 0.2.0-alpha.27
+
+- **Redesigned `grad --help` and command grouping:** new geometric `G` banner, four grouped root sections (**Data & integrations**, **Training**, **Account & tools**, **Local**), native ANSI styling across root and subcommand help pages (respecting `NO_COLOR`, `--plain`, `--json`, and non-TTY streams), unlaunched top-level commands hidden from root help while remaining callable, and `grad datasets imports` alongside `import` and `render`. [#122](https://github.com/Gradiated/grad/pull/122)
+- **Inline TUI progress and styled summaries:** live spinners, progress bars, and aligned completion summaries for dataset imports (`grad import`, `grad datasets import`, `grad imports wait`), training plans/runs (`grad train`), and deployments (`grad deploy`), including initial-to-final eval loss deltas and highlighted `curl` snippets. [#114](https://github.com/Gradiated/grad/pull/114)
+- **Mid-command OAuth token refresh and clearer terminal errors:** `grad-sdk` and the CLI now refresh expiring `grad login` access tokens automatically during long-running commands like `grad deploy` (including a single retry on `401`), extract human-readable messages from non-RFC-7807 JSON/HTML error responses, and display actionable hints for common errors such as `model_name_taken` and unservable base models. [#118](https://github.com/Gradiated/grad/pull/118)
+- **Polished local web console (`server/ui`):** ported Cloud Router and Decision run reports (cost-vs-score frontier chart, per-model/per-question tables, unified training and calibration cards, filterable held-out examples), added Download & Deploy dialogs with 4-language SDK snippets, copyable IDs, and stale-while-revalidate caching to eliminate click/navigation flicker. [#120](https://github.com/Gradiated/grad/pull/120)
+- **Updated quickstarts:** switched README SFT and Trainer quickstarts to `qwen/qwen3.5-0.8b` and added the beta notice. [#119](https://github.com/Gradiated/grad/pull/119), [#121](https://github.com/Gradiated/grad/pull/121)
+
+### Highlights rolled up from 0.2.0
+
+- **Interactive Trainer API, RL & Distillation:** stateful GPU `Trainer` and sample-only `SamplingClient` (`mode: "sample"`) sessions across all four SDKs (`forward_backward`, `forward`, `optim_step` with calibrated `lr="auto"`, `sample`, `save_state`, `export`, `render`); RL losses (`importance_sampling`, `ppo`, `cispo`, `dro`) and server-managed GRPO; server-side OpenAI/Anthropic trainer endpoints with per-session trajectory capture; on-policy, prompt, and self-distillation (`grad.distillation`); zero-dependency MCP tool binding (`grad.mcp`); context compaction (`grad.compaction`); local BYO-eval rollout proxy and GEPA prompt optimization (`optimize_prompt`); and a CI-tested cookbook in `examples/`.
+- **New Model Families & Multimodal Training:** GPU-tested LoRA support for Qwen3.5 (0.8B–9B), Qwen3.6-35B-A3B, Qwen3.8-27B, and Gemma 4 (E2B–26B-A4B), plus multimodal vision and audio across SFT, the Trainer API, evals, and the Checkpoint Playground.
+- **Router & Decision Models (`grad deploy`):** cost-aware utility routing (`router.select()` with 3 s default timeout, warm connection pooling, and reused-connection retry), native OpenAI/Anthropic/Gemini router inputs, calibrated decision models (`decision_bundle` v3, configurable thresholds), one-command Gradiated Cloud publishing (`grad deploy`), and browsable held-out run examples (`GET /v1/runs/{id}/examples`).
+- **Parquet Dataset Storage & Incremental Source Syncs:** DuckDB-backed Parquet storage with bounded-memory chunked folds, version history, filtered views, and JSONL/Parquet/CSV downloads; incremental merging provider syncs for Langfuse, LangSmith, Braintrust, and PostHog (including `posthog.ai_events` and LangSmith's 400-day window) with time-range repair, preserved raw payloads (`--raw`), and late feedback reconciliation.
+- **Integrations, Auth & Immutable Artifacts:** account-level `/v1/integrations` replacing workspace secrets with typed credentials and connection tests; OAuth 2.1 device-code CLI login (`grad login`) with API-key-only SDKs; strictly immutable artifacts with mutable checkpoint TTL and metadata (`PATCH /v1/checkpoints/{id}`).
+- **Local DevEx, Diagnostics & Hardening:** `grad local up` powered by `mprocs` (one pane per service), `grad <resource> view [latest]`, `grad doctor`, offline searchable docs (`grad docs`), MCP training tools (`grad tools`), interactive Checkpoint Playground (`/playground`), strict request-body validation (`422 unknown_field`), Postgres `verify-full` TLS, and `GRAD_MAX_JOBS` per-job worker recycling.
+
 ## [0.2.0-alpha.27] - 2026-12-10
 
 - Prefer IPv4 with vetted-IP fallback when syncing external sources on IPv4-only clusters, read PostHog Cloud's `posthog.ai_events` table with cache bypass and dynamic column fallback, enforce LangSmith's 400-day query window with token/cost metrics, reject non-finite scores and metrics, return actionable auth and PostHog project validation errors, and fall back to `metadata.source` in `grad datasets records --table`. [#109](https://github.com/Gradiated/grad/pull/109)
