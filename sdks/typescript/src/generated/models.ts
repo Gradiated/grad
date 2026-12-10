@@ -3018,11 +3018,6 @@ export interface WarningEvent {
   message: string;
 }
 
-export interface WhoamiCapabilities {
-  /** Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server. */
-  inferenceEvals: boolean;
-}
-
 export interface WhoamiResponse {
   /** Authenticated workspace id. */
   workspaceId: string;
@@ -3031,7 +3026,6 @@ export interface WhoamiResponse {
   /** How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`). */
   authKind: string;
   deploymentMode: DeploymentMode;
-  capabilities: WhoamiCapabilities;
   /** The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud. */
   consoleUrl?: string | null | undefined;
 }

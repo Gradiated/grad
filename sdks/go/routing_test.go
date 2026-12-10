@@ -43,7 +43,7 @@ func routerAnswer(choice string, probs map[string]float64) route {
 
 func cloudRoutes() map[string]route {
 	return map[string]route{
-		"GET /v1/whoami":                  jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": map[string]any{}}),
+		"GET /v1/whoami":                  jsonValue(200, map[string]any{"workspace_id": routerWS, "auth_kind": "api_key", "deployment_mode": "cloud"}),
 		"GET /api/v1/credentials/current": jsonValue(200, map[string]any{"workspace_id": routerWS, "organization_slug": "acme"}),
 		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router": jsonValue(200, map[string]any{"id": "t", "name": "support-router", "production_version_id": routerVersion}),
 		"GET /api/v1/workspaces/" + routerWS + "/tasks/support-router/versions/" + routerVersion: jsonValue(200, map[string]any{

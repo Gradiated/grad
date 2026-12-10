@@ -294,6 +294,5 @@ export type {
   UsageRefTotal,
   UsageSummary,
   WarningEvent,
-  WhoamiCapabilities,
   WhoamiResponse,
 } from "./generated/models.js";

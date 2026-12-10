@@ -495,7 +495,7 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
     t = undefined;
   });
 
-  it("returns authenticated identity, deployment mode, and capabilities", async () => {
+  it("returns authenticated identity and deployment mode", async () => {
     t = await makeTestApp({ inferenceConfigured: false });
 
     const unauth = await t.json("/v1/whoami", { token: null });
@@ -508,7 +508,6 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       workspace_name: null,
       auth_kind: "api_key",
       deployment_mode: "self-hosted",
-      capabilities: { inference_evals: false },
       console_url: null,
     });
 
@@ -519,15 +518,13 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       workspace_name: null,
       auth_kind: "worker",
       deployment_mode: "self-hosted",
-      capabilities: { inference_evals: false },
       console_url: null,
     });
   });
 
-  it("reports dev auth_kind and inference_evals=true when configured", async () => {
+  it("reports dev auth_kind for local none auth", async () => {
     t = await makeTestApp({
       auth: createLocalNoneAuth("local-ws"),
-      inferenceConfigured: true,
     });
     const res = await t.json("/v1/whoami", { token: null });
     expect(res.status).toBe(200);
@@ -536,7 +533,6 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       workspace_name: null,
       auth_kind: "dev",
       deployment_mode: "self-hosted",
-      capabilities: { inference_evals: true },
       console_url: null,
     });
   });
@@ -557,7 +553,6 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
       workspace_name: null,
       auth_kind: "api_key",
       deployment_mode: "cloud",
-      capabilities: { inference_evals: false },
       console_url: "https://console.example.com/training/runs",
     });
 

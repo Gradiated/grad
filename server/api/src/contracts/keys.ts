@@ -126,15 +126,6 @@ export const DeploymentModeSchema = z
 
 export type DeploymentMode = z.infer<typeof DeploymentModeSchema>;
 
-export const WhoamiCapabilitiesSchema = z
-  .object({
-    inference_evals: z.boolean().openapi({
-      description:
-        "Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.",
-    }),
-  })
-  .openapi("WhoamiCapabilities");
-
 export const WhoamiResponseSchema = z
   .object({
     workspace_id: z.string().min(1).openapi({
@@ -148,7 +139,6 @@ export const WhoamiResponseSchema = z
         'How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).',
     }),
     deployment_mode: DeploymentModeSchema,
-    capabilities: WhoamiCapabilitiesSchema,
     console_url: nullable(z.string()).optional().openapi({
       description:
         "The web console's runs page for this workspace when GRAD_CONSOLE_URL is configured; null otherwise. `grad ui` opens it on Gradiated Cloud.",

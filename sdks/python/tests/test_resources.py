@@ -148,7 +148,6 @@ class DatasetTests(unittest.TestCase):
                         "workspace_name": "Acme",
                         "auth_kind": "api_key",
                         "deployment_mode": "cloud",
-                        "capabilities": {"inference_evals": False},
                     }
                 )
             }
@@ -159,7 +158,6 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(me.workspace_name, "Acme")
         self.assertEqual(me.auth_kind, "api_key")
         self.assertEqual(me.deployment_mode, "cloud")
-        self.assertEqual(me.capabilities, {"inference_evals": False})
         self.assertEqual(sender.sent[0].path, "/v1/whoami")
 
     def test_push_byte_budget_splits_chunks(self) -> None:

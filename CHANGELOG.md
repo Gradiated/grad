@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Remove `capabilities` (`WhoamiCapabilities` / `inference_evals`) from `GET /v1/whoami` (breaking).** Drops `capabilities` from the server response, OpenAPI spec, SDKs (`Whoami.capabilities`, `WhoamiCapabilities`, `WhoamiResponse.Capabilities`), `grad whoami` output (`inference_evals` row and `--json` `data.capabilities`), and local UI settings. Against an upgraded server, older CLIs and Go/Rust SDKs decode the missing field as `inference_evals: false` (even when inference is configured), older Python SDKs default `capabilities` to `{}` (and the new Python SDK raises `AttributeError` on `.capabilities`), and older TypeScript SDKs leave `capabilities` `undefined` (accessing `.capabilities.inferenceEvals` throws `TypeError`). [#124](https://github.com/Gradiated/grad/pull/124)
+
 ## [0.3.0] - 2026-12-10
 
 First stable `0.3.0` release of `grad`, consolidating the `0.2.0-alpha` series alongside new CLI, OAuth, and local console UI improvements. No new database migrations since `0.2.0-alpha.27`.

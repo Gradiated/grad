@@ -653,13 +653,12 @@ class RenderPreview(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class Whoami(APIObject):
-    """Authenticated caller identity, workspace, deployment mode, and server capabilities."""
+    """Authenticated caller identity, workspace, and deployment mode."""
 
     workspace_id: str = ""
     workspace_name: str | None = None
     auth_kind: str = ""
     deployment_mode: str = ""
-    capabilities: dict[str, bool] = field(default_factory=dict)
 
     _repr_fields = ("workspace_id", "auth_kind", "deployment_mode")
 
