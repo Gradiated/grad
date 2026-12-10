@@ -3,11 +3,12 @@
 mod csv;
 
 use grad_sdk::{
-    recipes, Client, CreateOptions, CursorTrail, DatasetDownloadOptions, DatasetExportFormat,
+    recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
     FilterDatasetRequest, FilterDatasetRequestSample, HfColumnMapping, ImportFileOptions,
-    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, ListParams, PushOptions,
-    RecipeKind, RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
+    ImportFilter, ImportJob, ImportSource, ImportSourceKind, ImportStatus, PushOptions, RecipeKind,
+    RenderDatasetRequest, ScoreDatasetRequest, WaitOptions,
 };
+use grad_sdk::{CursorTrail, ListParams};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -257,11 +258,15 @@ fn print_dataset(out: &Out, d: &grad_sdk::Dataset) {
         out.line("The latest version is still merging. Record reads default to the ready version.");
     }
     out.line("");
+    out.line(format!("grad datasets versions {}", d.name));
     out.line(format!(
         "grad datasets records {} --table --limit 20",
         d.name
     ));
-    out.line(format!("grad datasets record {} RECORD_ID --json", d.name));
+    out.line(format!(
+        "grad datasets record {} RECORD_ID --version {} --json",
+        d.name, d.ready_version
+    ));
     out.line(format!("grad datasets export {} --format csv", d.name));
     out.line(format!("grad sources list --dataset {}", d.name));
     out.line(format!("grad imports list --dataset {}", d.name));
@@ -281,13 +286,20 @@ fn table_text(text: Option<&str>) -> String {
     preview
 }
 
-async fn inspect_record(ctx: &Ctx, name: &str, id: &str, mut version: Option<u64>) -> CliResult {
+async fn inspect_record(
+    ctx: &Ctx,
+    name: &str,
+    id: &str,
+    version: Option<u64>,
+    raw: bool,
+) -> CliResult {
     let c = ctx.client().await?;
     let datasets = c.datasets();
+    let mut res = datasets.record(name, id, version, raw).await?;
+    // An older server ignores `id` and pages from the start: scan its pages.
     let mut trail = CursorTrail::new(format!("GET /v1/datasets/{name}/records"));
     let mut params = ListParams::default();
     loop {
-        let res = datasets.records(name, version, &params).await?;
         if let Some(record) = res.data.iter().find(|r| r.id.as_deref() == Some(id)) {
             ctx.out
                 .line(format!("{} · version {}", res.dataset, res.version));
@@ -311,7 +323,9 @@ async fn inspect_record(ctx: &Ctx, name: &str, id: &str, mut version: Option<u64
                 ),
             ));
         }
-        version = Some(res.version as u64);
+        res = datasets
+            .records_with_raw(name, Some(res.version as u64), &params, raw)
+            .await?;
     }
 }
 
@@ -353,6 +367,50 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             let d = c.datasets().get(&name).await?;
             print_dataset(out, &d);
             out.done(&d)
+        }
+        DatasetsCmd::Versions { name, page: p } => {
+            let c = ctx.client().await?;
+            let res = c.datasets().versions(&name, &page(&p)).await?;
+            let count = |n: Option<i64>| n.map(thousands).unwrap_or_else(|| "-".into());
+            out.table(
+                &[
+                    "version", "state", "records", "kind", "new", "updated", "job", "created",
+                ],
+                res.data
+                    .iter()
+                    .map(|v| {
+                        let mut records = count(v.record_count);
+                        if v.record_count.is_some() && !v.record_count_exact {
+                            records.insert(0, '~');
+                        }
+                        let kind = match &v.provider {
+                            Some(provider) => format!("{provider} {}", v.kind),
+                            None => v.kind.to_string(),
+                        };
+                        vec![
+                            v.version.to_string(),
+                            v.state.to_string(),
+                            records,
+                            kind,
+                            count(v.counts.as_ref().and_then(|c| c.new_rows)),
+                            count(v.counts.as_ref().and_then(|c| c.updated_rows)),
+                            v.job_id
+                                .clone()
+                                .or_else(|| v.eval_id.clone())
+                                .unwrap_or_else(|| "-".into()),
+                            when(&v.created_at),
+                        ]
+                    })
+                    .collect(),
+            );
+            more_hint(
+                out,
+                &format!("/v1/datasets/{name}/versions"),
+                &p,
+                res.data.len(),
+                res.next_cursor.as_deref(),
+            )?;
+            out.done(&res)
         }
         DatasetsCmd::Create { name } => {
             let c = ctx.client().await?;
@@ -474,7 +532,12 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             }
             out.done(&res)
         }
-        DatasetsCmd::Record { name, id, version } => inspect_record(ctx, &name, &id, version).await,
+        DatasetsCmd::Record {
+            name,
+            id,
+            version,
+            raw,
+        } => inspect_record(ctx, &name, &id, version, raw).await,
         DatasetsCmd::Render(a) => render(ctx, a).await,
         DatasetsCmd::Score {
             dataset,
@@ -559,6 +622,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             output,
             format,
             version,
+            raw,
         } => {
             let parquet = format == "parquet";
             let path = output.unwrap_or_else(|| PathBuf::from(format!("{name}.{format}")));
@@ -569,6 +633,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     DatasetExportFormat::Jsonl
                 },
                 version,
+                include_raw: raw,
                 ..Default::default()
             };
             let c = ctx.client().await?;
@@ -734,6 +799,62 @@ async fn finish_import(ctx: &Ctx, c: &Client, job: ImportJob, wait: &ImportWaitA
 }
 
 pub(crate) fn print_import(out: &Out, j: &ImportJob) {
+    if let Some(sync) = &j.sync {
+        let provider = j
+            .source
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("source");
+        out.line(format!(
+            "{provider} sync {} for {} · {}",
+            j.id, j.dataset, j.status
+        ));
+        out.line(format!(
+            "  Dataset changes: {} new, {} updated{}",
+            thousands(sync.new_rows),
+            thousands(sync.updated_rows),
+            j.dataset_version
+                .map(|version| format!(" (version {version})"))
+                .unwrap_or_default(),
+        ));
+        if j.status == ImportStatus::Completed && j.dataset_version.is_none() {
+            out.line(if sync.deferred_rows > 0 {
+                format!(
+                    "  {} records wait for their trace content.",
+                    thousands(sync.deferred_rows)
+                )
+            } else if sync.fetched_traces == 0 && sync.fetched_scores == 0 {
+                "  No provider objects matched the range and filters.".into()
+            } else if sync.filtered_rows + sync.sampled_out_rows + sync.capped_rows > 0 {
+                "  No eligible dataset rows changed.".into()
+            } else {
+                "  The provider data did not change any dataset rows.".into()
+            });
+        }
+        out.line(format!(
+            "  Fetched: {} traces, {} scores · {} filtered, {} deferred, {} sampled out, {} capped, {} errors",
+            thousands(sync.fetched_traces),
+            thousands(sync.fetched_scores),
+            thousands(sync.filtered_rows),
+            thousands(sync.deferred_rows),
+            thousands(sync.sampled_out_rows),
+            thousands(sync.capped_rows),
+            thousands(sync.error_count),
+        ));
+        if let (Some(from), Some(to)) = (&sync.from, &sync.to) {
+            out.line(format!("  Range: {from} to {to}"));
+        }
+        if let Some(from) = &sync.reconciled_from {
+            out.line(format!("  Reconciled from: {from}"));
+        }
+        if sync.has_more {
+            out.line("  More records remain in this sync range. The source can resume from its checkpoint.");
+        }
+        if let Some(error) = &j.error {
+            out.line(format!("  Error: {error}"));
+        }
+        return;
+    }
     let scores = if j.detected_scores.is_empty() {
         String::new()
     } else {
@@ -784,7 +905,9 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
             };
             let res = c.imports().list(&filter, &page(&p)).await?;
             out.table(
-                &["id", "dataset", "status", "imported", "dropped", "created"],
+                &[
+                    "id", "dataset", "status", "imported", "updated", "dropped", "created",
+                ],
                 res.data
                     .iter()
                     .map(|j| {
@@ -792,7 +915,11 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
                             j.id.clone(),
                             j.dataset.clone(),
                             j.status.to_string(),
-                            thousands(j.imported_count),
+                            thousands(j.sync.as_ref().map_or(j.imported_count, |s| s.new_rows)),
+                            j.sync
+                                .as_ref()
+                                .map(|s| thousands(s.updated_rows))
+                                .unwrap_or_else(|| "-".into()),
                             thousands(j.dropped_count),
                             when(&j.created_at),
                         ]
@@ -803,6 +930,10 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
         }
         ImportsCmd::Get { id } => {
             let j = c.imports().get(&id).await?;
+            if j.sync.is_some() {
+                print_import(out, &j);
+                return out.done(&j);
+            }
             out.kv(&[
                 ("id", j.id.clone()),
                 ("dataset", j.dataset.clone()),

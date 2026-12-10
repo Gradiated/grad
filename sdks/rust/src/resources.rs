@@ -346,6 +346,8 @@ pub struct DatasetDownloadOptions {
     pub format: DatasetExportFormat,
     /// Version to export (default: the latest ready version).
     pub version: Option<i64>,
+    /// Include stored provider payloads in the export.
+    pub include_raw: bool,
     /// Polling of the export job.
     pub wait: WaitOptions,
 }
@@ -355,6 +357,7 @@ impl Default for DatasetDownloadOptions {
         DatasetDownloadOptions {
             format: DatasetExportFormat::Jsonl,
             version: None,
+            include_raw: false,
             wait: WaitOptions::default(),
         }
     }
@@ -383,6 +386,20 @@ impl Datasets<'_> {
     pub async fn get(&self, name: &str) -> Result<Dataset> {
         check_path_param("dataset name", name)?;
         get(self.c, Req::get(format!("/v1/datasets/{}", seg(name)))).await
+    }
+
+    /// One page of versions, newest first, with their readiness and provenance.
+    pub async fn versions(
+        &self,
+        name: &str,
+        p: &ListParams,
+    ) -> Result<Page<DatasetVersionSummary>> {
+        check_path_param("dataset name", name)?;
+        get(
+            self.c,
+            Req::get(format!("/v1/datasets/{}/versions", seg(name))).query(p.query()),
+        )
+        .await
     }
 
     /// Delete a dataset and its versions (`409` while referenced by runs, evals, sources, or active imports).
@@ -550,12 +567,45 @@ impl Datasets<'_> {
         version: Option<u64>,
         p: &ListParams,
     ) -> Result<DatasetRecordsPage> {
+        self.records_with_raw(name, version, p, false).await
+    }
+
+    /// [`Self::records`], with each record's stored provider payloads when `include_raw`.
+    pub async fn records_with_raw(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        p: &ListParams,
+        include_raw: bool,
+    ) -> Result<DatasetRecordsPage> {
         check_path_param("dataset name", name)?;
         get(
             self.c,
             Req::get(format!("/v1/datasets/{}/records", seg(name)))
                 .opt_param("version", version)
+                .opt_param("include_raw", include_raw.then_some(true))
                 .query(p.query()),
+        )
+        .await
+    }
+
+    /// Exact record lookup in a version; returns an empty page when the ID is absent.
+    /// Set `include_raw` to retrieve stored provider payloads.
+    pub async fn record(
+        &self,
+        name: &str,
+        id: &str,
+        version: Option<u64>,
+        include_raw: bool,
+    ) -> Result<DatasetRecordsPage> {
+        check_path_param("dataset name", name)?;
+        get(
+            self.c,
+            Req::get(format!("/v1/datasets/{}/records", seg(name)))
+                .opt_param("version", version)
+                .opt_param("id", Some(id))
+                .opt_param("include_raw", include_raw.then_some(true))
+                .opt_param("limit", Some(1)),
         )
         .await
     }
@@ -694,6 +744,7 @@ impl Datasets<'_> {
         check_path_param("dataset name", name)?;
         let mut req = CreateDatasetExportRequest {
             format: Some(opts.format.clone()),
+            include_raw: opts.include_raw.then_some(true),
             ..Default::default()
         };
         req.version = opts.version;
@@ -1102,7 +1153,7 @@ impl Sources<'_> {
     }
 
     /// Change a source from its next sync: filters, sampling, record caps or the schedule.
-    /// Traces already synced stay (a full sync rebuilds the dataset with the new settings).
+    /// Traces already synced stay. A full rescan reconsiders available history under the new settings.
     pub async fn update(&self, id: &str, change: &SourceUpdate) -> Result<Source> {
         check_path_param("source id", id)?;
         get(
@@ -1135,16 +1186,36 @@ impl Sources<'_> {
         collect_all(self.c, "/v1/sources", LIST_SOURCES_LIMIT_MAX, extra).await
     }
 
-    /// Queue a sync, or get the one already in progress (a `full` request then
-    /// runs right after it); wait on it with [`Imports::wait`]. `full` rebuilds
-    /// the dataset from the provider as a new version. A source starts at most
-    /// one sync a minute: within a minute of the last start this returns that
-    /// sync. Syncing a paused source resumes it.
+    /// Queue an incremental sync or a full provider rescan. See [`Sources::sync_with`].
     pub async fn sync(&self, id: &str, full: bool) -> Result<ImportJob> {
+        self.sync_with(
+            id,
+            &SourceSyncOptions {
+                full,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Queue a sync, repair a range, or replay the mapping from stored payloads.
+    /// The response identifies reused jobs. Wait on it with [`Imports::wait`].
+    pub async fn sync_with(&self, id: &str, options: &SourceSyncOptions) -> Result<ImportJob> {
         check_path_param("source id", id)?;
+        let mut request = json!({ "full": options.full });
+        if let Some((from, to)) = &options.range {
+            request["from"] = json!(from);
+            request["to"] = json!(to);
+        }
+        if options.replay {
+            request["replay"] = json!(true);
+        }
+        if let Some(manifest) = &options.manifest {
+            request["manifest"] = body(manifest)?;
+        }
         get(
             self.c,
-            Req::post(format!("/v1/sources/{}/sync", seg(id))).json(json!({ "full": full })),
+            Req::post(format!("/v1/sources/{}/sync", seg(id))).json(request),
         )
         .await
     }
@@ -1161,6 +1232,17 @@ impl Sources<'_> {
     pub async fn remove(&self, id: &str) -> Result<()> {
         self.delete(id).await
     }
+}
+
+/// Selects an incremental sync, a full provider rescan, a time range repair, or a mapping replay.
+#[derive(Debug, Clone, Default)]
+pub struct SourceSyncOptions {
+    pub full: bool,
+    /// Half-open range as a pair of RFC 3339 timestamps.
+    pub range: Option<(String, String)>,
+    pub replay: bool,
+    /// Apply a manifest and files already staged with purpose `dataset_import`.
+    pub manifest: Option<SourceManifest>,
 }
 
 /// Call `f(line_number, value)` for every non-empty JSONL line; errors name the line.

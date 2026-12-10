@@ -8,6 +8,7 @@ import {
   DatasetExportSchema,
   DatasetRecordsPageSchema,
   DatasetSchema,
+  DatasetVersionSummarySchema,
   EvalRunSchema,
   FilterDatasetRequestSchema,
   ImportJobSchema,
@@ -217,6 +218,20 @@ export const registerDatasetRoutes = (
           version: z.coerce.number().int().min(0).optional(),
           limit: pageLimitSchema(1000, 100),
           cursor: z.string().min(1).max(512).optional(),
+          id: z.string().min(1).max(160).optional().openapi({
+            description:
+              "Return just this exact record ID from the selected version.",
+          }),
+          include_raw: z
+            .preprocess(
+              (value) =>
+                value === "true" ? true : value === "false" ? false : value,
+              z.boolean(),
+            )
+            .optional()
+            .openapi({
+              description: "Include original provider objects when present.",
+            }),
         }),
       },
       responses: {
@@ -227,6 +242,33 @@ export const registerDatasetRoutes = (
     async (c) =>
       c.json(
         await services.datasets.listRecords(
+          workspaceOf(c, "datasets:read"),
+          c.req.valid("param").name,
+          c.req.valid("query"),
+        ),
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/v1/datasets/{name}/versions",
+      operationId: "listDatasetVersions",
+      summary: "List dataset versions and their publication status",
+      tags,
+      request: { params: NameParamSchema, query: PageQuerySchema },
+      responses: {
+        200: jsonResponse(
+          pageOf(DatasetVersionSummarySchema),
+          "Dataset version history, newest first.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) =>
+      c.json(
+        await services.datasets.listVersions(
           workspaceOf(c, "datasets:read"),
           c.req.valid("param").name,
           c.req.valid("query"),
@@ -277,6 +319,7 @@ export const registerDatasetRoutes = (
     dataset,
     version: job.params?.version ?? 0,
     format: job.params?.format ?? "jsonl",
+    include_raw: job.params?.include_raw ?? false,
     status: job.status,
     files: await services.datasetJobs.exportFiles(job),
     error: job.error,
@@ -315,6 +358,7 @@ export const registerDatasetRoutes = (
         workspaceId,
         { dataset_id: dataset.id, version: version.version },
         input.format,
+        input.include_raw,
       );
 
       return c.json(await exportView(job, dataset.name), 202);

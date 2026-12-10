@@ -306,6 +306,26 @@ class Model(APIObject):
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
+class DatasetVersion(APIObject):
+    """One version's readiness, provenance and row counts."""
+
+    version: int
+    state: str
+    kind: str
+    created_at: str
+    ready_at: str | None = None
+    job_id: str | None = None
+    eval_id: str | None = None
+    provider: str | None = None
+    record_count: int | None = None
+    record_count_exact: bool = False
+    counts: AttrDict | None = None
+
+    _repr_fields = ("version", "state", "kind", "record_count")
+    _converters = {"counts": _attrdict}
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
 class Dataset(APIObject):
     """A versioned dataset. Every push appends a new version; runs pin the version they used."""
 
@@ -371,6 +391,16 @@ class Dataset(APIObject):
             self.name, version=version, limit=limit, page_size=page_size
         )
         return records
+
+    def versions(self, *, limit: int | None = None) -> Page[DatasetVersion]:
+        """Dataset versions, newest first. Iteration follows every page."""
+        versions: Page[DatasetVersion] = self._need_client().datasets.versions(self.name, limit=limit)
+        return versions
+
+    def record(self, record_id: str, *, version: int | None = None, include_raw: bool = False) -> AttrDict | None:
+        """Look up one record. Missing record IDs return ``None``."""
+        record: AttrDict | None = self._need_client().datasets.record(self.name, record_id, version=version, include_raw=include_raw)
+        return record
 
     def score(self, rubric: Any, **kwargs: Any) -> DatasetScoring:
         """Score the records with a ``Judge``/``Scorer``/``Rubric`` server-side; ``.wait()`` returns
@@ -465,7 +495,7 @@ class Integration(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class Source(APIObject):
-    """An observability provider synced into a dataset; each sync adds a dataset version.
+    """An observability provider synced into a dataset.
 
     A source feeds exactly one dataset; a dataset can have several sources. Deleting the dataset
     deletes its sources. A source starts at most one sync a minute. ``status`` is ``"paused"``
@@ -491,6 +521,7 @@ class Source(APIObject):
     last_error_at: str | None = None
     consecutive_failures: int = 0
     pending_full: bool = False
+    reconciliation_seconds: int | None = None
     last_synced_at: str | None = None
     last_sync: AttrDict | None = None
     created_at: str | None = None
@@ -520,12 +551,19 @@ class Source(APIObject):
         self._update_from(self._need_client().sources.get(self.id))
         return self
 
-    def sync(self, *, full: bool = False) -> ImportJob:
-        """Sync now (``.wait()`` on the result to block). ``full=True`` rebuilds the dataset
-        from the provider as a new version. Returns the running sync if one is in progress
-        (a full request then runs right after it), or the last one if it started under a minute
-        ago. Resumes a paused source."""
-        job: ImportJob = self._need_client().sources.sync(self.id, full=full)
+    def sync(
+        self,
+        *,
+        full: bool = False,
+        from_time: str | None = None,
+        to_time: str | None = None,
+        replay: bool = False,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> ImportJob:
+        """Sync, repair a range, or replay the mapping (see ``client.sources.sync``)."""
+        job: ImportJob = self._need_client().sources.sync(
+            self.id, full=full, from_time=from_time, to_time=to_time, replay=replay, manifest=manifest,
+        )
         return job
 
     def delete(self) -> None:
@@ -540,7 +578,7 @@ class Source(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class ImportJob(APIObject):
-    """An asynchronous file or Hugging Face import into a dataset (run by a trainer worker)."""
+    """An asynchronous import or source sync into a dataset."""
 
     id: str
     dataset: str
@@ -557,8 +595,16 @@ class ImportJob(APIObject):
     error: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    sync: AttrDict | None = None
+    sync_request: AttrDict | None = None
 
     _repr_fields = ("id", "dataset", "status", "imported_count", "dropped_count")
+    _converters = {"sync": _attrdict, "sync_request": _attrdict}
+
+    def _update_from(self, other: APIObject) -> None:
+        if "sync_request" in self.raw and "sync_request" not in other.raw:
+            other = type(self).from_api({**other.raw, "sync_request": self.raw["sync_request"]}, self._client)
+        super()._update_from(other)
 
     @property
     def done(self) -> bool:
@@ -573,7 +619,14 @@ class ImportJob(APIObject):
 
     def wait(self, *, timeout: float | None = None, poll_interval: float = 0.5) -> ImportJob:
         """Block until the import finishes; raises :class:`grad.ImportFailedError` if it failed."""
-        self._update_from(self._need_client().imports.wait(self.id, timeout=timeout, poll_interval=poll_interval))
+        from ._errors import ImportFailedError
+
+        try:
+            self._update_from(self._need_client().imports.wait(self.id, timeout=timeout, poll_interval=poll_interval))
+        except ImportFailedError as error:
+            self._update_from(error.job)
+            error.resource = self
+            raise
         return self
 
     def get_dataset(self) -> Dataset:

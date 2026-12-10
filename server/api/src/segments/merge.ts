@@ -32,8 +32,17 @@ const isNullJson = (text: string | null): boolean =>
 /** `facts` with `row`'s writes applied after them (in place). */
 export const applyRow = (
   facts: Facts,
-  row: Pick<SegmentRow, "scores" | "expected_output">,
+  row: Pick<SegmentRow, "scores" | "expected_output" | "score_filter">,
 ): Facts => {
+  if (row.score_filter !== null) {
+    const rule = JSON.parse(row.score_filter) as {
+      provider_snapshot?: boolean;
+    } | null;
+    if (rule?.provider_snapshot === true) {
+      facts.scores = null;
+      facts.expected = null;
+    }
+  }
   if (row.scores !== null) {
     facts.scores = { ...(facts.scores ?? {}), ...row.scores };
   }
@@ -63,6 +72,8 @@ export const passesScoreFilter = (row: SegmentRow): boolean => {
   if (row.score_filter === null) return true;
   const rule = JSON.parse(row.score_filter) as unknown;
   if (!rule || typeof rule !== "object" || Array.isArray(rule)) return true;
+  if ("provider_pending" in rule && rule.provider_pending === true)
+    return false;
   const { has_feedback: hasFeedback, min_score: min } = rule as {
     has_feedback?: unknown;
     min_score?: unknown;
@@ -92,5 +103,18 @@ export const passesScoreFilter = (row: SegmentRow): boolean => {
 };
 
 /** A merged, visible row as its wire record. */
-export const visibleRecord = (row: SegmentRow): DatasetRecord =>
-  rowToRecord(row, { admitted: true });
+export const visibleRecord = (
+  row: SegmentRow,
+  includeRaw = false,
+): DatasetRecord => {
+  const record = rowToRecord(row, { admitted: true });
+  if (!includeRaw) delete record.raw;
+  if (record.metadata) {
+    delete record.metadata._grad_provider_revisions;
+    delete record.metadata._grad_provider_project;
+    delete record.metadata._grad_source_id;
+    delete record.metadata._grad_source_filter;
+  }
+
+  return record;
+};

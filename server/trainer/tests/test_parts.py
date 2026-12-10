@@ -84,6 +84,13 @@ class PartWriterTests(unittest.TestCase):
         self.assertEqual(len(w.reasons), 2)
         self.assertIn("messages", w.reasons[0])
 
+    def test_a_record_with_nan_or_infinity_is_dropped(self) -> None:
+        w = self.writer()
+        w.write([{"id": "ok", "messages": MSG}, {"id": "nan", "messages": MSG, "metadata": {"cost": float("nan")}}])
+        w.close()
+        self.assertEqual([r["id"] for r in segments.read_records(io.BytesIO(self.parts[0][1]))], ["ok"])
+        self.assertEqual((w.dropped, w.reasons), (1, ["invalid record: a number is NaN or infinite"]))
+
     def test_the_schema_is_the_apis(self) -> None:
         self.assertIsNone(record_error({"id": "x", "messages": MSG, "scores": {"q": 1}, "metadata": {"a": [1]}}))
         self.assertIn("scores", record_error({"scores": {"q": "high"}}) or "")

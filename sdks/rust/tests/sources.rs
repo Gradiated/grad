@@ -278,10 +278,7 @@ fn providers_serialise_names_projects_and_filters() {
         SourceProvider::gradiated(),
     ]
     .map(|p| p.kind);
-    assert_eq!(
-        names,
-        ["langfuse", "langsmith", "posthog", "gradiated"]
-    );
+    assert_eq!(names, ["langfuse", "langsmith", "posthog", "gradiated"]);
     assert_eq!(
         serde_json::to_value(SourceProvider::langsmith().integration("ls")).unwrap(),
         json!({"kind": "langsmith", "integration": "ls"})
@@ -398,6 +395,121 @@ async fn sources_create_list_sync_remove() {
     assert!(matches!(e, Error::FeatureUnavailable(_)), "{:?}", e);
     assert!(c.sources().sync("", true).await.is_err());
     assert!(c.sources().delete("..").await.is_err());
+}
+
+#[tokio::test]
+async fn repair_replay_and_inspect_feedback_version() {
+    let responses = fixture()["responses"].clone();
+    let srv = MockServer::start(move |r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/integrations/langfuse-prod") => {
+            Reply::json(200, responses["integration"].clone())
+        }
+        ("POST", "/v1/datasets/support-prod/sources") => {
+            Reply::json(201, responses["source"].clone())
+        }
+        ("POST", "/v1/sources/src_01J9X/sync") => {
+            let mut j = job();
+            j["sync_request"] = json!({"disposition": "queued", "retry_after_seconds": null});
+            Reply::json(202, j)
+        }
+        ("GET", "/v1/imports/imp_7c1d") => Reply::json(
+            200,
+            json!({
+                "id": "imp_7c1d", "dataset": "support-prod", "status": "completed", "dataset_version": 3,
+                "sync": {"updated_rows": 1}
+            }),
+        ),
+        ("GET", "/v1/datasets/support-prod") => {
+            Reply::json(200, json!({"name": "support-prod", "ready_version": 3}))
+        }
+        ("GET", "/v1/datasets/support-prod/versions") => Reply::json(
+            200,
+            json!({"data": [
+            {"version": 3, "state": "ready", "kind": "sync", "counts": {"updated_rows": 1}}
+        ], "next_cursor": null}),
+        ),
+        ("GET", "/v1/datasets/support-prod/records") => Reply::json(
+            200,
+            json!({"data": [
+            {"id": "trace-1", "raw": {"mapper_version": 1}}
+        ], "version": 3, "total": 1}),
+        ),
+        _ => Reply::problem(404, "not_found", "nope"),
+    });
+    let c = client(&srv.url);
+    let integration = c.integrations().get("langfuse-prod").await.unwrap();
+    let source = c
+        .datasets()
+        .add_source(
+            "support-prod",
+            &SourceProvider::from_integration(integration),
+            None,
+        )
+        .await
+        .unwrap();
+    let from = "2026-12-01T10:00:00Z";
+    let to = "2026-12-01T11:00:00Z";
+    let j = c
+        .sources()
+        .sync_with(
+            &source.id,
+            &SourceSyncOptions {
+                range: Some((from.into(), to.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        j.sync_request.unwrap().disposition,
+        SourceSyncInvocationDisposition::Queued
+    );
+    let done = c
+        .imports()
+        .wait(&j.id, &WaitOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(done.sync.unwrap().updated_rows, 1);
+    let path = "/v1/sources/src_01J9X/sync";
+    assert_eq!(
+        srv.last("POST", path).unwrap().json(),
+        json!({"from": from, "to": to, "full": false})
+    );
+    let versions = c
+        .datasets()
+        .versions("support-prod", &ListParams::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        versions.data[0].counts.as_ref().unwrap().updated_rows,
+        Some(1)
+    );
+    let record = c
+        .datasets()
+        .record("support-prod", "trace-1", Some(3), true)
+        .await
+        .unwrap();
+    assert_eq!(record.data[0].raw.as_ref().unwrap()["mapper_version"], 1);
+    let request = srv
+        .last("GET", "/v1/datasets/support-prod/records")
+        .unwrap();
+    for pair in ["id=trace-1", "version=3", "include_raw=true", "limit=1"] {
+        assert!(request.query().contains(pair));
+    }
+    c.sources()
+        .sync_with(
+            &source.id,
+            &SourceSyncOptions {
+                replay: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.last("POST", path).unwrap().json(),
+        json!({"full": false, "replay": true})
+    );
 }
 
 #[tokio::test]

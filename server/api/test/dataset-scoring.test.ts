@@ -267,6 +267,14 @@ describe("POST /v1/datasets/{name}/score", () => {
 
     const ds = await h.t.json<Json>("/v1/datasets/logs");
     expect(ds.body).toMatchObject({ version: 2, record_count: 4 });
+    // Version history names the eval apart from jobs.
+    const history = await h.t.json<Json>("/v1/datasets/logs/versions?limit=1");
+    expect(history.body.data?.[0]).toMatchObject({
+      version: 2,
+      kind: "score",
+      job_id: null,
+      eval_id: created.body.id,
+    });
     const records = await h.t.json<Json>("/v1/datasets/logs/records");
     expect(records.body.total).toBe(4);
     expect(records.body.data?.map((r) => r.scores ?? null)).toEqual([

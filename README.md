@@ -284,7 +284,7 @@ Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-b
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.2.0-alpha.25`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.2.0-alpha.26`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 

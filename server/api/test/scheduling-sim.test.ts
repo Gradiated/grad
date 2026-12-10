@@ -131,6 +131,7 @@ describe("scheduling a mixed fleet (simulation over the claim SQL)", () => {
           workerId: w.id,
           workerKey: "k",
           leaseSeconds: 24 * 3600,
+          capabilities: ["dataset_provider_snapshots"],
           now: clock.now(),
           kinds: ["train"],
           gpuMemoryGb: w.gb,

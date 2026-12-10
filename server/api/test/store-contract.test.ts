@@ -350,6 +350,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
           workerId: "w1",
           workerKey: "key-a",
           leaseSeconds: 60,
+          capabilities: ["dataset_provider_snapshots"],
           now: clock.now(),
           kinds: ["train", "import"],
           ...input,
@@ -396,6 +397,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
             workerId: `w${i}`,
             workerKey: "k",
             leaseSeconds: 60,
+            capabilities: ["dataset_provider_snapshots"],
             now: clock.now(),
             kinds: ["train"],
           }),
@@ -415,6 +417,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
           workerId: "w",
           workerKey: "k",
           leaseSeconds: 60,
+          capabilities: ["dataset_provider_snapshots"],
           now: clock.now(),
           kinds: ["train"],
         }),
@@ -430,6 +433,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
             workerId: "w",
             workerKey: "k",
             leaseSeconds: 60,
+            capabilities: ["dataset_provider_snapshots"],
             now: clock.now(),
             kinds: ["train"],
           })
@@ -443,6 +447,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         workerId: "w1",
         workerKey: "k",
         leaseSeconds: 60,
+        capabilities: ["dataset_provider_snapshots"],
         now: clock.now(),
         kinds: ["train"],
       });
@@ -519,6 +524,7 @@ const describeStoreContract = (name: string, factory: StoreFactory) =>
         workerId: "w",
         workerKey: "k",
         leaseSeconds: 60,
+        capabilities: ["dataset_provider_snapshots"],
         now: clock.now(),
         kinds: ["train"],
       });

@@ -148,12 +148,14 @@ def _pairs(value: Any) -> Iterable[tuple[str, Any]]:
     return value.items() if isinstance(value, dict) else value
 
 
-def row_to_record(row: dict[str, Any], *, admitted: bool = False) -> dict[str, Any]:
+def row_to_record(row: dict[str, Any], *, admitted: bool = False, include_raw: bool = True) -> dict[str, Any]:
     """A stored row as its DatasetRecord. ``admitted``: a merged record that passed its score
     filter, so the rule is not shown."""
     record: dict[str, Any] = {"id": row["id"]}
     if row.get("payload") is not None:
         record.update(json.loads(row["payload"]))
+    if not include_raw:
+        record.pop("raw", None)
     if row.get("scores") is not None:
         record["scores"] = {str(k): float(v) for k, v in _pairs(row["scores"])}
     if row.get("expected_output") is not None:
@@ -165,6 +167,9 @@ def row_to_record(row: dict[str, Any], *, admitted: bool = False) -> dict[str, A
         flags[SCORE_FILTER] = json.loads(row["score_filter"])
     if row.get("metadata") is not None or flags:
         metadata = {str(k): json.loads(v) for k, v in _pairs(row.get("metadata"))}
+        if admitted:
+            for key in ("_grad_provider_revisions", "_grad_provider_project", "_grad_source_id", "_grad_source_filter"):
+                metadata.pop(key, None)
         record["metadata"] = {**metadata, **flags}
     return record
 
@@ -265,6 +270,10 @@ class SegmentInfo:
 
 
 def _apply(facts: dict[str, Any], row: dict[str, Any]) -> None:
+    if row.get("score_filter") is not None:
+        rule = json.loads(row["score_filter"])
+        if isinstance(rule, dict) and rule.get("provider_snapshot") is True:
+            facts.clear()
     if row.get("scores") is not None:
         facts["scores"] = {**(facts.get("scores") or {}), **dict(_pairs(row["scores"]))}
     expected = row.get("expected_output")
@@ -281,6 +290,8 @@ def passes_score_filter(row: dict[str, Any]) -> bool:
     rule = json.loads(row["score_filter"])
     if not isinstance(rule, dict):
         return True
+    if rule.get("provider_pending") is True:
+        return False
     named = dict(_pairs(row.get("scores")))
     if rule.get("has_feedback") is True and not named and row.get("expected_output") in (None, "null"):
         return False

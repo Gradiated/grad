@@ -304,7 +304,11 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     await seedDataset(t, "qa", qaRecords(2));
     const claim = (workerId = "w1") =>
       t.json<{ job: Record<string, any> | null }>("/v1/trainer-jobs/claim", {
-        body: { worker_id: workerId, kinds: ["eval"] },
+        body: {
+          worker_id: workerId,
+          kinds: ["eval"],
+          capabilities: ["dataset_provider_snapshots"],
+        },
         token: TRAINER_KEY,
       });
     const resolve = vi.spyOn(t.services.datasets, "resolve");
@@ -363,9 +367,23 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
       "job_kind_forbidden",
     ]);
 
+    // An eval worker from before provider snapshots gets nothing.
+    const old = await t.json<{ job: unknown }>("/v1/trainer-jobs/claim", {
+      body: { worker_id: "w0", kinds: ["eval"] },
+      token: TRAINER_KEY,
+    });
+    expect([old.status, old.body.job]).toEqual([200, null]);
+
     const claim = await t.json<{ job: Record<string, any> }>(
       "/v1/trainer-jobs/claim",
-      { body: { worker_id: "w1", kinds: ["eval"] }, token: TRAINER_KEY },
+      {
+        body: {
+          worker_id: "w1",
+          kinds: ["eval"],
+          capabilities: ["dataset_provider_snapshots"],
+        },
+        token: TRAINER_KEY,
+      },
     );
     expect(claim.body.job).toMatchObject({
       id: created.id,

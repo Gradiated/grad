@@ -381,7 +381,7 @@ class MergedDataset(Sequence[dict[str, Any]]):
     def _record(self, row: int) -> dict[str, Any]:
         group = bisect.bisect_right(self._starts, row) - 1
         raw = self._group(group)[row - self._starts[group]]
-        return segments.row_to_record(raw, admitted=True)
+        return segments.row_to_record(raw, admitted=True, include_raw=False)
 
     @overload
     def __getitem__(self, index: int) -> dict[str, Any]: ...

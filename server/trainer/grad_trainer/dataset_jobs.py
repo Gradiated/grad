@@ -510,6 +510,7 @@ def _run_export_once(
     inputs.mkdir(parents=True, exist_ok=True)
     outputs.mkdir(parents=True, exist_ok=True)
     fmt = str(spec.get("format") or "jsonl")
+    include_raw = spec.get("include_raw") is True
     max_rows = int(spec.get("max_file_rows") or 5_000_000)
     con = dataset_sql.connect(temp_dir=str(workdir / "duckdb-tmp"), memory_limit=memory_limit)
     files: list[dict[str, Any]] = []
@@ -538,7 +539,19 @@ def _run_export_once(
 
     try:
         plan = _plan(spec["plan"], inputs, download, con if remote else None)
-        for batch in dataset_sql.iter_merged(con, plan, batch_rows=8192):
+        columns = dataset_sql.MERGED_COLUMNS
+        if fmt == "parquet":
+            # As in JSONL (segments.row_to_record(admitted=True)): no provider sync bookkeeping,
+            # and no score filter, which every exported record passed.
+            internal = ", ".join(f"'{key}'" for key in _SYNC_METADATA)
+            exported = {
+                "metadata": f"map_from_entries(list_filter(map_entries(metadata), e -> e.key NOT IN ({internal}))) AS metadata",
+                "score_filter": "NULL::VARCHAR AS score_filter",
+            }
+            if not include_raw:
+                exported["payload"] = "CASE WHEN json_exists(payload, '$.raw') THEN CAST(json_merge_patch(payload, '{\"raw\":null}') AS VARCHAR) ELSE payload END AS payload"
+            columns = tuple(exported.get(field, field) for field in columns)
+        for batch in dataset_sql.iter_merged(con, plan, columns=columns, batch_rows=8192):
             if should_stop():
                 raise InterruptedError("stopped")
             for start in range(0, batch.num_rows, max_rows):
@@ -550,7 +563,7 @@ def _run_export_once(
                 if fmt == "parquet":
                     state["writer"].write_table(pa.Table.from_batches([piece]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                 else:
-                    state["out"].write(_jsonl(piece))
+                    state["out"].write(_jsonl(piece, include_raw))
                 state["rows"] += piece.num_rows
                 if state["rows"] >= max_rows:
                     close_file()
@@ -559,7 +572,7 @@ def _run_export_once(
                     if fmt == "parquet":
                         state["writer"].write_table(pa.Table.from_batches([rest]).select(_EXPORT_COLUMNS).cast(_EXPORT_SCHEMA))
                     else:
-                        state["out"].write(_jsonl(rest))
+                        state["out"].write(_jsonl(rest, include_raw))
                     state["rows"] += rest.num_rows
         close_file()
     finally:
@@ -570,9 +583,12 @@ def _run_export_once(
     return FoldResult(payload={"files": files}, rows_in=sum(f["rows"] for f in files), seconds=time.monotonic() - started)
 
 
-def _jsonl(batch: pa.RecordBatch) -> bytes:
+def _jsonl(batch: pa.RecordBatch, include_raw: bool) -> bytes:
     """A batch's rows as JSON Lines, one record per line as the API returns them."""
-    return "".join(json.dumps(segments.row_to_record(row, admitted=True), ensure_ascii=False) + "\n" for row in batch.to_pylist()).encode()
+    return "".join(
+        json.dumps(segments.row_to_record(row, admitted=True, include_raw=include_raw), ensure_ascii=False) + "\n"
+        for row in batch.to_pylist()
+    ).encode()
 
 
 class _GzipPipe:
@@ -625,6 +641,7 @@ class _GzipPipe:
 
 
 _EXPORT_COLUMNS = [c for c in segments.COLUMNS if c not in ("seq", "kind")]
+_SYNC_METADATA = ("_grad_provider_revisions", "_grad_provider_project", "_grad_source_id", "_grad_source_filter")
 _EXPORT_SCHEMA = pa.schema([segments.SCHEMA.field(c) for c in _EXPORT_COLUMNS], metadata={"grad.format": "grad.dataset/2-export"})
 
 

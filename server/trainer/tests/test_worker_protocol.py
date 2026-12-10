@@ -140,6 +140,8 @@ class WorkerProtocolTests(unittest.TestCase):
             {
                 "lease_seconds": 180,
                 "kinds": ["train", "import", "trainer", "dataset"],
+                # Without them grad-server hands this worker no provider syncs or dataset jobs.
+                "capabilities": ["source_merge_sync", "export_include_raw", "dataset_provider_snapshots"],
                 "recipes": ["sft"],
                 "device": "cpu",
             },
@@ -592,6 +594,51 @@ class WorkerProtocolTests(unittest.TestCase):
         result = self.worker(srv, StubRunner(checkpoint_at=None), complete_attempts=1).run_once()
         self.assertEqual(result["status"], "lease_lost")
 
+    def test_source_sync_conflicts_are_not_a_lost_lease(self) -> None:
+        class Client:
+            def __init__(self, code: str) -> None:
+                self.code = code
+
+            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+                raise ServerError(409, self.code, "conflict", url)
+
+        for code in ("source_dataset_version_changed", "source_removed"):
+            worker = TrainerWorker(
+                server_url="http://grad.invalid", worker_id="w-test", workdir=self.tmp.name,
+                recipe_runner_factory=lambda _kind: StubRunner(), import_runner=StubImporter(),
+                recipes=["sft"], client=Client(code),
+            )
+            state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+            for suffix in ("complete", "source-records"):
+                with self.assertRaises(ServerError) as raised:
+                    worker._post(state, suffix, {})
+                self.assertEqual(raised.exception.code, code)
+            self.assertFalse(state.lease_lost)
+        worker = TrainerWorker(
+            server_url="http://grad.invalid", worker_id="w-test", workdir=self.tmp.name,
+            recipe_runner_factory=lambda _kind: StubRunner(), import_runner=StubImporter(),
+            recipes=["sft"], client=Client("lease_lost"),
+        )
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(worker_module.LeaseLost):
+            worker._post(state, "complete", {})
+        self.assertTrue(state.lease_lost)
+        # A lookup that lost the lease stops the sync; a missing pinned version is its error.
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(worker_module.LeaseLost):
+            worker._post(state, "source-records", {})
+        self.assertTrue(state.lease_lost)
+
+        class Missing:
+            def post_json(self, url: str, body: dict[str, Any], attempts: int = 3) -> dict[str, Any]:
+                raise ServerError(404, "dataset_version_not_found", "not found", url)
+
+        worker.client = Missing()  # type: ignore[assignment]
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        with self.assertRaises(ServerError):
+            worker._post(state, "source-records", {})
+        self.assertFalse(state.lease_lost)
+
     def test_a_result_the_server_never_takes_is_handed_back_after_the_bound(self) -> None:
         # Heartbeats go through but the artifact's upload ticket answers 5xx for good (a
         # server bug for one payload): the attempt used to hold its lease and GPU forever.
@@ -869,6 +916,48 @@ class WorkerProtocolTests(unittest.TestCase):
         complete = srv.bodies("complete")[0]
         self.assertEqual(complete["import_summary"]["dropped_count"], 1)
         self.assertIn("invalid JSON", complete["import_summary"]["drop_reasons"][0])
+
+    def test_a_sync_whose_dataset_changed_is_handed_back_as_busy(self) -> None:
+        # Out of attempts, grad-server then fails it without counting it against the source.
+        class Changed:
+            def run(self, source, connector, **_):  # type: ignore[no-untyped-def]
+                raise ServerError(409, "source_dataset_version_changed", "moved", "/x")
+
+        srv = self.server(jobs=[import_job({"kind": "provider", "provider": "langfuse"})])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.worker(srv, importer=Changed()).run_once()
+        complete = srv.bodies("complete")[0]
+        self.assertEqual(
+            (complete["status"], complete["reason"], complete["error_code"]),
+            ("abandoned", "worker_error", "source_dataset_busy"),
+        )
+
+    def test_an_unreadable_manifest_fails_with_its_own_code(self) -> None:
+        # grad-server doesn't count it against the source (no back-off, no pause); any other
+        # failure of a manifest sync (its time limit, say) still counts.
+        from grad_trainer.errors import InvalidManifestError, SourceUnreachableError
+
+        def failing(error: Exception) -> Any:
+            class Importer:
+                def run(self, source, connector, **_):  # type: ignore[no-untyped-def]
+                    raise error
+
+            return Importer()
+
+        manifest = {"kind": "provider", "provider": "langfuse", "manifest": {"key": "m", "files": []}}
+        invalid = InvalidManifestError("Langfuse manifest is missing its files list")
+        cases = (
+            (manifest, invalid, "invalid_source_manifest"),
+            ({**manifest, "manifest": None}, invalid, None),
+            (manifest, SourceUnreachableError("The sync reached its time limit"), None),
+        )
+        for source, error, code in cases:
+            srv = self.server(jobs=[import_job(source)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.worker(srv, importer=failing(error)).run_once()
+            complete = srv.bodies("complete")[0]
+            self.assertEqual(complete["status"], "failed")
+            self.assertEqual(complete.get("error_code"), code)
 
     def test_import_hf_source_passes_through_and_chunks(self) -> None:
         hf = {
@@ -1155,3 +1244,23 @@ class WorkerTokenTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue().count("cannot read GRAD_WORKER_TOKEN_FILE"), 1)
         (Path(self.tmp.name) / "absent").write_text("  ")
         self.assertIsNone(missing())
+
+    def test_max_jobs_exits_cleanly_after_reaching_limit(self) -> None:
+        worker = worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "1", "GRAD_POLL_INTERVAL_S": "0.01"})
+        self.assertEqual(worker.max_jobs, 1)
+        results = iter([None, {"status": "completed"}, {"status": "completed"}])
+        calls = 0
+
+        def fake_run_once() -> dict[str, str] | None:
+            nonlocal calls
+            calls += 1
+            return next(results)
+
+        worker.run_once = fake_run_once  # type: ignore[method-assign]
+        self.assertEqual(worker.serve_forever(), 0)
+        self.assertEqual(calls, 2)
+
+        unlimited = worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "0"})
+        self.assertIsNone(unlimited.max_jobs)
+        with self.assertRaises(ValueError):
+            worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "-1"})

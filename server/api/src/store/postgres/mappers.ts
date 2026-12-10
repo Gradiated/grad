@@ -127,6 +127,7 @@ export const toImportPayload = (r: Row): ImportPayload => {
     detected_scores: j(p.detected_scores, []),
     drop_reasons: j(p.drop_reasons, []),
     dataset_version: nn(p.dataset_version),
+    ...(p.sync ? { sync: j<ImportPayload["sync"]>(p.sync, undefined) } : {}),
     artifact: j<ImportPayload["artifact"]>(p.artifact, null),
   };
 };

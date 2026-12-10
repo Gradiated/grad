@@ -1,4 +1,4 @@
-import type { Source as SourceData, SourceProvider as SourceProviderData } from "../generated/models.js";
+import type { Source as SourceData, SourceManifest, SourceProvider as SourceProviderData } from "../generated/models.js";
 import type { RequestOptions } from "../transport.js";
 import type { Core } from "../core.js";
 import { GradUsageError } from "../errors.js";
@@ -64,7 +64,7 @@ export interface SourceLimits {
   maxRecordsPerSync?: number | null;
   /** At most this many new traces per UTC day (null: no cap). */
   maxRecordsPerDay?: number | null;
-  /** Seconds between the dataset versions scheduled syncs commit (default 900; 0: every sync). */
+  /** Publish interval for legacy scheduled workers. Current syncs publish atomically. */
   versionInterval?: number;
 }
 
@@ -95,8 +95,20 @@ export interface UpdateSourceOptions extends RequestOptions, SourceLimits {
   schedule?: string | null;
 }
 
+export interface SyncSourceOptions extends RequestOptions {
+  full?: boolean;
+  /** Inclusive start of a repair range, with `to`. */
+  from?: string | Date;
+  /** Exclusive end of a repair range, with `from`. */
+  to?: string | Date;
+  /** Reapply the current mapping to stored provider payloads. */
+  replay?: boolean;
+  /** Export manifest and files staged with purpose `dataset_import`. */
+  manifest?: SourceManifest;
+}
+
 /**
- * An observability provider synced into a dataset; each sync adds a dataset version. A source
+ * An observability provider synced into a dataset. A source
  * feeds exactly one dataset; a dataset can have several sources, and deleting the dataset deletes
  * them. `status` is `"paused"` after 10 failed syncs in a row (`pausedReason`, `lastError` say
  * why); `sync()` or rotating its integration's credentials (`grad.integrations.update`) resumes it.
@@ -122,7 +134,7 @@ export class Source {
 
   /**
    * Changes filters, sampling, the record caps or the schedule from the next sync; updates this
-   * object. Traces already synced stay (`sync({ full: true })` rebuilds with the new settings).
+   * object. Traces already synced stay (`sync({ full: true })` rescans with the new settings).
    */
   async update(options: UpdateSourceOptions): Promise<this> {
     Object.assign(this, await updateSource(this.#core, this.id, options));
@@ -130,12 +142,10 @@ export class Source {
   }
 
   /**
-   * Syncs now; `await source.sync().wait()` blocks until the new version exists.
-   * `full: true` rebuilds the dataset from the provider. A sync in progress is returned as is
-   * (a full request then runs right after it); within a minute of the last sync's start, that
-   * sync is returned. Resumes a paused source.
+   * Sync, repair a range or replay the mapping. `source.sync().wait()` waits until any new
+   * version is readable. The job's `syncRequest.disposition` reports when an existing job was returned.
    */
-  sync(options: { full?: boolean } & RequestOptions = {}): PendingImport {
+  sync(options: SyncSourceOptions = {}): PendingImport {
     return new Pending(syncSource(this.#core, this.id, options));
   }
 
@@ -154,9 +164,15 @@ export class Source {
   }
 }
 
-const syncSource = async (core: Core, id: string, options: { full?: boolean } & RequestOptions): Promise<ImportJob> => {
-  const { full = false, ...request } = options;
-  return new ImportJob(core, await core.api.syncSource(id, { full }, request));
+const syncSource = async (core: Core, id: string, options: SyncSourceOptions): Promise<ImportJob> => {
+  const { full = false, from, to, replay, manifest, ...request } = options;
+  return new ImportJob(core, await core.api.syncSource(id, defined({
+    full,
+    from: from instanceof Date ? from.toISOString() : from,
+    to: to instanceof Date ? to.toISOString() : to,
+    replay,
+    manifest,
+  }), request));
 };
 
 const defined = <T extends object>(fields: T): Partial<T> =>
@@ -239,7 +255,7 @@ export class SourcesResource {
     }, request.signal);
   }
 
-  sync(id: string, options: { full?: boolean } & RequestOptions = {}): PendingImport {
+  sync(id: string, options: SyncSourceOptions = {}): PendingImport {
     return new Pending(syncSource(this.core, id, options));
   }
   /** Changes a source from its next sync (see `Source.update`). */

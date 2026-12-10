@@ -1,100 +1,101 @@
 # Source providers
 
-One class per observability provider. The class owns the provider's format for both file
-imports (`grad import --format langfuse`) and live sync (`grad sources add langfuse`).
+A provider adapter fetches native objects and maps them to Grad records. `PROVIDERS` in
+`__init__.py` also defines the detection order for file imports. The provider HTTP client
+applies per-provider request pacing, retry, response size, and egress limits. Credentials
+are resolved when the worker claims a source sync.
 
-```
-Provider (base.py)                      SyncEngine (sync.py)          HttpClient (http.py)
-  name, default_host, page_size,          watermark + re-scan window    egress policy, pinned IP
-  requests_per_minute                     settle delay, full rebuild    timeouts, size caps
-  auth_headers(secret)          <-------  pagination guards             retries 429/5xx, Retry-After
-  fetch_traces(since, cursor)             filters, sample, record cap   redirects, pacing
-                                          dedupe by trace id
-  fetch_scores(since, cursor)             score-update merging          secret redaction
-  to_record(raw)                          batches -> emit_batch
-  to_score_update(raw)
-  detect(row)
-     ^
-     +-- LangfuseProvider, LangSmithProvider, BraintrustProvider,
-         PostHogProvider, GradiatedProvider
-```
+## Sync rules
 
-`PROVIDERS` in `__init__.py` is a plain dict; its order is the file auto-detection order.
-`import_runner.run` turns a source job (`{"kind": "provider", "provider", "host", "secret",
-"project", "watermark", "full"}`) into `SyncEngine(build_provider(source)).run(...)` and returns
-the new watermark in the `ImportSummary`. `host` and `secret` come from the source's integration,
-resolved by the server at claim time (Langfuse's `secret` is `PUBLIC_KEY:SECRET_KEY`, built from
-the integration's two fields); users never see that format.
+- Time-ordered sources read up to an exclusive upper bound fixed at the start of the batch:
+  the repair range's `to`, otherwise now minus `GRAD_SOURCES_SETTLE_SECONDS` (10 minutes),
+  because providers expose writes late. They periodically reread a recent range for objects
+  that became readable after their first pass. Repair ranges use the same merge and keep the
+  forward checkpoint. A full rescan reads the available history and keeps existing objects
+  absent from the response.
+- Every reread applies the source's current filters and `sample_rate`. A record of this
+  source that no longer matches its content filters, score rule, or sample is written as a
+  hidden snapshot (`provider_pending` with `provider_excluded`), not deleted. It keeps its
+  raw objects and Grad-written feedback, so a later revision or policy can show it again,
+  and then it counts as new. Records the provider no longer returns are kept as they are.
+  A record another source shows keeps that source's rule; one it hides follows this
+  source's. A changed filter or sample rate remaps the stored records of this source as
+  syncs meet them again. A full rescan sends only provider-specific filters (such as
+  LangSmith's `filter`) to the API, so it rereads the traces the common filters now
+  exclude and hides them.
+- A trace that fails a content filter is stored hidden only when it is stored already or a
+  filtered field is still missing, such as a Langfuse root whose generation carries the
+  model. With a model filter, that stores most roots of the project as hidden raw objects.
+  A definite mismatch is not stored.
+- When a provider expires a saved page cursor, the batch restarts from its lower bound. If
+  the restart can't get past the pages read before, the sync stops continuing on its own
+  and reports it; the next sync resumes from the newest cursor.
+- Braintrust and Gradiated Cloud use provider change cursors. Langfuse observation queries
+  use `startTime` and scores use `timestamp`. Their `updatedAt` values order revisions of
+  each native ID. A pagination cursor belongs to the bounds that produced it.
+- `MergeSync` stages objects in a bounded scratch spool and probes the pinned dataset for
+  their IDs and revisions. It reads a full record only to apply a changed object and emits
+  Parquet deltas for changed records. A successful publish commits those deltas and their
+  checkpoint together. Missing provider objects never delete dataset records.
+- Stable sampling happens on the trace key. The record cap applies to newly visible rows.
+  A capped record is stored hidden with its feedback, and its ID is kept in the checkpoint
+  (`capped_ids`, at most 10,000). The next sync retries those IDs first, within its byte
+  budget, so a record the cap held back is admitted later without new provider data.
+  Feedback can wait on a trace or on a score filter until the row becomes visible. Sync
+  counters distinguish fetched objects, new and updated rows, filtered or deferred rows,
+  sampling, caps, and errors.
 
-## Adding a provider
+## Mapping
 
-1. **One file**, `grad_trainer/providers/<name>.py`: subclass `Provider`, set `name`,
-   `default_host`, `page_size` and `requests_per_minute` from the provider's docs
-   (`GRAD_SOURCES_<NAME>_REQUESTS_PER_MINUTE` raises it for a bigger plan), and implement
-   - `auth_headers(secret)`;
-   - `fetch_traces(since, cursor) -> Page`: one page of traces created after `since` (an ISO
-     timestamp, or `None` for everything); return the next page's cursor or `None`;
-   - `to_record(raw)`: map one row to a grad record. Set `id` to the provider's trace id (the
-     merge key), `messages`, `session_id`, `timestamp`, `scores`, `expected_output`, and
-     `metadata` via `records.record_metadata(name, provider_metadata, model=..., version=...,
-     tags=..., user_id=...)`;
-   - if feedback is separate from traces: `fetch_scores(since, cursor)` and
-     `to_score_update(raw) -> ScoreUpdate(trace_id, scores, expected_output, updated_at)`.
-     `since` already includes the re-scan window (`GRAD_SOURCES_RESCAN_SECONDS`, 1 h); return `updated_at` so the engine can
-     drop feedback it synced before. If the provider merges feedback into the trace row and
-     bumps a version (Braintrust), skip both and use `cursor_watermark` with `Page.resume`;
-   - optionally `detect(row)` for file auto-detection;
-   - filters: send what the API supports from `self.filters` (`get(key)`, `one(key)`,
-     `metadata`, `window_start(since)`, `window_end()`) and list those keys in
-     `pushdown_filters`. Map `name`, `environment`, `model`, `version`, `release`, `tags` and
-     `user_id` into the record's metadata, so the engine can apply the rest. Extra keys
-     (LangSmith `filter`) go into `filter_keys`, and into `SOURCE_FILTER_KEYS` in
-     `server/api/src/contracts/sources.ts`.
-   Use `self.http.get/post/request` for every call, never `urllib` directly, and
-   `self.items(body, "data")` to read lists so a changed response shape raises
-   `SourceAPIChangedError`.
-2. **One registry line** in `__init__.py`.
-3. **One fixture set**, `tests/fixtures/providers/<name>.py`: a `ProviderFixture` that answers
-   the provider's endpoints in its documented shapes, plus one line in that package's
-   `FIXTURES`. `tests/providers/test_contract.py` then runs the whole contract against it
-   (pagination, incremental sync, late scores, full rebuild, retries, cursor loops, auth
-   failure, secret redaction, metadata mapping, every filter key with its push-down, score
-   filters, sampling and the record cap). The fixture stores each trace's `profile(i)` in the
-   provider's native fields and answers pushed-down filters the way the API does. Put only quirks in `test_quirks.py`.
-4. **One docs page** on the public docs site ([Trace integrations](https://gradiated.com/docs/training/integrations/),
-   kept outside this repository), with the field mapping, the key it needs and its hosts.
+Implement `auth_headers`, `fetch_traces`, and `to_record`. When feedback is separate,
+implement `fetch_scores` and `to_score_update`. Adapt `trace_id`, `score_trace_id`,
+`object_time`, `object_project`, or `object_revision` when the provider uses different
+fields. Use `Page.resume` and `cursor_watermark` for a provider change feed. The generic
+adapter stores original payloads in the versioned `raw` field. Raw observations and scores
+carry their original IDs. Per-project identity includes the provider, endpoint, native
+project, and trace. A Langfuse object without its project takes the key's project (`GET
+/api/public/projects`, read at most once per sync; the sync fails if it can't be read),
+which is also the project a blob export's key names. `map_stored` reapplies the mapper to
+raw and keeps the Grad record ID.
 
-## Behaviour every provider gets
+Map messages, session ID, and supported metadata through the common helpers in
+`records.py`. Apply provider-supported filters before fetching and the common filters on
+the resulting Grad record. Only push a filter to a child-inclusive API if its value is
+inherited by children. For example, a Langfuse tag can select the whole trace while an
+observation's own metadata may differ from its root.
 
-- **Watermark.** `{"traces": T, "scores": S, "rescanned": R}`, stored by grad-server when the
-  job completes; the window re-scan below runs at most every `GRAD_SOURCES_RESCAN_EVERY_SECONDS`
-  (15 min, R), other syncs read scores from S.
-  Traces are read from `T`; scores from `min(S, now - 1 h)` (`GRAD_SOURCES_RESCAN_SECONDS`;
-  Braintrust and Gradiated use their own cursors instead), so feedback edited later still
-  lands. Only rows up to `now - 10 min` are taken (Langfuse documents ~10 minutes before reads
-  see new data); the rest wait for the next sync. `full=True` ignores the watermark.
-- **Filters, sampling and caps** (`filters.py`). The engine applies every common filter key to
-  the mapped record after fetching (pushed-down keys too, so a loose API can't widen a sync),
-  keeps a trace when `sample_rate` admits a hash of its id (stable across syncs; its score
-  updates follow it), and stops taking new traces at `max_records` (what is left of the
-  source's per-sync and per-day caps; over the cap, a row's feedback still lands as a score
-  update). Score filters (`has_feedback`, `min_score`) ride on the record as
-  `metadata.score_filter` and are judged when the dataset is merged, because feedback arrives
-  later. The import's drop reasons say how many traces each step left out.
-- **Throughput.** Page sizes are each API's maximum. The trace and score streams are fetched at
-  once, a page ahead of processing (`sync.Prefetch`), sharing the client's
-  `requests_per_minute` pacing. The worker writes what a sync emits as gzip parts straight to
-  storage (`grad_trainer/parts.py`); a scheduled sync's parts wait for the source's
-  `version_interval` before they become a dataset version.
-- **Merging.** Score updates are records with `metadata.score_update = true`. The worker folds
-  dataset parts with `records.merge_records` before training: later content replaces earlier
-  content, later scores win per name, updates for traces never synced are dropped.
-- **Errors.** `SourceAuthError` (401/403, malformed key), `SourceUnreachableError` (DNS,
-  connection, persistent 429/5xx, redirect loops, slow pages), `SourceHostBlockedError`
-  (scheme or address), `SourceAPIChangedError` (other statuses, unexpected shapes, oversized
-  pages) and `PaginationLoopError` (repeated cursor, too many pages). Messages never include
-  response bodies or secrets.
-- **Egress.** https only (plain http to loopback or allowlisted networks). Private, loopback,
-  link-local/metadata, CGNAT, multicast and reserved addresses are refused unless listed in
-  `GRAD_SOURCES_EGRESS_ALLOW` (comma-separated CIDRs); `GRAD_SOURCES_EGRESS_DENY` blocks more.
-  The client connects to the vetted IP, so DNS rebinding can't swap it.
+Langfuse stores application roots, child observations, and attached scores as separate
+raw objects. The root supplies the conversation, with a single identifiable generation as
+fallback when the root has no messages. Boolean and numeric scores map to `scores`, and
+corrections map to `expected_output`. Other score types remain available in raw. Usage and
+`cost_usd` on the record describe the generation attributable to the selected model.
+`trace_*` metrics sum the reported values across generations. When several generations
+make attribution ambiguous, the record carries trace totals and each raw generation
+holds its own costs.
+
+## Langfuse blob exports
+
+The `manifest` option of `POST /v1/sources/{id}/sync` accepts a completed enriched
+Langfuse manifest. Stage its JSON and the nonempty `observations_v2` and `scores` files
+through `POST /v1/uploads` with `purpose: "dataset_import"`. Supply the manifest's
+original object key and upload ID, then each file's original object key and upload ID in
+`files`. The worker resolves the manifest's file keys against those staged uploads. It
+supports Parquet and JSONL, including gzip. Importing uses the same mapper and Parquet
+merge as the API. Its checkpoint is separate from the forward API checkpoint and records
+the file and row reached, so a continuation does not reopen completed files. Export rows
+carry fewer fields than the API: an export object of a revision already stored adds its
+fields to the stored object instead of replacing it. A sync whose batch stops early
+(`has_more`) is continued with the same manifest at once, unless it hit the source's
+record cap. A different manifest replaces an unfinished one, and the sync reports the
+abandoned manifest. Langfuse blob exports do not contain correction scores, so continue
+API reconciliation when you use corrections.
+
+## Adding an adapter
+
+1. Add the provider to `PROVIDERS` and declare its common and provider-specific filter
+   keys in the API contract.
+2. Add HTTP and mapping fixtures under `tests/fixtures/providers` and exercise the shared
+   contract in `tests/providers/test_contract.py`. Keep provider-specific behavior tests
+   in `tests/providers`.
+3. Add a public [integration guide](https://gradiated.com/docs/training/integrations/)
+   covering credentials, supported filters, and field mapping.

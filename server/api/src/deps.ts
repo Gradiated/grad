@@ -57,6 +57,7 @@ interface AppSettings {
   workspacePurgeDelaySeconds: number;
   /** A source starts at most one sync per this long (live tests use 0). */
   sourceSyncIntervalSeconds: number;
+  sourceReconciliationSeconds: number;
   /** A new source's version_interval. */
   sourceVersionIntervalSeconds: number;
   /** Waiting records that commit a scheduled sync's version at once. */
@@ -110,6 +111,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   consoleUrl: null,
   workspacePurgeDelaySeconds: 7 * 86_400,
   sourceSyncIntervalSeconds: 60,
+  sourceReconciliationSeconds: 3600,
   sourceVersionIntervalSeconds: 900,
   sourceVersionMaxRecords: 100_000,
   jobEventRetentionDays: 90,

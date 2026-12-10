@@ -9,6 +9,7 @@ import type {
   Checkpoint,
   Dataset,
   DatasetRecord,
+  DatasetVersionSummary,
   EnvironmentFormat,
   EnvironmentTaskMeta,
   EvalBaselineRef,
@@ -290,8 +291,15 @@ export interface DatasetRepository {
     rows: number;
     records: number;
   }): Promise<boolean>;
-  /** Every ingest part up to `version`, in order (maintenance and tests; readers use folds). */
-  partsOf(datasetId: string, version: number): Promise<DatasetPart[]>;
+  /**
+   * Every ingest part after version `after` (default 0) up to `version`, in
+   * order (maintenance, a provider sync's rebase, tests; readers use folds).
+   */
+  partsOf(
+    datasetId: string,
+    version: number,
+    after?: number,
+  ): Promise<DatasetPart[]>;
   /** When the oldest pending version was committed (null when none): the fold backlog's age. */
   oldestPending(): Promise<string | null>;
   /** Datasets with pending versions and no queued or running fold, oldest first. */
@@ -313,6 +321,11 @@ export interface DatasetRepository {
     datasetId: string,
     version: number,
   ): Promise<DatasetVersion | null>;
+  listVersions(
+    datasetId: string,
+    before: number | null,
+    limit: number,
+  ): Promise<DatasetVersionSummary[]>;
   /**
    * Stages batch `batch` of an import attempt once: false when (job,
    * attempt, batch) already exists (a worker retry). `part` is null when
@@ -345,6 +358,8 @@ export interface DatasetRepository {
     keepVersionIfEmpty?: boolean;
     /** A source sync: the source's settled parts go first, in the order they settled. */
     sourceId?: string;
+    /** A provider sync built its rows against exactly this version. */
+    expectedVersion?: number;
   }): Promise<{ dataset: Dataset; orphanKeys: string[]; created: boolean }>;
   /**
    * A source sync whose version waits (version_interval): its attempt's
@@ -356,6 +371,8 @@ export interface DatasetRepository {
     attempt: number;
     sourceId: string;
   }): Promise<{ orphanKeys: string[] }>;
+  /** Whether the source has settled parts waiting for a version (score-only ones too). */
+  hasSettled(sourceId: string): Promise<boolean>;
   /** The source's settled parts as a new version, if it has any (the source is going away). */
   commitSettled(input: {
     datasetId: string;
@@ -468,6 +485,12 @@ interface ClaimInput {
   gpuMemoryGb?: number | null | undefined;
   /** Running jobs per workspace and kind past which its queued jobs wait (absent: no cap). */
   maxRunning?: QueueCaps | undefined;
+  /**
+   * What the worker declared (`WORKER_CAPABILITIES`): train, eval and dataset
+   * jobs need `dataset_provider_snapshots`, provider syncs
+   * `source_merge_sync`, and exports also `export_include_raw`.
+   */
+  capabilities?: readonly string[] | undefined;
 }
 
 /** A per-workspace limit for each job kind. */
@@ -702,6 +725,7 @@ export interface ImportPayload {
   detected_scores: string[];
   drop_reasons: string[];
   dataset_version: number | null;
+  sync?: ImportJob["sync"];
   /** Set for artifact imports (their dataset fields are empty). */
   artifact: ArtifactImportPayload | null;
 }
@@ -2226,10 +2250,15 @@ export interface DatasetJobPayload {
     filter?: Record<string, unknown>;
     sample?: { size: number; seed: number } | null;
     format?: "jsonl" | "parquet";
+    include_raw?: boolean;
   } | null;
-  /** Export jobs: the files written (job blobs), once completed. */
+  /**
+   * Once completed: an export's files (job blobs); a filter's view version it
+   * published (no files).
+   */
   result: {
     files: Array<{ key: string; bytes: number; rows: number }>;
+    version?: number;
   } | null;
 }
 

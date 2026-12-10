@@ -1,11 +1,12 @@
-"""Langfuse: root observations (one per trace) from ``GET /api/public/v2/observations`` and scores
+"""Langfuse: observations from ``GET /api/public/v2/observations`` and scores
 from ``GET /api/public/v3/scores``. The v1 ``GET /api/public/traces`` read API was removed from
 Langfuse Cloud on 2026-11-16; file exports of v1 trace objects still import through
 ``to_record``.
 
-Filters: ``fromStartTime``/``toStartTime``, ``environment`` and the ``filter`` JSON conditions
-(tags all of, traceName/version/userId/sessionId any of, metadata ``=``). ``model`` and
-``release`` have no observation filter column and are applied after fetching.
+Only trace-level conditions (tags, trace name, user, session, environment, time) are pushed
+to observations so a child span's own metadata or version cannot hide it. All observations
+are fetched for a merge sync, not just roots, for the generations' usage and cost. All common filters run on
+the mapped trace.
 
 Secret: ``PUBLIC_KEY:SECRET_KEY`` (HTTP Basic). Keys are scoped to one project.
 Docs: https://langfuse.com/docs/api-and-data-platform/features/public-api
@@ -15,15 +16,26 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+from functools import cached_property
 from typing import Any
 
-from ..errors import SourceAuthError
+from ..errors import SourceAuthError, SourceUnavailableError, SourceUnreachableError
 from ..records import coerce_messages, coerce_scores, maybe_json, record_metadata, score_value
-from .base import Page, Provider, Raw, ScoreUpdate, iso_or_none
+from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none
+from .raw import ProviderObject
 
-OBSERVATION_FIELDS = "core,basic,io,metadata,model,trace_context"
+OBSERVATION_FIELDS = "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
+SCORE_FIELDS = "details,subject,annotation"
 # grad filter key -> Langfuse v2 observations filter column (stringOptions, any of)
-OPTION_COLUMNS = {"name": "traceName", "version": "version", "user_id": "userId", "session_id": "sessionId"}
+OPTION_COLUMNS = {"name": "traceName", "user_id": "userId", "session_id": "sessionId"}
+FILE_ALIASES = {
+    "traceId": "trace_id", "startTime": "start_time", "endTime": "end_time",
+    "parentObservationId": "parent_observation_id", "isRootObservation": "is_root_observation",
+    "userId": "user_id", "sessionId": "session_id", "traceName": "trace_name",
+    "model": "provided_model_name", "usageDetails": "usage_details", "costDetails": "cost_details",
+    "totalCost": "total_cost", "dataType": "data_type", "createdAt": "created_at", "updatedAt": "updated_at",
+}
 
 
 class LangfuseProvider(Provider):
@@ -31,7 +43,7 @@ class LangfuseProvider(Provider):
     default_host = "https://cloud.langfuse.com"
     page_size = 1000  # v2 observations max; v3 scores max is 100
     requests_per_minute = 30  # the Hobby tier's general API limit (Core 100, Pro 1000)
-    pushdown_filters = frozenset({"tags", "environment", *OPTION_COLUMNS, "metadata", "from", "to"})
+    pushdown_filters = frozenset({"tags", "environment", *OPTION_COLUMNS, "from", "to"})
 
     def auth_headers(self, secret: str) -> dict[str, str]:
         public, sep, private = secret.partition(":")
@@ -42,52 +54,122 @@ class LangfuseProvider(Provider):
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         body = self.http.get(
             "/api/public/v2/observations",
-            isRootObservation="true",
+            isRootObservation=None if self.whole_traces else "true",
             fields=OBSERVATION_FIELDS,
             limit=self.page_size,
             fromStartTime=self.window_start(since),
             toStartTime=self.window_end(),
-            environment=list(self.filters.get("environment")) or None,
+            environment=list(self.query_filters.get("environment")) or None,
+            expandMetadata=",".join(key for key in self.filters.metadata if "," not in key) or None,
             filter=self._conditions(),
             cursor=cursor,
         )
         return Page(self.items(body, "data"), (body.get("meta") or {}).get("cursor"))
 
     def _conditions(self) -> str | None:
-        f = self.filters
+        f = self.query_filters
         conditions: list[dict[str, Any]] = []
         if f.get("tags"):
             conditions.append({"type": "arrayOptions", "column": "tags", "operator": "all of", "value": list(f.get("tags"))})
         for key, column in OPTION_COLUMNS.items():
             if f.get(key):
                 conditions.append({"type": "stringOptions", "column": column, "operator": "any of", "value": list(f.get(key))})
-        for key, value in f.metadata.items():
-            conditions.append({"type": "stringObject", "column": "metadata", "key": key, "operator": "=", "value": value})
         return json.dumps(conditions) if conditions else None
 
     def fetch_scores(self, since: str | None, cursor: str | None) -> Page:
         body = self.http.get(
-            "/api/public/v3/scores", fields="details,subject", limit=100, fromTimestamp=since, cursor=cursor
+            "/api/public/v3/scores", fields=SCORE_FIELDS, limit=100, fromTimestamp=since,
+            toTimestamp=self.sync_window_end(), cursor=cursor,
         )
         return Page(self.items(body, "data"), (body.get("meta") or {}).get("cursor"))
 
     @classmethod
     def detect(cls, row: Raw) -> bool:
-        return "sessionId" in row or "traceId" in row or ("input" in row and "output" in row and row.get("schema") is None)
+        return (
+            "sessionId" in row or "traceId" in row or ("trace_id" in row and "start_time" in row)
+            or ("input" in row and "output" in row and row.get("schema") is None)
+        )
 
-    def to_record(self, raw: Raw) -> Raw | None:
+    def trace_id(self, raw: Raw) -> str | None:
+        return identifier(_field(raw, "traceId") or raw.get("id"))
+
+    def object_project(self, raw: Raw) -> str:
+        # An object without its project belongs to the key's: the same ID a blob export's
+        # key names, so the API and an export give a trace one record ID.
+        return str(raw.get("projectId") or raw.get("project_id") or self.langfuse_project)
+
+    @cached_property
+    def langfuse_project(self) -> str:
+        """The Langfuse project of the source's key pair (keys are scoped to one project)."""
+        try:
+            projects = self.items(self.http.get("/api/public/projects"), "data")
+        except SourceAuthError:
+            raise
+        except SourceUnavailableError as error:
+            raise SourceUnreachableError(f"Couldn't read the Langfuse key's project to name its records: {error}") from error
+        ids = {str(project["id"]) for project in projects if identifier(project.get("id"))}
+        if len(ids) != 1:
+            raise SourceUnreachableError("Langfuse didn't name exactly one project for this key, so the sync stopped")
+        return ids.pop()
+
+    def trace_object(self, raw: Raw) -> ProviderObject | None:
+        trace_id = self.trace_id(raw)
+        if not trace_id:
+            return None
+
+        kind = "observation" if _field(raw, "traceId") else "trace"
+        metadata = _fields(raw.get("metadata"))
+        omissions = ("metadata_values_may_be_truncated",) if (
+            "traceId" in raw and any(isinstance(v, str) and len(v) >= 200 for v in metadata.values())
+        ) else ()
+        return self.provider_object(raw, trace_id, kind, omissions=omissions)
+
+    def score_trace_id(self, raw: Raw) -> str | None:
+        subject = raw.get("subject")
+        if isinstance(subject, dict):
+            if subject.get("kind") == "trace":
+                return identifier(subject.get("id"))
+            if subject.get("kind") == "observation":
+                return identifier(subject.get("traceId"))
+            return None
+        return identifier(_field(raw, "traceId"))
+
+    def object_time(self, obj: ProviderObject) -> str | None:
+        raw = obj.payload
+        return iso_or_none(raw.get("timestamp") if obj.kind == "score" else _field(raw, "startTime") or raw.get("timestamp"))
+
+    def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
+        observations = [obj for obj in objects if obj.kind in ("trace", "observation")]
+        roots = [obj for obj in observations if _is_root(obj)]
+        if not roots:
+            return None
+
+        root = min(roots, key=lambda obj: (obj.kind != "observation", self.object_time(obj) or "", obj.id))
+        record = self.to_record(root.payload)
+        generations = [obj for obj in observations if _is_generation(obj.payload)]
+        candidate = _apply_metrics(record, root, generations)
+        if candidate is not None and candidate is not root and not record["messages"]:
+            record["messages"] = self.to_record(candidate.payload)["messages"]
+        return record
+
+    def map_scores(self, record: Raw, objects: list[ProviderObject]) -> None:
+        super().map_scores(record, objects)
+        corrections = [obj for obj in objects if obj.kind == "score" and _score_type(obj.payload) == "CORRECTION"]
+        if corrections and not _score_value(max(corrections, key=lambda obj: obj.order).payload):
+            record.pop("expected_output", None)
+
+    def to_record(self, raw: Raw) -> Raw:
         """A v2 root observation, or a v1 trace object from an export file."""
-        messages = coerce_messages(maybe_json(raw.get("input")), default_role="user")
-        messages += coerce_messages(maybe_json(raw.get("output")), default_role="assistant")
-        meta = maybe_json(raw.get("metadata"))
-        meta = meta if isinstance(meta, dict) else {}
+        messages = coerce_messages(_io(raw.get("input")), default_role="user")
+        messages += coerce_messages(_io(raw.get("output")), default_role="assistant")
+        meta = _fields(raw.get("metadata"))
         record: Raw = {"messages": messages}
-        trace_id = raw.get("traceId") or raw.get("id")
+        trace_id = self.trace_id(raw)
         if trace_id:
-            record["id"] = str(trace_id)
-        if raw.get("sessionId"):
-            record["session_id"] = str(raw["sessionId"])
-        timestamp = iso_or_none(raw.get("startTime") or raw.get("timestamp"))
+            record["id"] = trace_id
+        if session_id := _field(raw, "sessionId"):
+            record["session_id"] = str(session_id)
+        timestamp = iso_or_none(_field(raw, "startTime") or raw.get("timestamp"))
         if timestamp:
             record["timestamp"] = timestamp
         scores = coerce_scores(raw.get("scores"))
@@ -96,28 +178,137 @@ class LangfuseProvider(Provider):
         record["metadata"] = record_metadata(
             "langfuse",
             meta,
-            model=meta.get("model") or raw.get("model"),
+            model=meta.get("model") or _field(raw, "model"),
             version=raw.get("version"),
             release=raw.get("release"),
             tags=raw.get("tags") or None,
-            user_id=raw.get("userId"),
+            user_id=_field(raw, "userId"),
             environment=raw.get("environment"),
-            name=raw.get("traceName") or raw.get("name"),
+            name=_field(raw, "traceName") or raw.get("name"),
         )
         return record
 
     def to_score_update(self, raw: Raw) -> ScoreUpdate | None:
-        subject: dict[str, Any] = raw.get("subject") or {}
-        kind = subject.get("kind")
-        trace_id = subject.get("id") if kind == "trace" else subject.get("traceId") if kind == "observation" else None
-        trace_id = trace_id or raw.get("traceId")  # v1 score objects in export files
+        trace_id = self.score_trace_id(raw)
         if not trace_id:
-            return None  # session and experiment scores have no trace
-        data_type = str(raw.get("dataType") or "NUMERIC").upper()
-        updated = iso_or_none(raw.get("updatedAt") or raw.get("timestamp"))
+            return None
+        data_type = _score_type(raw)
+        value = _score_value(raw)
+        updated = self.object_revision(raw)
         if data_type == "CORRECTION":
-            return ScoreUpdate(str(trace_id), expected_output=raw.get("value") or None, updated_at=updated)
-        value = score_value(raw.get("value")) if data_type in ("NUMERIC", "BOOLEAN") else None
-        if value is None or not raw.get("name"):
-            return None  # categorical and text scores aren't numbers
-        return ScoreUpdate(str(trace_id), {str(raw["name"]): value}, updated_at=updated)
+            return ScoreUpdate(trace_id, expected_output=value if value != "" else None, updated_at=updated)
+        number = score_value(value) if data_type in ("NUMERIC", "BOOLEAN") else None
+        if number is None or not raw.get("name"):
+            return None
+        return ScoreUpdate(trace_id, {str(raw["name"]): number}, updated_at=updated)
+
+
+def _field(raw: Raw, name: str) -> Any:
+    return raw.get(name, raw.get(FILE_ALIASES.get(name, name)))
+
+
+def _io(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip()
+    if not stripped:
+        return None
+    if stripped[0] in ('"', "[", "{"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return value
+        return parsed if parsed != "" else None
+    return value
+
+
+def _score_type(raw: Raw) -> str:
+    return str(_field(raw, "dataType") or "NUMERIC").upper()
+
+
+def _score_value(raw: Raw) -> Any:
+    return raw.get("string_value") if _score_type(raw) in ("CATEGORICAL", "TEXT", "CORRECTION") and "string_value" in raw else raw.get("value")
+
+
+def _is_root(obj: ProviderObject) -> bool:
+    if obj.kind == "trace":
+        return True
+    marker = _field(obj.payload, "isRootObservation")
+    return marker is True if marker is not None else not _field(obj.payload, "parentObservationId")
+
+
+def _is_generation(raw: Raw) -> bool:
+    kind = str(raw.get("type") or "").upper()
+    return kind == "GENERATION" or (not kind and bool(_field(raw, "model") and _usage(raw)))
+
+
+def _number(*values: Any) -> float | None:
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(number) and number >= 0:
+            return number
+    return None
+
+
+def _fields(value: Any) -> Raw:
+    value = maybe_json(value)
+    if isinstance(value, dict):
+        return value
+    # Arrow represents a Parquet map as key/value pairs.
+    if isinstance(value, list):
+        return {
+            entry[0]: entry[1] for entry in value
+            if isinstance(entry, (tuple, list)) and len(entry) == 2 and isinstance(entry[0], str)
+        }
+    return {}
+
+
+def _usage(raw: Raw) -> dict[str, float]:
+    usage = _fields(_field(raw, "usageDetails"))
+    cost = _fields(_field(raw, "costDetails"))
+    input_tokens = _number(raw.get("inputUsage"), usage.get("input"))
+    output_tokens = _number(raw.get("outputUsage"), usage.get("output"))
+    total_tokens = _number(raw.get("totalUsage"), usage.get("total"))
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
+    total_cost = _number(_field(raw, "totalCost"), cost.get("total"))
+    if total_cost is None:
+        input_cost = _number(raw.get("inputCost"), cost.get("input"))
+        output_cost = _number(raw.get("outputCost"), cost.get("output"))
+        if input_cost is not None and output_cost is not None:
+            total_cost = input_cost + output_cost
+    return {key: value for key, value in {
+        "input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": total_tokens, "cost_usd": total_cost,
+    }.items() if value is not None}
+
+
+def _apply_metrics(record: Raw, root: ProviderObject, generations: list[ProviderObject]) -> ProviderObject | None:
+    if not generations:
+        # Older trace exports can carry one aggregated usage object.
+        metrics = _usage(root.payload)
+        if metrics:
+            record["metrics"] = metrics
+        return None
+
+    metrics: dict[str, float] = {}
+    root_model = record["metadata"].get("model")
+    candidates = [obj for obj in generations if not root_model or _field(obj.payload, "model") == root_model]
+    candidate = root if root in generations else candidates[0] if len(candidates) == 1 else None
+    if candidate is not None:
+        if model := _field(candidate.payload, "model"):
+            record["metadata"]["model"] = model
+        metrics.update(_usage(candidate.payload))
+
+    reported = [_usage(obj.payload) for obj in generations]
+    for key in ("input_tokens", "output_tokens", "total_tokens", "cost_usd"):
+        values = [values[key] for values in reported if key in values]
+        if values:
+            metrics[f"trace_{key}"] = math.fsum(values)
+    if metrics:
+        record["metrics"] = metrics
+    return candidate

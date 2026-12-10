@@ -2254,8 +2254,14 @@ fn sources_api() -> MockServer {
                 )
             }
             ("POST", "/v1/sources/src_01J9X/sync") => Reply::json(202, job("queued")),
+            // An older server: no sync_request, the job's status tells.
             ("POST", "/v1/sources/src_recent/sync") => Reply::json(202, job("completed")),
-            ("POST", "/v1/sources/src_busy/sync") => Reply::json(202, job("running")),
+            ("POST", "/v1/sources/src_old_busy/sync") => Reply::json(202, job("running")),
+            ("POST", "/v1/sources/src_busy/sync") => {
+                let mut active = job("running");
+                active["sync_request"] = json!({"disposition": "active", "retry_after_seconds": null});
+                Reply::json(202, active)
+            }
             ("GET", "/v1/datasets/support-prod") => Reply::json(
                 200,
                 json!({"name": "support-prod", "version": 3, "ready_version": 3, "record_count": 4}),
@@ -2962,6 +2968,226 @@ fn usage_list_filters_and_resolves_names() {
 }
 
 #[test]
+fn source_repair_replay_and_feedback_counts() {
+    let srv = MockServer::start(|r| {
+        let job = json!({
+            "id": "imp_feedback", "status": "completed", "dataset": "support-prod",
+            "dataset_version": 3, "imported_count": 0, "source": {"kind": "provider", "provider": "langfuse"},
+            "sync": {"fetched_traces": 0, "fetched_scores": 1, "new_rows": 0, "updated_rows": 1,
+                     "filtered_rows": 0, "deferred_rows": 0, "sampled_out_rows": 0, "capped_rows": 0,
+                     "error_count": 0, "from": "2026-11-25T00:00:00Z", "to": "2026-11-26T00:00:00Z",
+                     "reconciled_from": null, "checkpoint": {}, "has_more": false},
+        });
+        match (r.method.as_str(), r.path()) {
+            ("POST", "/v1/sources/src_sync/sync") => {
+                let mut result = job;
+                result["sync_request"] =
+                    json!({"disposition": "reused", "retry_after_seconds": 18});
+                Reply::json(202, result)
+            }
+            ("GET", "/v1/imports/imp_feedback") => Reply::json(200, job),
+            ("GET", "/v1/datasets/support-prod") => Reply::json(
+                200,
+                json!({"name": "support-prod", "version": 3, "ready_version": 3}),
+            ),
+            _ => Reply::problem(404, "not_found", "nope"),
+        }
+    });
+    let sb = Sandbox::new("source-repair");
+    let url = Some(srv.url.as_str());
+    let from = "2026-11-25T00:00:00Z";
+    let to = "2026-11-26T00:00:00Z";
+    let r = run(
+        sb.grad(url),
+        &[
+            "sources", "sync", "src_sync", "--from", from, "--to", to, "--wait", "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        srv.last("POST", "/v1/sources/src_sync/sync")
+            .unwrap()
+            .json(),
+        json!({"full": false, "from": from, "to": to})
+    );
+    assert_eq!(r.json()["data"]["sync_request"]["retry_after_seconds"], 18);
+    assert_eq!(r.json()["data"]["sync"]["updated_rows"], 1);
+
+    let r = run(sb.grad(url), &["sources", "sync", "src_sync", "--replay"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Retry in 18s"));
+    assert_eq!(
+        srv.last("POST", "/v1/sources/src_sync/sync")
+            .unwrap()
+            .json(),
+        json!({"full": false, "replay": true})
+    );
+
+    let r = run(sb.grad(url), &["imports", "get", "imp_feedback"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("0 new, 1 updated (version 3)"));
+    assert!(r.stdout.contains("0 traces, 1 scores"));
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_sync", "--from", from],
+    );
+    expect(&r, 2);
+    assert_eq!(srv.count("POST", "/v1/sources/src_sync/sync"), 2);
+}
+
+#[test]
+fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
+    let srv = MockServer::start(|r| {
+        let job = |id: &str, has_more: bool, capped: i64| {
+            json!({
+                "id": id, "status": "completed", "dataset": "support-prod",
+                "dataset_version": 3, "imported_count": 1,
+                "source": {"kind": "provider", "provider": "langfuse"},
+                "sync": {"fetched_traces": 1, "fetched_scores": 0, "new_rows": 1, "updated_rows": 0,
+                         "filtered_rows": 0, "deferred_rows": 0, "sampled_out_rows": 0,
+                         "capped_rows": capped, "error_count": 0, "from": null, "to": null,
+                         "reconciled_from": null, "checkpoint": {}, "has_more": has_more},
+            })
+        };
+        let queued = |mut job: Value, disposition: &str| {
+            job["status"] = json!(if disposition == "active" {
+                "running"
+            } else {
+                "queued"
+            });
+            job["sync_request"] = json!({"disposition": disposition, "retry_after_seconds": null});
+            job
+        };
+        match (r.method.as_str(), r.path()) {
+            ("POST", "/v1/sources/src_more/sync") => {
+                Reply::json(202, queued(job("imp_1", true, 0), "queued"))
+            }
+            ("GET", "/v1/imports/imp_1") => Reply::json(200, job("imp_1", true, 0)),
+            ("POST", "/v1/sources/src_capped/sync") => {
+                Reply::json(202, queued(job("imp_c", true, 4), "queued"))
+            }
+            ("GET", "/v1/imports/imp_c") => Reply::json(200, job("imp_c", true, 4)),
+            ("POST", "/v1/sources/src_repair/sync") => {
+                let mut repair = queued(job("imp_r", true, 4), "queued");
+                repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
+                Reply::json(202, repair)
+            }
+            ("POST", "/v1/sources/src_manifest/sync") => {
+                let mut manifest = queued(job("imp_m", true, 4), "active");
+                manifest["source"]["manifest"] = json!({"key": "m.json", "files": []});
+                Reply::json(202, manifest)
+            }
+            ("GET", "/v1/imports/imp_m") => {
+                let mut manifest = job("imp_m", true, 4);
+                manifest["source"]["manifest"] = json!({"key": "m.json", "files": []});
+                Reply::json(200, manifest)
+            }
+            ("GET", "/v1/imports/imp_d") => {
+                let mut deferred = job("imp_d", false, 0);
+                deferred["dataset_version"] = Value::Null;
+                deferred["sync"]["deferred_rows"] = json!(3);
+                Reply::json(200, deferred)
+            }
+            ("GET", "/v1/imports/imp_r") => {
+                let mut repair = job("imp_r", true, 4);
+                repair["source"]["from"] = json!("2026-11-25T00:00:00Z");
+                Reply::json(200, repair)
+            }
+            ("POST", "/v1/sources/src_busy/sync") => {
+                Reply::json(202, queued(job("imp_a", false, 0), "active"))
+            }
+            ("GET", "/v1/imports/imp_a") => Reply::json(200, job("imp_a", false, 0)),
+            ("GET", "/v1/datasets/support-prod") => Reply::json(
+                200,
+                json!({"name": "support-prod", "version": 3, "ready_version": 3}),
+            ),
+            _ => Reply::problem(404, "not_found", "nope"),
+        }
+    });
+    let sb = Sandbox::new("source-continue");
+    let url = Some(srv.url.as_str());
+
+    // The batch stopped early: --wait reports the job it got and where the rest runs.
+    let r = run(sb.grad(url), &["sources", "sync", "src_more", "--wait"]);
+    expect(&r, 0);
+    assert!(r.stderr.contains("follow-up sync jobs"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("grad sources get src_more"),
+        "{}",
+        r.stderr
+    );
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_more", "--wait", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["id"], "imp_1");
+    assert_eq!(r.json()["data"]["sync"]["has_more"], true);
+
+    // Stopped at the record cap: incomplete, but not a failure.
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_capped", "--wait", "--json"],
+    );
+    expect(&r, 0);
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("next UTC day"), "{warning}");
+    assert!(warning.contains("next scheduled sync"), "{warning}");
+    assert!(
+        warning.contains("rerun `grad sources sync src_capped` if it has no schedule"),
+        "{warning}"
+    );
+    // A repair (or full rescan, or replay) the schedule won't resume: repeat it.
+    let r = run(
+        sb.grad(url),
+        &[
+            "sources",
+            "sync",
+            "src_repair",
+            "--from",
+            "2026-11-25T00:00:00Z",
+            "--to",
+            "2026-11-26T00:00:00Z",
+            "--wait",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("repeat the same command"), "{warning}");
+    assert!(warning.contains("saved cursor"), "{warning}");
+    // A manifest import too; and feedback ahead of its traces waits for them.
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_manifest", "--wait", "--json"],
+    );
+    expect(&r, 0);
+    let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
+    assert!(warning.contains("repeat the same command"), "{warning}");
+    let r = run(sb.grad(url), &["imports", "get", "imp_d"]);
+    expect(&r, 0);
+    assert!(
+        r.stdout.contains("3 records wait for their trace content"),
+        "{}",
+        r.stdout
+    );
+
+    // --full while an incremental sync runs: waits for that one, then says the full one follows.
+    let r = run(
+        sb.grad(url),
+        &["sources", "sync", "src_busy", "--full", "--wait"],
+    );
+    expect(&r, 0);
+    assert!(
+        r.stdout.contains("the full sync is queued to run after it"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stderr.contains("The full sync is queued"), "{}", r.stderr);
+    assert_eq!(srv.count("GET", "/v1/sources/src_busy"), 0);
+}
+
+#[test]
 fn sources_add_list_sync_and_remove() {
     let srv = sources_api();
     let sb = Sandbox::new("sources");
@@ -3077,11 +3303,14 @@ fn sources_add_list_sync_and_remove() {
     );
     let r = run(sb.grad(u), &["sources", "sync", "src_recent"]);
     expect(&r, 0);
-    assert!(r.stdout.contains("at most once a minute"), "{}", r.stdout);
+    assert!(r.stdout.contains("Synced recently"), "{}", r.stdout);
+    let r = run(sb.grad(u), &["sources", "sync", "src_old_busy"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("Already running"), "{}", r.stdout);
     let r = run(sb.grad(u), &["sources", "sync", "src_busy", "--full"]);
     expect(&r, 0);
     assert!(
-        r.stdout.contains("the full sync starts when it ends"),
+        r.stdout.contains("the full sync is queued to run after it"),
         "{}",
         r.stdout
     );
@@ -3402,6 +3631,31 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let target = record.clone();
     let srv = MockServer::start(move |request| match request.path() {
         "/v1/datasets/support-prod" => Reply::json(200, metadata.clone()),
+        "/v1/datasets/support-prod/versions" => Reply::json(
+            200,
+            json!({"data": [{"version": 3, "state": "ready", "record_count": 2,
+                    "record_count_exact": false, "kind": "sync", "created_at": "2026-11-25T09:00:00Z",
+                    "ready_at": "2026-11-25T09:00:01Z", "job_id": "imp_2",
+                    "counts": {"new_rows": 0, "updated_rows": 1}}], "next_cursor": null}),
+        ),
+        "/v1/datasets/support-prod/records" if request.query().contains("id=rec_2") => {
+            let mut record = target.clone();
+            if request.query().contains("include_raw=true") {
+                record["raw"] = json!({"mapper_version": 1, "objects": [{"id": "provider_2"}]});
+            }
+            Reply::json(
+                200,
+                json!({"dataset": "support-prod", "version": 3, "total": 1,
+                       "data": [record], "next_cursor": null}),
+            )
+        }
+        "/v1/datasets/support-prod/records" if request.query().contains("id=rec_missing") => {
+            Reply::json(
+                200,
+                json!({"dataset": "support-prod", "version": 3, "total": 0,
+                                    "data": [], "next_cursor": null}),
+            )
+        }
         "/v1/datasets/support-prod/records" if request.query().contains("cursor=second") => {
             Reply::json(
                 200,
@@ -3419,6 +3673,17 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
             json!({"dataset": "empty", "version": 0, "total": 0,
                    "data": [], "next_cursor": null}),
         ),
+        // An older server ignores `id` and pages from the start.
+        "/v1/datasets/legacy/records" if request.query().contains("cursor=second") => Reply::json(
+            200,
+            json!({"dataset": "legacy", "version": 3, "total": 2,
+                       "data": [target.clone()], "next_cursor": null}),
+        ),
+        "/v1/datasets/legacy/records" => Reply::json(
+            200,
+            json!({"dataset": "legacy", "version": 3, "total": 2,
+                   "data": [{"id": "rec_1"}], "next_cursor": "second"}),
+        ),
         _ => Reply::problem(404, "not_found", "nope"),
     });
     let sb = Sandbox::new("dataset-drilldown");
@@ -3433,9 +3698,21 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     expect(&r, 0);
     assert!(r.stdout.contains("ready version  3"), "{}", r.stdout);
     assert!(r.stdout.contains("support-unfiltered"), "{}", r.stdout);
+    assert!(r.stdout.contains("grad datasets versions support-prod"));
     assert!(r
         .stdout
         .contains("grad datasets export support-prod --format csv"));
+
+    let r = run(sb.grad(url), &["datasets", "versions", "support-prod"]);
+    expect(&r, 0);
+    assert!(r.stdout.contains("imp_2"));
+    assert!(r.stdout.contains("~2"));
+    let r = run(
+        sb.grad(url),
+        &["datasets", "versions", "support-prod", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["data"][0]["counts"]["updated_rows"], 1);
 
     let r = run(
         sb.grad(url),
@@ -3476,7 +3753,15 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
 
     let r = run(
         sb.grad(url),
-        &["datasets", "record", "support-prod", "rec_2", "--json"],
+        &[
+            "datasets",
+            "record",
+            "support-prod",
+            "rec_2",
+            "--version",
+            "3",
+            "--json",
+        ],
     );
     expect(&r, 0);
     assert_eq!(
@@ -3488,8 +3773,28 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let request = srv
         .last("GET", "/v1/datasets/support-prod/records")
         .unwrap();
-    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("id=rec_2"));
     assert!(request.query().contains("version=3"));
+    assert!(!request.query().contains("include_raw"));
+
+    let r = run(
+        sb.grad(url),
+        &[
+            "datasets",
+            "record",
+            "support-prod",
+            "rec_2",
+            "--version",
+            "3",
+            "--raw",
+            "--json",
+        ],
+    );
+    expect(&r, 0);
+    assert_eq!(
+        r.json()["data"]["record"]["raw"]["objects"][0]["id"],
+        "provider_2"
+    );
 
     let r = run(
         sb.grad(url),
@@ -3507,6 +3812,32 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     let r = run(sb.grad(url), &["datasets", "records", "empty", "--table"]);
     expect(&r, 0);
     assert!(r.stdout.contains("No records in this version."));
+
+    // An older server ignores `id`: the lookup falls back to scanning its pages.
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_2", "--json"],
+    );
+    expect(&r, 0);
+    assert_eq!(r.json()["data"]["record"], record);
+    let request = srv.last("GET", "/v1/datasets/legacy/records").unwrap();
+    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("version=3"));
+    // With --raw, every page it scans asks for the raw payloads.
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_2", "--raw", "--json"],
+    );
+    expect(&r, 0);
+    let request = srv.last("GET", "/v1/datasets/legacy/records").unwrap();
+    assert!(request.query().contains("cursor=second"));
+    assert!(request.query().contains("include_raw=true"));
+    let r = run(
+        sb.grad(url),
+        &["datasets", "record", "legacy", "rec_9", "--json"],
+    );
+    expect(&r, 4);
+    assert_eq!(r.err_json()["error"]["code"], "record_not_found");
 }
 
 #[test]

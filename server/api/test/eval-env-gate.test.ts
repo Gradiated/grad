@@ -1249,7 +1249,12 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
         {
           method: "POST",
           token: TRAINER_KEY,
-          body: { worker_id: "w-judge", lease_seconds: 60, kinds: ["eval"] },
+          body: {
+            worker_id: "w-judge",
+            lease_seconds: 60,
+            kinds: ["eval"],
+            capabilities: ["dataset_provider_snapshots"],
+          },
         },
       )
     ).body.job;

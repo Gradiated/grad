@@ -97,6 +97,7 @@ describe("queue under load (store)", () => {
       workerId,
       workerKey: "k",
       leaseSeconds: 60,
+      capabilities: ["dataset_provider_snapshots"],
       now: clock.now(),
       kinds: ["train"],
       gpuMemoryGb,

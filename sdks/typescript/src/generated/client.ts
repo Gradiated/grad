@@ -35,6 +35,7 @@ import type {
   Dataset,
   DatasetExport,
   DatasetRecordsPage,
+  DatasetVersionSummary,
   DeleteEnvironmentResponse,
   DeployedModel,
   DeployedModelVersion,
@@ -117,6 +118,7 @@ export const CODEC: CodecTable = {
   "ClientEvalOutputInput": { o: [["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["expectedOutput", "expected_output", 0], ["trajectory", "trajectory", "EvalTrajectory"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "CompletedEvent": { o: [["runId", "run_id", 0], ["run", "run", "Run"]] },
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
+  "CreateDatasetExportRequest": { o: [["includeRaw", "include_raw", 0]] },
   "CreateEnvironmentRequest": { o: [["uploadId", "upload_id", 0], ["bundleTarGzB64", "bundle_tar_gz_b64", 0], ["defaultSpec", "default_spec", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
   "CreateIntegrationRequest": { o: [["credentials", "credentials", "IntegrationCredentials"]] },
@@ -126,9 +128,10 @@ export const CODEC: CodecTable = {
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["readyVersion", "ready_version", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["consoleUrl", "console_url", 0]] },
-  "DatasetExport": { o: [["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
+  "DatasetExport": { o: [["includeRaw", "include_raw", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
   "DatasetRecord": { o: [["sessionId", "session_id", 0], ["groupId", "group_id", 0], ["messages", "messages", { a: "ChatMessage" }], ["input", "input", "TrajectoryInput"], ["output", "output", "TrajectoryOutput"], ["prompt", "prompt", { u: { a: { a: "ChatMessage" } } }], ["completion", "completion", { u: { a: { a: "ChatMessage" } } }], ["chosen", "chosen", { u: { a: { a: "ChatMessage" } } }], ["rejected", "rejected", { u: { a: { a: "ChatMessage" } } }], ["expectedOutput", "expected_output", 0]] },
   "DatasetRecordsPage": { o: [["data", "data", { a: "DatasetRecord" }], ["nextCursor", "next_cursor", 0]] },
+  "DatasetVersionSummary": { o: [["createdAt", "created_at", 0], ["readyAt", "ready_at", 0], ["recordCount", "record_count", 0], ["recordCountExact", "record_count_exact", 0], ["jobId", "job_id", 0], ["evalId", "eval_id", 0], ["counts", "counts", { o: [["newRows", "new_rows", 0], ["updatedRows", "updated_rows", 0], ["writtenRows", "written_rows", 0]] }]] },
   "Datum": { u: { o: { o: [["samplingLogprobs", "sampling_logprobs", 0], ["refLogprobs", "ref_logprobs", 0], ["media", "media", { a: "MediaItem" }], ["messages", "messages", { a: "ChatMessage" }], ["trainOn", "train_on", 0]] } } },
   "DecisionAnswer": { o: [["goldSoft", "gold_soft", 0]] },
   "DecisionExample": { o: [["answers", "answers", { m: "DecisionAnswer" }]] },
@@ -156,7 +159,7 @@ export const CODEC: CodecTable = {
   "ForwardResult": { o: [["lossSum", "loss_sum", 0], ["weightSum", "weight_sum", 0], ["metrics", "metrics", "TrainerLossMetrics"]] },
   "GpuInfo": { o: [["memoryGb", "memory_gb", 0]] },
   "HfColumnMapping": { o: [["expectedOutput", "expected_output", 0], ["groupId", "group_id", 0], ["sessionId", "session_id", 0]] },
-  "ImportJob": { o: [["workspaceId", "workspace_id", 0], ["importedCount", "imported_count", 0], ["droppedCount", "dropped_count", 0], ["detectedScores", "detected_scores", 0], ["dropReasons", "drop_reasons", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
+  "ImportJob": { o: [["workspaceId", "workspace_id", 0], ["importedCount", "imported_count", 0], ["sync", "sync", "SourceSyncStats"], ["syncRequest", "sync_request", "SourceSyncInvocation"], ["droppedCount", "dropped_count", 0], ["detectedScores", "detected_scores", 0], ["dropReasons", "drop_reasons", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ImportSource": { u: { o: { o: [["uploadId", "upload_id", 0], ["columns", "columns", "HfColumnMapping"], ["metadataColumns", "metadata_columns", 0], ["keepExtraMetadata", "keep_extra_metadata", 0]] } } },
   "Integration": { o: [["workspaceId", "workspace_id", 0], ["lastError", "last_error", 0], ["lastCheckedAt", "last_checked_at", 0], ["usedBy", "used_by", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "IntegrationCredentials": { o: [["publicKey", "public_key", 0], ["secretKey", "secret_key", 0], ["apiKey", "api_key", 0], ["personalApiKey", "personal_api_key", 0]] },
@@ -219,10 +222,15 @@ export const CODEC: CodecTable = {
   "SaveStateResult": { o: [["checkpoint", "checkpoint", { o: [["expiresAt", "expires_at", 0]] }]] },
   "Snapshot": { o: [["trainerId", "trainer_id", 0], ["createdAt", "created_at", 0], ["lastSampleAt", "last_sample_at", 0], ["releasedAt", "released_at", 0]] },
   "SnapshotSampleRequest": { o: [["prompts", "prompts", { a: "SamplePrompt" }], ["numSamples", "num_samples", 0], ["maxTokens", "max_tokens", 0], ["topP", "top_p", 0], ["topK", "top_k", 0], ["topLogprobs", "top_logprobs", 0], ["promptLogprobs", "prompt_logprobs", 0], ["requestKey", "request_key", 0], ["deadlineS", "deadline_s", 0]] },
-  "Source": { o: [["workspaceId", "workspace_id", 0], ["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["recordsToday", "records_today", 0], ["versionInterval", "version_interval", 0], ["pendingRecords", "pending_records", 0], ["nextSyncAt", "next_sync_at", 0], ["pausedReason", "paused_reason", 0], ["lastError", "last_error", 0], ["lastErrorAt", "last_error_at", 0], ["consecutiveFailures", "consecutive_failures", 0], ["pendingFull", "pending_full", 0], ["lastSyncedAt", "last_synced_at", 0], ["lastSync", "last_sync", "SourceSync"], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
-  "SourceSync": { o: [["importId", "import_id", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
+  "Source": { o: [["workspaceId", "workspace_id", 0], ["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["recordsToday", "records_today", 0], ["versionInterval", "version_interval", 0], ["pendingRecords", "pending_records", 0], ["nextSyncAt", "next_sync_at", 0], ["pausedReason", "paused_reason", 0], ["lastError", "last_error", 0], ["lastErrorAt", "last_error_at", 0], ["consecutiveFailures", "consecutive_failures", 0], ["pendingFull", "pending_full", 0], ["lastSyncedAt", "last_synced_at", 0], ["reconciliationSeconds", "reconciliation_seconds", 0], ["lastSync", "last_sync", "SourceSync"], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
+  "SourceManifest": { o: [["uploadId", "upload_id", 0], ["files", "files", { a: "SourceManifestFile" }]] },
+  "SourceManifestFile": { o: [["uploadId", "upload_id", 0]] },
+  "SourceSync": { o: [["importId", "import_id", 0], ["datasetVersion", "dataset_version", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0], ["sync", "sync", "SourceSyncStats"]] },
+  "SourceSyncInvocation": { o: [["retryAfterSeconds", "retry_after_seconds", 0]] },
+  "SourceSyncStats": { o: [["fetchedTraces", "fetched_traces", 0], ["fetchedScores", "fetched_scores", 0], ["newRows", "new_rows", 0], ["updatedRows", "updated_rows", 0], ["filteredRows", "filtered_rows", 0], ["deferredRows", "deferred_rows", 0], ["sampledOutRows", "sampled_out_rows", 0], ["cappedRows", "capped_rows", 0], ["errorCount", "error_count", 0], ["reconciledFrom", "reconciled_from", 0], ["hasMore", "has_more", 0]] },
   "SplitSpec": { o: [["evalFraction", "eval_fraction", 0]] },
   "StableReinforceLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["klCoef", "kl_coef", 0]] },
+  "SyncSourceRequest": { o: [["manifest", "manifest", "SourceManifest"]] },
   "TopLogprob": { o: [["tokenId", "token_id", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["defaultPooling", "default_pooling", 0]] },
   "Trainer": { o: [["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
@@ -332,7 +340,23 @@ export interface ListDatasetRecordsParams {
   /** Page size (default 100). Values above 1000 are clamped to 1000. */
   limit?: number | undefined;
   cursor?: string | undefined;
+  /** Return just this exact record ID from the selected version. */
+  id?: string | undefined;
+  /** Include original provider objects when present. */
+  includeRaw?: boolean | undefined;
 }
+
+export interface ListDatasetVersionsParams {
+  /** Page size (default 50). Values above 200 are clamped to 200. */
+  limit?: number | undefined;
+  cursor?: string | undefined;
+}
+
+export type ListDatasetVersionsResponse = {
+  data: Array<DatasetVersionSummary>;
+  /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
+  nextCursor: string | null;
+};
 
 export interface ListDatasetsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
@@ -596,6 +620,8 @@ export const LIST_ARTIFACT_IMPORTS_LIMIT_MAX = 200;
 export const LIST_ARTIFACTS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listDatasetRecords` (the server clamps larger values). */
 export const LIST_DATASET_RECORDS_LIMIT_MAX = 1000;
+/** Largest `limit` accepted by `listDatasetVersions` (the server clamps larger values). */
+export const LIST_DATASET_VERSIONS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listDatasets` (the server clamps larger values). */
 export const LIST_DATASETS_LIMIT_MAX = 200;
 /** Largest `limit` accepted by `listEnvironments` (the server clamps larger values). */
@@ -739,7 +765,7 @@ export class ApiClient {
    * `POST /v1/datasets/{name}/exports`
    */
   async createDatasetExport(name: string, body: CreateDatasetExportRequest, options?: RequestOptions): Promise<DatasetExport> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/exports`, json: body, idempotent: true }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/exports`, json: convertKeys(CODEC, "CreateDatasetExportRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "DatasetExport", data, "decode") as DatasetExport;
   }
 
@@ -1155,8 +1181,18 @@ export class ApiClient {
    * `GET /v1/datasets/{name}/records`
    */
   async listDatasetRecords(name: string, params?: ListDatasetRecordsParams, options?: RequestOptions): Promise<DatasetRecordsPage> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/datasets/${encodePathParam(name, "name")}/records`, query: [["version", params?.version], ["limit", params?.limit], ["cursor", params?.cursor]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/datasets/${encodePathParam(name, "name")}/records`, query: [["version", params?.version], ["limit", params?.limit], ["cursor", params?.cursor], ["id", params?.id], ["include_raw", params?.includeRaw]] }, options);
     return convertKeys(CODEC, "DatasetRecordsPage", data, "decode") as DatasetRecordsPage;
+  }
+
+  /**
+   * List dataset versions and their publication status
+   *
+   * `GET /v1/datasets/{name}/versions`
+   */
+  async listDatasetVersions(name: string, params?: ListDatasetVersionsParams, options?: RequestOptions): Promise<ListDatasetVersionsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/datasets/${encodePathParam(name, "name")}/versions`, query: [["limit", params?.limit], ["cursor", params?.cursor]] }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "DatasetVersionSummary" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListDatasetVersionsResponse;
   }
 
   /**
@@ -1519,7 +1555,7 @@ export class ApiClient {
    * `POST /v1/sources/{id}/sync`
    */
   async syncSource(id: string, body?: SyncSourceRequest, options?: RequestOptions): Promise<ImportJob> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/sources/${encodePathParam(id, "id")}/sync`, json: body, idempotent: true }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/sources/${encodePathParam(id, "id")}/sync`, json: convertKeys(CODEC, "SyncSourceRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "ImportJob", data, "decode") as ImportJob;
   }
 

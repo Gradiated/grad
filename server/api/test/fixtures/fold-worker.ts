@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 
-import type { DatasetJobSpec } from "../../src/contracts.js";
+import {
+  WORKER_CAPABILITIES,
+  type DatasetJobSpec,
+} from "../../src/contracts.js";
 import {
   bucketOf,
   encodeSegment,
@@ -84,7 +87,9 @@ export const startFoldWorker = (t: {
     for await (const { row } of reader.rows(
       planFromWire(spec.plan!, `${job.id}:${job.attempt}`),
     )) {
-      records.push(visibleRecord(row));
+      records.push(
+        visibleRecord(row, spec.op === "filter" || spec.include_raw === true),
+      );
     }
     if (spec.op === "filter") {
       const matches = compileFilter((spec.filter ?? {}) as DatasetFilter);
@@ -277,6 +282,7 @@ export const startFoldWorker = (t: {
           worker_id: "fold-worker",
           lease_seconds: 3600,
           kinds: ["dataset"],
+          capabilities: Object.values(WORKER_CAPABILITIES),
         });
         claimed = res.job as typeof claimed;
         if (claimed) await fold(claimed);

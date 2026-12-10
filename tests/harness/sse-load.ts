@@ -264,6 +264,7 @@ const main = async () => {
         worker_id: worker,
         lease_seconds: 600,
         kinds: ["train"],
+        capabilities: ["dataset_provider_snapshots"],
       });
       if (!job) throw new Error(`claim ${i} returned no job`);
       jobs.push({ ...job, worker });

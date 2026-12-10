@@ -378,6 +378,7 @@ export interface JobQueue {
       recipes?: readonly RecipeKind[] | undefined;
       gpu?: ClaimWorker["gpu"] | undefined;
       device?: "cpu" | "gpu" | undefined;
+      capabilities?: readonly string[] | undefined;
     },
   ): Promise<TrainerJob | null>;
   heartbeat(
@@ -519,6 +520,7 @@ export const createJobQueue = (
           recipes: input.recipes,
           gpuMemoryGb,
           maxRunning: limits.maxRunning,
+          capabilities: input.capabilities,
         });
         if (!job) return null;
         const built = await build(job, worker);

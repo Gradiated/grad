@@ -534,6 +534,8 @@ type CreateDatasetExportRequest struct {
 	// Version Version to export (default: the latest ready version).
 	Version *int                 `json:"version,omitempty"`
 	Format  *DatasetExportFormat `json:"format,omitempty"`
+	// IncludeRaw Include the original provider objects when present.
+	IncludeRaw *bool `json:"include_raw,omitempty"`
 }
 
 // CreateDatasetRequest is generated from the OpenAPI schema.
@@ -598,11 +600,11 @@ type CreateSourceRequest struct {
 	Schedule *string `json:"schedule,omitempty"`
 	// SampleRate The share of traces to sync, chosen by a hash of the trace id: re-syncs keep the same sample, and a trace's feedback follows it. Default 1.
 	SampleRate *float64 `json:"sample_rate,omitempty"`
-	// MaxRecordsPerSync At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap.
+	// MaxRecordsPerSync At most this many new visible records per sync. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap.
 	MaxRecordsPerSync *int `json:"max_records_per_sync,omitempty"`
-	// MaxRecordsPerDay At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap.
+	// MaxRecordsPerDay At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap.
 	MaxRecordsPerDay *int `json:"max_records_per_day,omitempty"`
-	// VersionInterval Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing.
+	// VersionInterval Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes together with their checkpoint on every sync.
 	VersionInterval *int `json:"version_interval,omitempty"`
 }
 
@@ -719,11 +721,12 @@ type Dataset struct {
 
 // DatasetExport is generated from the OpenAPI schema.
 type DatasetExport struct {
-	ID      string              `json:"id"`
-	Dataset string              `json:"dataset"`
-	Version int                 `json:"version"`
-	Format  DatasetExportFormat `json:"format"`
-	Status  DatasetExportStatus `json:"status"`
+	ID         string              `json:"id"`
+	Dataset    string              `json:"dataset"`
+	Version    int                 `json:"version"`
+	Format     DatasetExportFormat `json:"format"`
+	IncludeRaw *bool               `json:"include_raw,omitempty"`
+	Status     DatasetExportStatus `json:"status"`
 	// Files Set once completed, in record order.
 	Files      []DatasetExportFilesItem `json:"files"`
 	Error      *string                  `json:"error"`
@@ -787,6 +790,8 @@ type DatasetRecord struct {
 	Scores   map[string]float64 `json:"scores,omitempty"`
 	Metrics  map[string]float64 `json:"metrics,omitempty"`
 	Metadata map[string]any     `json:"metadata,omitempty"`
+	// Raw Versioned provider objects and mapping provenance. Omitted from record listings and exports unless include_raw is requested.
+	Raw map[string]any `json:"raw,omitempty"`
 }
 
 // DatasetRecordRole is an enumeration of allowed values.
@@ -821,6 +826,55 @@ type DatasetRecordsPage struct {
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
 }
+
+// DatasetVersionSummary is generated from the OpenAPI schema.
+type DatasetVersionSummary struct {
+	Version   int                        `json:"version"`
+	State     DatasetVersionSummaryState `json:"state"`
+	CreatedAt string                     `json:"created_at"`
+	ReadyAt   *string                    `json:"ready_at"`
+	// RecordCount Total after folding, or null when the version never folded.
+	RecordCount      *int                      `json:"record_count"`
+	RecordCountExact bool                      `json:"record_count_exact"`
+	Kind             DatasetVersionSummaryKind `json:"kind"`
+	// JobID The import, sync or filter job that wrote the version, or null.
+	JobID *string `json:"job_id"`
+	// EvalID The eval whose scores wrote the version, or null.
+	EvalID   *string                      `json:"eval_id"`
+	Provider *string                      `json:"provider"`
+	Counts   *DatasetVersionSummaryCounts `json:"counts"`
+}
+
+// DatasetVersionSummaryCounts is generated from the OpenAPI schema.
+type DatasetVersionSummaryCounts struct {
+	NewRows     *int `json:"new_rows,omitempty"`
+	UpdatedRows *int `json:"updated_rows,omitempty"`
+	WrittenRows *int `json:"written_rows,omitempty"`
+}
+
+// DatasetVersionSummaryKind is an enumeration of allowed values.
+type DatasetVersionSummaryKind string
+
+// Values of DatasetVersionSummaryKind.
+const (
+	DatasetVersionSummaryKindCreated DatasetVersionSummaryKind = "created"
+	DatasetVersionSummaryKindPush    DatasetVersionSummaryKind = "push"
+	DatasetVersionSummaryKindImport  DatasetVersionSummaryKind = "import"
+	DatasetVersionSummaryKindSync    DatasetVersionSummaryKind = "sync"
+	DatasetVersionSummaryKindScore   DatasetVersionSummaryKind = "score"
+	DatasetVersionSummaryKindFilter  DatasetVersionSummaryKind = "filter"
+	DatasetVersionSummaryKindUnknown DatasetVersionSummaryKind = "unknown"
+)
+
+// DatasetVersionSummaryState is an enumeration of allowed values.
+type DatasetVersionSummaryState string
+
+// Values of DatasetVersionSummaryState.
+const (
+	DatasetVersionSummaryStatePending    DatasetVersionSummaryState = "pending"
+	DatasetVersionSummaryStateReady      DatasetVersionSummaryState = "ready"
+	DatasetVersionSummaryStateSuperseded DatasetVersionSummaryState = "superseded"
+)
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
@@ -2183,7 +2237,9 @@ type ImportJob struct {
 	// Attempt Attempts started so far.
 	Attempt int `json:"attempt"`
 	// ImportedCount Records this import added to the dataset (score updates for existing records add none).
-	ImportedCount int `json:"imported_count"`
+	ImportedCount int                   `json:"imported_count"`
+	Sync          *SourceSyncStats      `json:"sync,omitempty"`
+	SyncRequest   *SourceSyncInvocation `json:"sync_request,omitempty"`
 	// DroppedCount Rows that couldn't be imported; `drop_reasons` says why.
 	DroppedCount int `json:"dropped_count"`
 	// DetectedScores Score names found on the imported records.
@@ -2529,6 +2585,24 @@ type ListDatasetRecordsParams struct {
 	// Limit Page size (default 100). Values above 1000 are clamped to 1000.
 	Limit  *int
 	Cursor *string
+	// ID Return just this exact record ID from the selected version.
+	ID *string
+	// IncludeRaw Include original provider objects when present.
+	IncludeRaw *bool
+}
+
+// ListDatasetVersionsParams holds the query and header parameters of ListDatasetVersions.
+type ListDatasetVersionsParams struct {
+	// Limit Page size (default 50). Values above 200 are clamped to 200.
+	Limit  *int
+	Cursor *string
+}
+
+// ListDatasetVersionsResponse is generated from the OpenAPI schema.
+type ListDatasetVersionsResponse struct {
+	Data []DatasetVersionSummary `json:"data"`
+	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+	NextCursor *string `json:"next_cursor"`
 }
 
 // ListDatasetsParams holds the query and header parameters of ListDatasets.
@@ -5002,7 +5076,7 @@ type Source struct {
 	MaxRecordsPerDay *int `json:"max_records_per_day"`
 	// RecordsToday New traces synced so far this UTC day (what max_records_per_day counts).
 	RecordsToday int `json:"records_today"`
-	// VersionInterval Seconds between the dataset versions scheduled syncs commit (0: every sync).
+	// VersionInterval Legacy scheduled-worker publish interval in seconds. Current workers publish their changes on every sync.
 	VersionInterval int `json:"version_interval"`
 	// PendingRecords Records scheduled syncs fetched that wait for the next dataset version.
 	PendingRecords int `json:"pending_records"`
@@ -5022,10 +5096,27 @@ type Source struct {
 	PendingFull bool `json:"pending_full"`
 	// LastSyncedAt When the last successful sync finished.
 	LastSyncedAt *string `json:"last_synced_at"`
+	// ReconciliationSeconds How far back incremental syncs periodically reread time-ordered streams. Zero for providers with change cursors.
+	ReconciliationSeconds *int `json:"reconciliation_seconds,omitempty"`
 	// LastSync The most recent sync, running or finished.
 	LastSync  *SourceSync `json:"last_sync"`
 	CreatedAt string      `json:"created_at"`
 	UpdatedAt string      `json:"updated_at"`
+}
+
+// SourceManifest Import a completed Langfuse blob export. Stage its JSON manifest and data files through POST /v1/uploads with purpose dataset_import. Repeat the same manifest to continue a bounded batch.
+type SourceManifest struct {
+	// Key The original Langfuse manifest object key.
+	Key      string `json:"key"`
+	UploadID string `json:"upload_id"`
+	// Files Staged uploads of the manifest's nonempty enriched observation and score files, matched by exact object key.
+	Files []SourceManifestFile `json:"files"`
+}
+
+// SourceManifestFile is generated from the OpenAPI schema.
+type SourceManifestFile struct {
+	Key      string `json:"key"`
+	UploadID string `json:"upload_id"`
 }
 
 // SourceProvider is generated from the OpenAPI schema.
@@ -5080,6 +5171,40 @@ type SourceSync struct {
 	Error          *string          `json:"error"`
 	CreatedAt      string           `json:"created_at"`
 	FinishedAt     *string          `json:"finished_at"`
+	Sync           *SourceSyncStats `json:"sync,omitempty"`
+}
+
+// SourceSyncInvocation is generated from the OpenAPI schema.
+type SourceSyncInvocation struct {
+	Disposition       SourceSyncInvocationDisposition `json:"disposition"`
+	RetryAfterSeconds *int                            `json:"retry_after_seconds"`
+}
+
+// SourceSyncInvocationDisposition is an enumeration of allowed values.
+type SourceSyncInvocationDisposition string
+
+// Values of SourceSyncInvocationDisposition.
+const (
+	SourceSyncInvocationDispositionQueued SourceSyncInvocationDisposition = "queued"
+	SourceSyncInvocationDispositionActive SourceSyncInvocationDisposition = "active"
+	SourceSyncInvocationDispositionReused SourceSyncInvocationDisposition = "reused"
+)
+
+// SourceSyncStats is generated from the OpenAPI schema.
+type SourceSyncStats struct {
+	FetchedTraces  int     `json:"fetched_traces"`
+	FetchedScores  int     `json:"fetched_scores"`
+	NewRows        int     `json:"new_rows"`
+	UpdatedRows    int     `json:"updated_rows"`
+	FilteredRows   int     `json:"filtered_rows"`
+	DeferredRows   int     `json:"deferred_rows"`
+	SampledOutRows int     `json:"sampled_out_rows"`
+	CappedRows     int     `json:"capped_rows"`
+	ErrorCount     int     `json:"error_count"`
+	From           *string `json:"from"`
+	To             *string `json:"to"`
+	ReconciledFrom *string `json:"reconciled_from"`
+	HasMore        bool    `json:"has_more"`
 }
 
 // SourceSyncStatus is an enumeration of allowed values.
@@ -5130,8 +5255,15 @@ const (
 
 // SyncSourceRequest is generated from the OpenAPI schema.
 type SyncSourceRequest struct {
-	// Full Rebuild the dataset from the provider as a new version (ignores the stored watermark).
+	// Full Rescan the entire provider history using the same merge rules, applying the source's current filters and sample rate to every record it rereads. A record that no longer matches is hidden in the new version; a missing provider object does not remove a dataset record.
 	Full *bool `json:"full,omitempty"`
+	// From Repair events with provider query timestamps at or after this time. Requires to; does not move the forward checkpoint.
+	From *string `json:"from,omitempty"`
+	// To Exclusive end of a repair range. Requires from.
+	To *string `json:"to,omitempty"`
+	// Replay Remap raw provider objects stored in the dataset without fetching them from the provider.
+	Replay   *bool           `json:"replay,omitempty"`
+	Manifest *SourceManifest `json:"manifest,omitempty"`
 }
 
 // Tensor A 1-D array: `dtype` (int32 or float32, little-endian) and its bytes in standard base64. The SDKs take and return numpy/torch arrays (Python) or typed arrays.
@@ -5801,7 +5933,7 @@ type UpdateIntegrationRequest struct {
 	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
 }
 
-// UpdateSourceRequest Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync rebuilds the dataset with the new settings).
+// UpdateSourceRequest Fields left out keep their value. Changes apply from the next sync. A full rescan merges provider history with the new settings.
 type UpdateSourceRequest struct {
 	// Filters Replaces the source's filters ({} clears them). Which traces to sync; a trace must match every key. Values are a string or a list (any of which matches) unless noted: `tags` (list: every tag), `environment`, `model`, `version`, `release`, `name` (trace name or route), `user_id`, `session_id`, `metadata` (`{key: value}`, each equal), `from`/`to` (ISO 8601: the trace started in [from, to)), `has_feedback` (true: a score or a correction) and `min_score` (a number every score must reach, or `{name: number}`). Score filters are judged on the merged dataset, so feedback that arrives later still counts. LangSmith also takes `filter` (a LangSmith filter expression, AND-ed); gradiated takes `models`, `tasks` and `versions`. Any other key is 422 source_filter_unsupported. The response holds the effective filters (single values as lists).
 	Filters map[string]any `json:"filters,omitempty"`
@@ -5809,11 +5941,11 @@ type UpdateSourceRequest struct {
 	Schedule *string `json:"schedule,omitempty"`
 	// SampleRate The share of traces to sync, chosen by a hash of the trace id: re-syncs keep the same sample, and a trace's feedback follows it. Default 1.
 	SampleRate *float64 `json:"sample_rate,omitempty"`
-	// MaxRecordsPerSync At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap.
+	// MaxRecordsPerSync At most this many new visible records per sync. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap.
 	MaxRecordsPerSync *int `json:"max_records_per_sync,omitempty"`
-	// MaxRecordsPerDay At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them). Feedback on traces already synced always lands. Null: no cap.
+	// MaxRecordsPerDay At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can continue on a later sync. Feedback on existing visible records does not count. Null: no cap.
 	MaxRecordsPerDay *int `json:"max_records_per_day,omitempty"`
-	// VersionInterval Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so does removing the schedule or the source, or the source pausing.
+	// VersionInterval Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes together with their checkpoint on every sync.
 	VersionInterval *int `json:"version_interval,omitempty"`
 }
 

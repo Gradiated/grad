@@ -48,7 +48,7 @@ from . import dataset_jobs
 from . import limits, logs
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
-from .errors import GPUOutOfMemoryError, SourceUnavailableError
+from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
@@ -60,6 +60,11 @@ from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summa
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
+#: What this worker supports beyond the base protocol, sent on every claim: grad-server hands
+#: provider syncs (merge syncs pinned to a dataset version), dataset jobs (which honor a
+#: sync's provider snapshot and pending rows) and exports (which honor ``include_raw``) only to
+#: workers that declare them, so an older worker never runs them.
+CAPABILITIES = ("source_merge_sync", "export_include_raw", "dataset_provider_snapshots")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
@@ -540,6 +545,7 @@ class TrainerWorker:
         termination_notice: str | None = None,
         gpu: dict[str, Any] | None | bool = True,
         stall_min_s: float = 1800.0,
+        max_jobs: int | None = None,
     ) -> None:
         unknown = sorted(set(kinds) - set(JOB_KINDS))
         if not kinds or unknown:
@@ -582,6 +588,9 @@ class TrainerWorker:
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
+        if max_jobs is not None and max_jobs < 0:
+            raise ValueError(f"max_jobs must be >= 0; got {max_jobs}")
+        self.max_jobs: int | None = max_jobs if max_jobs else None
         self._exit: Callable[[int], None] = os._exit
         self._shutdown = threading.Event()
         self._current: _JobState | None = None
@@ -830,6 +839,7 @@ class TrainerWorker:
             "worker_id": self.worker_id,
             "lease_seconds": self.lease_seconds,
             "kinds": self.kinds,
+            "capabilities": list(CAPABILITIES),
         }
         if self.recipes:
             payload["recipes"] = self.recipes
@@ -956,6 +966,7 @@ class TrainerWorker:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
+        jobs_run = 0
         while not self._shutdown.is_set():
             try:
                 result = self.run_once()
@@ -986,6 +997,15 @@ class TrainerWorker:
             delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
             if result is None:
                 self._shutdown.wait(self.poll_interval_s)
+                continue
+            jobs_run += 1
+            if self.max_jobs is not None and jobs_run >= self.max_jobs:
+                _log(
+                    f"completed max_jobs={self.max_jobs}; exiting cleanly",
+                    jobs_run=jobs_run,
+                    max_jobs=self.max_jobs,
+                )
+                return 0
         return 0
 
     # -- shared helpers -------------------------------------------------------
@@ -1014,9 +1034,11 @@ class TrainerWorker:
         except WorkerAuthError:
             raise
         except ServerError as exc:
-            if exc.status in (404, 409) and (
+            if exc.status in (404, 409) and exc.code not in _SOURCE_SYNC_CONFLICTS and (
                 suffix in ("progress", "parts", "complete", "uploads", "source-page", "ready", "states", "park")
                 or (suffix.startswith(("ops/", "samples/")) and exc.code == "lease_lost")
+                # A missing pinned version (404 dataset_version_not_found) is the sync's error.
+                or (suffix == "source-records" and exc.code in ("lease_lost", "trainer_job_not_found"))
             ):
                 state.lease_lost = True
                 state.request_stop("lease_lost")
@@ -1043,7 +1065,7 @@ class TrainerWorker:
         self.telemetry.observe_upload(kind, size, time.monotonic() - started)
         return str(ticket["upload_id"])
 
-    def _retry_later(self, state: _JobState, why: str) -> dict[str, Any]:
+    def _retry_later(self, state: _JobState, why: str, error_code: str | None = None) -> dict[str, Any]:
         """Hand back an attempt that failed for a reason another attempt may not hit (grad-server
         or storage unreachable, a download cut short, the Hub down). It counts toward
         max_attempts, so an outage that outlasts them still fails the job."""
@@ -1051,8 +1073,16 @@ class TrainerWorker:
         self._note(state, "warning", f"Attempt {state.attempt} hit a transient error and will be retried: {why}")
         return self._complete(
             state,
-            {"status": "abandoned", "reason": "worker_error", "error": why[:4000], "tokens_processed": state.max_tokens},
+            {
+                "status": "abandoned", "reason": "worker_error", "error": why[:4000],
+                "tokens_processed": state.max_tokens, **({"error_code": error_code} if error_code else {}),
+            },
         )
+
+    def _dataset_changed(self, state: _JobState) -> dict[str, Any]:
+        """A sync handed back because its dataset changed meanwhile: when no attempt is left,
+        grad-server fails it as busy, without counting it against the source."""
+        return self._retry_later(state, "the dataset changed during the sync", "source_dataset_busy")
 
     def _complete(self, state: _JobState, payload: dict[str, Any]) -> dict[str, Any]:
         """Retries until the server answers (see ``_until_answered``): completion is
@@ -1564,6 +1594,32 @@ class TrainerWorker:
                 raise _StopImport()
             return self._post(state, "source-page", {"cursor": cursor}, attempts=5)
 
+        def source_records(
+            ids: list[str], metadata_only: bool, cursor: str | None, replay_version: int | None = None,
+        ) -> dict[str, Any]:
+            body = {
+                "version": source["dataset_version"],
+                "ids": ids,
+                "metadata_only": metadata_only,
+                "cursor": cursor,
+                **({"replay_version": replay_version} if replay_version is not None else {}),
+            }
+            waited = 0.0
+            delays = backoff_delays(2.0, 30.0)
+            while True:
+                if state.stop.is_set():
+                    raise _StopImport()
+                try:
+                    return self._post(state, "source-records", body, attempts=5)
+                except ServerError as exc:
+                    # The pinned version is committed but not folded yet: wait with the
+                    # lease held (the heartbeat renews it) instead of spending an attempt.
+                    if exc.code != "source_dataset_pending" or waited >= SOURCE_PENDING_WAIT_S:
+                        raise
+                delay = next(delays)
+                waited += delay
+                state.stop.wait(delay)
+
         work = job_dir / "work"
         work.mkdir()
         forced = None if connector in (None, "auto") else str(connector)
@@ -1586,12 +1642,20 @@ class TrainerWorker:
                 summary = bulk.summary
                 parts.dropped, parts.reasons = bulk.dropped, bulk.reasons
             else:
+                options: dict[str, Any] = (
+                    {"source_records": source_records}
+                    if runner is connector_import_runner and source.get("dataset_version") is not None
+                    else {}
+                )
+                if runner is connector_import_runner and source.get("manifest") is not None:
+                    options["manifest_download"] = self.client.download_planned
                 summary = runner.run(
                     source,
                     forced,
                     emit_batch=emit_batch,
                     workdir=work,
                     source_page=source_page,
+                    **options,
                 )
                 parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
@@ -1601,15 +1665,24 @@ class TrainerWorker:
                 raise LeaseLost() from None
             return self._complete(state, {"status": "abandoned"})
         except Exception as exc:
+            if isinstance(exc, ServerError) and exc.code == "source_dataset_version_changed":
+                return self._dataset_changed(state)
             if _transient(exc):  # another attempt restages from scratch (this one's parts are dropped)
                 return self._retry_later(state, redact(str(exc), *secrets))
+            # A staged manifest that can't be read (bad JSON, a file it names isn't staged, a
+            # shape the reader refuses) is the request's fault: grad-server doesn't count it
+            # against the source.
+            manifest_error = source.get("manifest") is not None and isinstance(exc, InvalidManifestError)
             return self._complete(
                 state,
-                {"status": "failed", "error": redact(str(exc), *secrets)[:4000] or type(exc).__name__},
+                {
+                    "status": "failed",
+                    "error": redact(str(exc), *secrets)[:4000] or type(exc).__name__,
+                    **({"error_code": "invalid_source_manifest"} if manifest_error else {}),
+                },
             )
-        return self._complete(
-            state,
-            {
+        try:
+            return self._complete(state, {
                 "status": "completed",
                 "import_summary": {
                     "dropped_count": int(summary.skipped) + parts.dropped,
@@ -1618,9 +1691,25 @@ class TrainerWorker:
                         for e in [*summary.errors, *parts.reasons][:101]
                     ],
                     **({"watermark": summary.watermark, "traces": int(summary.traces)} if summary.watermark is not None else {}),
+                    **({"sync": summary.sync, "dataset_version": summary.dataset_version}
+                       if summary.sync is not None else {}),
                 },
-            },
-        )
+            })
+        except ServerError as exc:
+            if exc.code == "source_dataset_version_changed":
+                return self._dataset_changed(state)
+            if exc.code == "source_removed":
+                return self._complete(state, {"status": "failed", "error": exc.detail})
+            raise
+
+
+# A provider sync's own 409s: the attempt still holds its lease, and the sync handler
+# decides (retry from the new version, or fail the job), so these never mean LeaseLost.
+_SOURCE_SYNC_CONFLICTS = frozenset({"source_dataset_version_changed", "source_removed"})
+
+# How long a sync waits for its pinned dataset version to fold before handing the attempt
+# back: a large dataset's fold is throttled, and waiting must not spend attempts.
+SOURCE_PENDING_WAIT_S = 15 * 60
 
 
 def _transient(exc: BaseException) -> bool:
@@ -1710,6 +1799,7 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         reclaim_grace_s=float(env.get("GRAD_RECLAIM_GRACE_SECONDS", "25")),
         termination_notice=env.get("GRAD_TERMINATION_NOTICE") or None,
         gpu=_gpu_from_env(env.get("GRAD_WORKER_GPU")),
+        max_jobs=int(env["GRAD_MAX_JOBS"]) if env.get("GRAD_MAX_JOBS", "").strip() else None,
     )
 
 

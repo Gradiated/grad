@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
 } from "./common.js";
 import { CompletionEvalReportSchema } from "./eval-report.js";
+import { WorkerSourceSyncStatsSchema } from "./source-sync.js";
 import {
   EvalModeSchema,
   EvalRubricItemSchema,
@@ -35,6 +36,25 @@ import {
 } from "./runs.js";
 
 export const TRAINER_PROTOCOL_VERSION = "grad.trainer-protocol/1";
+
+/**
+ * Claim capabilities, so a worker from before a protocol change (a rolling
+ * upgrade) never runs a job it would get wrong: train, eval and dataset jobs
+ * need `dataset_provider_snapshots`, provider syncs `source_merge_sync`, and
+ * exports also `export_include_raw`.
+ */
+export const WORKER_CAPABILITIES = {
+  /** Provider syncs merge into a pinned version (`dataset_version`, `merge_watermark`). */
+  sourceMergeSync: "source_merge_sync",
+  /** Exports honor `include_raw` (raw provider payloads only on request). */
+  exportIncludeRaw: "export_include_raw",
+  /**
+   * The worker's dataset reads (train, eval and dataset jobs) honor a
+   * provider sync's `provider_snapshot` and `provider_pending` score-filter
+   * keys.
+   */
+  datasetProviderSnapshots: "dataset_provider_snapshots",
+} as const;
 
 export const JOB_KINDS = [
   "train",
@@ -80,6 +100,14 @@ export const ClaimJobRequestSchema = z
       description:
         "What the worker computes on. A GPU worker sends `gpu`; a CPU worker sends `cpu` and no `gpu` (it is not GPU-filtered). Recorded so a run no online worker fits can say so.",
     }),
+    capabilities: z
+      .array(z.string().min(1).max(64))
+      .max(32)
+      .optional()
+      .openapi({
+        description:
+          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown values are ignored.",
+      }),
   })
   .openapi("ClaimJobRequest");
 
@@ -130,6 +158,7 @@ export const DatasetJobSpecSchema = z
       description: "Fold: ingest segments after the delta, in ingestion order.",
     }),
     max_file_rows: z.number().int().min(1).optional(),
+    include_raw: z.boolean().optional(),
     /** Filter and export: the source version's read plan. */
     plan: z.lazy(() => DatasetReadPlanSchema).optional(),
     filter: z.record(z.string(), z.unknown()).optional(),
@@ -672,11 +701,16 @@ export const CompleteJobRequestSchema = z
     tokens_processed: z.number().int().min(0).default(0),
     error: z.string().max(4000).optional(),
     error_code: z
-      .enum(["invalid_artifact", "source_unavailable"])
+      .enum([
+        "invalid_artifact",
+        "source_unavailable",
+        "invalid_source_manifest",
+        "source_dataset_busy",
+      ])
       .optional()
       .openapi({
         description:
-          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable.",
+          "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model; `error` names the file) or source_unavailable. Failed Langfuse manifest syncs: invalid_source_manifest (the staged manifest or its files can't be read), which isn't counted against the source. Source syncs handing an attempt back because the dataset changed meanwhile: source_dataset_busy (when no attempt is left, the sync fails without counting against the source).",
       }),
     stop_reason: z.enum(["budget", "insufficient_balance"]).optional().openapi({
       description:
@@ -760,6 +794,8 @@ export const CompleteJobRequestSchema = z
           description:
             "Source syncs: the new traces taken, which the source's max_records_per_day counts.",
         }),
+        sync: WorkerSourceSyncStatsSchema.optional(),
+        dataset_version: z.number().int().min(0).optional(),
       })
       .optional(),
   })
@@ -793,3 +829,21 @@ export const SourcePageResponseSchema = z
     has_more: z.boolean(),
   })
   .openapi("SourcePageResponse");
+
+export const SourceRecordsRequestSchema = z
+  .object({
+    ...AttemptRefShape,
+    version: z.number().int().min(0),
+    replay_version: z.number().int().min(0).optional(),
+    ids: z.array(z.string().min(1).max(2048)).max(256),
+    metadata_only: z.boolean().default(false),
+    cursor: z.string().max(512).nullable().default(null),
+  })
+  .openapi("SourceRecordsRequest");
+
+export const SourceRecordsResponseSchema = z
+  .object({
+    records: z.array(z.record(z.string(), z.unknown())),
+    cursor: z.string().nullable(),
+  })
+  .openapi("SourceRecordsResponse");

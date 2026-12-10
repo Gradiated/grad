@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.2.0-alpha.25
+  version: 0.2.0-alpha.26
 components:
   schemas:
     IdempotencyKey:
@@ -645,6 +645,11 @@ components:
         metadata:
           type: object
           additionalProperties: {}
+        raw:
+          type: object
+          additionalProperties: {}
+          description: Versioned provider objects and mapping provenance. Omitted from record listings and exports unless
+            include_raw is requested.
       additionalProperties: false
     ChatMessage:
       type: object
@@ -747,6 +752,84 @@ components:
         - total
         - data
         - next_cursor
+    DatasetVersionSummary:
+      type: object
+      properties:
+        version:
+          type: integer
+          minimum: 0
+        state:
+          type: string
+          enum:
+            - pending
+            - ready
+            - superseded
+        created_at:
+          type: string
+          format: date-time
+        ready_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        record_count:
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+          description: Total after folding, or null when the version never folded.
+        record_count_exact:
+          type: boolean
+        kind:
+          type: string
+          enum:
+            - created
+            - push
+            - import
+            - sync
+            - score
+            - filter
+            - unknown
+        job_id:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: The import, sync or filter job that wrote the version, or null.
+        eval_id:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: The eval whose scores wrote the version, or null.
+        provider:
+          anyOf:
+            - type: string
+            - type: "null"
+        counts:
+          anyOf:
+            - type: object
+              properties:
+                new_rows:
+                  type: integer
+                  minimum: 0
+                updated_rows:
+                  type: integer
+                  minimum: 0
+                written_rows:
+                  type: integer
+                  minimum: 0
+            - type: "null"
+      required:
+        - version
+        - state
+        - created_at
+        - ready_at
+        - record_count
+        - record_count_exact
+        - kind
+        - job_id
+        - eval_id
+        - provider
+        - counts
     EvalRun:
       type: object
       properties:
@@ -1205,6 +1288,8 @@ components:
           minimum: 0
         format:
           $ref: "#/components/schemas/DatasetExportFormat"
+        include_raw:
+          type: boolean
         status:
           type: string
           enum:
@@ -1271,6 +1356,9 @@ components:
           description: "Version to export (default: the latest ready version)."
         format:
           $ref: "#/components/schemas/DatasetExportFormat"
+        include_raw:
+          type: boolean
+          description: Include the original provider objects when present.
       additionalProperties: false
     FilterDatasetRequest:
       allOf:
@@ -1546,6 +1634,10 @@ components:
           type: integer
           minimum: 0
           description: Records this import added to the dataset (score updates for existing records add none).
+        sync:
+          $ref: "#/components/schemas/SourceSyncStats"
+        sync_request:
+          $ref: "#/components/schemas/SourceSyncInvocation"
         dropped_count:
           type: integer
           minimum: 0
@@ -1600,6 +1692,84 @@ components:
         - running
         - completed
         - failed
+    SourceSyncStats:
+      type: object
+      properties:
+        fetched_traces:
+          type: integer
+          minimum: 0
+        fetched_scores:
+          type: integer
+          minimum: 0
+        new_rows:
+          type: integer
+          minimum: 0
+        updated_rows:
+          type: integer
+          minimum: 0
+        filtered_rows:
+          type: integer
+          minimum: 0
+        deferred_rows:
+          type: integer
+          minimum: 0
+        sampled_out_rows:
+          type: integer
+          minimum: 0
+        capped_rows:
+          type: integer
+          minimum: 0
+        error_count:
+          type: integer
+          minimum: 0
+        from:
+          type:
+            - string
+            - "null"
+          format: date-time
+        to:
+          type:
+            - string
+            - "null"
+          format: date-time
+        reconciled_from:
+          type:
+            - string
+            - "null"
+          format: date-time
+        has_more:
+          type: boolean
+      required:
+        - fetched_traces
+        - fetched_scores
+        - new_rows
+        - updated_rows
+        - filtered_rows
+        - deferred_rows
+        - sampled_out_rows
+        - capped_rows
+        - error_count
+        - from
+        - to
+        - reconciled_from
+        - has_more
+    SourceSyncInvocation:
+      type: object
+      properties:
+        disposition:
+          type: string
+          enum:
+            - queued
+            - active
+            - reused
+        retry_after_seconds:
+          type:
+            - integer
+            - "null"
+          exclusiveMinimum: 0
+      required:
+        - disposition
+        - retry_after_seconds
     CreateImportRequest:
       type: object
       properties:
@@ -5812,6 +5982,8 @@ components:
             max_file_rows:
               type: integer
               minimum: 1
+            include_raw:
+              type: boolean
             plan:
               $ref: "#/components/schemas/DatasetReadPlan"
             filter:
@@ -6225,6 +6397,17 @@ components:
             - gpu
           description: What the worker computes on. A GPU worker sends `gpu`; a CPU worker sends `cpu` and no `gpu` (it is not
             GPU-filtered). Recorded so a run no online worker fits can say so.
+        capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          maxItems: 32
+          description: What the worker supports beyond the base protocol. Provider syncs go only to workers declaring
+            `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring
+            `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown
+            values are ignored.
       required:
         - worker_id
     TrainerHeartbeatResponse:
@@ -7429,8 +7612,13 @@ components:
           enum:
             - invalid_artifact
             - source_unavailable
+            - invalid_source_manifest
+            - source_dataset_busy
           description: "Failed artifact imports: invalid_artifact (the files break the format spec or don't fit the base model;
-            `error` names the file) or source_unavailable."
+            `error` names the file) or source_unavailable. Failed Langfuse manifest syncs: invalid_source_manifest (the
+            staged manifest or its files can't be read), which isn't counted against the source. Source syncs handing an
+            attempt back because the dataset changed meanwhile: source_dataset_busy (when no attempt is left, the sync
+            fails without counting against the source)."
         stop_reason:
           type: string
           enum:
@@ -7608,6 +7796,11 @@ components:
               type: integer
               minimum: 0
               description: "Source syncs: the new traces taken, which the source's max_records_per_day counts."
+            sync:
+              $ref: "#/components/schemas/WorkerSourceSyncStats"
+            dataset_version:
+              type: integer
+              minimum: 0
       required:
         - worker_id
         - attempt
@@ -7630,6 +7823,14 @@ components:
           additionalProperties: {}
       description: EvalReport as a worker sends it on completion. Optional sections that don't match the contract (or exceed
         64 KiB) are dropped with a warning instead of failing the run.
+    WorkerSourceSyncStats:
+      allOf:
+        - $ref: "#/components/schemas/SourceSyncStats"
+        - type: object
+          properties:
+            checkpoint:
+              type: object
+              additionalProperties: {}
     ArtifactDownloadUrl:
       type: object
       properties:
@@ -8575,7 +8776,7 @@ components:
         version_interval:
           type: integer
           minimum: 0
-          description: "Seconds between the dataset versions scheduled syncs commit (0: every sync)."
+          description: Legacy scheduled-worker publish interval in seconds. Current workers publish their changes on every sync.
         pending_records:
           type: integer
           minimum: 0
@@ -8623,6 +8824,11 @@ components:
             - "null"
           format: date-time
           description: When the last successful sync finished.
+        reconciliation_seconds:
+          type: integer
+          minimum: 0
+          description: How far back incremental syncs periodically reread time-ordered streams. Zero for providers with change
+            cursors.
         last_sync:
           anyOf:
             - $ref: "#/components/schemas/SourceSync"
@@ -8691,6 +8897,8 @@ components:
             - string
             - "null"
           format: date-time
+        sync:
+          $ref: "#/components/schemas/SourceSyncStats"
       required:
         - import_id
         - status
@@ -8725,24 +8933,22 @@ components:
             - "null"
           minimum: 1
           maximum: 1000000000
-          description: "At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them).
-            Feedback on traces already synced always lands. Null: no cap."
+          description: "At most this many new visible records per sync. A capped batch stays at its current checkpoint and can
+            continue on a later sync. Feedback on existing visible records does not count. Null: no cap."
         max_records_per_day:
           type:
             - integer
             - "null"
           minimum: 1
           maximum: 1000000000
-          description: "At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them).
-            Feedback on traces already synced always lands. Null: no cap."
+          description: "At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can
+            continue on a later sync. Feedback on existing visible records does not count. Null: no cap."
         version_interval:
           type: integer
           minimum: 0
           maximum: 604800
-          description: "Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch
-            every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy
-            source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so
-            does removing the schedule or the source, or the source pausing."
+          description: Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes
+            together with their checkpoint on every sync.
           example: 900
       required:
         - provider
@@ -8827,35 +9033,87 @@ components:
             - "null"
           minimum: 1
           maximum: 1000000000
-          description: "At most this many new traces per sync; the rest are not synced (the sync's drop reasons count them).
-            Feedback on traces already synced always lands. Null: no cap."
+          description: "At most this many new visible records per sync. A capped batch stays at its current checkpoint and can
+            continue on a later sync. Feedback on existing visible records does not count. Null: no cap."
         max_records_per_day:
           type:
             - integer
             - "null"
           minimum: 1
           maximum: 1000000000
-          description: "At most this many new traces per UTC day; the rest are not synced (the sync's drop reasons count them).
-            Feedback on traces already synced always lands. Null: no cap."
+          description: "At most this many new visible records per UTC day. A capped batch stays at its current checkpoint and can
+            continue on a later sync. Feedback on existing visible records does not count. Null: no cap."
         version_interval:
           type: integer
           minimum: 0
           maximum: 604800
-          description: "Seconds between the dataset versions scheduled syncs commit (default 900). A scheduled sync may fetch
-            every minute; its parts wait, staged, until the interval has passed or enough records are waiting, so a busy
-            source doesn't add a version a minute. 0: every sync commits. Manual and full syncs always commit, and so
-            does removing the schedule or the source, or the source pausing."
+          description: Legacy scheduled-worker publish interval in seconds (default 900). Current source workers publish changes
+            together with their checkpoint on every sync.
           example: 900
       additionalProperties: false
-      description: Fields left out keep their value. Changes apply from the next sync; traces already synced stay (a full sync
-        rebuilds the dataset with the new settings).
+      description: Fields left out keep their value. Changes apply from the next sync. A full rescan merges provider history
+        with the new settings.
     SyncSourceRequest:
       type: object
       properties:
         full:
           type: boolean
           default: false
-          description: Rebuild the dataset from the provider as a new version (ignores the stored watermark).
+          description: Rescan the entire provider history using the same merge rules, applying the source's current filters and
+            sample rate to every record it rereads. A record that no longer matches is hidden in the new version; a
+            missing provider object does not remove a dataset record.
+        from:
+          type: string
+          format: date-time
+          description: Repair events with provider query timestamps at or after this time. Requires to; does not move the forward
+            checkpoint.
+        to:
+          type: string
+          format: date-time
+          description: Exclusive end of a repair range. Requires from.
+        replay:
+          type: boolean
+          description: Remap raw provider objects stored in the dataset without fetching them from the provider.
+        manifest:
+          $ref: "#/components/schemas/SourceManifest"
+      additionalProperties: false
+    SourceManifest:
+      type: object
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: The original Langfuse manifest object key.
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceManifestFile"
+          maxItems: 16
+          description: Staged uploads of the manifest's nonempty enriched observation and score files, matched by exact object key.
+      required:
+        - key
+        - upload_id
+        - files
+      additionalProperties: false
+      description: Import a completed Langfuse blob export. Stage its JSON manifest and data files through POST /v1/uploads
+        with purpose dataset_import. Repeat the same manifest to continue a bounded batch.
+    SourceManifestFile:
+      type: object
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        upload_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+      required:
+        - key
+        - upload_id
       additionalProperties: false
     SourcePageResponse:
       type: object
@@ -8895,6 +9153,59 @@ components:
       required:
         - worker_id
         - attempt
+    SourceRecordsResponse:
+      type: object
+      properties:
+        records:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        cursor:
+          type:
+            - string
+            - "null"
+      required:
+        - records
+        - cursor
+    SourceRecordsRequest:
+      type: object
+      properties:
+        worker_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+          pattern: ^[A-Za-z0-9._:-]+$
+        attempt:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+        replay_version:
+          type: integer
+          minimum: 0
+        ids:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 2048
+          maxItems: 256
+        metadata_only:
+          type: boolean
+          default: false
+        cursor:
+          type:
+            - string
+            - "null"
+          maxLength: 512
+          default: null
+      required:
+        - worker_id
+        - attempt
+        - version
+        - ids
     MediaObject:
       type: object
       properties:
@@ -12459,6 +12770,22 @@ paths:
           required: false
           name: cursor
           in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 160
+            description: Return just this exact record ID from the selected version.
+          required: false
+          description: Return just this exact record ID from the selected version.
+          name: id
+          in: query
+        - schema:
+            type: boolean
+            description: Include original provider objects when present.
+          required: false
+          description: Include original provider objects when present.
+          name: include_raw
+          in: query
       responses:
         "200":
           description: Dataset records page.
@@ -12466,6 +12793,105 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DatasetRecordsPage"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/datasets/{name}/versions:
+    get:
+      operationId: listDatasetVersions
+      summary: List dataset versions and their publication status
+      tags: *a1
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
+          required: true
+          name: name
+          in: path
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+            description: Page size (default 50). Values above 200 are clamped to 200.
+          required: false
+          description: Page size (default 50). Values above 200 are clamped to 200.
+          name: limit
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+          required: false
+          name: cursor
+          in: query
+      responses:
+        "200":
+          description: Dataset version history, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DatasetVersionSummary"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+                    description: Pass back as `cursor` for the next page; null on the last page (every list endpoint).
+                required:
+                  - data
+                  - next_cursor
         "400":
           description: Malformed request.
           content:
@@ -18433,6 +18859,82 @@ paths:
                 $ref: "#/components/schemas/Problem"
         "501":
           description: Capability not configured on this server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/trainer-jobs/{id}/source-records:
+    post:
+      operationId: readTrainerSourceRecords
+      summary: Read a source sync's pinned dataset state
+      tags:
+        - TrainerJobs
+      x-internal: true
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SourceRecordsRequest"
+      responses:
+        "200":
+          description: Provider merge inputs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SourceRecordsResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
           content:
             application/problem+json:
               schema:

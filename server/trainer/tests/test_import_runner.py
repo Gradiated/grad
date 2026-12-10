@@ -39,6 +39,26 @@ class ImportRunnerTests(TempDirCase):
         self.assertIn("line 5: skipped (not_an_object)", summary.errors)
         self.assertEqual(batches[0][1]["metadata"]["source"], "posthog")
 
+    def test_an_export_with_raw_provider_payloads_imports_them_again(self) -> None:
+        from grad_trainer import segments
+        from grad_trainer.parts import record_error
+        from grad_trainer.providers.langfuse import LangfuseProvider
+
+        provider = LangfuseProvider()
+        observation = {"traceId": "t", "id": "root", "projectId": "p", "startTime": "2026-12-01T10:00:00Z",
+                       "input": "Question", "output": "Answer", "model": "m"}
+        record = provider.map_objects([provider.trace_object(observation)])
+        row = segments.record_to_row(record, 0)
+        exported = segments.row_to_record(row, admitted=True, include_raw=True)
+        path = self.tmpdir() / "export.jsonl"
+        path.write_text(json.dumps(exported) + "\n" + json.dumps({**exported, "id": "other", "raw": "text column"}) + "\n")
+        summary, batches = self.run_import({"type": "file", "path": str(path)})
+        self.assertEqual(summary.records, 2)
+        imported, other = batches[0]
+        self.assertEqual(imported["raw"], record["raw"])
+        self.assertNotIn("raw", other)
+        self.assertIsNone(record_error(imported))
+
     def test_a_bad_row_drops_that_row_not_the_import(self) -> None:
         # Bad bytes, a BOM (Windows editors) and a row nested past the parser's limit.
         path = self.tmpdir() / "traces.jsonl"

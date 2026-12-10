@@ -20,6 +20,9 @@ const ListArtifactsLimitMax = 200
 // ListDatasetRecordsLimitMax is the largest limit accepted by ListDatasetRecords (the server clamps larger values).
 const ListDatasetRecordsLimitMax = 1000
 
+// ListDatasetVersionsLimitMax is the largest limit accepted by ListDatasetVersions (the server clamps larger values).
+const ListDatasetVersionsLimitMax = 200
+
 // ListDatasetsLimitMax is the largest limit accepted by ListDatasets (the server clamps larger values).
 const ListDatasetsLimitMax = 200
 
@@ -974,9 +977,40 @@ func (c *Client) ListDatasetRecords(ctx context.Context, name string, params *Li
 		if params.Cursor != nil {
 			q.Add("cursor", FormatScalar(*params.Cursor))
 		}
+		if params.ID != nil {
+			q.Add("id", FormatScalar(*params.ID))
+		}
+		if params.IncludeRaw != nil {
+			q.Add("include_raw", FormatScalar(*params.IncludeRaw))
+		}
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/datasets/" + p0 + "/records", Query: q}
 	var out DatasetRecordsPage
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListDatasetVersions calls GET /v1/datasets/{name}/versions.
+//
+// List dataset versions and their publication status.
+func (c *Client) ListDatasetVersions(ctx context.Context, name string, params *ListDatasetVersionsParams, opts ...RequestOption) (*ListDatasetVersionsResponse, error) {
+	p0, err := EscapePathParam("name", name)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Limit != nil {
+			q.Add("limit", FormatScalar(*params.Limit))
+		}
+		if params.Cursor != nil {
+			q.Add("cursor", FormatScalar(*params.Cursor))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/datasets/" + p0 + "/versions", Query: q}
+	var out ListDatasetVersionsResponse
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

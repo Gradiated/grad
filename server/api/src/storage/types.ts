@@ -8,6 +8,8 @@ export interface ObjectHead {
   sizeBytes: number;
   /** Lowercase hex SHA-256 when the backend stores a checksum, else null. */
   sha256: string | null;
+  /** The object's ETag, when the backend reports one (changes with its content). */
+  etag: string | null;
 }
 
 export class ObjectExistsError extends Error {

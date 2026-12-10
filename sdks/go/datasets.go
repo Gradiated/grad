@@ -33,6 +33,8 @@ type (
 	ImportJob = generated.ImportJob
 	// ImportStatus is an import job's lifecycle state.
 	ImportStatus = generated.ImportStatus
+	// DatasetVersion summarizes one dataset version's readiness and changes.
+	DatasetVersion = generated.DatasetVersionSummary
 	// RenderResult shows how records render with a model's chat template.
 	RenderResult = generated.RenderDatasetResponse
 )
@@ -403,7 +405,7 @@ func (s *DatasetsService) PushFile(ctx context.Context, name, path string, opts 
 }
 
 type recordsConfig struct {
-	version  int
+	version  *int
 	pageSize int
 }
 
@@ -411,7 +413,7 @@ type recordsConfig struct {
 type RecordsOption func(*recordsConfig)
 
 // AtVersion reads a specific dataset version (default: the latest).
-func AtVersion(v int) RecordsOption { return func(r *recordsConfig) { r.version = v } }
+func AtVersion(v int) RecordsOption { return func(r *recordsConfig) { r.version = &v } }
 
 // WithPageSize sets records fetched per request.
 func WithPageSize(n int) RecordsOption { return func(r *recordsConfig) { r.pageSize = n } }
@@ -427,7 +429,52 @@ func (s *DatasetsService) Records(ctx context.Context, name string, opts ...Reco
 		if err != nil {
 			return nil, nil, err
 		}
-		page, err := api.ListDatasetRecords(ctx, name, &generated.ListDatasetRecordsParams{Version: optInt(cfg.version), Limit: optInt(cfg.pageSize), Cursor: cursor})
+		page, err := api.ListDatasetRecords(ctx, name, &generated.ListDatasetRecordsParams{Version: cfg.version, Limit: optInt(cfg.pageSize), Cursor: cursor})
+		if err != nil {
+			return nil, nil, err
+		}
+		return page.Data, page.NextCursor, nil
+	})
+}
+
+// RecordOptions configures an exact dataset record lookup.
+type RecordOptions struct {
+	// Version defaults to the latest ready version when nil.
+	Version *int
+	// IncludeRaw reads stored provider payloads when available.
+	IncludeRaw bool
+}
+
+// Record looks up one record. If the record ID is absent, it returns nil and no error.
+func (s *DatasetsService) Record(ctx context.Context, name, id string, o RecordOptions) (*Record, error) {
+	api, err := s.c.api()
+	if err != nil {
+		return nil, err
+	}
+	params := &generated.ListDatasetRecordsParams{ID: &id, Version: o.Version, Limit: ptr(1)}
+	if o.IncludeRaw {
+		params.IncludeRaw = ptr(true)
+	}
+	page, err := api.ListDatasetRecords(ctx, name, params)
+	if err != nil {
+		return nil, err
+	}
+	for i := range page.Data {
+		if deref(page.Data[i].ID) == id {
+			return &page.Data[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// Versions lists dataset versions, newest first.
+func (s *DatasetsService) Versions(ctx context.Context, name string) iter.Seq2[DatasetVersion, error] {
+	return paginate(ctx, func(ctx context.Context, cursor *string) ([]DatasetVersion, *string, error) {
+		api, err := s.c.api()
+		if err != nil {
+			return nil, nil, err
+		}
+		page, err := api.ListDatasetVersions(ctx, name, &generated.ListDatasetVersionsParams{Cursor: cursor})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -584,6 +631,16 @@ func (d *Dataset) Records(ctx context.Context, opts ...RecordsOption) iter.Seq2[
 	return d.c.Datasets.Records(ctx, d.Name, opts...)
 }
 
+// Record looks up one record in this dataset.
+func (d *Dataset) Record(ctx context.Context, id string, o RecordOptions) (*Record, error) {
+	return d.c.Datasets.Record(ctx, d.Name, id, o)
+}
+
+// Versions lists this dataset's versions, newest first.
+func (d *Dataset) Versions(ctx context.Context) iter.Seq2[DatasetVersion, error] {
+	return d.c.Datasets.Versions(ctx, d.Name)
+}
+
 // Render previews tokenization of this dataset.
 func (d *Dataset) Render(ctx context.Context, o RenderOptions) (*RenderResult, error) {
 	return d.c.Datasets.Render(ctx, d.Name, o)
@@ -620,7 +677,16 @@ func (h *ImportHandle) Wait(ctx context.Context, opts ...WaitOption) (*ImportJob
 	if h.err != nil {
 		return nil, h.err
 	}
-	return h.c.Imports.Wait(ctx, h.job.ID, opts...)
+	done, err := h.c.Imports.Wait(ctx, h.job.ID, opts...)
+	if err == nil {
+		done.SyncRequest = h.job.SyncRequest
+	} else {
+		var failed *ImportFailedError
+		if errors.As(err, &failed) {
+			failed.Job.SyncRequest = h.job.SyncRequest
+		}
+	}
+	return done, err
 }
 
 // ImportFile uploads a JSONL, JSON or Parquet file (grad trajectories or a supported

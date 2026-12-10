@@ -6,8 +6,8 @@ import type { AddressInfo } from "node:net";
  * the parts of the Langfuse public API the `langfuse` source reads, with
  * Langfuse's opaque `meta.cursor` pagination and Basic auth (`pk:sk`):
  *
- *   GET /api/public/v2/observations?isRootObservation=true&fromStartTime&cursor&limit
- *       (one root observation per trace, newest first; io fields are JSON strings)
+ *   GET /api/public/v2/observations?fromStartTime&toStartTime&cursor&limit
+ *       (newest observations first, with JSON strings for input and output)
  *   GET /api/public/v3/scores?fromTimestamp&cursor&limit   (subject = the trace)
  *   GET /api/public/projects   (grad's integration connection test)
  *
@@ -27,6 +27,11 @@ import type { AddressInfo } from "node:net";
 export interface FakeTrace {
   id: string;
   timestamp: string;
+  traceId?: string;
+  observationId?: string;
+  parentObservationId?: string | null;
+  isRootObservation?: boolean;
+  type?: "GENERATION" | "SPAN" | "TOOL";
   name?: string | null;
   input?: unknown;
   output?: unknown;
@@ -39,14 +44,18 @@ export interface FakeTrace {
   environment?: string | null;
   createdAt?: string;
   updatedAt?: string;
+  model?: string | null;
+  inputUsage?: number;
+  outputUsage?: number;
+  totalCost?: number;
 }
 
 export interface FakeScore {
   id: string;
   traceId: string;
   name: string;
-  dataType?: "NUMERIC" | "BOOLEAN" | "CATEGORICAL" | "CORRECTION";
-  value?: number | string | null;
+  dataType?: "NUMERIC" | "BOOLEAN" | "CATEGORICAL" | "TEXT" | "CORRECTION";
+  value?: number | string | boolean | null;
   comment?: string | null;
   source?: "API" | "ANNOTATION" | "EVAL";
   timestamp: string;
@@ -151,24 +160,29 @@ export const startFakeLangfuse = async (
     const t = withDefaults(trace);
 
     return {
-      id: `obs_${t.id}`,
-      traceId: t.id,
+      id: t.observationId ?? `obs_${t.id}`,
+      traceId: t.traceId ?? t.id,
       startTime: t.timestamp,
       endTime: t.timestamp,
       projectId: "proj_fake",
-      parentObservationId: null,
-      type: "GENERATION",
+      parentObservationId: t.parentObservationId ?? null,
+      type: t.type ?? "GENERATION",
       name: t.name ?? "generation",
       level: "DEFAULT",
       version: t.version,
       environment: t.environment,
       userId: t.userId,
       sessionId: t.sessionId,
-      isRootObservation: true,
+      isRootObservation: t.isRootObservation ?? !t.parentObservationId,
       input: t.input === null ? null : JSON.stringify(t.input),
       output: t.output === null ? null : JSON.stringify(t.output),
       metadata: t.metadata,
-      model: (t.metadata?.model as string | undefined) ?? null,
+      model: t.model ?? (t.metadata?.model as string | undefined) ?? null,
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt,
+      inputUsage: t.inputUsage,
+      outputUsage: t.outputUsage,
+      totalCost: t.totalCost,
       tags: t.tags,
       release: t.release,
       traceName: t.name,
@@ -184,22 +198,28 @@ export const startFakeLangfuse = async (
     }
 
     if (path === "/api/public/v2/observations") {
-      if (query.get("isRootObservation") !== "true") {
-        return [400, { message: "this fake serves root observations only" }];
-      }
       const from = query.get("fromStartTime");
+      const to = query.get("toStartTime");
+      const root = query.get("isRootObservation");
       const items = [...traces.values()]
         .filter((t) => !from || Date.parse(t.timestamp) >= Date.parse(from))
+        .filter((t) => !to || Date.parse(t.timestamp) < Date.parse(to))
         .sort(byTime("timestamp.desc"))
-        .map(observation);
+        .map(observation)
+        .filter(
+          (item) =>
+            root === null || item.isRootObservation === (root === "true"),
+        );
 
       return [200, cursorPage(items, query, 1000)];
     }
 
     if (path === "/api/public/v3/scores") {
       const from = query.get("fromTimestamp");
+      const to = query.get("toTimestamp");
       const items = [...scores.values()]
         .filter((s) => !from || Date.parse(s.timestamp) >= Date.parse(from))
+        .filter((s) => !to || Date.parse(s.timestamp) < Date.parse(to))
         .sort(byTime("timestamp.asc"))
         .map((s) => ({
           id: s.id,
@@ -215,7 +235,9 @@ export const startFakeLangfuse = async (
           timestamp: s.timestamp,
           createdAt: s.createdAt ?? s.timestamp,
           updatedAt: s.updatedAt ?? s.timestamp,
-          subject: { kind: "trace", id: s.traceId },
+          subject: s.observationId
+            ? { kind: "observation", id: s.observationId, traceId: s.traceId }
+            : { kind: "trace", id: s.traceId },
         }));
 
       return [200, cursorPage(items, query, 100)];

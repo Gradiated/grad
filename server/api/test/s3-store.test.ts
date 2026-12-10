@@ -75,9 +75,13 @@ describe("S3ObjectStore error mapping", () => {
   });
 
   it("returns a null sha when the backend stores no checksum", async () => {
-    const store = storeWith(() => ({ ContentLength: 3 }));
+    const store = storeWith(() => ({ ContentLength: 3, ETag: '"abc"' }));
 
-    expect(await store.head("k")).toEqual({ sizeBytes: 3, sha256: null });
+    expect(await store.head("k")).toEqual({
+      sizeBytes: 3,
+      sha256: null,
+      etag: '"abc"',
+    });
   });
 
   it("sends deletes for valid keys", async () => {
