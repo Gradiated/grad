@@ -73,9 +73,15 @@ class LangSmithProvider(Provider):
         return str(found[0]["id"])
 
     def _min_start_time(self, since: str | None) -> str:
-        end = parse_time(self.window_end()) or parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
+        now_ref = parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
+        raw_end = parse_time(self.window_end())
+        end = min(raw_end, now_ref) if raw_end is not None else now_ref
         floor = end - MAX_LOOKBACK
         start = parse_time(self.window_start(since))
+        if start is not None and start < floor:
+            self.note(
+                f"LangSmith allows at most 401 days per query; clamped query start from {iso(start)} to {iso(floor)}."
+            )
         return iso(max(start, floor) if start is not None else floor)
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
@@ -168,7 +174,8 @@ class LangSmithProvider(Provider):
             tags=raw.get("tags") or None,
             name=raw.get("name"),
         )
-        prefix = "" if raw.get("run_type") == "llm" else "trace_"
+        run_type = raw.get("run_type")
+        prefix = "trace_" if (run_type and run_type != "llm") else ""
         metric_fields = {
             "input_tokens": "prompt_tokens",
             "output_tokens": "completion_tokens",

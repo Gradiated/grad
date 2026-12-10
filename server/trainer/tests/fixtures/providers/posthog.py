@@ -53,14 +53,26 @@ class PostHogFixture(ProviderFixture):
         }
         self.scores.append({"uuid": f"evt-s{len(self.scores)}", "event": "survey sent", "timestamp": iso(at), "created_at": iso(at), "distinct_id": "user-7", "properties": props})
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.legacy_traces: list[dict[str, Any]] = []
+
     def respond(self, req: Req) -> tuple[int, Any, dict[str, str]]:
         if req.path != f"/api/projects/{self.project}/query/":
             return 404, {"detail": "not found"}, {}
         query = req.body["query"]
         assert query["kind"] == "HogQLQuery"
         sql = query["query"]
-        events = self.traces if "event = '$ai_generation'" in sql else self.scores
-        field = "timestamp" if events is self.traces else "created_at"
+        if "event = '$ai_generation'" in sql:
+            # PostHog Cloud strips $ai_input/$ai_output_choices from events for rows already
+            # stored in posthog.ai_events; only legacy_traces carry content in the legacy scan.
+            if "FROM events " in sql and "properties.$ai_input IS NOT NULL" in sql:
+                events = self.legacy_traces
+            else:
+                events = self.traces
+        else:
+            events = self.scores
+        field = "timestamp" if "event = '$ai_generation'" in sql else "created_at"
         lower = re.search(rf"{field} (?:>=|>) '([^']+)'", sql)
         after = parse(lower.group(1)) if lower else None
         uuid_bound = re.search(r"toString\(uuid\) > '([^']+)'", sql)
@@ -74,7 +86,7 @@ class PostHogFixture(ProviderFixture):
                     parse(e[field]) == after and (uuid_bound is None or e["uuid"] > uuid_bound.group(1))
                 )
             )]
-        if events is self.traces:
+        if "event = '$ai_generation'" in sql:
             if "properties.$ai_input IS NOT NULL" in sql:
                 rows = [
                     e for e in rows

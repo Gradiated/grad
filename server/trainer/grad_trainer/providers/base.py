@@ -149,6 +149,11 @@ class Provider(ABC):
         self.spec = spec or SourceSpec()
         self._http_options = http_options
         self._sync_until: datetime | None = None
+        self.notes: list[str] = []
+
+    def note(self, message: str) -> None:
+        if message not in self.notes:
+            self.notes.append(message)
 
     # -- mapping (file imports and live sync) ----------------------------------------
 

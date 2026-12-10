@@ -23,6 +23,7 @@ from __future__ import annotations
 import email.utils
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import random
@@ -228,18 +229,12 @@ class HttpClient:
         with self._pace_lock:
             shift = self._attempt_offset.get(host_key, 0)
             preferred = self._preferred_ips.get(host_key)
-        if shift:
-            if v4:
-                v4 = v4[shift % len(v4) :] + v4[: shift % len(v4)]
-            if v6:
-                v6 = v6[shift % len(v6) :] + v6[: shift % len(v6)]
-        ordered: list[str] = []
-        for idx in range(2):
-            if idx < len(v4):
-                ordered.append(v4[idx])
-            if idx < len(v6):
-                ordered.append(v6[idx])
-        if preferred and preferred in (v4 + v6):
+        interleaved = [ip for pair in itertools.zip_longest(v4, v6) for ip in pair if ip is not None]
+        if shift and interleaved:
+            rot = shift % len(interleaved)
+            interleaved = interleaved[rot:] + interleaved[:rot]
+        ordered = interleaved[:4]
+        if preferred and preferred in interleaved:
             if preferred in ordered:
                 ordered.remove(preferred)
             ordered.insert(0, preferred)

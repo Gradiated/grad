@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import timezone
 from typing import Any
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
@@ -43,7 +43,6 @@ _AI_EVENTS_RAW_KEYS = frozenset({
     "input_tokens", "output_tokens", "total_tokens", "total_cost_usd", "latency",
     "is_error", "error", "input", "output", "output_choices", "input_state", "output_state", "tools",
 })
-_AI_EVENTS_RETENTION = timedelta(days=29)  # PostHog Cloud retains ai_events for 30 days
 _LEGACY_HAS_CONTENT = (
     "(properties.$ai_input IS NOT NULL"
     " OR properties.$ai_output_choices IS NOT NULL"
@@ -86,7 +85,6 @@ class PostHogProvider(Provider):
     requests_per_minute = 40  # 2400 queries per hour per project
     pushdown_filters = frozenset({*COLUMNS_BY_FILTER, "metadata", "from", "to"})
     _use_events_fallback: bool = False
-    _ai_events_populated: bool | None = None
 
     def auth_headers(self, secret: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {secret}"}
@@ -94,9 +92,9 @@ class PostHogProvider(Provider):
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         # PostHog routes full $ai_input / $ai_output_choices payloads to posthog.ai_events
         # (30-day retention on PostHog Cloud) and strips them from the standard events table.
-        # Fall back to events (filtering to rows carrying $ai_input/$ai_output*) if
-        # posthog.ai_events is unavailable, empty for a self-hosted project, or when the
-        # window extends past ai_events' 30-day retention and older events still hold content.
+        # Stream posthog.ai_events first, then read any content-bearing legacy events in the
+        # same window and deduplicate by event identity so mixed Cloud/legacy windows, repairs
+        # straddling retention, and unpopulated self-hosted ai_events tables never miss rows.
         window_start = self.window_start(since)
         window_end = self.window_end()
         mode: str | None = None
@@ -117,8 +115,10 @@ class PostHogProvider(Provider):
                 mode = "events"
                 inner_cursor = json.dumps(parsed_cursor[1:])
             elif isinstance(parsed_cursor, list) and len(parsed_cursor) == 2:
-                # Pre-upgrade MergeSync batches saved bare [timestamp, uuid] cursors from events.
-                mode = "events"
+                # Pre-upgrade bare [timestamp, uuid] cursors share the same timestamp/uuid order
+                # as posthog.ai_events, so resume on ai_events (falling through to content-bearing
+                # events afterwards) unless this host fell back to events.
+                mode = "events" if self._use_events_fallback else "ai"
                 inner_cursor = cursor
 
         table = "events" if (mode == "events" or (mode != "ai" and self._use_events_fallback)) else "posthog.ai_events"
@@ -140,24 +140,8 @@ class PostHogProvider(Provider):
             next_c = json.dumps(["events", *json.loads(page.cursor)]) if page.cursor else None
             return Page(page.items, next_c)
 
-        if page.items:
-            self._ai_events_populated = True
-
         if page.cursor is not None:
             return Page(page.items, json.dumps(["ai", *json.loads(page.cursor)]))
-
-        # posthog.ai_events stream finished. Also read content-bearing legacy events across the
-        # requested window when:
-        # (a) the requested start predates the 30-day ai_events retention horizon (checked against
-        #     current time, not just a historical repair's window_end), or
-        # (b) posthog.ai_events is completely unpopulated (e.g. self-hosted without ai_events).
-        sync_end = parse_time(self.sync_window_end())
-        now_dt = max(sync_end, datetime.now(timezone.utc)) if sync_end is not None else datetime.now(timezone.utc)
-        start_dt = parse_time(window_start)
-        spans_before_retention = start_dt is None or start_dt < now_dt - _AI_EVENTS_RETENTION
-        unpopulated = not spans_before_retention and cursor is None and not page.items and not self._ai_events_has_rows()
-        if not unpopulated and not spans_before_retention:
-            return page
 
         legacy_where = " AND ".join(["event = '$ai_generation'", _LEGACY_HAS_CONTENT, *self._where("events")])
         legacy = self._events(legacy_where, "timestamp", window_start, window_end, None, table="events")
@@ -177,18 +161,6 @@ class PostHogProvider(Provider):
         return self._events(
             "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor, table="events",
         )
-
-    def _ai_events_has_rows(self) -> bool:
-        if self._ai_events_populated is not None:
-            return self._ai_events_populated
-        project = self.require_project()
-        body = self.http.post(
-            f"/api/projects/{project}/query/",
-            {"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM posthog.ai_events WHERE event = '$ai_generation' LIMIT 1"}},
-        )
-        results = body.get("results") if isinstance(body, dict) else None
-        self._ai_events_populated = bool(isinstance(results, list) and results)
-        return self._ai_events_populated
 
     def _supports_ai_events(self) -> bool:
         cached = getattr(self, "_ai_events_supported", None)
@@ -276,23 +248,21 @@ class PostHogProvider(Provider):
 
     @staticmethod
     def _props(raw: Raw) -> dict[str, Any]:
-        # Prefer nested properties when present as a dict/JSON object. For flat JSONL uploads that
-        # carry top-level $ai_* fields (even with properties: null), read top-level fields while
-        # stripping raw events/ai_events columns so prompts never leak into metadata.
+        # Prefer nested properties when present as a dict/JSON object. For flat JSONL uploads or
+        # ai_events rows where properties is null/empty, strip raw table/column keys so prompts
+        # never leak into metadata while preserving custom flat fields (environment, release, etc.).
         props = maybe_json(raw.get("properties"))
         if isinstance(props, dict):
             return props
-        if any(str(k).startswith("$ai_") for k in raw):
-            return {k: v for k, v in raw.items() if k not in _AI_EVENTS_RAW_KEYS}
-        if "properties" in raw or "event" in raw or "input" in raw or "output_choices" in raw:
-            return {}
-        return raw
+        return {k: v for k, v in raw.items() if k not in _AI_EVENTS_RAW_KEYS}
 
     def object_revision(self, raw: Raw) -> str | None:
-        # Prefer complete conversations (both input and output) over partial or stripped rows for
-        # the same event UUID: "m2:{ts}" > ISO timestamps ("2026-...") > None (empty/stripped).
-        # This lets a complete ai_events row supersede a stripped legacy events row without ever
-        # letting a partial ai_events row overwrite a complete legacy conversation.
+        # Total order for the same event UUID across tables and upgrades:
+        #   "m3:{ts}" (complete ai_events) > "m2:{ts}" (complete legacy events) >
+        #   "2026-..." (pre-upgrade ISO revision) > "0:{ts}" (partial 1-side row) > None (stripped).
+        # Complete enriched ai_events rows supersede stripped or legacy copies, while partial
+        # rows never overwrite complete conversations (including pre-upgrade rows whose
+        # created_at equals timestamp).
         if raw.get("event") == "$ai_generation":
             props = self._props(raw)
             has_in = bool(_first_messages((props.get("$ai_input"), raw.get("input")), "user"))
@@ -304,10 +274,12 @@ class PostHogProvider(Provider):
             )
             ts = iso_or_none(raw.get("timestamp"))
             if has_in and has_out:
-                return f"m2:{ts}" if ts else super().object_revision(raw)
+                is_ai_row = "input" in raw or "output_choices" in raw or "tools" in raw
+                tier = "m3" if is_ai_row else "m2"
+                return f"{tier}:{ts}" if ts else super().object_revision(raw)
             if not has_in and not has_out:
                 return None
-            return ts or super().object_revision(raw)
+            return f"0:{ts}" if ts else super().object_revision(raw)
         return super().object_revision(raw)
 
     def trace_id(self, raw: Raw) -> str | None:

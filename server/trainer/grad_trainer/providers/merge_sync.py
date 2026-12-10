@@ -266,6 +266,8 @@ class MergeSync:
             for name in ("trace", "score"):
                 if not batch.get(f"{name}_done"):
                     progressed.update(self._fetch(spool, batch, name, until))
+            for message in getattr(self.provider, "notes", ()):
+                self.result.note(message)
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
                 self._merge(groups)

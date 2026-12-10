@@ -180,6 +180,10 @@ class LangSmithQuirks(Served):
             chain_rec["metrics"],
             {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.000135},
         )
+        # Missing run_type (e.g. JSONL file export) keeps unprefixed LLM metric keys.
+        no_type_run = {k: v for k, v in llm_run.items() if k != "run_type"}
+        no_type_rec = LangSmithProvider().to_record(no_type_run)
+        self.assertEqual(no_type_rec["metrics"]["input_tokens"], 20)
 
     def test_min_start_time_respects_langsmith_401_day_limit(self) -> None:
         from grad_trainer.providers.base import parse_time
@@ -192,11 +196,20 @@ class LangSmithQuirks(Served):
         self.assertLessEqual(NOW - start, timedelta(days=400))
 
         server.requests.clear()
-        self.sync(self.provider(fx, server, filters={"from": "2020-01-01T00:00:00Z"}))
+        p_clipped = self.provider(fx, server, filters={"from": "2020-01-01T00:00:00Z"})
+        self.sync(p_clipped)
         body2 = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
         start2 = parse_time(body2["min_start_time"])
         assert start2 is not None
         self.assertLessEqual(NOW - start2, timedelta(days=400))
+        self.assertTrue(any("401 days" in n for n in p_clipped.notes))
+
+        # Future `to` filter does not push min_start_time floor into the future.
+        p_future = self.provider(fx, server, filters={"to": "2099-01-01T00:00:00Z"})
+        p_future.set_sync_window(NOW)
+        future_min = parse_time(p_future._min_start_time(None))
+        assert future_min is not None
+        self.assertLessEqual(future_min, NOW)
 
         # When min_start_time >= max_start_time (e.g. a bounded window already synced), return empty
         # instead of sending an invalid range that LangSmith rejects with HTTP 400.
@@ -401,8 +414,9 @@ class PostHogQuirks(Served):
         self.assertNotIn("input", flat_rec["metadata"])
         self.assertEqual(flat_rec["metrics"], {"input_tokens": 0.0, "output_tokens": 0.0, "total_tokens": 0.0})
 
-        # Empty posthog.ai_events table on self-hosted falls back to events with $ai_input.
+        # Empty posthog.ai_events table on self-hosted falls back to legacy events with $ai_input.
         fx3, server3 = self.serve(PostHogFixture(), traces=1)
+        fx3.legacy_traces = list(fx3.traces)
         orig3 = fx3.respond
 
         def empty_ai_events(req: Any) -> tuple[int, Any, dict[str, str]]:
@@ -414,12 +428,28 @@ class PostHogQuirks(Served):
         recs3, _ = self.sync(self.provider(fx3, server3))
         self.assertEqual(len(recs3), 1)
 
-        # Partial ai_events row (input only) must not overwrite a complete events row (input + output).
+        # Partial ai_events row (input only) must not overwrite a pre-upgrade complete events row
+        # even when created_at == timestamp, while a complete ai_events row supersedes a complete
+        # legacy events copy (preserving enriched tools/metrics).
+        from dataclasses import replace
+
+        pre_upgrade_complete = replace(old_with_msgs, revision="2026-12-09T17:28:10.000000Z")
         partial_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "output": "", "output_choices": ""})
         assert partial_ai_obj is not None
-        preserved_partial = p.map_objects(merge_objects([old_with_msgs], [partial_ai_obj]))
+        preserved_partial = p.map_objects(merge_objects([pre_upgrade_complete], [partial_ai_obj]))
         assert preserved_partial is not None
         self.assertEqual(len(preserved_partial["messages"]), 2)
+
+        enriched_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2"})
+        assert enriched_ai_obj is not None
+        kept_enriched = p.map_objects(merge_objects([enriched_ai_obj], [old_with_msgs]))
+        assert kept_enriched is not None
+        self.assertEqual(kept_enriched["metadata"].get("provider"), "openai")
+
+        # Flat PostHog JSONL row without $ai_* keys still preserves custom fields (environment/release).
+        flat_no_ai_keys = normalize_traces([{"event": "$ai_generation", "input": "hi", "output": "ok", "environment": "prod", "release": "v2"}])[0]
+        self.assertEqual(flat_no_ai_keys["metadata"].get("environment"), "prod")
+        self.assertEqual(flat_no_ai_keys["metadata"].get("release"), "v2")
 
         # Non-dict items in $ai_tools are ignored so invalid tool lists don't drop the trace,
         # while valid object tool schemas map into record["tools"].
@@ -431,10 +461,7 @@ class PostHogQuirks(Served):
         self.assertEqual(good_tools_rec["tools"], [{"type": "function", "function": {"name": "lookup"}}])
 
         # Fresh PostHogProvider instance can resume a saved cursor without AttributeError,
-        # recent windows do not scan legacy events unnecessarily, and bare pre-upgrade 2-element
-        # cursors resume in events mode.
-        from datetime import datetime, timezone
-
+        # and bare pre-upgrade 2-element cursors resume on posthog.ai_events.
         fx4, server4 = self.serve(PostHogFixture(), traces=3)
         p4_a = self.provider(fx4, server4)
         p4_a.page_size = 2
@@ -443,24 +470,13 @@ class PostHogQuirks(Served):
         p4_b = self.provider(fx4, server4)
         p4_b.page_size = 2
         page2 = p4_b.fetch_traces(None, page1.cursor)
-        seen_uuids = {r["uuid"] for r in page1.items + page2.items}
-        if page2.cursor:
-            page3 = p4_b.fetch_traces(None, page2.cursor)
-            seen_uuids.update(r["uuid"] for r in page3.items)
-        self.assertEqual(len(seen_uuids), 3)
+        self.assertEqual(len(page1.items) + len(page2.items), 3)
+        self.assertIsNone(page2.cursor)
 
-        # Bare pre-upgrade [timestamp, uuid] cursor resumes against events table.
         server4.requests.clear()
         p4_legacy = self.provider(fx4, server4)
         p4_legacy.fetch_traces(None, json.dumps(["2026-11-27T10:00:00.000000Z", "evt-0"]))
-        self.assertIn("FROM events ", server4.requests[-1].body["query"]["query"])
-
-        # Recent Cloud window with populated ai_events skips scanning legacy events.
-        recent_since = iso(datetime.now(timezone.utc) - timedelta(days=1))
-        server4.requests.clear()
-        p4_recent = self.provider(fx4, server4)
-        p4_recent.fetch_traces(recent_since, None)
-        self.assertFalse(any("FROM events " in r.body["query"]["query"] for r in server4.requests))
+        self.assertIn("FROM posthog.ai_events ", server4.requests[0].body["query"]["query"])
 
         # Non-finite score values (NaN / Inf) are rejected across all providers and file imports.
         from grad_trainer.records import coerce_scores, score_value

@@ -298,6 +298,15 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(rotating.get("/rotated")["path"], "/base/rotated")
         self.assertIn("127.0.0.4", rot_attempts)
 
+        # If a connected IPv4 address returns HTTP 503 on a dual-stack host, retry rotates to IPv6.
+        dual_503 = HttpClient(
+            "https://api.braintrust.dev",
+            resolve=resolver("1.1.1.1", "2600::1"),
+        )
+        self.assertEqual(dual_503._vetted_ips(dual_503.base), ["1.1.1.1", "2600::1"])
+        dual_503._attempt_offset[("api.braintrust.dev", None)] = 1
+        self.assertEqual(dual_503._vetted_ips(dual_503.base), ["2600::1", "1.1.1.1"])
+
 
 if __name__ == "__main__":
     unittest.main()
