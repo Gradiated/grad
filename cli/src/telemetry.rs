@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -336,7 +336,7 @@ impl TelemetrySession {
             is_first_run,
             body,
         };
-        let Ok(job_bytes) = serde_json::to_vec(&job) else {
+        let Ok(job_json) = serde_json::to_string(&job) else {
             return;
         };
         let Ok(exe) = std::env::current_exe() else {
@@ -344,17 +344,26 @@ impl TelemetrySession {
         };
 
         // Spawn a detached child process that delivers the event with a 5s
-        // timeout while the parent CLI exits immediately.
+        // timeout while the parent CLI exits immediately. All stdio is routed
+        // to null (payload goes via env var) so no pipes are inherited.
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("__telemetry-send")
-            .stdin(Stdio::piped())
+            .env("GRAD_TELEMETRY_JOB_JSON", job_json)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&job_bytes);
-            }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -367,18 +376,14 @@ struct DetachedSendJob {
 }
 
 /// Internal entry point for `grad __telemetry-send`. Reads one serialized
-/// `DetachedSendJob` from stdin, delivers the HTTP POST with a 5s timeout, and
-/// marks `first_event_sent: true` on success. Never emits output or errors.
+/// `DetachedSendJob` from `GRAD_TELEMETRY_JOB_JSON`, delivers the HTTP POST
+/// with a 5s timeout, and marks `first_event_sent: true` on success. Never
+/// emits output or errors.
 pub async fn run_detached_sender() {
-    let mut raw = Vec::new();
-    if std::io::stdin()
-        .take(64 * 1024)
-        .read_to_end(&mut raw)
-        .is_err()
-    {
+    let Ok(raw) = std::env::var("GRAD_TELEMETRY_JOB_JSON") else {
         return;
-    }
-    let Ok(job) = serde_json::from_slice::<DetachedSendJob>(&raw) else {
+    };
+    let Ok(job) = serde_json::from_str::<DetachedSendJob>(&raw) else {
         return;
     };
     if env_disable_reason().is_some() || is_opted_out_file(&job.state_path) {
@@ -1501,7 +1506,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 TelemetryCmd::Disable => "telemetry disable",
             },
             command_group: "telemetry",
-            skip_telemetry: matches!(action, TelemetryCmd::Disable),
+            skip_telemetry: matches!(action, TelemetryCmd::Disable | TelemetryCmd::Enable),
             target_mode_override: Some("none"),
             ..Default::default()
         },
