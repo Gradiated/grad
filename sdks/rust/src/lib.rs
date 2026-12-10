@@ -141,16 +141,20 @@ impl ClientBuilder {
     }
 
     /// The `grad` CLI's OAuth refresher for long-running commands: called before
-    /// authenticated requests (`force = false`) and once after a 401 (`force = true`).
+    /// authenticated requests (`force = false`) and once after a 401 (`force = true`),
+    /// receiving the currently held/sent access token so tokens rotated by another
+    /// process can be reused without another exchange.
     #[doc(hidden)]
     pub fn cli_login_token_refresher<F, Fut>(mut self, refresher: F) -> Self
     where
-        F: Fn(bool) -> Fut + Send + Sync + 'static,
+        F: Fn(bool, Option<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
     {
-        self.token_refresher = Some(transport::TokenRefresher(Arc::new(move |force| {
-            Box::pin(refresher(force)) as Pin<Box<dyn Future<Output = _> + Send>>
-        })));
+        self.token_refresher = Some(transport::TokenRefresher(Arc::new(
+            move |force, current| {
+                Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
+            },
+        )));
         self
     }
 
@@ -313,7 +317,11 @@ impl Client {
         let url = config::normalize_base_url(&url.into());
         match config::validate_base_url(&url) {
             Ok(base) => {
-                // A key that came from a profile stays bound to that profile's server.
+                // A key or login refresher stays bound to the server it was configured for.
+                if url != self.resolved.base_url {
+                    self.transport.live_token = None;
+                    self.transport.token_refresher = None;
+                }
                 if let ConfigSource::Profile(_) = self.resolved.api_key_source {
                     if url != self.resolved.base_url {
                         self.transport.api_key = None;

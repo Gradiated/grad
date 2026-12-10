@@ -185,9 +185,12 @@ impl From<SdkError> for CliError {
                 "Wait for queued jobs to start, or cancel one with `grad runs cancel <RUN>` or `grad evals cancel <EVAL>`."
                     .to_string(),
             ),
-            SdkError::RateLimit(_) => Some(
-                "The CLI already retried automatically. Wait a moment and try again.".to_string(),
-            ),
+            SdkError::RateLimit(b) => Some(match b.retry_after {
+                Some(d) if d.as_secs() > 0 => {
+                    format!("Rate limited; wait {}s before retrying.", d.as_secs())
+                }
+                _ => "Rate limited; wait a moment and try again.".to_string(),
+            }),
             SdkError::PermissionDenied(b)
                 if matches!(
                     b.code.as_str(),
@@ -568,6 +571,13 @@ pub fn print_error(e: &CliError, json_mode: bool) {
     print_error_styled(e, json_mode, false);
 }
 
+fn sanitize_multiline_text(text: &str) -> String {
+    text.split('\n')
+        .map(crate::tui::inline::sanitize_inline_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Format a CLI error into human-readable lines.
 pub fn format_error_lines(e: &CliError, paint: crate::tui::inline::Paint) -> Vec<String> {
     let err_label = if paint.color {
@@ -583,16 +593,23 @@ pub fn format_error_lines(e: &CliError, paint: crate::tui::inline::Paint) -> Vec
     let mut lines = Vec::new();
     match &e.human {
         Some((text, Some(context))) => {
-            lines.push(format!("{} {}", err_label, text));
-            lines.push(format!("  {}", paint.dim(format!("({})", context))));
+            lines.push(format!("{} {}", err_label, sanitize_multiline_text(text)));
+            lines.push(format!(
+                "  {}",
+                paint.dim(format!("({})", sanitize_multiline_text(context)))
+            ));
         }
         Some((text, None)) => {
-            lines.push(format!("{} {}", err_label, text));
+            lines.push(format!("{} {}", err_label, sanitize_multiline_text(text)));
         }
-        None => lines.push(format!("{} {}", err_label, clean_error_text(&e.message))),
+        None => lines.push(format!(
+            "{} {}",
+            err_label,
+            sanitize_multiline_text(&clean_error_text(&e.message))
+        )),
     }
     if let Some(h) = &e.hint {
-        lines.push(format!("{} {}", hint_label, h));
+        lines.push(format!("{} {}", hint_label, sanitize_multiline_text(h)));
     }
     lines
 }
@@ -977,5 +994,16 @@ mod tests {
             rendered_server.contains("(503 cloud_auth_unavailable from POST "),
             "{rendered_server}"
         );
+
+        let ansi_err = CliError::from(SdkError::Api(mk(
+            418,
+            "weird",
+            "\x1b[31mfake\x1b[0m\rspoof",
+        )));
+        let rendered_ansi =
+            format_error_lines(&ansi_err, crate::tui::inline::Paint::plain()).join("\n");
+        assert!(!rendered_ansi.contains('\x1b'), "{rendered_ansi:?}");
+        assert!(!rendered_ansi.contains('\r'), "{rendered_ansi:?}");
+        assert!(rendered_ansi.contains("fake spoof"), "{rendered_ansi:?}");
     }
 }

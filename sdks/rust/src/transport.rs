@@ -147,10 +147,10 @@ impl Req {
 pub(crate) type TokenRefreshFuture =
     Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send>>;
 
-pub(crate) type TokenRefreshFn = dyn Fn(bool) -> TokenRefreshFuture + Send + Sync;
+pub(crate) type TokenRefreshFn = dyn Fn(bool, Option<String>) -> TokenRefreshFuture + Send + Sync;
 
 /// Async callback used by the CLI to refresh an expiring OAuth login token
-/// before requests or after a 401. Argument is `force` (`true` on 401).
+/// before requests or after a 401. Arguments are `(force, current_token)`.
 #[derive(Clone)]
 pub(crate) struct TokenRefresher(pub(crate) Arc<TokenRefreshFn>);
 
@@ -599,10 +599,14 @@ impl Transport {
         let mut redirects = 0usize;
         let mut resent_lost = false;
         let mut refreshed_after_401 = false;
+        let mut skip_proactive_refresh = false;
         loop {
             if req.auth && !req.absolute {
-                if let Some(refresher) = &self.token_refresher {
-                    if let Ok(Some(fresh)) = (refresher.0)(false).await {
+                if skip_proactive_refresh {
+                    skip_proactive_refresh = false;
+                } else if let Some(refresher) = &self.token_refresher {
+                    let current = self.current_token();
+                    if let Ok(Some(fresh)) = (refresher.0)(false, current).await {
                         self.set_live_token(fresh);
                     }
                 }
@@ -627,9 +631,10 @@ impl Transport {
                     {
                         if let Some(refresher) = &self.token_refresher {
                             refreshed_after_401 = true;
-                            if let Ok(Some(fresh)) = (refresher.0)(true).await {
+                            if let Ok(Some(fresh)) = (refresher.0)(true, sent_token.clone()).await {
                                 if Some(fresh.as_str()) != sent_token.as_deref() {
                                     self.set_live_token(fresh);
+                                    skip_proactive_refresh = true;
                                     continue;
                                 }
                             }

@@ -89,9 +89,49 @@ fn timed_out(args: &DeployArgs) -> CliError {
     .hint(hint)
 }
 
+fn retry_deploy_command(
+    a: &DeployArgs,
+    override_model: Option<&str>,
+    override_version: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        "grad".to_string(),
+        "deploy".to_string(),
+        a.reference.clone(),
+    ];
+    if let Some(m) = override_model {
+        parts.push("--model".to_string());
+        parts.push(m.to_string());
+    } else if let Some(m) = &a.model {
+        parts.push("--model".to_string());
+        parts.push(m.clone());
+    }
+    if let Some(v) = override_version {
+        parts.push("--version".to_string());
+        parts.push(v.to_string());
+    } else if let Some(v) = &a.version {
+        parts.push("--version".to_string());
+        parts.push(v.clone());
+    }
+    if a.no_promote {
+        parts.push("--no-promote".to_string());
+    }
+    if a.promote {
+        parts.push("--promote".to_string());
+    }
+    if let Some(smoke) = &a.smoke_state {
+        parts.push("--smoke-state".to_string());
+        parts.push(smoke.display().to_string());
+    }
+    if a.no_wait {
+        parts.push("--no-wait".to_string());
+    }
+    parts.join(" ")
+}
+
 fn deploy_error(
     e: SdkError,
-    reference: &str,
+    args: &DeployArgs,
     artifact: &Artifact,
     model: &str,
     org_slug: &str,
@@ -116,8 +156,9 @@ fn deploy_error(
                 )
             };
             err.human = Some((headline, None));
+            let cmd = retry_deploy_command(args, Some("<other-name>"), None);
             return err.hint(format!(
-                "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name:\n  grad deploy {reference} --model <other-name>"
+                "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name:\n  {cmd}"
             ));
         }
         match b.code.as_str() {
@@ -143,13 +184,13 @@ fn deploy_error(
                 ));
             }
             "version_name_taken" => {
-                return CliError::from(e).hint(format!(
-                    "Pass a different version name:\n  grad deploy {reference} --model {model} --version <name>"
-                ));
+                let cmd = retry_deploy_command(args, Some(model), Some("<other-version>"));
+                return CliError::from(e).hint(format!("Pass a different version name:\n  {cmd}"));
             }
             "model_base_mismatch" => {
+                let cmd = retry_deploy_command(args, Some("<new-name>"), None);
                 return CliError::from(e).hint(format!(
-                    "Each deployed model serves one base model. Deploy under a new model name:\n  grad deploy {reference} --model <new-name>"
+                    "Each deployed model serves one base model. Deploy under a new model name:\n  {cmd}"
                 ));
             }
             _ => {}
@@ -255,7 +296,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 spinner.finish();
                 return Err(deploy_error(
                     e,
-                    &a.reference,
+                    &a,
                     &artifact,
                     &model,
                     &cred.organization_slug,
@@ -366,7 +407,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                     spinner.finish();
                     return Err(deploy_error(
                         e,
-                        &a.reference,
+                        &a,
                         &artifact,
                         &model,
                         &cred.organization_slug,
@@ -625,6 +666,16 @@ mod tests {
 
     #[test]
     fn deploy_error_formats_model_name_conflict_and_unservable_base_clearly() {
+        let args = |reference: &str| DeployArgs {
+            reference: reference.into(),
+            model: None,
+            version: None,
+            no_promote: false,
+            promote: false,
+            smoke_state: None,
+            no_wait: false,
+            timeout: 900,
+        };
         let artifact: Artifact = serde_json::from_value(json!({
             "id": "yoda@2026-12-10-1",
             "name": "yoda",
@@ -646,7 +697,10 @@ mod tests {
             retry_after: None,
             problem: None,
         }));
-        let err = deploy_error(taken, "yoda@2026-12-10-1", &artifact, "yoda", "acme");
+        let mut safe_args = args("yoda@2026-12-10-1");
+        safe_args.no_promote = true;
+        safe_args.smoke_state = Some(std::path::PathBuf::from("state.json"));
+        let err = deploy_error(taken, &safe_args, &artifact, "yoda", "acme");
         let (headline, context) = err.human.as_ref().unwrap();
         assert!(
             context.is_none(),
@@ -658,7 +712,26 @@ mod tests {
         );
         let hint = err.hint.as_deref().unwrap();
         assert!(
-            hint.contains("grad deploy yoda@2026-12-10-1 --model <other-name>"),
+            hint.contains("grad deploy yoda@2026-12-10-1 --model <other-name> --no-promote --smoke-state state.json"),
+            "{hint}"
+        );
+
+        let version_taken = SdkError::Conflict(Box::new(grad_sdk::ApiErrorBody {
+            status: 409,
+            code: "version_name_taken".into(),
+            title: "Conflict".into(),
+            detail: "Version already exists.".into(),
+            request_id: Some("req_v".into()),
+            errors: None,
+            method: "POST".into(),
+            url: "https://api.gradiated.com/v1/deployments/models/yoda/versions".into(),
+            retry_after: None,
+            problem: None,
+        }));
+        let err = deploy_error(version_taken, &safe_args, &artifact, "yoda", "acme");
+        let hint = err.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("grad deploy yoda@2026-12-10-1 --model yoda --version <other-version> --no-promote --smoke-state state.json"),
             "{hint}"
         );
 
@@ -675,7 +748,8 @@ mod tests {
             problem: None,
         }));
         // Even when the user passed a run ID as `reference`, the download hint uses the resolved artifact ID.
-        let err = deploy_error(unservable, "run_123", &artifact, "wahle", "acme");
+        let run_args = args("run_123");
+        let err = deploy_error(unservable, &run_args, &artifact, "wahle", "acme");
         let (_, context) = err.human.as_ref().unwrap();
         assert!(
             context.is_none(),

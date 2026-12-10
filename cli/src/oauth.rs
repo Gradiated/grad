@@ -1190,28 +1190,43 @@ fn tighten_config_dir(path: &Path) {
 /// env override is active, when the profile uses an API key, when targeting a different
 /// `--base-url`, or when the current access token has more than 60 s remaining.
 pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
-    ensure_fresh_token_for(&ctx.global, false)
+    ensure_fresh_token_for(&ctx.global, None, false, None)
         .await
         .map(|(outcome, _)| outcome)
 }
 
 /// Refresh the active OAuth profile's access token if expiring (or unconditionally when `force`
-/// is true, e.g. after a 401), returning the fresh access token when refreshed or rotated.
+/// is true, e.g. after a 401), bound strictly to `expected_base_url` so a profile re-bound to
+/// another server mid-command never sends that server's bearer token to the original server.
+///
+/// Reuses a newer non-expired access token already written to disk by another process instead
+/// of performing a redundant refresh-token rotation.
 pub async fn refresh_login_token(
     global: &crate::cli::Global,
+    expected_base_url: &str,
     force: bool,
+    current_token: Option<&str>,
 ) -> CliResult<Option<String>> {
-    let (outcome, token) = ensure_fresh_token_for(global, force).await?;
+    let (outcome, token) =
+        ensure_fresh_token_for(global, Some(expected_base_url), force, current_token).await?;
     match outcome {
         RefreshOutcome::Refreshed => Ok(token),
-        RefreshOutcome::StillValid if force => Ok(token),
-        RefreshOutcome::StillValid | RefreshOutcome::NotApplicable => Ok(None),
+        RefreshOutcome::StillValid => {
+            if token.as_deref().is_some() && token.as_deref() != current_token {
+                Ok(token)
+            } else {
+                Ok(None)
+            }
+        }
+        RefreshOutcome::NotApplicable => Ok(None),
     }
 }
 
 async fn ensure_fresh_token_for(
     global: &crate::cli::Global,
+    expected_base_url: Option<&str>,
     force: bool,
+    sent_token: Option<&str>,
 ) -> CliResult<(RefreshOutcome, Option<String>)> {
     if global.api_key.is_some() {
         return Ok((RefreshOutcome::NotApplicable, None));
@@ -1251,31 +1266,46 @@ async fn ensure_fresh_token_for(
 
     // Compute the effective target base_url using the exact same precedence as grad_sdk::config.
     let profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
-    let effective_base_url = config::normalize_base_url(
-        &global
-            .base_url
-            .as_deref()
-            .and_then(|s| non_empty(Some(s)))
-            .map(str::to_string)
-            .or_else(|| {
-                if explicit_profile.is_some() {
-                    profile_url.clone()
-                } else {
-                    None
-                }
-            })
-            .or_else(|| env_non_empty(config::ENV_BASE_URL))
-            .or_else(|| profile_url.clone())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
-    );
+    let effective_base_url = expected_base_url
+        .map(config::normalize_base_url)
+        .unwrap_or_else(|| {
+            config::normalize_base_url(
+                &global
+                    .base_url
+                    .as_deref()
+                    .and_then(|s| non_empty(Some(s)))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if explicit_profile.is_some() {
+                            profile_url.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| env_non_empty(config::ENV_BASE_URL))
+                    .or_else(|| profile_url.clone())
+                    .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            )
+        });
     let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
     if owner_url != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
 
+    let now = SystemTime::now();
     let initial_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
-    if !force && !needs_refresh(&profile, SystemTime::now()) {
+    if !force && !needs_refresh(&profile, now) {
         return Ok((RefreshOutcome::StillValid, initial_access_token));
+    }
+    if force
+        && sent_token.is_some()
+        && initial_access_token.is_some()
+        && initial_access_token.as_deref() != sent_token
+        && non_empty(profile.expires_at.as_deref())
+            .and_then(parse_rfc3339)
+            .is_none_or(|exp| exp > now)
+    {
+        return Ok((RefreshOutcome::Refreshed, initial_access_token));
     }
 
     let initial_refresh_token = refresh_token;
@@ -1291,12 +1321,19 @@ async fn ensure_fresh_token_for(
             )
         })??;
 
-    // Re-read config.json under the lock: another process may already have refreshed or rotated.
+    // Re-read config.json under the lock: another process may already have refreshed, rotated,
+    // or re-bound this profile to another server.
     file = ConfigFile::load(&path)?;
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {
         return Ok((RefreshOutcome::NotApplicable, None));
     };
     if non_empty(profile.api_key.as_deref()).is_some() {
+        return Ok((RefreshOutcome::NotApplicable, None));
+    }
+    let locked_profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
+    let locked_owner_url =
+        config::normalize_base_url(locked_profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+    if locked_owner_url != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
     let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
@@ -1314,8 +1351,11 @@ async fn ensure_fresh_token_for(
         };
         return Ok((outcome, current_access_token));
     }
+    let rotated_from_sent =
+        force && sent_token.is_some() && current_access_token.as_deref() != sent_token;
     let disk_rotated_usable = (refresh_token != initial_refresh_token
-        || (force && current_access_token != initial_access_token))
+        || (force && current_access_token != initial_access_token)
+        || rotated_from_sent)
         && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
