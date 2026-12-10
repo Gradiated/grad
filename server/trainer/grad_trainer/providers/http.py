@@ -271,18 +271,27 @@ class HttpClient:
         watchdog.start()
         too_slow = f"{parts.hostname} took longer than {budget:.0f}s for one page"
         started = self.clock()
+        connect_budget = min(budget, self.connect_timeout_s)
+        host_key = (str(parts.hostname).lower(), parts.port)
         conn: http.client.HTTPConnection | None = None
+        connected_ip: str | None = None
         first_err: OSError | None = None
         try:
             for idx, ip in enumerate(ips):
-                remaining = budget - (self.clock() - started)
+                elapsed = self.clock() - started
+                remaining = budget - elapsed
+                connect_left = connect_budget - elapsed
                 if expired.is_set() or remaining <= 0:
                     raise SourceUnreachableError(too_slow)
-                conn = cls(str(parts.hostname), parts.port, ip, min(self.connect_timeout_s, remaining))
+                if idx > 0 and connect_left <= 0:
+                    assert first_err is not None
+                    raise first_err
+                per_ip_timeout = max(0.05, min(remaining, connect_left / max(1, len(ips) - idx)))
+                conn = cls(str(parts.hostname), parts.port, ip, per_ip_timeout)
                 active_conn[0] = conn
                 try:
                     conn.connect()
-                    self._preferred_ips[(str(parts.hostname).lower(), parts.port)] = ip
+                    connected_ip = ip
                     break
                 except ssl.SSLError:
                     conn.close()
@@ -291,11 +300,14 @@ class HttpClient:
                 except OSError as exc:
                     conn.close()
                     active_conn[0] = None
+                    self._preferred_ips.pop(host_key, None)
                     if first_err is None:
                         first_err = exc
                     if expired.is_set():
                         raise SourceUnreachableError(too_slow) from None
                     if idx + 1 >= len(ips):
+                        if type(exc) is not type(first_err) or str(exc) != str(first_err):
+                            raise OSError(f"{first_err}; last address failed with {type(exc).__name__}: {exc}") from None
                         raise first_err
             assert conn is not None
             if expired.is_set() or (budget - (self.clock() - started)) <= 0:
@@ -315,8 +327,13 @@ class HttpClient:
                 chunks.append(chunk)
             if expired.is_set():
                 raise SourceUnreachableError(too_slow)
+            if raw.status in RETRY_STATUSES:
+                self._preferred_ips.pop(host_key, None)
+            elif connected_ip is not None:
+                self._preferred_ips[host_key] = connected_ip
             return Response(raw.status, {k.lower(): v for k, v in raw.getheaders()}, b"".join(chunks))
         except (OSError, http.client.HTTPException):
+            self._preferred_ips.pop(host_key, None)
             if expired.is_set():
                 raise SourceUnreachableError(too_slow) from None
             raise

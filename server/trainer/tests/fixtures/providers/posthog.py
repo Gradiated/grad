@@ -75,6 +75,8 @@ class PostHogFixture(ProviderFixture):
                 )
             )]
         if events is self.traces:
+            if "properties.$ai_input IS NOT NULL" in sql:
+                rows = [e for e in rows if e["properties"].get("$ai_input") is not None]
             rows = self.serve(self.admit(rows, lambda e: e["properties"]["$ai_trace_id"], self.conditions(sql))[:limit], lambda e: e["properties"]["$ai_trace_id"])
         rows = rows[:limit]
         # properties come back as a JSON string column

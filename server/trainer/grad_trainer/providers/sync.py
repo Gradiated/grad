@@ -185,6 +185,7 @@ class SyncEngine:
         self._until = now - SETTLE
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
+        self._skipped_rids: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
         self._scores: dict[str, ScoreUpdate] = {}
         if full:
@@ -257,14 +258,18 @@ class SyncEngine:
         if not self._in_window(record.get("timestamp"), since):
             return
         rid = str(record["id"])
-        if not is_usable(record):
-            if record.get("scores") or record.get("expected_output") is not None:
-                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
-            if rid not in self._seen:
-                self._skip("no trace id or no messages")
-            return
         if self._seen.get(rid) == LEFT_OUT:
             return  # a page boundary read again
+        if not is_usable(record):
+            if not sampled(rid, self.sample_rate):
+                self._leave_out(rid, "sampled_out")
+                return
+            if record.get("scores") or record.get("expected_output") is not None:
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            if rid not in self._seen and rid not in self._skipped_rids:
+                self._skipped_rids.add(rid)
+                self._skip("no trace id or no messages")
+            return
         filters = self.provider.filters
         if not filters.matches(record):
             self._leave_out(rid, "filtered")
@@ -284,11 +289,17 @@ class SyncEngine:
         digest = _digest(record)
         if self._seen.get(rid) == digest:
             return
+        if rid in self._skipped_rids:
+            self._skipped_rids.discard(rid)
+            self._result.skipped = max(0, self._result.skipped - 1)
         if rid not in self._seen:
             self._result.traces += 1
         self._seen[rid] = digest
         self._traces.pop(rid, None)
         self._traces[rid] = record
+        if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
+            # Ensure a newer usable row's inline scores supersede any stale queued update.
+            self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
 
     def _leave_out(self, rid: str, why: str) -> None:
         self._seen[rid] = LEFT_OUT

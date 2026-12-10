@@ -359,21 +359,40 @@ class PostHogQuirks(Served):
         assert preserved is not None
         self.assertEqual(len(preserved["messages"]), 2)
 
-        # Flat JSONL upload with top-level $ai_* fields (no nested properties) still imports cleanly.
+        # Flat JSONL upload with top-level $ai_* fields (even with properties: null or raw input/output
+        # columns) imports cleanly without leaking raw prompts into metadata.
         flat_row = {
             "event": "$ai_generation",
+            "properties": None,
             "$ai_trace_id": "tr-flat-1",
             "$ai_model": "gpt-4o-mini",
             "$ai_input": [{"role": "user", "content": "ping"}],
             "$ai_output_choices": [{"role": "assistant", "content": "pong"}],
             "$ai_input_tokens": 0,
             "$ai_output_tokens": 0,
+            "input": "raw-prompt-must-not-leak",
+            "custom_tag": "keep-me",
         }
         self.assertEqual(detect_source(flat_row), "posthog")
         flat_rec = normalize_traces([flat_row])[0]
         self.assertEqual(flat_rec["id"], "tr-flat-1")
         self.assertEqual(len(flat_rec["messages"]), 2)
+        self.assertEqual(flat_rec["metadata"].get("custom_tag"), "keep-me")
+        self.assertNotIn("input", flat_rec["metadata"])
         self.assertEqual(flat_rec["metrics"], {"input_tokens": 0.0, "output_tokens": 0.0, "total_tokens": 0.0})
+
+        # Empty posthog.ai_events table on self-hosted falls back to events with $ai_input.
+        fx3, server3 = self.serve(PostHogFixture(), traces=1)
+        orig3 = fx3.respond
+
+        def empty_ai_events(req: Any) -> tuple[int, Any, dict[str, str]]:
+            if "FROM posthog.ai_events" in req.body["query"]["query"]:
+                return 200, {"results": [], "columns": []}, {}
+            return orig3(req)
+
+        fx3.respond = empty_ai_events
+        recs3, _ = self.sync(self.provider(fx3, server3))
+        self.assertEqual(len(recs3), 1)
 
         # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
         fx, server = self.serve(PostHogFixture(), traces=1)

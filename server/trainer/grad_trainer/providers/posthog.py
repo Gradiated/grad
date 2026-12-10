@@ -22,12 +22,12 @@ from __future__ import annotations
 import json
 import math
 import re
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
 from ..records import coerce_messages, maybe_json, record_metadata, score_value
-from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none, parse_time
+from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso, iso_or_none, parse_time
 from .raw import ProviderObject
 
 EVENTS_COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
@@ -37,6 +37,13 @@ AI_EVENTS_COLUMNS = (
     "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, "
     "input, output, output_choices"
 )
+_AI_EVENTS_RAW_KEYS = frozenset({
+    "properties", "event", "uuid", "timestamp", "created_at", "distinct_id",
+    "trace_id", "session_id", "span_name", "model", "provider",
+    "input_tokens", "output_tokens", "total_tokens", "total_cost_usd", "latency",
+    "input", "output", "output_choices",
+})
+_AI_EVENTS_RETENTION = timedelta(days=29)  # PostHog Cloud retains ai_events for 30 days
 COLUMNS = EVENTS_COLUMNS
 THUMBS = {1: 1.0, 2: 0.0}
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -80,19 +87,64 @@ class PostHogProvider(Provider):
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         # PostHog routes full $ai_input / $ai_output_choices payloads to posthog.ai_events
         # (30-day retention on PostHog Cloud) and strips them from the standard events table.
-        # Fall back to events only when the server lacks posthog.ai_events or its columns.
+        # Fall back to events (filtering to rows carrying $ai_input) if posthog.ai_events is
+        # unavailable, empty for a self-hosted project, or when the window predates ai_events
+        # retention and older events rows still retain $ai_input.
+        window_start = self.window_start(since)
+        window_end = self.window_end()
+        if cursor:
+            parsed_cursor = json.loads(cursor)
+            if isinstance(parsed_cursor, list) and len(parsed_cursor) >= 2 and parsed_cursor[0] == "events_legacy":
+                legacy_until = parsed_cursor[1]
+                inner_cursor = json.dumps(parsed_cursor[2:]) if len(parsed_cursor) == 4 else None
+                where = " AND ".join(["event = '$ai_generation'", "properties.$ai_input IS NOT NULL", *self._where("events")])
+                page = self._events(where, "timestamp", window_start, legacy_until, inner_cursor, table="events")
+                next_c = json.dumps(["events_legacy", legacy_until, *json.loads(page.cursor)]) if page.cursor else None
+                return Page(page.items, next_c)
+
         table = "events" if getattr(self, "_use_events_fallback", False) else "posthog.ai_events"
         where = " AND ".join(["event = '$ai_generation'", *self._where(table)])
         try:
-            return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table=table)
+            page = self._events(where, "timestamp", window_start, window_end, cursor, table=table)
         except SourceAPIChangedError as exc:
             # Only fall back to the legacy events table if the server actually lacks
             # posthog.ai_events (or one of its selected columns); do not mask real filter/query 400s.
             if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
-                return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table="events")
+                return self._events(where, "timestamp", window_start, window_end, cursor, table="events")
             raise
+
+        if table != "posthog.ai_events":
+            return page
+
+        # 1) Empty first page from posthog.ai_events: self-hosted instance may have the table
+        #    without populating it, or the requested window may predate ai_events retention.
+        if cursor is None and not page.items:
+            legacy_where = " AND ".join(["event = '$ai_generation'", "properties.$ai_input IS NOT NULL", *self._where("events")])
+            legacy = self._events(legacy_where, "timestamp", window_start, window_end, None, table="events")
+            if legacy.items:
+                next_c = json.dumps(["events_legacy", window_end, *json.loads(legacy.cursor)]) if legacy.cursor else None
+                return Page(legacy.items, next_c)
+            return page
+
+        # 2) Finished posthog.ai_events for a window that extends past ai_events' 30-day
+        #    retention: check legacy events before the earliest ai_events timestamp (or 29d
+        #    cutoff) so historical rows that still carry $ai_input are not missed.
+        if page.cursor is None and page.items:
+            end_dt = parse_time(window_end) or parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
+            start_dt = parse_time(window_start)
+            if start_dt is None or start_dt < end_dt - _AI_EVENTS_RETENTION:
+                ai_times = [t for row in page.items if (t := parse_time(row.get("timestamp"))) is not None]
+                cutoff_dt = min(ai_times) if ai_times else end_dt - _AI_EVENTS_RETENTION
+                if start_dt is None or start_dt < cutoff_dt:
+                    cutoff = iso(cutoff_dt)
+                    legacy_where = " AND ".join(["event = '$ai_generation'", "properties.$ai_input IS NOT NULL", *self._where("events")])
+                    legacy = self._events(legacy_where, "timestamp", window_start, cutoff, None, table="events")
+                    if legacy.items:
+                        next_c = json.dumps(["events_legacy", cutoff, *json.loads(legacy.cursor)]) if legacy.cursor else None
+                        return Page(page.items + legacy.items, next_c)
+        return page
 
     def _where(self, table: str = "events") -> list[str]:
         f = self.query_filters
@@ -182,15 +234,15 @@ class PostHogProvider(Provider):
 
     @staticmethod
     def _props(raw: Raw) -> dict[str, Any]:
-        # When properties is present (all events / posthog.ai_events query rows), never fall back
-        # to the outer row if properties is null/empty, or prompts/columns would leak into metadata.
-        # Keep falling back to raw for flat JSONL uploads that put $ai_* fields at top level.
-        if "properties" in raw:
-            props = maybe_json(raw.get("properties"))
-            return props if isinstance(props, dict) else {}
+        # Prefer nested properties when present as a dict/JSON object. For flat JSONL uploads that
+        # carry top-level $ai_* fields (even with properties: null), read top-level fields while
+        # stripping raw events/ai_events columns so prompts never leak into metadata.
+        props = maybe_json(raw.get("properties"))
+        if isinstance(props, dict):
+            return props
         if any(str(k).startswith("$ai_") for k in raw):
-            return raw
-        if "event" in raw or "input" in raw or "output_choices" in raw:
+            return {k: v for k, v in raw.items() if k not in _AI_EVENTS_RAW_KEYS}
+        if "properties" in raw or "event" in raw or "input" in raw or "output_choices" in raw:
             return {}
         return raw
 

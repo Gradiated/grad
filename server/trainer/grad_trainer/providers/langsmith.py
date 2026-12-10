@@ -41,9 +41,9 @@ SELECTS = [
     "TOTAL_COST",
 ]
 # LangSmith /api/v2/runs/query rejects time_range durations > 401 days (and compares
-# min_start_time against now when max_start_time is omitted). 399 days covers LangSmith's
-# maximum retention while leaving headroom for clock skew and the settle window.
-MAX_LOOKBACK = timedelta(days=399)
+# min_start_time against now when max_start_time is omitted). 400 days matches LangSmith's
+# maximum extended retention while staying safely below the 401-day API limit.
+MAX_LOOKBACK = timedelta(days=400)
 FEEDBACK_LIMIT = 100
 
 
@@ -68,14 +68,18 @@ class LangSmithProvider(Provider):
             raise SourceUnavailableError(f"LangSmith has no tracing project named '{project}'.")
         return str(found[0]["id"])
 
-    def _min_start_time(self, since: str | None) -> str:
+    def _min_start_time(self, since: str | None, cursor: str | None = None) -> str:
+        if cursor and getattr(self, "_pinned_min_start", None):
+            return self._pinned_min_start
         end = parse_time(self.window_end()) or parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
         floor = end - MAX_LOOKBACK
         start = parse_time(self.window_start(since))
-        return iso(max(start, floor) if start is not None else floor)
+        resolved = iso(max(start, floor) if start is not None else floor)
+        self._pinned_min_start = resolved
+        return resolved
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
-        min_start = self._min_start_time(since)
+        min_start = self._min_start_time(since, cursor)
         max_start = self.window_end()
         if max_start:
             lo, hi = parse_time(min_start), parse_time(max_start)
