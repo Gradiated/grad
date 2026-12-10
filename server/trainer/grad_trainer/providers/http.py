@@ -199,7 +199,7 @@ class HttpClient:
             raise SourceHostBlockedError("source host must not contain credentials; store them in the secret")
         return parts
 
-    def _vetted_ip(self, parts: urllib.parse.SplitResult) -> str:
+    def _vetted_ips(self, parts: urllib.parse.SplitResult) -> list[str]:
         host, port = str(parts.hostname), parts.port or (443 if parts.scheme == "https" else 80)
         try:
             ips = self.resolve(host, port) if self.resolve else sorted({i[4][0] for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
@@ -216,7 +216,13 @@ class HttpClient:
             )
         if parts.scheme == "http" and not all(self.policy.allows_plain_http(ip) for ip in addrs):
             raise SourceHostBlockedError(f"source host {host} must use https")
-        return str(addrs[0])
+        # Prefer IPv4 over IPv6 so IPv4-only clusters don't fail immediately with ENETUNREACH on
+        # dual-stack hosts whose AAAA addresses sort ahead of their A records (e.g. 2600:... < 52....).
+        ordered = sorted(addrs, key=lambda ip: (ip.version != 4, str(ip)))
+        return [str(ip) for ip in ordered]
+
+    def _vetted_ip(self, parts: urllib.parse.SplitResult) -> str:
+        return self._vetted_ips(parts)[0]
 
     def _follow(self, method: str, parts: urllib.parse.SplitResult, target: str, payload: bytes | None) -> Response:
         headers = {"Accept": "application/json", "User-Agent": "grad-trainer", **self.headers}
@@ -234,19 +240,20 @@ class HttpClient:
         raise SourceUnreachableError(f"{self.base.hostname} redirected more than {MAX_REDIRECTS} times")
 
     def _send(self, method: str, parts: urllib.parse.SplitResult, target: str, payload: bytes | None, headers: dict[str, str]) -> Response:
-        ip = self._vetted_ip(parts)
+        ips = self._vetted_ips(parts)
         cls = _PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection
-        conn = cls(str(parts.hostname), parts.port, ip, self.connect_timeout_s)
         budget = self.response_timeout_s
         if self.deadline is not None:
             budget = min(budget, max(0.0, self.deadline - self.clock()))
         # The watchdog bounds the whole exchange (connect, TLS, headers, body) in wall-clock
         # time: per-read timeouts alone reset on every byte a slow host drips.
         expired = threading.Event()
+        active_conn: list[http.client.HTTPConnection | None] = [None]
 
         def abort() -> None:
             expired.set()
-            sock = conn.sock
+            conn = active_conn[0]
+            sock = conn.sock if conn is not None else None
             if sock is not None:
                 try:
                     # socket.socket.shutdown, not SSLSocket.shutdown: the latter drops the SSL
@@ -259,7 +266,20 @@ class HttpClient:
         watchdog.daemon = True
         watchdog.start()
         too_slow = f"{parts.hostname} took longer than {budget:.0f}s for one page"
+        conn: http.client.HTTPConnection | None = None
         try:
+            for idx, ip in enumerate(ips):
+                conn = cls(str(parts.hostname), parts.port, ip, self.connect_timeout_s)
+                active_conn[0] = conn
+                try:
+                    conn.connect()
+                    break
+                except OSError:
+                    conn.close()
+                    active_conn[0] = None
+                    if expired.is_set() or idx + 1 >= len(ips):
+                        raise
+            assert conn is not None
             send = dict(headers)
             if payload is not None:
                 send["Content-Type"] = "application/json"
@@ -282,7 +302,8 @@ class HttpClient:
             raise
         finally:
             watchdog.cancel()
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def _pace(self) -> None:
         if not self.requests_per_minute:

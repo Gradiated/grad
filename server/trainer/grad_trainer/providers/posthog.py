@@ -30,7 +30,14 @@ from ..records import coerce_messages, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none, parse_time
 from .raw import ProviderObject
 
-COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
+EVENTS_COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
+AI_EVENTS_COLUMNS = (
+    "uuid, event, timestamp, distinct_id, properties, "
+    "trace_id, session_id, span_name, model, provider, "
+    "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, "
+    "input, output, output_choices"
+)
+COLUMNS = EVENTS_COLUMNS
 THUMBS = {1: 1.0, 2: 0.0}
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 # grad filter key -> HogQL expression of the $ai_generation event
@@ -66,7 +73,16 @@ class PostHogProvider(Provider):
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         where = " AND ".join(["event = '$ai_generation'", *self._where()])
-        return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor)
+        table = "events" if getattr(self, "_use_events_fallback", False) else "posthog.ai_events"
+        try:
+            return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table=table)
+        except SourceAPIChangedError as exc:
+            # Older or self-hosted PostHog instances without the posthog.ai_events table reject
+            # it with HTTP 400; fall back to the legacy events table once for this provider instance.
+            if table == "posthog.ai_events" and "HTTP 400" in str(exc):
+                self._use_events_fallback = True
+                return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table="events")
+            raise
 
     def _where(self) -> list[str]:
         f = self.query_filters
@@ -76,10 +92,10 @@ class PostHogProvider(Provider):
 
     def fetch_scores(self, since: str | None, cursor: str | None) -> Page:
         return self._events(
-            "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor,
+            "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor, table="events",
         )
 
-    def _events(self, where: str, field: str, since: str | None, until: str | None, cursor: str | None) -> Page:
+    def _events(self, where: str, field: str, since: str | None, until: str | None, cursor: str | None, *, table: str = "events") -> Page:
         project = self.require_project()
         if not project.isdigit():
             raise SourceUnavailableError(f"The PostHog project must be the numeric project id, got '{project}'.")
@@ -90,15 +106,21 @@ class PostHogProvider(Provider):
         else:
             lower = f"{field} >= '{_literal(since)}'"
         upper = f" AND {field} < '{_literal(until)}'" if until else ""
+        select_columns = AI_EVENTS_COLUMNS if table == "posthog.ai_events" else EVENTS_COLUMNS
         sql = (
-            f"SELECT {COLUMNS} FROM events WHERE {where} AND {lower}{upper} "
+            f"SELECT {select_columns} FROM {table} WHERE {where} AND {lower}{upper} "
             f"ORDER BY {field} ASC, toString(uuid) ASC LIMIT {self.page_size}"
         )
-        body = self.http.post(f"/api/projects/{project}/query/", {"query": {"kind": "HogQLQuery", "query": sql}})
+        # force_blocking bypasses PostHog's default HogQL query cache so newly ingested
+        # generations and surveys aren't hidden behind stale cached results.
+        body = self.http.post(
+            f"/api/projects/{project}/query/",
+            {"query": {"kind": "HogQLQuery", "query": sql}, "refresh": "force_blocking"},
+        )
         results = body.get("results") if isinstance(body, dict) else None
         if not isinstance(results, list):
             raise SourceAPIChangedError("posthog query response has no 'results' list")
-        columns = body.get("columns") or [c.strip() for c in COLUMNS.split(",")]
+        columns = body.get("columns") or [c.strip() for c in select_columns.split(",")]
         rows = [dict(zip(columns, row)) for row in results if isinstance(row, list)]
         if len(rows) < self.page_size:
             return Page(rows)
@@ -118,7 +140,7 @@ class PostHogProvider(Provider):
         return props if isinstance(props, dict) else raw
 
     def trace_id(self, raw: Raw) -> str | None:
-        return identifier(self._props(raw).get("$ai_trace_id")) or super().trace_id(raw)
+        return identifier(raw.get("trace_id")) or identifier(self._props(raw).get("$ai_trace_id")) or super().trace_id(raw)
 
     def object_project(self, raw: Raw) -> str:
         return self.spec.project or super().object_project(raw)
@@ -135,29 +157,49 @@ class PostHogProvider(Provider):
 
     def to_record(self, raw: Raw) -> Raw | None:
         props = self._props(raw)
-        messages = coerce_messages(maybe_json(props.get("$ai_input")), default_role="user")
-        messages += coerce_messages(maybe_json(props.get("$ai_output_choices")), default_role="assistant")
+        # PostHog Cloud strips $ai_input / $ai_output_choices from events.properties and exposes
+        # them as top-level columns on posthog.ai_events (input, output_choices, output).
+        raw_input = props.get("$ai_input") if props.get("$ai_input") is not None else raw.get("input")
+        raw_output = props.get("$ai_output_choices") if props.get("$ai_output_choices") is not None else raw.get("output_choices")
+        if raw_output is None:
+            raw_output = props.get("$ai_output") if props.get("$ai_output") is not None else raw.get("output")
+        messages = coerce_messages(maybe_json(raw_input), default_role="user")
+        messages += coerce_messages(maybe_json(raw_output), default_role="assistant")
         record: Raw = {"messages": messages}
-        trace_id = props.get("$ai_trace_id") or raw.get("uuid") or raw.get("id")
+        trace_id = raw.get("trace_id") or props.get("$ai_trace_id") or raw.get("uuid") or raw.get("id")
         if trace_id:
             record["id"] = str(trace_id)
-        if props.get("$ai_session_id"):
-            record["session_id"] = str(props["$ai_session_id"])
+        session_id = raw.get("session_id") or props.get("$ai_session_id")
+        if session_id:
+            record["session_id"] = str(session_id)
         timestamp = iso_or_none(raw.get("timestamp"))
         if timestamp:
             record["timestamp"] = timestamp
         own = {k: v for k, v in props.items() if not str(k).startswith("$")}
+        provider_name = raw.get("provider") or props.get("$ai_provider")
+        if provider_name and "provider" not in own:
+            own["provider"] = provider_name
         record["metadata"] = record_metadata(
             "posthog",
             own,
-            model=props.get("$ai_model"),
+            model=raw.get("model") or props.get("$ai_model"),
             version=own.get("version") or own.get("model_version"),
             user_id=raw.get("distinct_id"),
-            name=props.get("$ai_span_name"),
+            name=raw.get("span_name") or props.get("$ai_span_name"),
         )
-        fields = {"input_tokens": "$ai_input_tokens", "output_tokens": "$ai_output_tokens", "cost_usd": "$ai_total_cost_usd"}
-        metrics = {key: value for key, prop in fields.items() if (value := _number(props.get(prop))) is not None and value >= 0}
-        if "input_tokens" in metrics and "output_tokens" in metrics:
+        metric_sources = (
+            ("input_tokens", "input_tokens", "$ai_input_tokens"),
+            ("output_tokens", "output_tokens", "$ai_output_tokens"),
+            ("total_tokens", "total_tokens", "$ai_total_tokens"),
+            ("cost_usd", "total_cost_usd", "$ai_total_cost_usd"),
+            ("latency_s", "latency", "$ai_latency"),
+        )
+        metrics: dict[str, float] = {}
+        for key, col, prop in metric_sources:
+            val = _number(raw.get(col)) if raw.get(col) is not None else _number(props.get(prop))
+            if val is not None and val >= 0:
+                metrics[key] = val
+        if "total_tokens" not in metrics and "input_tokens" in metrics and "output_tokens" in metrics:
             metrics["total_tokens"] = metrics["input_tokens"] + metrics["output_tokens"]
         if metrics:
             record["metrics"] = metrics

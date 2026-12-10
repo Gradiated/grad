@@ -3666,7 +3666,7 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
         "/v1/datasets/support-prod/records" => Reply::json(
             200,
             json!({"dataset": "support-prod", "version": 3, "total": 2,
-                   "data": [{"id": "rec_1"}], "next_cursor": "second"}),
+                   "data": [{"id": "rec_1", "metadata": {"source": "braintrust"}}], "next_cursor": "second"}),
         ),
         "/v1/datasets/empty/records" => Reply::json(
             200,
@@ -3740,6 +3740,15 @@ fn dataset_drilldown_preserves_json_and_pins_the_record_version() {
     assert!(r
         .stderr
         .contains("grad datasets record support-prod RECORD_ID --version 3"));
+
+    // Records with source only in metadata.source (like provider-synced records) still display SOURCE in --table.
+    let r = run(
+        sb.grad(url),
+        &["datasets", "records", "support-prod", "--table"],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("rec_1"));
+    assert!(r.stdout.contains("braintrust"), "{}", r.stdout);
 
     let r = run(
         sb.grad(url),

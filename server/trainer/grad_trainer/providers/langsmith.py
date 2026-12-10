@@ -13,6 +13,7 @@ Docs: https://docs.langchain.com/langsmith/smith-api/runs/query-runs
 from __future__ import annotations
 
 import json
+import math
 from functools import cached_property
 from typing import Any
 
@@ -21,7 +22,23 @@ from ..records import coerce_messages, coerce_scores, record_metadata, score_val
 from .base import UUID_RE, Page, Provider, Raw, ScoreUpdate, iso_or_none
 from .filters import COMMON_FILTERS
 
-SELECTS = ["ID", "TRACE_ID", "THREAD_ID", "NAME", "START_TIME", "INPUTS", "OUTPUTS", "METADATA", "TAGS", "FEEDBACK_STATS"]
+SELECTS = [
+    "ID",
+    "TRACE_ID",
+    "THREAD_ID",
+    "NAME",
+    "RUN_TYPE",
+    "START_TIME",
+    "INPUTS",
+    "OUTPUTS",
+    "METADATA",
+    "TAGS",
+    "FEEDBACK_STATS",
+    "PROMPT_TOKENS",
+    "COMPLETION_TOKENS",
+    "TOTAL_TOKENS",
+    "TOTAL_COST",
+]
 EARLIEST = "2000-01-01T00:00:00Z"  # min_start_time defaults to one day ago
 FEEDBACK_LIMIT = 100
 
@@ -110,13 +127,30 @@ class LangSmithProvider(Provider):
         scores = coerce_scores(raw.get("feedback_stats"))
         if scores:
             record["scores"] = scores
+        own_meta = dict(meta)
+        if own_meta.get("ls_provider") and "provider" not in own_meta:
+            own_meta["provider"] = own_meta["ls_provider"]
         record["metadata"] = record_metadata(
             "langsmith",
-            meta,
+            own_meta,
             model=meta.get("model") or meta.get("ls_model_name"),
             tags=raw.get("tags") or None,
             name=raw.get("name"),
         )
+        prefix = "" if raw.get("run_type") == "llm" else "trace_"
+        metric_fields = {
+            "input_tokens": "prompt_tokens",
+            "output_tokens": "completion_tokens",
+            "total_tokens": "total_tokens",
+            "cost_usd": "total_cost",
+        }
+        mapped_metrics: dict[str, float] = {}
+        for key, field in metric_fields.items():
+            val = raw.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+                mapped_metrics[f"{prefix}{key}"] = float(val) if isinstance(val, float) else val
+        if mapped_metrics:
+            record["metrics"] = mapped_metrics
         return record
 
     def to_score_update(self, raw: Raw) -> ScoreUpdate | None:

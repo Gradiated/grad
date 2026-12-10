@@ -18,6 +18,28 @@ const PROBE_TIMEOUT_MS = 10_000;
  * blocked address (metadata and link-local always; private ranges on Cloud),
  * and redirects are not followed, so the credentials reach only `host`.
  */
+const authHint = (
+  provider: IntegrationProvider,
+  credentials: Credentials,
+): string => {
+  switch (provider) {
+    case "posthog":
+      if (credentials.personal_api_key?.startsWith("phc_")) {
+        return " That looks like a project capture token (phc_...); create a Personal API key (phx_...) with query:read permission.";
+      }
+      return " Check that the Personal API key (POSTHOG_PERSONAL_API_KEY) has query:read permission and access to the project.";
+    case "langsmith":
+      if (credentials.api_key?.startsWith("lsv2_tr_")) {
+        return " A tracing-only key (lsv2_tr_...) cannot read runs back; create a personal access token or workspace-scoped service key with read access.";
+      }
+      return " Check that LANGSMITH_API_KEY is a personal access token or workspace-scoped service key with read access (tracing-only keys cannot read runs).";
+    case "braintrust":
+      return " Check that BRAINTRUST_API_KEY is valid and belongs to a user with read access to the project.";
+    default:
+      return "";
+  }
+};
+
 export const probeIntegration = async (
   provider: IntegrationProvider,
   host: string,
@@ -63,7 +85,7 @@ export const probeIntegration = async (
   if (res.status === 401 || res.status === 403) {
     return {
       ok: false,
-      error: `${provider} rejected the credentials (HTTP ${res.status}).`,
+      error: `${provider} rejected the credentials (HTTP ${res.status}).${authHint(provider, credentials)}`,
     };
   }
 

@@ -279,6 +279,15 @@ describe("sources", () => {
       }),
     ).toEqual([422, "source_project_required"]);
     expect(
+      await codes({
+        provider: {
+          kind: "posthog",
+          integration: "langfuse-prod",
+          project: "not-a-number",
+        },
+      }),
+    ).toEqual([422, "source_project_invalid"]);
+    expect(
       (
         await addSource({
           provider: { ...LANGFUSE, host: "https://x.example" },

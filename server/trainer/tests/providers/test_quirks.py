@@ -155,6 +155,30 @@ class LangSmithQuirks(Served):
         body = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
         self.assertEqual(body["filter"], 'and(in(name, ["answer"]), has(tags, "beta"))')
 
+    def test_metrics_and_provider_mapping(self) -> None:
+        llm_run = {
+            "id": "r-llm",
+            "run_type": "llm",
+            "inputs": {"messages": [{"role": "user", "content": "hi"}]},
+            "outputs": {"answer": "hello"},
+            "metadata": {"ls_model_name": "gpt-4o-mini", "ls_provider": "openai"},
+            "prompt_tokens": 20,
+            "completion_tokens": 5,
+            "total_tokens": 25,
+            "total_cost": 0.0005,
+        }
+        rec = LangSmithProvider().to_record(llm_run)
+        self.assertEqual(rec["metadata"]["provider"], "openai")
+        self.assertEqual(
+            rec["metrics"],
+            {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25, "cost_usd": 0.0005},
+        )
+        chain_rec = LangSmithProvider().to_record({**llm_run, "id": "r-chain", "run_type": "chain"})
+        self.assertEqual(
+            chain_rec["metrics"],
+            {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.0005},
+        )
+
 
 class BraintrustQuirks(Served):
     def test_filters_are_quoted_sql(self) -> None:
@@ -233,6 +257,72 @@ class PostHogQuirks(Served):
         fx.respond = lambda req: (200, {"error": "nope"}, {})
         with self.assertRaisesRegex(SourceAPIChangedError, "results"):
             self.sync(self.provider(fx, server))
+
+    def test_ai_events_columns_force_blocking_and_events_fallback(self) -> None:
+        # 1. PostHog Cloud moves $ai_input/$ai_output_choices out of events.properties into posthog.ai_events columns.
+        ai_row = {
+            "uuid": "evt-ai-1",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "distinct_id": "user-1",
+            "trace_id": "tr-ai-1",
+            "session_id": "sess-1",
+            "span_name": "answer",
+            "model": "gpt-4o-mini",
+            "provider": "openai",
+            "input_tokens": 35,
+            "output_tokens": 12,
+            "total_cost_usd": 0.00071,
+            "latency": 0.42,
+            "input": json.dumps([{"role": "user", "content": "Capital of France?"}]),
+            "output_choices": json.dumps([{"role": "assistant", "content": "Paris."}]),
+            "properties": json.dumps({"$ai_trace_id": "tr-ai-1", "environment": "prod"}),
+        }
+        self.assertEqual(detect_source(ai_row), "posthog")
+        rec = normalize_traces([ai_row])[0]
+        self.assertEqual(rec["id"], "tr-ai-1")
+        self.assertEqual(rec["session_id"], "sess-1")
+        self.assertEqual(rec["messages"], [{"role": "user", "content": "Capital of France?"}, {"role": "assistant", "content": "Paris."}])
+        self.assertEqual(rec["metadata"]["provider"], "openai")
+        self.assertEqual(rec["metadata"]["model"], "gpt-4o-mini")
+        self.assertEqual(
+            rec["metrics"],
+            {"input_tokens": 35.0, "output_tokens": 12.0, "total_tokens": 47.0, "cost_usd": 0.00071, "latency_s": 0.42},
+        )
+
+        # 2. Live queries pass refresh=force_blocking, query posthog.ai_events first, and fall back to events on HTTP 400.
+        fx, server = self.serve(PostHogFixture(), traces=1)
+        seen_bodies: list[dict[str, Any]] = []
+        orig_respond = fx.respond
+
+        def reject_ai_events(req: Any) -> tuple[int, Any, dict[str, str]]:
+            seen_bodies.append(req.body)
+            if "FROM posthog.ai_events" in req.body["query"]["query"]:
+                return 400, {"detail": "Unknown table posthog.ai_events"}, {}
+            return orig_respond(req)
+
+        fx.respond = reject_ai_events
+        provider = self.provider(fx, server)
+        records, _ = self.sync(provider)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(all(b.get("refresh") == "force_blocking" for b in seen_bodies))
+        trace_sqls = [b["query"]["query"] for b in seen_bodies if "$ai_generation" in b["query"]["query"]]
+        self.assertIn("FROM posthog.ai_events", trace_sqls[0])
+        self.assertIn("FROM events", trace_sqls[1])
+
+        # Subsequent calls reuse the cached events fallback without hitting 400 again.
+        seen_bodies.clear()
+        provider.fetch_traces(None, None)
+        self.assertEqual(len(seen_bodies), 1)
+        self.assertIn("FROM events", seen_bodies[0]["query"]["query"])
+
+    def test_sync_engine_skips_empty_messages(self) -> None:
+        fx, server = self.serve(PostHogFixture(), traces=1)
+        fx.traces[0]["properties"].pop("$ai_input", None)
+        fx.traces[0]["properties"].pop("$ai_output_choices", None)
+        records, result = self.sync(self.provider(fx, server))
+        self.assertEqual(records, [])
+        self.assertEqual(result.skipped, 1)
 
 
 class GradiatedQuirks(unittest.TestCase):

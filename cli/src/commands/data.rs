@@ -494,6 +494,13 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     });
+                                    let source = record.source.as_deref().or_else(|| {
+                                        record
+                                            .metadata
+                                            .as_ref()
+                                            .and_then(|meta| meta.get("source"))
+                                            .and_then(|value| value.as_str())
+                                    });
                                     vec![
                                         record
                                             .id
@@ -506,7 +513,7 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                                                 }
                                             })
                                             .unwrap_or_else(|| "-".into()),
-                                        table_text(record.source.as_deref()),
+                                        table_text(source),
                                         table_text(record.role.as_ref().map(|role| role.as_str())),
                                         table_text(scores.as_deref()),
                                     ]

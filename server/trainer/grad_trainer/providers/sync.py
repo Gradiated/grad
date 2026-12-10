@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
 from ..errors import PaginationLoopError, SourceUnreachableError
-from ..records import RESET_RECORD, SCORE_FILTER
+from ..records import RESET_RECORD, SCORE_FILTER, is_usable
 from .base import Page, Provider, ScoreUpdate, iso, parse_time
 from .filters import sampled
 
@@ -251,7 +251,7 @@ class SyncEngine:
 
     def _take_trace(self, raw: dict[str, Any], since: str | None) -> None:
         record = self.provider.to_record(raw)
-        if record is None or not record.get("id"):
+        if record is None or not record.get("id") or not is_usable(record):
             self._skip("no trace id or no messages")
             return
         if not self._in_window(record.get("timestamp"), since):
