@@ -148,7 +148,6 @@ struct TelemetryProperties {
 pub struct TelemetrySession {
     state_path: PathBuf,
     install_id: String,
-    is_first_run: bool,
     /// When true, this interactive run should print the one-time notice after
     /// the command finishes (so full-screen TUI commands have exited alternate
     /// screen) and persist `notice_shown: true` without sending an event yet.
@@ -219,7 +218,6 @@ impl TelemetrySession {
         Some(Self {
             state_path: path,
             install_id: state.install_id,
-            is_first_run: !state.first_event_sent,
             show_notice_only,
             create_fresh_state,
             meta,
@@ -263,10 +261,12 @@ impl TelemetrySession {
             return;
         }
 
-        match load_state(&self.state_path) {
-            LoadedState::Existing(s) if s.enabled && is_valid_uuid(&s.install_id) => {}
+        let is_first_run = match load_state(&self.state_path) {
+            LoadedState::Existing(s) if s.enabled && is_valid_uuid(&s.install_id) => {
+                !s.first_event_sent
+            }
             _ => return,
-        }
+        };
         let Some(event_id) = generate_uuid_v4() else {
             return;
         };
@@ -301,7 +301,7 @@ impl TelemetrySession {
                 target_mode: self.target_mode,
                 is_ci: detect_ci(),
                 is_tty: self.is_tty,
-                is_first_run: self.is_first_run,
+                is_first_run,
                 output_format: self.output_format,
                 duration_ms: duration.as_millis().min(604_800_000) as u64,
                 exit_code,
@@ -333,7 +333,7 @@ impl TelemetrySession {
         let job = DetachedSendJob {
             endpoint: self.endpoint,
             state_path: self.state_path,
-            is_first_run: self.is_first_run,
+            is_first_run,
             body,
         };
         let Ok(job_bytes) = serde_json::to_vec(&job) else {
@@ -443,7 +443,7 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
                     "disabled_by": reason.map(DisableReason::as_str),
                     "install_id": install_id,
                     "endpoint": endpoint,
-                    "state_path": path,
+                    "state_path": path.to_string_lossy(),
                 }));
             }
             let status_label = if effective_enabled {
@@ -502,7 +502,7 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
                     "config_enabled": true,
                     "disabled_by": env_reason.map(DisableReason::as_str),
                     "install_id": state.install_id,
-                    "state_path": path,
+                    "state_path": path.to_string_lossy(),
                 }));
             }
             if let Some(reason) = env_reason {
@@ -537,7 +537,7 @@ pub fn run_command(ctx: &Ctx, action: TelemetryCmd) -> CliResult {
                     "config_enabled": false,
                     "disabled_by": "config",
                     "install_id": install_id,
-                    "state_path": path,
+                    "state_path": path.to_string_lossy(),
                 }));
             }
             ctx.out.line("Anonymous telemetry disabled.");
