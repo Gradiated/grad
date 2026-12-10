@@ -224,7 +224,7 @@ const Records = ({ name, version }: { name: string; version: number }) => {
           <div className="skeleton" />
         </div>
       )}
-      {!list.loading && !list.error && list.items.length === 0 && <Empty title="No records in this version" />}
+      {!list.loading && !list.stale && !list.error && list.items.length === 0 && <Empty title="No records in this version" />}
       {list.items.map((r, i) => (
         <RecordView key={`${r.id ?? i}:${i}`} record={r} />
       ))}

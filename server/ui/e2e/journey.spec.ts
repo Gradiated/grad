@@ -116,7 +116,7 @@ test("follows a run live to completion and opens its artifact", async ({ page })
   await artifactLink.click();
   await expect(page.getByRole("heading", { name: artifactRef, level: 1 })).toBeVisible();
   await expect(page.locator("pre.code").first()).toContainText("grad.artifact/1");
-  await expect(card(page, "Provenance")).toContainText(runId);
+  await expect(card(page, "Details")).toContainText(runId);
 });
 
 test("saves a checkpoint into an immutable artifact", async ({ page }) => {

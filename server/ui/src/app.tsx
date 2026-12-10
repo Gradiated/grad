@@ -10,6 +10,7 @@ import { setTheme, useTheme } from "./lib/theme.js";
 import { ArtifactDetailPage, ArtifactsPage } from "./pages/artifacts.js";
 import { ComparePage } from "./pages/compare.js";
 import { DatasetDetailPage, DatasetsPage } from "./pages/datasets.js";
+import { EvalDetailPage } from "./pages/eval-link.js";
 import { readiness } from "./pages/health.js";
 import { LoginPage } from "./pages/login.js";
 import { PlaygroundPage } from "./pages/playground.js";
@@ -240,6 +241,7 @@ export const route = (path: string, ctx?: RouteContext): { node: ReactNode; titl
   if ((m = match("/datasets/:name", path))) return { node: <DatasetDetailPage key={m.name} name={m.name as string} />, title: m.name as string };
   if (path === "/artifacts") return { node: <ArtifactsPage />, title: "Artifacts" };
   if ((m = match("/artifacts/:id", path))) return { node: <ArtifactDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
+  if ((m = match("/evals/:id", path))) return { node: <EvalDetailPage key={m.id} id={m.id as string} />, title: m.id as string };
   if (path === "/usage") return { node: <UsagePage />, title: "Usage" };
   if (path === "/settings") return { node: <SettingsPage apiKey={ctx?.apiKey} onSignOut={ctx?.onSignOut} />, title: "Settings" };
   if (path === "/health") return { node: <Redirect to="/settings?section=health" />, title: "Settings" };

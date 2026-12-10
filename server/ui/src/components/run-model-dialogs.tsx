@@ -19,11 +19,11 @@ import {
   routerPython,
   routerRust,
   routerTypeScript,
-  runModelId,
   SHOW_SDK_SNIPPETS,
   type ModelShape,
 } from "../lib/run-report.js";
 import { Link } from "../lib/router.js";
+import { openUrl } from "../pages/artifacts.js";
 
 type Language = "python" | "typescript" | "go" | "rust";
 
@@ -57,19 +57,39 @@ const DECISION_CODE: Record<Language, (model: string, questions: Record<string, 
 
 const LARGE_DOWNLOAD = 2 * 1024 ** 3;
 
-const useEscapeClose = (onClose: () => void) => {
+/** Modal keyboard handling: initial focus, Escape to close, Tab wrap inside dialog, and opener restoration on close. */
+const useModalDialog = (onClose: () => void) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const cb = useRef(onClose);
   cb.current = onClose;
   useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") cb.current();
+      if (e.key === "Escape") {
+        cb.current();
+        return;
+      }
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      const all = [...dialogRef.current.querySelectorAll<HTMLElement>("button:not(:disabled), input, select, textarea, a[href], [tabindex]:not([tabindex='-1'])")];
+      const first = all[0];
+      const last = all[all.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first?.focus();
+      }
     };
     addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
+    return () => {
+      removeEventListener("keydown", onKey);
+      opener?.focus?.();
+    };
   }, []);
-  return closeRef;
+  return { dialogRef, closeRef };
 };
 
 export const DownloadRunArtifactDialog = ({
@@ -84,7 +104,7 @@ export const DownloadRunArtifactDialog = ({
   onClose: () => void;
 }) => {
   const { client } = useApi();
-  const closeRef = useEscapeClose(onClose);
+  const { dialogRef, closeRef } = useModalDialog(onClose);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
@@ -96,14 +116,7 @@ export const DownloadRunArtifactDialog = ({
     setBusy(true);
     setError(null);
     try {
-      const raw = await client.downloadArtifact(artifact.id);
-      const blob = await new Response(raw.body).blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `${artifact.name}-${artifact.version}.grad.tar.gz`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      openUrl((await client.getArtifactDownloadUrl(artifact.id)).url);
     } catch (e) {
       setError(e);
     } finally {
@@ -113,7 +126,7 @@ export const DownloadRunArtifactDialog = ({
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog dialog-wide model-dialog" role="dialog" aria-modal="true" aria-labelledby="download-dialog-title">
+      <div ref={dialogRef} className="dialog dialog-wide model-dialog" role="dialog" aria-modal="true" aria-labelledby="download-dialog-title">
         <div className="dialog-head">
           <div>
             <h2 id="download-dialog-title">Download weights</h2>
@@ -127,7 +140,7 @@ export const DownloadRunArtifactDialog = ({
         <dl className="dialog-meta">
           <div>
             <dt>Base model</dt>
-            <dd className="mono">{runModelId(run)}</dd>
+            <dd className="mono">{artifact.baseModel}</dd>
           </div>
           <div>
             <dt>Size</dt>
@@ -215,7 +228,7 @@ const Step = ({ n, title, children }: { n: number; title: string; children: Reac
 );
 
 export const DeployRunDialog = ({ run, shape, onClose }: { run: Run; shape: ModelShape; onClose: () => void }) => {
-  const closeRef = useEscapeClose(onClose);
+  const { dialogRef, closeRef } = useModalDialog(onClose);
   const [lang, setLang] = useState<Language>("python");
   const name = deployName(run);
   const decision = decisionReportOf(run.evalReport);
@@ -229,7 +242,7 @@ export const DeployRunDialog = ({ run, shape, onClose }: { run: Run; shape: Mode
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog dialog-wide model-dialog" role="dialog" aria-modal="true" aria-labelledby="deploy-dialog-title">
+      <div ref={dialogRef} className="dialog dialog-wide model-dialog" role="dialog" aria-modal="true" aria-labelledby="deploy-dialog-title">
         <div className="dialog-head">
           <div className="deploy-dialog-head-left">
             <h2 id="deploy-dialog-title">Deploy {run.name}</h2>
@@ -239,6 +252,8 @@ export const DeployRunDialog = ({ run, shape, onClose }: { run: Run; shape: Mode
             <IconClose />
           </button>
         </div>
+
+        <p className="small muted">Publishes this artifact on Gradiated Cloud as a live model version. Self-hosting? Use Download to serve it locally.</p>
 
         <ol className="deploy-steps">
           <Step n={1} title="Deploy with the CLI">

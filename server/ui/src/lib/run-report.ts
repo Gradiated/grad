@@ -73,7 +73,10 @@ export const perTaskUsd = (usd: number | null | undefined): string => {
 export const niceAxis = (vs: number[], pad: number) => {
   const min = Math.min(...vs);
   const max = Math.max(...vs);
-  const range = max - min || Math.abs(max) * 0.1 || 1;
+  // Enforce a minimum visible span so near-equal floats (e.g. 0.8 and 0.8 + 2e-16) can never stall tick generation.
+  const span = max - min;
+  const minSpan = Math.max(Math.abs(max) * 1e-6, 1e-9);
+  const range = span >= minSpan ? span : Math.abs(max) * 0.1 || 1;
   const lo = min >= 0 ? Math.max(0, min - range * pad) : min - range * pad;
   const hi = max + range * pad;
   const rough = (hi - lo) / 4;
@@ -82,8 +85,9 @@ export const niceAxis = (vs: number[], pad: number) => {
   const start = Math.floor(lo / step) * step;
   const end = Math.ceil(hi / step) * step;
   const decimals = Math.max(0, Math.min(10, -Math.floor(Math.log10(step))));
+  const count = Math.max(1, Math.min(20, Math.round((end - start) / step)));
   const ticks: number[] = [];
-  for (let t = start; t <= end + step / 2; t += step) ticks.push(Number(t.toFixed(decimals)));
+  for (let i = 0; i <= count; i++) ticks.push(Number((start + i * step).toFixed(decimals)));
   return {
     domain: [ticks[0]!, ticks[ticks.length - 1]!] as [number, number],
     ticks,
@@ -503,7 +507,7 @@ export const routerGo = (model: string, candidates: string[]): string =>
     `router := grad.Router[Model](client, ${JSON.stringify(model)}, grad.RouterOptions{})`,
     "",
     'pick, _ := router.Select(ctx, []map[string]any{{"role": "user", "content": prompt}}, nil)',
-    "pick.Model // a Model; the fallback if the router is unavailable",
+    "_ = pick.Model // a Model; the fallback if the router is unavailable",
   ].join("\n");
 
 export const routerRust = (model: string, candidates: string[]): string => {
@@ -527,21 +531,33 @@ export const decisionGo = (model: string, questions: Record<string, DecisionQues
   const struct = typeName(model, "Decision");
   const names = Object.keys(questions);
   const fields = uniqueNames(names, (n) => typeName(n, "Q"));
+  const enumTypeNames = uniqueNames(names, (n) => typeName(n, "Opt"), [struct]);
+  const enumDecls: string[] = [];
+  const namedEnum = (i: number, values: string[]): string => {
+    const t = enumTypeNames[i]!;
+    enumDecls.push(`type ${t} string`, "", `func (${t}) Values() []${t} { return []${t}{${values.map((v) => JSON.stringify(v)).join(", ")}} }`, "");
+    return t;
+  };
   const lines = names.map((name, i) => {
     const q = questions[name]!;
     const desc = `jsonschema_description:${goTagValue(describe(name, q))}`;
     const json = `json:${goTagValue(name)}`;
     const enumTag = (values: (string | number)[]) => `jsonschema:${goTagValue(values.map((v) => `enum=${String(v)}`).join(","))}`;
     if (q.type === "noul") return `\t${fields[i]} bool ${goTag([json, desc])}`;
-    if (q.type === "choice") return `\t${fields[i]} string ${goTag([json, enumTag(q.options), desc])}`;
+    if (q.type === "choice") {
+      if (q.options.some((o) => o.includes(","))) return `\t${fields[i]} ${namedEnum(i, q.options)} ${goTag([json, desc])}`;
+      return `\t${fields[i]} string ${goTag([json, enumTag(q.options), desc])}`;
+    }
     const scale = scoreScale(q);
     if (scale.kind === "range") return `\t${fields[i]} int ${goTag([json, `jsonschema:"minimum=${scale.lo},maximum=${scale.hi}"`, desc])}`;
     if (scale.kind === "ints") return `\t${fields[i]} int ${goTag([json, enumTag(scale.values), desc])}`;
+    if (scale.names.some((o) => o.includes(","))) return `\t${fields[i]} ${namedEnum(i, scale.names)} ${goTag([json, 'grad:"ordinal"', desc])}`;
     return `\t${fields[i]} string ${goTag([json, enumTag(scale.names), 'grad:"ordinal"', desc])}`;
   });
   return [
     GO_IMPORT,
     "",
+    ...enumDecls,
     `type ${struct} struct {`,
     ...lines,
     "}",
@@ -549,7 +565,7 @@ export const decisionGo = (model: string, questions: Record<string, DecisionQues
     "client := grad.NewClient()",
     `decision, _ := grad.Decision[${struct}](client, ${JSON.stringify(model)})`,
     "r, _ := decision.Decide(ctx, state, nil) // text, a JSON-serializable value or chat messages",
-    ...(fields[0] ? [`r.Data.${fields[0]}`] : []),
+    ...(fields[0] ? [`_ = r.Data.${fields[0]}`] : []),
   ].join("\n");
 };
 
@@ -568,7 +584,7 @@ export const decisionRust = (model: string, questions: Record<string, DecisionQu
   const fields = names.flatMap((name, i) => {
     const q = questions[name]!;
     const field = fieldNames[i]!;
-    const attrs = [`    /// ${describe(name, q).replace(/\n/g, " ")}`];
+    const attrs = [`    /// ${describe(name, q).replace(/[\r\n]+/g, " ")}`];
     if (field !== name) attrs.push(`    #[serde(rename = ${rustQuoted(name)})]`);
     if (q.type === "noul") return [...attrs, `    ${field}: bool,`];
     if (q.type === "choice") return [...attrs, `    ${field}: ${stringEnum(enumNames[i]!, q.options)},`];

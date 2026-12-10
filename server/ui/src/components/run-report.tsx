@@ -7,7 +7,7 @@ import { IconClose, IconInfo } from "./icons.js";
 import { Message } from "./record.js";
 import { Badge, Banner, Card, CopyButton, Empty, ErrorBanner, SearchBox, Segmented } from "./ui.js";
 import { EmptyChart, XYChart, type XYMark, type XYPoint } from "./xy-chart.js";
-import { isTerminalRun, useApi } from "../lib/api.js";
+import { errorMessage, isTerminalRun, useApi } from "../lib/api.js";
 import { int, num, pct } from "../lib/format.js";
 import { useDebounced, usePagedList } from "../lib/hooks.js";
 import {
@@ -665,6 +665,9 @@ const ExamplesCard = ({
   const [open, setOpen] = useState<RunExample | null>(null);
   const [shown, setShown] = useState(INITIAL_SHOWN);
   const search = useDebounced(q.trim());
+  useEffect(() => {
+    setShown(INITIAL_SHOWN);
+  }, [search]);
   const [allTotal, setAllTotal] = useState<number | null>(null);
   const [available, setAvailable] = useState<boolean | null>(null);
   const finished = run.status === "completed";
@@ -764,7 +767,7 @@ const ExamplesCard = ({
               </tbody>
             </table>
           </div>
-          {!list.loading && !list.error && list.items.length === 0 && (
+          {!list.loading && !list.stale && !list.error && list.items.length === 0 && (
             <Empty title={narrowed ? "No matching examples" : "No examples"}>{narrowed ? "Try another filter or search." : "This run recorded no held-out examples."}</Empty>
           )}
           {hasMoreRows && (
@@ -773,6 +776,7 @@ const ExamplesCard = ({
                 {list.loadingMore && <span className="spinner" />}
                 Load more
               </button>
+              {list.moreError ? <span role="alert">{errorMessage(list.moreError)}</span> : null}
             </div>
           )}
         </>

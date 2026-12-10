@@ -128,6 +128,7 @@ export const RunsPage = () => {
   }, [kind, visibleRuns, visibleTrainers]);
 
   const loading = kind === "interactive" ? trainers.loading : list.loading;
+  const stale = kind === "interactive" ? trainers.stale : list.stale;
   const activeError = kind === "interactive" ? trainers.error : list.error;
   const reloadActive = kind === "interactive" ? trainers.reload : list.reload;
   const filtered = status !== "all" || kind === "managed" || search !== "";
@@ -215,7 +216,7 @@ export const RunsPage = () => {
             </tbody>
           </table>
         </div>
-        {!loading && !activeError && merged.length === 0 && (
+        {!loading && !stale && !activeError && merged.length === 0 && (
           <Empty
             title={interactiveEmpty ? "No interactive runs yet" : filtered ? "No runs match" : "No runs yet"}
             icon={filtered && !interactiveEmpty ? <IconSearch /> : <IconRuns />}

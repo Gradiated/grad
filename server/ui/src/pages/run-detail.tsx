@@ -11,11 +11,12 @@ import { Badge, Banner, Card, Command, Confirm, CopyButton, CopyLinkButton, Deta
 import { APIError, CODEC, convertKeys, errorMessage, isTerminalRun, useApi, type RunPhase } from "../lib/api.js";
 import { evalLossOf, foldCheckpoints, PHASE_LABEL, REASON_LABEL, type RunStreamState, type TimelineItem } from "../lib/events.js";
 import { ago, bytes, compact, dateTime, duration, int, num, plural, time, toYaml, usd } from "../lib/format.js";
-import { useNow, usePagedList, useResource, useTitle } from "../lib/hooks.js";
+import { useNow, usePagedList, useResource, useTitle, type Resource } from "../lib/hooks.js";
 import { renderReport } from "../lib/report.js";
 import { isRunStopping, modelShapeOf, runModelId } from "../lib/run-report.js";
 import { Link } from "../lib/router.js";
 import { useRunStream } from "../lib/stream.js";
+import { openUrl } from "./artifacts.js";
 
 const RESUMABLE = new Set(["failed", "cancelled", "stopped_budget", "stopped_balance"]);
 
@@ -40,7 +41,9 @@ export const RunDetailPage = ({ id }: { id: string }) => {
     { cacheKey: artifactId ? `artifact:${artifactId}` : undefined },
   );
   const [dialog, setDialog] = useState<"cancel" | "resume" | "download" | "deploy" | null>(null);
+  const isRouter = run?.recipeKind === "router";
   const recordedLoss = useMemo<RecordedLossPoint[]>(() => {
+    if (!isRouter) return [];
     const out: RecordedLossPoint[] = [];
     for (let i = 0; i < stream.series.step.length; i++) {
       const loss = stream.series.loss[i];
@@ -52,7 +55,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
       out.push({ step: run.latestMetric.step, loss: run.latestMetric.loss, evalLoss: evalLossOf(run.latestMetric) });
     }
     return out;
-  }, [stream.series.rev, run?.latestMetric]);
+  }, [isRouter, stream.series.rev, run?.latestMetric]);
   useTitle(run?.name);
 
   if (!run) {
@@ -107,11 +110,13 @@ export const RunDetailPage = ({ id }: { id: string }) => {
         </div>
         <div className="actions">
           <CopyLinkButton url={run.consoleUrl} label="Copy link" />
-          {shape && run.status === "completed" && artifactRes.data && (
+          {shape && run.status === "completed" && run.artifactId && (
             <>
-              <button type="button" className="btn" onClick={() => setDialog("download")}>
-                <IconDownload /> Download
-              </button>
+              {artifactRes.data && (
+                <button type="button" className="btn" onClick={() => setDialog("download")}>
+                  <IconDownload /> Download
+                </button>
+              )}
               <button type="button" className="btn primary" onClick={() => setDialog("deploy")}>
                 <IconRocket /> Deploy
               </button>
@@ -147,14 +152,14 @@ export const RunDetailPage = ({ id }: { id: string }) => {
           <Checkpoints run={run} checkpointEvents={stream.timeline.filter((t) => t.kind === "checkpoint").length} onPromoted={polled.reload} hideWhenEmpty />
           <div className="split">
             <div className="stack">
-              {run.artifactId && <ArtifactCard id={run.artifactId} prefetched={artifactRes.data ?? undefined} />}
+              {run.artifactId && <ArtifactCard resource={artifactRes} />}
               <ConfigCard run={run} />
             </div>
             <Timeline items={stream.timeline} />
           </div>
         </>
       ) : (
-        <GeneralRunBody run={run} stream={stream} active={active} onPromoted={polled.reload} artifact={artifactRes.data ?? undefined} />
+        <GeneralRunBody run={run} stream={stream} active={active} onPromoted={polled.reload} artifact={artifactRes} />
       )}
 
       {dialog === "download" && shape && artifactRes.data && (
@@ -191,7 +196,7 @@ const GeneralRunBody = ({
   stream: RunStreamState;
   active: boolean;
   onPromoted: () => void;
-  artifact?: Artifact | undefined;
+  artifact: Resource<Artifact | null>;
 }) => (
   <>
     <RunStats run={run} stream={stream} />
@@ -210,7 +215,7 @@ const GeneralRunBody = ({
     <div className="split">
       <div className="stack">
         {run.evalReport && <EvalReportCard run={run} />}
-        {run.artifactId && <ArtifactCard id={run.artifactId} prefetched={artifact} />}
+        {run.artifactId && <ArtifactCard resource={artifact} />}
         <ConfigCard run={run} />
       </div>
       <Timeline items={stream.timeline} />
@@ -632,24 +637,16 @@ const EvalReportCard = ({ run }: { run: Run }) => {
 
 const LARGE_DOWNLOAD = 2 * 1024 ** 3;
 
-const ArtifactCard = ({ id, prefetched }: { id: string; prefetched?: Artifact | undefined }) => {
+const ArtifactCard = ({ resource }: { resource: Resource<Artifact | null> }) => {
   const { client } = useApi();
-  const res = useResource((signal) => (prefetched ? Promise.resolve(prefetched) : client.getArtifact(id, { signal })), [id, prefetched]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const a = prefetched ?? res.data;
+  const a = resource.data;
   const download = async (art: Artifact) => {
     setBusy(true);
     setError(null);
     try {
-      const raw = await client.downloadArtifact(art.id);
-      const blob = await new Response(raw.body).blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `${art.name}-${art.version}.grad.tar.gz`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      openUrl((await client.getArtifactDownloadUrl(art.id)).url);
     } catch (e) {
       setError(e);
     } finally {
@@ -668,7 +665,7 @@ const ArtifactCard = ({ id, prefetched }: { id: string; prefetched?: Artifact | 
         )
       }
     >
-      <ErrorBanner error={res.error ?? error} />
+      <ErrorBanner error={resource.error ?? error} {...(resource.error ? { onRetry: resource.reload } : {})} />
       {a ? (
         <div className="stack">
           <dl className="kv">
@@ -688,7 +685,7 @@ const ArtifactCard = ({ id, prefetched }: { id: string; prefetched?: Artifact | 
           <Command cmd={`grad artifacts download ${a.name}@${a.version} --output ./${a.name}`} />
         </div>
       ) : (
-        !res.error && <div className="skeleton" />
+        !resource.error && <div className="skeleton" />
       )}
     </Card>
   );

@@ -870,6 +870,13 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).not.toContain("kind import");
   });
 
+  it("renders a deep-linked eval detail page for grad evals view", async () => {
+    const { container } = await boot(undefined, "/evals/eval_1");
+    await waitFor(() => expect(container.textContent).toContain("support-compare"));
+    expect(container.textContent).toContain("grad evals get eval_1");
+    expect(container.textContent).toContain("Summary");
+  });
+
   it("renders a not-found page for unknown routes", async () => {
     const { container } = await boot(undefined, "/nope");
     await waitFor(() => expect(container.textContent).toContain("Nothing here"));

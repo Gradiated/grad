@@ -214,15 +214,21 @@ describe("run-report model", () => {
 
     // Edge cases in Go & Rust: Rust keywords, ordinal/ints scales, backtick tags, duplicate enum names
     const tricky = {
-      type: { type: "noul" as const, text: "Has `backtick`\nline?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+      type: { type: "noul" as const, text: "Has `backtick`\r\nline?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
       tier: { type: "score" as const, text: "Tier", options: ["low", "high"], levels: ["low", "high"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
       sparse: { type: "score" as const, text: "Sparse", options: ["1", "3", "5"], levels: [1, 3, 5], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+      reason: { type: "choice" as const, text: "Reason", options: ["billing, refunds", "technical"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
     };
-    expect(decisionGo("tricky", tricky as never)).toContain('grad:"ordinal"');
-    expect(decisionGo("tricky", tricky as never)).toContain("enum=1,enum=3,enum=5");
+    const trickyGo = decisionGo("tricky", tricky as never);
+    expect(trickyGo).toContain('grad:"ordinal"');
+    expect(trickyGo).toContain("enum=1,enum=3,enum=5");
+    expect(trickyGo).toContain('func (Reason) Values() []Reason { return []Reason{"billing, refunds", "technical"} }');
+    expect(trickyGo).toContain("_ = r.Data.Type");
+    expect(rGo).toContain("_ = pick.Model");
     expect(decisionRust("tricky", tricky as never)).toContain("type_: bool");
     expect(decisionRust("tricky", tricky as never)).toContain('x-grad-ordinal');
     expect(decisionRust("tricky", tricky as never)).toContain('"enum" = [1, 3, 5]');
+    expect(decisionRust("tricky", tricky as never)).toContain("/// Has `backtick` line?");
   });
 
   it("folds yes/no calibration into confidence, maps router model id, and formats axes/costs", () => {
@@ -249,6 +255,9 @@ describe("run-report model", () => {
     const axis = niceAxis([0.7, 0.95], 0.1);
     expect(axis.domain[0]).toBeLessThanOrEqual(0.7);
     expect(axis.domain[1]).toBeGreaterThanOrEqual(0.95);
+    const tinyAxis = niceAxis([0.8, 0.8000000000000002], 0.2);
+    expect(tinyAxis.ticks.length).toBeGreaterThan(1);
+    expect(tinyAxis.ticks.length).toBeLessThanOrEqual(21);
   });
 });
 

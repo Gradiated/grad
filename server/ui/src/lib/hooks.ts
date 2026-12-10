@@ -17,6 +17,8 @@ export interface Resource<T> {
   data: T | undefined;
   error: unknown;
   loading: boolean;
+  /** True while `data` is from a previous `deps` key and the active query has not resolved yet. */
+  stale: boolean;
   reload: () => void;
 }
 
@@ -27,47 +29,54 @@ export interface ResourceOptions<T> {
   cacheKey?: string | undefined;
 }
 
-/** Fetches on mount and when `deps` change; reads cache synchronously and keeps previous data while refreshing. */
+/** Fetches on mount and when `deps` change; reads cache synchronously and marks cross-key fallback data as `stale`. */
 export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[], options: ResourceOptions<T> = {}): Resource<T> => {
   const api = useContext(ApiContext);
   const depsKey = JSON.stringify(deps);
   const fullKey = options.cacheKey ? `${options.cacheKey}:${depsKey}` : undefined;
+  const activeKey = fullKey ?? depsKey;
   const store = cacheFor(api);
   const cached = fullKey && store && store.has(fullKey) ? (store.get(fullKey) as T) : undefined;
 
   const [state, setState] = useState<{ key: string; value: T } | undefined>(() =>
-    cached !== undefined ? { key: fullKey ?? depsKey, value: cached } : undefined,
+    cached !== undefined ? { key: activeKey, value: cached } : undefined,
   );
-  const [error, setError] = useState<unknown>(null);
-  const [fetching, setFetching] = useState(() => cached === undefined);
+  const [errState, setErrState] = useState<{ key: string; value: unknown } | null>(null);
+  const [fetchingKey, setFetchingKey] = useState<string | null>(() => (cached === undefined ? activeKey : null));
   const [tick, setTick] = useState(0);
   const fetchRef = useRef(fetcher);
   fetchRef.current = fetcher;
   const pollRef = useRef(options.pollMs);
   pollRef.current = options.pollMs;
 
-  // Synchronous cache hit wins immediately (0ms on nav/tab switches); otherwise keep previous data while refetching.
-  const data = cached !== undefined ? cached : state?.value;
-  const dataRef = useRef<T | undefined>(data);
-  dataRef.current = data;
+  // Error belongs only to the active query key (never carry an old query's error onto a new selection).
+  const error = errState?.key === activeKey ? errState.value : null;
+  const keyMatches = state?.key === activeKey;
+  // On a cache hit, serve immediately; on a cache miss, keep previous data for visual continuity
+  // UNLESS the new query failed (in which case drop the mismatched data immediately).
+  const stale = cached === undefined && !keyMatches && state !== undefined && !error;
+  const data = cached !== undefined ? cached : keyMatches ? state.value : error ? undefined : state?.value;
+  const currentForKey = cached !== undefined ? cached : keyMatches ? state.value : undefined;
+  const currentRef = useRef<T | undefined>(currentForKey);
+  currentRef.current = currentForKey;
 
   useEffect(() => {
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let latest: T | undefined = dataRef.current;
+    let latest: T | undefined = currentRef.current;
     const run = async (initial: boolean) => {
-      if (initial && latest === undefined) setFetching(true);
+      if (initial && latest === undefined) setFetchingKey(activeKey);
       try {
         latest = await fetchRef.current(ctrl.signal);
         if (ctrl.signal.aborted) return;
         if (fullKey && store) store.set(fullKey, latest);
-        setState({ key: fullKey ?? depsKey, value: latest });
-        setError(null);
+        setState({ key: activeKey, value: latest });
+        setErrState((prev) => (prev?.key === activeKey ? null : prev));
       } catch (e) {
         if (ctrl.signal.aborted) return;
-        setError(e);
+        setErrState({ key: activeKey, value: e });
       } finally {
-        if (!ctrl.signal.aborted) setFetching(false);
+        if (!ctrl.signal.aborted) setFetchingKey((k) => (k === activeKey ? null : k));
       }
       schedule();
     };
@@ -86,10 +95,11 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
       if (timer) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, depsKey, fullKey, tick]);
+  }, [api, activeKey, tick]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  return { data, error, loading: fetching && data === undefined, reload };
+  const loading = fetchingKey === activeKey && data === undefined;
+  return { data, error, loading, stale, reload };
 };
 
 export interface Paged<T> {
@@ -101,6 +111,8 @@ export interface PagedList<T> {
   items: T[];
   /** The first page is loading for the first time. */
   loading: boolean;
+  /** True while showing previous query's items during a query switch; pagination is disabled until fresh data lands. */
+  stale: boolean;
   error: unknown;
   reload: () => void;
   hasMore: boolean;
@@ -123,9 +135,10 @@ export const usePagedList = <T extends { id?: string | null | undefined }>(
   const first = useResource((signal) => page(undefined, signal), deps, options);
   const key = JSON.stringify(deps);
   const [older, setOlder] = useState<{ key: string; items: T[]; cursor: string | null } | null>(null);
-  const [more, setMore] = useState<{ busy: boolean; error: unknown }>({ busy: false, error: null });
+  const [more, setMore] = useState<{ key: string; busy: boolean; error: unknown }>({ key, busy: false, error: null });
   const extra = older?.key === key ? older : null;
-  const cursor = extra ? extra.cursor : (first.data?.nextCursor ?? null);
+  // Never reuse a previous query's cursor while `first.stale` is true.
+  const cursor = first.stale ? null : extra ? extra.cursor : (first.data?.nextCursor ?? null);
   const pageRef = useRef(page);
   pageRef.current = page;
 
@@ -136,27 +149,32 @@ export const usePagedList = <T extends { id?: string | null | undefined }>(
     return [...head, ...extra.items.filter((t) => !t.id || !seen.has(t.id))];
   }, [first.data, extra]);
 
+  const busy = more.key === key && more.busy;
+  const moreError = more.key === key ? more.error : null;
+
   const loadMore = useCallback(() => {
-    if (!cursor || more.busy) return;
-    setMore({ busy: true, error: null });
+    if (!cursor || busy || first.stale) return;
+    const active = key;
+    setMore({ key: active, busy: true, error: null });
     pageRef.current(cursor, undefined).then(
       (p) => {
-        setOlder((o) => ({ key, items: [...(o?.key === key ? o.items : []), ...p.data], cursor: p.nextCursor }));
-        setMore({ busy: false, error: null });
+        setOlder((o) => ({ key: active, items: [...(o?.key === active ? o.items : []), ...p.data], cursor: p.nextCursor }));
+        setMore((m) => (m.key === active ? { key: active, busy: false, error: null } : m));
       },
-      (error: unknown) => setMore({ busy: false, error }),
+      (error: unknown) => setMore((m) => (m.key === active ? { key: active, busy: false, error } : m)),
     );
-  }, [cursor, key, more.busy]);
+  }, [cursor, busy, first.stale, key]);
 
   return {
     items,
     loading: first.loading && !first.data,
+    stale: first.stale,
     error: first.error,
     reload: first.reload,
     hasMore: cursor !== null,
     loadMore,
-    loadingMore: more.busy,
-    moreError: more.error,
+    loadingMore: busy,
+    moreError,
   };
 };
 
