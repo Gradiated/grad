@@ -590,6 +590,27 @@ class PostHogQuirks(Served):
         with self.assertRaises(SourceAPIChangedError):
             self.sync(self.provider(fx2, server2))
 
+        # 5. When posthog.ai_events exists with core message columns but lacks optional columns
+        # (e.g. input_state/output_state), retry against posthog.ai_events with the available subset.
+        fx3, server3 = self.serve(PostHogFixture(), traces=1)
+        reduced_cols = ["uuid", "event", "timestamp", "distinct_id", "properties", "trace_id", "model", "input", "output_choices"]
+        orig_respond3 = fx3.respond
+
+        def reject_optional_cols(req: Any) -> tuple[int, Any, dict[str, str]]:
+            sql = req.body["query"]["query"]
+            if "SELECT * FROM posthog.ai_events LIMIT 0" in sql:
+                return 200, {"results": [], "columns": reduced_cols}, {}
+            if "input_state" in sql:
+                return 400, {"detail": "Unknown column input_state"}, {}
+            return orig_respond3(req)
+
+        fx3.respond = reject_optional_cols
+        p3 = self.provider(fx3, server3)
+        recs3, _ = self.sync(p3)
+        self.assertEqual(len(recs3), 1)
+        self.assertFalse(p3._use_events_fallback)
+        self.assertEqual(getattr(p3, "_ai_events_columns", ()), tuple(reduced_cols))
+
     def test_sync_engine_skips_empty_messages(self) -> None:
         fx, server = self.serve(PostHogFixture(), traces=1)
         fx.traces[0]["properties"].pop("$ai_input", None)

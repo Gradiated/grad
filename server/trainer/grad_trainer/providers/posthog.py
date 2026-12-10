@@ -38,6 +38,9 @@ AI_EVENTS_COLUMNS = (
     "input_tokens, output_tokens, total_tokens, total_cost_usd, latency, "
     "is_error, error, input, output, output_choices, input_state, output_state, tools"
 )
+AI_EVENTS_COLUMN_LIST = tuple(c.strip() for c in AI_EVENTS_COLUMNS.split(","))
+_AI_EVENTS_CORE_COLUMNS = frozenset({"uuid", "event", "timestamp", "distinct_id", "properties"})
+_AI_EVENTS_MSG_COLUMNS = frozenset({"input", "output", "output_choices"})
 _AI_EVENTS_RAW_KEYS = frozenset({
     "properties", "event", "uuid", "timestamp", "created_at", "distinct_id",
     "trace_id", "session_id", "span_name", "model", "provider",
@@ -134,16 +137,28 @@ class PostHogProvider(Provider):
         try:
             page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table=table)
         except SourceAPIChangedError as exc:
-            # Fall back to the legacy events table if the host lacks posthog.ai_events or any of
-            # the projected AI columns; if the schema probe passes, re-raise (e.g. invalid filter).
-            if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
-                self._use_events_fallback = True
-                self.note("PostHog host does not expose the expected posthog.ai_events schema; reading $ai_generation rows from events.")
-                where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
-                ev_page = self._events(where, "timestamp", window_start, window_end, bare_cursor, table="events")
-                next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
-                return Page(ev_page.items, next_c)
-            raise
+            # If the host lacks posthog.ai_events altogether, fall back to `events` (preserving
+            # any bare pre-upgrade events cursor). If posthog.ai_events exists with core message
+            # columns but lacks optional newer columns (e.g. input_state/output_state), retry
+            # against posthog.ai_events with the available column subset. Otherwise re-raise.
+            if table == "posthog.ai_events" and "HTTP 400" in str(exc):
+                current_cols = getattr(self, "_ai_events_columns", AI_EVENTS_COLUMN_LIST)
+                probed = self._probe_ai_events_columns()
+                if probed is None:
+                    self._use_events_fallback = True
+                    self.note("PostHog host does not expose posthog.ai_events; reading $ai_generation rows from events.")
+                    where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
+                    ev_page = self._events(where, "timestamp", window_start, window_end, bare_cursor, table="events")
+                    next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
+                    return Page(ev_page.items, next_c)
+                if probed != current_cols:
+                    self._ai_events_columns = probed
+                    where = " AND ".join(["event = '$ai_generation'", *self._where("posthog.ai_events")])
+                    page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table="posthog.ai_events")
+                else:
+                    raise
+            else:
+                raise
 
         if table != "posthog.ai_events":
             next_c = json.dumps(["events", *json.loads(page.cursor)]) if page.cursor else None
@@ -163,7 +178,18 @@ class PostHogProvider(Provider):
         # posthog.ai_events exposes model/span_name/session_id as top-level columns while retaining
         # custom properties (environment, release, user metadata) in its properties JSON column.
         f = self.query_filters
-        columns = AI_EVENTS_COLUMNS_BY_FILTER if table == "posthog.ai_events" else COLUMNS_BY_FILTER
+        if table == "posthog.ai_events":
+            avail = set(getattr(self, "_ai_events_columns", AI_EVENTS_COLUMN_LIST))
+            columns = {
+                **COLUMNS_BY_FILTER,
+                **{
+                    k: AI_EVENTS_COLUMNS_BY_FILTER[k]
+                    for k, col in (("model", "model"), ("name", "span_name"), ("session_id", "session_id"))
+                    if col in avail
+                },
+            }
+        else:
+            columns = COLUMNS_BY_FILTER
         where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in columns.items() if f.get(key)]
         where += [f"properties.{k} = {_quote(v)}" for k, v in f.metadata.items() if IDENTIFIER.match(k)]
         return where
@@ -173,23 +199,29 @@ class PostHogProvider(Provider):
             "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor, table="events",
         )
 
-    def _supports_ai_events(self) -> bool:
-        cached = getattr(self, "_ai_events_supported", None)
-        if cached is not None:
+    def _probe_ai_events_columns(self) -> tuple[str, ...] | None:
+        cached = getattr(self, "_ai_events_probed", ...)
+        if cached is not ...:
             return cached
         project = self.require_project()
         try:
-            self.http.post(
+            body = self.http.post(
                 f"/api/projects/{project}/query/",
-                {"query": {"kind": "HogQLQuery", "query": f"SELECT {AI_EVENTS_COLUMNS} FROM posthog.ai_events LIMIT 0"}},
+                {"query": {"kind": "HogQLQuery", "query": "SELECT * FROM posthog.ai_events LIMIT 0"}},
             )
-            self._ai_events_supported = True
-            return True
         except SourceAPIChangedError as exc:
             if "HTTP 400" in str(exc):
-                self._ai_events_supported = False
-                return False
+                self._ai_events_probed = None
+                return None
             raise
+        raw_cols = body.get("columns") if isinstance(body, dict) else None
+        available = {str(c) for c in raw_cols} if isinstance(raw_cols, list) else set()
+        matched = tuple(c for c in AI_EVENTS_COLUMN_LIST if c in available)
+        if _AI_EVENTS_CORE_COLUMNS <= set(matched) and (_AI_EVENTS_MSG_COLUMNS & set(matched)):
+            self._ai_events_probed = matched
+            return matched
+        self._ai_events_probed = AI_EVENTS_COLUMN_LIST
+        return AI_EVENTS_COLUMN_LIST
 
     def _supports_force_blocking(self) -> bool:
         cached = getattr(self, "_force_blocking_supported", None)
@@ -220,7 +252,11 @@ class PostHogProvider(Provider):
         else:
             lower = f"{field} >= '{_literal(since)}'"
         upper = f" AND {field} < '{_literal(until)}'" if until else ""
-        select_columns = AI_EVENTS_COLUMNS if table == "posthog.ai_events" else EVENTS_COLUMNS
+        select_columns = (
+            ", ".join(getattr(self, "_ai_events_columns", AI_EVENTS_COLUMN_LIST))
+            if table == "posthog.ai_events"
+            else EVENTS_COLUMNS
+        )
         sql = (
             f"SELECT {select_columns} FROM {table} WHERE {where} AND {lower}{upper} "
             f"ORDER BY {field} ASC, toString(uuid) ASC LIMIT {self.page_size}"

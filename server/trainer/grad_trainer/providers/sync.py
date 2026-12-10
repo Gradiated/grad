@@ -188,6 +188,8 @@ class SyncEngine:
         self._seen: dict[str, bytes] = {}
         self._trace_times: dict[str, str] = {}
         self._trace_revs: dict[str, dict[str, tuple[int, int, str]]] = {}
+        self._trace_score_keys: dict[str, set[str]] = {}
+        self._trace_has_expected: set[str] = set()
         self._capped_rids: set[str] = set()
         self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
@@ -280,10 +282,16 @@ class SyncEngine:
         if not is_usable(record):
             prev_ts = self._trace_times.get(rid)
             rec_ts = record.get("timestamp")
-            if not (prev_ts and rec_ts and str(rec_ts) < prev_ts) and (
-                record.get("scores") or record.get("expected_output") is not None
-            ):
-                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), rec_ts))
+            scores = record.get("scores") or {}
+            expected = record.get("expected_output")
+            if prev_ts and rec_ts and str(rec_ts) < prev_ts:
+                # Preserve non-conflicting score names without overwriting feedback from a newer trace row.
+                seen_keys = self._trace_score_keys.get(rid, ())
+                scores = {k: v for k, v in scores.items() if k not in seen_keys}
+                if rid in self._trace_has_expected:
+                    expected = None
+            if scores or expected is not None:
+                self._add_score(ScoreUpdate(rid, scores, expected, rec_ts))
             if rid not in self._seen:
                 self._pending_skips.add(rid)
             return
@@ -317,6 +325,10 @@ class SyncEngine:
             self._result.traces += 1
         self._seen[rid] = digest
         self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
+        if record.get("scores"):
+            self._trace_score_keys.setdefault(rid, set()).update(record["scores"])
+        if record.get("expected_output") is not None:
+            self._trace_has_expected.add(rid)
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
