@@ -20,7 +20,7 @@ from ..segments import passes_score_filter, record_to_row
 from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
 from .langfuse_manifest import LangfuseManifestProvider
-from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects, revision_key
+from .raw import ProviderObject, content_hash, raw_record, read_objects, revision_key
 from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY, SETTLE
 
 PROBE = "_grad_provider_revisions"

@@ -100,6 +100,7 @@ class PostHogProvider(Provider):
         window_end = self.window_end()
         mode: str | None = None
         inner_cursor = cursor
+        bare_cursor: str | None = None
         if cursor:
             parsed_cursor = json.loads(cursor)
             if isinstance(parsed_cursor, list) and len(parsed_cursor) >= 2 and parsed_cursor[0] == "events_legacy":
@@ -118,7 +119,9 @@ class PostHogProvider(Provider):
             elif isinstance(parsed_cursor, list) and len(parsed_cursor) == 2:
                 # A bare [timestamp, uuid] cursor came from pre-upgrade `events` pagination.
                 # Restart `posthog.ai_events` from `window_start` so stripped generations earlier
-                # in the window are repaired (MergeSync deduplicates already-stored rows).
+                # in the window are repaired (MergeSync deduplicates already-stored rows), while
+                # preserving the bare cursor if this host falls back to `events`.
+                bare_cursor = cursor
                 if self._use_events_fallback:
                     mode = "events"
                     inner_cursor = cursor
@@ -131,14 +134,13 @@ class PostHogProvider(Provider):
         try:
             page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table=table)
         except SourceAPIChangedError as exc:
-            # Only fall back to the legacy events table if the host actually lacks the
-            # posthog.ai_events table; if the table exists and a column query returned 400,
-            # fail loudly instead of silently reading stripped Cloud events.
+            # Fall back to the legacy events table if the host lacks posthog.ai_events or any of
+            # the projected AI columns; if the schema probe passes, re-raise (e.g. invalid filter).
             if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
-                self.note("PostHog host does not expose posthog.ai_events; reading $ai_generation rows from events.")
+                self.note("PostHog host does not expose the expected posthog.ai_events schema; reading $ai_generation rows from events.")
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
-                ev_page = self._events(where, "timestamp", window_start, window_end, None, table="events")
+                ev_page = self._events(where, "timestamp", window_start, window_end, bare_cursor, table="events")
                 next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
                 return Page(ev_page.items, next_c)
             raise
@@ -179,7 +181,7 @@ class PostHogProvider(Provider):
         try:
             self.http.post(
                 f"/api/projects/{project}/query/",
-                {"query": {"kind": "HogQLQuery", "query": "SELECT uuid FROM posthog.ai_events LIMIT 0"}},
+                {"query": {"kind": "HogQLQuery", "query": f"SELECT {AI_EVENTS_COLUMNS} FROM posthog.ai_events LIMIT 0"}},
             )
             self._ai_events_supported = True
             return True

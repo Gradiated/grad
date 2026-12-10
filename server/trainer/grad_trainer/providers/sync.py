@@ -278,8 +278,12 @@ class SyncEngine:
                 self._leave_out(rid, "sampled_out")
             return
         if not is_usable(record):
-            if record.get("scores") or record.get("expected_output") is not None:
-                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            prev_ts = self._trace_times.get(rid)
+            rec_ts = record.get("timestamp")
+            if not (prev_ts and rec_ts and str(rec_ts) < prev_ts) and (
+                record.get("scores") or record.get("expected_output") is not None
+            ):
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), rec_ts))
             if rid not in self._seen:
                 self._pending_skips.add(rid)
             return
