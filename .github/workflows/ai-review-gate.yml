@@ -65,7 +65,7 @@ jobs:
         github.event.workflow_run.actor.login != 'dependabot[bot]' &&
         github.event.workflow_run.pull_requests[0] != null &&
         github.event.workflow_run.pull_requests[0].base.ref == 'main')
-    uses: Gradiated/ai-review/.github/workflows/review.yml@3651540099cfccd089dfe219962b114117b7aa26 # v1.3.6
+    uses: Gradiated/ai-review/.github/workflows/review.yml@49de775745c5bdb0c16eeacf3f073136464a8011 # v1.4.0
     # Exactly the permissions review.yml's jobs request. ai-review's CI calls
     # review.yml with this same grant, so a release that needed more would fail
     # there before any caller pins it. As in v1.2.1, reviews, approvals and
