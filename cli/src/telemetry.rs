@@ -188,15 +188,21 @@ impl TelemetrySession {
                     return None;
                 }
                 let install_id = generate_uuid_v4()?;
+                // Ensure the config directory is writable (with 0700 on Unix)
+                // before printing so read-only environments don't repeat the notice.
+                if ensure_private_config_dir(&path).is_err() {
+                    return None;
+                }
+                if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+                    return None;
+                }
                 let fresh = TelemetryState {
                     enabled: true,
                     install_id,
                     notice_shown: true,
                     first_event_sent: false,
                 };
-                if create_state_exclusive(&path, &fresh).is_ok() {
-                    let _ = writeln!(std::io::stderr(), "{NOTICE_LINE}");
-                }
+                let _ = create_state_exclusive(&path, &fresh);
                 return None;
             }
             LoadedState::Existing(s) => s,
@@ -210,9 +216,13 @@ impl TelemetrySession {
             if !can_show_notice {
                 return None;
             }
-            if update_state_if_enabled(&path, |s| s.notice_shown = true) {
-                let _ = writeln!(std::io::stderr(), "{NOTICE_LINE}");
+            if ensure_private_config_dir(&path).is_err() {
+                return None;
             }
+            if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+                return None;
+            }
+            let _ = update_state_if_enabled(&path, |s| s.notice_shown = true);
             return None;
         }
 
@@ -531,14 +541,40 @@ fn is_opted_out_file(state_path: &Path) -> bool {
     opt_out_sentinel_path(state_path).is_some_and(|p| p.exists())
 }
 
+fn ensure_private_config_dir(file_path: &Path) -> std::io::Result<()> {
+    let parent = file_path.parent().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
+    })?;
+    let existed = parent.exists();
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+fn tighten_file_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 fn write_opted_out_file(state_path: &Path) -> std::io::Result<()> {
     let sentinel = opt_out_sentinel_path(state_path).ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
     })?;
-    if let Some(parent) = sentinel.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&sentinel, b"disabled\n")
+    ensure_private_config_dir(&sentinel)?;
+    std::fs::write(&sentinel, b"disabled\n")?;
+    tighten_file_mode(&sentinel);
+    Ok(())
 }
 
 fn remove_opted_out_file(state_path: &Path) -> std::io::Result<()> {
@@ -571,10 +607,7 @@ fn load_state(path: &Path) -> LoadedState {
 }
 
 fn create_state_exclusive(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
-    })?;
-    std::fs::create_dir_all(parent)?;
+    ensure_private_config_dir(path)?;
     let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -583,6 +616,7 @@ fn create_state_exclusive(path: &Path, state: &TelemetryState) -> std::io::Resul
     f.write_all(body.as_bytes())?;
     f.write_all(b"\n")?;
     f.sync_all()?;
+    tighten_file_mode(path);
     Ok(())
 }
 
@@ -600,10 +634,10 @@ fn update_state_if_enabled(path: &Path, mutate: impl FnOnce(&mut TelemetryState)
 }
 
 fn save_state_atomic(path: &Path, state: &TelemetryState) -> std::io::Result<()> {
+    ensure_private_config_dir(path)?;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
     })?;
-    std::fs::create_dir_all(parent)?;
     let body = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
     let suffix = generate_uuid_v4().unwrap_or_else(|| format!("{}", std::process::id()));
     let tmp = parent.join(format!(".telemetry.{suffix}.tmp"));
@@ -612,6 +646,7 @@ fn save_state_atomic(path: &Path, state: &TelemetryState) -> std::io::Result<()>
         f.write_all(body.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        tighten_file_mode(&tmp);
         Ok(())
     })();
     if let Err(err) = write_res {

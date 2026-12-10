@@ -174,6 +174,16 @@ fn main() -> ExitCode {
             }
         );
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
+    if matches!(cli.command, Command::InternalTelemetrySend) {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(telemetry::run_detached_sender());
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let started = std::time::Instant::now();
@@ -207,7 +217,12 @@ fn main() -> ExitCode {
             if !e.silent {
                 print_error_styled(e, json_errors, plain);
             }
-            ExitCode::from(e.exit.clamp(0, 255) as u8)
+            let code = if (1..=255).contains(&e.exit) {
+                e.exit as u8
+            } else {
+                output::EXIT_ERROR as u8
+            };
+            ExitCode::from(code)
         }
     };
     rt.shutdown_background();
