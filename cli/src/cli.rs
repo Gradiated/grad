@@ -3,50 +3,185 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-pub const EXIT_CODES: &str = "\
-Exit codes:
-  0    success
-  1    error (network, server, timeout, checksum, local I/O)
-  2    usage error (bad flags or arguments, invalid local file, bad config)
-  3    authentication or permission error (401/403)
-  4    not found (404)
-  5    conflict or validation error (409/422)
-  6    capability unavailable on this server (inference_unavailable, secrets_unavailable)
-  7    run, eval or import finished unsuccessfully (failed, cancelled; runs also stopped_budget, stopped_balance)
-  8    eval gate: a model regressed against the baseline (--max-drop)
-  9    agent eval: more rollouts failed than --max-error-rate (an environment or endpoint fault, not a regression)
-  130  interrupted (Ctrl-C); a started run keeps going on the server";
+pub fn help_styles() -> clap::builder::Styles {
+    use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
+    Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(AnsiColor::Cyan.on_default())
+        .placeholder(Style::new().dimmed())
+        .context(Style::new().dimmed())
+        .valid(AnsiColor::Green.on_default() | Effects::BOLD)
+        .invalid(AnsiColor::Red.on_default() | Effects::BOLD)
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+}
 
-const MAIN_AFTER: &str = "\
-Configuration (highest precedence first):
-  --api-key / --base-url flags
-  --profile NAME or GRADIATED_PROFILE (a profile saved by `grad login`)
-  GRADIATED_API_KEY / GRADIATED_BASE_URL environment variables
-  the 'default' profile in $XDG_CONFIG_HOME/gradiated/config.json
-  https://api.gradiated.com
+pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Data & integrations",
+        &["datasets", "integrations", "sources"],
+    ),
+    (
+        "Training",
+        &[
+            "train",
+            "runs",
+            "models",
+            "artifacts",
+            "checkpoints",
+            "deploy",
+            "check",
+        ],
+    ),
+    (
+        "Account & tools",
+        &[
+            "login",
+            "logout",
+            "whoami",
+            "config",
+            "keys",
+            "usage",
+            "ui",
+            "docs",
+            "doctor",
+            "completion",
+        ],
+    ),
+    ("Local", &["local"]),
+];
 
-Pass --json to any command for one machine-readable envelope on stdout
-({\"ok\": true, \"data\": ...}); errors are {\"ok\": false, \"error\": {...}} on stderr.
+/// Subcommands intentionally hidden from root `--help` (and completions) while remaining callable.
+#[cfg(test)]
+const HIDDEN_ROOT_COMMANDS: &[&str] = &[
+    "eval", "evals", "envs", "proxy", "tools", "import", "imports", "render",
+];
 
-Documentation:
-  grad <command> --help                  Command usage and options
-  grad docs list                         List offline articles
-  grad docs search resume checkpoint     Search the training documentation
+pub const G_LOGO: [&str; 6] = [
+    "  ▄████████",
+    "▄██▀▀▀▀▀▀▀▀",
+    "███     ▄▄▄",
+    "███   ▄████",
+    "▀▀▀███████▀",
+    "   ▀▀▀▀▀▀  ",
+];
 
-Quickstart:
-  grad local up && export GRADIATED_PROFILE=local
-  grad import ./support_traces.jsonl --dataset support-prod
-  grad train --dataset support-prod --name support-router --recipe router --plan
-  grad train --dataset support-prod --name support-router --recipe router --wait
-  grad artifacts download support-router@latest --output ./support-router
-";
+/// Render the grouped, styled root `grad --help` output directly from clap metadata.
+pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let version = cmd.get_version().unwrap_or(env!("CARGO_PKG_VERSION"));
+    let about = cmd.get_about().map(ToString::to_string).unwrap_or_default();
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[0]));
+    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[1]));
+    let _ = writeln!(
+        out,
+        "  {}    {}  {}",
+        paint.white_bold(G_LOGO[2]),
+        paint.white_bold("grad"),
+        paint.dim(format!("v{version}"))
+    );
+    let _ = writeln!(out, "  {}    {}", paint.white_bold(G_LOGO[3]), about);
+    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[4]));
+    let _ = writeln!(out, "  {}", paint.white_bold(G_LOGO[5]));
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "{} {} {} {}",
+        paint.bold("Usage:"),
+        paint.cyan("grad"),
+        paint.dim("[OPTIONS]"),
+        paint.dim("<COMMAND>")
+    );
+
+    let sub_width = ROOT_HELP_GROUPS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .map(|n| n.len())
+        .max()
+        .unwrap_or(0);
+
+    for (heading, names) in ROOT_HELP_GROUPS {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", paint.bold(format!("{heading}:")));
+        for name in *names {
+            if let Some(sub) = cmd.get_subcommands().find(|s| s.get_name() == *name) {
+                let desc = sub.get_about().map(ToString::to_string).unwrap_or_default();
+                let pad = " ".repeat(sub_width.saturating_sub(name.len()));
+                let _ = writeln!(out, "  {}{}  {}", paint.cyan(name), pad, desc);
+            }
+        }
+    }
+
+    let mut opt_rows: Vec<(String, usize, String)> = Vec::new();
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() || matches!(arg.get_id().as_str(), "help" | "version") {
+            continue;
+        }
+        let Some(long) = arg.get_long() else {
+            continue;
+        };
+        let mut label = paint.cyan(format!("--{long}"));
+        let mut plain_len = 2 + long.len();
+        if arg.get_action().takes_values() {
+            let val = arg
+                .get_value_names()
+                .and_then(|v| v.first())
+                .map(|s| s.as_str())
+                .unwrap_or("VALUE");
+            let placeholder = format!(" <{val}>");
+            plain_len += placeholder.len();
+            label.push_str(&paint.dim(placeholder));
+        }
+        let mut desc = arg.get_help().map(ToString::to_string).unwrap_or_default();
+        if let Some(env) = arg.get_env() {
+            let _ = write!(
+                desc,
+                " {}",
+                paint.dim(format!("[env: {}]", env.to_string_lossy()))
+            );
+        }
+        opt_rows.push((label, plain_len, desc));
+    }
+    opt_rows.push((
+        format!("{}, {}", paint.cyan("-h"), paint.cyan("--help")),
+        "-h, --help".len(),
+        "Print help".into(),
+    ));
+    opt_rows.push((
+        format!("{}, {}", paint.cyan("-V"), paint.cyan("--version")),
+        "-V, --version".len(),
+        "Print version".into(),
+    ));
+
+    let opt_width = opt_rows.iter().map(|(_, len, _)| *len).max().unwrap_or(0);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", paint.bold("Global options:"));
+    for (label, len, desc) in opt_rows {
+        let pad = " ".repeat(opt_width.saturating_sub(len));
+        let _ = writeln!(out, "  {}{}  {}", label, pad, desc);
+    }
+
+    let _ = writeln!(out);
+    let _ = write!(
+        out,
+        "{}{}{}",
+        paint.dim("Run "),
+        paint.cyan("grad <command> --help"),
+        paint.dim(" for details and examples.")
+    );
+    out
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "grad",
     version,
-    about = "Train, evaluate and download models on Gradiated (Cloud or self-hosted)",
-    after_help = format!("{}\n{}", MAIN_AFTER, EXIT_CODES),
+    about = "Turn production traces into small models that do one job well.",
+    styles = help_styles(),
     disable_help_subcommand = false
 )]
 pub struct Cli {
@@ -59,7 +194,7 @@ pub struct Cli {
 
 #[derive(Args, Clone, Default)]
 pub struct Global {
-    /// API base URL (default: GRADIATED_BASE_URL, the profile, then https://api.gradiated.com)
+    /// API server URL (default: https://api.gradiated.com)
     #[arg(
         long,
         global = true,
@@ -68,7 +203,7 @@ pub struct Global {
     )]
     pub base_url: Option<String>,
 
-    /// API key; prefer `grad login` or GRADIATED_API_KEY (flags are visible in `ps`)
+    /// API key (prefer `grad login` or GRADIATED_API_KEY)
     #[arg(
         long,
         global = true,
@@ -77,7 +212,7 @@ pub struct Global {
     )]
     pub api_key: Option<String>,
 
-    /// Use a profile saved by `grad login` (wins over GRADIATED_* env vars)
+    /// Saved profile from `grad login`
     #[arg(
         long,
         global = true,
@@ -88,15 +223,16 @@ pub struct Global {
     )]
     pub profile: Option<String>,
 
-    /// Print one JSON envelope on stdout (errors as JSON on stderr)
+    /// Emit JSON output
     #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
 
-    /// Follow runs with plain lines instead of the full-screen view
+    /// Plain text output; disable interactive TUI
     #[arg(
         long,
         global = true,
         env = "GRAD_NO_TUI",
+        hide_env_values = true,
         value_parser = clap::builder::FalseyValueParser::new(),
         help_heading = "Global options"
     )]
@@ -117,7 +253,7 @@ impl std::fmt::Debug for Global {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Browse and search the articles bundled with this release
+    /// Browse and search offline documentation
     #[command(
         args_conflicts_with_subcommands = true,
         after_help = "\
@@ -133,20 +269,23 @@ Examples:
         action: Option<DocsCmd>,
     },
 
-    /// Reuse hosted MCP tool names and JSON arguments from the CLI
-    #[command(after_help = "\
+    /// Call hosted MCP tools directly
+    #[command(
+        hide = true,
+        after_help = "\
 Prefer native CLI commands for terminal workflows, including scripts.
 For example: grad runs examples RUN_ID --fold report --limit 10
 
 Use grad tools when you already have MCP tool names or JSON arguments.
 Calls go directly to the configured Grad API using the CLI's credentials.
-Run grad tools describe TOOL to find the native command when available.")]
+Run grad tools describe TOOL to find the native command when available."
+    )]
     Tools {
         #[command(subcommand)]
         action: ToolsCmd,
     },
 
-    /// Sign in (device code, opening your browser) or save an API key
+    /// Sign in via browser or save an API key
     #[command(after_help = "\
 Examples:
   grad login                                   # Cloud: a device code, confirmed in your browser; self-hosted: prompts for an API key
@@ -159,13 +298,13 @@ Examples:
 Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")]
     Login(LoginArgs),
 
-    /// Revoke OAuth session (if any) and remove saved credentials for a profile
+    /// Revoke session and remove saved credentials
     Logout,
 
-    /// Show the authenticated workspace, auth kind, deployment mode, and server capabilities
+    /// Show active workspace, auth, and server info
     Whoami,
 
-    /// Show how the CLI is configured (base URL, key source, profile)
+    /// Show active CLI configuration
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
@@ -178,22 +317,24 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: ModelsCmd,
     },
 
-    /// Create, push, render, score, filter, import and view datasets
+    /// Create, push, render, score, filter, and import datasets
     #[command(alias = "dataset")]
     Datasets {
         #[command(subcommand)]
         action: DatasetsCmd,
     },
 
-    /// Scaffold, push, pull, manage, verify and shell into environments (Harbor & sandbox bundles)
-    #[command(aliases = ["env", "environment", "environments"])]
+    /// Build, push, pull, and verify Harbor & sandbox environments
+    #[command(hide = true, aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
         action: EnvsCmd,
     },
 
-    /// Upload a trace export (JSONL, JSON or Parquet) and import it into a dataset (shortcut for `grad datasets import file`)
-    #[command(after_help = "\
+    /// Upload traces into a dataset
+    #[command(
+        hide = true,
+        after_help = "\
 Examples:
   grad import ./support_traces.jsonl --dataset support-prod
   grad import ./traces.parquet --format otel --dataset support-prod --json
@@ -201,19 +342,22 @@ Examples:
 --format takes a file format (auto, jsonl, json, parquet) or a parser
 (grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
 braintrust, langsmith). The file is streamed, never loaded into memory.
-Imports run on a trainer worker; the command waits for it unless --no-wait.")]
+Imports run on a trainer worker; the command waits for it unless --no-wait."
+    )]
     Import(ImportArgs),
 
-    /// List, get and wait on dataset import jobs
+    /// List, inspect, and wait on dataset import jobs
+    #[command(hide = true)]
     Imports {
         #[command(subcommand)]
         action: ImportsCmd,
     },
 
-    /// Preview chat-template rendering and loss masks (shortcut for `grad datasets render`)
+    /// Preview chat-template rendering and loss masks
+    #[command(hide = true)]
     Render(RenderArgs),
 
-    /// Plan (--plan) or start a training run (shortcut for `grad runs create`)
+    /// Plan or start a training run
     #[command(after_help = "\
 Examples:
   grad train --dataset support-prod --name support-router --recipe router --plan
@@ -227,7 +371,7 @@ Examples:
 --wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
 
-    /// Plan, create, list, get, view, follow and control managed runs and interactive trainers
+    /// Manage training runs and interactive trainers
     #[command(
         alias = "run",
         after_help = "\
@@ -250,8 +394,9 @@ final state as a checkpoint."
         action: RunsCmd,
     },
 
-    /// Plan (--plan) or start an evaluation (shortcut for `grad evals create`)
+    /// Plan or start an evaluation
     #[command(
+        hide = true,
         args_conflicts_with_subcommands = true,
         subcommand_negates_reqs = true,
         after_help = "\
@@ -267,28 +412,31 @@ Code scorers run in your process: use the Python SDK for those."
     )]
     Eval(Box<EvalTop>),
 
-    /// Plan, create, list, get, view and manage evaluations
-    #[command(after_help = "\
+    /// Manage and inspect evaluations
+    #[command(
+        hide = true,
+        after_help = "\
 Examples:
   grad evals plan --models qwen/qwen3-8b,sql-agent@latest --dataset sql-eval-holdout
   grad evals create --name sql-baseline --models qwen/qwen3-8b,sql-agent@latest \\
     --dataset sql-eval-holdout --rubric ./rubric.yaml --baseline qwen/qwen3-8b --wait
   grad evals list
   grad evals get eval_01J...
-  grad evals failures eval_01J... --model sql-agent@latest")]
+  grad evals failures eval_01J... --model sql-agent@latest"
+    )]
     Evals {
         #[command(subcommand)]
         action: EvalsCmd,
     },
 
-    /// List, get, view, download, upload and import immutable artifacts
+    /// Download, upload, and manage model artifacts
     #[command(alias = "artifact")]
     Artifacts {
         #[command(subcommand)]
         action: ArtifactsCmd,
     },
 
-    /// Gradiated Cloud: publish an artifact as a served model version, test it on serving, and promote it
+    /// Publish, test, and promote a model artifact
     #[command(after_help = "\
 Examples:
   grad deploy ticket-triage@latest             # publish as <org>/ticket-triage, wait, promote
@@ -309,7 +457,7 @@ promotes only when you pass --promote and the smoke check passes.
 Gradiated Cloud only: a self-hosted server trains models but doesn't serve them.")]
     Deploy(DeployArgs),
 
-    /// Gradiated Cloud: check your decision schema or router candidates against a deployed version (for CI)
+    /// Validate a deployed model's schema or router candidates
     #[command(after_help = "\
 Examples:
   grad check support-triage --schema triage.schema.json      # the production version
@@ -322,21 +470,21 @@ structurally from what the deployed version was trained on (a question, type, op
 or level count); wording differences are warnings. See docs/MODEL_CONTRACTS.md.")]
     Check(CheckArgs),
 
-    /// Get, view, update TTL/metadata or promote active checkpoints
+    /// Inspect, update, and promote active checkpoints
     #[command(alias = "checkpoint")]
     Checkpoints {
         #[command(subcommand)]
         action: CheckpointsCmd,
     },
 
-    /// Manage scoped workspace API keys
+    /// Manage workspace API keys
     #[command(alias = "key")]
     Keys {
         #[command(subcommand)]
         action: KeysCmd,
     },
 
-    /// Billed usage: totals, kinds and top runs and evals for a period (`summary` or `list`)
+    /// View billed usage summary and breakdown
     #[command(
         args_conflicts_with_subcommands = true,
         after_help = "\
@@ -356,7 +504,7 @@ off-policy distill run's teacher answers)."
     )]
     Usage(UsageTop),
 
-    /// Connect Langfuse, LangSmith, Hugging Face, W&B, ... (credentials are write-only)
+    /// Connect Langfuse, LangSmith, Hugging Face, W&B, and more
     #[command(after_help = "\
 Examples:
   grad integrations add langfuse --from-env     # LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY
@@ -378,7 +526,7 @@ only ever sent to the integration's host.")]
         action: IntegrationsCmd,
     },
 
-    /// Sync traces and feedback from an observability tool into a dataset
+    /// Sync traces and feedback from connected integrations
     #[command(after_help = "\
 Examples:
   grad integrations add langfuse --from-env
@@ -406,7 +554,7 @@ key (`grad integrations update NAME`) resumes it.")]
         action: SourcesCmd,
     },
 
-    /// Open the web UI in a browser
+    /// Open the web UI in your browser
     #[command(after_help = "\
 Examples:
   grad ui                         # the runs page
@@ -422,7 +570,7 @@ with this profile's key: it goes once in the URL fragment, which browsers never
 send to the server, and is never printed. BROWSER overrides the browser command.")]
     Ui(UiArgs),
 
-    /// Diagnose config, credentials, server reachability, Docker, hardware and SDK parity
+    /// Diagnose config, auth, Docker, and hardware
     #[command(after_help = "\
 Examples:
   grad doctor
@@ -430,7 +578,7 @@ Examples:
   grad doctor --json")]
     Doctor,
 
-    /// Print a shell completion script (bash, zsh, fish, elvish or powershell)
+    /// Generate shell completions
     #[command(
         visible_alias = "completions",
         after_help = "\
@@ -450,8 +598,10 @@ Examples:
         action: LocalCmd,
     },
 
-    /// Start a local loopback OpenAI + Anthropic proxy for BYO evals and trajectory capture
-    #[command(after_help = "\
+    /// Start a local OpenAI/Anthropic proxy for BYO evals
+    #[command(
+        hide = true,
+        after_help = "\
 Examples:
   grad proxy --out ./trajectories.jsonl
   grad proxy --port 8787 --system-prompt-file ./candidate.txt --out ./eval.jsonl
@@ -459,7 +609,8 @@ Examples:
 
 Point any agent or eval harness at the printed OPENAI_BASE_URL / ANTHROPIC_BASE_URL
 (or session-scoped /s/<session_id>/v1/...). Frontier BYOK headers pass through directly
-with 0% markup and are never logged or written to --out.")]
+with 0% markup and are never logged or written to --out."
+    )]
     Proxy(ProxyArgs),
 }
 
@@ -695,6 +846,11 @@ Without --table or --json, prints one JSON record per line.")]
     Import {
         #[command(subcommand)]
         source: DatasetImportCmd,
+    },
+    /// List, inspect, and wait on dataset import jobs
+    Imports {
+        #[command(subcommand)]
+        action: ImportsCmd,
     },
     /// Score each record's own answer with a rubric (billed like an eval); the scores become the next version
     #[command(after_help = "\
@@ -2669,6 +2825,40 @@ mod tests {
         let mut missing = Vec::new();
         walk(&cmd, "grad", &mut missing);
         assert!(missing.is_empty(), "missing help: {:#?}", missing);
+    }
+
+    #[test]
+    fn every_root_subcommand_is_in_a_help_group() {
+        let cmd = Cli::command();
+        let actual: std::collections::BTreeSet<&str> = cmd
+            .get_subcommands()
+            .filter(|s| s.get_name() != "help")
+            .map(|s| s.get_name())
+            .collect();
+        let mut accounted = std::collections::BTreeSet::new();
+        for (_, names) in ROOT_HELP_GROUPS {
+            for name in *names {
+                assert!(
+                    accounted.insert(*name),
+                    "duplicate subcommand in ROOT_HELP_GROUPS: {name}"
+                );
+            }
+        }
+        for name in HIDDEN_ROOT_COMMANDS {
+            assert!(
+                accounted.insert(*name),
+                "command appears in both ROOT_HELP_GROUPS and HIDDEN_ROOT_COMMANDS: {name}"
+            );
+            let sub = cmd
+                .get_subcommands()
+                .find(|s| s.get_name() == *name)
+                .unwrap_or_else(|| panic!("unknown hidden command: {name}"));
+            assert!(sub.is_hide_set(), "expected {name} to have hide = true");
+        }
+        assert_eq!(
+            actual, accounted,
+            "ROOT_HELP_GROUPS + HIDDEN_ROOT_COMMANDS out of sync with Command"
+        );
     }
 
     #[test]

@@ -103,6 +103,10 @@ impl Paint {
         self.wrap("1", s)
     }
 
+    pub fn white_bold(&self, s: impl Display) -> String {
+        self.wrap("1;97", s)
+    }
+
     pub fn dim(&self, s: impl Display) -> String {
         self.wrap("2", s)
     }
