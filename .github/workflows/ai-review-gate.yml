@@ -8,6 +8,8 @@ on:
     types: [completed]
   issue_comment:
     types: [created]
+  pull_request_review_comment:
+    types: [created]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
@@ -30,13 +32,15 @@ on:
 permissions: {}
 
 concurrency:
-  # Isolate issue_comment and cancelled/fork/Dependabot/non-main workflow_run
-  # events so unauthorized or skipped runs never collide with or cancel an
-  # in-flight PR review.
+  # Isolate issue_comment, pull_request_review_comment and cancelled/fork/
+  # Dependabot/non-main workflow_run events so unauthorized or skipped runs never
+  # collide with or cancel an in-flight PR review, and replies on different PRs
+  # never cancel each other.
   group: >-
     ${{
       github.event_name == 'schedule' && 'ai-review-sweep' ||
       (github.event_name == 'issue_comment' && format('ai-review-comment-{0}', github.event.comment.id) ||
+      (github.event_name == 'pull_request_review_comment' && format('ai-review-reply-{0}', github.event.comment.id) ||
         (github.event_name == 'workflow_run' &&
           !(github.event.workflow_run.conclusion == 'success' &&
             github.event.workflow_run.event == 'pull_request' &&
@@ -45,7 +49,7 @@ concurrency:
             github.event.workflow_run.pull_requests[0] != null &&
             github.event.workflow_run.pull_requests[0].base.ref == 'main') &&
           format('ai-review-run-{0}', github.event.workflow_run.id) ||
-          format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr)))
+          format('ai-review-gate-{0}', github.event.workflow_run.pull_requests[0].number || inputs.pr))))
     }}
   cancel-in-progress: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.actor.login != 'dependabot[bot]' && github.event.workflow_run.pull_requests[0] != null && github.event.workflow_run.pull_requests[0].base.ref == 'main' }}
 
@@ -59,7 +63,7 @@ jobs:
         github.event.workflow_run.actor.login != 'dependabot[bot]' &&
         github.event.workflow_run.pull_requests[0] != null &&
         github.event.workflow_run.pull_requests[0].base.ref == 'main')
-    uses: Gradiated/ai-review/.github/workflows/review.yml@23438b6a5d6cb989ef180fade26d410d214da34d # v1.2.1
+    uses: Gradiated/ai-review/.github/workflows/review.yml@b10c7f84a06f39e9cb4b87cb08f4299c5f1ae15f # main, 2026-12-10
     permissions:
       actions: write
       contents: read
