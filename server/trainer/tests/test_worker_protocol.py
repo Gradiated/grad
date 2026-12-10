@@ -1244,3 +1244,23 @@ class WorkerTokenTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue().count("cannot read GRAD_WORKER_TOKEN_FILE"), 1)
         (Path(self.tmp.name) / "absent").write_text("  ")
         self.assertIsNone(missing())
+
+    def test_max_jobs_exits_cleanly_after_reaching_limit(self) -> None:
+        worker = worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "1", "GRAD_POLL_INTERVAL_S": "0.01"})
+        self.assertEqual(worker.max_jobs, 1)
+        results = iter([None, {"status": "completed"}, {"status": "completed"}])
+        calls = 0
+
+        def fake_run_once() -> dict[str, str] | None:
+            nonlocal calls
+            calls += 1
+            return next(results)
+
+        worker.run_once = fake_run_once  # type: ignore[method-assign]
+        self.assertEqual(worker.serve_forever(), 0)
+        self.assertEqual(calls, 2)
+
+        unlimited = worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "0"})
+        self.assertIsNone(unlimited.max_jobs)
+        with self.assertRaises(ValueError):
+            worker_from_env({"GRAD_SERVER_URL": "http://127.0.0.1:1", "GRAD_MAX_JOBS": "-1"})

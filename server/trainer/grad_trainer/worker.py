@@ -545,6 +545,7 @@ class TrainerWorker:
         termination_notice: str | None = None,
         gpu: dict[str, Any] | None | bool = True,
         stall_min_s: float = 1800.0,
+        max_jobs: int | None = None,
     ) -> None:
         unknown = sorted(set(kinds) - set(JOB_KINDS))
         if not kinds or unknown:
@@ -587,6 +588,9 @@ class TrainerWorker:
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
+        if max_jobs is not None and max_jobs < 0:
+            raise ValueError(f"max_jobs must be >= 0; got {max_jobs}")
+        self.max_jobs: int | None = max_jobs if max_jobs else None
         self._exit: Callable[[int], None] = os._exit
         self._shutdown = threading.Event()
         self._current: _JobState | None = None
@@ -962,6 +966,7 @@ class TrainerWorker:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
+        jobs_run = 0
         while not self._shutdown.is_set():
             try:
                 result = self.run_once()
@@ -992,6 +997,15 @@ class TrainerWorker:
             delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
             if result is None:
                 self._shutdown.wait(self.poll_interval_s)
+                continue
+            jobs_run += 1
+            if self.max_jobs is not None and jobs_run >= self.max_jobs:
+                _log(
+                    f"completed max_jobs={self.max_jobs}; exiting cleanly",
+                    jobs_run=jobs_run,
+                    max_jobs=self.max_jobs,
+                )
+                return 0
         return 0
 
     # -- shared helpers -------------------------------------------------------
@@ -1785,6 +1799,7 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         reclaim_grace_s=float(env.get("GRAD_RECLAIM_GRACE_SECONDS", "25")),
         termination_notice=env.get("GRAD_TERMINATION_NOTICE") or None,
         gpu=_gpu_from_env(env.get("GRAD_WORKER_GPU")),
+        max_jobs=int(env["GRAD_MAX_JOBS"]) if env.get("GRAD_MAX_JOBS", "").strip() else None,
     )
 
 
