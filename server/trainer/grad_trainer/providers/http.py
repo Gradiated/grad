@@ -219,12 +219,15 @@ class HttpClient:
             raise SourceHostBlockedError(f"source host {host} must use https")
         # Prefer IPv4 over IPv6 so IPv4-only clusters don't fail immediately with ENETUNREACH on
         # dual-stack hosts whose AAAA addresses sort ahead of their A records (e.g. 2600:... < 52....).
-        # If a previously working IP for this host/port is still in the vetted results, try it first
-        # so IPv6-only clusters don't pay an IPv4 connect timeout on every page.
-        ordered = [str(ip) for ip in sorted(addrs, key=lambda ip: (ip.version != 4, str(ip)))]
+        # Cap to at most 2 IPv4 + 2 IPv6 addresses per attempt so CDN-fronted hosts with many
+        # records don't starve or multiply connect timeouts, while keeping the last working IP first.
+        v4 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version == 4), key=str)]
+        v6 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version != 4), key=str)]
+        ordered = v4[:2] + v6[:2]
         preferred = self._preferred_ips.get((host, parts.port))
-        if preferred and preferred in ordered:
-            ordered.remove(preferred)
+        if preferred and preferred in (v4 + v6):
+            if preferred in ordered:
+                ordered.remove(preferred)
             ordered.insert(0, preferred)
         return ordered
 
@@ -271,7 +274,9 @@ class HttpClient:
         watchdog.start()
         too_slow = f"{parts.hostname} took longer than {budget:.0f}s for one page"
         started = self.clock()
-        connect_budget = min(budget, self.connect_timeout_s)
+        # Give the primary/preferred IP the full connect_timeout_s, and cap total connect time
+        # across fallback IPs to 2x connect_timeout_s so slow/unreachable hosts fail promptly.
+        connect_budget = min(budget, self.connect_timeout_s * 2)
         host_key = (str(parts.hostname).lower(), parts.port)
         conn: http.client.HTTPConnection | None = None
         connected_ip: str | None = None
@@ -286,7 +291,7 @@ class HttpClient:
                 if idx > 0 and connect_left <= 0:
                     assert first_err is not None
                     raise first_err
-                per_ip_timeout = max(0.05, min(remaining, connect_left / max(1, len(ips) - idx)))
+                per_ip_timeout = min(self.connect_timeout_s, remaining, connect_left)
                 conn = cls(str(parts.hostname), parts.port, ip, per_ip_timeout)
                 active_conn[0] = conn
                 try:

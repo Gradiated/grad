@@ -185,7 +185,9 @@ class SyncEngine:
         self._until = now - SETTLE
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
-        self._skipped_rids: set[str] = set()
+        self._trace_times: dict[str, str] = {}
+        self._capped_rids: set[str] = set()
+        self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
         self._scores: dict[str, ScoreUpdate] = {}
         if full:
@@ -207,6 +209,9 @@ class SyncEngine:
         scores = Prefetch(pages(p.fetch_scores, scores_since, max_pages=self.max_pages))
         try:
             trace_resume = self._drain(traces, lambda raw: self._take_trace(raw, traces_since))
+            for _ in self._pending_skips:
+                self._skip("no messages")
+            self._pending_skips.clear()
             score_resume = self._drain(scores, lambda raw: self._take_score(raw, wm.get("scores")))
         finally:
             traces.close()
@@ -259,17 +264,9 @@ class SyncEngine:
             return
         rid = str(record["id"])
         if self._seen.get(rid) == LEFT_OUT:
-            return  # a page boundary read again
-        if not is_usable(record):
-            if not sampled(rid, self.sample_rate):
-                self._leave_out(rid, "sampled_out")
-                return
-            if record.get("scores") or record.get("expected_output") is not None:
+            if rid in self._capped_rids and (record.get("scores") or record.get("expected_output") is not None):
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
-            if rid not in self._seen and rid not in self._skipped_rids:
-                self._skipped_rids.add(rid)
-                self._skip("no trace id or no messages")
-            return
+            return  # a page boundary read again
         filters = self.provider.filters
         if not filters.matches(record):
             self._leave_out(rid, "filtered")
@@ -277,11 +274,22 @@ class SyncEngine:
         if not sampled(rid, self.sample_rate):
             self._leave_out(rid, "sampled_out")
             return
+        if not is_usable(record):
+            if record.get("scores") or record.get("expected_output") is not None:
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            if rid not in self._seen:
+                self._pending_skips.add(rid)
+            return
         if rid not in self._seen and self.max_records is not None and self._result.traces >= self.max_records:
             # Over the budget: no new content, but feedback on a trace synced before still lands.
             if record.get("scores") or record.get("expected_output") is not None:
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            self._capped_rids.add(rid)
             self._leave_out(rid, "capped")
+            return
+        prev_ts = self._trace_times.get(rid)
+        rec_ts = record.get("timestamp")
+        if prev_ts and rec_ts and str(rec_ts) < prev_ts:
             return
         rule = filters.score_rule()
         if rule:
@@ -289,12 +297,12 @@ class SyncEngine:
         digest = _digest(record)
         if self._seen.get(rid) == digest:
             return
-        if rid in self._skipped_rids:
-            self._skipped_rids.discard(rid)
-            self._result.skipped = max(0, self._result.skipped - 1)
+        self._pending_skips.discard(rid)
         if rid not in self._seen:
             self._result.traces += 1
         self._seen[rid] = digest
+        if rec_ts:
+            self._trace_times[rid] = str(rec_ts)
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
