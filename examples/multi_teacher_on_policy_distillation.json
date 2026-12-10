@@ -1,0 +1,15 @@
+{
+  "domains": {
+    "math": {
+      "teacher": "math-grpo@latest",
+      "prompts": ["Give only the product of 7 and 9.", "Give only the sum of 18 and 25."],
+      "eval": [{"prompt": "Give only the product of 8 and 6.", "answer": "48"}]
+    },
+    "extraction": {
+      "teacher": "extraction-grpo@latest",
+      "prompts": ["Return only the invoice ID from 'Invoice AX-418 was paid today.'", "Return only the invoice ID from 'Please reissue invoice QP-210.'"],
+      "eval": [{"prompt": "Return only the invoice ID from 'Marked invoice KD-372 overdue.'", "answer": "KD-372"}]
+    }
+  },
+  "general_eval": [{"prompt": "What is the capital of Italy? Reply with only the city name.", "answer": "Rome"}]
+}
