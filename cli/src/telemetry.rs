@@ -344,56 +344,127 @@ impl TelemetrySession {
         };
 
         // Spawn a detached child process that delivers the event with a 5s
-        // timeout while the parent CLI exits immediately. All stdio is routed
-        // to null (payload goes via env var) so no pipes are inherited.
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("__telemetry-send")
-            .env("GRAD_TELEMETRY_JOB_JSON", job_json)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        // timeout while the parent CLI exits immediately.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("__telemetry-send")
+                .env("GRAD_TELEMETRY_JOB_JSON", job_json)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let _ = cmd.spawn();
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            // Clear HANDLE_FLAG_INHERIT on this process's std handles before
-            // spawning so a Windows caller capturing grad's stdout/stderr pipes
-            // does not wait for the detached telemetry worker to exit.
-            disable_windows_std_handle_inheritance();
-            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-            cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+            spawn_detached_windows(&exe, &job_json);
         }
-        let _ = cmd.spawn();
+        #[cfg(not(any(unix, windows)))]
+        {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("__telemetry-send")
+                .env("GRAD_TELEMETRY_JOB_JSON", job_json)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = cmd.spawn();
+        }
     }
 }
 
 #[cfg(windows)]
-fn disable_windows_std_handle_inheritance() {
+fn spawn_detached_windows(exe: &Path, job_json: &str) {
     use std::ffi::c_void;
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
-        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
-    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: GetStdHandle/SetHandleInformation are standard Win32 APIs;
-        // we check for null and INVALID_HANDLE_VALUE before clearing the flag.
+    let app_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut cmd_wide: Vec<u16> = Vec::new();
+    cmd_wide.push(b'"' as u16);
+    cmd_wide.extend(exe.as_os_str().encode_wide());
+    cmd_wide.extend("\" __telemetry-send\0".encode_utf16());
+
+    // Set the payload env var in the process environment right before exit;
+    // `b_inherit_handles = 0` ensures zero handles (including any caller
+    // stdout/stderr capture pipes) are inherited by the detached worker.
+    std::env::set_var("GRAD_TELEMETRY_JOB_JSON", job_json);
+
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    // SAFETY: All pointers are valid null-terminated UTF-16 buffers or zeroed
+    // Win32 structs for the duration of the call; `b_inherit_handles = 0`.
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0, // bInheritHandles = FALSE: inherit zero handles
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok != 0 {
         unsafe {
-            let handle = GetStdHandle(std_handle);
-            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
-            }
+            let _ = CloseHandle(pi.h_thread);
+            let _ = CloseHandle(pi.h_process);
         }
     }
 }
