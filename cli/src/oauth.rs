@@ -1333,6 +1333,12 @@ impl LoginSessionBinding {
             *guard = refresh_at;
         }
     }
+
+    fn defer_proactive_refresh(&self, now: SystemTime, delay: Duration) {
+        if let Ok(mut guard) = self.proactive_refresh_at.lock() {
+            *guard = Some(now + delay);
+        }
+    }
 }
 
 /// Transparently refresh an expiring OAuth profile before making API calls.
@@ -1351,13 +1357,14 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
 /// user/workspace/org identity) so a profile re-bound to another server, user, or workspace
 /// mid-command never leaks or switches identities.
 ///
-/// Reuses a newer non-expired access token already written to disk for the same session
-/// instead of performing a redundant refresh-token rotation.
+/// Runs the refresh-and-persist step in a detached Tokio task so cancelling the caller's
+/// request future (e.g. Ctrl-C or `tokio::select!`) never discards a rotated single-use
+/// refresh token before it reaches `config.json`.
 pub async fn refresh_login_token(
-    global: &crate::cli::Global,
-    binding: &LoginSessionBinding,
+    global: crate::cli::Global,
+    binding: std::sync::Arc<LoginSessionBinding>,
     force: bool,
-    current_token: Option<&str>,
+    current_token: Option<String>,
 ) -> CliResult<Option<String>> {
     if binding.is_disabled() {
         return Ok(None);
@@ -1365,18 +1372,41 @@ pub async fn refresh_login_token(
     if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
         return Ok(None);
     }
-    let (outcome, token) =
-        ensure_fresh_token_for(global, Some(binding), force, current_token).await?;
-    match outcome {
-        RefreshOutcome::Refreshed => Ok(token),
-        RefreshOutcome::StillValid => {
-            if token.as_deref().is_some() && token.as_deref() != current_token {
-                Ok(token)
-            } else {
+    let handle = tokio::spawn(async move {
+        let result =
+            ensure_fresh_token_for(&global, Some(&binding), force, current_token.as_deref()).await;
+        match result {
+            Ok((RefreshOutcome::Refreshed, token)) => Ok(token),
+            Ok((RefreshOutcome::StillValid, token)) => {
+                if token.is_some() && token != current_token {
+                    Ok(token)
+                } else {
+                    Ok(None)
+                }
+            }
+            Ok((RefreshOutcome::NotApplicable, _)) => {
+                binding.disable();
                 Ok(None)
             }
+            Err(err) => {
+                if matches!(
+                    err.code.as_str(),
+                    "invalid_grant" | "oauth_missing_token_endpoint"
+                ) {
+                    binding.disable();
+                } else {
+                    binding.defer_proactive_refresh(SystemTime::now(), Duration::from_secs(30));
+                }
+                Err(err)
+            }
         }
-        RefreshOutcome::NotApplicable => Ok(None),
+    });
+    match handle.await {
+        Ok(res) => res,
+        Err(e) => Err(CliError::general(
+            "oauth_refresh_failed",
+            format!("OAuth refresh task panicked: {}", e),
+        )),
     }
 }
 

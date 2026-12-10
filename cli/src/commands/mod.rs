@@ -75,14 +75,9 @@ impl Ctx {
                         let g = global.clone();
                         let b = binding.clone();
                         async move {
-                            crate::oauth::refresh_login_token(
-                                &g,
-                                &b,
-                                force,
-                                current_token.as_deref(),
-                            )
-                            .await
-                            .map_err(|e| e.message)
+                            crate::oauth::refresh_login_token(g, b, force, current_token)
+                                .await
+                                .map_err(|e| e.message)
                         }
                     },
                 );
