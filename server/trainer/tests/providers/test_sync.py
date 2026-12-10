@@ -119,6 +119,8 @@ class EngineTests(unittest.TestCase):
         from grad_trainer.providers.base import SourceSpec
 
         class MultiGen(Scripted):
+            multi_generation_traces = True
+
             def __init__(self, rows: list[dict[str, Any]], filters: dict[str, Any] | None = None) -> None:
                 Provider.__init__(self, SourceSpec(filters=filters or {}))
                 self.trace_pages, self.score_pages = [Page(rows)], [Page([])]

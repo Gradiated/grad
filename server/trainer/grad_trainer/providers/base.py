@@ -135,6 +135,10 @@ class Provider(ABC):
     # True: the provider returns Page.resume (an opaque cursor) and the engine stores that as
     # the watermark instead of a timestamp.
     cursor_watermark: ClassVar[bool] = False
+    # True: a trace arrives as multiple per-generation rows (e.g. PostHog $ai_generation events
+    # streamed from ai_events followed by legacy events), so SyncEngine skips empty-message
+    # rows and prevents older/lower-revision generations from overwriting newer ones.
+    multi_generation_traces: ClassVar[bool] = False
     # The filter keys this provider accepts (grad-server returns 422 for any other), and the
     # ones it sends to the provider's API. The engine applies every common key after fetching.
     filter_keys: ClassVar[frozenset[str]] = COMMON_FILTERS

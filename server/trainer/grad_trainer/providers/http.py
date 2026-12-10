@@ -224,8 +224,8 @@ class HttpClient:
         # Rotate within each address family and alternate the leading family on retries so every
         # attempt keeps one IPv4 and one IPv6 in the first two slots (within the 2x connect budget)
         # while still reaching every vetted address if earlier ones fail fast.
-        v4 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version == 4), key=str)]
-        v6 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version != 4), key=str)]
+        v4 = sorted((ip for ip, addr in zip(ips, addrs) if addr.version == 4), key=str)
+        v6 = sorted((ip for ip, addr in zip(ips, addrs) if addr.version != 4), key=str)
         host_key = (host.lower(), parts.port)
         with self._pace_lock:
             shift = self._attempt_offset.get(host_key, 0)

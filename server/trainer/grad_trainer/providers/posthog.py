@@ -88,6 +88,7 @@ class PostHogProvider(Provider):
     page_size = 1000  # HogQL allows 50k; events carry whole conversations
     requests_per_minute = 40  # 2400 queries per hour per project
     pushdown_filters = frozenset({*COLUMNS_BY_FILTER, "metadata", "from", "to"})
+    multi_generation_traces = True
     _use_events_fallback: bool = False
 
     def auth_headers(self, secret: str) -> dict[str, str]:

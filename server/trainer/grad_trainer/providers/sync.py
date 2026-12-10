@@ -271,15 +271,16 @@ class SyncEngine:
             if rid in self._capped_rids and filters.matches(record) and (record.get("scores") or record.get("expected_output") is not None):
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return  # a page boundary read again
+        multi_gen = self.provider.multi_generation_traces
         if not filters.matches(record):
-            if rid not in self._seen and is_usable(record):
+            if not multi_gen or (rid not in self._seen and is_usable(record)):
                 self._leave_out(rid, "filtered")
             return
         if not sampled(rid, self.sample_rate):
-            if rid not in self._seen:
+            if not multi_gen or rid not in self._seen:
                 self._leave_out(rid, "sampled_out")
             return
-        if not is_usable(record):
+        if multi_gen and not is_usable(record):
             prev_ts = self._trace_times.get(rid)
             rec_ts = record.get("timestamp")
             scores = record.get("scores") or {}
@@ -306,29 +307,32 @@ class SyncEngine:
         rec_ts = record.get("timestamp")
         obj_id = identifier(raw.get("id") or raw.get("uuid") or raw.get("score_id"))
         rec_rev = revision_key(self.provider.object_revision(raw))
-        same_ts = prev_ts is not None and rec_ts is not None and str(rec_ts) == prev_ts
-        revs_for_ts = self._trace_revs.get(rid) if same_ts else None
-        same_obj_older_rev = bool(
-            revs_for_ts and obj_id is not None and obj_id in revs_for_ts and rec_rev < revs_for_ts[obj_id]
-        )
-        if (prev_ts and rec_ts and str(rec_ts) < prev_ts) or same_obj_older_rev:
-            return
+        if multi_gen:
+            same_ts = prev_ts is not None and rec_ts is not None and str(rec_ts) == prev_ts
+            revs_for_ts = self._trace_revs.get(rid) if same_ts else None
+            same_obj_older_rev = bool(
+                revs_for_ts and obj_id is not None and obj_id in revs_for_ts and rec_rev < revs_for_ts[obj_id]
+            )
+            if (prev_ts and rec_ts and str(rec_ts) < prev_ts) or same_obj_older_rev:
+                return
         rule = filters.score_rule()
         if rule:
             record["metadata"] = {**(record.get("metadata") or {}), SCORE_FILTER: rule}
         digest = _digest(record)
         if self._seen.get(rid) == digest:
-            self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
+            if multi_gen:
+                self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
             return
         self._pending_skips.discard(rid)
         if rid not in self._seen:
             self._result.traces += 1
         self._seen[rid] = digest
-        self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
-        if record.get("scores"):
-            self._trace_score_keys.setdefault(rid, set()).update(record["scores"])
-        if record.get("expected_output") is not None:
-            self._trace_has_expected.add(rid)
+        if multi_gen:
+            self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
+            if record.get("scores"):
+                self._trace_score_keys.setdefault(rid, set()).update(record["scores"])
+            if record.get("expected_output") is not None:
+                self._trace_has_expected.add(rid)
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
