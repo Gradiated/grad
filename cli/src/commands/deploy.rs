@@ -235,7 +235,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     };
     if will_promote {
         if spinner.is_active() {
-            spinner.set_message("Running serving smoke check & promoting to production");
+            spinner.set_message("Promoting to production");
         }
         loop {
             match deployments()
@@ -429,18 +429,12 @@ fn format_deploy_lines(s: &DeploySummary<'_>, paint: Paint) -> Vec<String> {
         lines.push(format!("    {line}"));
     }
 
-    if matches!(
-        s.artifact.format,
-        ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle
-    ) {
+    if !s.python.is_empty() {
         lines.push(String::new());
         lines.push(format!("  {}", paint.dim("Python:")));
+        lines.push(String::new());
         for line in s.python.lines() {
-            if line.is_empty() {
-                lines.push(String::new());
-            } else {
-                lines.push(format!("    {line}"));
-            }
+            lines.push(line.to_string());
         }
     }
 
@@ -509,6 +503,10 @@ mod tests {
         assert!(
             plain.contains("      -d '{\"model\":\"acme/yoda\""),
             "{plain}"
+        );
+        assert!(
+            plain.contains("\nimport os\nfrom openai import OpenAI\n"),
+            "python snippet must be printed at column 0:\n{plain}"
         );
 
         let colored = format_deploy_lines(&summary, Paint::colored()).join("\n");

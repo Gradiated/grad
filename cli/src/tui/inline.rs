@@ -4,15 +4,19 @@
 //!
 //! Uses only the terminal's native ANSI palette (no painted background, dimmed
 //! secondary text, cyan accent, green success, yellow warnings/env vars, red
-//! errors) so light and dark themes both work cleanly. `NO_COLOR`, `--plain`,
-//! `--json`, `TERM=dumb`, and non-TTY streams disable color and animations.
+//! errors) so light and dark themes both work cleanly.
+//!
+//! - `--plain` or `GRAD_NO_TUI=1` disables inline spinners and ANSI styling for
+//!   plain line-oriented output.
+//! - `NO_COLOR=1` disables ANSI colors while keeping layout and inline progress.
+//! - `--json`, `TERM=dumb`, and non-TTY streams disable both color and spinners.
 
 use std::fmt::Display;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crossterm::terminal;
 use tokio::sync::watch;
 
 use crate::output::{thousands, Out};
@@ -185,9 +189,96 @@ pub fn highlight_curl(curl: &str, model: &str, paint: Paint) -> String {
         .join("\n")
 }
 
+/// Collapse line breaks / control chars to single spaces and truncate to `max_cols` visible
+/// columns while preserving complete ANSI SGR sequences (resetting if truncated mid-style).
+pub(crate) fn fit_single_line(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            sanitized.push(c);
+            sanitized.push(chars.next().unwrap());
+            for sc in chars.by_ref() {
+                sanitized.push(sc);
+                if ('@'..='~').contains(&sc) {
+                    break;
+                }
+            }
+        } else if matches!(c, '\r' | '\n' | '\t') {
+            sanitized.push(' ');
+        } else if !c.is_control() {
+            sanitized.push(c);
+        }
+    }
+
+    let visible = count_visible(&sanitized);
+    if visible <= max_cols {
+        return sanitized;
+    }
+
+    let limit = max_cols.saturating_sub(1);
+    let mut out = String::with_capacity(sanitized.len());
+    let mut seen = 0usize;
+    let mut has_ansi = false;
+    let mut chars = sanitized.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            has_ansi = true;
+            out.push(c);
+            out.push(chars.next().unwrap());
+            for sc in chars.by_ref() {
+                out.push(sc);
+                if ('@'..='~').contains(&sc) {
+                    break;
+                }
+            }
+        } else if seen < limit {
+            out.push(c);
+            seen += 1;
+        } else {
+            break;
+        }
+    }
+    if has_ansi {
+        out.push_str("\x1b[0m");
+    }
+    out.push('…');
+    out
+}
+
+fn count_visible(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for sc in chars.by_ref() {
+                if ('@'..='~').contains(&sc) {
+                    break;
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn spinner_max_msg_cols() -> usize {
+    // Prefix is `"  ⠋ "` (4 columns); leave 1 trailing column so the cursor never auto-wraps.
+    let cols = terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
+    cols.saturating_sub(5)
+}
+
 /// A transient single-line spinner on stderr that clears itself cleanly on finish or drop.
+///
+/// The active flag and all stderr writes/clears are serialized under one `Mutex` so a
+/// background tick can never overwrite the final cleared line or subsequent stdout output.
 pub struct Spinner {
-    active: Arc<AtomicBool>,
+    active: Arc<Mutex<bool>>,
     tx: Option<watch::Sender<String>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -198,19 +289,19 @@ impl Spinner {
     pub fn start(out: &Out, plain: bool, message: impl Into<String>) -> Self {
         if !spinner_enabled(out, plain) {
             return Self {
-                active: Arc::new(AtomicBool::new(false)),
+                active: Arc::new(Mutex::new(false)),
                 tx: None,
                 task: None,
             };
         }
         let paint = Paint::for_stderr(out, plain);
         let initial = message.into();
-        let active = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(Mutex::new(true));
         let (tx, rx) = watch::channel(initial.clone());
 
-        write_spinner_line(SPINNER_FRAMES[0], &initial, paint);
+        write_spinner_line_locked(&active, SPINNER_FRAMES[0], &initial, paint);
 
-        let flag = active.clone();
+        let guard = active.clone();
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(SPINNER_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -218,22 +309,33 @@ impl Spinner {
             tick.tick().await;
             let mut idx = 1usize;
             let mut rx = rx;
-            while flag.load(Ordering::SeqCst) {
+            loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        if !flag.load(Ordering::SeqCst) {
+                        let msg = rx.borrow().clone();
+                        if !write_spinner_line_locked(
+                            &guard,
+                            SPINNER_FRAMES[idx % SPINNER_FRAMES.len()],
+                            &msg,
+                            paint,
+                        ) {
                             break;
                         }
-                        let msg = rx.borrow().clone();
-                        write_spinner_line(SPINNER_FRAMES[idx % SPINNER_FRAMES.len()], &msg, paint);
                         idx = idx.wrapping_add(1);
                     }
                     changed = rx.changed() => {
-                        if changed.is_err() || !flag.load(Ordering::SeqCst) {
+                        if changed.is_err() {
                             break;
                         }
                         let msg = rx.borrow().clone();
-                        write_spinner_line(SPINNER_FRAMES[idx % SPINNER_FRAMES.len()], &msg, paint);
+                        if !write_spinner_line_locked(
+                            &guard,
+                            SPINNER_FRAMES[idx % SPINNER_FRAMES.len()],
+                            &msg,
+                            paint,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
@@ -247,7 +349,7 @@ impl Spinner {
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+        self.active.lock().map(|g| *g).unwrap_or(false)
     }
 
     pub fn set_message(&self, message: impl Into<String>) {
@@ -261,15 +363,22 @@ impl Spinner {
     }
 
     fn clear(&mut self) {
-        let was_active = self.active.swap(false, Ordering::SeqCst);
         self.tx.take();
+        let was_active = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *active;
+            *active = false;
+            if prev {
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r\x1b[2K");
+                let _ = err.flush();
+            }
+            prev
+        };
         if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        if was_active {
-            let mut err = std::io::stderr().lock();
-            let _ = write!(err, "\r\x1b[2K");
-            let _ = err.flush();
+            if was_active {
+                task.abort();
+            }
         }
     }
 }
@@ -280,10 +389,16 @@ impl Drop for Spinner {
     }
 }
 
-fn write_spinner_line(frame: &str, msg: &str, paint: Paint) {
+fn write_spinner_line_locked(active: &Mutex<bool>, frame: &str, msg: &str, paint: Paint) -> bool {
+    let guard = active.lock().unwrap_or_else(|e| e.into_inner());
+    if !*guard {
+        return false;
+    }
+    let fitted = fit_single_line(msg, spinner_max_msg_cols());
     let mut err = std::io::stderr().lock();
-    let _ = write!(err, "\r\x1b[2K  {} {}", paint.cyan(frame), msg);
+    let _ = write!(err, "\r\x1b[2K  {} {}", paint.cyan(frame), fitted);
     let _ = err.flush();
+    true
 }
 
 #[cfg(test)]
@@ -358,5 +473,18 @@ mod tests {
         assert!(colored.contains("\x1b[2m-d\x1b[0m"));
         assert!(colored.contains("\x1b[33m$GRADIATED_API_KEY\x1b[0m"));
         assert!(colored.contains("\"model\":\"\x1b[36macme/yoda\x1b[0m\""));
+    }
+
+    #[test]
+    fn fit_single_line_sanitizes_newlines_and_truncates_ansi_safely() {
+        assert_eq!(
+            fit_single_line("line1\nline2\r\tmore", 40),
+            "line1 line2  more"
+        );
+        assert_eq!(fit_single_line("abcdefghij", 6), "abcde…");
+        let styled = format!("Fetching {}", Paint::colored().dim("very-long-repo-name"));
+        let fitted = fit_single_line(&styled, 16);
+        assert_eq!(count_visible(&fitted), 16);
+        assert!(fitted.ends_with("\x1b[0m…"), "{fitted:?}");
     }
 }

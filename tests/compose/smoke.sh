@@ -65,11 +65,11 @@ for i in $(seq 0 23); do
   printf '{"session_id":"s%s","messages":[{"role":"user","content":"Reset my password %s"},{"role":"assistant","content":"Open Settings, then Security."}]}\n' "$i" "$i"
 done > support_traces.jsonl
 "$GRAD" import ./support_traces.jsonl --dataset support-prod | tee import.out
-grep -q "imported 24 records" import.out || fail "import"
+grep -q "24 imported" import.out || fail "import"
 TRAIN=(--dataset support-prod --name support-sft --recipe sft --model test/tiny-qwen3 --batch-size 8)
 "$GRAD" train "${TRAIN[@]}" --plan
 "$GRAD" train "${TRAIN[@]}" --max-cost-usd 5 --wait | tee train.out
-grep -q "Exported artifact support-sft@" train.out || fail "train"
+grep -Eq "artifact[[:space:]]+support-sft@" train.out || fail "train"
 "$GRAD" artifacts download support-sft@latest --output ./support-sft
 test -f support-sft/adapter_config.json && test -f support-sft/adapter_model.safetensors || fail "artifact files"
 printf -- '- name: nonempty\n  kind: validator\n  validator: non_empty\n- name: overlap\n  kind: judge\n  model: test/tiny-judge\n' > rubric.yaml
@@ -95,10 +95,10 @@ grep -q "support-sft@" eval-results.out || fail "eval results"
 
 step "README quickstart: a router on examples/support_traces.jsonl (dev models)"
 "$GRAD" import "$ROOT/examples/support_traces.jsonl" --dataset support-traces | tee readme-import.out
-grep -q "imported 96 records" readme-import.out || fail "README import"
+grep -q "96 imported" readme-import.out || fail "README import"
 "$GRAD" train --dataset support-traces --name support-router --recipe router --model test/tiny-qwen3 \
   --set rubric=resolved --max-cost-usd 1 --wait | tee router.out
-grep -q "Exported artifact support-router@" router.out || fail "README router"
+grep -Eq "artifact[[:space:]]+support-router@" router.out || fail "README router"
 "$GRAD" artifacts download support-router@latest --output ./support-router
 test -f support-router/router_config.json || fail "router artifact files"
 

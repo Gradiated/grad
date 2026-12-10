@@ -889,13 +889,23 @@ fn format_hf_fetching(
     config: Option<&str>,
     paint: Paint,
 ) -> String {
-    let detail = match (config, split) {
-        (Some(c), Some(s)) => format!("(config: {c}, split: {s})"),
-        (Some(c), None) => format!("(config: {c})"),
-        (None, Some(s)) => format!("(split: {s})"),
-        (None, None) => "(split: train)".to_string(),
-    };
-    format!("Fetching hf://{repo} {}", paint.dim(detail))
+    match (config, split) {
+        (Some(c), Some(s)) => {
+            format!(
+                "Fetching hf://{repo} {}",
+                paint.dim(format!("(config: {c}, split: {s})"))
+            )
+        }
+        (Some(c), None) => format!(
+            "Fetching hf://{repo} {}",
+            paint.dim(format!("(config: {c})"))
+        ),
+        (None, Some(s)) => format!(
+            "Fetching hf://{repo} {}",
+            paint.dim(format!("(split: {s})"))
+        ),
+        (None, None) => format!("Fetching hf://{repo}"),
+    }
 }
 
 fn import_known_total(job: &ImportJob, hint: Option<&ImportHint>) -> Option<i64> {
@@ -969,43 +979,39 @@ fn import_poll_interval(attempt: u32) -> Duration {
     }
 }
 
-fn is_transient_poll_error(e: &grad_sdk::Error) -> bool {
-    matches!(
-        e,
-        grad_sdk::Error::Connection { .. }
-            | grad_sdk::Error::Timeout { .. }
-            | grad_sdk::Error::RateLimit(_)
-    ) || e.status() >= 500
-}
-
 async fn wait_import_animated(
     ctx: &Ctx,
     c: &Client,
-    initial: &ImportJob,
+    id: &str,
+    initial: Option<&ImportJob>,
     timeout: Duration,
     hint: Option<&ImportHint>,
     existing_spinner: Option<Spinner>,
 ) -> CliResult<ImportJob> {
     let out = &ctx.out;
     let paint = Paint::for_stderr(out, ctx.global.plain);
+    let initial_label = initial
+        .map(|job| import_progress_label(job, hint, paint))
+        .unwrap_or_else(|| format!("Waiting for import {id}"));
     let spinner = match existing_spinner {
         Some(s) => {
-            s.set_message(import_progress_label(initial, hint, paint));
+            s.set_message(initial_label);
             s
         }
-        None => Spinner::start(
-            out,
-            ctx.global.plain,
-            import_progress_label(initial, hint, paint),
-        ),
+        None => Spinner::start(out, ctx.global.plain, initial_label),
     };
+    let wait_opts = WaitOptions::default().timeout(timeout);
     let started = Instant::now();
     let deadline = started + timeout;
     let mut attempt = 0u32;
-    let mut last_status = initial.status.as_str().to_string();
+    let mut transient_errors = 0u32;
+    let mut last_status = initial
+        .map(|job| job.status.as_str().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
     loop {
-        match c.imports().get(&initial.id).await {
+        match c.imports().get(id).await {
             Ok(job) => {
+                transient_errors = 0;
                 last_status = job.status.as_str().to_string();
                 match job.status {
                     ImportStatus::Completed => {
@@ -1044,7 +1050,9 @@ async fn wait_import_animated(
                     }
                 }
             }
-            Err(e) if is_transient_poll_error(&e) => {}
+            Err(e) if e.is_transient() && transient_errors < wait_opts.max_transient_errors => {
+                transient_errors += 1;
+            }
             Err(e) => {
                 spinner.finish();
                 return Err(e.into());
@@ -1054,7 +1062,7 @@ async fn wait_import_animated(
             spinner.finish();
             return Err(grad_sdk::Error::WaitTimeout {
                 what: "import".into(),
-                id: initial.id.clone(),
+                id: id.to_string(),
                 status: last_status,
                 after: started.elapsed(),
             }
@@ -1088,7 +1096,7 @@ async fn finish_import(
     ));
     let timeout = Duration::from_secs(wait.timeout);
     let done = if spinner_enabled(out, ctx.global.plain) {
-        wait_import_animated(ctx, c, &job, timeout, hint, spinner).await?
+        wait_import_animated(ctx, c, &job.id, Some(&job), timeout, hint, spinner).await?
     } else {
         if let Some(s) = spinner {
             s.finish();
@@ -1100,8 +1108,8 @@ async fn finish_import(
     out.done(&done)
 }
 
-pub(crate) fn print_import(out: &Out, j: &ImportJob) {
-    print_import_styled(out, false, j, None);
+pub(crate) fn print_import(out: &Out, plain: bool, j: &ImportJob) {
+    print_import_styled(out, plain, j, None);
 }
 
 fn format_import_source(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) -> String {
@@ -1112,11 +1120,7 @@ fn format_import_source(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) 
                 .get("repo")
                 .and_then(Value::as_str)
                 .unwrap_or(&j.dataset);
-            let split = j
-                .source
-                .get("split")
-                .and_then(Value::as_str)
-                .or(Some("train"));
+            let split = j.source.get("split").and_then(Value::as_str);
             let config = j.source.get("config").and_then(Value::as_str);
             let suffix = match (config, split) {
                 (Some(c), Some(s)) => format!(" ({c} · {s})"),
@@ -1124,7 +1128,11 @@ fn format_import_source(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) 
                 (None, Some(s)) => format!(" ({s})"),
                 (None, None) => String::new(),
             };
-            format!("hf://{repo}{}", paint.dim(suffix))
+            if suffix.is_empty() {
+                format!("hf://{repo}")
+            } else {
+                format!("hf://{repo}{}", paint.dim(suffix))
+            }
         }
         Some("benchmark") => {
             let b = j
@@ -1149,12 +1157,17 @@ fn format_import_source(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) 
                 config,
                 ..
             }) => {
-                let s = split.as_deref().unwrap_or("train");
-                let suffix = match config.as_deref() {
-                    Some(c) => format!(" ({c} · {s})"),
-                    None => format!(" ({s})"),
+                let suffix = match (config.as_deref(), split.as_deref()) {
+                    (Some(c), Some(s)) => format!(" ({c} · {s})"),
+                    (Some(c), None) => format!(" ({c})"),
+                    (None, Some(s)) => format!(" ({s})"),
+                    (None, None) => String::new(),
                 };
-                format!("hf://{repo}{}", paint.dim(suffix))
+                if suffix.is_empty() {
+                    format!("hf://{repo}")
+                } else {
+                    format!("hf://{repo}{}", paint.dim(suffix))
+                }
             }
             Some(ImportHint::Benchmark { benchmark, .. }) => format!("benchmark://{benchmark}"),
             Some(ImportHint::File { path }) => {
@@ -1346,7 +1359,7 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
         ImportsCmd::Get { id } => {
             let j = c.imports().get(&id).await?;
             if j.sync.is_some() {
-                print_import(out, &j);
+                print_import(out, ctx.global.plain, &j);
                 return out.done(&j);
             }
             out.kv(&[
@@ -1362,8 +1375,7 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
         ImportsCmd::Wait { id, timeout } => {
             let dur = Duration::from_secs(timeout);
             let j = if spinner_enabled(out, ctx.global.plain) {
-                let initial = c.imports().get(&id).await?;
-                wait_import_animated(ctx, &c, &initial, dur, None, None).await?
+                wait_import_animated(ctx, &c, &id, None, dur, None, None).await?
             } else {
                 let opts = WaitOptions::default().timeout(dur);
                 c.imports().wait(&id, &opts).await?

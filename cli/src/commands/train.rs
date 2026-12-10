@@ -505,8 +505,8 @@ struct Live {
     waiting: Option<(PhaseEvent, Option<i64>)>,
     /// The last phase line printed, so repeats stay quiet.
     last_phase: Option<(i64, RunPhase)>,
-    /// Earliest finite loss observed during the stream, for `(down from X)`.
-    initial_loss: Option<f64>,
+    /// Earliest finite held-out eval loss observed during the stream (step, eval_loss).
+    initial_eval_loss: Option<(i64, f64)>,
 }
 
 /// Epoch seconds now (for "waiting since" readouts).
@@ -649,13 +649,17 @@ impl Live {
     }
 
     fn metric(&mut self, m: &MetricPoint) {
-        if self.initial_loss.is_none() {
-            let candidate = m
+        if self.initial_eval_loss.is_none() {
+            let eval_loss = m
                 .eval_loss
-                .filter(|v| m.step == 0 && v.is_finite())
-                .or_else(|| (m.loss.is_finite() && m.loss > 0.0).then_some(m.loss));
-            if candidate.is_some() {
-                self.initial_loss = candidate;
+                .or_else(|| {
+                    m.eval_metrics
+                        .as_ref()
+                        .and_then(|e| e.get("eval_loss").copied().flatten())
+                })
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(v) = eval_loss {
+                self.initial_eval_loss = Some((m.step, v));
             }
         }
         if self.json {
@@ -699,14 +703,14 @@ impl Live {
 }
 
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
-/// lines otherwise. Returns the terminal run and earliest observed loss, or a typed error.
+/// lines otherwise. Returns the terminal run and earliest observed held-out eval loss.
 async fn follow_run(
     ctx: &Ctx,
     c: &Client,
     run: &Run,
     timeout: Duration,
     progress_jsonl: bool,
-) -> CliResult<(Run, Option<f64>)> {
+) -> CliResult<(Run, Option<(i64, f64)>)> {
     let res = if run.status.is_terminal() {
         if run.status == RunStatus::Completed {
             Ok((run.clone(), None))
@@ -715,8 +719,8 @@ async fn follow_run(
         }
     } else if !progress_jsonl && tui::enabled(ctx.out.json, ctx.global.plain) {
         match tui::follow(c, run, timeout).await? {
-            tui::Outcome::Finished(r, initial_loss) if r.status == RunStatus::Completed => {
-                Ok((r, initial_loss))
+            tui::Outcome::Finished(r, initial_eval_loss) if r.status == RunStatus::Completed => {
+                Ok((r, initial_eval_loss))
             }
             tui::Outcome::Finished(r, _) => Err(SdkError::RunFailed(Box::new(r))),
             tui::Outcome::Detached(r) => {
@@ -773,7 +777,7 @@ async fn follow_lines(
     run: &Run,
     timeout: Duration,
     progress_jsonl: bool,
-) -> Result<(Run, Option<f64>), SdkError> {
+) -> Result<(Run, Option<(i64, f64)>), SdkError> {
     let out = &ctx.out;
     on_interrupt(format!(
         "stopped following; run {} keeps going on the server (`grad runs watch {}` to follow it, `grad runs cancel {}` to stop)",
@@ -803,11 +807,11 @@ async fn follow_lines(
         open_line: false,
         waiting: None,
         last_phase: None,
-        initial_loss: None,
+        initial_eval_loss: None,
     };
     let res = follow_events(c, &run.id, timeout, &mut live).await;
     live.end();
-    res.map(|finished| (finished, live.initial_loss))
+    res.map(|finished| (finished, live.initial_eval_loss))
 }
 
 /// Follow the run's event stream into `live` until `completed` (ticking the
@@ -876,7 +880,8 @@ async fn follow_and_report(
     if progress_jsonl {
         output::jsonl(&json!({"type": "snapshot", "run_id": run.id, "run": run}));
     }
-    let (finished, initial_loss) = match follow_run(ctx, c, run, timeout, progress_jsonl).await {
+    let (finished, initial_eval_loss) = match follow_run(ctx, c, run, timeout, progress_jsonl).await
+    {
         Ok(res) => res,
         Err(err) => {
             if progress_jsonl {
@@ -902,7 +907,7 @@ async fn follow_and_report(
         ctx.global.plain,
         &finished,
         artifact.as_ref(),
-        initial_loss,
+        initial_eval_loss,
     );
     ctx.out
         .done(&json!({ "run": finished, "artifact": artifact }))
@@ -916,11 +921,35 @@ fn format_initial_loss(v: f64) -> String {
     }
 }
 
+/// Keys already rendered in the primary summary lines or purely bookkeeping.
+const SUMMARY_HANDLED_KEYS: &[&str] = &[
+    "metric_name",
+    "metric_mode",
+    "selected_step",
+    "best_step",
+    "final_step",
+    "warnings",
+    "train_records",
+    "eval_records",
+    "train_examples",
+    "eval_examples",
+    "train_pairs",
+    "eval_pairs",
+    "trained_token_fraction",
+    "eval_loss",
+    "eval_token_accuracy",
+    "preference_accuracy",
+    "reward_margin",
+    "eval_kl",
+    "mrr",
+    "eval_reward",
+];
+
 /// Align the optional parenthetical notes of metric rows vertically (matching demo.gif).
 fn build_metric_rows(
-    entries: Vec<(&'static str, String, usize, Option<String>)>,
+    entries: Vec<(String, String, usize, Option<String>)>,
     paint: Paint,
-) -> Vec<(&'static str, String)> {
+) -> Vec<(String, String)> {
     let align_width = entries
         .iter()
         .filter(|(_, _, _, note)| note.is_some())
@@ -939,10 +968,53 @@ fn build_metric_rows(
         .collect()
 }
 
+struct ExtraReportDetails {
+    scalars: Vec<(String, String)>,
+    groups: Vec<(String, Vec<(String, String)>)>,
+}
+
+fn extra_eval_report_details(report: &EvalReport) -> ExtraReportDetails {
+    let Ok(Value::Object(map)) = serde_json::to_value(report) else {
+        return ExtraReportDetails {
+            scalars: Vec::new(),
+            groups: Vec::new(),
+        };
+    };
+    let label = |k: &str| k.replace('_', " ");
+    let mut scalars = Vec::new();
+    let mut groups = Vec::new();
+    for (k, v) in &map {
+        if SUMMARY_HANDLED_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        match v {
+            Value::Null => {}
+            Value::Number(n)
+                if matches!(k.as_str(), "truncated" | "dropped_records")
+                    && n.as_i64() == Some(0) => {}
+            Value::Object(inner) => {
+                let rows: Vec<_> = inner
+                    .iter()
+                    .filter_map(|(ik, iv)| Some((label(ik), report_value(iv)?)))
+                    .collect();
+                if !rows.is_empty() {
+                    groups.push((label(k), rows));
+                }
+            }
+            _ => {
+                if let Some(shown) = report_value(v) {
+                    scalars.push((label(k), shown));
+                }
+            }
+        }
+    }
+    ExtraReportDetails { scalars, groups }
+}
+
 fn format_finished_summary(
     run: &Run,
     artifact: Option<&Artifact>,
-    initial_loss: Option<f64>,
+    initial_eval_loss: Option<(i64, f64)>,
     paint: Paint,
 ) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
@@ -970,7 +1042,9 @@ fn format_finished_summary(
     let structured_recipe = matches!(run.recipe_kind, RecipeKind::Router | RecipeKind::Decision)
         && run.eval_report.is_some();
 
-    let mut entries: Vec<(&'static str, String, usize, Option<String>)> = Vec::new();
+    let mut entries: Vec<(String, String, usize, Option<String>)> = Vec::new();
+    let mut extra_scalars: Vec<(String, String)> = Vec::new();
+    let mut extra_groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     if !structured_recipe {
@@ -980,52 +1054,81 @@ fn format_finished_summary(
             } else {
                 report.eval_examples.filter(|&n| n > 0)
             };
+            if report.selected_step != report.final_step && !report.metric_name.is_empty() {
+                let step_text = format!("step {}", thousands(report.selected_step));
+                let len = step_text.chars().count();
+                entries.push((
+                    "selected".into(),
+                    step_text,
+                    len,
+                    Some(format!(
+                        "(best {}; final step {})",
+                        report.metric_name,
+                        thousands(report.final_step)
+                    )),
+                ));
+            }
             if let Some(loss) = report.eval_loss {
                 let text = num(loss);
-                let note = initial_loss
-                    .filter(|&i| i.is_finite() && i > loss + 1e-6)
-                    .map(|i| format!("(down from {})", format_initial_loss(i)));
+                let note = initial_eval_loss
+                    .filter(|&(init_step, init_loss)| {
+                        init_step < report.selected_step
+                            && init_loss.is_finite()
+                            && init_loss > loss + 1e-6
+                    })
+                    .map(|(_, i)| format!("(down from {})", format_initial_loss(i)));
                 let len = text.chars().count();
-                entries.push(("eval loss", paint.green_bold(text), len, note));
+                entries.push(("eval loss".into(), paint.green_bold(text), len, note));
             }
             if let Some(acc) = report.eval_token_accuracy {
                 let text = pct(acc);
                 let note = held_out.map(|n| format!("({} held-out eval records)", thousands(n)));
                 let len = text.chars().count();
-                entries.push(("token accuracy", paint.cyan_bold(text), len, note));
+                entries.push(("token accuracy".into(), paint.cyan_bold(text), len, note));
             }
             if let Some(pref) = report.preference_accuracy {
                 let text = pct(pref);
-                let note = held_out.map(|n| format!("({} held-out eval records)", thousands(n)));
+                let note = report
+                    .eval_pairs
+                    .filter(|&n| n > 0)
+                    .map(|n| format!("({} held-out eval pairs)", thousands(n)));
                 let len = text.chars().count();
-                entries.push(("preference accuracy", paint.cyan_bold(text), len, note));
+                entries.push((
+                    "preference accuracy".into(),
+                    paint.cyan_bold(text),
+                    len,
+                    note,
+                ));
             }
             if let Some(margin) = report.reward_margin {
                 let text = num(margin);
                 let len = text.chars().count();
-                entries.push(("reward margin", text, len, None));
+                entries.push(("reward margin".into(), text, len, None));
             }
             if let Some(kl) = report.eval_kl {
                 let text = num(kl);
                 let len = text.chars().count();
-                entries.push(("eval kl", paint.green_bold(text), len, None));
+                entries.push(("eval kl".into(), paint.green_bold(text), len, None));
             }
             if let Some(mrr) = report.mrr {
                 let text = num(mrr);
                 let len = text.chars().count();
-                entries.push(("mrr", paint.cyan_bold(text), len, None));
+                entries.push(("mrr".into(), paint.cyan_bold(text), len, None));
             }
             if let Some(rew) = report.eval_reward {
                 let text = num(rew);
                 let len = text.chars().count();
-                entries.push(("eval reward", paint.cyan_bold(text), len, None));
+                entries.push(("eval reward".into(), paint.cyan_bold(text), len, None));
             }
+            let details = extra_eval_report_details(report);
+            extra_scalars = details.scalars;
+            extra_groups = details.groups;
             warnings.extend(report.warnings.iter().cloned());
         } else if let Some(metric) = &run.latest_metric {
             let text = num(metric.loss);
             let len = text.chars().count();
             entries.push((
-                "loss",
+                "loss".into(),
                 text,
                 len,
                 Some(format!("(step {})", thousands(metric.step))),
@@ -1034,6 +1137,7 @@ fn format_finished_summary(
     }
 
     let mut rows = build_metric_rows(entries, paint);
+    rows.extend(extra_scalars);
     if let Some(a) = artifact {
         let value = if a.format == ArtifactFormat::Reference {
             format!(
@@ -1044,12 +1148,26 @@ fn format_finished_summary(
         } else {
             a.reference()
         };
-        rows.push(("artifact", value));
+        rows.push(("artifact".into(), value));
     } else if let Some(id) = &run.artifact_id {
-        rows.push(("artifact", id.clone()));
+        rows.push(("artifact".into(), id.clone()));
     }
 
-    lines.extend(kv_lines(&rows, paint));
+    let borrowed: Vec<(&str, String)> = rows.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    lines.extend(kv_lines(&borrowed, paint));
+
+    for (name, group_rows) in &extra_groups {
+        lines.push(format!("    {}:", paint.dim(name)));
+        let w = group_rows
+            .iter()
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (k, v) in group_rows {
+            let pad = " ".repeat(w.saturating_sub(k.chars().count()));
+            lines.push(format!("      {}{}  {}", paint.dim(k), pad, v));
+        }
+    }
 
     if run
         .eval_report
@@ -1073,18 +1191,28 @@ fn format_finished_summary(
 fn format_finished_next(run: &Run, artifact: Option<&Artifact>, paint: Paint) -> Vec<String> {
     let deployable =
         run.artifact_id.is_some() && artifact.is_none_or(|a| a.format != ArtifactFormat::Reference);
-    let deploy_ref = artifact
+    let art_ref = artifact
         .map(Artifact::reference)
         .or_else(|| run.artifact_id.clone());
+    let output_dir = artifact
+        .map(|a| a.name.as_str())
+        .unwrap_or(run.name.as_str());
     let mut lines = vec![String::new()];
     if deployable {
-        if let Some(art_ref) = deploy_ref {
+        if let Some(art_ref) = art_ref {
             lines.push(format!(
-                "  {}  grad deploy {}  {}  {}",
+                "  {}  grad deploy {} {}  {}  {}",
                 paint.dim("Next"),
-                paint.cyan(art_ref),
+                paint.cyan(&art_ref),
+                paint.dim("(Cloud)"),
                 paint.dim("·"),
                 paint.dim(format!("grad runs view {}", run.id))
+            ));
+            lines.push(format!(
+                "        {}",
+                paint.dim(format!(
+                    "grad artifacts download {art_ref} --output ./{output_dir}"
+                ))
             ));
         }
     } else {
@@ -1104,13 +1232,14 @@ fn print_finished(
     plain: bool,
     run: &Run,
     artifact: Option<&Artifact>,
-    initial_loss: Option<f64>,
+    initial_eval_loss: Option<(i64, f64)>,
 ) {
     if out.json {
         return;
     }
     let paint = Paint::for_out(out, plain);
-    let (lines, structured_recipe) = format_finished_summary(run, artifact, initial_loss, paint);
+    let (lines, structured_recipe) =
+        format_finished_summary(run, artifact, initial_eval_loss, paint);
     for line in lines {
         out.line(line);
     }
@@ -2157,7 +2286,7 @@ mod tests {
             open_line: false,
             waiting: None,
             last_phase: None,
-            initial_loss: None,
+            initial_eval_loss: None,
         };
         live.event(&RunEvent::Phase(p.clone()));
         assert!(live.waiting.is_some() && live.open_line);
@@ -2570,7 +2699,7 @@ mod tests {
         .unwrap();
 
         let (plain_lines, structured) =
-            format_finished_summary(&run, Some(&artifact), Some(2.85), Paint::plain());
+            format_finished_summary(&run, Some(&artifact), Some((61, 2.85)), Paint::plain());
         assert!(!structured);
         let plain = [
             plain_lines,
@@ -2595,12 +2724,85 @@ mod tests {
             "{plain}"
         );
         assert!(plain.contains("grad deploy yoda@2026-12-08-1"), "{plain}");
+        assert!(
+            plain.contains("grad artifacts download yoda@2026-12-08-1 --output ./yoda"),
+            "{plain}"
+        );
+
+        // Same-step eval loss does not claim "(down from ...)".
+        let (same_step_lines, _) =
+            format_finished_summary(&run, Some(&artifact), Some((243, 2.85)), Paint::plain());
+        assert!(!same_step_lines.join("\n").contains("down from"));
 
         let (colored_lines, _) =
-            format_finished_summary(&run, Some(&artifact), Some(2.85), Paint::colored());
+            format_finished_summary(&run, Some(&artifact), Some((61, 2.85)), Paint::colored());
         let colored = colored_lines.join("\n");
         assert!(colored.contains("\x1b[1;32m0.3224\x1b[0m"), "{colored}");
         assert!(colored.contains("\x1b[1;36m91.1%\x1b[0m"), "{colored}");
+
+        // Early best checkpoint + extra recipe metrics (distill / reward) stay visible.
+        let distill_run: Run = serde_json::from_value(json!({
+            "id": "run_distill",
+            "name": "student",
+            "status": "completed",
+            "recipe_kind": "distill",
+            "current_step": 200,
+            "total_steps": 200,
+            "cost_usd": 0.42,
+            "artifact_id": "student@2026-12-08-1",
+            "resolved_config": {"model": "qwen/qwen3-4b", "recipe_kind": "distill"},
+            "eval_report": {
+                "metric_name": "eval_kl",
+                "selected_step": 140,
+                "final_step": 200,
+                "train_records": 500,
+                "eval_records": 50,
+                "eval_kl": 0.12,
+                "base_kl": 0.85,
+                "kl_reduction": 0.73,
+                "warnings": []
+            }
+        }))
+        .unwrap();
+        let (distill_lines, _) = format_finished_summary(&distill_run, None, None, Paint::plain());
+        let distill_text = distill_lines.join("\n");
+        assert!(
+            distill_text.contains("step 140 (best eval_kl; final step 200)"),
+            "{distill_text}"
+        );
+        assert!(distill_text.contains("base kl"), "{distill_text}");
+        assert!(distill_text.contains("kl reduction"), "{distill_text}");
+
+        // Preference accuracy reports held-out eval pairs, not total eval records.
+        let reward_run: Run = serde_json::from_value(json!({
+            "id": "run_reward",
+            "name": "rm",
+            "status": "completed",
+            "recipe_kind": "reward",
+            "current_step": 50,
+            "total_steps": 50,
+            "cost_usd": 0.15,
+            "resolved_config": {"model": "qwen/qwen3-4b", "recipe_kind": "reward"},
+            "eval_report": {
+                "metric_name": "preference_accuracy",
+                "selected_step": 50,
+                "final_step": 50,
+                "train_records": 400,
+                "eval_records": 100,
+                "eval_pairs": 40,
+                "preference_accuracy": 0.825,
+                "pointwise_brier": 0.14,
+                "warnings": []
+            }
+        }))
+        .unwrap();
+        let (reward_lines, _) = format_finished_summary(&reward_run, None, None, Paint::plain());
+        let reward_text = reward_lines.join("\n");
+        assert!(
+            reward_text.contains("82.5% (40 held-out eval pairs)"),
+            "{reward_text}"
+        );
+        assert!(reward_text.contains("pointwise brier"), "{reward_text}");
 
         // Reference artifacts cannot be deployed.
         let mut ref_artifact = artifact.clone();
