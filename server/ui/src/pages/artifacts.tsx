@@ -193,7 +193,7 @@ export const openUrl = (url: string): void => {
 export const ArtifactDetailPage = ({ id }: { id: string }) => {
   const { client } = useApi();
   const now = useNow();
-  const res = useResource((signal) => client.getArtifact(id, { signal }), [id]);
+  const res = useResource((signal) => client.getArtifact(id, { signal }), [id], { cacheKey: `artifact:${id}` });
   const [busy, setBusy] = useState(false);
   const [downloadError, setDownloadError] = useState<unknown>(null);
   const a = res.data;

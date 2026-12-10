@@ -25,6 +25,12 @@ export const STATUS_QUERY: Record<StatusFilter, string | undefined> = {
   stopped: "cancelled,stopped_budget,stopped_balance",
 };
 
+/** Maps a Run's lifecycle status onto the Runs page status tabs so tab switches don't double-jump while refreshing. */
+const runMatchesStatus = (r: Pick<Run, "status">, filter: StatusFilter): boolean => {
+  const allowed = STATUS_QUERY[filter];
+  return allowed === undefined || allowed.split(",").includes(r.status);
+};
+
 /** Maps a Trainer's lifecycle status onto the Runs page status tabs. */
 export const trainerMatchesStatus = (t: Pick<Trainer, "status">, filter: StatusFilter): boolean => {
   if (filter === "all") return true;
@@ -110,14 +116,16 @@ export const RunsPage = () => {
     [sampleFilteredTrainers, status],
   );
 
+  const visibleRuns = useMemo(() => list.items.filter((r) => runMatchesStatus(r, status)), [list.items, status]);
+
   const merged = useMemo<UnifiedItem[]>(() => {
     const items: UnifiedItem[] = [
-      ...(kind === "interactive" ? [] : list.items.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run }))),
+      ...(kind === "interactive" ? [] : visibleRuns.map((run) => ({ kind: "run" as const, createdAt: run.createdAt, run }))),
       ...(kind === "managed" ? [] : visibleTrainers.map((trainer) => ({ kind: "trainer" as const, createdAt: trainer.createdAt, trainer }))),
     ];
     items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     return items;
-  }, [kind, list.items, visibleTrainers]);
+  }, [kind, visibleRuns, visibleTrainers]);
 
   const loading = kind === "interactive" ? trainers.loading : list.loading;
   const activeError = kind === "interactive" ? trainers.error : list.error;

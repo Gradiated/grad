@@ -685,6 +685,7 @@ const ExamplesCard = ({
       return page;
     },
     [run.id, finished, search, filter],
+    { cacheKey: `examples:${run.id}` },
   );
 
   const fallback = routerFallback(run);

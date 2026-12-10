@@ -106,7 +106,7 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
   const { client } = useApi();
   const { query } = useLocation();
   const now = useNow();
-  const ds = useResource((signal) => client.getDataset(name, { signal }), [name], { pollMs: 10_000 });
+  const ds = useResource((signal) => client.getDataset(name, { signal }), [name], { pollMs: 10_000, cacheKey: `dataset:${name}` });
   const d = ds.data;
   const bench = d ? datasetBenchmark(d) : null;
   const version = Number(query.get("version")) || d?.version || 0;
@@ -213,7 +213,7 @@ const VersionInput = ({ version, latest, onPick }: { version: number; latest: nu
 
 const Records = ({ name, version }: { name: string; version: number }) => {
   const { client } = useApi();
-  const list = usePagedList((cursor, signal) => client.listDatasetRecords(name, { version: version || undefined, limit: PREVIEW, cursor }, { signal }), [name, version]);
+  const list = usePagedList((cursor, signal) => client.listDatasetRecords(name, { version: version || undefined, limit: PREVIEW, cursor }, { signal }), [name, version], { cacheKey: `records:${name}` });
   return (
     <Card title="Records" count={version ? `v${version}` : undefined} tight>
       <ErrorBanner error={list.error} onRetry={list.reload} />
@@ -261,6 +261,7 @@ const Sources = ({ name, onSynced }: { name: string; onSynced: () => void }) => 
   const now = useNow();
   const res = useResource((signal) => client.listSources({ dataset: name, limit: 100 }, { signal }), [name], {
     pollMs: (p) => (p?.data.some((s) => s.lastSync && (s.lastSync.status === "queued" || s.lastSync.status === "running")) ? 3000 : 20_000),
+    cacheKey: `sources:${name}`,
   });
   const [sync, setSync] = useState<Source | null>(null);
   const sources = res.data?.data ?? [];
@@ -310,6 +311,7 @@ const Imports = ({ name }: { name: string }) => {
   const now = useNow();
   const list = usePagedList((cursor, signal) => client.listImports({ dataset: name, limit: 10, cursor }, { signal }), [name], {
     pollMs: (page) => (page?.data.some((j) => j.status === "queued" || j.status === "running") ? 3000 : 30_000),
+    cacheKey: `imports:${name}`,
   });
   return (
     <Card title="Imports" tight>

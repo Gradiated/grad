@@ -27,45 +27,47 @@ export interface ResourceOptions<T> {
   cacheKey?: string | undefined;
 }
 
-/** Fetches on mount and when `deps` change; keeps previous data while refreshing so clicks don't flicker. */
+/** Fetches on mount and when `deps` change; reads cache synchronously and keeps previous data while refreshing. */
 export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[], options: ResourceOptions<T> = {}): Resource<T> => {
   const api = useContext(ApiContext);
   const depsKey = JSON.stringify(deps);
   const fullKey = options.cacheKey ? `${options.cacheKey}:${depsKey}` : undefined;
-  const cached = fullKey ? (cacheFor(api)?.get(fullKey) as T | undefined) : undefined;
+  const store = cacheFor(api);
+  const cached = fullKey && store && store.has(fullKey) ? (store.get(fullKey) as T) : undefined;
 
-  const [data, setData] = useState<T | undefined>(() => cached);
+  const [state, setState] = useState<{ key: string; value: T } | undefined>(() =>
+    cached !== undefined ? { key: fullKey ?? depsKey, value: cached } : undefined,
+  );
   const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(() => cached === undefined);
+  const [fetching, setFetching] = useState(() => cached === undefined);
   const [tick, setTick] = useState(0);
   const fetchRef = useRef(fetcher);
   fetchRef.current = fetcher;
   const pollRef = useRef(options.pollMs);
   pollRef.current = options.pollMs;
+
+  // Synchronous cache hit wins immediately (0ms on nav/tab switches); otherwise keep previous data while refetching.
+  const data = cached !== undefined ? cached : state?.value;
   const dataRef = useRef<T | undefined>(data);
   dataRef.current = data;
 
   useEffect(() => {
-    const store = cacheFor(api);
-    const hit = fullKey && store ? (store.get(fullKey) as T | undefined) : undefined;
-    if (hit !== undefined && dataRef.current === undefined) setData(hit);
-
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let latest: T | undefined = hit ?? dataRef.current;
-    const run = async () => {
-      setLoading(true);
+    let latest: T | undefined = dataRef.current;
+    const run = async (initial: boolean) => {
+      if (initial && latest === undefined) setFetching(true);
       try {
         latest = await fetchRef.current(ctrl.signal);
         if (ctrl.signal.aborted) return;
         if (fullKey && store) store.set(fullKey, latest);
-        setData(latest);
+        setState({ key: fullKey ?? depsKey, value: latest });
         setError(null);
       } catch (e) {
         if (ctrl.signal.aborted) return;
         setError(e);
       } finally {
-        if (!ctrl.signal.aborted) setLoading(false);
+        if (!ctrl.signal.aborted) setFetching(false);
       }
       schedule();
     };
@@ -75,10 +77,10 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
       if (!ms || ctrl.signal.aborted) return;
       timer = setTimeout(() => {
         if (document.visibilityState === "hidden") schedule();
-        else void run();
+        else void run(false);
       }, ms);
     };
-    void run();
+    void run(true);
     return () => {
       ctrl.abort();
       if (timer) clearTimeout(timer);
@@ -87,7 +89,7 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
   }, [api, depsKey, fullKey, tick]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  return { data, error, loading, reload };
+  return { data, error, loading: fetching && data === undefined, reload };
 };
 
 export interface Paged<T> {

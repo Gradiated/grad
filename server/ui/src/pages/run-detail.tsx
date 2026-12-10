@@ -28,6 +28,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   // stream is down.
   const polled = useResource((signal) => api.client.getRun(id, { signal }), [id], {
     pollMs: (r) => (r && isRunStopping(r) ? 1000 : r && isTerminalRun(r) ? undefined : connected && r?.status === "running" ? 15_000 : 3000),
+    cacheKey: `run:${id}`,
   });
   // The stream's final event is the freshest copy once the run ends.
   const newest = pickNewest(polled.data, stream.final);
@@ -36,6 +37,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
   const artifactRes = useResource(
     (signal) => (artifactId ? api.client.getArtifact(artifactId, { signal }) : Promise.resolve(null)),
     [artifactId],
+    { cacheKey: artifactId ? `artifact:${artifactId}` : undefined },
   );
   const [dialog, setDialog] = useState<"cancel" | "resume" | "download" | "deploy" | null>(null);
   const recordedLoss = useMemo<RecordedLossPoint[]>(() => {
@@ -447,6 +449,7 @@ const Checkpoints = ({
   const toast = useToast();
   const list = usePagedList((cursor, signal) => client.listRunCheckpoints(run.id, { limit: 50, cursor }, { signal }), [run.id], {
     pollMs: isTerminalRun(run) ? undefined : 15_000,
+    cacheKey: `checkpoints:${run.id}`,
   });
   // A new checkpoint (or the run ending) refreshes the list in place: older pages
   // stay loaded and the rows don't blink to skeletons.
