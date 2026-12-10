@@ -6,8 +6,8 @@ mod inspection;
 use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
     Error as SdkError, EvalReport, ListParams, MetricPoint, MetricsQuery, Page, PhaseEvent,
-    PlanRunRequest, PlanRunResponse, Run, RunEvent, RunFilter, RunPhase, RunStatus, Trainer,
-    TrainerMode, TrainerStatus,
+    PlanRunRequest, PlanRunResponse, RecipeKind, Run, RunEvent, RunFilter, RunPhase, RunStatus,
+    Trainer, TrainerMode, TrainerStatus,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ use crate::output::{
 };
 use crate::trainfile::{self, RunFile};
 use crate::tui;
+use crate::tui::inline::{kv_lines, Paint, Spinner};
 
 /// Merge `-f FILE` with flags (flags win) into a typed request.
 pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
@@ -198,69 +199,98 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     trainfile::build_request(rf)
 }
 
-fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse, from_flag: bool) {
+fn print_plan(
+    out: &Out,
+    plain: bool,
+    req: &PlanRunRequest,
+    plan: &PlanRunResponse,
+    from_flag: bool,
+) {
+    let paint = Paint::for_out(out, plain);
     let rc = &plan.resolved_config;
+    out.line("");
     out.line(format!(
-        "Plan for {} ({} on {}, dataset {} v{})",
-        req.name, rc.recipe_kind, rc.model, req.dataset, plan.dataset_version
+        "  {} {}",
+        paint.bold(format!("Plan for {}", req.name)),
+        paint.dim(format!(
+            "({} on {}, dataset {} v{})",
+            rc.recipe_kind, rc.model, req.dataset, plan.dataset_version
+        ))
     ));
+    out.line("");
     let mut rows = vec![
         (
             "records",
             format!(
-                "{} usable of {}",
+                "{} usable {}",
                 thousands(plan.usable_records),
-                thousands(plan.total_records)
+                paint.dim(format!("of {}", thousands(plan.total_records)))
             ),
         ),
         (
             "split",
             format!(
-                "{} train / {} eval ({}, {:.0}% held out)",
+                "{} train / {} eval {}",
                 thousands(rc.split.train_records),
                 thousands(rc.split.eval_records),
-                rc.split.strategy,
-                rc.split.eval_fraction * 100.0
+                paint.dim(format!(
+                    "({}, {:.0}% held out)",
+                    rc.split.strategy,
+                    rc.split.eval_fraction * 100.0
+                ))
             ),
         ),
         (
             "steps",
             format!(
-                "{} (batch {}, {} epoch{})",
+                "{} {}",
                 thousands(plan.estimated_steps),
-                rc.batch_size,
-                rc.epochs,
-                if rc.epochs == 1 { "" } else { "s" }
+                paint.dim(format!(
+                    "(batch {}, {} epoch{})",
+                    rc.batch_size,
+                    rc.epochs,
+                    if rc.epochs == 1 { "" } else { "s" }
+                ))
             ),
         ),
-        ("lr", format!("{} ({})", num(rc.lr), rc.lr_source)),
+        (
+            "lr",
+            format!(
+                "{} {}",
+                num(rc.lr),
+                paint.dim(format!("({})", rc.lr_source))
+            ),
+        ),
         (
             "tokens",
             format!(
-                "~{} ({} trained)",
+                "~{} {}",
                 compact(plan.estimated_tokens),
-                pct(plan.trained_token_fraction)
+                paint.dim(format!("({} trained)", pct(plan.trained_token_fraction)))
             ),
         ),
         (
             "est. cost",
             format!(
-                "{} at {}/1M tokens{}",
-                usd(plan.estimated_cost_usd),
-                usd(plan.price_per_million_tokens),
-                req.max_cost_usd
-                    .map(|c| format!(" (cap {})", usd(c)))
-                    .unwrap_or_default()
+                "{} {}",
+                paint.cyan_bold(usd(plan.estimated_cost_usd)),
+                paint.dim(format!(
+                    "at {}/1M tokens{}",
+                    usd(plan.price_per_million_tokens),
+                    req.max_cost_usd
+                        .map(|c| format!(" (cap {})", usd(c)))
+                        .unwrap_or_default()
+                ))
             ),
         ),
         (
             "breakdown",
-            format!(
+            paint.dim(format!(
                 "train {} · teacher {} · evals {} (held-out evals during training aren't billed)",
                 usd(plan.cost_breakdown.train_usd),
                 usd(plan.cost_breakdown.teacher_usd),
                 usd(plan.cost_breakdown.eval_usd)
-            ),
+            )),
         ),
         (
             "duration",
@@ -269,7 +299,12 @@ fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse, from_flag
                 fmt_duration(plan.estimated_duration_s),
                 // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
                 plan.min_gpu_memory_gb
-                    .map(|gb| format!(" on one GPU (needs {} GB of GPU memory)", num(gb)))
+                    .map(|gb| {
+                        format!(
+                            " {}",
+                            paint.dim(format!("on one GPU (needs {} GB of GPU memory)", num(gb)))
+                        )
+                    })
                     .unwrap_or_default()
             ),
         ),
@@ -303,19 +338,27 @@ fn print_plan(out: &Out, req: &PlanRunRequest, plan: &PlanRunResponse, from_flag
             ),
         ));
     }
-    for (k, v) in rows {
-        out.line(format!("  {:<10}: {}", k, v));
+    for line in kv_lines(&rows, paint) {
+        out.line(line);
     }
     if !plan.warnings.is_empty() {
-        out.line("  warnings:");
+        out.line("");
         for w in &plan.warnings {
-            out.line(format!("    - {}", w));
+            out.line(format!("    {} {}", paint.yellow("!"), w));
         }
     }
+    out.line("");
     if from_flag {
-        out.line("  Start it by re-running without --plan (add --wait to follow it).");
+        out.line(format!(
+            "  {}",
+            paint.dim("Start it by re-running without --plan (add --wait to follow it).")
+        ));
     } else {
-        out.line("  Start it with `grad runs create` or `grad train` (add --wait to follow it).");
+        out.line(format!(
+            "  {}",
+            paint
+                .dim("Start it with `grad runs create` or `grad train` (add --wait to follow it).")
+        ));
     }
 }
 
@@ -379,8 +422,10 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let req = build_request(&spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
+    let spinner = Spinner::start(out, ctx.global.plain, format!("Planning {}", req.name));
     let plan = c.runs().plan(&req).await?;
-    print_plan(out, &req, &plan, from_flag);
+    spinner.finish();
+    print_plan(out, ctx.global.plain, &req, &plan, from_flag);
     out.done(&plan)
 }
 
@@ -391,7 +436,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let req = build_request(&a.spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
-    if a.wait && !out.json && !a.progress_jsonl {
+    let will_use_tui = a.wait && !a.progress_jsonl && tui::enabled(out.json, ctx.global.plain);
+    if a.wait && !out.json && !a.progress_jsonl && !will_use_tui {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
                 "✓ Dataset {}: {} records (version {})",
@@ -403,6 +449,15 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             Err(e) => return Err(e.into()),
         }
     }
+    let spinner = if will_use_tui {
+        Some(Spinner::start(
+            out,
+            ctx.global.plain,
+            format!("Starting {}", req.name),
+        ))
+    } else {
+        None
+    };
     let run = c
         .runs()
         .create(
@@ -412,6 +467,9 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             },
         )
         .await?;
+    if let Some(s) = spinner {
+        s.finish();
+    }
     // The plan's warnings (e.g. "run X is already running"); --wait shows them as events.
     if !a.wait || out.json {
         for w in run.warnings.iter().flatten() {
@@ -447,6 +505,8 @@ struct Live {
     waiting: Option<(PhaseEvent, Option<i64>)>,
     /// The last phase line printed, so repeats stay quiet.
     last_phase: Option<(i64, RunPhase)>,
+    /// Earliest finite loss observed during the stream, for `(down from X)`.
+    initial_loss: Option<f64>,
 }
 
 /// Epoch seconds now (for "waiting since" readouts).
@@ -589,6 +649,15 @@ impl Live {
     }
 
     fn metric(&mut self, m: &MetricPoint) {
+        if self.initial_loss.is_none() {
+            let candidate = m
+                .eval_loss
+                .filter(|v| m.step == 0 && v.is_finite())
+                .or_else(|| (m.loss.is_finite() && m.loss > 0.0).then_some(m.loss));
+            if candidate.is_some() {
+                self.initial_loss = candidate;
+            }
+        }
         if self.json {
             return;
         }
@@ -630,24 +699,26 @@ impl Live {
 }
 
 /// Follow a run until it finishes: the full-screen view on a terminal, metric
-/// lines otherwise. Returns the terminal run or a typed error.
+/// lines otherwise. Returns the terminal run and earliest observed loss, or a typed error.
 async fn follow_run(
     ctx: &Ctx,
     c: &Client,
     run: &Run,
     timeout: Duration,
     progress_jsonl: bool,
-) -> CliResult<Run> {
+) -> CliResult<(Run, Option<f64>)> {
     let res = if run.status.is_terminal() {
         if run.status == RunStatus::Completed {
-            Ok(run.clone())
+            Ok((run.clone(), None))
         } else {
             Err(SdkError::RunFailed(Box::new(run.clone())))
         }
     } else if !progress_jsonl && tui::enabled(ctx.out.json, ctx.global.plain) {
         match tui::follow(c, run, timeout).await? {
-            tui::Outcome::Finished(r) if r.status == RunStatus::Completed => Ok(r),
-            tui::Outcome::Finished(r) => Err(SdkError::RunFailed(Box::new(r))),
+            tui::Outcome::Finished(r, initial_loss) if r.status == RunStatus::Completed => {
+                Ok((r, initial_loss))
+            }
+            tui::Outcome::Finished(r, _) => Err(SdkError::RunFailed(Box::new(r))),
             tui::Outcome::Detached(r) => {
                 return Err(CliError::interrupted(format!(
                     "detached; run {} keeps going on the server",
@@ -702,7 +773,7 @@ async fn follow_lines(
     run: &Run,
     timeout: Duration,
     progress_jsonl: bool,
-) -> Result<Run, SdkError> {
+) -> Result<(Run, Option<f64>), SdkError> {
     let out = &ctx.out;
     on_interrupt(format!(
         "stopped following; run {} keeps going on the server (`grad runs watch {}` to follow it, `grad runs cancel {}` to stop)",
@@ -732,10 +803,11 @@ async fn follow_lines(
         open_line: false,
         waiting: None,
         last_phase: None,
+        initial_loss: None,
     };
     let res = follow_events(c, &run.id, timeout, &mut live).await;
     live.end();
-    res
+    res.map(|finished| (finished, live.initial_loss))
 }
 
 /// Follow the run's event stream into `live` until `completed` (ticking the
@@ -804,8 +876,8 @@ async fn follow_and_report(
     if progress_jsonl {
         output::jsonl(&json!({"type": "snapshot", "run_id": run.id, "run": run}));
     }
-    let finished = match follow_run(ctx, c, run, timeout, progress_jsonl).await {
-        Ok(finished) => finished,
+    let (finished, initial_loss) = match follow_run(ctx, c, run, timeout, progress_jsonl).await {
+        Ok(res) => res,
         Err(err) => {
             if progress_jsonl {
                 output::jsonl(&json!({
@@ -825,73 +897,228 @@ async fn follow_and_report(
         }));
         return Ok(());
     }
-    print_finished(&ctx.out, &finished, artifact.as_ref());
+    print_finished(
+        &ctx.out,
+        ctx.global.plain,
+        &finished,
+        artifact.as_ref(),
+        initial_loss,
+    );
     ctx.out
         .done(&json!({ "run": finished, "artifact": artifact }))
 }
 
-fn print_finished(out: &Out, run: &Run, artifact: Option<&Artifact>) {
-    if out.json {
-        return;
+fn format_initial_loss(v: f64) -> String {
+    if v >= 1.0 {
+        format!("{:.2}", v)
+    } else {
+        num(v)
     }
-    out.line("");
-    out.line(format!("Training complete · {}", run.name));
-    let secs = elapsed_secs(&run.created_at, run.finished_at.as_deref());
-    out.line(format!(
-        "✓ Trained {} {} in {} (~{} tokens, {})",
+}
+
+/// Align the optional parenthetical notes of metric rows vertically (matching demo.gif).
+fn build_metric_rows(
+    entries: Vec<(&'static str, String, usize, Option<String>)>,
+    paint: Paint,
+) -> Vec<(&'static str, String)> {
+    let align_width = entries
+        .iter()
+        .filter(|(_, _, _, note)| note.is_some())
+        .map(|(_, _, plain_len, _)| *plain_len)
+        .max()
+        .unwrap_or(0);
+    entries
+        .into_iter()
+        .map(|(label, styled_val, plain_len, note)| match note {
+            Some(detail) => {
+                let pad = " ".repeat(align_width.saturating_sub(plain_len) + 1);
+                (label, format!("{styled_val}{pad}{}", paint.dim(detail)))
+            }
+            None => (label, styled_val),
+        })
+        .collect()
+}
+
+fn format_finished_summary(
+    run: &Run,
+    artifact: Option<&Artifact>,
+    initial_loss: Option<f64>,
+    paint: Paint,
+) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let steps = if run.current_step > 0 {
+        run.current_step
+    } else {
+        run.total_steps
+    };
+    let header_meta = format!(
+        "({} · {} · {} steps · {})",
         run.resolved_config.model,
         run.recipe_kind,
-        secs.map(fmt_duration).unwrap_or_else(|| "-".into()),
-        compact(run.tokens_processed),
+        thousands(steps),
         usd(run.cost_usd)
+    );
+    lines.push(String::new());
+    lines.push(format!(
+        "  {} {} {}",
+        paint.green("✓"),
+        paint.bold(format!("Trained {}", run.name)),
+        paint.dim(header_meta)
     ));
-    out.line(format!(
-        "  {} / {} steps · {} v{} · {}",
-        thousands(run.current_step),
-        thousands(run.total_steps),
-        run.dataset_name,
-        run.dataset_version,
-        run.id
-    ));
-    inspection::write_results(out, run);
+    lines.push(String::new());
+
+    let structured_recipe = matches!(run.recipe_kind, RecipeKind::Router | RecipeKind::Decision)
+        && run.eval_report.is_some();
+
+    let mut entries: Vec<(&'static str, String, usize, Option<String>)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !structured_recipe {
+        if let Some(report) = &run.eval_report {
+            let held_out = if report.eval_records > 0 {
+                Some(report.eval_records)
+            } else {
+                report.eval_examples.filter(|&n| n > 0)
+            };
+            if let Some(loss) = report.eval_loss {
+                let text = num(loss);
+                let note = initial_loss
+                    .filter(|&i| i.is_finite() && i > loss + 1e-6)
+                    .map(|i| format!("(down from {})", format_initial_loss(i)));
+                let len = text.chars().count();
+                entries.push(("eval loss", paint.green_bold(text), len, note));
+            }
+            if let Some(acc) = report.eval_token_accuracy {
+                let text = pct(acc);
+                let note = held_out.map(|n| format!("({} held-out eval records)", thousands(n)));
+                let len = text.chars().count();
+                entries.push(("token accuracy", paint.cyan_bold(text), len, note));
+            }
+            if let Some(pref) = report.preference_accuracy {
+                let text = pct(pref);
+                let note = held_out.map(|n| format!("({} held-out eval records)", thousands(n)));
+                let len = text.chars().count();
+                entries.push(("preference accuracy", paint.cyan_bold(text), len, note));
+            }
+            if let Some(margin) = report.reward_margin {
+                let text = num(margin);
+                let len = text.chars().count();
+                entries.push(("reward margin", text, len, None));
+            }
+            if let Some(kl) = report.eval_kl {
+                let text = num(kl);
+                let len = text.chars().count();
+                entries.push(("eval kl", paint.green_bold(text), len, None));
+            }
+            if let Some(mrr) = report.mrr {
+                let text = num(mrr);
+                let len = text.chars().count();
+                entries.push(("mrr", paint.cyan_bold(text), len, None));
+            }
+            if let Some(rew) = report.eval_reward {
+                let text = num(rew);
+                let len = text.chars().count();
+                entries.push(("eval reward", paint.cyan_bold(text), len, None));
+            }
+            warnings.extend(report.warnings.iter().cloned());
+        } else if let Some(metric) = &run.latest_metric {
+            let text = num(metric.loss);
+            let len = text.chars().count();
+            entries.push((
+                "loss",
+                text,
+                len,
+                Some(format!("(step {})", thousands(metric.step))),
+            ));
+        }
+    }
+
+    let mut rows = build_metric_rows(entries, paint);
+    if let Some(a) = artifact {
+        let value = if a.format == ArtifactFormat::Reference {
+            format!(
+                "{} {}",
+                a.reference(),
+                paint.dim("(reference test artifact; cannot be deployed)")
+            )
+        } else {
+            a.reference()
+        };
+        rows.push(("artifact", value));
+    } else if let Some(id) = &run.artifact_id {
+        rows.push(("artifact", id.clone()));
+    }
+
+    lines.extend(kv_lines(&rows, paint));
+
     if run
         .eval_report
         .as_ref()
         .is_some_and(|report| report.routes_any_traffic == Some(false))
     {
-        out.line(
-            "! The router sends every request to the fallback model. \
-             Add records, or raise --max-quality-drop.",
-        );
+        lines.push(String::new());
+        lines.push(format!(
+            "  {} {}",
+            paint.yellow("!"),
+            "The router sends every request to the fallback model. Add records, or raise --max-quality-drop."
+        ));
     }
-    match artifact {
-        Some(a) => {
-            out.line(format!("✓ Exported artifact {}", a.reference()));
-            if a.format == ArtifactFormat::Reference {
-                out.line("  This is a reference-backend test artifact; it cannot be deployed.");
-            } else {
-                out.line(format!(
-                    "  Next: grad artifacts download {} --output ./{}",
-                    a.reference(),
-                    a.name
-                ));
-            }
-        }
-        None => {
-            if let Some(id) = &run.artifact_id {
-                out.line(format!("✓ Exported artifact {}", id));
-                out.line(format!(
-                    "  Next: grad artifacts download {} --output ./{}",
-                    id, run.name
-                ));
-            }
-        }
+    for w in &warnings {
+        lines.push(format!("    {} {}", paint.yellow("!"), w));
     }
-    out.line("");
-    out.line(format!("  View results  grad runs view {}", run.id));
-    out.line(format!("  Inspect here  grad runs get {}", run.id));
-    if run.artifact_id.is_some() && artifact.is_none_or(|a| a.format != ArtifactFormat::Reference) {
-        out.line(format!("  Deploy        grad deploy {}", run.id));
+
+    (lines, structured_recipe)
+}
+
+fn format_finished_next(run: &Run, artifact: Option<&Artifact>, paint: Paint) -> Vec<String> {
+    let deployable =
+        run.artifact_id.is_some() && artifact.is_none_or(|a| a.format != ArtifactFormat::Reference);
+    let deploy_ref = artifact
+        .map(Artifact::reference)
+        .or_else(|| run.artifact_id.clone());
+    let mut lines = vec![String::new()];
+    if deployable {
+        if let Some(art_ref) = deploy_ref {
+            lines.push(format!(
+                "  {}  grad deploy {}  {}  {}",
+                paint.dim("Next"),
+                paint.cyan(art_ref),
+                paint.dim("·"),
+                paint.dim(format!("grad runs view {}", run.id))
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "  {}  {}  {}  {}",
+            paint.dim("Next"),
+            paint.dim(format!("grad runs view {}", run.id)),
+            paint.dim("·"),
+            paint.dim(format!("grad runs get {}", run.id))
+        ));
+    }
+    lines
+}
+
+fn print_finished(
+    out: &Out,
+    plain: bool,
+    run: &Run,
+    artifact: Option<&Artifact>,
+    initial_loss: Option<f64>,
+) {
+    if out.json {
+        return;
+    }
+    let paint = Paint::for_out(out, plain);
+    let (lines, structured_recipe) = format_finished_summary(run, artifact, initial_loss, paint);
+    for line in lines {
+        out.line(line);
+    }
+    if structured_recipe {
+        inspection::write_results(out, run);
+    }
+    for line in format_finished_next(run, artifact, paint) {
+        out.line(line);
     }
 }
 
@@ -1039,6 +1266,7 @@ pub(crate) fn parse_ts(ts: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + s)
 }
 
+#[cfg(test)]
 fn elapsed_secs(start: &str, end: Option<&str>) -> Option<i64> {
     let s = parse_ts(start)?;
     let e = parse_ts(end?)?;
@@ -1929,6 +2157,7 @@ mod tests {
             open_line: false,
             waiting: None,
             last_phase: None,
+            initial_loss: None,
         };
         live.event(&RunEvent::Phase(p.clone()));
         assert!(live.waiting.is_some() && live.open_line);
@@ -2299,5 +2528,93 @@ mod tests {
         let mut bad_temp = a.clone();
         bad_temp.temperature = Some(0.0);
         assert!(build_request(&bad_temp).is_err());
+    }
+
+    #[test]
+    fn finished_summary_matches_demo_layout() {
+        let mut run: Run = serde_json::from_value(json!({
+            "id": "run_8f3a1c2e9b4d7a0f6e5c3b1a",
+            "name": "yoda",
+            "status": "completed",
+            "recipe_kind": "sft",
+            "dataset_name": "yoda_sentences",
+            "dataset_version": 1,
+            "current_step": 243,
+            "total_steps": 243,
+            "cost_usd": 0.01,
+            "artifact_id": "yoda@2026-12-08-1",
+            "resolved_config": {
+                "model": "qwen/qwen3-0.6b",
+                "recipe_kind": "sft"
+            },
+            "eval_report": {
+                "metric_name": "eval_loss",
+                "selected_step": 243,
+                "final_step": 243,
+                "train_records": 645,
+                "eval_records": 75,
+                "eval_loss": 0.3224,
+                "eval_token_accuracy": 0.911,
+                "warnings": []
+            }
+        }))
+        .unwrap();
+        let artifact: Artifact = serde_json::from_value(json!({
+            "id": "yoda@2026-12-08-1",
+            "name": "yoda",
+            "version": "2026-12-08-1",
+            "base_model": "qwen/qwen3-0.6b",
+            "recipe_kind": "sft",
+            "format": "peft_lora"
+        }))
+        .unwrap();
+
+        let (plain_lines, structured) =
+            format_finished_summary(&run, Some(&artifact), Some(2.85), Paint::plain());
+        assert!(!structured);
+        let plain = [
+            plain_lines,
+            format_finished_next(&run, Some(&artifact), Paint::plain()),
+        ]
+        .concat()
+        .join("\n");
+        assert!(
+            plain.contains("  ✓ Trained yoda (qwen/qwen3-0.6b · sft · 243 steps · $0.01)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("    eval loss       0.3224 (down from 2.85)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("    token accuracy  91.1%  (75 held-out eval records)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("    artifact        yoda@2026-12-08-1"),
+            "{plain}"
+        );
+        assert!(plain.contains("grad deploy yoda@2026-12-08-1"), "{plain}");
+
+        let (colored_lines, _) =
+            format_finished_summary(&run, Some(&artifact), Some(2.85), Paint::colored());
+        let colored = colored_lines.join("\n");
+        assert!(colored.contains("\x1b[1;32m0.3224\x1b[0m"), "{colored}");
+        assert!(colored.contains("\x1b[1;36m91.1%\x1b[0m"), "{colored}");
+
+        // Reference artifacts cannot be deployed.
+        let mut ref_artifact = artifact.clone();
+        ref_artifact.format = ArtifactFormat::Reference;
+        run.artifact_id = Some(ref_artifact.id.clone());
+        let (ref_lines, _) =
+            format_finished_summary(&run, Some(&ref_artifact), None, Paint::plain());
+        let ref_text = [
+            ref_lines,
+            format_finished_next(&run, Some(&ref_artifact), Paint::plain()),
+        ]
+        .concat()
+        .join("\n");
+        assert!(ref_text.contains("cannot be deployed"), "{ref_text}");
+        assert!(!ref_text.contains("grad deploy"), "{ref_text}");
     }
 }

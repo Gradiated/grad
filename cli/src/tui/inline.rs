@@ -1,0 +1,362 @@
+//! Shared inline terminal styling and live progress helpers for commands that
+//! stay on the primary screen (`grad datasets import`, `grad train --plan`,
+//! post-run summaries, `grad deploy`).
+//!
+//! Uses only the terminal's native ANSI palette (no painted background, dimmed
+//! secondary text, cyan accent, green success, yellow warnings/env vars, red
+//! errors) so light and dark themes both work cleanly. `NO_COLOR`, `--plain`,
+//! `--json`, `TERM=dumb`, and non-TTY streams disable color and animations.
+
+use std::fmt::Display;
+use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use crate::output::{thousands, Out};
+
+const SPINNER_FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Whether `NO_COLOR` is set to a non-empty value.
+pub fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn term_supports_ansi() -> bool {
+    std::env::var("TERM").map_or(true, |t| t != "dumb")
+}
+
+/// Whether transient single-line spinner / progress animations should render on stderr.
+pub fn spinner_enabled(out: &Out, plain: bool) -> bool {
+    !out.json && !plain && std::io::stderr().is_terminal() && term_supports_ansi()
+}
+
+/// Native-ANSI text styler. When `color` is false every method returns plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paint {
+    pub color: bool,
+}
+
+impl Paint {
+    #[cfg(test)]
+    pub const fn plain() -> Self {
+        Self { color: false }
+    }
+
+    #[cfg(test)]
+    pub const fn colored() -> Self {
+        Self { color: true }
+    }
+
+    pub fn for_out(out: &Out, plain: bool) -> Self {
+        Self {
+            color: !out.json && !plain && out.tty && !no_color() && term_supports_ansi(),
+        }
+    }
+
+    pub fn for_stderr(out: &Out, plain: bool) -> Self {
+        Self {
+            color: !out.json
+                && !plain
+                && std::io::stderr().is_terminal()
+                && !no_color()
+                && term_supports_ansi(),
+        }
+    }
+
+    fn wrap(&self, code: &str, s: impl Display) -> String {
+        if self.color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn bold(&self, s: impl Display) -> String {
+        self.wrap("1", s)
+    }
+
+    pub fn dim(&self, s: impl Display) -> String {
+        self.wrap("2", s)
+    }
+
+    pub fn green(&self, s: impl Display) -> String {
+        self.wrap("32", s)
+    }
+
+    pub fn green_bold(&self, s: impl Display) -> String {
+        self.wrap("1;32", s)
+    }
+
+    pub fn cyan(&self, s: impl Display) -> String {
+        self.wrap("36", s)
+    }
+
+    pub fn cyan_bold(&self, s: impl Display) -> String {
+        self.wrap("1;36", s)
+    }
+
+    pub fn yellow(&self, s: impl Display) -> String {
+        self.wrap("33", s)
+    }
+
+    pub fn red(&self, s: impl Display) -> String {
+        self.wrap("31", s)
+    }
+}
+
+/// Format aligned, 4-space-indented `key  value` lines with dimmed keys.
+pub fn kv_lines(rows: &[(&str, String)], paint: Paint) -> Vec<String> {
+    let width = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    rows.iter()
+        .map(|(k, v)| {
+            let pad = " ".repeat(width.saturating_sub(k.chars().count()));
+            format!("    {}{}  {}", paint.dim(k), pad, v)
+        })
+        .collect()
+}
+
+/// Render a horizontal progress bar using the same `━` / `─` glyphs as the run TUI.
+pub fn progress_bar(done: i64, total: i64, width: usize, paint: Paint) -> String {
+    let total = total.max(1);
+    let frac = (done.max(0) as f64 / total as f64).clamp(0.0, 1.0);
+    let mut filled = (frac * width as f64).round() as usize;
+    if done > 0 && filled == 0 && width > 0 {
+        filled = 1;
+    }
+    filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+    format!(
+        "{}{}",
+        paint.cyan("━".repeat(filled)),
+        paint.dim("─".repeat(empty))
+    )
+}
+
+/// Format `done/total` with a dimmed `/total` denominator.
+pub fn progress_fraction(done: i64, total: i64, paint: Paint) -> String {
+    format!(
+        "{}{}",
+        thousands(done),
+        paint.dim(format!("/{}", thousands(total)))
+    )
+}
+
+/// Highlight a curl snippet for interactive terminals without changing copy-paste text.
+pub fn highlight_curl(curl: &str, model: &str, paint: Paint) -> String {
+    if !paint.color {
+        return curl.to_string();
+    }
+    let colored_model = paint.cyan(model);
+    let colored_key = paint.yellow("$GRADIATED_API_KEY");
+    curl.lines()
+        .map(|line| {
+            let mut out = if let Some(rest) = line.strip_prefix("  -H ") {
+                format!("  {} {}", paint.dim("-H"), rest)
+            } else if let Some(rest) = line.strip_prefix("  -d ") {
+                format!("  {} {}", paint.dim("-d"), rest)
+            } else if let Some(rest) = line.strip_prefix("  --data-binary ") {
+                format!("  {} {}", paint.dim("--data-binary"), rest)
+            } else {
+                line.to_string()
+            };
+            if out.contains("$GRADIATED_API_KEY") {
+                out = out.replace("$GRADIATED_API_KEY", &colored_key);
+            }
+            if !model.is_empty() {
+                let compact = format!("\"model\":\"{model}\"");
+                let spaced = format!("\"model\": \"{model}\"");
+                if out.contains(&compact) {
+                    out = out.replace(&compact, &format!("\"model\":\"{colored_model}\""));
+                } else if out.contains(&spaced) {
+                    out = out.replace(&spaced, &format!("\"model\": \"{colored_model}\""));
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A transient single-line spinner on stderr that clears itself cleanly on finish or drop.
+pub struct Spinner {
+    active: Arc<AtomicBool>,
+    tx: Option<watch::Sender<String>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Spinner {
+    /// Start an animated spinner when stderr is an interactive terminal; returns a silent
+    /// no-op handle in `--json`, `--plain`, or non-TTY environments.
+    pub fn start(out: &Out, plain: bool, message: impl Into<String>) -> Self {
+        if !spinner_enabled(out, plain) {
+            return Self {
+                active: Arc::new(AtomicBool::new(false)),
+                tx: None,
+                task: None,
+            };
+        }
+        let paint = Paint::for_stderr(out, plain);
+        let initial = message.into();
+        let active = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = watch::channel(initial.clone());
+
+        write_spinner_line(SPINNER_FRAMES[0], &initial, paint);
+
+        let flag = active.clone();
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SPINNER_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // First tick fires immediately; we already drew frame 0.
+            tick.tick().await;
+            let mut idx = 1usize;
+            let mut rx = rx;
+            while flag.load(Ordering::SeqCst) {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if !flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let msg = rx.borrow().clone();
+                        write_spinner_line(SPINNER_FRAMES[idx % SPINNER_FRAMES.len()], &msg, paint);
+                        idx = idx.wrapping_add(1);
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() || !flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let msg = rx.borrow().clone();
+                        write_spinner_line(SPINNER_FRAMES[idx % SPINNER_FRAMES.len()], &msg, paint);
+                    }
+                }
+            }
+        });
+
+        Self {
+            active,
+            tx: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_message(&self, message: impl Into<String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(message.into());
+        }
+    }
+
+    pub fn finish(mut self) {
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        let was_active = self.active.swap(false, Ordering::SeqCst);
+        self.tx.take();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if was_active {
+            let mut err = std::io::stderr().lock();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn write_spinner_line(frame: &str, msg: &str, paint: Paint) {
+    let mut err = std::io::stderr().lock();
+    let _ = write!(err, "\r\x1b[2K  {} {}", paint.cyan(frame), msg);
+    let _ = err.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_plain_emits_no_ansi_codes() {
+        let p = Paint::plain();
+        assert_eq!(p.bold("hello"), "hello");
+        assert_eq!(p.dim("meta"), "meta");
+        assert_eq!(p.green("ok"), "ok");
+        assert_eq!(p.green_bold("0.3224"), "0.3224");
+        assert_eq!(p.cyan("v1"), "v1");
+        assert_eq!(p.cyan_bold("91.1%"), "91.1%");
+        assert_eq!(p.yellow("warn"), "warn");
+        assert_eq!(p.red("err"), "err");
+    }
+
+    #[test]
+    fn paint_colored_wraps_with_native_ansi_sgr() {
+        let p = Paint::colored();
+        assert_eq!(p.bold("yoda"), "\x1b[1myoda\x1b[0m");
+        assert_eq!(p.dim("source"), "\x1b[2msource\x1b[0m");
+        assert_eq!(p.green("✓"), "\x1b[32m✓\x1b[0m");
+        assert_eq!(p.green_bold("0.3224"), "\x1b[1;32m0.3224\x1b[0m");
+        assert_eq!(p.cyan("v1"), "\x1b[36mv1\x1b[0m");
+        assert_eq!(p.cyan_bold("91.1%"), "\x1b[1;36m91.1%\x1b[0m");
+    }
+
+    #[test]
+    fn progress_bar_renders_proportional_filled_and_empty_segments() {
+        let plain = Paint::plain();
+        assert_eq!(progress_bar(0, 720, 10, plain), "──────────");
+        assert_eq!(progress_bar(1, 720, 10, plain), "━─────────");
+        assert_eq!(progress_bar(360, 720, 10, plain), "━━━━━─────");
+        assert_eq!(progress_bar(720, 720, 10, plain), "━━━━━━━━━━");
+
+        let colored = Paint::colored();
+        let bar = progress_bar(80, 720, 20, colored);
+        assert!(bar.contains("\x1b[36m━━\x1b[0m"));
+        assert!(bar.contains("\x1b[2m──────────────────\x1b[0m"));
+    }
+
+    #[test]
+    fn kv_lines_align_keys_and_indent_four_spaces() {
+        let lines = kv_lines(
+            &[
+                ("source", "hf://dvgodoy/yoda_sentences (train)".into()),
+                ("records", "720 imported · 0 dropped".into()),
+                ("version", "v1".into()),
+            ],
+            Paint::plain(),
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "    source   hf://dvgodoy/yoda_sentences (train)",
+                "    records  720 imported · 0 dropped",
+                "    version  v1",
+            ]
+        );
+    }
+
+    #[test]
+    fn highlight_curl_colors_flags_api_key_and_model_only_when_colored() {
+        let curl = "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
+        assert_eq!(highlight_curl(curl, "acme/yoda", Paint::plain()), curl);
+
+        let colored = highlight_curl(curl, "acme/yoda", Paint::colored());
+        assert!(colored.contains("\x1b[2m-H\x1b[0m"));
+        assert!(colored.contains("\x1b[2m-d\x1b[0m"));
+        assert!(colored.contains("\x1b[33m$GRADIATED_API_KEY\x1b[0m"));
+        assert!(colored.contains("\"model\":\"\x1b[36macme/yoda\x1b[0m\""));
+    }
+}

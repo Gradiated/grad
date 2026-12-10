@@ -81,11 +81,38 @@ fn shell_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-fn curl_json(url: &str, data: &str) -> String {
-    format!(
-        "curl {} \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  --data-binary {data}",
+fn shell_url(url: &str) -> String {
+    if !url.is_empty()
+        && url.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'.' | b'-' | b'_' | b'~')
+        })
+    {
+        url.to_string()
+    } else {
         shell_literal(url)
+    }
+}
+
+fn curl_json(url: &str, data: &str) -> String {
+    let flag = if !data.contains('\n') && data.starts_with('\'') {
+        "-d"
+    } else {
+        "--data-binary"
+    };
+    format!(
+        "curl {} \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  {flag} {data}",
+        shell_url(url)
     )
+}
+
+pub(super) fn endpoint_url(base: &str, artifact: &Artifact) -> String {
+    let base = base.trim_end_matches('/');
+    match artifact.format {
+        ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle => {
+            format!("{base}/v1/systemone")
+        }
+        _ => format!("{base}/v1/chat/completions"),
+    }
 }
 
 fn decision_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {

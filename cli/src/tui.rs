@@ -40,6 +40,7 @@ use crate::output::{compact, num, pct, thousands, usd, CliError};
 
 use wire::{AttemptKind, Gpu, Phase, RunEvent};
 
+pub mod inline;
 pub mod trainer;
 
 // ---------------------------------------------------------------- palette
@@ -828,6 +829,20 @@ impl Model {
             .iter()
             .filter_map(|s| s.eval.map(|e| (s.step, e)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// Earliest finite loss observed during the run (step-0 eval if present, else first train loss).
+    pub(crate) fn initial_loss(&self) -> Option<f64> {
+        self.samples
+            .iter()
+            .find(|s| s.step == 0 && s.eval.is_some_and(f64::is_finite))
+            .and_then(|s| s.eval)
+            .or_else(|| {
+                self.samples
+                    .iter()
+                    .map(|s| s.loss)
+                    .find(|v| v.is_finite() && *v > 0.0)
+            })
     }
 
     /// The server's pinned best checkpoint, or (mid-run, before it pins one)
@@ -1903,8 +1918,8 @@ fn confirm(f: &mut Frame, area: Rect, m: &Model) {
 
 /// How following ended.
 pub enum Outcome {
-    /// The run reached a terminal status.
-    Finished(Run),
+    /// The run reached a terminal status, along with the earliest observed loss.
+    Finished(Run, Option<f64>),
     /// The user pressed `q` or Ctrl-C; the run keeps going.
     Detached(Run),
     /// `--timeout` elapsed first.
@@ -2181,7 +2196,7 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
             break Ok(Outcome::TimedOut(model.run.clone()));
         }
         if terminal_seen.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
-            break Ok(Outcome::Finished(model.run.clone()));
+            break Ok(Outcome::Finished(model.run.clone(), model.initial_loss()));
         }
         let mut next = first;
         let mut out = None;
@@ -2191,7 +2206,10 @@ pub async fn follow(c: &Client, run: &Run, timeout: Duration) -> Result<Outcome,
                     let done = matches!(*ev, RunEvent::Completed { .. });
                     model.apply_event(*ev);
                     if done {
-                        out = Some(Ok(Outcome::Finished(model.run.clone())));
+                        out = Some(Ok(Outcome::Finished(
+                            model.run.clone(),
+                            model.initial_loss(),
+                        )));
                     }
                 }
                 Msg::Run(r) => {

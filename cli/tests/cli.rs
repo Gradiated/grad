@@ -1040,7 +1040,7 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
         "~1.1M",
         "$0.17",
         "~2m20s on one GPU (needs 24 GB of GPU memory)",
-        "breakdown : train $0.15 · teacher $0.00 · evals $0.02 (held-out evals during training aren't billed)",
+        "breakdown  train $0.15 · teacher $0.00 · evals $0.02 (held-out evals during training aren't billed)",
         "3 records have no scores",
     ] {
         assert!(
@@ -1149,7 +1149,7 @@ fn train_distill_and_reward_flags_and_teacher_costs() {
     );
     expect(&r, 0);
     for needle in [
-        "teacher   : qwen/qwen3-32b: ~2.5M tokens, $3.00",
+        "teacher    qwen/qwen3-32b: ~2.5M tokens, $3.00",
         "1,200 model + 0 judge calls, $0.42",
     ] {
         assert!(
@@ -1231,16 +1231,13 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
         "⚠ wandb logger disabled",
         "step     2/2",
         "eval 0.4",
-        "Training complete · support-router",
-        "✓ Trained qwen/qwen3-0.6b router in 42s (~1.1M tokens",
+        "✓ Trained support-router (qwen/qwen3-0.6b · router · 2 steps · $0.12)",
         "Router results",
         "qwen/qwen3-32b",
         "! small eval split",
-        "✓ Exported artifact support-router@2026-11-26-1",
-        "Next: grad artifacts download support-router@2026-11-26-1 --output ./support-router",
+        "artifact  support-router@2026-11-26-1",
+        "grad deploy support-router@2026-11-26-1",
         "grad runs view run_1",
-        "grad runs get run_1",
-        "grad deploy run_1",
     ] {
         assert!(
             r.stdout.contains(needle),
@@ -1636,7 +1633,7 @@ fn runs_commands() {
     assert_eq!(events.last().unwrap()["type"], "completed");
     let r = run(sb.grad(u), &["runs", "wait", "run_1"]);
     expect(&r, 0);
-    assert!(r.stdout.contains("Next: grad artifacts download"));
+    assert!(r.stdout.contains("grad deploy support-router@2026-11-26-1"));
     // Off a terminal `runs watch` is `runs wait`; GRAD_NO_TUI takes 1/0/true/false.
     for v in ["1", "0", "true", ""] {
         let mut c = sb.grad(u);
@@ -1987,10 +1984,16 @@ fn import_uploads_streams_and_waits() {
     );
     expect(&r, 0);
     assert!(
-        r.stdout.contains("imported 4,820 records, dropped 2"),
+        r.stdout.contains("✓ Dataset support-prod ready"),
         "{}",
         r.stdout
     );
+    assert!(
+        r.stdout.contains("4,820 imported · 2 dropped"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("v3"), "{}", r.stdout);
     assert!(r.stdout.contains("line 7: invalid JSON"));
     let put = srv.last("PUT", "/blobs/uploads/up_1").unwrap();
     assert_eq!(put.body, content.as_bytes());
