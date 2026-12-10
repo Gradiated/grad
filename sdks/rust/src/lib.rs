@@ -378,6 +378,13 @@ impl Client {
         &self.resolved
     }
 
+    /// The current bearer token in use (the live refreshed OAuth token for CLI
+    /// login sessions, otherwise the configured API key).
+    #[doc(hidden)]
+    pub fn current_token(&self) -> Option<String> {
+        self.transport.current_token()
+    }
+
     pub(crate) fn t(&self) -> &transport::Transport {
         &self.transport
     }

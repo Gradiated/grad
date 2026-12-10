@@ -114,12 +114,12 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     config::validate_base_url(&base_url)?;
 
     if ctx.global.api_key.is_some() || args.api_key_stdin {
-        return login_api_key(ctx, args, path, file, name, existing, base_url).await;
+        return login_api_key(ctx, args, path, name, existing, base_url).await;
     }
 
     match oauth::discover(&base_url).await {
         DiscoveryResult::Supported(metadata) => {
-            login_oauth(ctx, args, path, file, name, existing, base_url, metadata).await
+            login_oauth(ctx, args, path, name, existing, base_url, metadata).await
         }
         DiscoveryResult::Unavailable(reason) => {
             if args.oauth || args.device {
@@ -129,7 +129,7 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
                 )
                 .hint("Self-hosted grad-server uses API keys: run `grad login --api-key KEY` or `grad login` without --oauth/--device."));
             }
-            login_api_key(ctx, args, path, file, name, existing, base_url).await
+            login_api_key(ctx, args, path, name, existing, base_url).await
         }
     }
 }
@@ -174,7 +174,6 @@ async fn login_api_key(
     ctx: &Ctx,
     args: LoginArgs,
     path: PathBuf,
-    mut file: ConfigFile,
     name: String,
     existing: Profile,
     base_url: String,
@@ -195,7 +194,17 @@ async fn login_api_key(
         verify_bearer(&base_url, &key, "API key").await?;
         verified = true;
     }
-    let mut profile = existing;
+    let lock_target = path.clone();
+    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_lock_failed",
+                format!("could not acquire OAuth config lock: {}", e),
+            )
+        })??;
+    let mut file = ConfigFile::load(&path)?;
+    let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.clear_oauth();
     profile.api_key = Some(key.clone());
@@ -235,12 +244,10 @@ async fn login_api_key(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn login_oauth(
     ctx: &Ctx,
     args: LoginArgs,
     path: PathBuf,
-    mut file: ConfigFile,
     name: String,
     existing: Profile,
     base_url: String,
@@ -290,7 +297,17 @@ async fn login_oauth(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
 
-    let mut profile = existing;
+    let lock_target = path.clone();
+    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_lock_failed",
+                format!("could not acquire OAuth config lock: {}", e),
+            )
+        })??;
+    let mut file = ConfigFile::load(&path)?;
+    let mut profile = file.profiles.get(&name).cloned().unwrap_or(existing);
     profile.base_url = Some(base_url.clone());
     profile.api_key = None;
     profile.access_token = Some(outcome.tokens.access_token);
@@ -346,12 +363,21 @@ async fn login_oauth(
 
 pub async fn logout(ctx: &Ctx) -> CliResult {
     let path = config_path()?;
-    let file = ConfigFile::load(&path)?;
+    let lock_target = path.clone();
+    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_lock_failed",
+                format!("could not acquire OAuth config lock: {}", e),
+            )
+        })??;
+    let mut file = ConfigFile::load(&path)?;
     let name = profile_name(ctx);
     let mut revoked = false;
     let mut was_oauth = false;
 
-    if let Some(p) = file.profiles.get(&name) {
+    if let Some(p) = file.profiles.get(&name).cloned() {
         if p.has_oauth() {
             was_oauth = true;
             if let Some(rev_ep) = p
@@ -392,16 +418,6 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         }
     }
 
-    let lock_target = path.clone();
-    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
-        .await
-        .map_err(|e| {
-            CliError::general(
-                "oauth_lock_failed",
-                format!("could not acquire OAuth config lock: {}", e),
-            )
-        })??;
-    let mut file = ConfigFile::load(&path)?;
     let removed = match file.profiles.get_mut(&name) {
         Some(p) if p.has_credentials() => {
             p.api_key = None;
@@ -652,6 +668,7 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
 /// Save a profile (used by `grad local up`).
 pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathBuf> {
     let path = config_path()?;
+    let _lock = ConfigFile::lock(&path)?;
     let mut file = ConfigFile::load(&path)?;
     let entry = file.profiles.entry(name.to_string()).or_default();
     f(entry);
