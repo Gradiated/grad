@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from typing import Any
 
 from ..errors import SourceUnavailableError
 from ..records import coerce_messages, coerce_scores, record_metadata, score_value
-from .base import UUID_RE, Page, Provider, Raw, ScoreUpdate, iso_or_none
+from .base import UUID_RE, Page, Provider, Raw, ScoreUpdate, iso, iso_or_none, parse_time
 from .filters import COMMON_FILTERS
 
 SELECTS = [
@@ -39,7 +40,10 @@ SELECTS = [
     "TOTAL_TOKENS",
     "TOTAL_COST",
 ]
-EARLIEST = "2000-01-01T00:00:00Z"  # min_start_time defaults to one day ago
+# LangSmith /api/v2/runs/query rejects time_range durations > 401 days (and compares
+# min_start_time against now when max_start_time is omitted). 399 days covers LangSmith's
+# maximum retention while leaving headroom for clock skew and the settle window.
+MAX_LOOKBACK = timedelta(days=399)
 FEEDBACK_LIMIT = 100
 
 
@@ -64,16 +68,28 @@ class LangSmithProvider(Provider):
             raise SourceUnavailableError(f"LangSmith has no tracing project named '{project}'.")
         return str(found[0]["id"])
 
+    def _min_start_time(self, since: str | None) -> str:
+        end = parse_time(self.window_end()) or parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
+        floor = end - MAX_LOOKBACK
+        start = parse_time(self.window_start(since))
+        return iso(max(start, floor) if start is not None else floor)
+
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
+        min_start = self._min_start_time(since)
+        max_start = self.window_end()
+        if max_start:
+            lo, hi = parse_time(min_start), parse_time(max_start)
+            if lo is not None and hi is not None and lo >= hi:
+                return Page([])
         body = self.http.post(
             "/api/v2/runs/query",
             {
                 "project_ids": [self.project_id],
                 "is_root": True,
-                "min_start_time": self.window_start(since) or EARLIEST,
+                "min_start_time": min_start,
                 "selects": SELECTS,
                 "page_size": self.page_size,
-                **({"max_start_time": self.window_end()} if self.window_end() else {}),
+                **({"max_start_time": max_start} if max_start else {}),
                 **({"filter": self._filter()} if self._filter() else {}),
                 **({"cursor": cursor} if cursor else {}),
             },

@@ -181,6 +181,32 @@ class LangSmithQuirks(Served):
             {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.000135},
         )
 
+    def test_min_start_time_respects_langsmith_401_day_limit(self) -> None:
+        from grad_trainer.providers.base import parse_time
+
+        fx, server = self.serve(LangSmithFixture(), traces=1)
+        self.sync(self.provider(fx, server))
+        body = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        start = parse_time(body["min_start_time"])
+        assert start is not None
+        self.assertLessEqual(NOW - start, timedelta(days=400))
+
+        server.requests.clear()
+        self.sync(self.provider(fx, server, filters={"from": "2020-01-01T00:00:00Z"}))
+        body2 = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        start2 = parse_time(body2["min_start_time"])
+        assert start2 is not None
+        self.assertLessEqual(NOW - start2, timedelta(days=400))
+
+        # When min_start_time >= max_start_time (e.g. a bounded window already synced), return empty
+        # instead of sending an invalid range that LangSmith rejects with HTTP 400.
+        server.requests.clear()
+        p = self.provider(fx, server, filters={"to": "2026-11-27T11:30:00Z"})
+        p.set_sync_window(NOW)
+        page = p.fetch_traces("2026-11-27T11:30:00Z", None)
+        self.assertEqual(page.items, [])
+        self.assertNotIn("/api/v2/runs/query", server.paths())
+
 
 class BraintrustQuirks(Served):
     def test_filters_are_quoted_sql(self) -> None:
@@ -251,7 +277,7 @@ class PostHogQuirks(Served):
         fx, server = self.serve(PostHogFixture())
         self.sync(self.provider(fx, server, filters={"model": ["m-'1"], "to": "2026-11-27T11:30:00Z"}))
         sql = next(r.body["query"]["query"] for r in server.requests if "$ai_generation" in r.body["query"]["query"])
-        self.assertIn("model IN ('m-\\'1')", sql)
+        self.assertIn("coalesce(nullIf(model, ''), properties.$ai_model) IN ('m-\\'1')", sql)
         self.assertIn("timestamp < '2026-11-27 11:30:00.000000'", sql)
 
     def test_unexpected_response_shape_is_typed(self) -> None:
@@ -298,7 +324,8 @@ class PostHogQuirks(Served):
             {"input_tokens": 35.0, "output_tokens": 12.0, "total_tokens": 47.0, "cost_usd": 0.00071, "latency_s": 0.42},
         )
 
-        # 2. An ai_events row supersedes a previously-stored events row even when created_at > timestamp.
+        # 2. An ai_events row with messages supersedes a previously-stored events row even when
+        # created_at > timestamp, while an empty ai_events row does not overwrite stored messages.
         p = PostHogProvider()
         old_events_obj = p.trace_object({
             "uuid": "evt-ai-1",
@@ -314,6 +341,39 @@ class PostHogQuirks(Served):
         repaired = p.map_objects(merged_objs)
         assert repaired is not None
         self.assertEqual(len(repaired["messages"]), 2)
+
+        old_with_msgs = p.trace_object({
+            "uuid": "evt-ai-2",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "created_at": "2026-12-09T17:46:10Z",
+            "properties": json.dumps({
+                "$ai_trace_id": "tr-ai-2",
+                "$ai_input": [{"role": "user", "content": "hi"}],
+                "$ai_output_choices": [{"role": "assistant", "content": "hello"}],
+            }),
+        })
+        empty_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "input": "", "output": "", "output_choices": ""})
+        assert old_with_msgs is not None and empty_ai_obj is not None
+        preserved = p.map_objects(merge_objects([old_with_msgs], [empty_ai_obj]))
+        assert preserved is not None
+        self.assertEqual(len(preserved["messages"]), 2)
+
+        # Flat JSONL upload with top-level $ai_* fields (no nested properties) still imports cleanly.
+        flat_row = {
+            "event": "$ai_generation",
+            "$ai_trace_id": "tr-flat-1",
+            "$ai_model": "gpt-4o-mini",
+            "$ai_input": [{"role": "user", "content": "ping"}],
+            "$ai_output_choices": [{"role": "assistant", "content": "pong"}],
+            "$ai_input_tokens": 0,
+            "$ai_output_tokens": 0,
+        }
+        self.assertEqual(detect_source(flat_row), "posthog")
+        flat_rec = normalize_traces([flat_row])[0]
+        self.assertEqual(flat_rec["id"], "tr-flat-1")
+        self.assertEqual(len(flat_rec["messages"]), 2)
+        self.assertEqual(flat_rec["metrics"], {"input_tokens": 0.0, "output_tokens": 0.0, "total_tokens": 0.0})
 
         # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
         fx, server = self.serve(PostHogFixture(), traces=1)

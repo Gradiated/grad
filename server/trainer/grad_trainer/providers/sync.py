@@ -256,10 +256,13 @@ class SyncEngine:
             return
         if not self._in_window(record.get("timestamp"), since):
             return
-        if not is_usable(record):
-            self._skip("no trace id or no messages")
-            return
         rid = str(record["id"])
+        if not is_usable(record):
+            if record.get("scores") or record.get("expected_output") is not None:
+                self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+            if rid not in self._seen:
+                self._skip("no trace id or no messages")
+            return
         if self._seen.get(rid) == LEFT_OUT:
             return  # a page boundary read again
         filters = self.provider.filters

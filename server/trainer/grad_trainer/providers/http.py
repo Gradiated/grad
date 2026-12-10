@@ -136,6 +136,7 @@ class HttpClient:
     _last_request: float | None = field(default=None, init=False, repr=False)
     # The trace and score streams share one client (and one requests_per_minute).
     _pace_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _preferred_ips: dict[tuple[str, int | None], str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.base = self._check_url(self.base_url)
@@ -218,11 +219,14 @@ class HttpClient:
             raise SourceHostBlockedError(f"source host {host} must use https")
         # Prefer IPv4 over IPv6 so IPv4-only clusters don't fail immediately with ENETUNREACH on
         # dual-stack hosts whose AAAA addresses sort ahead of their A records (e.g. 2600:... < 52....).
-        ordered = sorted(addrs, key=lambda ip: (ip.version != 4, str(ip)))
-        return [str(ip) for ip in ordered]
-
-    def _vetted_ip(self, parts: urllib.parse.SplitResult) -> str:
-        return self._vetted_ips(parts)[0]
+        # If a previously working IP for this host/port is still in the vetted results, try it first
+        # so IPv6-only clusters don't pay an IPv4 connect timeout on every page.
+        ordered = [str(ip) for ip in sorted(addrs, key=lambda ip: (ip.version != 4, str(ip)))]
+        preferred = self._preferred_ips.get((host, parts.port))
+        if preferred and preferred in ordered:
+            ordered.remove(preferred)
+            ordered.insert(0, preferred)
+        return ordered
 
     def _follow(self, method: str, parts: urllib.parse.SplitResult, target: str, payload: bytes | None) -> Response:
         headers = {"Accept": "application/json", "User-Agent": "grad-trainer", **self.headers}
@@ -278,6 +282,7 @@ class HttpClient:
                 active_conn[0] = conn
                 try:
                     conn.connect()
+                    self._preferred_ips[(str(parts.hostname).lower(), parts.port)] = ip
                     break
                 except ssl.SSLError:
                     conn.close()

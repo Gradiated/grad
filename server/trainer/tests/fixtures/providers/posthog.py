@@ -91,7 +91,10 @@ class PostHogFixture(ProviderFixture):
 
     def conditions(self, sql: str) -> list[Condition]:
         found: list[Condition] = []
-        for column, items in re.findall(r"([\w.$]+) IN \(([^)]*)\)", sql):
+        for col_coalesce, col_plain, items in re.findall(
+            r"(?:coalesce\(nullIf\(([\w.$]+),\s*''\),\s*[\w.$]+\)|([\w.$]+)) IN \(([^)]*)\)", sql
+        ):
+            column = col_coalesce or col_plain
             found.append((self.FIELDS.get(column, column.removeprefix("properties.")), "in", re.findall(r"'([^']*)'", items)))
         found += [(key, "=", value) for key, value in re.findall(r"properties\.(\w+) = '([^']*)'", sql)]
         found += [("start", "<", parse(when)) for when in re.findall(r"timestamp < '([^']+)'", sql)]

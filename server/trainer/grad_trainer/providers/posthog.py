@@ -51,9 +51,9 @@ COLUMNS_BY_FILTER = {
 }
 AI_EVENTS_COLUMNS_BY_FILTER = {
     **COLUMNS_BY_FILTER,
-    "model": "model",
-    "name": "span_name",
-    "session_id": "session_id",
+    "model": "coalesce(nullIf(model, ''), properties.$ai_model)",
+    "name": "coalesce(nullIf(span_name, ''), properties.$ai_span_name)",
+    "session_id": "coalesce(nullIf(session_id, ''), properties.$ai_session_id)",
 }
 
 
@@ -78,13 +78,16 @@ class PostHogProvider(Provider):
         return {"Authorization": f"Bearer {secret}"}
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
+        # PostHog routes full $ai_input / $ai_output_choices payloads to posthog.ai_events
+        # (30-day retention on PostHog Cloud) and strips them from the standard events table.
+        # Fall back to events only when the server lacks posthog.ai_events or its columns.
         table = "events" if getattr(self, "_use_events_fallback", False) else "posthog.ai_events"
         where = " AND ".join(["event = '$ai_generation'", *self._where(table)])
         try:
             return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table=table)
         except SourceAPIChangedError as exc:
             # Only fall back to the legacy events table if the server actually lacks
-            # posthog.ai_events; do not mask real filter/query 400s on PostHog Cloud.
+            # posthog.ai_events (or one of its selected columns); do not mask real filter/query 400s.
             if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
@@ -105,23 +108,29 @@ class PostHogProvider(Provider):
 
     def _supports_ai_events(self) -> bool:
         project = self.require_project()
-        resp = self.http.request(
-            "POST",
-            f"/api/projects/{project}/query/",
-            body={"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM posthog.ai_events LIMIT 0"}},
-            check_status=False,
-        )
-        return resp.status != 400
+        try:
+            self.http.post(
+                f"/api/projects/{project}/query/",
+                {"query": {"kind": "HogQLQuery", "query": f"SELECT {AI_EVENTS_COLUMNS} FROM posthog.ai_events LIMIT 0"}},
+            )
+            return True
+        except SourceAPIChangedError as exc:
+            if "HTTP 400" in str(exc):
+                return False
+            raise
 
     def _supports_force_blocking(self) -> bool:
         project = self.require_project()
-        resp = self.http.request(
-            "POST",
-            f"/api/projects/{project}/query/",
-            body={"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM events LIMIT 0"}, "refresh": "force_blocking"},
-            check_status=False,
-        )
-        return resp.status != 400
+        try:
+            self.http.post(
+                f"/api/projects/{project}/query/",
+                {"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM events LIMIT 0"}, "refresh": "force_blocking"},
+            )
+            return True
+        except SourceAPIChangedError as exc:
+            if "HTTP 400" in str(exc):
+                return False
+            raise
 
     def _events(self, where: str, field: str, since: str | None, until: str | None, cursor: str | None, *, table: str = "events") -> Page:
         project = self.require_project()
@@ -173,21 +182,35 @@ class PostHogProvider(Provider):
 
     @staticmethod
     def _props(raw: Raw) -> dict[str, Any]:
-        # Never fall back to the full row when it's an events / posthog.ai_events record
-        # (even if properties is null or ""), or raw prompts/columns would leak into metadata.
-        if "properties" in raw or "event" in raw or "input" in raw or "output_choices" in raw:
+        # When properties is present (all events / posthog.ai_events query rows), never fall back
+        # to the outer row if properties is null/empty, or prompts/columns would leak into metadata.
+        # Keep falling back to raw for flat JSONL uploads that put $ai_* fields at top level.
+        if "properties" in raw:
             props = maybe_json(raw.get("properties"))
             return props if isinstance(props, dict) else {}
+        if any(str(k).startswith("$ai_") for k in raw):
+            return raw
+        if "event" in raw or "input" in raw or "output_choices" in raw:
+            return {}
         return raw
 
     def object_revision(self, raw: Raw) -> str | None:
         # posthog.ai_events omits created_at, whereas legacy events rows stored created_at as
         # their revision. Prefixing ai_events revisions with "ai:" keeps deterministic ordering
-        # within ai_events while letting an ai_events repair supersede a legacy events row
-        # (ASCII 'a' > '2' in revision_key).
+        # within ai_events while letting a usable ai_events row supersede a legacy events row
+        # (ASCII 'a' > '2' in revision_key) without overwriting stored messages with empty ones.
         if raw.get("event") == "$ai_generation" and ("input" in raw or "output_choices" in raw):
-            ts = iso_or_none(raw.get("timestamp"))
-            return f"ai:{ts}" if ts else super().object_revision(raw)
+            props = self._props(raw)
+            has_messages = bool(
+                _first_messages((props.get("$ai_input"), raw.get("input")), "user")
+                or _first_messages(
+                    (props.get("$ai_output_choices"), raw.get("output_choices"), props.get("$ai_output"), raw.get("output")),
+                    "assistant",
+                )
+            )
+            if has_messages:
+                ts = iso_or_none(raw.get("timestamp"))
+                return f"ai:{ts}" if ts else super().object_revision(raw)
         return super().object_revision(raw)
 
     def trace_id(self, raw: Raw) -> str | None:
@@ -258,7 +281,7 @@ class PostHogProvider(Provider):
                 metrics[key] = col_val
         if "input_tokens" in metrics and "output_tokens" in metrics:
             derived = metrics["input_tokens"] + metrics["output_tokens"]
-            if derived > 0 and metrics.get("total_tokens", 0) <= 0:
+            if "total_tokens" not in metrics or (derived > 0 and metrics["total_tokens"] <= 0):
                 metrics["total_tokens"] = derived
         if metrics:
             record["metrics"] = metrics

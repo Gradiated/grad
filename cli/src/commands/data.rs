@@ -494,13 +494,17 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     });
-                                    let source = record.source.as_deref().or_else(|| {
-                                        record
-                                            .metadata
-                                            .as_ref()
-                                            .and_then(|meta| meta.get("source"))
-                                            .and_then(|value| value.as_str())
-                                    });
+                                    let source =
+                                        record.source.as_deref().filter(|s| !s.is_empty()).or_else(
+                                            || {
+                                                record
+                                                    .metadata
+                                                    .as_ref()
+                                                    .and_then(|meta| meta.get("source"))
+                                                    .and_then(|value| value.as_str())
+                                                    .filter(|s| !s.is_empty())
+                                            },
+                                        );
                                     vec![
                                         record
                                             .id
