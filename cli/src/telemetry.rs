@@ -369,6 +369,7 @@ pub async fn run_detached_sender() {
     }
     let Ok(client) = reqwest::Client::builder()
         .timeout(DETACHED_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
         .build()
     else {

@@ -211,6 +211,7 @@ fn main() -> ExitCode {
         oauth::drain_in_flight_refreshes().await;
         res
     });
+    let interrupted = matches!(&result, Err(e) if e.exit == output::EXIT_INTERRUPTED);
     let exit_code = match &result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -225,9 +226,13 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
     };
-    rt.shutdown_background();
     if let Some(session) = telemetry_session {
         session.finish(started.elapsed(), &result);
+    }
+    if interrupted {
+        rt.shutdown_timeout(std::time::Duration::from_millis(200));
+    } else {
+        drop(rt);
     }
     exit_code
 }
