@@ -75,7 +75,7 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 
 ## Performance & offline behavior
 
-- On the very first run, `grad` prints a one-time notice to `stderr` before persisting its local state and does not send an event on that invocation, so you can opt out before any telemetry is sent.
+- On the first interactive terminal run, `grad` prints a one-time notice to `stderr` and does not send an event on that invocation, so you can opt out before any telemetry is sent. Non-interactive, `--json`, and `--plain` runs do not print the notice and do not send telemetry until the notice has been shown interactively or you run `grad telemetry enable`.
 - Explicit opt-out (`grad telemetry disable`) writes a dedicated `$XDG_CONFIG_HOME/gradiated/telemetry.disabled` sentinel file that automatic telemetry updates never modify.
 - Offline-only utility commands (`grad completion`, `grad docs`, and `grad telemetry disable`) do not emit telemetry.
-- Telemetry requests run on a detached thread with a `250ms` exit cap (`200ms` HTTP timeout) and ignore all network or server errors silently so offline and air-gapped environments never fail or hang.
+- Telemetry delivery runs in a detached background process (`5s` HTTP timeout) so the CLI exits immediately without waiting on DNS or network I/O, and all network or server errors are ignored silently.

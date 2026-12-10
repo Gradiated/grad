@@ -4,10 +4,10 @@
 mod mock;
 
 use assert_cmd::Command;
-use mock::{MockServer, Reply};
+use mock::{MockServer, Recorded, Reply};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct TelemetrySandbox {
     dir: PathBuf,
@@ -22,7 +22,7 @@ impl TelemetrySandbox {
             "grad-telemetry-{}-{}-{}",
             tag,
             std::process::id(),
-            &mock::sha256_hex(format!("{:?}", std::time::Instant::now()).as_bytes())[..8]
+            &mock::sha256_hex(format!("{:?}", Instant::now()).as_bytes())[..8]
         ));
         std::fs::create_dir_all(&dir).unwrap();
         Self { dir }
@@ -65,14 +65,25 @@ impl Drop for TelemetrySandbox {
     }
 }
 
+fn wait_for_requests(server: &MockServer, expected: usize) -> Vec<Recorded> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reqs = server.requests();
+        if reqs.len() >= expected || Instant::now() >= deadline {
+            return reqs;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
-fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_id() {
+fn non_tty_fresh_install_stays_silent_until_enabled_then_emits_cli_command() {
     let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
 
     let sb = TelemetrySandbox::new("basic");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
 
-    // Run 1 (fresh install): persists state, prints notice to stderr, and skips sending so user can opt out first.
+    // Non-TTY / --json on a fresh install: zero stderr notice, pure JSON stdout, zero events.
     let out0 = sb
         .grad(&url)
         .args(["config", "path", "--json"])
@@ -80,14 +91,22 @@ fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_
         .unwrap();
     assert!(out0.status.success());
     assert!(
-        String::from_utf8_lossy(&out0.stderr).contains("grad telemetry disable"),
-        "expected first-run notice on stderr"
+        out0.stderr.is_empty(),
+        "expected empty stderr in --json non-TTY mode, got: {}",
+        String::from_utf8_lossy(&out0.stderr)
     );
-    // Stdout remains valid JSON even when stderr prints the one-time notice.
     let _: Value = serde_json::from_slice(&out0.stdout).expect("valid json stdout");
     assert!(server.requests().is_empty());
 
-    // Run 2: first event sent (`is_first_run: true`).
+    // Explicitly enable telemetry (marks notice_shown: true).
+    let en = sb
+        .grad(&url)
+        .args(["telemetry", "enable", "--json"])
+        .output()
+        .unwrap();
+    assert!(en.status.success());
+
+    // First eligible event (`is_first_run: true`).
     let out1 = sb
         .grad(&url)
         .args(["config", "path", "--json"])
@@ -98,8 +117,20 @@ fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_
         "stderr: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
+    let reqs1 = wait_for_requests(&server, 1);
+    assert_eq!(reqs1.len(), 1);
+    // Wait briefly for the detached sender to persist `first_event_sent: true`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(sb.state_path()) {
+            if raw.contains("\"first_event_sent\": true") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
-    // Run 3: subsequent event (`is_first_run: false`, same install_id).
+    // Subsequent event (`is_first_run: false`, same install_id).
     let out2 = sb.grad(&url).args(["config", "show"]).output().unwrap();
     assert!(
         out2.status.success(),
@@ -111,7 +142,7 @@ fn skips_first_run_notice_then_emits_anonymous_cli_command_and_persists_install_
     let out3 = sb.grad(&url).args(["completion", "bash"]).output().unwrap();
     assert!(out3.status.success());
 
-    let reqs = server.requests();
+    let reqs = wait_for_requests(&server, 2);
     assert_eq!(reqs.len(), 2);
 
     let body1: Value = serde_json::from_slice(&reqs[0].body).unwrap();
@@ -185,7 +216,7 @@ fn telemetry_subcommands_toggle_and_report_status() {
     let sb = TelemetrySandbox::new("subcmd");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
 
-    // Disable: must not send any telemetry event.
+    // Disable: must not send any telemetry event or fabricate an install_id.
     let dis = sb
         .grad(&url)
         .args(["telemetry", "disable", "--json"])
@@ -222,7 +253,8 @@ fn telemetry_subcommands_toggle_and_report_status() {
     let st_json: Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(st_json["data"]["enabled"], true);
     assert_eq!(st_json["data"]["install_id"], en_json["data"]["install_id"]);
-    assert_eq!(server.requests().len(), 1);
+    let reqs = wait_for_requests(&server, 1);
+    assert_eq!(reqs.len(), 1);
 }
 
 #[test]
@@ -230,10 +262,9 @@ fn debug_mode_prints_payload_and_unreachable_endpoint_fails_silently() {
     let sb = TelemetrySandbox::new("debug-offline");
     let url = "http://127.0.0.1:1/api/v1/cli/telemetry";
 
-    // Prime state file on run 1, then run 2 emits with debug output.
     assert!(sb
         .grad(url)
-        .args(["config", "path"])
+        .args(["telemetry", "enable"])
         .output()
         .unwrap()
         .status

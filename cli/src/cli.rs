@@ -55,7 +55,15 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
 /// Subcommands intentionally hidden from root `--help` (and completions) while remaining callable.
 #[cfg(test)]
 const HIDDEN_ROOT_COMMANDS: &[&str] = &[
-    "eval", "evals", "envs", "proxy", "tools", "import", "imports", "render",
+    "eval",
+    "evals",
+    "envs",
+    "proxy",
+    "tools",
+    "import",
+    "imports",
+    "render",
+    "__telemetry-send",
 ];
 
 pub const G_LOGO: [&str; 6] = [
@@ -627,6 +635,10 @@ Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
         #[command(subcommand)]
         action: TelemetryCmd,
     },
+
+    /// Internal detached worker that delivers one anonymous telemetry event
+    #[command(name = "__telemetry-send", hide = true)]
+    InternalTelemetrySend,
 }
 
 #[derive(Subcommand, Debug)]

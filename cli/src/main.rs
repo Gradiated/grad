@@ -52,6 +52,10 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Local { action } => local::local(ctx, action).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
+        Command::InternalTelemetrySend => {
+            telemetry::run_detached_sender().await;
+            Ok(())
+        }
         Command::Completion { shell } => {
             // Into a buffer: clap_complete panics on a closed stdout (`grad completion zsh | head`).
             let mut script = Vec::new();
@@ -173,7 +177,8 @@ fn main() -> ExitCode {
     let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let started = std::time::Instant::now();
-    let telemetry_session = telemetry::TelemetrySession::start(&cli.command, &cli.global, json);
+    let telemetry_session =
+        telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -10,9 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::cli::{
@@ -27,8 +27,7 @@ use crate::output::{
 };
 
 pub const DEFAULT_TELEMETRY_URL: &str = "https://api.gradiated.com/api/v1/cli/telemetry";
-const HTTP_TIMEOUT: Duration = Duration::from_millis(200);
-const WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const DETACHED_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_LINE: &str = "Note: grad collects anonymous usage telemetry (no IP, prompts, or paths). Run `grad telemetry disable` or set DO_NOT_TRACK=1 to opt out.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,7 +162,7 @@ impl TelemetrySession {
     /// when the command should not emit telemetry, when the state file cannot be
     /// safely read/persisted, or on the first-run notice invocation (so users
     /// can opt out before any event is sent).
-    pub fn start(command: &Command, global: &Global, json: bool) -> Option<Self> {
+    pub fn start(command: &Command, global: &Global, json: bool, plain: bool) -> Option<Self> {
         let meta = extract_command_meta(command, global);
         if meta.skip_telemetry {
             return None;
@@ -177,24 +176,27 @@ impl TelemetrySession {
             return None;
         }
         let stderr_tty = std::io::stderr().is_terminal();
+        let can_show_notice = stderr_tty && !json && !plain;
 
         let state = match load_state(&path) {
             LoadedState::UnreadableOrCorrupt => return None,
             LoadedState::NotFound => {
-                // First run on this machine: print the one-time notice to stderr
-                // FIRST and only persist `notice_shown: true` if writing succeeded.
-                // Skip sending telemetry on this run so the user can opt out first.
-                let install_id = generate_uuid_v4()?;
-                if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+                // Keep notice pending and suppress telemetry until it can be
+                // displayed on an interactive terminal (or the user explicitly
+                // runs `grad telemetry enable`).
+                if !can_show_notice {
                     return None;
                 }
+                let install_id = generate_uuid_v4()?;
                 let fresh = TelemetryState {
                     enabled: true,
                     install_id,
                     notice_shown: true,
                     first_event_sent: false,
                 };
-                let _ = create_state_exclusive(&path, &fresh);
+                if create_state_exclusive(&path, &fresh).is_ok() {
+                    let _ = writeln!(std::io::stderr(), "{NOTICE_LINE}");
+                }
                 return None;
             }
             LoadedState::Existing(s) => s,
@@ -205,10 +207,12 @@ impl TelemetrySession {
         }
 
         if !state.notice_shown {
-            if writeln!(std::io::stderr(), "{NOTICE_LINE}").is_err() {
+            if !can_show_notice {
                 return None;
             }
-            let _ = update_state_if_enabled(&path, |s| s.notice_shown = true);
+            if update_state_if_enabled(&path, |s| s.notice_shown = true) {
+                let _ = writeln!(std::io::stderr(), "{NOTICE_LINE}");
+            }
             return None;
         }
 
@@ -229,10 +233,9 @@ impl TelemetrySession {
         })
     }
 
-    /// Record the command outcome and send the event with a strict wall-clock
-    /// bound on a detached OS thread so a hanging DNS lookup never blocks exit.
-    /// Re-checks opt-out before sending so a concurrent `grad telemetry disable`
-    /// during a long-running command is honored. Never fails or propagates errors.
+    /// Record the command outcome and hand off delivery to a detached
+    /// `grad __telemetry-send` child process so the CLI exits immediately
+    /// without waiting on DNS or network I/O. Never fails or propagates errors.
     pub fn finish(self, duration: Duration, result: &CliResult) {
         if env_disable_reason().is_some() || is_opted_out_file(&self.state_path) {
             return;
@@ -300,44 +303,78 @@ impl TelemetrySession {
             let _ = writeln!(std::io::stderr(), "grad telemetry debug: {body}");
         }
 
-        let endpoint = self.endpoint;
-        let (tx, rx) = mpsc::channel::<bool>();
-        let _ = std::thread::Builder::new()
-            .name("grad-telemetry".into())
-            .spawn(move || {
-                let mut sent_ok = false;
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    rt.block_on(async {
-                        if let Ok(client) = reqwest::Client::builder()
-                            .timeout(HTTP_TIMEOUT)
-                            .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
-                            .build()
-                        {
-                            if let Ok(resp) = client
-                                .post(&endpoint)
-                                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                                .body(body)
-                                .send()
-                                .await
-                            {
-                                sent_ok = resp.status().is_success();
-                            }
-                        }
-                    });
-                }
-                let _ = tx.send(sent_ok);
-            });
-        // Wait at most WAIT_TIMEOUT; if DNS or network hangs, exit immediately
-        // and let the OS reap the detached thread.
-        if let Ok(true) = rx.recv_timeout(WAIT_TIMEOUT) {
-            if self.is_first_run {
-                let _ = update_state_if_enabled(&self.state_path, |s| {
-                    s.first_event_sent = true;
-                });
+        let job = DetachedSendJob {
+            endpoint: self.endpoint,
+            state_path: self.state_path,
+            is_first_run: self.is_first_run,
+            body,
+        };
+        let Ok(job_bytes) = serde_json::to_vec(&job) else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+
+        // Spawn a detached child process that delivers the event with a 5s
+        // timeout while the parent CLI exits immediately.
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("__telemetry-send")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&job_bytes);
             }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DetachedSendJob {
+    endpoint: String,
+    state_path: PathBuf,
+    is_first_run: bool,
+    body: String,
+}
+
+/// Internal entry point for `grad __telemetry-send`. Reads one serialized
+/// `DetachedSendJob` from stdin, delivers the HTTP POST with a 5s timeout, and
+/// marks `first_event_sent: true` on success. Never emits output or errors.
+pub async fn run_detached_sender() {
+    let mut raw = Vec::new();
+    if std::io::stdin()
+        .take(64 * 1024)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(job) = serde_json::from_slice::<DetachedSendJob>(&raw) else {
+        return;
+    };
+    if env_disable_reason().is_some() || is_opted_out_file(&job.state_path) {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(DETACHED_HTTP_TIMEOUT)
+        .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return;
+    };
+    if let Ok(resp) = client
+        .post(&job.endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(job.body)
+        .send()
+        .await
+    {
+        if resp.status().is_success() && job.is_first_run {
+            let _ = update_state_if_enabled(&job.state_path, |s| {
+                s.first_event_sent = true;
+            });
         }
     }
 }
@@ -1414,6 +1451,13 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             },
             command_group: "telemetry",
             skip_telemetry: matches!(action, TelemetryCmd::Disable),
+            target_mode_override: Some("none"),
+            ..Default::default()
+        },
+        Command::InternalTelemetrySend => CommandMeta {
+            command: "other",
+            command_group: "telemetry",
+            skip_telemetry: true,
             target_mode_override: Some("none"),
             ..Default::default()
         },
