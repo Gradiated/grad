@@ -1214,7 +1214,7 @@ export const planRun = (
   const runCostUsd = (estimatedTokens / 1_000_000) * price;
   const teacherUsd = distill?.teacher?.estimated_cost_usd ?? 0;
   const evalUsd = labeling?.estimated_cost_usd ?? 0;
-  const estimatedCostUsd = Number((runCostUsd + evalUsd).toFixed(4));
+  const estimatedCostUsd = Number((runCostUsd + evalUsd).toFixed(6));
   if (labeling && offPolicy) {
     warnings.push(
       `Before training, the teacher '${recipe.teacher ?? ""}' answers each prompt in a labeling eval: ${labeling.estimated_model_calls} model calls, about $${labeling.estimated_cost_usd.toFixed(4)} (billed as an eval).`,
@@ -1308,9 +1308,9 @@ export const planRun = (
     labeling,
     teacher: distill?.teacher ?? null,
     cost_breakdown: {
-      train_usd: Number(Math.max(0, runCostUsd - teacherUsd).toFixed(4)),
+      train_usd: Number(Math.max(0, runCostUsd - teacherUsd).toFixed(6)),
       teacher_usd: teacherUsd,
-      eval_usd: Number(evalUsd.toFixed(4)),
+      eval_usd: Number(evalUsd.toFixed(6)),
     },
     router_summary: routerSummary,
     warnings,

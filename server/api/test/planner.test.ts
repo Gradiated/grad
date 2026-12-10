@@ -216,7 +216,7 @@ describe("planRun", () => {
       adapter: { kind: "lora", rank: 32 },
       dataset_version: 3,
     });
-    expect(sft.price_per_million_tokens).toBe(0.4);
+    expect(sft.price_per_million_tokens).toBe(0.5);
     expect(sft.resolved_config.lr_source).toMatch(/calibrated/);
 
     const router = plan(
@@ -1466,12 +1466,12 @@ describe("planRun", () => {
       teacher: "qwen/qwen3-14b",
       rollout: { kind: "on_policy", max_new_tokens: 64 },
       loss: { kind: "top_k_kl_distill", top_k: 32 },
-      teacher_token_weight: 2.33333,
+      teacher_token_weight: 2.66667,
     });
     const teacher = onPolicy.teacher;
     expect(teacher).toMatchObject({
       model: "qwen/qwen3-14b",
-      price_per_million_tokens: 0.7,
+      price_per_million_tokens: 0.8,
     });
     expect(teacher?.estimated_tokens).toBeGreaterThan(64 * prompts.length);
     const train = onPolicy.resolved_config.split.train_records;
@@ -1677,7 +1677,7 @@ describe("catalog", () => {
     expect(catalog.find("TEST/Tiny-Qwen3")?.price_per_million_tokens_usd).toBe(
       1,
     );
-    expect(catalog.priceFor("qwen/qwen3-8b")).toBe(0.4);
+    expect(catalog.priceFor("qwen/qwen3-8b")).toBe(0.5);
     expect(catalog.priceFor("nope")).toBeUndefined();
     expect(createModelCatalog().find("test/tiny-qwen3")).toBeUndefined();
     expect(() => createModelCatalog("{nope")).toThrow(/not valid JSON/);
@@ -1697,7 +1697,7 @@ describe("catalog", () => {
       '[{"id":"Anthropic/Claude-X","price_per_million_tokens_usd":3}]',
     );
     expect(judges.judgePriceFor("anthropic/claude-x")).toBe(3);
-    expect(judges.judgePriceFor("qwen/qwen3-8b")).toBe(0.4);
+    expect(judges.judgePriceFor("qwen/qwen3-8b")).toBe(0.5);
     expect(judges.judgePriceFor("nope")).toBeUndefined();
     expect(judges.judgeModels()).toContain("anthropic/claude-x");
     expect(judges.find("anthropic/claude-x")).toBeUndefined();

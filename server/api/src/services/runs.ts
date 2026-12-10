@@ -833,9 +833,22 @@ export const createRunLifecycle = (
             workspaceId,
             request,
           );
+          const trainingEstimateUsd = Math.max(
+            0,
+            plan.estimated_cost_usd - plan.cost_breakdown.eval_usd,
+          );
+          const precheckCostUsd =
+            request.max_cost_usd !== undefined
+              ? Number(
+                  (
+                    Math.min(trainingEstimateUsd, request.max_cost_usd) +
+                    plan.cost_breakdown.eval_usd
+                  ).toFixed(6),
+                )
+              : plan.estimated_cost_usd;
           const check = await deps.billing.checkCanStartRun(
             workspaceId,
-            plan.estimated_cost_usd,
+            precheckCostUsd,
           );
           // The price and its list version, read together: the run bills
           // at them whatever the price list says later.

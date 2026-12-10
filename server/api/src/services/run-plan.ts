@@ -204,10 +204,10 @@ export const createRunPlanner = (
     );
     const evalsUsd = costPerCheckpoint * points;
     plan.cost_breakdown.eval_usd = Number(
-      (plan.cost_breakdown.eval_usd + evalsUsd).toFixed(4),
+      (plan.cost_breakdown.eval_usd + evalsUsd).toFixed(6),
     );
     plan.estimated_cost_usd = Number(
-      (plan.estimated_cost_usd + evalsUsd).toFixed(4),
+      (plan.estimated_cost_usd + evalsUsd).toFixed(6),
     );
     plan.warnings.push(
       `recipe.evals run ${pinned.length} eval(s) on each checkpoint (about ${points}), estimated $${costPerCheckpoint.toFixed(4)} per checkpoint, billed as evals and not capped by max_cost_usd.`,
