@@ -525,7 +525,6 @@ describe("GET /v1/whoami and Cloud-safe 501 inference_unavailable errors", () =>
   it("reports dev auth_kind for local none auth", async () => {
     t = await makeTestApp({
       auth: createLocalNoneAuth("local-ws"),
-      inferenceConfigured: true,
     });
     const res = await t.json("/v1/whoami", { token: null });
     expect(res.status).toBe(200);

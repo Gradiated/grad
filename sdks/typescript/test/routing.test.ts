@@ -25,7 +25,7 @@ const answer = (choice = "openai/gpt-5-mini", probs: Record<string, number> = { 
 
 const cloud = (server: FakeServer): FakeServer =>
   server
-    .on("GET", "/v1/whoami", json({ workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud", capabilities: {} }))
+    .on("GET", "/v1/whoami", json({ workspace_id: WS, auth_kind: "api_key", deployment_mode: "cloud" }))
     .on("GET", "/api/v1/credentials/current", json({ workspace_id: WS, organization_slug: "acme" }))
     .on("GET", `/api/v1/workspaces/${WS}/tasks/support-router`, json({ id: "t", name: "support-router", production_version_id: VERSION }))
     .on(
