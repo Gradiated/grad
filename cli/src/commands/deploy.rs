@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 
 use super::Ctx;
 use crate::cli::DeployArgs;
-use crate::output::{CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE, EXIT_USAGE};
+use crate::output::{
+    is_model_name_taken, CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE,
+    EXIT_USAGE,
+};
 use crate::tui::inline::{highlight_curl, kv_lines, sanitize_inline_text, Paint, Spinner};
 
 mod examples;
@@ -84,6 +87,55 @@ fn timed_out(args: &DeployArgs) -> CliError {
         ),
     )
     .hint(hint)
+}
+
+fn deploy_error(e: SdkError, reference: &str, model: &str, org_slug: &str) -> CliError {
+    let served = format!("{}/{}", org_slug, model);
+    if let Some(b) = e.api() {
+        if is_model_name_taken(b) {
+            let hosted = b
+                .detail
+                .to_ascii_lowercase()
+                .contains("already has a hosted model");
+            let mut err = CliError::from(e);
+            if let Some((_, context)) = err.human.take() {
+                let headline = if hosted {
+                    format!(
+                        "Model name '{}' is already used by a hosted model in your organization.",
+                        served
+                    )
+                } else {
+                    format!(
+                        "Model name '{}' is already used by another workspace in your organization.",
+                        served
+                    )
+                };
+                err.human = Some((headline, context));
+            }
+            return err.hint(format!(
+                "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name:\n  grad deploy {reference} --model <other-name>"
+            ));
+        }
+        match b.code.as_str() {
+            "base_model_not_servable" | "format_not_servable" | "format_not_servable_yet" => {
+                return CliError::from(e).hint(format!(
+                    "Download the artifact to serve it yourself:\n  grad artifacts download {reference} --output ./{model}"
+                ));
+            }
+            "version_name_taken" => {
+                return CliError::from(e).hint(format!(
+                    "Pass a different version name:\n  grad deploy {reference} --model {model} --version <name>"
+                ));
+            }
+            "model_base_mismatch" => {
+                return CliError::from(e).hint(format!(
+                    "Each deployed model serves one base model. Deploy under a new model name:\n  grad deploy {reference} --model <new-name>"
+                ));
+            }
+            _ => {}
+        }
+    }
+    CliError::from(e)
 }
 
 pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
@@ -169,14 +221,26 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
 
     // Publish, again while serving couldn't test it yet: each publish tests the version.
     let (mut version, created) = loop {
-        let p = deployments()
+        let p = match deployments()
             .publish(
                 &cred.workspace_id,
                 &model,
                 &artifact.id,
                 a.version.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                spinner.finish();
+                return Err(deploy_error(
+                    e,
+                    &a.reference,
+                    &model,
+                    &cred.organization_slug,
+                ));
+            }
+        };
         let q = p.version.qualification.clone().unwrap_or_default();
         match q.outcome.as_str() {
             "rejected" => {
@@ -229,7 +293,15 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 "Running serving smoke check"
             });
         }
-        Some(smoke.run(c.base_url(), key, &pinned, deadline).await?)
+        Some(
+            match smoke.run(c.base_url(), key, &pinned, deadline).await {
+                Ok(res) => res,
+                Err(e) => {
+                    spinner.finish();
+                    return Err(e);
+                }
+            },
+        )
     } else {
         None
     };
@@ -271,7 +343,12 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
                 }
                 Err(e) => {
                     spinner.finish();
-                    return Err(e.into());
+                    return Err(deploy_error(
+                        e,
+                        &a.reference,
+                        &model,
+                        &cred.organization_slug,
+                    ));
                 }
             }
         }
@@ -522,5 +599,51 @@ mod tests {
             colored.contains("\x1b[33m$GRADIATED_API_KEY\x1b[0m"),
             "{colored}"
         );
+    }
+
+    #[test]
+    fn deploy_error_formats_model_name_conflict_and_unservable_base_clearly() {
+        let taken = SdkError::Conflict(Box::new(grad_sdk::ApiErrorBody {
+            status: 409,
+            code: "conflict".into(),
+            title: "Conflict".into(),
+            detail: "Another workspace in this organization has a model with this name.".into(),
+            request_id: Some("req_1".into()),
+            errors: None,
+            method: "POST".into(),
+            url: "https://api.gradiated.com/v1/deployments/models/yoda/versions".into(),
+            retry_after: None,
+            problem: None,
+        }));
+        let err = deploy_error(taken, "yoda@2026-12-10-1", "yoda", "acme");
+        let (headline, _) = err.human.as_ref().unwrap();
+        assert!(
+            headline.contains("acme/yoda") && headline.contains("another workspace"),
+            "{headline}"
+        );
+        let hint = err.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("grad deploy yoda@2026-12-10-1 --model <other-name>"),
+            "{hint}"
+        );
+
+        let unservable = SdkError::Validation(Box::new(grad_sdk::ApiErrorBody {
+            status: 422,
+            code: "base_model_not_servable".into(),
+            title: "The artifact cannot be published".into(),
+            detail: "No Gradiated Cloud serving pool hosts adapters for Qwen/Qwen3-0.6B.".into(),
+            request_id: Some("req_2".into()),
+            errors: None,
+            method: "POST".into(),
+            url: "https://api.gradiated.com/v1/deployments/models/wahle/versions".into(),
+            retry_after: None,
+            problem: None,
+        }));
+        let err = deploy_error(unservable, "yoda@2026-12-10-1", "wahle", "acme");
+        assert!(err
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("grad artifacts download yoda@2026-12-10-1 --output ./wahle"));
     }
 }

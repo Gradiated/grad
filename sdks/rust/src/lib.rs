@@ -26,6 +26,9 @@ mod transport;
 pub mod usage;
 mod util;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub use config::{
@@ -112,6 +115,7 @@ pub struct ClientBuilder {
     max_retries: Option<u32>,
     retry_base: Option<Duration>,
     login_token: bool,
+    token_refresher: Option<transport::TokenRefresher>,
 }
 
 impl ClientBuilder {
@@ -133,6 +137,20 @@ impl ClientBuilder {
     pub fn cli_login_token(mut self, token: impl Into<String>) -> Self {
         self.inputs.api_key = Some(token.into());
         self.login_token = true;
+        self
+    }
+
+    /// The `grad` CLI's OAuth refresher for long-running commands: called before
+    /// authenticated requests (`force = false`) and once after a 401 (`force = true`).
+    #[doc(hidden)]
+    pub fn cli_login_token_refresher<F, Fut>(mut self, refresher: F) -> Self
+    where
+        F: Fn(bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
+    {
+        self.token_refresher = Some(transport::TokenRefresher(Arc::new(move |force| {
+            Box::pin(refresher(force)) as Pin<Box<dyn Future<Output = _> + Send>>
+        })));
         self
     }
 
@@ -202,12 +220,19 @@ impl ClientBuilder {
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
             transport::pool_idle_timeout(&resolved.base_url),
         );
+        let live_token = self
+            .token_refresher
+            .as_ref()
+            .and_then(|_| resolved.api_key.clone())
+            .map(|t| Arc::new(RwLock::new(t)));
         Ok(Client {
             transport: transport::Transport {
                 http,
                 base: Some(base),
                 base_url: resolved.base_url.clone(),
                 api_key: resolved.api_key.clone(),
+                live_token,
+                token_refresher: self.token_refresher,
                 timeout: self.timeout.unwrap_or(DEFAULT_TIMEOUT),
                 max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
                 retry_base: self.retry_base.unwrap_or(Duration::from_millis(500)),
@@ -250,6 +275,8 @@ impl Client {
                 base: None,
                 base_url: config::DEFAULT_BASE_URL.into(),
                 api_key: None,
+                live_token: None,
+                token_refresher: None,
                 timeout: DEFAULT_TIMEOUT,
                 max_retries: DEFAULT_MAX_RETRIES,
                 retry_base: Duration::from_millis(500),
@@ -273,6 +300,8 @@ impl Client {
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.transport.api_key = Some(key.clone());
+        self.transport.live_token = None;
+        self.transport.token_refresher = None;
         self.transport.auth_hint = None;
         self.resolved.api_key = Some(key);
         self.resolved.api_key_source = ConfigSource::Argument;

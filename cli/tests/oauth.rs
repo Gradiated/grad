@@ -1371,3 +1371,168 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
         .unwrap()
         .starts_with("Bearer grad_"));
 }
+
+#[test]
+fn deploy_poll_refreshes_expired_access_token_mid_loop() {
+    const WS: &str = "0198ae5a-2529-7c1a-801b-dc9d5f876a94";
+    let publish_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let publish_calls_srv = publish_calls.clone();
+
+    let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("POST", "/api/auth/oauth2/token") => {
+            let form = form_map(r);
+            assert_eq!(
+                form.get("grant_type").map(String::as_str),
+                Some("refresh_token")
+            );
+            assert_eq!(
+                form.get("refresh_token").map(String::as_str),
+                Some("gradr_mid_deploy_rt_1")
+            );
+            Reply::json(
+                200,
+                json!({
+                    "access_token": "grada_refreshed_mid_deploy_2",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "refresh_token": "gradr_mid_deploy_rt_2",
+                    "scope": "offline_access training"
+                }),
+            )
+        }
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({
+                "workspace_id": WS,
+                "workspace_name": "Acme",
+                "auth_kind": "session",
+                "deployment_mode": "cloud",
+                "capabilities": { "inference_evals": true }
+            }),
+        ),
+        ("GET", "/v1/artifacts/yoda%402026-12-10-1") => Reply::json(
+            200,
+            json!({
+                "id": "yoda@2026-12-10-1",
+                "name": "yoda",
+                "version": "2026-12-10-1",
+                "format": "peft_lora",
+                "base_model": "z-ai/glm-5.3-flash",
+                "recipe_kind": "sft",
+                "sha256": "ab".repeat(32),
+                "size_bytes": 2048,
+                "run_id": "run_1",
+                "manifest": { "format_version": 2 },
+                "created_at": "2026-12-10T14:30:00.000Z"
+            }),
+        ),
+        ("GET", "/v1/deployments/identity") => Reply::json(
+            200,
+            json!({
+                "user_id": "0198ae5a-0000-7000-8000-000000000001",
+                "role": "admin",
+                "workspace_id": WS,
+                "workspace_name": "Acme",
+                "organization_id": WS,
+                "organization_name": "Acme",
+                "organization_slug": "acme"
+            }),
+        ),
+        ("POST", "/v1/deployments/models/wahle/versions") => {
+            let mut n = publish_calls_srv.lock().unwrap();
+            *n += 1;
+            let auth = r.header("authorization").unwrap_or_default();
+            if *n == 1 {
+                assert_eq!(auth, "Bearer grada_initial_mid_deploy_1");
+                Reply::json(
+                    201,
+                    json!({
+                        "id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774",
+                        "name": "2026-12-10-1",
+                        "task": "wahle",
+                        "base_model_id": "z-ai/glm-5.3-flash",
+                        "status": "unavailable",
+                        "is_production": false,
+                        "created_at": "2026-12-10T14:38:44.000Z",
+                        "adapter": { "format": "peft_lora" },
+                        "qualification": { "outcome": "pending" }
+                    }),
+                )
+            } else if auth == "Bearer grada_initial_mid_deploy_1" {
+                // Token expired mid-poll: server refuses it on poll #2.
+                Reply::problem(
+                    401,
+                    "invalid_token",
+                    "Gradiated Cloud refused your access token (expired, revoked or not a member): run `grad login` again.",
+                )
+            } else {
+                assert_eq!(auth, "Bearer grada_refreshed_mid_deploy_2");
+                Reply::json(
+                    200,
+                    json!({
+                        "id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774",
+                        "name": "2026-12-10-1",
+                        "task": "wahle",
+                        "base_model_id": "z-ai/glm-5.3-flash",
+                        "status": "available",
+                        "is_production": false,
+                        "created_at": "2026-12-10T14:38:44.000Z",
+                        "adapter": { "format": "peft_lora" },
+                        "qualification": { "outcome": "passed" }
+                    }),
+                )
+            }
+        }
+        ("PUT", "/v1/deployments/models/wahle/production") => {
+            assert_eq!(
+                r.header("authorization"),
+                Some("Bearer grada_refreshed_mid_deploy_2")
+            );
+            Reply::json(
+                200,
+                json!({
+                    "id": WS,
+                    "name": "wahle",
+                    "base_model_id": "z-ai/glm-5.3-flash",
+                    "production_version_id": "0198ae50-0000-7d4d-a8be-9f9b44b8c774"
+                }),
+            )
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+
+    let sb = Sandbox::new("deploy-mid-poll-refresh");
+    sb.write_config(&json!({
+        "profiles": {
+            "default": {
+                "base_url": srv.url,
+                "access_token": "grada_initial_mid_deploy_1",
+                "refresh_token": "gradr_mid_deploy_rt_1",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "token_endpoint": format!("{}/api/auth/oauth2/token", srv.url),
+                "oauth_client_id": "grad-cli",
+                "oauth_resource": srv.url
+            }
+        }
+    }));
+
+    let out = sb
+        .grad()
+        .env("GRAD_DEPLOY_POLL_MS", "1")
+        .args(["deploy", "yoda@2026-12-10-1", "--model", "wahle", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(srv.count("POST", "/api/auth/oauth2/token"), 1);
+    assert_eq!(*publish_calls.lock().unwrap(), 3);
+    let cfg = sb.read_config();
+    assert_eq!(
+        cfg["profiles"]["default"]["access_token"],
+        "grada_refreshed_mid_deploy_2"
+    );
+    assert_eq!(
+        cfg["profiles"]["default"]["refresh_token"],
+        "gradr_mid_deploy_rt_2"
+    );
+}

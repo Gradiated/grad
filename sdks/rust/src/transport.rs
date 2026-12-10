@@ -20,7 +20,10 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYP
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{ApiErrorBody, Error, Result};
@@ -141,6 +144,22 @@ impl Req {
     }
 }
 
+pub(crate) type TokenRefreshFuture =
+    Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send>>;
+
+pub(crate) type TokenRefreshFn = dyn Fn(bool) -> TokenRefreshFuture + Send + Sync;
+
+/// Async callback used by the CLI to refresh an expiring OAuth login token
+/// before requests or after a 401. Argument is `force` (`true` on 401).
+#[derive(Clone)]
+pub(crate) struct TokenRefresher(pub(crate) Arc<TokenRefreshFn>);
+
+impl std::fmt::Debug for TokenRefresher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenRefresher(..)")
+    }
+}
+
 /// Transport settings.
 #[derive(Clone)]
 pub(crate) struct Transport {
@@ -148,6 +167,10 @@ pub(crate) struct Transport {
     pub base: Option<Url>,
     pub base_url: String,
     pub api_key: Option<String>,
+    /// Shared live OAuth access token for CLI sessions; updated in place when refreshed.
+    pub live_token: Option<Arc<RwLock<String>>>,
+    /// Optional OAuth refresher for long-running CLI commands.
+    pub token_refresher: Option<TokenRefresher>,
     pub timeout: Duration,
     pub max_retries: u32,
     pub retry_base: Duration,
@@ -281,13 +304,32 @@ fn cause_of(err: &reqwest::Error) -> String {
 }
 
 impl Transport {
+    pub fn current_token(&self) -> Option<String> {
+        if let Some(live) = &self.live_token {
+            if let Ok(guard) = live.read() {
+                if !guard.is_empty() {
+                    return Some(guard.clone());
+                }
+            }
+        }
+        self.api_key.clone()
+    }
+
+    fn set_live_token(&self, token: String) {
+        if let Some(live) = &self.live_token {
+            if let Ok(mut guard) = live.write() {
+                *guard = token;
+            }
+        }
+    }
+
     pub fn url_for(&self, req: &Req) -> Result<Url> {
         if let Some(msg) = &self.deferred {
             return Err(Error::Config(msg.clone()));
         }
         if req.auth
             && !req.absolute
-            && self.api_key.is_none()
+            && self.current_token().is_none()
             && !self.no_auth
             && !crate::config::is_loopback(&self.base_url)
         {
@@ -353,7 +395,7 @@ impl Transport {
     ) -> Result<reqwest::RequestBuilder> {
         let mut rb = self.http.request(method.clone(), url.clone());
         if req.auth {
-            if let Some(key) = &self.api_key {
+            if let Some(key) = self.current_token() {
                 let mut v = HeaderValue::from_str(&format!("Bearer {}", key)).map_err(|_| {
                     Error::Config(
                         "API key contains characters that are not valid in an HTTP header".into(),
@@ -489,17 +531,20 @@ impl Transport {
                 None => s3_code.clone(),
             }
         } else {
-            field("detail").unwrap_or_else(|| {
-                let t = text.trim();
-                if t.is_empty() || obj.is_some() {
-                    reason.to_string()
-                } else {
-                    t.chars().take(500).collect()
-                }
-            })
+            field("detail")
+                .or_else(|| obj.and_then(extract_fallback_json_detail))
+                .or_else(|| parse_html_error_summary(&text))
+                .unwrap_or_else(|| {
+                    let t = text.trim();
+                    if t.is_empty() || obj.is_some() {
+                        reason.to_string()
+                    } else {
+                        t.chars().take(500).collect()
+                    }
+                })
         };
         if status == 401 && req.auth {
-            if self.api_key.is_none() {
+            if self.current_token().is_none() {
                 detail.push_str(" No API key was sent: set GRADIATED_API_KEY, pass --api-key, or run `grad login`.");
             }
             if let Some(h) = &self.auth_hint {
@@ -513,7 +558,9 @@ impl Transport {
                 "storage_error".into()
             }
         } else {
-            field("code").unwrap_or_else(|| format!("http_{}", status))
+            field("code")
+                .or_else(|| obj.and_then(extract_fallback_json_code))
+                .unwrap_or_else(|| format!("http_{}", status))
         };
         if is_cloud_bare_404(status, obj, url) {
             code = "cloud_training_unavailable".into();
@@ -551,7 +598,20 @@ impl Transport {
         let mut attempt: u32 = 0;
         let mut redirects = 0usize;
         let mut resent_lost = false;
+        let mut refreshed_after_401 = false;
         loop {
+            if req.auth && !req.absolute {
+                if let Some(refresher) = &self.token_refresher {
+                    if let Ok(Some(fresh)) = (refresher.0)(false).await {
+                        self.set_live_token(fresh);
+                    }
+                }
+            }
+            let sent_token = if req.auth && !req.absolute {
+                self.current_token()
+            } else {
+                None
+            };
             let rb = self.build(req, &url, &method).await?;
             let outcome = rb.send().await;
             let wait = match outcome {
@@ -559,6 +619,21 @@ impl Transport {
                     let status = resp.status();
                     if status.is_success() {
                         return Ok(resp);
+                    }
+                    if status == StatusCode::UNAUTHORIZED
+                        && req.auth
+                        && !req.absolute
+                        && !refreshed_after_401
+                    {
+                        if let Some(refresher) = &self.token_refresher {
+                            refreshed_after_401 = true;
+                            if let Ok(Some(fresh)) = (refresher.0)(true).await {
+                                if Some(fresh.as_str()) != sent_token.as_deref() {
+                                    self.set_live_token(fresh);
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     if status.is_redirection() {
                         let target = resp
@@ -726,6 +801,112 @@ fn code_hint(code: &str) -> Option<&'static str> {
     }
 }
 
+/// Extract a human-readable detail from non-RFC-7807 JSON error bodies
+/// (OAuth `error_description`, generic `message`/`msg`/`reason`/`error`, or FastAPI `detail` list).
+fn extract_fallback_json_detail(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["error_description", "message", "msg", "reason"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(s) = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(list) = obj.get("detail").and_then(Value::as_array) {
+        let items: Vec<String> = list
+            .iter()
+            .take(5)
+            .filter_map(|item| {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+                let m = item.as_object()?;
+                let msg = m
+                    .get("msg")
+                    .or_else(|| m.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let loc = m
+                    .get("loc")
+                    .or_else(|| m.get("path"))
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|p| match p {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .filter(|s| !s.is_empty());
+                Some(match loc {
+                    Some(l) => format!("{}: {}", l, msg),
+                    None => msg.to_string(),
+                })
+            })
+            .collect();
+        if !items.is_empty() {
+            return Some(items.join("; "));
+        }
+    }
+    None
+}
+
+/// Extract a machine-readable code from OAuth-style `{"error": "invalid_grant"}` bodies.
+fn extract_fallback_json_code(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let err = obj.get("error")?.as_str()?.trim();
+    if !err.is_empty()
+        && err.len() <= 64
+        && err
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(err.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract a concise summary from an HTML error page (e.g. nginx/ALB/Cloudflare 502/504).
+fn parse_html_error_summary(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.contains("<head"))
+    {
+        return None;
+    }
+    for tag in ["title", "h1"] {
+        let open = format!("<{}", tag);
+        let close = format!("</{}>", tag);
+        if let Some(start_tag) = lower.find(&open) {
+            let after_open = lower[start_tag..].find('>')? + start_tag + 1;
+            if let Some(rel_end) = lower[after_open..].find(&close) {
+                let raw = trimmed[after_open..after_open + rel_end].trim();
+                let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    return Some(collapsed);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Extract `<Code>` and `<Message>` from an S3-compatible XML error body.
 fn parse_s3_xml_error(body: &str) -> Option<(String, Option<String>)> {
     let trimmed = body.trim();
@@ -886,5 +1067,42 @@ mod tests {
         // Retry-After-Ms wins.
         h.insert("retry-after-ms", HeaderValue::from_static("250"));
         assert_eq!(retry_after_at(&h, now), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn fallback_error_parsing_extracts_structured_messages_and_html_titles() {
+        let oauth = serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "The subject token has expired."
+        });
+        assert_eq!(
+            extract_fallback_json_detail(oauth.as_object().unwrap()).as_deref(),
+            Some("The subject token has expired.")
+        );
+        assert_eq!(
+            extract_fallback_json_code(oauth.as_object().unwrap()).as_deref(),
+            Some("invalid_grant")
+        );
+
+        let generic = serde_json::json!({"message": "Upstream overloaded"});
+        assert_eq!(
+            extract_fallback_json_detail(generic.as_object().unwrap()).as_deref(),
+            Some("Upstream overloaded")
+        );
+
+        let fastapi = serde_json::json!({
+            "detail": [{"loc": ["body", "model"], "msg": "field required"}]
+        });
+        assert_eq!(
+            extract_fallback_json_detail(fastapi.as_object().unwrap()).as_deref(),
+            Some("body.model: field required")
+        );
+
+        let html = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>";
+        assert_eq!(
+            parse_html_error_summary(html).as_deref(),
+            Some("502 Bad Gateway")
+        );
+        assert_eq!(parse_html_error_summary("plain unparseable error"), None);
     }
 }

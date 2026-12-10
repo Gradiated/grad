@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use cli::{Cli, Command};
 use commands::Ctx;
-use output::{print_error, CliError, CliResult, Out};
+use output::{print_error, print_error_styled, CliError, CliResult, Out};
 
 async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
     use commands::*;
@@ -114,6 +114,7 @@ async fn main() -> ExitCode {
             }
         );
     let json_errors = json || argv.iter().any(|a| a == "--progress-jsonl");
+    let plain = cli.global.plain;
     let ctx = Ctx::new(cli.global.clone(), Out::new(json));
     let result = tokio::select! {
         r = dispatch(cli, &ctx) => r,
@@ -125,7 +126,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            print_error(&e, json_errors);
+            print_error_styled(&e, json_errors, plain);
             ExitCode::from(e.exit.clamp(0, 255) as u8)
         }
     }

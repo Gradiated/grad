@@ -1190,21 +1190,43 @@ fn tighten_config_dir(path: &Path) {
 /// env override is active, when the profile uses an API key, when targeting a different
 /// `--base-url`, or when the current access token has more than 60 s remaining.
 pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
-    if ctx.global.api_key.is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+    ensure_fresh_token_for(&ctx.global, false)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+/// Refresh the active OAuth profile's access token if expiring (or unconditionally when `force`
+/// is true, e.g. after a 401), returning the fresh access token when refreshed or rotated.
+pub async fn refresh_login_token(
+    global: &crate::cli::Global,
+    force: bool,
+) -> CliResult<Option<String>> {
+    let (outcome, token) = ensure_fresh_token_for(global, force).await?;
+    match outcome {
+        RefreshOutcome::Refreshed => Ok(token),
+        RefreshOutcome::StillValid if force => Ok(token),
+        RefreshOutcome::StillValid | RefreshOutcome::NotApplicable => Ok(None),
+    }
+}
+
+async fn ensure_fresh_token_for(
+    global: &crate::cli::Global,
+    force: bool,
+) -> CliResult<(RefreshOutcome, Option<String>)> {
+    if global.api_key.is_some() {
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
     if env_non_empty(config::ENV_API_KEY).is_some()
         || env_non_empty(config::ENV_API_KEY_ALT).is_some()
     {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
 
     let Some(path) = ConfigFile::default_path() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
     let mut file = ConfigFile::load(&path)?;
-    let explicit_profile = ctx
-        .global
+    let explicit_profile = global
         .profile
         .as_deref()
         .and_then(|s| non_empty(Some(s)))
@@ -1215,22 +1237,22 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     // API-key profiles do not refresh.
     if non_empty(profile.api_key.as_deref()).is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
     let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
     else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     // Compute the effective target base_url using the exact same precedence as grad_sdk::config.
     let profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
     let effective_base_url = config::normalize_base_url(
-        &ctx.global
+        &global
             .base_url
             .as_deref()
             .and_then(|s| non_empty(Some(s)))
@@ -1248,11 +1270,12 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
     );
     let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
     if owner_url != effective_base_url {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
 
-    if !needs_refresh(&profile, SystemTime::now()) {
-        return Ok(RefreshOutcome::StillValid);
+    let initial_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
+    if !force && !needs_refresh(&profile, SystemTime::now()) {
+        return Ok((RefreshOutcome::StillValid, initial_access_token));
     }
 
     let initial_refresh_token = refresh_token;
@@ -1271,27 +1294,34 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
     // Re-read config.json under the lock: another process may already have refreshed or rotated.
     file = ConfigFile::load(&path)?;
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
     if non_empty(profile.api_key.as_deref()).is_some() {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     }
     let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
     else {
-        return Ok(RefreshOutcome::NotApplicable);
+        return Ok((RefreshOutcome::NotApplicable, None));
     };
 
     let now = SystemTime::now();
-    if !needs_refresh(&profile, now) {
-        return Ok(RefreshOutcome::StillValid);
+    let current_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
+    if !force && !needs_refresh(&profile, now) {
+        let outcome = if current_access_token != initial_access_token {
+            RefreshOutcome::Refreshed
+        } else {
+            RefreshOutcome::StillValid
+        };
+        return Ok((outcome, current_access_token));
     }
-    let disk_rotated_usable = refresh_token != initial_refresh_token
-        && non_empty(profile.access_token.as_deref()).is_some()
+    let disk_rotated_usable = (refresh_token != initial_refresh_token
+        || (force && current_access_token != initial_access_token))
+        && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
             .is_none_or(|exp| exp > now);
     if disk_rotated_usable {
-        return Ok(RefreshOutcome::StillValid);
+        return Ok((RefreshOutcome::Refreshed, current_access_token));
     }
 
     let Some(token_endpoint) = non_empty(profile.token_endpoint.as_deref()).map(str::to_string)
@@ -1311,6 +1341,7 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
         .unwrap_or_else(|| effective_base_url.clone());
 
     let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
+    let new_access_token = refreshed.access_token.clone();
     let new_expires_at = compute_expires_at(refreshed.expires_in);
 
     // Reload right before writing to avoid clobbering unrelated concurrent profile updates.
@@ -1328,7 +1359,7 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
     file.save(&path)?;
     tighten_config_dir(&path);
 
-    Ok(RefreshOutcome::Refreshed)
+    Ok((RefreshOutcome::Refreshed, Some(new_access_token)))
 }
 
 /// Best-effort RFC 7009 token revocation on `grad logout`.
