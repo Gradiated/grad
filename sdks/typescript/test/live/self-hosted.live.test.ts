@@ -161,13 +161,13 @@ describe.skipIf(skip !== undefined)("live: self-hosted with the reference worker
       new Scorer("nonempty", { weight: 0.5, fn: validators.nonEmpty() }),
       new Scorer("mentions_settings", { weight: 0.5, fn: (output) => (output ?? "").includes("Settings") }),
     ]);
-    const plan = await grad.evals.plan({ name: "smoke", models: ["qwen/qwen3-8b"], dataset, rubric, limit: 4 });
+    const plan = await grad.evals.plan({ name: "smoke", models: ["qwen/qwen3.5-9b"], dataset, rubric, limit: 4 });
     expect(plan.localScorers).toEqual(["mentions_settings"]);
     const ev = await grad.evals
-      .create({ name: "smoke", models: ["qwen/qwen3-8b"], dataset, rubric, limit: 4, passThreshold: 0.9 })
+      .create({ name: "smoke", models: ["qwen/qwen3.5-9b"], dataset, rubric, limit: 4, passThreshold: 0.9 })
       .wait({ timeoutMs: 120_000 });
     expect(ev.status).toBe("completed");
-    expect(ev.summaryTable()).toContain("qwen/qwen3-8b");
+    expect(ev.summaryTable()).toContain("qwen/qwen3.5-9b");
     const results = await ev.results().all();
     expect(results.length).toBeGreaterThan(0);
     const failures = await ev.failures({ threshold: 0.9 });

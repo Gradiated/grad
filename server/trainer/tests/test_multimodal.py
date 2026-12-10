@@ -229,7 +229,6 @@ class MultimodalUnitTests(TempDirCase):
         self.assertEqual(BUILTIN_MODELS["gradiated/linden-1"].modalities, ("text",))
         self.assertEqual(BUILTIN_MODELS["qwen/qwen3.5-2b"].modalities, ("text", "image"))
         self.assertEqual(BUILTIN_MODELS["qwen/qwen3.8-27b"].modalities, ("text", "image"))
-        self.assertEqual(BUILTIN_MODELS["thinkingmachines/inkling-2-mini"].modalities, ("text", "image"))
 
         d_v = self.tmpdir()
         (d_v / "config.json").write_text(json.dumps({"vision_config": {}}))

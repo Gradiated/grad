@@ -312,10 +312,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     const byId = new Map(models.body.data.map((m) => [m.id, m.modalities]));
     expect(byId.get("gradiated/linden-1")).toEqual(["text"]);
     expect(byId.get("qwen/qwen3.5-2b")).toEqual(["text", "image"]);
-    expect(byId.get("thinkingmachines/inkling-2-mini")).toEqual([
-      "text",
-      "image",
-    ]);
+    expect(byId.get("qwen/qwen3.8-27b")).toEqual(["text", "image"]);
     expect(byId.get("test/omni-audio")).toEqual(["text", "image", "audio"]);
 
     // 1. Text-only trainer rejects image in render/sample/forward

@@ -1326,7 +1326,6 @@ describe("planRun", () => {
       "qwen/qwen3.5-4b",
       "qwen/qwen3.5-9b",
       "qwen/qwen3.8-27b",
-      "thinkingmachines/inkling-2-mini",
       "gradiated/linden-1",
     ]);
     const bases = builtin.filter((m) => m.id !== "gradiated/linden-1");
@@ -1736,7 +1735,12 @@ describe("catalog", () => {
       1,
     );
     expect(catalog.priceFor("qwen/qwen3.5-9b")).toBe(0.45);
-    expect(catalog.priceFor("thinkingmachines/inkling-2-mini")).toBe(0.9);
+    expect(catalog.priceFor("qwen/qwen3.8-27b")).toBe(1.0);
+    expect(catalog.find("qwen/qwen3-8b")).toBeUndefined();
+    expect(catalog.findRetired?.("qwen/qwen3-8b")?.hf_repo).toBe(
+      "Qwen/Qwen3-8B",
+    );
+    expect(catalog.judgePriceFor("qwen/qwen3-32b")).toBe(1.2);
     expect(catalog.priceFor("nope")).toBeUndefined();
     expect(createModelCatalog().find("test/tiny-qwen3")).toBeUndefined();
     expect(() => createModelCatalog("{nope")).toThrow(/not valid JSON/);
@@ -2226,11 +2230,8 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       /0% of assistant turns contain <think>.*thinking='off'/,
     );
 
-    const inklingWarn = plan(
-      { kind: "sft", model: "thinkingmachines/inkling-2-mini" },
-      plain,
-    );
-    expect(inklingWarn.warnings.join(" ")).toMatch(
+    const qwen38Warn = plan({ kind: "sft", model: "qwen/qwen3.8-27b" }, plain);
+    expect(qwen38Warn.warnings.join(" ")).toMatch(
       /0% of assistant turns contain <think>.*thinking='off'/,
     );
 

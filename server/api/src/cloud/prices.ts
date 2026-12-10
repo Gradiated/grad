@@ -222,6 +222,7 @@ export const pricedCatalog = (
       listed();
       return priced(catalog.find(id));
     },
+    findRetired: (id) => catalog.findRetired?.(id),
     defaultModelFor: (kind) => {
       listed();
       return priced(catalog.defaultModelFor(kind));

@@ -389,10 +389,6 @@ describe("grad-server HTTP API", () => {
       res.body.data.find((m) => m.id === "gradiated/linden-1")?.recipes,
     ).toEqual(["decision"]);
     expect(
-      res.body.data.find((m) => m.id === "thinkingmachines/inkling-2-mini")
-        ?.recipes,
-    ).toEqual(["distill", "dpo", "grpo", "reward", "sft"]);
-    expect(
       res.body.data.find((m) => m.id === "qwen/qwen3.5-2b")?.recipes,
     ).toEqual(["distill", "dpo", "grpo", "reward", "router", "sft"]);
   });

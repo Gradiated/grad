@@ -97,7 +97,7 @@ export const CreateTrainerRequestSchema = z
   .strictObject({
     model: ModelIdSchema.optional().openapi({
       description:
-        "A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.",
+        "A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.",
     }),
     mode: TrainerModeSchema.default("train"),
     from_artifact: z.string().min(1).max(200).optional().openapi({

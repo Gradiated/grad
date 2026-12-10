@@ -371,7 +371,7 @@ export interface CreateTrainerEndpointTokenRequest {
 }
 
 export interface CreateTrainerRequest {
-  /** A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`. */
+  /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   mode?: TrainerMode | undefined;
   /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */

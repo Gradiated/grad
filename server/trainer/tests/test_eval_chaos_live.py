@@ -77,7 +77,7 @@ class EvalChaosLiveTest(unittest.TestCase):
         return http_json(
             f"{self.api}/v1/evals",
             "POST",
-            {"name": name, "models": ["qwen/qwen3-8b", "qwen/qwen3-1.7b"], "dataset": "chaos-evals", "samples": 2},
+            {"name": name, "models": ["qwen/qwen3.5-9b", "qwen/qwen3.5-2b"], "dataset": "chaos-evals", "samples": 2},
         )
 
     def wait_generated(self, eval_id: str, at_least: int) -> None:

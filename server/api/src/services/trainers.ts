@@ -619,6 +619,9 @@ export const createTrainerService = (
     return t;
   };
 
+  const lookupExistingModel = (modelId: string) =>
+    catalog.find(modelId) ?? catalog.findRetired?.(modelId);
+
   const toPublic = (
     t: TrainerRecord,
     queueMessage: string | null,
@@ -626,7 +629,7 @@ export const createTrainerService = (
     id: t.id,
     name: t.name,
     model: t.model,
-    modalities: [...(catalog.find(t.model)?.modalities ?? ["text"])],
+    modalities: [...(lookupExistingModel(t.model)?.modalities ?? ["text"])],
     mode: t.mode,
     adapter: t.adapter,
     status: statusOf(t),
@@ -665,7 +668,7 @@ export const createTrainerService = (
       t.price_per_million_tokens,
     ),
     price_per_million_tokens: t.price_per_million_tokens,
-    calibrated_lrs: { ...(catalog.find(t.model)?.calibrated_lrs ?? {}) },
+    calibrated_lrs: { ...(lookupExistingModel(t.model)?.calibrated_lrs ?? {}) },
     idle_timeout_s: t.idle_timeout_s,
     max_seq_len: t.max_seq_len,
     tokenizer: t.info
@@ -673,7 +676,7 @@ export const createTrainerService = (
       : null,
     template_revision:
       t.info?.template_revision ??
-      catalog.find(t.model)?.template_revision ??
+      lookupExistingModel(t.model)?.template_revision ??
       null,
     stop_token_ids: t.info?.stop_token_ids ?? null,
     queue_message: queueMessage,
@@ -1426,8 +1429,17 @@ export const createTrainerService = (
             }
           }
           const mode = body.mode;
-          const entry = model ? catalog.find(model) : undefined;
-          const price = model ? catalog.priceFor(model) : undefined;
+          const allowRetired =
+            Boolean(body.from_checkpoint) ||
+            (Boolean(body.from_artifact) && mode === "sample");
+          const entry = model
+            ? (catalog.find(model) ??
+              (allowRetired ? catalog.findRetired?.(model) : undefined))
+            : undefined;
+          const price = model
+            ? (catalog.priceFor(model) ??
+              (allowRetired ? entry?.price_per_million_tokens_usd : undefined))
+            : undefined;
           const allowedForMode =
             mode === "sample"
               ? entry?.family === "llm"
@@ -1588,7 +1600,7 @@ export const createTrainerService = (
       const hash = sha256(raw);
       const mediaSummary = validateTrainerOpMedia(
         t0.model,
-        catalog.find(t0.model)?.modalities ?? ["text"],
+        lookupExistingModel(t0.model)?.modalities ?? ["text"],
         type,
         body,
       );
@@ -1612,7 +1624,7 @@ export const createTrainerService = (
       if (type === "optim_step" && request.lr === "auto") {
         const objective =
           typeof request.objective === "string" ? request.objective : "sft";
-        const lrs = catalog.find(t0.model)?.calibrated_lrs;
+        const lrs = lookupExistingModel(t0.model)?.calibrated_lrs;
         const calibrated =
           lrs && Object.hasOwn(lrs, objective) ? lrs[objective] : undefined;
         if (calibrated === undefined) {
@@ -1971,7 +1983,7 @@ export const createTrainerService = (
       const hash = sha256(raw);
       const mediaSummary = validateTrainerOpMedia(
         t0.model,
-        catalog.find(t0.model)?.modalities ?? ["text"],
+        lookupExistingModel(t0.model)?.modalities ?? ["text"],
         "sample",
         request,
       );

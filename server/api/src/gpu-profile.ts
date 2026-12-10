@@ -69,16 +69,8 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 85,
     checkpoint_s: 3,
   },
-  // Estimated for 26.4B total MoE (3.4B active / 5.4B effective active across 3 looped passes;
-  // ~20 GB NVFP4/MXFP8 checkpoint, ~52.8 GB BF16 equivalent).
-  "thinkingmachines/inkling-2-mini": {
-    weights_gb: 52.8,
-    train_tokens_per_s: 4_600,
-    load_s: 40,
-    checkpoint_s: 2,
-  },
-  // Forward only (frozen backbone, the decision recipe): the rate is Gemma 4 31B's SFT
-  // rate, and RECIPE_SPEED.decision scales it.
+  // Forward only (frozen backbone, the decision recipe): estimated from the
+  // 31B-class SFT rate, scaled by RECIPE_SPEED.decision.
   "gradiated/linden-1": {
     weights_gb: 62.5,
     train_tokens_per_s: 1_350,

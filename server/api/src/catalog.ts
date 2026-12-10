@@ -71,8 +71,6 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["distill"]),
     base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["sft", "dpo", "reward", "grpo"]),
     base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    // 26.4B total MoE (3.4B active, 5.4B effective active across 3 looped passes; 1M context).
-    base("thinkingmachines/inkling-2-mini", "thinkingmachines/Inkling-2-Mini", "inkling2@1", 1_048_576, 0.9, 68, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
   ],
   // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
   // (record, question) prompt, with per-question heads fitted on the cached states (its
@@ -92,6 +90,113 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
     min_gpu_memory_gb: 78,
+  },
+];
+
+/**
+ * Retired built-in models kept out of `GET /v1/base-models` (`list()`) and new
+ * training runs (`find()`), so existing artifacts, checkpoints, evals, and
+ * self-hosted judges trained on them keep their metadata, prices, and serving ids.
+ */
+const RETIRED_MODELS: readonly CatalogEntry[] = [
+  // prettier-ignore
+  ...[
+    base("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", "qwen3@3", 32_768, 0.15, 8, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4, ["text"]),
+    base("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", "qwen3@3", 32_768, 0.22, 12, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4, ["text"]),
+    base("qwen/qwen3-4b", "Qwen/Qwen3-4B", "qwen3@3", 32_768, 0.3, 20, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4, ["text"]),
+    base("qwen/qwen3-8b", "Qwen/Qwen3-8B", "qwen3@3", 32_768, 0.4, 36, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4, ["text"]),
+    base("qwen/qwen3-14b", "Qwen/Qwen3-14B", "qwen3@3", 32_768, 0.7, 56, { sft: 4e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 1.5e-4, reward: 8e-5 }, 4, ["text"]),
+    base("qwen/qwen3-32b", "Qwen/Qwen3-32B", "qwen3@3", 32_768, 1.2, 96, {}, 4, ["text"]),
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"]),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
+    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
+  ],
+  {
+    id: "baai/bge-small-en-v1.5",
+    hf_repo: "BAAI/bge-small-en-v1.5",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.08,
+    max_context_tokens: 512,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 2e-5 },
+    min_gpu_memory_gb: 8,
+    default_pooling: "cls",
+  },
+  {
+    id: "baai/bge-base-en-v1.5",
+    hf_repo: "BAAI/bge-base-en-v1.5",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.1,
+    max_context_tokens: 512,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 2e-5 },
+    min_gpu_memory_gb: 8,
+    default_pooling: "cls",
+  },
+  {
+    id: "baai/bge-large-en-v1.5",
+    hf_repo: "BAAI/bge-large-en-v1.5",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.15,
+    max_context_tokens: 512,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 1.5e-5 },
+    min_gpu_memory_gb: 12,
+    default_pooling: "cls",
+  },
+  {
+    id: "baai/bge-m3",
+    hf_repo: "BAAI/bge-m3",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.2,
+    max_context_tokens: 8192,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 1.5e-5 },
+    min_gpu_memory_gb: 16,
+    default_pooling: "cls",
+  },
+  {
+    id: "nomic-ai/nomic-embed-text-v1.5",
+    hf_repo: "nomic-ai/nomic-embed-text-v1.5",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.1,
+    max_context_tokens: 8192,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 2e-5 },
+    min_gpu_memory_gb: 12,
+    default_pooling: "mean",
+  },
+  {
+    id: "qwen/qwen3-embedding-0.6b",
+    hf_repo: "Qwen/Qwen3-Embedding-0.6B",
+    family: "encoder",
+    modalities: ["text"],
+    adapters: ["encoder_full"],
+    default_for: [],
+    price_per_million_tokens_usd: 0.15,
+    max_context_tokens: 32_768,
+    template_revision: "bge@1",
+    calibrated_lrs: { embedding: 2e-5 },
+    min_gpu_memory_gb: 12,
+    default_pooling: "last_token",
   },
 ];
 
@@ -116,6 +221,8 @@ const ExtraModelSchema = TrainableModelSchema.omit({ recipes: true }).extend({
 export interface ModelCatalog {
   list(): readonly TrainableModel[];
   find(modelId: string): TrainableModel | undefined;
+  /** Retired built-in model metadata for existing artifacts, checkpoints, and evals. */
+  findRetired?(modelId: string): TrainableModel | undefined;
   defaultModelFor(kind: RecipeKind): TrainableModel | undefined;
   priceFor(modelId: string): number | undefined;
   /**
@@ -134,7 +241,7 @@ export interface ModelCatalog {
    * The id an exact-match gateway (Gradiated Cloud's) serves a catalog model
    * or configured judge under, in its canonical casing: a judge's id as
    * configured; a model's `serving_id`, else its Hugging Face repo, else its
-   * id as configured (`qwen/qwen3-0.6b` → `Qwen/Qwen3-0.6B`). Grad's own ids
+   * id as configured (`qwen/qwen3.5-0.8b` → `Qwen/Qwen3.5-0.8B`). Grad's own ids
    * (lookups, prices, SKUs) stay lowercase. Undefined for unknown models.
    */
   servingId(modelId: string): string | undefined;
@@ -216,11 +323,19 @@ export const createModelCatalog = (
   );
 
   const byId = new Map<string, TrainableModel>();
+  const retiredById = new Map<string, TrainableModel>();
   const density = new Map<string, number>();
   const serving = new Map<string, string>();
+  for (const raw of RETIRED_MODELS) {
+    const entry = { ...raw, id: raw.id.toLowerCase() };
+    retiredById.set(entry.id, withRecipes(entry));
+    density.set(entry.id, entry.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN);
+    serving.set(entry.id, raw.serving_id ?? raw.hf_repo ?? raw.id);
+  }
   for (const raw of [...BUILTIN_MODELS, ...extras]) {
     const entry = { ...raw, id: raw.id.toLowerCase() };
     byId.set(entry.id, withRecipes(entry));
+    retiredById.delete(entry.id);
     density.set(entry.id, entry.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN);
     serving.set(entry.id, raw.serving_id ?? raw.hf_repo ?? raw.id);
   }
@@ -243,18 +358,27 @@ export const createModelCatalog = (
     list: () => models,
     priceVersion,
     find: (modelId) => byId.get(modelId.trim().toLowerCase()),
+    findRetired: (modelId) => retiredById.get(modelId.trim().toLowerCase()),
     defaultModelFor: (kind) => models.find((m) => m.default_for.includes(kind)),
     priceFor: (modelId) =>
       byId.get(modelId.trim().toLowerCase())?.price_per_million_tokens_usd,
     judgePriceFor: (modelId) => {
       const id = modelId.trim().toLowerCase();
 
-      return judges.get(id) ?? byId.get(id)?.price_per_million_tokens_usd;
+      return (
+        judges.get(id) ??
+        byId.get(id)?.price_per_million_tokens_usd ??
+        retiredById.get(id)?.price_per_million_tokens_usd
+      );
     },
     judgeModalities: (modelId) => {
       const id = modelId.trim().toLowerCase();
 
-      return judgeMods.get(id) ?? byId.get(id)?.modalities ?? ["text"];
+      return (
+        judgeMods.get(id) ??
+        byId.get(id)?.modalities ??
+        retiredById.get(id)?.modalities ?? ["text"]
+      );
     },
     judgeModels: () => [...new Set([...judges.keys(), ...byId.keys()])].sort(),
     charsPerToken: (modelId) =>

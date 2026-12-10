@@ -362,7 +362,7 @@ export const recipes = {
             questions: Object.fromEntries(decisionQuestions(await jsonSchemaOf(options.schema)).map((q) => [q.name, recipeQuestionJson(q)])) as RecipeSpec["questions"],
           }),
     ),
-  /** Context cartridge: compress a document into trainable prefix KV tokens. */
+  /** Context cartridge: compress a document into trainable prefix KV tokens (requires a self-hosted prefix_kv model via GRAD_EXTRA_MODELS_JSON). */
   cartridge: (
     options: CommonRecipeOptions & { context: Context; numTokens?: number; teacher?: ModelRef; loss?: LossSpec; maxNewTokens?: number },
   ): Recipe => {
@@ -407,7 +407,7 @@ export const recipes = {
     const fields = build("rewardModel", options, ["rubric"]);
     return new Recipe("reward", { ...fields, ...set("rubric", options.rubric) });
   },
-  /** Embedding model (full encoder fine-tune; default baai/bge-small-en-v1.5). */
+  /** Embedding model (full encoder fine-tune; requires a self-hosted encoder model via GRAD_EXTRA_MODELS_JSON). */
   embedding: (options: CommonRecipeOptions & { temp?: number; loss?: ReturnType<typeof losses.infoNCE>; pool?: PoolingSpec } = {}): Recipe => {
     const fields = build("embedding", options, ["temp", "loss", "pool"]);
     return new Recipe("embedding", {

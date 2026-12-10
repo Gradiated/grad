@@ -160,7 +160,7 @@ def main() -> None:
         api.call("POST", "/v1/datasets/kind-smoke/records", {"records": records})
         run = api.call("POST", "/v1/runs", {
             "dataset": "kind-smoke", "name": "kind-smoke",
-            "recipe": {"kind": "sft", "model": "qwen/qwen3-0.6b", "batch_size": 1, "epochs": 3},
+            "recipe": {"kind": "sft", "model": "qwen/qwen3.5-0.8b", "batch_size": 1, "epochs": 3},
         })
         rid = run["id"]
 

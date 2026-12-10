@@ -192,10 +192,8 @@ const fewStepsWarning = (p: {
 
 const isThinkingModel = (model: TrainableModel): boolean =>
   model.family === "llm" &&
-  (/(?:^|\/)(?:qwen3|gemma-4|inkling-2)/i.test(model.id) ||
-    /^(?:qwen3(?:\.\d+)?@|gemma4(?:-e)?@|inkling2@)/i.test(
-      model.template_revision,
-    ));
+  (/(?:^|\/)(?:qwen3|gemma-4)/i.test(model.id) ||
+    /^(?:qwen3(?:\.\d+)?@|gemma4(?:-e)?@)/i.test(model.template_revision));
 
 const hasAssistantReasoning = (message: ChatMessage): boolean => {
   const fields = message as {
@@ -485,11 +483,18 @@ const resolveModel = (
     ? catalog.find(requested)
     : catalog.defaultModelFor(kind);
   if (!model) {
+    if (requested) {
+      throw invalid("unknown_model", unknownModelMessage(requested, catalog));
+    }
+    const supported = catalog
+      .list()
+      .filter((m) => m.recipes.includes(kind))
+      .map((m) => m.id);
     throw invalid(
       "unknown_model",
-      requested
-        ? unknownModelMessage(requested, catalog)
-        : `No default model is configured for recipe '${kind}'; pass recipe.model.`,
+      supported.length > 0
+        ? `No default model is configured for recipe '${kind}'; pass recipe.model (supported: ${supported.join(", ")}).`
+        : `No built-in model is configured for recipe '${kind}'; self-hosted servers can register a compatible model with GRAD_EXTRA_MODELS_JSON and pass recipe.model.`,
     );
   }
   if (kind === "router") assertRouterModel(model);

@@ -632,7 +632,7 @@ const (
 
 // CreateTrainerRequest is generated from the OpenAPI schema.
 type CreateTrainerRequest struct {
-	// Model A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.
+	// Model A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
 	Model *string      `json:"model,omitempty"`
 	Mode  *TrainerMode `json:"mode,omitempty"`
 	// FromArtifact Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.

@@ -129,14 +129,17 @@ const resolveModelTargets = async (
       );
     }
 
+    const baseEntry =
+      deps.catalog.find(artifact.base_model) ??
+      deps.catalog.findRetired?.(artifact.base_model);
     targets[ref] = {
       inference_model: artifact.id,
       price_per_million_tokens:
-        deps.catalog.priceFor(artifact.base_model) ?? null,
+        deps.catalog.priceFor(artifact.base_model) ??
+        baseEntry?.price_per_million_tokens_usd ??
+        null,
     };
-    modalities[ref] = deps.catalog.find(artifact.base_model)?.modalities ?? [
-      "text",
-    ];
+    modalities[ref] = baseEntry?.modalities ?? ["text"];
   }
 
   return { targets, modalities };
@@ -169,7 +172,14 @@ const resolveJudgeTargets = async (
     const artifact = ref.includes("@")
       ? await deps.store.artifacts.get(workspaceId, ref)
       : null;
-    const base = artifact && deps.catalog.priceFor(artifact.base_model);
+    const baseEntry = artifact
+      ? (deps.catalog.find(artifact.base_model) ??
+        deps.catalog.findRetired?.(artifact.base_model))
+      : undefined;
+    const base =
+      artifact &&
+      (deps.catalog.priceFor(artifact.base_model) ??
+        baseEntry?.price_per_million_tokens_usd);
     if (!artifact || base === undefined || base === null) {
       throw invalid(
         "unknown_judge_model",
@@ -185,9 +195,7 @@ const resolveJudgeTargets = async (
     targets[ref] = {
       inference_model: artifact.id,
       price_per_million_tokens: base,
-      modalities: [
-        ...(deps.catalog.find(artifact.base_model)?.modalities ?? ["text"]),
-      ],
+      modalities: [...(baseEntry?.modalities ?? ["text"])],
     };
   }
 

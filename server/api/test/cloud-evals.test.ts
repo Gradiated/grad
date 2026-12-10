@@ -222,9 +222,8 @@ describe("evals on Gradiated Cloud: the gateway's eval lane", () => {
     );
     expect(catalog.servingId("qwen/qwen3.5-0.8b")).toBe("Qwen/Qwen3.5-0.8B");
     expect(catalog.servingId(" QWEN/qwen3.5-0.8B ")).toBe("Qwen/Qwen3.5-0.8B");
-    expect(catalog.servingId("thinkingmachines/inkling-2-mini")).toBe(
-      "thinkingmachines/Inkling-2-Mini",
-    );
+    expect(catalog.servingId("qwen/qwen3.8-27b")).toBe("Qwen/Qwen3.8-27B");
+    expect(catalog.servingId("qwen/qwen3-8b")).toBe("Qwen/Qwen3-8B");
     expect(catalog.servingId("acme/big-model")).toBe("Acme/Big-Model");
     expect(catalog.servingId("acme/other")).toBe("ACME/Other-v2");
     expect(catalog.servingId("meta/llama-judge")).toBe("Meta/Llama-Judge");

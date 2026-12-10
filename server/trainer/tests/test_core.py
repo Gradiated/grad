@@ -166,13 +166,19 @@ class MetricsTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_defaults_and_auto_lr(self) -> None:
-        spec = parse_train_spec("dpo", {"model": "qwen/qwen3-8b"})
+        spec = parse_train_spec("dpo", {"model": "qwen/qwen3.5-9b"})
         self.assertAlmostEqual(spec.lr, 2e-5)
         self.assertEqual(spec.optimizer.betas, (0.9, 0.95))
         self.assertEqual(spec.optimizer.weight_decay, 0.0)
         self.assertEqual(spec.split.eval_fraction, 0.1)
-        self.assertEqual(parse_train_spec("router", {}).model, "qwen/qwen3-0.6b")
+        self.assertEqual(parse_train_spec("sft", {}).model, "qwen/qwen3.5-9b")
+        self.assertEqual(parse_train_spec("distill", {}).model, "qwen/qwen3.5-4b")
+        self.assertEqual(parse_train_spec("router", {}).model, "qwen/qwen3.5-2b")
         self.assertEqual(parse_train_spec("router", {}).split.eval_fraction, 0.15)
+        self.assertEqual(parse_train_spec("decision", {}).model, "gradiated/linden-1")
+        for kind in ("embedding", "cartridge"):
+            with self.assertRaisesRegex(RecipeConfigError, "no built-in default model"):
+                parse_train_spec(kind, {})
         scaled = parse_train_spec("sft", {"batch_size": 32, "lr_scale": 2.0})
         self.assertAlmostEqual(scaled.lr, 5e-4 * 0.5 * 2.0)
         self.assertEqual(parse_train_spec("sft", {"lr": 1e-3}).lr, 1e-3)
@@ -255,15 +261,33 @@ class ModelResolutionTests(TempDirCase):
                 resolve_model("x/y")
 
     def test_mirror_directory_by_id_or_repo(self) -> None:
+        from grad_trainer.models import BUILTIN_MODELS
+
+        self.assertEqual(
+            list(BUILTIN_MODELS.keys()),
+            [
+                "qwen/qwen3.5-0.8b",
+                "qwen/qwen3.5-2b",
+                "qwen/qwen3.5-4b",
+                "qwen/qwen3.5-9b",
+                "qwen/qwen3.8-27b",
+                "gradiated/linden-1",
+            ],
+        )
         mirror = self.tmpdir()
         (mirror / "qwen" / "qwen3.5-0.8b").mkdir(parents=True)
         (mirror / "qwen" / "qwen3.5-0.8b" / "config.json").write_text("{}")
-        (mirror / "thinkingmachines" / "Inkling-2-Mini").mkdir(parents=True)
-        (mirror / "thinkingmachines" / "Inkling-2-Mini" / "config.json").write_text("{}")
+        (mirror / "Qwen" / "Qwen3.8-27B").mkdir(parents=True)
+        (mirror / "Qwen" / "Qwen3.8-27B" / "config.json").write_text("{}")
+        # Retired bases stay resolvable from mirror/cache for persisted or resumed runs.
+        (mirror / "Qwen" / "Qwen3-8B").mkdir(parents=True)
+        (mirror / "Qwen" / "Qwen3-8B" / "config.json").write_text("{}")
         os.environ["GRAD_MODELS_MIRROR"] = str(mirror)
         os.environ["GRAD_OFFLINE"] = "1"
         self.assertEqual(resolve_model("qwen/qwen3.5-0.8b").source, "mirror")
-        self.assertEqual(resolve_model("thinkingmachines/inkling-2-mini").source, "mirror")
+        self.assertEqual(resolve_model("qwen/qwen3.8-27b").source, "mirror")
+        legacy = resolve_model("qwen/qwen3-8b")
+        self.assertEqual((legacy.source, legacy.repo, legacy.template_revision), ("mirror", "Qwen/Qwen3-8B", "qwen3@3"))
         with self.assertRaisesRegex(ModelUnavailableError, "offline"):
             resolve_model("qwen/qwen3.5-9b")
         # r8 P2-22: a model id never reaches outside the mirror.

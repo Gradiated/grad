@@ -1533,7 +1533,6 @@ describe("trainer phase 2", () => {
       "qwen/qwen3.5-4b",
       "qwen/qwen3.5-9b",
       "qwen/qwen3.8-27b",
-      "thinkingmachines/inkling-2-mini",
       "gradiated/linden-1",
     ]);
     for (const m of models) {
