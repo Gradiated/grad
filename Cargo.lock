@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "grad-cli"
-version = "0.2.0-alpha.26"
+version = "0.2.0-alpha.27"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
@@ -673,12 +673,13 @@ dependencies = [
  "sha2",
  "subtle",
  "tokio",
+ "unicode-width",
  "url",
 ]
 
 [[package]]
 name = "grad-sdk"
-version = "0.2.0-alpha.26"
+version = "0.2.0-alpha.27"
 dependencies = [
  "flate2",
  "futures-core",

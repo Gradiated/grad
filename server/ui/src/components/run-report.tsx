@@ -1,266 +1,368 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type { DecisionAnswer, DecisionQuestionReport, DecisionReport, Run, RunExample } from "@sdk/generated/models.js";
 
-import { ChartCard, LineChart, type ChartColor, type ChartSeries } from "./chart.js";
-import { IconClose } from "./icons.js";
+import { LineChart, type ChartColor, type ChartSeries } from "./chart.js";
+import { IconClose, IconInfo } from "./icons.js";
 import { Message } from "./record.js";
-import { Badge, Banner, Card, Command, CopyButton, Empty, ErrorBanner, Kv, LoadMore, SearchBox, Segmented, Stat } from "./ui.js";
-import { XYChart, type XYPoint } from "./xy-chart.js";
-import { isTerminalRun, useApi } from "../lib/api.js";
-import { int, num, pct, usd } from "../lib/format.js";
+import { Badge, Banner, Card, CopyButton, Empty, ErrorBanner, SearchBox, Segmented } from "./ui.js";
+import { EmptyChart, XYChart, type XYMark, type XYPoint } from "./xy-chart.js";
+import { errorMessage, isTerminalRun, useApi } from "../lib/api.js";
+import { int, num, pct } from "../lib/format.js";
 import { useDebounced, usePagedList } from "../lib/hooks.js";
 import {
   answerText,
-  decisionPython,
   decisionReportOf,
-  decisionTypeScript,
-  deployCommand,
-  deployName,
-  formatPoints,
-  labelSourceOf,
+  niceAxis,
+  perTaskUsd,
   questionCurves,
-  QUESTION_TYPE_LABEL,
   routerCandidates,
   routerCurves,
   routerFallback,
   routerHeadline,
-  routerPython,
   routerReportOf,
-  routerTypeScript,
-  SHOW_SDK_SNIPPETS,
+  sig,
+  yesNoAsConfidence,
+  type CalibrationBin,
   type Curves,
   type ModelShape,
 } from "../lib/run-report.js";
-import { Link } from "../lib/router.js";
 
 const COLORS: ChartColor[] = ["--chart-1", "--chart-2", "--chart-3", "--chart-4", "--chart-5"];
 
+export interface RecordedLossPoint {
+  step: number;
+  loss: number;
+  evalLoss: number | null;
+}
+
 /** The recipe-aware part of a router or decision run's page (docs/RUN_REPORTS.md). */
-export const ModelRunView = ({ run, shape }: { run: Run; shape: ModelShape }) => (
+export const ModelRunView = ({
+  run,
+  shape,
+  recordedLoss = [],
+}: {
+  run: Run;
+  shape: ModelShape;
+  recordedLoss?: RecordedLossPoint[];
+}) => (
   <>
     {(run.evalReport?.warnings ?? []).map((w) => (
       <Banner key={w} tone="warn">
         {w}
       </Banner>
     ))}
-    {shape === "router" ? <RouterView run={run} /> : <DecisionView run={run} />}
+    {shape === "router" ? <RouterView run={run} recordedLoss={recordedLoss} /> : <DecisionView run={run} />}
+    {run.status === "completed" && <ExamplesCard run={run} shape={shape} questions={decisionReportOf(run.evalReport)?.questions ?? null} />}
   </>
 );
 
-const waitingText = (run: Run, what: string): string =>
-  !isTerminalRun(run) ? `${what} appear when the run finishes: the backbone encodes every prompt once, then the head trains in seconds.` : run.status === "completed" ? `This run recorded no ${what.toLowerCase()}.` : `The run ended before it recorded ${what.toLowerCase()}.`;
+const emptyChartLabel = (run: Run): string => (!isTerminalRun(run) ? "Appears when training finishes" : "No data");
+
+const waitingExamplesText = (run: Run): string =>
+  !isTerminalRun(run)
+    ? "Examples appear when the run finishes: the backbone encodes every prompt once, then the head trains in seconds."
+    : run.status === "completed"
+      ? "This run recorded no examples."
+      : "The run ended before it recorded examples.";
+
+// ------------------------------------------------------------ info tooltips & training blocks
+
+const InfoTip = ({ children }: { children: ReactNode }) => (
+  <span className="info-tip">
+    <button type="button" className="info-tip-btn" aria-label="What this shows">
+      <IconInfo />
+    </button>
+    <span className="info-tip-pop" role="tooltip">
+      {children}
+    </span>
+  </span>
+);
+
+const TipKey = ({ mark, children }: { mark: "solid" | "dashed" | "dot" | "faint" | "diagonal"; children: ReactNode }) => (
+  <span className="info-tip-key">
+    <span className="info-tip-mark" aria-hidden="true">
+      {mark === "dot" ? <span className="info-tip-dot" /> : <span className={`info-tip-line ${mark}`} />}
+    </span>
+    <span>{children}</span>
+  </span>
+);
+
+const LossInfo = ({ who, best, discarded }: { who: string; best: boolean; discarded: string | null }) => (
+  <>
+    <strong className="info-tip-title">Did the {who} learn, or just memorise?</strong>
+    <span className="info-tip-keys">
+      <TipKey mark="solid">Train loss: error on examples it learned from</TipKey>
+      <TipKey mark="dashed">Validation loss: error on the epoch-selection split</TipKey>
+      {best && <TipKey mark="dot">Best epoch: the version we kept</TipKey>}
+      {discarded && <TipKey mark="faint">Discarded runs: {discarded}</TipKey>}
+    </span>
+    <span className="info-tip-note">Both lines should fall. If validation loss starts rising while train loss keeps falling, it's memorising, so we keep the epoch where validation loss was lowest.</span>
+  </>
+);
+
+const CalibrationInfo = ({ title, line }: { title: string; line: string }) => (
+  <>
+    <strong className="info-tip-title">{title}</strong>
+    <span className="info-tip-keys">
+      <TipKey mark="solid">{line}</TipKey>
+      <TipKey mark="diagonal">Perfect: actual equals predicted</TipKey>
+    </span>
+    <span className="info-tip-note">The closer the two lines, the better.</span>
+  </>
+);
+
+const HeadTip = ({ children, tip }: { children: ReactNode; tip: ReactNode }) => (
+  <span className="head-tip">
+    {children}
+    <InfoTip>{tip}</InfoTip>
+  </span>
+);
+
+const TrainingBlock = ({ title, note, info, children }: { title: ReactNode; note?: ReactNode; info?: ReactNode; children: ReactNode }) => (
+  <div className="training-block">
+    <h3 className="training-block-title">
+      {title}
+      {info && <InfoTip>{info}</InfoTip>}
+    </h3>
+    {note && <p className="small muted training-block-note">{note}</p>}
+    <div className="training-block-body">{children}</div>
+  </div>
+);
 
 // ------------------------------------------------------------ router
 
-const RouterView = ({ run }: { run: Run }) => {
+const RouterView = ({ run, recordedLoss }: { run: Run; recordedLoss: RecordedLossPoint[] }) => {
   const report = run.evalReport;
-  const r = routerReportOf(report);
-  const candidates = routerCandidates(run);
-  const fallback = routerFallback(run);
-  const headline = routerHeadline(run);
-  const ps = report?.paretoSummary;
   const done = run.status === "completed" && !!report;
-  const training = r && r.training.curves.length > 0 ? r : null;
+  const hasDiagnostics = done && !!(report.paretoCurve?.length || report.paretoSummary || Object.keys(report.candidateBreakdown ?? {}).length);
   return (
     <>
-      {done && (
-        <section className="card headline-card" aria-label="Result">
-          <div className="card-body">
-            {headline && <p className="headline">{headline}</p>}
-            <div className="stats flat">
-              <Stat label="Offload rate" value={pct(ps?.offloadRate, 0)} hint={fallback ? `away from ${fallback}` : undefined} />
-              <Stat label="Cost saving" value={pct(ps?.costSavingsPct, 0)} hint={ps?.costSavingsPct === null ? "no prices" : undefined} />
-              <Stat label="Quality drop" value={formatPoints(ps?.qualityDrop)} hint={ps?.qualityDropCi95?.length === 2 ? `95% CI ${formatPoints(ps.qualityDropCi95[0])} to ${formatPoints(ps.qualityDropCi95[1])}` : `target ≤ ${formatPoints(ps?.targetMaxDrop)}`} />
-              <Stat label="Calibration error" value={num(ps?.ece, 3)} hint="ECE, held-out" />
-              <Stat label="Held-out prompts" value={int(report?.evalExamples)} hint={report?.selectionExamples ? `+ ${int(report.selectionExamples)} to tune` : undefined} />
-            </div>
-          </div>
-        </section>
-      )}
-
-      <div className="grid-2 report-grid">
-        <Card title="What's being trained">
-          <dl className="kv">
-            <Kv label="Routes between" value={candidates.length ? <Chips items={candidates} highlight={fallback} /> : "—"} />
-            <Kv label="Fallback" value={fallback ? <span className="mono">{fallback}</span> : "the best-scoring candidate"} />
-            <Kv label="Backbone" value={<Backbone model={r?.backbone.model ?? run.resolvedConfig.model} layer={r?.backbone.layer ?? null} />} />
-            <Kv label="Head" value={r ? headText(r.head) : "MLP"} />
-            <Kv label="Labels" value={<LabelSource run={run} />} />
-            {r && <Kv label="Records" value={<Records used={r.data.prompts.train + r.data.prompts.selection + r.data.prompts.report} unit="prompts" records={r.data.records} skipped={r.data.skipped} masked={r.data.maskedPairs} />} />}
-            {r && <Kv label="Split" value={`${int(r.data.prompts.train)} train · ${int(r.data.prompts.selection)} tune · ${int(r.data.prompts.report)} held-out`} />}
-          </dl>
-        </Card>
-        <CurvesCard curves={training ? routerCurves(training) : null} title="Training loss" note={training ? trainingNote(training.training) : waitingText(run, "Loss curves")} />
-      </div>
-
-      {done && (
-        <div className="grid-2 report-grid">
-          <ParetoCard run={run} />
-          <Card title="Calibration">
-            {r?.calibration ? (
-              <XYChart
-                title="Predicted vs observed success"
-                diagonal
-                xDomain={[0, 1]}
-                yDomain={[0, 1]}
-                xLabel="predicted success"
-                yLabel="observed"
-                formatX={(v) => v.toFixed(1)}
-                formatY={(v) => v.toFixed(1)}
-                series={[{ label: "all candidates", color: "var(--chart-1)", line: true, points: binPoints(r.calibration.all) }]}
-              />
-            ) : (
-              <Empty title="No calibration data">{waitingText(run, "Calibration bins")}</Empty>
-            )}
-            <p className="small muted">Held-out prompts binned by predicted success; a calibrated router sits on the diagonal.</p>
-          </Card>
-        </div>
-      )}
-
-      {done && <CandidatesCard run={run} />}
-      <ExamplesCard run={run} shape="router" />
-      <DeployCard run={run} shape="router" />
+      {hasDiagnostics && <ParetoCard run={run} />}
+      {done && <ByModelCard run={run} />}
+      <RouterTrainingCard run={run} recordedLoss={recordedLoss} />
     </>
   );
 };
 
-const headText = (head: { kind: string; [k: string]: unknown }): string => {
-  const hidden = typeof head.hidden === "number" ? `, ${head.hidden} hidden` : "";
-  return head.kind === "mlp" ? `MLP${hidden}` : head.kind === "residual_mlp" ? `Residual MLP per question${hidden}` : head.kind;
-};
+const RouterTrainingCard = ({ run, recordedLoss }: { run: Run; recordedLoss: RecordedLossPoint[] }) => {
+  const r = routerReportOf(run.evalReport);
+  const training = r?.training;
+  const curves = r && training && training.curves.length > 0 ? routerCurves(r) : null;
+  const showEpochCurves = !!(curves && curves.epochs.length > 0);
+  const showStepFallback = !showEpochCurves && recordedLoss.length > 0;
 
-const trainingNote = (t: { bestEpoch: number | null; epochsRun: number; earlyStopped: boolean; lr: number | null; lrGrid: number[] }): string =>
-  [
-    t.bestEpoch !== null ? `Best epoch ${t.bestEpoch} kept` : null,
-    t.earlyStopped ? `stopped early at ${t.epochsRun}` : `${t.epochsRun} epochs`,
-    t.lrGrid.length > 1 && t.lr !== null ? `lr ${t.lr} picked from ${t.lrGrid.join(", ")}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-const Chips = ({ items, highlight }: { items: string[]; highlight?: string | null }) => (
-  <span className="chips">
-    {items.map((m) => (
-      <span key={m} className="chip mono" title={m === highlight ? "fallback" : undefined}>
-        {m}
-        {m === highlight && <span className="faint"> · fallback</span>}
-      </span>
-    ))}
-  </span>
-);
-
-const Backbone = ({ model, layer }: { model: string; layer: number | null }) => (
-  <span>
-    <span className="mono">
-      {model}
-      {layer !== null ? `[:${layer}]` : ""}
-    </span>
-    <span className="faint"> · frozen</span>
-  </span>
-);
-
-const LabelSource = ({ run }: { run: Run }) => {
-  const source = labelSourceOf(run);
-  if (source.kind === "score")
-    return (
-      <span>
-        score <span className="mono">{source.score}</span> on the records
-      </span>
-    );
-  if (source.kind === "judge")
-    return (
-      <span>
-        a judge scoring {source.items} rubric item{source.items === 1 ? "" : "s"}
-        {source.evalId && (
-          <>
-            {" "}
-            (
-            <Link className="link" href={`/evals/${encodeURIComponent(source.evalId)}`}>
-              labeling eval
-            </Link>
-            )
-          </>
-        )}
-      </span>
-    );
-  return <span>each record's only score</span>;
-};
-
-const SKIP_LABEL: Record<string, string> = {
-  no_prompt: "no prompt",
-  unscored: "no usable score",
-  not_a_candidate: "other models only",
-  unanswered: "no answers",
-  too_long: "over max_seq_len",
-};
-
-const Records = ({ used, unit, records, skipped, masked }: { used: number; unit: string; records: number; skipped: Record<string, number>; masked?: number }) => {
-  const dropped = Object.entries(skipped).filter(([, n]) => n > 0);
   return (
-    <span>
-      {int(used)} {unit} from {int(records)} records
-      {dropped.length > 0 && <span className="faint"> · skipped {dropped.map(([k, n]) => `${int(n)} ${SKIP_LABEL[k] ?? k.replace(/_/g, " ")}`).join(", ")}</span>}
-      {masked ? <span className="faint" title="Candidates without a score on a prompt are left out of its loss, not failures."> · {int(masked)} unscored pairs masked</span> : null}
-    </span>
+    <Card title="Training">
+      <div className="training-grid">
+        {showStepFallback ? (
+          <RecordedLossBlock points={recordedLoss} />
+        ) : (
+          <CurvesBlock
+            title="Loss"
+            curves={showEpochCurves ? curves : null}
+            emptyLabel={isTerminalRun(run) ? "No training loss was recorded for this run." : "Waiting for training loss"}
+            info={
+              training && showEpochCurves ? (
+                <LossInfo who="router" best={training.bestEpoch !== null} discarded={training.lrGrid.length > 1 ? "other learning rates tried" : null} />
+              ) : undefined
+            }
+          />
+        )}
+        <TrainingBlock
+          title="Calibration"
+          info={r?.calibration ? <CalibrationInfo title="Can you trust the predicted scores?" line="Actual score, for prompts grouped by predicted score" /> : undefined}
+        >
+          {r?.calibration ? (
+            <Reliability bins={r.calibration.all} xLabel="Predicted score" yLabel="Actual score" />
+          ) : (
+            <EmptyChart label={emptyChartLabel(run)} xLabel="Predicted score" yLabel="Actual score" />
+          )}
+        </TrainingBlock>
+      </div>
+    </Card>
   );
 };
 
-const binPoints = (bins: { lo: number; hi: number; count: number; meanPredicted: number | null; meanObserved: number | null }[]): XYPoint[] =>
-  bins.filter((b) => b.count > 0 && b.meanPredicted !== null && b.meanObserved !== null).map((b) => ({ x: b.meanPredicted!, y: b.meanObserved!, weight: b.count, label: `${int(b.count)} examples · predicted ${pct(b.meanPredicted)} · observed ${pct(b.meanObserved)}` }));
+const RecordedLossBlock = ({ points }: { points: RecordedLossPoint[] }) => {
+  const x = useMemo(() => points.map((p) => p.step), [points]);
+  const hasEval = useMemo(() => points.some((p) => p.evalLoss !== null), [points]);
+  const single = points.length === 1;
+  const series: ChartSeries[] = useMemo(
+    () => [
+      { label: "train loss", values: points.map((p) => p.loss), color: "--chart-1", sparse: single },
+      ...(hasEval ? [{ label: "eval loss", values: points.map((p) => p.evalLoss), color: "--chart-2" as const, dashed: true, sparse: true }] : []),
+    ],
+    [points, hasEval, single],
+  );
+  return (
+    <TrainingBlock title="Loss" note="Recorded training steps">
+      <LineChart x={x} xLabel="step" series={series} format={(v) => num(v, 3)} height={210} />
+      <div className="chart-legend">
+        <span className="key">
+          <span className="swatch" style={{ borderColor: "var(--chart-1)" }} />
+          Train loss
+        </span>
+        {hasEval && (
+          <span className="key">
+            <span className="swatch dashed" style={{ borderColor: "var(--chart-2)" }} />
+            Eval loss
+          </span>
+        )}
+      </div>
+    </TrainingBlock>
+  );
+};
 
 const ParetoCard = ({ run }: { run: Run }) => {
   const report = run.evalReport!;
   const ps = report.paretoSummary;
   const curve = report.paretoCurve ?? [];
-  const priced = ps?.costSavingsPct !== null && ps?.costSavingsPct !== undefined;
-  const xOf = (p: { costSavingsPct: number | null; offloadRate: number | null }) => (priced ? p.costSavingsPct : p.offloadRate);
-  const pts = curve.flatMap((p) => (xOf(p) !== null && p.routedQuality !== null ? [{ x: xOf(p)!, y: p.routedQuality, label: `${priced ? "saves" : "offloads"} ${pct(xOf(p))} · quality ${num(p.routedQuality, 3)}` }] : [])).sort((a, b) => a.x - b.x);
-  const oracle = report.baselines?.oracle as { quality?: number | null; costSavingsPct?: number | null; offloadRate?: number | null; cost_savings_pct?: number | null } | undefined;
-  const fq = report.fallbackQuality ?? null;
-  const ys = [...pts.map((p) => p.y), fq ?? 0, ps?.routedQuality ?? 0, (oracle?.quality as number | undefined) ?? 0];
-  const lo = Math.max(0, Math.floor((Math.min(...ys) - 0.05) * 10) / 10);
-  const hi = Math.min(1, Math.ceil((Math.max(...ys) + 0.02) * 10) / 10);
-  const chosen = ps && xOf(ps) !== null && ps.routedQuality !== null ? [{ x: xOf(ps)!, y: ps.routedQuality, label: `chosen ${ps.threshold !== null ? `threshold ${num(ps.threshold, 3)}` : ps.lambda !== null && ps.lambda !== undefined ? `λ ${num(ps.lambda as number, 3)}` : "point"}`, color: "var(--green)" }] : [];
-  const oracleX = oracle ? (priced ? (oracle.costSavingsPct ?? null) : (oracle.offloadRate ?? null)) : null;
-  const oracleMark = oracle && oracleX !== null && typeof oracle.quality === "number" ? [{ x: oracleX, y: oracle.quality, label: "oracle (labels known)", color: "var(--chart-2)" }] : [];
+  const fallback = routerFallback(run);
+  const breakdown = Object.entries(report.candidateBreakdown ?? {});
+  const headline = routerHeadline(run);
+  const fallbackCost = breakdown.find(([m]) => m === fallback)?.[1]?.meanCostUsd ?? null;
+
+  // Priced runs plot avg task cost; unpriced ones plot traffic moved off the fallback.
+  const priced = fallbackCost !== null && ps?.costSavingsPct !== null && ps?.costSavingsPct !== undefined;
+  const xOf = (p: { costSavingsPct: number | null; offloadRate: number | null }) =>
+    priced ? (p.costSavingsPct === null ? null : fallbackCost! * (1 - p.costSavingsPct)) : p.offloadRate;
+
+  const pointTitle = (p: { offloadRate: number | null; routedShares?: Record<string, number> | null | undefined }, chosen = false): string | undefined => {
+    if (chosen) return "Chosen point: where the router runs";
+    const only = Object.entries(p.routedShares ?? {}).find(([, s]) => s >= 0.999)?.[0];
+    const single =
+      only ??
+      (p.offloadRate === 0 ? fallback : p.offloadRate === 1 && breakdown.length === 2 ? breakdown.find(([m]) => m !== fallback)?.[0] : null);
+    return single ? `All tasks routed to ${single}` : undefined;
+  };
+
+  const tooltipRowsFor = (x: number, y: number, p: { costSavingsPct: number | null; offloadRate: number | null }): [string, string][] => [
+    ...(priced
+      ? ([
+          ["Avg task cost", perTaskUsd(x)],
+          ["Cost saved", pct(p.costSavingsPct, 0)],
+        ] as [string, string][])
+      : []),
+    ["Traffic moved", pct(p.offloadRate, 0)],
+    ["Avg score", sig(y)],
+  ];
+
+  const pts: XYPoint[] = curve
+    .flatMap((p) => {
+      const x = xOf(p);
+      if (x === null || !Number.isFinite(x) || p.routedQuality === null || !Number.isFinite(p.routedQuality)) return [];
+      const shareMap = (p as unknown as { routedShares?: Record<string, number> | null }).routedShares;
+      return [
+        {
+          x,
+          y: p.routedQuality,
+          label: `${priced ? perTaskUsd(x) : pct(x, 0)} · score ${sig(p.routedQuality)}`,
+          tooltipTitle: pointTitle({ offloadRate: p.offloadRate, routedShares: shareMap }),
+          tooltipRows: tooltipRowsFor(x, p.routedQuality, p),
+        },
+      ];
+    })
+    .sort((a, b) => a.x - b.x);
+
+  const modelMarks: XYMark[] = breakdown.flatMap(([model, b]) => {
+    if (b.meanQuality === null || !Number.isFinite(b.meanQuality)) return [];
+    // When unpriced with >2 candidates, all non-fallback models share x = 1 and would overlap; keep only the fallback mark.
+    if (!priced && breakdown.length > 2 && model !== fallback) return [];
+    const x = priced ? b.meanCostUsd : model === fallback ? 0 : 1;
+    if (x === null || !Number.isFinite(x)) return [];
+    return [
+      {
+        x,
+        y: b.meanQuality,
+        label: model,
+        textLabel: model,
+        color: "var(--muted)",
+        radius: 4,
+        inLegend: false,
+        tooltipTitle: model === fallback ? `${model} (fallback)` : model,
+        tooltipRows: [
+          ...(priced ? ([["Avg task cost", perTaskUsd(x)]] as [string, string][]) : []),
+          ["Avg score", sig(b.meanQuality)],
+          ["Share of traffic", pct(b.routedShare, 0)],
+        ],
+      },
+    ];
+  });
+
+  const chosenX = ps ? xOf(ps) : null;
+  const chosenMark: XYMark[] =
+    ps && chosenX !== null && Number.isFinite(chosenX) && ps.routedQuality !== null && Number.isFinite(ps.routedQuality)
+      ? [
+          {
+            x: chosenX,
+            y: ps.routedQuality,
+            label: "Chosen point",
+            color: "var(--green)",
+            radius: 6,
+            inLegend: true,
+            tooltipTitle: "Chosen point: where the router runs",
+            tooltipRows: tooltipRowsFor(chosenX, ps.routedQuality, ps),
+          },
+        ]
+      : [];
+
+  const xs = [...pts.map((p) => p.x), ...modelMarks.map((m) => m.x), ...chosenMark.map((m) => m.x)];
+  const ys = [...pts.map((p) => p.y), ...modelMarks.map((m) => m.y), ...chosenMark.map((m) => m.y)];
+
+  const hasPoints = pts.length > 0;
+  const logCost = hasPoints && priced && Math.min(...xs) > 0 && Math.max(...xs) / Math.min(...xs) > 30;
+  const xAxis = hasPoints && priced && !logCost ? niceAxis(xs, 0.08) : null;
+  const logTicks =
+    logCost
+      ? Array.from(
+          { length: Math.ceil(Math.log10(Math.max(...xs))) - Math.floor(Math.log10(Math.min(...xs))) + 1 },
+          (_, i) => 10 ** (Math.floor(Math.log10(Math.min(...xs))) + i),
+        )
+      : null;
+  const yAxis = hasPoints ? niceAxis(ys, 0.2) : { domain: [0, 1] as [number, number], ticks: [0, 0.25, 0.5, 0.75, 1], label: (v: number) => v.toFixed(2) };
+
   return (
-    <Card title="Quality vs cost">
-      <XYChart
-        title="Routed quality against cost saving on held-out prompts"
-        xDomain={[0, 1]}
-        yDomain={[lo, hi > lo ? hi : lo + 0.1]}
-        xLabel={priced ? "cost saving" : "offload rate"}
-        yLabel="routed quality"
-        formatX={(v) => `${Math.round(v * 100)}%`}
-        formatY={(v) => v.toFixed(2)}
-        series={[{ label: "router frontier", color: "var(--chart-1)", line: true, points: pts }]}
-        marks={[...chosen, ...oracleMark]}
-        hlines={fq !== null ? [{ y: fq, label: `${routerFallback(run) ?? "fallback"} alone`, color: "var(--faint)" }, ...(ps ? [{ y: fq - ps.targetMaxDrop, label: `max drop ${formatPoints(ps.targetMaxDrop)}`, color: "var(--red)" }] : [])] : []}
-        empty="No held-out prompt was scored for every candidate."
-      />
+    <Card title="Cost vs score">
+      {headline && <p className="pareto-headline">{headline}</p>}
+      {hasPoints ? (
+        <XYChart
+          wide
+          title="Cost vs score on held-out prompts"
+          xScale={logTicks ? "log" : "linear"}
+          xDomain={logTicks ? [logTicks[0]!, logTicks[logTicks.length - 1]!] : xAxis ? xAxis.domain : [-0.05, 1.05]}
+          xTicks={logTicks ?? xAxis?.ticks ?? [0, 0.25, 0.5, 0.75, 1]}
+          yDomain={yAxis.domain}
+          yTicks={yAxis.ticks}
+          xLabel={priced ? `Avg task cost${logCost ? " (log scale)" : ""}` : "Traffic moved off the fallback"}
+          yLabel="Avg score"
+          formatX={(v) => (logTicks ? perTaskUsd(v) : xAxis ? `$${xAxis.label(v, 2)}` : `${Math.round(v * 100)}%`)}
+          formatY={(v) => yAxis.label(v)}
+          series={[{ label: "Router", color: "var(--chart-1)", line: true, markers: false, points: pts }]}
+          marks={[...modelMarks, ...chosenMark]}
+        />
+      ) : (
+        <Empty title="No cost vs score curve">No held-out prompt was scored for every candidate.</Empty>
+      )}
     </Card>
   );
 };
 
-const CandidatesCard = ({ run }: { run: Run }) => {
+const ByModelCard = ({ run }: { run: Run }) => {
   const breakdown = run.evalReport?.candidateBreakdown ?? {};
   const fallback = routerFallback(run);
   const rows = Object.entries(breakdown);
   if (!rows.length) return null;
   return (
-    <Card title="Per candidate" tight>
+    <Card title="By model" tight>
       <div className="table-wrap" tabIndex={0}>
         <table className="table">
           <thead>
             <tr>
               <th>Model</th>
-              <th className="right">Success rate</th>
-              <th className="right">Predicted</th>
-              <th className="right">Routed share</th>
-              <th className="right">Quality when routed</th>
-              <th className="right">Cost / request</th>
-              <th className="right">ECE</th>
+              <th className="right">Share of traffic</th>
+              <th className="right">Avg score</th>
+              <th className="right">Avg task cost</th>
             </tr>
           </thead>
           <tbody>
@@ -269,14 +371,11 @@ const CandidatesCard = ({ run }: { run: Run }) => {
                 <td className="mono">
                   {m} {m === fallback && <Badge>fallback</Badge>}
                 </td>
-                <td className="right num">{pct(b.meanQuality)}</td>
-                <td className="right num muted">{pct(b.meanPredictedProb)}</td>
                 <td className="right num">
                   {pct(b.routedShare)} <span className="faint">({int(b.routedCount)})</span>
                 </td>
-                <td className="right num">{num(b.routedQuality, 3)}</td>
-                <td className="right num muted">{b.meanCostUsd === null ? "—" : usd(b.meanCostUsd)}</td>
-                <td className="right num muted">{num(b.ece, 3)}</td>
+                <td className="right num">{sig(b.meanQuality)}</td>
+                <td className="right num muted">{perTaskUsd(b.meanCostUsd)}</td>
               </tr>
             ))}
           </tbody>
@@ -286,15 +385,65 @@ const CandidatesCard = ({ run }: { run: Run }) => {
   );
 };
 
+const Reliability = ({ bins, xLabel, yLabel, from = 0 }: { bins: CalibrationBin[]; xLabel: string; yLabel: string; from?: number }) => {
+  const pts: XYPoint[] = bins
+    .filter((b) => b.count > 0 && b.meanPredicted !== null && b.meanObserved !== null)
+    .map((b) => ({
+      x: b.meanPredicted!,
+      y: b.meanObserved!,
+      weight: b.count,
+      label: `${int(b.count)} prompts · ${xLabel.toLowerCase()} ${sig(b.meanPredicted)} · ${yLabel.toLowerCase()} ${sig(b.meanObserved)}`,
+      tooltipTitle: `${xLabel} ${sig(b.meanPredicted)} · ${int(b.count)} prompts`,
+      tooltipRows: [[yLabel, sig(b.meanObserved)]],
+    }));
+
+  if (!pts.length) return <EmptyChart label="No calibration data" xLabel={xLabel} yLabel={yLabel} />;
+
+  return (
+    <XYChart
+      title={`${xLabel} vs ${yLabel}`}
+      diagonal
+      xDomain={[from, 1]}
+      xTicks={from ? [0.5, 0.6, 0.7, 0.8, 0.9, 1] : [0, 0.2, 0.4, 0.6, 0.8, 1]}
+      yDomain={[0, 1]}
+      yTicks={[0, 0.2, 0.4, 0.6, 0.8, 1]}
+      xLabel={xLabel}
+      yLabel={yLabel}
+      formatX={(v) => v.toFixed(1)}
+      formatY={(v) => v.toFixed(1)}
+      series={[{ label: yLabel, color: "var(--chart-2)", line: true, points: pts }]}
+    />
+  );
+};
+
 // ------------------------------------------------------------ curves
 
-const CurvesCard = ({ curves, title, note }: { curves: Curves | null; title: string; note: string }) => {
+const CurvesBlock = ({
+  title,
+  curves,
+  emptyLabel,
+  info,
+}: {
+  title: string;
+  curves: Curves | null;
+  emptyLabel: string;
+  info?: ReactNode;
+}) => {
+  const runs = useMemo(
+    () => (curves ? [...new Set(curves.series.map((s) => s.label.replace(/ (train|held-out)$/, "")))] : []),
+    [curves],
+  );
   const series: ChartSeries[] = useMemo(() => {
     if (!curves) return [];
-    const runs = [...new Set(curves.series.map((s) => s.label.replace(/ (train|held-out)$/, "")))];
     const out: ChartSeries[] = curves.series.map((s) => {
       const color = COLORS[runs.indexOf(s.label.replace(/ (train|held-out)$/, "")) % COLORS.length]!;
-      return { label: s.label.trim() || s.split, values: s.values, color, dashed: s.split === "selection", faint: !s.kept };
+      return {
+        label: s.label.replace(/held-out$/, "validation").trim() || s.split,
+        values: s.values,
+        color,
+        dashed: s.split === "selection",
+        faint: !s.kept,
+      };
     });
     if (curves.bestEpoch !== null) {
       const kept = curves.series.find((s) => s.kept && s.split === "selection") ?? curves.series.find((s) => s.kept);
@@ -302,19 +451,45 @@ const CurvesCard = ({ curves, title, note }: { curves: Curves | null; title: str
       if (kept && at >= 0) out.push({ label: "best epoch", values: curves.epochs.map((_, i) => (i === at ? kept.values[i] ?? null : null)), color: "--red", sparse: true });
     }
     return out;
-  }, [curves]);
-  const legend = curves
-    ? [
-        { label: "train", color: "--chart-1" as ChartColor },
-        ...(curves.series.some((s) => s.split === "selection") ? [{ label: "held-out (tune fold)", color: "--chart-1" as ChartColor, dashed: true }] : []),
-        ...(curves.bestEpoch !== null ? [{ label: `best epoch ${curves.bestEpoch}`, color: "--red" as ChartColor }] : []),
-      ]
-    : undefined;
+  }, [curves, runs]);
+
+  const hasData = !!(curves && curves.epochs.length > 0);
+  const hasTest = !!curves?.series.some((s) => s.split === "selection");
+
   return (
-    <ChartCard title={title} legend={legend}>
-      {curves && curves.epochs.length > 0 ? <LineChart x={curves.epochs} xLabel="epoch" series={series} format={(v) => num(v, 3)} /> : <Empty title="No loss curves yet">{note}</Empty>}
-      {curves && curves.epochs.length > 0 && <p className="small muted chart-note">{note}</p>}
-    </ChartCard>
+    <TrainingBlock title={title} info={hasData ? info : undefined}>
+      {hasData ? (
+        <>
+          <LineChart x={curves.epochs} xLabel="epoch" series={series} format={(v) => num(v, 3)} height={210} />
+          <div className="chart-legend">
+            <span className="key">
+              <span className="swatch" style={{ borderColor: "var(--chart-1)" }} />
+              Train loss
+            </span>
+            {hasTest && (
+              <span className="key">
+                <span className="swatch dashed" style={{ borderColor: "var(--chart-1)" }} />
+                Validation loss
+              </span>
+            )}
+            {curves.bestEpoch !== null && (
+              <span className="key">
+                <span className="dot" style={{ background: "var(--red)" }} />
+                Best epoch ({curves.bestEpoch})
+              </span>
+            )}
+            {runs.length > 1 && (
+              <span className="key">
+                <span className="swatch" style={{ borderColor: "var(--border-strong)" }} />
+                Discarded runs
+              </span>
+            )}
+          </div>
+        </>
+      ) : (
+        <EmptyChart label={emptyLabel} xLabel="Epoch" />
+      )}
+    </TrainingBlock>
   );
 };
 
@@ -323,301 +498,235 @@ const CurvesCard = ({ curves, title, note }: { curves: Curves | null; title: str
 const DecisionView = ({ run }: { run: Run }) => {
   const report = run.evalReport;
   const d = decisionReportOf(report);
-  const names = d ? Object.keys(d.questions) : [];
-  const [picked, setPicked] = useState<string | null>(null);
-  const question = picked && d?.questions[picked] ? picked : (names[0] ?? null);
   const heads = report?.heads ?? {};
-  const accuracies = Object.values(heads).flatMap((h) => (typeof h?.accuracy === "number" ? [h.accuracy] : []));
-  const done = run.status === "completed" && !!report;
+  const done = run.status === "completed" && !!d;
+
   return (
     <>
-      {done && (
-        <div className="stats">
-          <Stat label="Questions" value={int(names.length || Object.keys(heads).length)} />
-          <Stat label="Mean accuracy" value={pct(accuracies.length ? accuracies.reduce((a, b) => a + b, 0) / accuracies.length : null)} hint="held-out" />
-          <Stat label="Calibration error" value={num(report?.ece, 3)} hint="ECE, mean over questions" />
-          <Stat label="Held-out records" value={int(report?.evalExamples)} hint={report?.selectionExamples ? `+ ${int(report.selectionExamples)} to tune` : undefined} />
-        </div>
-      )}
-
-      <Card title="What's being trained">
-        <dl className="kv">
-          <Kv label="Backbone" value={<Backbone model={d?.backbone.model ?? run.resolvedConfig.model} layer={null} />} />
-          <Kv label="Heads" value={d ? headText(d.head) : "Residual MLP per question"} />
-          {d && <Kv label="Records" value={<Records used={d.data.records - Object.values(d.data.skipped).reduce((a, b) => a + b, 0)} unit="used" records={d.data.records} skipped={d.data.skipped} />} />}
-        </dl>
-        {d ? <SchemaTable report={d} /> : <Empty title="Questions appear when the run finishes">{waitingText(run, "The trained questions")}</Empty>}
-      </Card>
-
-      {d && question && (
-        <section className="stack" aria-label="Per question">
-          {names.length > 1 && <Segmented label="Question" value={question} onChange={setPicked} options={names.map((n) => ({ value: n, label: n }))} />}
-          <QuestionDetail name={question} q={d.questions[question]!} head={heads[question] ?? null} />
-        </section>
-      )}
-
-      <ExamplesCard run={run} shape="decision" questions={d?.questions ?? null} />
-      <DeployCard run={run} shape="decision" />
+      {done && d && <QuestionsTable report={d} heads={heads} />}
+      <DecisionTrainingCard run={run} />
     </>
   );
 };
 
-const SchemaTable = ({ report }: { report: DecisionReport }) => (
-  <div className="table-wrap" tabIndex={0}>
-    <table className="table">
-      <thead>
-        <tr>
-          <th>Question</th>
-          <th>Type</th>
-          <th>Options</th>
-          <th className="right">Train / held-out</th>
-          <th>Labels (train)</th>
-        </tr>
-      </thead>
-      <tbody>
-        {Object.entries(report.questions).map(([name, q]) => (
-          <tr key={name}>
-            <td>
-              <div className="mono">{name}</div>
-              {q.text && <div className="small muted clamp-2">{q.text}</div>}
-            </td>
-            <td>
-              <span className="chip">{QUESTION_TYPE_LABEL[q.type]}</span>
-            </td>
-            <td className="small">{q.type === "noul" ? "yes · no" : q.options.join(" · ")}</td>
-            <td className="right num">
-              {int(q.examples.train)} / {int(q.examples.report)}
-            </td>
-            <td>
-              <LabelBars counts={q.labels.train} options={q.type === "noul" ? ["true", "false"] : q.options} />
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  </div>
+const AnswerOptions = ({ q }: { q: DecisionQuestionReport }) => (
+  <span className="chips">
+    {q.type === "noul" ? (
+      <>
+        <span className="chip">yes</span>
+        <span className="chip">no</span>
+      </>
+    ) : q.type === "score" && q.options.length > 2 ? (
+      <span className="chip">
+        {q.options[0]}–{q.options[q.options.length - 1]} scale
+      </span>
+    ) : (
+      q.options.map((o) => (
+        <span key={o} className="chip">
+          {o}
+        </span>
+      ))
+    )}
+  </span>
 );
-
-const LabelBars = ({ counts, options }: { counts: Record<string, number>; options: string[] }) => {
-  const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  if (total === 0) return <span className="faint small">no labels</span>;
-  const label = (o: string) => (o === "true" ? "yes" : o === "false" ? "no" : o);
-  return (
-    <div className="label-dist">
-      <div className="label-bars" aria-hidden="true">
-        {options.map((o, i) => (
-          <span key={o} className="label-bar" style={{ flexGrow: counts[o] ?? 0, background: `var(${COLORS[i % COLORS.length]})` }} />
-        ))}
-      </div>
-      <ul className="label-legend">
-        {options.map((o, i) => (
-          <li key={o}>
-            <span className="dot" style={{ background: `var(${COLORS[i % COLORS.length]})` }} />
-            <span className="mono">{label(o)}</span> <span className="num">{int(counts[o] ?? 0)}</span> <span className="faint">({pct(total ? (counts[o] ?? 0) / total : null, 0)})</span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-};
 
 type HeadReport = NonNullable<NonNullable<Run["evalReport"]>["heads"]>[string];
 
-const QuestionDetail = ({ name, q, head }: { name: string; q: DecisionQuestionReport; head: HeadReport | null }) => {
-  const curves = questionCurves(q);
-  const t = q.training;
-  const zero = (head?.zero_shot ?? head?.zeroShot) as { accuracy?: number | null; auroc?: number | null; macroF1?: number | null; macro_f1?: number | null } | undefined;
-  const confusion = head?.confusionMatrix;
-  const perOption = Object.entries(head?.perOption ?? {});
-  return (
-    <>
-      <div className="grid-2 report-grid">
-        <CurvesCard
-          curves={curves}
-          title={`Training loss · ${name}`}
-          note={
-            t
-              ? [`${t.init === "residual" ? "Residual init (starts at zero-shot linden-1)" : "Cold start"} kept`, t.bestEpoch === 0 ? "the zero-shot state was best" : t.bestEpoch !== null ? `best epoch ${t.bestEpoch}` : null, t.earlyStopped ? `stopped early at ${t.epochsRun}` : null].filter(Boolean).join(" · ")
-              : "No training answers: this question answers zero-shot."
-          }
-        />
-        <Card title={`Results · ${name}`}>
-          {head ? (
-            <div className="stack">
-              <div className="stats flat">
-                <Stat label="Accuracy" value={pct(head.accuracy)} hint={zero?.accuracy !== undefined && zero.accuracy !== null ? `zero-shot ${pct(zero.accuracy)}` : undefined} />
-                {q.type === "noul" ? <Stat label="AUC" value={num(head.auroc as number | null | undefined, 3)} hint={zero?.auroc != null ? `zero-shot ${num(zero.auroc, 3)}` : undefined} /> : <Stat label="Macro F1" value={num(head.macroF1, 3)} hint={(zero?.macroF1 ?? zero?.macro_f1) != null ? `zero-shot ${num((zero?.macroF1 ?? zero?.macro_f1) as number, 3)}` : undefined} />}
-                {q.type === "score" ? <Stat label="MAE" value={num(head.mae, 3)} hint="levels" /> : q.type === "noul" ? <Stat label="Brier" value={num(head.brier, 3)} /> : null}
-                <Stat label="ECE" value={num(head.ece, 3)} hint={`T = ${num(head.temperature, 3)}`} />
-              </div>
-              {confusion && <Confusion labels={confusion.labels} matrix={confusion.matrix} />}
-              {perOption.length > 0 && (
-                <table className="table flat">
-                  <thead>
-                    <tr>
-                      <th>Option</th>
-                      <th className="right">Precision</th>
-                      <th className="right">Recall</th>
-                      <th className="right">F1</th>
-                      <th className="right">Support</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {perOption.map(([o, m]) => (
-                      <tr key={o}>
-                        <td className="mono">{o}</td>
-                        <td className="right num">{num(m.precision, 3)}</td>
-                        <td className="right num">{num(m.recall, 3)}</td>
-                        <td className="right num">{num(m.f1, 3)}</td>
-                        <td className="right num muted">{int(m.support)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          ) : (
-            <Empty title="No held-out answers">This question had no answers in the held-out report fold.</Empty>
-          )}
-        </Card>
-      </div>
-      {q.calibration && (
-        <Card title={`Calibration · ${name}`}>
-          <XYChart
-            title={`Calibration of ${name}`}
-            diagonal
-            xDomain={[0, 1]}
-            yDomain={[0, 1]}
-            xLabel={q.type === "noul" ? "predicted P(yes)" : "confidence"}
-            yLabel={q.type === "noul" ? "observed yes" : "observed accuracy"}
-            formatX={(v) => v.toFixed(1)}
-            formatY={(v) => v.toFixed(1)}
-            series={[{ label: name, color: "var(--chart-1)", line: true, points: binPoints(q.calibration) }]}
-          />
-        </Card>
-      )}
-    </>
-  );
-};
-
-const Confusion = ({ labels, matrix }: { labels: string[]; matrix: number[][] }) => {
-  const max = Math.max(1, ...matrix.flat());
-  return (
-    <div className="table-wrap confusion" tabIndex={0}>
-      <table className="table flat">
-        <caption className="small muted">Rows: label · columns: predicted</caption>
+const QuestionsTable = ({ report, heads }: { report: DecisionReport; heads: Record<string, HeadReport | null | undefined> }) => (
+  <Card title="By question" tight>
+    <div className="table-wrap" tabIndex={0}>
+      <table className="table">
         <thead>
           <tr>
-            <th />
-            {labels.map((l) => (
-              <th key={l} className="right mono">
-                {l}
-              </th>
-            ))}
+            <th>Question</th>
+            <th>Answers</th>
+            <th className="right">
+              <HeadTip
+                tip={
+                  <>
+                    <strong className="info-tip-title">How often is it right?</strong>
+                    <span>The share of held-out examples where its answer matched the actual answer in your data.</span>
+                  </>
+                }
+              >
+                Accuracy
+              </HeadTip>
+            </th>
           </tr>
         </thead>
         <tbody>
-          {matrix.map((row, i) => (
-            <tr key={labels[i] ?? i}>
-              <th className="mono">{labels[i]}</th>
-              {row.map((n, j) => (
-                <td key={j} className={`right num${i === j ? " diag" : ""}`} style={{ background: n ? `color-mix(in srgb, var(${i === j ? "--green" : "--red"}) ${Math.round(8 + (n / max) * 40)}%, transparent)` : undefined }}>
-                  {int(n)}
+          {Object.entries(report.questions).map(([name, q]) => {
+            const head = heads[name];
+            const zero = (head?.zero_shot ?? head?.zeroShot) as { accuracy?: number | null } | undefined;
+            return (
+              <tr key={name}>
+                <td className="question-cell">
+                  <div className="mono">{name}</div>
+                  {q.text && <div className="small muted">{q.text}</div>}
                 </td>
-              ))}
-            </tr>
-          ))}
+                <td>
+                  <AnswerOptions q={q} />
+                </td>
+                <td className="right num">
+                  <div>{pct(head?.accuracy)}</div>
+                  {zero?.accuracy !== undefined && zero.accuracy !== null && <div className="small faint">zero-shot {pct(zero.accuracy)}</div>}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
+  </Card>
+);
+
+const DecisionTrainingCard = ({ run }: { run: Run }) => {
+  const d = decisionReportOf(run.evalReport);
+  const names = d ? Object.keys(d.questions) : [];
+  const [picked, setPicked] = useState<string | null>(null);
+  const name = picked && d?.questions[picked] ? picked : (names[0] ?? null);
+  const q = name ? d?.questions[name] : undefined;
+  const curves = q ? questionCurves(q) : null;
+
+  return (
+    <Card
+      title="Training"
+      actions={names.length > 1 && name ? <Segmented label="Question" value={name} onChange={setPicked} options={names.map((n) => ({ value: n, label: n }))} /> : undefined}
+    >
+      <div className="training-grid">
+        <CurvesBlock
+          title="Loss"
+          curves={curves}
+          emptyLabel={q && !q.training ? "No training data: answers zero-shot" : emptyChartLabel(run)}
+          info={
+            q?.training ? (
+              <LossInfo who="model" best={q.training.bestEpoch !== null} discarded={(curves?.series.length ?? 0) > 2 ? "other settings tried" : null} />
+            ) : undefined
+          }
+        />
+        <TrainingBlock
+          title="Calibration"
+          info={q?.calibration ? <CalibrationInfo title="Can you trust its confidence?" line="How often it was right, grouped by confidence" /> : undefined}
+        >
+          {q?.calibration ? (
+            <Reliability
+              bins={q.type === "noul" ? yesNoAsConfidence(q.calibration) : q.calibration}
+              xLabel="Confidence"
+              yLabel="Share correct"
+              from={q.type === "noul" ? 0.5 : 0}
+            />
+          ) : (
+            <EmptyChart label={emptyChartLabel(run)} xLabel="Confidence" yLabel="Share correct" />
+          )}
+        </TrainingBlock>
+      </div>
+    </Card>
   );
 };
 
 // ------------------------------------------------------------ examples
 
-type Filter = "all" | "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence";
+type Filter = "all" | "disagree" | "cheap" | "strong" | "wrong";
 
-const ROUTER_FILTERS: { value: Filter; label: string }[] = [
-  { value: "all", label: "All" },
-  { value: "disagree", label: "Disagreed with labels" },
-  { value: "cheap", label: "Sent to cheaper" },
-  { value: "strong", label: "Sent to fallback" },
-  { value: "quality_lost", label: "Lost quality" },
-];
+const BASE_FILTERS: Record<ModelShape, { value: Filter; label: string }[]> = {
+  router: [
+    { value: "all", label: "All" },
+    { value: "disagree", label: "Wrong prediction" },
+  ],
+  decision: [
+    { value: "all", label: "All" },
+    { value: "wrong", label: "Wrong prediction" },
+  ],
+};
 
-const DECISION_FILTERS: { value: Filter; label: string }[] = [
-  { value: "all", label: "All" },
-  { value: "wrong", label: "Wrong" },
-  { value: "low_confidence", label: "Low confidence" },
-];
+/** "Routed to <model>" per candidate when there are two candidates including the fallback. */
+const routedToFilters = (candidates: string[], fallback: string | null): { value: Filter; label: string }[] =>
+  candidates.length === 2 && fallback && candidates.includes(fallback)
+    ? candidates.map((m) => ({
+        value: m === fallback ? ("strong" as const) : ("cheap" as const),
+        label: `Routed to ${m}`,
+      }))
+    : [];
 
 const PAGE = 50;
+const INITIAL_SHOWN = 10;
+const MORE_STEP = 40;
 
-const ExamplesCard = ({ run, shape, questions }: { run: Run; shape: ModelShape; questions?: Record<string, DecisionQuestionReport> | null }) => {
+const ExamplesCard = ({
+  run,
+  shape,
+  questions,
+}: {
+  run: Run;
+  shape: ModelShape;
+  questions?: Record<string, DecisionQuestionReport> | null;
+}) => {
   const { client } = useApi();
   const [filter, setFilter] = useState<Filter>("all");
   const [q, setQ] = useState("");
-  const [question, setQuestion] = useState("");
-  const [cls, setCls] = useState("");
   const [open, setOpen] = useState<RunExample | null>(null);
+  const [shown, setShown] = useState(INITIAL_SHOWN);
   const search = useDebounced(q.trim());
-  const total = useRef<number | null>(null);
+  useEffect(() => {
+    setShown(INITIAL_SHOWN);
+  }, [search]);
+  const [allTotal, setAllTotal] = useState<number | null>(null);
   const [available, setAvailable] = useState<boolean | null>(null);
   const finished = run.status === "completed";
+  const narrowed = filter !== "all" || !!search;
+
   const list = usePagedList(
     async (cursor, signal) => {
       if (!finished) return { data: [] as RunExample[], nextCursor: null };
       const page = await client.listRunExamples(
         run.id,
-        { limit: PAGE, ...(cursor ? { cursor } : {}), ...(search ? { q: search } : {}), ...(filter !== "all" ? { filter } : {}), ...(question ? { question } : {}), ...(question && cls ? { class: cls } : {}) },
+        { limit: PAGE, ...(cursor ? { cursor } : {}), ...(search ? { q: search } : {}), ...(filter !== "all" ? { filter } : {}) },
         { signal },
       );
       if (!cursor) {
-        total.current = page.total;
         setAvailable(page.available);
+        if (!narrowed && page.available) setAllTotal(page.total);
       }
       return page;
     },
-    [run.id, finished, search, filter, question, cls],
+    [run.id, finished, search, filter],
+    { cacheKey: `examples:${run.id}` },
   );
+
   const fallback = routerFallback(run);
   const candidates = routerCandidates(run);
   const qNames = Object.keys(questions ?? {});
-  const options = question && questions?.[question] ? (questions[question]!.type === "noul" ? ["true", "false"] : questions[question]!.options) : [];
-  const filters = shape === "router" ? ROUTER_FILTERS : DECISION_FILTERS;
-  const narrowed = filter !== "all" || !!search || !!question;
+  const filters = shape === "router" ? [...BASE_FILTERS.router, ...routedToFilters(candidates, fallback)] : BASE_FILTERS.decision;
+  const rows = list.items.slice(0, shown);
+  const hasMoreRows = list.items.length > shown || list.hasMore;
+
+  const loadMore = () => {
+    const next = shown + MORE_STEP;
+    setShown(next);
+    if (list.items.length < next && list.hasMore) list.loadMore();
+  };
 
   return (
-    <Card title={shape === "router" ? "What it learned · held-out prompts" : "Decisions it makes · held-out states"} count={list.items.length && total.current !== null ? int(total.current) : undefined} tight>
+    <Card
+      title="Examples"
+      count={allTotal !== null ? `${int(allTotal)} held-out ${shape === "router" ? "prompts" : "examples"}` : undefined}
+      tight
+    >
       {!finished || available === false ? (
-        <Empty title="No examples yet">{waitingText(run, "Examples")}</Empty>
+        <Empty title="No examples">{waitingExamplesText(run)}</Empty>
       ) : (
         <>
           <div className="toolbar examples-toolbar">
-            <Segmented label="Filter examples" value={filter} onChange={setFilter} options={filters} />
-            {shape === "decision" && qNames.length > 0 && (
-              <>
-                <select className="input select-sm" aria-label="Question" value={question} onChange={(e) => (setQuestion(e.target.value), setCls(""))}>
-                  <option value="">Every question</option>
-                  {qNames.map((n) => (
-                    <option key={n} value={n}>
-                      {n}
-                    </option>
-                  ))}
-                </select>
-                {question && (
-                  <select className="input select-sm" aria-label="Label" value={cls} onChange={(e) => setCls(e.target.value)}>
-                    <option value="">Every label</option>
-                    {options.map((o) => (
-                      <option key={o} value={o}>
-                        {o}
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </>
-            )}
-            <SearchBox value={q} onChange={setQ} placeholder="Search prompts" label="Search examples" />
+            <Segmented
+              label="Filter examples"
+              value={filter}
+              onChange={(v) => {
+                setFilter(v);
+                setShown(INITIAL_SHOWN);
+              }}
+              options={filters}
+            />
+            <SearchBox value={q} onChange={setQ} placeholder={shape === "router" ? "Search prompts" : "Search examples"} label="Search examples" />
           </div>
           <ErrorBanner error={list.error} onRetry={list.reload} />
           <div className="table-wrap" tabIndex={0}>
@@ -626,46 +735,52 @@ const ExamplesCard = ({ run, shape, questions }: { run: Run; shape: ModelShape; 
                 {shape === "router" ? (
                   <tr>
                     <th>Prompt</th>
-                    {candidates.map((m) => (
-                      <th key={m} className="right" title={m}>
-                        <span className="mono truncate cand-head">{m}</span>
-                        <span className="faint small">label · predicted</span>
-                      </th>
-                    ))}
-                    <th>Router picks</th>
-                    <th>Verdict</th>
+                    <th>Routed to</th>
                   </tr>
                 ) : (
                   <tr>
-                    <th>State</th>
-                    <th>Answers (label → predicted)</th>
-                    <th className="right">Lowest confidence</th>
+                    <th>Example</th>
+                    {qNames.map((n) => (
+                      <th key={n} className="mono">
+                        {n}
+                      </th>
+                    ))}
                   </tr>
                 )}
               </thead>
               <tbody>
                 {list.loading && !list.items.length && (
                   <tr>
-                    <td colSpan={candidates.length + 3}>
+                    <td colSpan={shape === "router" ? 2 : Math.max(2, qNames.length + 1)}>
                       <div className="skeleton" />
                     </td>
                   </tr>
                 )}
-                {list.items.map((e) => (
+                {rows.map((e) => (
                   <tr key={e.id} className="clickable" onClick={(ev) => !(ev.target as HTMLElement).closest("button, a") && setOpen(e)}>
                     <td className="example-text">
-                      <button type="button" className="link-button clamp-2" onClick={() => setOpen(e)}>
-                        {preview(e)}
+                      <button type="button" className="link-button" onClick={() => setOpen(e)}>
+                        <span className="clamp-1">{preview(e)}</span>
                       </button>
                     </td>
-                    {shape === "router" ? <RouterCells e={e} candidates={candidates} fallback={fallback} /> : <DecisionCells e={e} question={question} />}
+                    {shape === "router" ? <RouterCells e={e} fallback={fallback} /> : <DecisionCells e={e} questions={qNames} />}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          {!list.loading && !list.error && list.items.length === 0 && <Empty title={narrowed ? "No matching examples" : "No examples"}>{narrowed ? "Try another filter or search." : "This run recorded no held-out examples."}</Empty>}
-          <LoadMore list={list} label="More examples" />
+          {!list.loading && !list.stale && !list.error && list.items.length === 0 && (
+            <Empty title={narrowed ? "No matching examples" : "No examples"}>{narrowed ? "Try another filter or search." : "This run recorded no held-out examples."}</Empty>
+          )}
+          {hasMoreRows && (
+            <div className="table-foot">
+              <button type="button" className="btn sm" onClick={loadMore} disabled={list.loadingMore}>
+                {list.loadingMore && <span className="spinner" />}
+                Load more
+              </button>
+              {list.moreError ? <span role="alert">{errorMessage(list.moreError)}</span> : null}
+            </div>
+          )}
         </>
       )}
       {open && <ExampleDialog example={open} shape={shape} candidates={candidates} fallback={fallback} onClose={() => setOpen(null)} />}
@@ -678,77 +793,81 @@ const preview = (e: RunExample): string => {
   return user?.content.slice(0, 400) || e.recordId || e.id;
 };
 
-const RouterCells = ({ e, candidates, fallback }: { e: RunExample; candidates: string[]; fallback: string | null }) => {
+const RouterCells = ({ e, fallback }: { e: RunExample; fallback: string | null }) => {
   const r = e.router;
-  if (!r) return <td colSpan={candidates.length + 2} />;
+  if (!r) return <td />;
+  return (
+    <td className="routed-to-cell">
+      <span className="mono">{r.pick}</span>
+      {r.pick === fallback && <span className="faint small"> fallback</span>}
+    </td>
+  );
+};
+
+const DecisionCells = ({ e, questions }: { e: RunExample; questions: string[] }) => {
+  const answers = e.decision?.answers ?? {};
   return (
     <>
-      {candidates.map((m) => (
-        <td key={m} className="right num">
-          {m in r.scores ? <span>{num(r.scores[m], 2)}</span> : <span className="faint" title="Not scored: masked in training">—</span>}
-          <span className="faint"> · {pct(r.probabilities[m], 0)}</span>
-        </td>
-      ))}
-      <td>
-        <span className="mono">{r.pick}</span>
-        {r.pick === fallback ? <span className="faint small"> fallback</span> : null}
-      </td>
-      <td>
-        <Verdict r={r} />
-      </td>
+      {questions.map((n) => {
+        const a = answers[n];
+        return (
+          <td key={n} className="decision-answer-cell">
+            {a ? (
+              <span className={`chip${a.correct ? "" : " chip-bad"}`} title={a.correct ? `Correct (${pct(a.confidence, 0)})` : `Actual: ${answerText(a.gold)} (${pct(a.confidence, 0)})`}>
+                {answerText(a.predicted)}
+              </span>
+            ) : null}
+          </td>
+        );
+      })}
     </>
   );
 };
 
-const Verdict = ({ r }: { r: NonNullable<RunExample["router"]> }) => (
-  <span className="actions-nowrap">
-    {r.qualityKept === false ? <Badge tone="red">quality lost</Badge> : r.qualityKept ? <Badge tone="green">quality kept</Badge> : <Badge>unscored</Badge>}
-    {r.cheaper ? <Badge tone="blue">cheaper</Badge> : null}
-    {r.oracle !== null && r.oracle !== r.pick ? <Badge tone="amber" title={`The labels favour ${r.oracle}`}>disagrees</Badge> : null}
-  </span>
-);
-
-const DecisionCells = ({ e, question }: { e: RunExample; question: string }) => {
-  const answers = Object.entries(e.decision?.answers ?? {}).filter(([n]) => !question || n === question);
-  const lowest = Math.min(...answers.map(([, a]) => a.confidence));
-  return (
-    <>
-      <td>
-        <span className="answers">
-          {answers.map(([n, a]) => (
-            <span key={n} className={`answer ${a.correct ? "ok" : "bad"}`} title={n}>
-              <span className="faint">{n}</span> {answerText(a.gold)}
-              {!a.correct && <> → {answerText(a.predicted)}</>}
-            </span>
-          ))}
-        </span>
-      </td>
-      <td className="right num">{answers.length ? pct(lowest, 0) : "—"}</td>
-    </>
-  );
-};
-
-const ExampleDialog = ({ example, shape, candidates, fallback, onClose }: { example: RunExample; shape: ModelShape; candidates: string[]; fallback: string | null; onClose: () => void }) => {
+const ExampleDialog = ({
+  example,
+  shape,
+  candidates,
+  fallback,
+  onClose,
+}: {
+  example: RunExample;
+  shape: ModelShape;
+  candidates: string[];
+  fallback: string | null;
+  onClose: () => void;
+}) => {
   const close = useRef<HTMLButtonElement>(null);
+  const cb = useRef(onClose);
+  cb.current = onClose;
   useEffect(() => {
     close.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") cb.current();
+    };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
+  const recordLabel = example.recordId ?? example.id;
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="dialog dialog-wide example-dialog" role="dialog" aria-modal="true" aria-labelledby="example-title">
         <div className="dialog-head">
-          <h2 id="example-title">
-            Example <span className="mono faint">{example.recordId ?? example.id}</span>
+          <h2 id="example-title" className="group">
+            <span>Example</span>
+            <span className="mono faint">{recordLabel}</span>
+            <CopyButton text={recordLabel} label="Copy example id" />
           </h2>
-          <button ref={close} type="button" className="btn ghost sm" onClick={onClose} aria-label="Close">
+          <button ref={close} type="button" className="btn ghost sm icon" onClick={onClose} aria-label="Close">
             <IconClose />
           </button>
         </div>
         {example.truncated && <Banner tone="info">Long messages are shortened in run reports; the full record is in the dataset.</Banner>}
-        {shape === "router" && example.router ? <RouterPrediction r={example.router} candidates={candidates} fallback={fallback} /> : <DecisionPrediction answers={example.decision?.answers ?? {}} />}
+        {shape === "router" && example.router ? (
+          <RouterPrediction r={example.router} candidates={candidates} fallback={fallback} />
+        ) : (
+          <DecisionPrediction answers={example.decision?.answers ?? {}} />
+        )}
         <div className="section-label">{shape === "router" ? "Prompt" : "State"}</div>
         <div className="record example-messages">
           {example.messages.map((m, i) => (
@@ -762,55 +881,47 @@ const ExampleDialog = ({ example, shape, candidates, fallback, onClose }: { exam
 };
 
 const RouterPrediction = ({ r, candidates, fallback }: { r: NonNullable<RunExample["router"]>; candidates: string[]; fallback: string | null }) => (
-  <div className="stack">
-    <Verdict r={r} />
-    <table className="table flat">
-      <thead>
-        <tr>
-          <th>Model</th>
-          <th className="right">Label (score)</th>
-          <th className="right">Predicted success</th>
-          <th />
-        </tr>
-      </thead>
-      <tbody>
-        {candidates.map((m) => (
-          <tr key={m}>
-            <td className="mono">{m}</td>
-            <td className="right num">{m in r.scores ? num(r.scores[m], 3) : <span className="faint">unscored</span>}</td>
-            <td className="right num">{pct(r.probabilities[m])}</td>
-            <td className="actions-nowrap">
-              {m === r.pick && <Badge tone="accent">router pick</Badge>}
-              {m === r.oracle && <Badge tone="green">best by labels</Badge>}
-              {m === fallback && <Badge>fallback</Badge>}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  </div>
-);
-
-const DecisionPrediction = ({ answers }: { answers: Record<string, DecisionAnswer> }) => (
   <table className="table flat">
     <thead>
       <tr>
-        <th>Question</th>
-        <th>Label</th>
-        <th>Predicted</th>
-        <th>Probabilities</th>
+        <th>Model</th>
+        <th className="right">
+          <HeadTip
+            tip={
+              <>
+                <strong className="info-tip-title">What did this model really score?</strong>
+                <span>The score from your records for this model's answer to this prompt. It's what the router learned from.</span>
+              </>
+            }
+          >
+            Actual score
+          </HeadTip>
+        </th>
+        <th className="right">
+          <HeadTip
+            tip={
+              <>
+                <strong className="info-tip-title">What did the router expect it to score?</strong>
+                <span>Before calling any model, the router predicts each one's score from the prompt alone, then picks by weighing it against each model's cost.</span>
+              </>
+            }
+          >
+            Predicted score
+          </HeadTip>
+        </th>
+        <th />
       </tr>
     </thead>
     <tbody>
-      {Object.entries(answers).map(([n, a]) => (
-        <tr key={n}>
-          <td className="mono">{n}</td>
-          <td>{answerText(a.gold)}</td>
-          <td>
-            {answerText(a.predicted)} {a.correct ? <Badge tone="green">right</Badge> : <Badge tone="red">wrong</Badge>}
-          </td>
-          <td>
-            <ProbBars probs={a.probabilities} />
+      {candidates.map((m) => (
+        <tr key={m}>
+          <td className="mono">{m}</td>
+          <td className="right num">{m in r.scores ? sig(r.scores[m]) : <span className="faint">Unscored</span>}</td>
+          <td className="right num">{r.probabilities[m] === undefined ? "—" : sig(r.probabilities[m])}</td>
+          <td className="actions-nowrap">
+            {m === r.pick && <Badge tone="accent">Router pick</Badge>}
+            {m === r.oracle && <Badge tone="green">Best by labels</Badge>}
+            {m === fallback && <Badge>Fallback</Badge>}
           </td>
         </tr>
       ))}
@@ -818,51 +929,58 @@ const DecisionPrediction = ({ answers }: { answers: Record<string, DecisionAnswe
   </table>
 );
 
-const ProbBars = ({ probs }: { probs: Record<string, number> }) => (
-  <span className="prob-bars">
-    {Object.entries(probs)
-      .sort((a, b) => b[1] - a[1])
-      .map(([o, p]) => (
-        <span key={o} className="prob-bar">
-          <span className="mono small">{answerText(o === "true" ? true : o === "false" ? false : o)}</span>
-          <span className="track">
-            <span style={{ width: `${Math.round(p * 100)}%` }} />
-          </span>
-          <span className="num small">{pct(p, 0)}</span>
-        </span>
+const DecisionPrediction = ({ answers }: { answers: Record<string, DecisionAnswer> }) => (
+  <table className="table flat">
+    <thead>
+      <tr>
+        <th>Question</th>
+        <th>
+          <HeadTip
+            tip={
+              <>
+                <strong className="info-tip-title">What was the right answer?</strong>
+                <span>The answer in your data for this example. It's what the model learned from.</span>
+              </>
+            }
+          >
+            Actual answer
+          </HeadTip>
+        </th>
+        <th>
+          <HeadTip
+            tip={
+              <>
+                <strong className="info-tip-title">What did the model answer?</strong>
+                <span>The model's answer from this example alone. Red means it differs from the actual answer.</span>
+              </>
+            }
+          >
+            Predicted answer
+          </HeadTip>
+        </th>
+        <th className="right">
+          <HeadTip
+            tip={
+              <>
+                <strong className="info-tip-title">How sure was it?</strong>
+                <span>The chance the model gave its answer. Use it to act only on answers it's sure of.</span>
+              </>
+            }
+          >
+            Confidence
+          </HeadTip>
+        </th>
+      </tr>
+    </thead>
+    <tbody>
+      {Object.entries(answers).map(([n, a]) => (
+        <tr key={n}>
+          <td className="mono">{n}</td>
+          <td>{answerText(a.gold)}</td>
+          <td className={a.correct ? "" : "pred-wrong"}>{answerText(a.predicted)}</td>
+          <td className="right num">{pct(a.confidence)}</td>
+        </tr>
       ))}
-  </span>
+    </tbody>
+  </table>
 );
-
-// ------------------------------------------------------------ deploy
-
-const DeployCard = ({ run, shape }: { run: Run; shape: ModelShape }) => {
-  const [lang, setLang] = useState<"python" | "typescript">("python");
-  const name = deployName(run);
-  const d = decisionReportOf(run.evalReport);
-  const code = !SHOW_SDK_SNIPPETS ? null : shape === "router" ? (lang === "python" ? routerPython(name, routerCandidates(run)) : routerTypeScript(name, routerCandidates(run))) : d ? (lang === "python" ? decisionPython(name, d.questions) : decisionTypeScript(name, d.questions)) : null;
-  const ready = run.status === "completed" && !!run.artifactId;
-  return (
-    <Card title="Deploy" actions={SHOW_SDK_SNIPPETS ? <Segmented label="Language" value={lang} onChange={setLang} options={[{ value: "python", label: "Python" }, { value: "typescript", label: "TypeScript" }]} /> : undefined}>
-      <div className="stack">
-        {ready ? (
-          <>
-            <p className="small muted">Deploy publishes this run's artifact on Gradiated Cloud as a version of a model and makes it live.</p>
-            <Command cmd={deployCommand(run)} />
-          </>
-        ) : (
-          <p className="small muted">{isTerminalRun(run) ? "This run has no artifact to deploy." : "Deploy becomes available when the run completes."}</p>
-        )}
-        {code && (
-          <div className="code-wrap">
-            <pre className="code" tabIndex={0}>
-              {code}
-            </pre>
-            <CopyButton text={code} label="Copy code" />
-          </div>
-        )}
-      </div>
-    </Card>
-  );
-};
-

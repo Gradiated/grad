@@ -67,8 +67,20 @@ impl Ctx {
         }
         // The SDK sends API keys only; a `grad login` session is the CLI's to send.
         if self.global.api_key.is_none() {
-            if let Some(token) = self.login_token()? {
-                b = b.cli_login_token(token);
+            if let Some((token, binding)) = self.login_session()? {
+                let global = self.global.clone();
+                let binding = std::sync::Arc::new(binding);
+                b = b.cli_login_token(token).cli_login_token_refresher(
+                    move |force, current_token| {
+                        let g = global.clone();
+                        let b = binding.clone();
+                        async move {
+                            crate::oauth::refresh_login_token(g, b, force, current_token)
+                                .await
+                                .map_err(|e| e.message)
+                        }
+                    },
+                );
             }
         }
         // Test-only knob: shortens retry backoff in the CLI suite.
@@ -85,6 +97,11 @@ impl Ctx {
     /// no API key applies (flag, profile key or environment) and the profile
     /// belongs to the server being called; never sent anywhere else.
     pub fn login_token(&self) -> CliResult<Option<String>> {
+        Ok(self.login_session()?.map(|(token, _)| token))
+    }
+
+    /// The `(access_token, binding)` of the selected profile's `grad login` session.
+    fn login_session(&self) -> CliResult<Option<(String, crate::oauth::LoginSessionBinding)>> {
         let resolved = grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
             base_url: self.global.base_url.clone(),
             profile: self.global.profile.clone(),
@@ -110,7 +127,15 @@ impl Ctx {
         Ok(profile
             .access_token
             .clone()
-            .filter(|t| !t.trim().is_empty() && owner == resolved.base_url))
+            .filter(|t| !t.trim().is_empty() && owner == resolved.base_url)
+            .map(|token| {
+                let binding = crate::oauth::LoginSessionBinding::from_profile(
+                    resolved.base_url,
+                    profile,
+                    &token,
+                );
+                (token, binding)
+            }))
     }
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.

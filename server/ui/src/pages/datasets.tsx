@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import type { Dataset, DatasetRecord, ImportJob, Source } from "@sdk/generated/models.js";
 
 import { IconChevron, IconDatasets, IconImport, IconRefresh, IconSearch } from "../components/icons.js";
-import { Badge, Banner, Card, Confirm, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
+import { Badge, Banner, Card, Confirm, CopyButton, Empty, ErrorBanner, LoadMore, RowTitle, rowLink, SearchBox, SkeletonRows, Stat, StatusBadge, useToast } from "../components/ui.js";
 import { errorMessage, useApi } from "../lib/api.js";
 import { ago, benchmarkLabel, dateTime, int, num, validatorLabel } from "../lib/format.js";
 import { Turns } from "../components/record.js";
@@ -29,7 +29,7 @@ export const DatasetsPage = () => {
   const q = query.get("q") ?? "";
   const search = useDebounced(q.trim());
   const now = useNow();
-  const list = usePagedList((cursor, signal) => client.listDatasets({ limit: 50, cursor, q: search || undefined }, { signal }), [search]);
+  const list = usePagedList((cursor, signal) => client.listDatasets({ limit: 50, cursor, q: search || undefined }, { signal }), [search], { cacheKey: "datasets" });
   return (
     <div className="page">
       <div className="page-header">
@@ -106,7 +106,7 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
   const { client } = useApi();
   const { query } = useLocation();
   const now = useNow();
-  const ds = useResource((signal) => client.getDataset(name, { signal }), [name], { pollMs: 10_000 });
+  const ds = useResource((signal) => client.getDataset(name, { signal }), [name], { pollMs: 10_000, cacheKey: `dataset:${name}` });
   const d = ds.data;
   const bench = d ? datasetBenchmark(d) : null;
   const version = Number(query.get("version")) || d?.version || 0;
@@ -129,7 +129,10 @@ export const DatasetDetailPage = ({ name }: { name: string }) => {
           </h1>
           {d && (
             <div className="page-sub">
-              <span className="mono">{d.id}</span>
+              <span className="group">
+                <span className="mono">{d.id}</span>
+                <CopyButton text={d.id} label="Copy dataset id" />
+              </span>
               <span className="sep" />
               <span>updated {ago(d.updatedAt, now)}</span>
             </div>
@@ -210,7 +213,7 @@ const VersionInput = ({ version, latest, onPick }: { version: number; latest: nu
 
 const Records = ({ name, version }: { name: string; version: number }) => {
   const { client } = useApi();
-  const list = usePagedList((cursor, signal) => client.listDatasetRecords(name, { version: version || undefined, limit: PREVIEW, cursor }, { signal }), [name, version]);
+  const list = usePagedList((cursor, signal) => client.listDatasetRecords(name, { version: version || undefined, limit: PREVIEW, cursor }, { signal }), [name, version], { cacheKey: `records:${name}` });
   return (
     <Card title="Records" count={version ? `v${version}` : undefined} tight>
       <ErrorBanner error={list.error} onRetry={list.reload} />
@@ -221,7 +224,7 @@ const Records = ({ name, version }: { name: string; version: number }) => {
           <div className="skeleton" />
         </div>
       )}
-      {!list.loading && !list.error && list.items.length === 0 && <Empty title="No records in this version" />}
+      {!list.loading && !list.stale && !list.error && list.items.length === 0 && <Empty title="No records in this version" />}
       {list.items.map((r, i) => (
         <RecordView key={`${r.id ?? i}:${i}`} record={r} />
       ))}
@@ -258,6 +261,7 @@ const Sources = ({ name, onSynced }: { name: string; onSynced: () => void }) => 
   const now = useNow();
   const res = useResource((signal) => client.listSources({ dataset: name, limit: 100 }, { signal }), [name], {
     pollMs: (p) => (p?.data.some((s) => s.lastSync && (s.lastSync.status === "queued" || s.lastSync.status === "running")) ? 3000 : 20_000),
+    cacheKey: `sources:${name}`,
   });
   const [sync, setSync] = useState<Source | null>(null);
   const sources = res.data?.data ?? [];
@@ -307,6 +311,7 @@ const Imports = ({ name }: { name: string }) => {
   const now = useNow();
   const list = usePagedList((cursor, signal) => client.listImports({ dataset: name, limit: 10, cursor }, { signal }), [name], {
     pollMs: (page) => (page?.data.some((j) => j.status === "queued" || j.status === "running") ? 3000 : 30_000),
+    cacheKey: `imports:${name}`,
   });
   return (
     <Card title="Imports" tight>

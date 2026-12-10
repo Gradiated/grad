@@ -12,14 +12,18 @@ use grad_sdk::{CursorTrail, ListParams};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::eval::{load_rubric, wait_eval};
 use super::{more_hint, on_interrupt, page, Ctx};
 use crate::cli::{
     DatasetImportCmd, DatasetsCmd, ImportArgs, ImportWaitArgs, ImportsCmd, ModelsCmd, RenderArgs,
 };
-use crate::output::{join, thousands, usd, when, CliError, CliResult, Out, EXIT_NOT_FOUND};
+use crate::output::{bytes, join, thousands, usd, when, CliError, CliResult, Out, EXIT_NOT_FOUND};
+use crate::tui::inline::{
+    kv_lines, progress_bar, progress_fraction, sanitize_inline_text, spinner_enabled, Paint,
+    Spinner,
+};
 
 /// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
 fn score_condition(spec: &str) -> CliResult<(String, Value)> {
@@ -690,8 +694,8 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                 let source = ImportSource {
                     kind: ImportSourceKind::Hf,
                     repo: Some(repo.clone()),
-                    split,
-                    config,
+                    split: split.clone(),
+                    config: config.clone(),
                     revision,
                     columns: if cols.is_empty() { None } else { Some(cols) },
                     metadata_columns: (!meta_cols.is_empty()).then_some(meta_cols),
@@ -700,12 +704,29 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     integration,
                     ..Default::default()
                 };
+                let hint = ImportHint::Hf {
+                    repo: repo.clone(),
+                    split,
+                    config,
+                };
+                let spinner = if !wait.no_wait {
+                    let paint = Paint::for_stderr(out, ctx.global.plain);
+                    Some(Spinner::start(
+                        out,
+                        ctx.global.plain,
+                        hint.fetching_label(paint),
+                    ))
+                } else {
+                    None
+                };
                 let job = c.datasets().from_hf(&name, source, None).await?;
-                out.note(format!(
-                    "Importing {} into dataset {} (job {})",
-                    repo, name, job.id
-                ));
-                finish_import(ctx, &c, job, &wait).await
+                if !spinner.as_ref().is_some_and(Spinner::is_active) {
+                    out.note(format!(
+                        "Importing {} into dataset {} (job {})",
+                        repo, name, job.id
+                    ));
+                }
+                finish_import(ctx, &c, job, &wait, Some(&hint), spinner).await
             }
             DatasetImportCmd::Benchmark {
                 benchmark,
@@ -718,15 +739,30 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
                     Some(n) => format!("{}-{}", benchmark, n),
                     None => benchmark.clone(),
                 });
+                let hint = ImportHint::Benchmark {
+                    benchmark: benchmark.clone(),
+                };
+                let spinner = if !wait.no_wait {
+                    let paint = Paint::for_stderr(out, ctx.global.plain);
+                    Some(Spinner::start(
+                        out,
+                        ctx.global.plain,
+                        hint.fetching_label(paint),
+                    ))
+                } else {
+                    None
+                };
                 let job = c
                     .datasets()
                     .from_benchmark(&name, &benchmark, limit)
                     .await?;
-                out.note(format!(
-                    "Importing benchmark {} into dataset {} (job {})",
-                    benchmark, name, job.id
-                ));
-                finish_import(ctx, &c, job, &wait).await
+                if !spinner.as_ref().is_some_and(Spinner::is_active) {
+                    out.note(format!(
+                        "Importing benchmark {} into dataset {} (job {})",
+                        benchmark, name, job.id
+                    ));
+                }
+                finish_import(ctx, &c, job, &wait, Some(&hint), spinner).await
             }
         },
     }
@@ -763,12 +799,32 @@ pub async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
     let size = std::fs::metadata(&a.file)
         .map_err(|e| CliError::usage(format!("{}: {}", a.file.display(), e)))?
         .len();
-    ctx.out.note(format!(
-        "Uploading {} ({} bytes) to dataset {}",
-        a.file.display(),
-        thousands(size as i64),
-        a.dataset
-    ));
+    let filename = a.file.display().to_string();
+    let hint = ImportHint::File {
+        path: filename.clone(),
+    };
+    let spinner = if !a.wait.no_wait {
+        let paint = Paint::for_stderr(&ctx.out, ctx.global.plain);
+        Some(Spinner::start(
+            &ctx.out,
+            ctx.global.plain,
+            format!(
+                "Uploading {} {}",
+                sanitize_inline_text(&filename),
+                paint.dim(format!("({})", bytes(size as i64)))
+            ),
+        ))
+    } else {
+        None
+    };
+    if !spinner.as_ref().is_some_and(Spinner::is_active) {
+        ctx.out.note(format!(
+            "Uploading {} ({} bytes) to dataset {}",
+            filename,
+            thousands(size as i64),
+            a.dataset
+        ));
+    }
     let job = c
         .datasets()
         .import_file(
@@ -779,22 +835,282 @@ pub async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
         .await?;
     // The server imports a file into a dataset once; a re-run gets that import back.
     if job.status == ImportStatus::Completed {
+        if let Some(s) = spinner {
+            s.finish();
+        }
         ctx.out.note(format!(
             "{} was already imported into {} as version {} (import {}); nothing new was added.",
-            a.file.display(),
+            filename,
             job.dataset,
             job.dataset_version
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
             job.id
         ));
+        return finish_import(ctx, &c, job, &a.wait, Some(&hint), None).await;
     }
-    finish_import(ctx, &c, job, &a.wait).await
+    finish_import(ctx, &c, job, &a.wait, Some(&hint), spinner).await
 }
 
-async fn finish_import(ctx: &Ctx, c: &Client, job: ImportJob, wait: &ImportWaitArgs) -> CliResult {
+#[derive(Debug, Clone)]
+enum ImportHint {
+    Hf {
+        repo: String,
+        split: Option<String>,
+        config: Option<String>,
+    },
+    Benchmark {
+        benchmark: String,
+    },
+    File {
+        path: String,
+    },
+}
+
+impl ImportHint {
+    fn fetching_label(&self, paint: Paint) -> String {
+        match self {
+            ImportHint::Hf {
+                repo,
+                split,
+                config,
+            } => format_hf_fetching(repo, split.as_deref(), config.as_deref(), paint),
+            ImportHint::Benchmark { benchmark } => {
+                format!("Fetching benchmark {}", sanitize_inline_text(benchmark))
+            }
+            ImportHint::File { path } => format!("Importing {}", sanitize_inline_text(path)),
+        }
+    }
+}
+
+fn format_hf_fetching(
+    repo: &str,
+    split: Option<&str>,
+    config: Option<&str>,
+    paint: Paint,
+) -> String {
+    let repo = sanitize_inline_text(repo);
+    let config = config.map(sanitize_inline_text);
+    let split = split.map(sanitize_inline_text);
+    match (config, split) {
+        (Some(c), Some(s)) => {
+            format!(
+                "Fetching hf://{repo} {}",
+                paint.dim(format!("(config: {c}, split: {s})"))
+            )
+        }
+        (Some(c), None) => format!(
+            "Fetching hf://{repo} {}",
+            paint.dim(format!("(config: {c})"))
+        ),
+        (None, Some(s)) => format!(
+            "Fetching hf://{repo} {}",
+            paint.dim(format!("(split: {s})"))
+        ),
+        (None, None) => format!("Fetching hf://{repo}"),
+    }
+}
+
+fn import_known_total(job: &ImportJob) -> Option<i64> {
+    for key in ["total_rows", "total_records", "total"] {
+        if let Some(n) = job.source.get(key).and_then(Value::as_i64) {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn import_progress_label(job: &ImportJob, hint: Option<&ImportHint>, paint: Paint) -> String {
+    if job.imported_count > 0 {
+        let imported = job.imported_count;
+        if let Some(total) = import_known_total(job).filter(|&t| t >= imported) {
+            return format!(
+                "Importing records   {}  {}",
+                progress_bar(imported, total, 24, paint),
+                progress_fraction(imported, total, paint)
+            );
+        }
+        return format!("Importing records   {} imported", thousands(imported));
+    }
+    if let Some(h) = hint {
+        return h.fetching_label(paint);
+    }
+    match job.source.get("kind").and_then(Value::as_str) {
+        Some("hf") => {
+            let repo = job
+                .source
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or(&job.dataset);
+            let split = job.source.get("split").and_then(Value::as_str);
+            let config = job.source.get("config").and_then(Value::as_str);
+            format_hf_fetching(repo, split, config, paint)
+        }
+        Some("benchmark") => {
+            let b = job
+                .source
+                .get("benchmark")
+                .and_then(Value::as_str)
+                .unwrap_or(&job.dataset);
+            format!("Fetching benchmark {}", sanitize_inline_text(b))
+        }
+        Some("provider") => {
+            let p = job
+                .source
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("source");
+            format!(
+                "Syncing {} into {}",
+                sanitize_inline_text(p),
+                sanitize_inline_text(&job.dataset)
+            )
+        }
+        _ => format!(
+            "Importing records into {}",
+            sanitize_inline_text(&job.dataset)
+        ),
+    }
+}
+
+const MIN_IMPORT_POLL_MS: u64 = 10;
+
+fn parse_import_poll_override(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.max(MIN_IMPORT_POLL_MS)))
+}
+
+fn unit_random() -> f64 {
+    let mut buf = [0u8; 8];
+    if getrandom::getrandom(&mut buf).is_err() {
+        return 0.5;
+    }
+    (u64::from_le_bytes(buf) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn next_poll_sleep(
+    delay: &mut Duration,
+    max_interval: Duration,
+    remaining: Duration,
+    fixed: Option<Duration>,
+    jitter_unit: f64,
+) -> Duration {
+    if let Some(d) = fixed {
+        return d.min(remaining);
+    }
+    let base = (*delay).min(remaining);
+    let jitter = 0.9 + jitter_unit.clamp(0.0, 1.0) * 0.2;
+    let sleep = base.mul_f64(jitter).min(remaining);
+    *delay = (*delay * 2).min(max_interval);
+    sleep
+}
+
+async fn wait_import_animated(
+    ctx: &Ctx,
+    c: &Client,
+    id: &str,
+    initial: Option<&ImportJob>,
+    timeout: Duration,
+    hint: Option<&ImportHint>,
+    existing_spinner: Option<Spinner>,
+) -> CliResult<ImportJob> {
+    let out = &ctx.out;
+    let paint = Paint::for_stderr(out, ctx.global.plain);
+    let initial_label = initial
+        .map(|job| import_progress_label(job, hint, paint))
+        .unwrap_or_else(|| format!("Waiting for import {}", sanitize_inline_text(id)));
+    let spinner = match existing_spinner {
+        Some(s) => {
+            s.set_message(initial_label);
+            s
+        }
+        None => Spinner::start(out, ctx.global.plain, initial_label),
+    };
+    let wait_opts = WaitOptions::default().timeout(timeout);
+    let fixed_poll =
+        parse_import_poll_override(std::env::var("GRAD_IMPORT_POLL_MS").ok().as_deref());
+    let started = Instant::now();
+    let mut delay = wait_opts.interval;
+    let mut transient_errors = 0u32;
+    let mut last_status = initial
+        .map(|job| job.status.as_str().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    loop {
+        match c.imports().get(id).await {
+            Ok(job) => {
+                transient_errors = 0;
+                last_status = job.status.as_str().to_string();
+                match job.status {
+                    ImportStatus::Completed => {
+                        if let Some(version) = job.dataset_version {
+                            spinner.set_message(format!(
+                                "Finalizing {} {}",
+                                sanitize_inline_text(&job.dataset),
+                                paint.dim(format!("(v{version})"))
+                            ));
+                            // Match SDK `Imports::wait`: the dataset fold phase gets the full
+                            // `--timeout` budget, independent of terminal mode.
+                            c.datasets()
+                                .wait_ready(&job.dataset, version, &wait_opts)
+                                .await?;
+                        }
+                        spinner.finish();
+                        return Ok(job);
+                    }
+                    ImportStatus::Failed => {
+                        spinner.finish();
+                        return Err(grad_sdk::Error::ImportFailed(Box::new(job)).into());
+                    }
+                    _ => {
+                        spinner.set_message(import_progress_label(&job, hint, paint));
+                    }
+                }
+            }
+            Err(e) if e.is_transient() && transient_errors < wait_opts.max_transient_errors => {
+                transient_errors += 1;
+            }
+            Err(e) => {
+                spinner.finish();
+                return Err(e.into());
+            }
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            spinner.finish();
+            return Err(grad_sdk::Error::WaitTimeout {
+                what: "import".into(),
+                id: id.to_string(),
+                status: last_status,
+                after: started.elapsed(),
+            }
+            .into());
+        }
+        let sleep = next_poll_sleep(
+            &mut delay,
+            wait_opts.max_interval,
+            remaining,
+            fixed_poll,
+            unit_random(),
+        );
+        tokio::time::sleep(sleep).await;
+    }
+}
+
+async fn finish_import(
+    ctx: &Ctx,
+    c: &Client,
+    job: ImportJob,
+    wait: &ImportWaitArgs,
+    hint: Option<&ImportHint>,
+    spinner: Option<Spinner>,
+) -> CliResult {
     let out = &ctx.out;
     if wait.no_wait {
+        if let Some(s) = spinner {
+            s.finish();
+        }
         out.line(format!("✓ Queued import {} into {}", job.id, job.dataset));
         out.line(format!("  Check it with: grad imports get {}", job.id));
         return out.done(&job);
@@ -803,13 +1119,168 @@ async fn finish_import(ctx: &Ctx, c: &Client, job: ImportJob, wait: &ImportWaitA
         "stopped waiting; import {} keeps running (check it with `grad imports get {}`)",
         job.id, job.id
     ));
-    let opts = WaitOptions::default().timeout(Duration::from_secs(wait.timeout));
-    let done = c.imports().wait(&job.id, &opts).await?;
-    print_import(out, &done);
+    let timeout = Duration::from_secs(wait.timeout);
+    let done = if spinner_enabled(out, ctx.global.plain) {
+        wait_import_animated(ctx, c, &job.id, Some(&job), timeout, hint, spinner).await?
+    } else {
+        if let Some(s) = spinner {
+            s.finish();
+        }
+        let opts = WaitOptions::default().timeout(timeout);
+        c.imports().wait(&job.id, &opts).await?
+    };
+    print_import_styled(out, ctx.global.plain, &done, hint);
     out.done(&done)
 }
 
-pub(crate) fn print_import(out: &Out, j: &ImportJob) {
+pub(crate) fn print_import(out: &Out, plain: bool, j: &ImportJob) {
+    print_import_styled(out, plain, j, None);
+}
+
+fn format_import_source(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) -> String {
+    match j.source.get("kind").and_then(Value::as_str) {
+        Some("hf") => {
+            let repo = j
+                .source
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or(&j.dataset);
+            let split = j.source.get("split").and_then(Value::as_str);
+            let config = j.source.get("config").and_then(Value::as_str);
+            let suffix = match (config, split) {
+                (Some(c), Some(s)) => format!(" ({c} · {s})"),
+                (Some(c), None) => format!(" ({c})"),
+                (None, Some(s)) => format!(" ({s})"),
+                (None, None) => String::new(),
+            };
+            if suffix.is_empty() {
+                format!("hf://{repo}")
+            } else {
+                format!("hf://{repo}{}", paint.dim(suffix))
+            }
+        }
+        Some("benchmark") => {
+            let b = j
+                .source
+                .get("benchmark")
+                .and_then(Value::as_str)
+                .unwrap_or(&j.dataset);
+            format!("benchmark://{b}")
+        }
+        Some("provider") => {
+            let provider = j
+                .source
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("provider");
+            format!("synced from {provider}")
+        }
+        _ => match hint {
+            Some(ImportHint::Hf {
+                repo,
+                split,
+                config,
+                ..
+            }) => {
+                let suffix = match (config.as_deref(), split.as_deref()) {
+                    (Some(c), Some(s)) => format!(" ({c} · {s})"),
+                    (Some(c), None) => format!(" ({c})"),
+                    (None, Some(s)) => format!(" ({s})"),
+                    (None, None) => String::new(),
+                };
+                if suffix.is_empty() {
+                    format!("hf://{repo}")
+                } else {
+                    format!("hf://{repo}{}", paint.dim(suffix))
+                }
+            }
+            Some(ImportHint::Benchmark { benchmark, .. }) => format!("benchmark://{benchmark}"),
+            Some(ImportHint::File { path }) => {
+                format!("{path} {}", paint.dim(format!("(parser {})", j.connector)))
+            }
+            None => format!("parser {}", j.connector),
+        },
+    }
+}
+
+fn format_import_lines(j: &ImportJob, hint: Option<&ImportHint>, paint: Paint) -> Vec<String> {
+    let mut lines = Vec::new();
+    let header = match j.status {
+        ImportStatus::Completed => format!(
+            "  {} {} {}",
+            paint.green("✓"),
+            paint.bold(format!("Dataset {}", j.dataset)),
+            paint.green("ready")
+        ),
+        ImportStatus::Failed => format!(
+            "  {} {} {}",
+            paint.red("✗"),
+            paint.bold(format!("Dataset {}", j.dataset)),
+            paint.red("failed")
+        ),
+        _ => format!(
+            "  {} {} {}",
+            paint.cyan("•"),
+            paint.bold(format!("Dataset {}", j.dataset)),
+            paint.cyan(j.status.as_str())
+        ),
+    };
+    lines.push(String::new());
+    lines.push(header);
+    lines.push(String::new());
+
+    let dropped_text = format!("{} dropped", thousands(j.dropped_count));
+    let dropped_styled = if j.dropped_count > 0 {
+        paint.yellow(dropped_text)
+    } else {
+        paint.dim(dropped_text)
+    };
+    let records = format!(
+        "{} imported {} {}",
+        thousands(j.imported_count),
+        paint.dim("·"),
+        dropped_styled
+    );
+    let version = match j.dataset_version {
+        Some(v) => paint.cyan(format!("v{v}")),
+        None => paint.dim("-"),
+    };
+
+    let mut rows = vec![
+        ("source", format_import_source(j, hint, paint)),
+        ("records", records),
+        ("version", version),
+    ];
+    if !j.detected_scores.is_empty() {
+        rows.push(("scores", j.detected_scores.join(", ")));
+    }
+    if let Some(error) = &j.error {
+        rows.push(("error", paint.red(error)));
+    }
+    lines.extend(kv_lines(&rows, paint));
+
+    if !j.drop_reasons.is_empty() {
+        lines.push(String::new());
+        for r in j.drop_reasons.iter().take(10) {
+            lines.push(format!("    {} {}", paint.yellow("dropped:"), r));
+        }
+        if j.drop_reasons.len() > 10 {
+            lines.push(format!(
+                "    {}",
+                paint.dim(format!(
+                    "... {} more drop reasons (see --json)",
+                    j.drop_reasons.len() - 10
+                ))
+            ));
+        }
+    }
+    lines
+}
+
+fn print_import_styled(out: &Out, plain: bool, j: &ImportJob, hint: Option<&ImportHint>) {
+    if out.json {
+        return;
+    }
     if let Some(sync) = &j.sync {
         let provider = j
             .source
@@ -866,38 +1337,9 @@ pub(crate) fn print_import(out: &Out, j: &ImportJob) {
         }
         return;
     }
-    let scores = if j.detected_scores.is_empty() {
-        String::new()
-    } else {
-        format!(", scores: {}", j.detected_scores.join(", "))
-    };
-    // A source sync has no parser to report: name the provider instead.
-    let origin = match (
-        j.source.get("kind").and_then(|v| v.as_str()),
-        j.source.get("provider").and_then(|v| v.as_str()),
-    ) {
-        (Some("provider"), Some(provider)) => format!("synced from {}", provider),
-        _ => format!("parser {}", j.connector),
-    };
-    out.line(format!(
-        "✓ Dataset {}: imported {} records, dropped {} (version {}, {}{})",
-        j.dataset,
-        thousands(j.imported_count),
-        thousands(j.dropped_count),
-        j.dataset_version
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".into()),
-        origin,
-        scores
-    ));
-    for r in j.drop_reasons.iter().take(10) {
-        out.line(format!("  dropped: {}", r));
-    }
-    if j.drop_reasons.len() > 10 {
-        out.line(format!(
-            "  ... {} more drop reasons (see --json)",
-            j.drop_reasons.len() - 10
-        ));
+    let paint = Paint::for_out(out, plain);
+    for line in format_import_lines(j, hint, paint) {
+        out.line(line);
     }
 }
 
@@ -942,7 +1384,7 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
         ImportsCmd::Get { id } => {
             let j = c.imports().get(&id).await?;
             if j.sync.is_some() {
-                print_import(out, &j);
+                print_import(out, ctx.global.plain, &j);
                 return out.done(&j);
             }
             out.kv(&[
@@ -956,9 +1398,14 @@ pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
             out.done(&j)
         }
         ImportsCmd::Wait { id, timeout } => {
-            let opts = WaitOptions::default().timeout(Duration::from_secs(timeout));
-            let j = c.imports().wait(&id, &opts).await?;
-            print_import(out, &j);
+            let dur = Duration::from_secs(timeout);
+            let j = if spinner_enabled(out, ctx.global.plain) {
+                wait_import_animated(ctx, &c, &id, None, dur, None, None).await?
+            } else {
+                let opts = WaitOptions::default().timeout(dur);
+                c.imports().wait(&id, &opts).await?
+            };
+            print_import_styled(out, ctx.global.plain, &j, None);
             out.done(&j)
         }
     }
@@ -999,5 +1446,133 @@ mod tests {
         assert!(parse_metadata_columns(&["missing_equals".into()]).is_err());
         assert!(parse_metadata_columns(&["=col".into()]).is_err());
         assert!(parse_metadata_columns(&["key=".into()]).is_err());
+    }
+
+    #[test]
+    fn import_summary_matches_demo_layout() {
+        let mut source = BTreeMap::new();
+        source.insert("kind".into(), json!("hf"));
+        source.insert("repo".into(), json!("dvgodoy/yoda_sentences"));
+        source.insert("split".into(), json!("train"));
+        let job = ImportJob {
+            id: "imp_1".into(),
+            dataset: "yoda_sentences".into(),
+            status: ImportStatus::Completed,
+            source,
+            imported_count: 720,
+            dropped_count: 0,
+            dataset_version: Some(1),
+            ..Default::default()
+        };
+
+        let plain = format_import_lines(&job, None, Paint::plain()).join("\n");
+        assert_eq!(
+            plain,
+            "\n  ✓ Dataset yoda_sentences ready\n\n    source   hf://dvgodoy/yoda_sentences (train)\n    records  720 imported · 0 dropped\n    version  v1"
+        );
+
+        let colored = format_import_lines(&job, None, Paint::colored()).join("\n");
+        assert!(colored.contains("\x1b[32m✓\x1b[0m"));
+        assert!(colored.contains("\x1b[1mDataset yoda_sentences\x1b[0m"));
+        assert!(colored.contains("\x1b[32mready\x1b[0m"));
+        assert!(colored.contains("\x1b[36mv1\x1b[0m"));
+    }
+
+    #[test]
+    fn import_progress_label_renders_fetching_and_progress_bar() {
+        let mut source = BTreeMap::new();
+        source.insert("kind".into(), json!("hf"));
+        source.insert("repo".into(), json!("dvgodoy/yoda_sentences"));
+        source.insert("split".into(), json!("train"));
+        source.insert("total_rows".into(), json!(720));
+
+        let fetching = ImportJob {
+            dataset: "yoda_sentences".into(),
+            status: ImportStatus::Running,
+            source: source.clone(),
+            imported_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            import_progress_label(&fetching, None, Paint::plain()),
+            "Fetching hf://dvgodoy/yoda_sentences (split: train)"
+        );
+
+        let importing = ImportJob {
+            dataset: "yoda_sentences".into(),
+            status: ImportStatus::Running,
+            source,
+            imported_count: 80,
+            ..Default::default()
+        };
+        let line = import_progress_label(&importing, None, Paint::plain());
+        assert!(line.starts_with("Importing records   "), "{line}");
+        assert!(line.contains('━'), "{line}");
+        assert!(line.ends_with("  80/720"), "{line}");
+
+        let mut limit_only = BTreeMap::new();
+        limit_only.insert("kind".into(), json!("hf"));
+        limit_only.insert("repo".into(), json!("org/small"));
+        limit_only.insert("limit".into(), json!(1000));
+        let capped = ImportJob {
+            dataset: "small".into(),
+            status: ImportStatus::Running,
+            source: limit_only,
+            imported_count: 300,
+            ..Default::default()
+        };
+        assert_eq!(import_known_total(&capped), None);
+        assert_eq!(
+            import_progress_label(&capped, None, Paint::plain()),
+            "Importing records   300 imported"
+        );
+    }
+
+    #[test]
+    fn import_poll_backoff_matches_sdk_and_clamps_override_and_remaining() {
+        assert_eq!(
+            parse_import_poll_override(Some("0")),
+            Some(Duration::from_millis(MIN_IMPORT_POLL_MS))
+        );
+        assert_eq!(
+            parse_import_poll_override(Some("25")),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(parse_import_poll_override(None), None);
+
+        let opts = WaitOptions::default();
+        let mut delay = opts.interval;
+        let rem = Duration::from_secs(60);
+        // jitter_unit = 0.5 -> multiplier = 1.0
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, rem, None, 0.5),
+            Duration::from_secs(5)
+        );
+        // Never sleeps past remaining time, even with max positive jitter.
+        let short_rem = Duration::from_millis(120);
+        assert_eq!(
+            next_poll_sleep(&mut delay, opts.max_interval, short_rem, None, 1.0),
+            short_rem
+        );
     }
 }

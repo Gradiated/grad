@@ -116,7 +116,7 @@ test("follows a run live to completion and opens its artifact", async ({ page })
   await artifactLink.click();
   await expect(page.getByRole("heading", { name: artifactRef, level: 1 })).toBeVisible();
   await expect(page.locator("pre.code").first()).toContainText("grad.artifact/1");
-  await expect(card(page, "Provenance")).toContainText(runId);
+  await expect(card(page, "Details")).toContainText(runId);
 });
 
 test("saves a checkpoint into an immutable artifact", async ({ page }) => {
@@ -132,26 +132,6 @@ test("saves a checkpoint into an immutable artifact", async ({ page }) => {
   await expect(page.getByRole("heading", { name: new RegExp(`^${RUN}-early@`), level: 1 })).toBeVisible();
   await expect(page.getByRole("button", { name: "Download" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
-});
-
-// The reference worker's artifacts aren't servable (format "reference"), so the
-// eval compares two catalog models; compose smoke evals a real trained adapter.
-test("compares two models against a baseline in an eval", async ({ page }) => {
-  const ev = await api<{ id: string }>(
-    "POST",
-    "/v1/evals",
-    { name: `e2e-compare-${suffix}`, models: [TEACHER, MODEL], baseline: MODEL, dataset: DATASET, limit: 6, rubric: [{ name: "quality", kind: "judge", model: "anthropic/claude-sonnet-5-5" }] },
-    key,
-  );
-  await open(page, "/evals");
-  await page.getByRole("row", { name: new RegExp(`e2e-compare-${suffix}`) }).click();
-  await expect(page).toHaveURL(new RegExp(`/evals/${ev.id}$`));
-  await expect(page.locator("h1 [data-status]")).toHaveAttribute("data-status", "completed", { timeout: 90_000 });
-  const summary = card(page, "Summary");
-  await expect(summary.getByRole("columnheader", { name: `vs ${MODEL}` })).toBeVisible();
-  await expect(summary.locator("tbody tr")).toHaveCount(2);
-  await expect(summary).toContainText(TEACHER);
-  expect(await axeViolations(page)).toEqual([]);
 });
 
 test("keeps filters in the URL across a reload and a deep link", async ({ page }) => {

@@ -908,7 +908,7 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     expect(text).toContain("5,000");
   });
 
-  it("renders MATH-500 & IFEval benchmark badges and math_equivalence & ifeval validators on evals and datasets", async () => {
+  it("renders MATH-500 benchmark badge on datasets and copies safe console_url on runs", async () => {
     const mathDs = {
       id: "ds_math500",
       workspace_id: "ws_p9",
@@ -922,39 +922,11 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
       created_at: "2026-11-30T00:00:00Z",
       updated_at: "2026-11-30T00:00:00Z",
     };
-    const ifevalEval = {
-      id: "eval_ifeval_1",
-      workspace_id: "ws_p9",
-      name: "qwen3-ifeval",
-      status: "completed",
-      mode: "eval",
-      models: ["qwen/qwen3-8b"],
-      baseline: null,
-      baseline_eval: null,
-      env: null,
-      gate: null,
-      task_source: { kind: "dataset", dataset: "ifeval", version: 1 },
-      rubric: [
-        { name: "ifeval_instructions", kind: "validator", weight: 1, validator: "ifeval" },
-        { name: "math_check", kind: "validator", weight: 1, validator: "math_equivalence" },
-      ],
-      samples: 1,
-      temperature: 0,
-      max_tokens: 512,
-      pass_threshold: 0.7,
-      judge_models: [],
-      local_scorers: [],
-      progress: { total_outputs: 541, generated: 541, pending_local_scores: 0 },
-      summary: [],
-      total_cost_usd: 0.4,
-      scored_dataset_version: null,
-      error: null,
-      waiting_reason: null,
-      last_output_at: null,
-      created_at: "2026-11-30T00:00:00Z",
-      updated_at: "2026-11-30T00:05:00Z",
-      completed_at: "2026-11-30T00:05:00Z",
-      console_url: "https://console.gradiated.com/evals/eval_ifeval_1",
+    const linkedRun = {
+      ...fixture<Record<string, unknown>>("run.json"),
+      id: "run_link_1",
+      name: "qwen3-linked",
+      console_url: "https://console.gradiated.com/runs/run_link_1",
     };
 
     const { container } = await boot(
@@ -964,10 +936,10 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
         "GET /v1/datasets/math500/records": { data: [], next_cursor: null },
         "GET /v1/sources": { data: [], next_cursor: null },
         "GET /v1/imports": { data: [], next_cursor: null },
-        "GET /v1/evals": { data: [ifevalEval], next_cursor: null },
-        "GET /v1/evals/eval_ifeval_1": ifevalEval,
-        "GET /v1/evals/eval_ifeval_1/outputs": { data: [], next_cursor: null },
-        "GET /v1/evals/eval_ifeval_1/failures": { data: [], next_cursor: null },
+        "GET /v1/runs/run_link_1": linkedRun,
+        "GET /v1/runs/run_link_1/events": () => sse(""),
+        "GET /v1/runs/run_link_1/metrics": { run_id: "run_link_1", status: "completed", data: [], next_cursor: null, tail_cursor: "c" },
+        "GET /v1/runs/run_link_1/checkpoints": { data: [], next_cursor: null },
       },
       "/datasets/math500",
     );
@@ -975,59 +947,39 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     await waitFor(() => expect(container.textContent).toContain("MATH-500"));
     expect(container.textContent).toContain("validator: Math equivalence");
 
-    await click(byText(container, ".nav-item", "Evals"));
-    await waitFor(() => expect(container.textContent).toContain("IFEval v1"));
-    await click(byText(container, "tbody tr a", "qwen3-ifeval"));
-    await waitFor(() => expect(container.textContent).toContain("Validators"));
-    expect(container.textContent).toContain("IFEval");
-    expect(container.textContent).toContain("Math equivalence");
-    const copyLinkBtn = byText(container, ".page-header button", "Copy link");
+    const { container: runContainer } = await boot(
+      {
+        "GET /v1/runs/run_link_1": linkedRun,
+        "GET /v1/runs/run_link_1/events": () => sse(""),
+        "GET /v1/runs/run_link_1/metrics": { run_id: "run_link_1", status: "completed", data: [], next_cursor: null, tail_cursor: "c" },
+        "GET /v1/runs/run_link_1/checkpoints": { data: [], next_cursor: null },
+      },
+      "/runs/run_link_1",
+    );
+    await waitFor(() => expect(runContainer.textContent).toContain("qwen3-linked"));
+    const copyLinkBtn = byText(runContainer, ".page-header button", "Copy link");
     expect(copyLinkBtn).toBeTruthy();
     const copied: string[] = [];
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: async (s: string) => { copied.push(s); } } });
     await click(copyLinkBtn);
-    await waitFor(() => expect(copied).toEqual(["https://console.gradiated.com/evals/eval_ifeval_1"]));
+    await waitFor(() => expect(copied).toEqual(["https://console.gradiated.com/runs/run_link_1"]));
   });
 
   it("hides CopyLinkButton when console_url has an unsafe scheme like javascript:", async () => {
-    const badEval = {
-      id: "eval_xss_1",
-      workspace_id: "ws_p9",
+    const badRun = {
+      ...fixture<Record<string, unknown>>("run.json"),
+      id: "run_xss_1",
       name: "xss-check",
-      status: "completed",
-      mode: "eval",
-      models: ["qwen/qwen3-8b"],
-      baseline: null,
-      baseline_eval: null,
-      env: null,
-      gate: null,
-      task_source: { kind: "dataset", dataset: "ifeval", version: 1 },
-      rubric: [],
-      samples: 1,
-      temperature: 0,
-      max_tokens: 128,
-      pass_threshold: 0.7,
-      judge_models: [],
-      local_scorers: [],
-      progress: { total_outputs: 1, generated: 1, pending_local_scores: 0 },
-      summary: [],
-      total_cost_usd: 0,
-      scored_dataset_version: null,
-      error: null,
-      waiting_reason: null,
-      last_output_at: null,
-      created_at: "2026-11-30T00:00:00Z",
-      updated_at: "2026-11-30T00:01:00Z",
-      completed_at: "2026-11-30T00:01:00Z",
       console_url: "javascript:alert(1)",
     };
     const { container } = await boot(
       {
-        "GET /v1/evals/eval_xss_1": badEval,
-        "GET /v1/evals/eval_xss_1/outputs": { data: [], next_cursor: null },
-        "GET /v1/evals/eval_xss_1/failures": { data: [], next_cursor: null },
+        "GET /v1/runs/run_xss_1": badRun,
+        "GET /v1/runs/run_xss_1/events": () => sse(""),
+        "GET /v1/runs/run_xss_1/metrics": { run_id: "run_xss_1", status: "completed", data: [], next_cursor: null, tail_cursor: "c" },
+        "GET /v1/runs/run_xss_1/checkpoints": { data: [], next_cursor: null },
       },
-      "/evals/eval_xss_1",
+      "/runs/run_xss_1",
     );
     await waitFor(() => expect(container.textContent).toContain("xss-check"));
     expect(byText(container, ".page-header button", "Copy link")).toBeUndefined();

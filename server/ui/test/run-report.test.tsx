@@ -4,7 +4,35 @@ import type { Run } from "@sdk/generated/models.js";
 
 import { App } from "../src/app.js";
 import { CODEC, convertKeys } from "../src/lib/api.js";
-import { decisionPydantic, decisionPython, decisionTypeScript, decisionZod, scoreScale, deployCommand, formatPoints, labelSourceOf, modelShapeOf, pyField, pyFields, routerCurves, routerHeadline, routerPython, routerReportOf, routerTypeScript } from "../src/lib/run-report.js";
+import {
+  decisionGo,
+  decisionPydantic,
+  decisionPython,
+  decisionRust,
+  decisionTypeScript,
+  decisionZod,
+  deployCommand,
+  formatPoints,
+  isRunStopping,
+  labelSourceOf,
+  modelShapeOf,
+  niceAxis,
+  perTaskUsd,
+  pyField,
+  pyFields,
+  ROUTER_MODEL_ID,
+  routerCurves,
+  routerGo,
+  routerHeadline,
+  routerPython,
+  routerReportOf,
+  routerRust,
+  routerTypeScript,
+  runModelId,
+  scoreScale,
+  sig,
+  yesNoAsConfidence,
+} from "../src/lib/run-report.js";
 import { decisionEvalReport, decisionExamples, examplesPage, ROUTER_FALLBACK, routerEvalReport, routerExamples } from "../stories/run-report-fixtures.js";
 
 vi.mock("uplot", () => ({
@@ -30,7 +58,7 @@ const ROUTER = {
   eval_report: routerEvalReport(),
 };
 const DECISION = { ...ROUTER, id: "run_decision1", name: "support-triage", recipe_kind: "decision", resolved_config: { ...(BASE.resolved_config as object), model: "gradiated/linden-1", recipe_params: {} }, eval_report: decisionEvalReport() };
-const RUNNING = { ...ROUTER, id: "run_router2", status: "running", current_step: 0, eval_report: null, artifact_id: null, finished_at: null };
+const RUNNING = { ...ROUTER, id: "run_router2", status: "running", current_step: 0, eval_report: null, artifact_id: null, finished_at: null, latest_metric: null };
 
 const toRun = (wire: Record<string, unknown>): Run => convertKeys(CODEC, "Run", wire, "decode") as Run;
 
@@ -164,83 +192,203 @@ describe("run-report model", () => {
     expect(py).toContain('category: Literal["billing", "technical", "account"]');
     expect(py).toContain('urgency: int = Field(ge=1, le=5, description="How urgent is it?")'); // levels named 1..5
     expect(decisionZod("support-triage", questions as never)).toContain('urgency: z.number().int().min(1).max(5).describe("How urgent is it?")');
-    expect(decisionTypeScript("support-triage", questions as never)).toContain("const decision = client.decision(\"support-triage\", { schema: SupportTriage });");
+    expect(decisionTypeScript("support-triage", questions as never)).toContain('const decision = client.decision("support-triage", { schema: SupportTriage });');
     expect(deployCommand({ id: "run_1", name: "chat router!" })).toBe("grad deploy run_1 --model chat-router");
+
+    // Go and Rust snippets (router + decision, including reserved words & special chars)
+    const rGo = routerGo("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"], "claude-opus-5-5");
+    expect(rGo).toContain('grad.Router[Model](client, "chat-router", grad.RouterOptions{Fallback: "claude-opus-5-5"})');
+    expect(rGo).toContain('"claude-sonnet-5-5", "claude-opus-5-5"');
+    const rRust = routerRust("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"], "claude-opus-5-5");
+    expect(rRust).toContain('#[serde(rename = "claude-sonnet-5-5")] ClaudeSonnet55');
+    expect(rRust).toContain('client.router::<Model>("chat-router", grad::RouterOptions::new("claude-opus-5-5"))');
+
+    const dGo = decisionGo("support-triage", questions as never);
+    expect(dGo).toContain("type SupportTriage struct {");
+    expect(dGo).toContain('Escalate bool `json:"escalate"');
+    expect(dGo).toContain('jsonschema:"minimum=1,maximum=5"');
+    const dRust = decisionRust("support-triage", questions as never);
+    expect(dRust).toContain("struct SupportTriage {");
+    expect(dRust).toContain("#[schemars(range(min = 1, max = 5))]");
+    expect(dRust).toContain('client.decision::<SupportTriage>("support-triage")');
+
+    // Edge cases in Go & Rust: Rust keywords, ordinal/ints scales, backtick tags, duplicate enum names
+    const tricky = {
+      type: { type: "noul" as const, text: "Has `backtick`\r\nline?", options: ["true", "false"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+      tier: { type: "score" as const, text: "Tier", options: ["low", "high"], levels: ["low", "high"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+      sparse: { type: "score" as const, text: "Sparse", options: ["1", "3", "5"], levels: [1, 3, 5], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+      reason: { type: "choice" as const, text: "Reason", options: ["billing, refunds", "technical"], examples: { train: 1, selection: 0, report: 0 }, labels: { train: {}, report: {} }, training: null, calibration: null },
+    };
+    const trickyGo = decisionGo("tricky", tricky as never);
+    expect(trickyGo).toContain('grad:"ordinal"');
+    expect(trickyGo).toContain("enum=1,enum=3,enum=5");
+    expect(trickyGo).toContain('func (Reason) Values() []Reason { return []Reason{"billing, refunds", "technical"} }');
+    expect(trickyGo).toContain("if err != nil {");
+    expect(trickyGo).toContain("_ = r.Data.Type");
+    expect(rGo).toContain("_ = pick.Model");
+    expect(decisionRust("tricky", tricky as never)).toContain("type_: bool");
+    expect(decisionRust("tricky", tricky as never)).toContain('x-grad-ordinal');
+    expect(decisionRust("tricky", tricky as never)).toContain('"enum" = [1, 3, 5]');
+    expect(decisionRust("tricky", tricky as never)).toContain("/// Has `backtick` line?");
+  });
+
+  it("folds yes/no calibration into confidence, maps router model id, and formats axes/costs", () => {
+    const folded = yesNoAsConfidence([
+      { lo: 0.0, hi: 0.1, count: 10, meanPredicted: 0.05, meanObserved: 0.1 },
+      { lo: 0.9, hi: 1.0, count: 10, meanPredicted: 0.95, meanObserved: 0.9 },
+      { lo: 0.4, hi: 0.5, count: 4, meanPredicted: 0.5, meanObserved: 0.0 },
+    ]);
+    expect(folded).toHaveLength(2);
+    expect(folded[0]).toMatchObject({ lo: 0.5, count: 4, meanPredicted: 0.5, meanObserved: 1 });
+    expect(folded[1]).toMatchObject({ lo: 0.9, count: 20 });
+    expect(folded[1]!.meanPredicted).toBeCloseTo(0.95);
+    expect(folded[1]!.meanObserved).toBeCloseTo(0.9);
+
+    expect(runModelId(toRun(ROUTER))).toBe(ROUTER_MODEL_ID);
+    expect(runModelId(toRun({ ...ROUTER, resolved_config: { ...ROUTER.resolved_config, model: "test/tiny-router" } }))).toBe("test/tiny-router");
+    expect(runModelId(toRun(DECISION))).toBe("gradiated/linden-1");
+    expect(isRunStopping(toRun({ ...ROUTER, status: "cancelled", phase: null, finished_at: null }))).toBe(true);
+    expect(isRunStopping(toRun({ ...ROUTER, status: "cancelled", phase: null, finished_at: "2026-11-28T10:00:00Z" }))).toBe(false);
+    expect(sig(0.8842)).toBe("0.884");
+    expect(sig(1250)).toBe("1,250");
+    expect(sig(4e-13)).toBe("4e-13");
+    expect(sig(null)).toBe("—");
+    expect(perTaskUsd(0.012)).toBe("$0.012");
+    expect(perTaskUsd(4e-13)).toBe("$4e-13");
+    expect(perTaskUsd(1.5)).toBe("$1.50");
+    expect(perTaskUsd(null)).toBe("—");
+    const axis = niceAxis([0.7, 0.95], 0.1);
+    expect(axis.domain[0]).toBeLessThanOrEqual(0.7);
+    expect(axis.domain[1]).toBeGreaterThanOrEqual(0.95);
+    const tinyAxis = niceAxis([0.8, 0.8000000000000002], 0.2);
+    expect(tinyAxis.ticks.length).toBeGreaterThan(1);
+    expect(tinyAxis.ticks.length).toBeLessThanOrEqual(21);
+    const subCentAxis = niceAxis([1e-12, 2e-12], 0.1);
+    expect(subCentAxis.domain[1]).toBeGreaterThan(subCentAxis.domain[0]);
+    expect(subCentAxis.label(1e-12)).toBe("1e-12");
+    const closeSmall = niceAxis([1.2e-7, 1.200002e-7], 0.1);
+    expect(new Set(closeSmall.ticks).size).toBe(closeSmall.ticks.length);
+    expect(closeSmall.domain[1]).toBeGreaterThan(closeSmall.domain[0]);
   });
 });
 
 describe("router and decision run pages", () => {
-  it("shows what a router trained, its result, and filters and opens its held-out examples", async () => {
+  it("shows cost vs score, by-model table, training charts, filters examples, and opens download/deploy dialogs", async () => {
     const { server, container } = await boot(`/runs/${ROUTER.id}`, { [ROUTER.id]: routerExamples(60) });
     await waitFor(() => expect(container.textContent).toContain("Sends 62% of traffic to claude-sonnet-5-5"));
-    expect(container.textContent).toContain("qwen/qwen3.5-2b[:12]");
-    expect(container.textContent).toContain("MLP, 256 hidden");
-    expect(container.textContent).toContain("skipped 18 no usable score, 4 other models only");
-    expect(container.textContent).toContain("141 unscored pairs masked");
-    expect(container.querySelector('svg[aria-label="Routed quality against cost saving on held-out prompts"]')).not.toBeNull();
-    expect(container.textContent).toContain("Checkpoints");
+    expect(container.textContent).toContain(ROUTER_MODEL_ID);
+    expect(container.textContent).toContain("Cost vs score");
+    expect(container.textContent).toContain("By model");
+    expect(container.textContent).toContain("Training");
+    expect(container.querySelector('svg[aria-label="Cost vs score on held-out prompts"]')).not.toBeNull();
+    // Initial 10 rows shown with Load more
+    await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBe(10));
+    await click(byText(container, ".table-foot button", "Load more"));
     await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBe(50));
 
-    expect(container.textContent).toContain("1.4 pts");
-    expect(container.textContent).toContain("95% CI 0.4 pts to 2 pts");
-    await click(byText(container, ".segmented button", "Lost quality"));
-    await waitFor(() => expect(server.calls.some((c) => c.path.includes("filter=quality_lost"))).toBe(true));
-    await click(byText(container, ".segmented button", "Disagreed with labels"));
+    // Simplified cloud-aligned filters: Wrong prediction + Routed to <model>
+    await click(byText(container, ".segmented button", "Wrong prediction"));
     await waitFor(() => expect(server.calls.some((c) => c.path.includes("/examples?") && c.path.includes("filter=disagree"))).toBe(true));
+    await click(byText(container, ".segmented button", "Routed to claude-sonnet-5-5"));
+    await waitFor(() => expect(server.calls.some((c) => c.path.includes("filter=cheap"))).toBe(true));
     await type(container.querySelector('input[aria-label="Search examples"]'), "lisbon");
     await waitFor(() => expect(server.calls.some((c) => c.path.includes("q=lisbon"))).toBe(true));
     await click(byText(container, ".segmented button", "All"));
     await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBeGreaterThan(0));
 
+    // Open example dialog
     await click(container.querySelector(".examples-table .link-button"));
     await waitFor(() => expect(container.querySelector(".example-dialog")).not.toBeNull());
-    expect(container.querySelector(".example-dialog")!.textContent).toContain("Predicted success");
-    expect(container.textContent).toContain(`grad deploy ${ROUTER.id} --model chat-router`);
+    expect(container.querySelector(".example-dialog")!.textContent).toContain("Predicted score");
+    expect(container.querySelector(".example-dialog")!.textContent).toContain("Actual score");
+    await click(container.querySelector('.example-dialog button[aria-label="Close"]'));
+
+    // Open Download dialog (with link to Artifacts page + CLI command)
+    await waitFor(() => expect(byText(container, ".page-header button", "Download")).not.toBeNull());
+    await click(byText(container, ".page-header button", "Download"));
+    await waitFor(() => expect(container.textContent).toContain("Download weights"));
+    expect(container.textContent).toContain("grad artifacts download");
+    await click(container.querySelector('.model-dialog button[aria-label="Close"]'));
+
+    // Open Deploy dialog and switch languages (Python, TypeScript, Go, Rust)
+    await click(byText(container, ".page-header button", "Deploy"));
+    await waitFor(() => expect(container.textContent).toContain(`grad deploy ${ROUTER.id} --model chat-router`));
+    expect(container.textContent).toContain("pip install grad-sdk");
+    await click(byText(container, ".model-dialog .segmented button", "Go"));
+    expect(container.textContent).toContain("go get github.com/Gradiated/grad/sdks/go@latest");
+    await click(byText(container, ".model-dialog .segmented button", "Rust"));
+    expect(container.textContent).toContain("cargo add grad-sdk --rename grad");
+    await click(container.querySelector('.model-dialog button[aria-label="Close"]'));
   });
 
-  it("shows a decision run's schema, per-question results and its examples by question", async () => {
+  it("shows a decision run's by-question table, folded confidence calibration, per-question example columns, and deploy dialog", async () => {
     const { server, container } = await boot(`/runs/${DECISION.id}`, { [DECISION.id]: decisionExamples(30) });
     await waitFor(() => expect(container.textContent).toContain("Does this ticket need a human right now?"));
+    expect(container.textContent).toContain("By question");
     expect(container.textContent).toContain("gradiated/linden-1");
-    const legend = container.querySelector(".label-legend")!;
-    expect(legend.textContent).toContain("yes 202 (28%)");
-    expect(container.textContent).toContain("Results · escalate");
     expect(container.textContent).toContain("zero-shot 81.0%");
-    await click(byText(container, ".segmented button", "category"));
-    await waitFor(() => expect(container.textContent).toContain("Results · category"));
-    expect(container.querySelector(".confusion")).not.toBeNull();
+    expect(container.textContent).toContain("1–5 scale");
+    expect(container.querySelector('svg[aria-label="Confidence vs Share correct"]')).not.toBeNull();
 
-    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Question"]')!;
-    await waitFor(() => expect(select).not.toBeNull());
-    select.value = "category";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-    await waitFor(() => expect(server.calls.some((c) => c.path.includes("question=category"))).toBe(true));
-    expect(container.textContent).toContain("class SupportTriage(BaseModel)");
+    // Switch training question tab
+    await click(byText(container, ".segmented button", "category"));
+    await waitFor(() => expect(container.querySelector('svg[aria-label="Confidence vs Share correct"]')).not.toBeNull());
+
+    // Examples table has one column per question and Wrong prediction filter
+    await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBe(10));
+    expect(container.querySelector(".examples-table thead")!.textContent).toContain("escalate");
+    expect(container.querySelector(".examples-table thead")!.textContent).toContain("category");
+    await click(byText(container, ".examples-toolbar .segmented button", "Wrong prediction"));
+    await waitFor(() => expect(server.calls.some((c) => c.path.includes("filter=wrong"))).toBe(true));
+
+    // Open example dialog
+    await click(byText(container, ".examples-toolbar .segmented button", "All"));
+    await waitFor(() => expect(container.querySelectorAll(".examples-table tbody tr").length).toBeGreaterThan(0));
+    await click(container.querySelector(".examples-table .link-button"));
+    await waitFor(() => expect(container.querySelector(".example-dialog")).not.toBeNull());
+    expect(container.querySelector(".example-dialog")!.textContent).toContain("Actual answer");
+    expect(container.querySelector(".example-dialog")!.textContent).toContain("Predicted answer");
+    await click(container.querySelector('.example-dialog button[aria-label="Close"]'));
+
+    // Open Deploy dialog for decision schema
+    await click(byText(container, ".page-header button", "Deploy"));
+    await waitFor(() => expect(container.textContent).toContain("class SupportTriage(BaseModel)"));
     expect(container.textContent).toContain(`grad deploy ${DECISION.id} --model support-triage`);
   });
 
-  it("shows calibration with an unavailable training curve on a resumed router run", async () => {
+  it("shows calibration with an unavailable training curve on a resumed router run, and falls back to recorded step loss when present", async () => {
     const report = routerEvalReport();
     const router = report.router as Record<string, unknown>;
     const training = { lr_grid: [], lr: null, best_epoch: null, epochs_run: 0, early_stopped: false, curves: [] };
     const server = fakeServer({
       ...routes({}),
-      [`GET /v1/runs/${ROUTER.id}`]: { ...ROUTER, eval_report: { ...report, router: { ...router, training } } },
+      [`GET /v1/runs/${ROUTER.id}`]: { ...ROUTER, latest_metric: null, eval_report: { ...report, router: { ...router, training } } },
     });
     history.replaceState(null, "", `/runs/${ROUTER.id}`);
     app = await mount(<App fetch={server.fetch} />);
 
     const { container } = app;
-    await waitFor(() => expect(container.textContent).toContain("This run recorded no loss curves."));
-    expect(container.querySelector('svg[aria-label="Predicted vs observed success"]')).not.toBeNull();
+    await waitFor(() => expect(container.textContent).toContain("No training loss was recorded for this run."));
+    expect(container.querySelector('svg[aria-label="Predicted score vs Actual score"]')).not.toBeNull();
+    app.unmount();
+
+    // Cancelled router run with a recorded latest_metric shows recorded training steps
+    const cancelled = { ...ROUTER, status: "cancelled", eval_report: null, artifact_id: null, latest_metric: { step: 1, loss: 0.57, lr: 1e-3, tokens_per_sec: 100, cost_usd: 0.01 } };
+    const server2 = fakeServer({
+      ...routes({}),
+      [`GET /v1/runs/${ROUTER.id}`]: cancelled,
+    });
+    history.replaceState(null, "", `/runs/${ROUTER.id}`);
+    app = await mount(<App fetch={server2.fetch} />);
+    await waitFor(() => expect(app!.container.textContent).toContain("Recorded training steps"));
   });
 
-  it("says examples and curves come later while a router trains", async () => {
+  it("shows empty chart frames while a router trains", async () => {
     const { container } = await boot(`/runs/${RUNNING.id}`, {});
-    await waitFor(() => expect(container.textContent).toContain("No examples yet"));
-    expect(container.textContent).toContain("No loss curves yet");
-    expect(container.textContent).toContain("Deploy becomes available when the run completes.");
-    expect(container.textContent).toContain("claude-sonnet-5-5");
+    await waitFor(() => expect(container.textContent).toContain("Waiting for training loss"));
+    expect(container.textContent).toContain("Appears when training finishes");
+    expect(container.textContent).toContain(ROUTER_MODEL_ID);
+    expect(container.querySelector(".examples-table")).toBeNull();
   });
 
   it("falls back to an empty examples state for a run that recorded none", async () => {

@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.27] - 2026-12-10
+
+- Prefer IPv4 with vetted-IP fallback when syncing external sources on IPv4-only clusters, read PostHog Cloud's `posthog.ai_events` table with cache bypass and dynamic column fallback, enforce LangSmith's 400-day query window with token/cost metrics, reject non-finite scores and metrics, return actionable auth and PostHog project validation errors, and fall back to `metadata.source` in `grad datasets records --table`. [#109](https://github.com/Gradiated/grad/pull/109)
+- Add `GRAD_MAX_JOBS` to `grad-trainer` for clean per-job container recycling. [#113](https://github.com/Gradiated/grad/pull/113)
+- Alias the `training/custom-loops` offline CLI docs topic and link README documentation to gradiated.com. [#111](https://github.com/Gradiated/grad/pull/111), [#115](https://github.com/Gradiated/grad/pull/115)
+
 ## [0.2.0-alpha.26] - 2026-12-10
 
 - Reconcile late provider data and repair source syncs by time range without duplicating records.

@@ -780,24 +780,12 @@ describe("datasets, evals, usage, health", () => {
     expect(byText(container, ".msg button", "Show less")?.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("shows eval summaries with CIs, deltas and failures", async () => {
-    const { container } = await boot(undefined, "/evals");
-    await waitFor(() => expect(byText(container, "tbody tr", "support-compare")).toBeTruthy());
-    await click(byText(container, "tbody tr", "support-compare"));
-    await waitFor(() => expect(container.textContent).toContain("Where is my invoice?"));
-    const text = container.textContent ?? "";
-    expect(text).toContain("+0.21");
-    expect(text).toContain("0.74–0.9");
-    expect(text).toContain("pass@1");
-    expect(container.querySelectorAll(".ci").length).toBe(2);
-  });
-
   it("summarises usage for a period and regroups it", async () => {
     const { container, server } = await boot(undefined, "/usage");
-    await waitFor(() => expect(container.textContent).toContain("support-router-labels"));
+    await waitFor(() => expect(container.textContent).toContain("support-sft"));
     const text = container.textContent ?? "";
-    for (const want of ["$0.0134", "4 rows", "Training", "Labeling", "2026-11-27", "support-sft", "Top evals"]) expect(text).toContain(want);
-    await waitFor(() => expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(3));
+    for (const want of ["$0.0134", "4 rows", "Training", "Labeling", "2026-11-27", "support-sft"]) expect(text).toContain(want);
+    await waitFor(() => expect(byText(container, ".card", "Usage")?.querySelectorAll("tbody tr").length).toBe(3));
     const asked = () => server.calls.filter((c) => c.path.startsWith("/v1/usage")).map((c) => c.path);
     expect(asked().some((p) => /^\/v1\/usage\/summary\?from=\d{4}-\d{2}-01&to=\d{4}-\d{2}-\d{2}&group_by=day$/.test(p))).toBe(true);
 
@@ -856,7 +844,7 @@ describe("datasets, evals, usage, health", () => {
     await waitFor(() => expect(byText(container, "button", "Show older rows")).toBeTruthy());
     await click(byText(container, "button", "Show older rows"));
     await waitFor(() => expect(container.textContent).toContain("ancient-run"));
-    expect(byText(container, ".card", "Usage ledger")?.querySelectorAll("tbody tr").length).toBe(4);
+    expect(byText(container, ".card", "Usage")?.querySelectorAll("tbody tr").length).toBe(4);
     expect(byText(container, "button", "Show older rows")).toBeUndefined();
   });
 
@@ -873,17 +861,6 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).toContain("Queued behind 2 runs");
   });
 
-  it("filters the evals list by name on the server", async () => {
-    const server = fakeServer(routes({ "GET /v1/evals": listed([EVAL, { ...EVAL, id: "eval_2", name: "nightly-score" }]) }));
-    const { container } = await boot(server, "/evals");
-    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(2));
-    await type(container.querySelector('input[aria-label="Filter evals"]'), "nightly");
-    await waitFor(() => expect(container.querySelectorAll("tbody tr.clickable").length).toBe(1));
-    expect(server.calls.some((c) => c.path.startsWith("/v1/evals?") && c.path.includes("q=nightly"))).toBe(true);
-    await type(container.querySelector('input[aria-label="Filter evals"]'), "nothing-matches");
-    await waitFor(() => expect(container.textContent).toContain("No evals match"));
-  });
-
   it("shows the health sections a key may read when it lacks one scope", async () => {
     const server = fakeServer(routes({ "GET /v1/imports": () => problem(403, "forbidden", "This endpoint requires the 'datasets:read' scope.") }));
     const { container } = await boot(server, "/health");
@@ -891,6 +868,24 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).toContain("router-queued");
     expect(container.textContent).toContain("Training");
     expect(container.textContent).not.toContain("kind import");
+  });
+
+  it("renders a deep-linked eval detail page with gate and awaiting banners for grad evals view", async () => {
+    const gated = {
+      ...EVAL,
+      status: "completed",
+      gate: { passed: false, rule: "ci_upper", max_drop: 0.02, paired_tasks: 50, min_detectable_drop: 0.015, regressed: ["support-sft@1"] },
+    };
+    const { container } = await boot(fakeServer(routes({ "GET /v1/evals/eval_1": gated })), "/evals/eval_1");
+    await waitFor(() => expect(container.textContent).toContain("Regression gate failed"));
+    expect(container.textContent).toContain("support-compare");
+    expect(container.textContent).toContain("regressed");
+    expect(container.textContent).toContain("grad evals get eval_1");
+    app?.unmount();
+
+    const awaiting = { ...EVAL, status: "awaiting_scores", local_scorers: ["exact_match"], progress: { generated: 10, total_outputs: 10, pending_local_scores: 4 }, gate: null };
+    const { container: c2 } = await boot(fakeServer(routes({ "GET /v1/evals/eval_1": awaiting })), "/evals/eval_1");
+    await waitFor(() => expect(c2.textContent).toContain("Waiting for 4 local scores from the SDK (exact_match)"));
   });
 
   it("renders a not-found page for unknown routes", async () => {

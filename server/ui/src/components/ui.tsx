@@ -128,38 +128,55 @@ export const ErrorBanner = ({ error, onRetry, stale }: { error: unknown; onRetry
     </Banner>
   ) : null;
 
-export const SkeletonRows = ({ rows = 5, cols = 5 }: { rows?: number; cols?: number }) => (
-  <>
-    {Array.from({ length: rows }, (_, r) => (
-      <tr key={r} aria-hidden="true">
-        {Array.from({ length: cols }, (_, c) => (
-          <td key={c}>
-            <div className="skeleton" style={{ width: `${40 + ((r * 7 + c * 13) % 45)}%` }} />
-          </td>
-        ))}
-      </tr>
-    ))}
-  </>
-);
+const useDelayedShow = (delayMs = 150): boolean => {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setShow(true), delayMs);
+    return () => clearTimeout(t);
+  }, [delayMs]);
+  return show;
+};
 
-export const DetailSkeleton = ({ label }: { label: string }) => (
-  <div className="stack" role="status" aria-label={label}>
-    <div className="skeleton title" />
-    <div className="stats" aria-hidden="true">
-      {[0, 1, 2, 3].map((i) => (
-        <div key={i} className="stat">
-          <div className="skeleton" style={{ width: "55%" }} />
-          <div className="skeleton" style={{ width: "75%", height: 22, marginTop: 8 }} />
-        </div>
+export const SkeletonRows = ({ rows = 5, cols = 5 }: { rows?: number; cols?: number }) => {
+  const show = useDelayedShow();
+  if (!show) return null;
+  return (
+    <>
+      {Array.from({ length: rows }, (_, r) => (
+        <tr key={r} aria-hidden="true">
+          {Array.from({ length: cols }, (_, c) => (
+            <td key={c}>
+              <div className="skeleton" style={{ width: `${40 + ((r * 7 + c * 13) % 45)}%` }} />
+            </td>
+          ))}
+        </tr>
       ))}
+    </>
+  );
+};
+
+export const DetailSkeleton = ({ label }: { label: string }) => {
+  const show = useDelayedShow();
+  if (!show) return <div className="stack" role="status" aria-label={label} />;
+  return (
+    <div className="stack" role="status" aria-label={label}>
+      <div className="skeleton title" />
+      <div className="stats" aria-hidden="true">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="stat">
+            <div className="skeleton" style={{ width: "55%" }} />
+            <div className="skeleton" style={{ width: "75%", height: 22, marginTop: 8 }} />
+          </div>
+        ))}
+      </div>
+      <div className="card skeleton-block" aria-hidden="true">
+        <div className="skeleton" style={{ width: "35%" }} />
+        <div className="skeleton" style={{ width: "92%" }} />
+        <div className="skeleton" style={{ width: "78%" }} />
+      </div>
     </div>
-    <div className="card skeleton-block" aria-hidden="true">
-      <div className="skeleton" style={{ width: "35%" }} />
-      <div className="skeleton" style={{ width: "92%" }} />
-      <div className="skeleton" style={{ width: "78%" }} />
-    </div>
-  </div>
-);
+  );
+};
 
 /** A bar of `value` against `max`, amber from 85% and red when full. */
 export const Meter = ({ value, max, label }: { value: number; max: number | null; label: string }) => {

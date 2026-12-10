@@ -414,7 +414,7 @@ async fn wait_sync(
         Err(error) => return Err(error.into()),
     };
     done.sync_request = job.sync_request;
-    print_import(&ctx.out, &done);
+    print_import(&ctx.out, ctx.global.plain, &done);
     match done.sync.as_ref().map(|s| (s.has_more, s.capped_rows > 0)) {
         // The schedule resumes only incremental syncs: a full rescan, repair, replay or
         // manifest import is repeated by hand, and resumes from its saved cursor.

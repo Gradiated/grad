@@ -304,7 +304,7 @@ fn live_self_hosted_quickstart() {
         &[],
     );
     ok(&o);
-    assert!(o.stdout.contains("imported 40 records"), "{}", o.stdout);
+    assert!(o.stdout.contains("40 imported · 0 dropped"), "{}", o.stdout);
 
     // grad train --plan / --wait.
     let o = grad(
@@ -350,12 +350,13 @@ fn live_self_hosted_quickstart() {
     );
     ok(&o);
     assert!(
-        o.stdout.contains("✓ Trained test/tiny-qwen3 sft"),
+        o.stdout
+            .contains("✓ Trained support-sft (test/tiny-qwen3 · sft"),
         "{}",
         o.stdout
     );
     assert!(
-        o.stdout.contains("✓ Exported artifact support-sft@"),
+        o.stdout.contains("artifact") && o.stdout.contains("support-sft@"),
         "{}",
         o.stdout
     );
@@ -756,8 +757,12 @@ fn live_tui_follows_detaches_and_cancels_a_run() {
         "interruptions are worded neutrally"
     );
     let tail = after_tui(&out);
-    assert!(tail.contains("✓ Trained test/tiny-qwen3 sft"), "{}", tail);
-    assert!(tail.contains("✓ Exported artifact tui-short@"), "{}", tail);
+    assert!(
+        tail.contains("Trained tui-short") && tail.contains("test/tiny-qwen3"),
+        "{}",
+        tail
+    );
+    assert!(tail.contains("tui-short@"), "{}", tail);
     assert!(!tail.contains("\x1b[?1049h"), "the TUI did not come back");
 
     // q detaches; the run keeps going and the reattach command is printed.
@@ -918,8 +923,7 @@ fn live_router_quickstart_with_torch_worker() {
     ok(&o);
     assert!(o.stdout.contains("Router results"), "{}", o.stdout);
     assert!(
-        o.stdout
-            .contains("Next: grad artifacts download support-router@"),
+        o.stdout.contains("grad artifacts download support-router@"),
         "{}",
         o.stdout
     );

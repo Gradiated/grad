@@ -80,7 +80,7 @@ q detach  c cancel  l logs  ? help
 - **Reattaching:** `grad runs watch RUN` replays the run's event stream from the start so the chart and log show the full run before switching to live updates. Dropped connections resume seamlessly from the last event ID.
 - **Readable scales:** the loss chart spans step `0` to total steps and auto-scales to the 1st–99th percentile once 100+ points arrive, marking clipped spikes as yellow dots on the edge so outliers never flatten the curve.
 - **Queue visibility:** while waiting for compute, the phase line shows the server's queue reason (for example `"Queued behind 3 runs"`, `"Queued: workspace concurrency limit (8 running)"`, or `"Waiting for a GPU with ≥46 GB; online workers have 24 GB"`).
-- **Completion & scripting:** when the run finishes, the view closes and prints the final summary (duration, tokens, cost, eval report, artifact ID, and download command). Pass `--plain`, `--json`, or set `GRAD_NO_TUI=1` (or pipe output in CI) for line-oriented output instead.
+- **Completion & scripting:** when the run finishes, the view closes and prints a compact styled summary (model, recipe, steps, cost, eval metrics, held-out loss improvement, artifact ID, and download/deploy commands). `grad datasets import`, `grad train --plan`, and `grad deploy` use the same native-ANSI styling and live inline spinners/progress bars in interactive terminals. Pass `--plain`, `--json`, or set `GRAD_NO_TUI=1` (or pipe output in CI) for line-oriented output without TUI or inline spinners; set `NO_COLOR=1` to disable ANSI color only.
 
 ## Inspecting interactive trainers
 

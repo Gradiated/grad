@@ -12,7 +12,6 @@ import { guardLocale } from "../src/lib/locale.js";
 import { renderReport } from "../src/lib/report.js";
 import { match, safeUrl } from "../src/lib/router.js";
 import { savedTheme } from "../src/lib/theme.js";
-import { passLabel } from "../src/pages/evals.js";
 import { importPool, poolState, trainPool } from "../src/pages/health.js";
 import { countOf } from "../src/pages/runs.js";
 import { defaultPeriod, presets } from "../src/pages/usage.js";
@@ -350,11 +349,6 @@ describe("presentation helpers", () => {
     expect(out[1]).toBeNull();
     expect(out[2]).toBeCloseTo(1);
     expect(out[3]).toBeCloseTo(1 + 2 * (0.5 / 0.875));
-  });
-
-  it("labels pass@k columns from either key form", () => {
-    expect(passLabel("1")).toBe("pass@1");
-    expect(passLabel("pass@4")).toBe("pass@4");
   });
 
   it("defaults to the dark theme when storage is empty or unavailable", () => {

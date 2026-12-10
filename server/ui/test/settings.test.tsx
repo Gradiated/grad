@@ -43,10 +43,10 @@ const bootWorkspace = async (path: string, over: Routes = {}, key?: string) => {
 describe("workflow navigation, redirects, unified runs, and Paused copy", () => {
   it("renders workflow-ordered sidebar nav with divider before Usage & Settings and highlights Runs on /trainers/:id", async () => {
     const { container } = await bootWorkspace("/runs");
-    await waitFor(() => expect(container.querySelectorAll("a.nav-item").length).toBe(8));
+    await waitFor(() => expect(container.querySelectorAll("a.nav-item").length).toBe(6));
 
     const labels = [...container.querySelectorAll("a.nav-item")].map((a) => a.textContent?.trim());
-    expect(labels).toEqual(["Datasets", "Environments", "Runs", "Evals", "Artifacts", "Playground", "Usage", "Settings"]);
+    expect(labels).toEqual(["Datasets", "Runs", "Artifacts", "Playground", "Usage", "Settings"]);
     expect(container.querySelector(".nav-divider")).toBeTruthy();
     expect(container.querySelector(".nav-dot")).toBeNull();
     expect(byText(container, ".nav-item.active", "Runs")).toBeTruthy();
