@@ -187,7 +187,7 @@ class SyncEngine:
         self._result = SyncResult()
         self._seen: dict[str, bytes] = {}
         self._trace_times: dict[str, str] = {}
-        self._trace_objs: dict[str, tuple[str | None, tuple[int, int, str]]] = {}
+        self._trace_revs: dict[str, dict[str, tuple[int, int, str]]] = {}
         self._capped_rids: set[str] = set()
         self._pending_skips: set[str] = set()
         self._traces: dict[str, dict[str, Any]] = {}
@@ -270,10 +270,12 @@ class SyncEngine:
                 self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
             return  # a page boundary read again
         if not filters.matches(record):
-            self._leave_out(rid, "filtered")
+            if rid not in self._seen and is_usable(record):
+                self._leave_out(rid, "filtered")
             return
         if not sampled(rid, self.sample_rate):
-            self._leave_out(rid, "sampled_out")
+            if rid not in self._seen:
+                self._leave_out(rid, "sampled_out")
             return
         if not is_usable(record):
             if record.get("scores") or record.get("expected_output") is not None:
@@ -292,15 +294,10 @@ class SyncEngine:
         rec_ts = record.get("timestamp")
         obj_id = identifier(raw.get("id") or raw.get("uuid") or raw.get("score_id"))
         rec_rev = revision_key(self.provider.object_revision(raw))
-        prev_obj = self._trace_objs.get(rid)
-        same_obj_older_rev = (
-            prev_ts is not None
-            and rec_ts is not None
-            and str(rec_ts) == prev_ts
-            and obj_id is not None
-            and prev_obj is not None
-            and prev_obj[0] == obj_id
-            and rec_rev < prev_obj[1]
+        same_ts = prev_ts is not None and rec_ts is not None and str(rec_ts) == prev_ts
+        revs_for_ts = self._trace_revs.get(rid) if same_ts else None
+        same_obj_older_rev = bool(
+            revs_for_ts and obj_id is not None and obj_id in revs_for_ts and rec_rev < revs_for_ts[obj_id]
         )
         if (prev_ts and rec_ts and str(rec_ts) < prev_ts) or same_obj_older_rev:
             return
@@ -309,21 +306,32 @@ class SyncEngine:
             record["metadata"] = {**(record.get("metadata") or {}), SCORE_FILTER: rule}
         digest = _digest(record)
         if self._seen.get(rid) == digest:
-            if prev_obj is None or prev_obj[0] != obj_id or rec_rev > prev_obj[1]:
-                self._trace_objs[rid] = (obj_id, rec_rev)
+            self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
             return
         self._pending_skips.discard(rid)
         if rid not in self._seen:
             self._result.traces += 1
         self._seen[rid] = digest
-        if rec_ts:
-            self._trace_times[rid] = str(rec_ts)
-        self._trace_objs[rid] = (obj_id, rec_rev)
+        self._record_trace_rev(rid, rec_ts, prev_ts, obj_id, rec_rev)
         self._traces.pop(rid, None)
         self._traces[rid] = record
         if rid in self._scores and (record.get("scores") or record.get("expected_output") is not None):
             # Ensure a newer usable row's inline scores supersede any stale queued update.
             self._add_score(ScoreUpdate(rid, record.get("scores") or {}, record.get("expected_output"), record.get("timestamp")))
+
+    def _record_trace_rev(
+        self, rid: str, rec_ts: Any, prev_ts: str | None, obj_id: str | None, rec_rev: tuple[int, int, str]
+    ) -> None:
+        if not rec_ts:
+            return
+        ts = str(rec_ts)
+        if prev_ts is None or ts > prev_ts:
+            self._trace_times[rid] = ts
+            self._trace_revs[rid] = {obj_id: rec_rev} if obj_id is not None else {}
+        elif ts == prev_ts and obj_id is not None:
+            cur = self._trace_revs.setdefault(rid, {})
+            if obj_id not in cur or rec_rev > cur[obj_id]:
+                cur[obj_id] = rec_rev
 
     def _leave_out(self, rid: str, why: str) -> None:
         self._pending_skips.discard(rid)

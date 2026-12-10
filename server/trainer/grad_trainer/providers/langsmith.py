@@ -183,6 +183,9 @@ class LangSmithProvider(Provider):
             tags=raw.get("tags") or None,
             name=raw.get("name"),
         )
+        # Match braintrust.py and providers/README.md: unprefixed cost_usd/token metrics belong to
+        # a single LLM generation (for router cost attribution), while non-LLM root runs (chain,
+        # agent) carry rolled-up totals under trace_*.
         prefix = "" if raw.get("run_type") == "llm" else "trace_"
         metric_fields = {
             "input_tokens": "prompt_tokens",

@@ -221,24 +221,28 @@ class HttpClient:
             raise SourceHostBlockedError(f"source host {host} must use https")
         # Prefer IPv4 over IPv6 so IPv4-only clusters don't fail immediately with ENETUNREACH on
         # dual-stack hosts whose AAAA addresses sort ahead of their A records (e.g. 2600:... < 52....).
-        # Interleave families (IPv4 #1, IPv6 #1, IPv4 #2, IPv6 #2) and rotate on retries so both
-        # families and addresses beyond index 1 get a chance without multiplying connect timeouts.
+        # Rotate within each address family and alternate the leading family on retries so every
+        # attempt keeps one IPv4 and one IPv6 in the first two slots (within the 2x connect budget)
+        # while still reaching every vetted address if earlier ones fail fast.
         v4 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version == 4), key=str)]
         v6 = [str(ip) for ip in sorted((ip for ip in addrs if ip.version != 4), key=str)]
-        host_key = (host, parts.port)
+        host_key = (host.lower(), parts.port)
         with self._pace_lock:
             shift = self._attempt_offset.get(host_key, 0)
             preferred = self._preferred_ips.get(host_key)
-        interleaved = [ip for pair in itertools.zip_longest(v4, v6) for ip in pair if ip is not None]
-        if shift and interleaved:
-            rot = shift % len(interleaved)
-            interleaved = interleaved[rot:] + interleaved[:rot]
-        ordered = interleaved[:4]
-        if v4 and not any(ip in v4 for ip in ordered):
-            ordered[-1] = v4[0]
-        if preferred and preferred in interleaved:
-            if preferred in ordered:
-                ordered.remove(preferred)
+        if v4 and v6:
+            rot4 = ((shift + 1) // 2) % len(v4)
+            rot6 = (shift // 2) % len(v6)
+            v4_rot = v4[rot4:] + v4[:rot4]
+            v6_rot = v6[rot6:] + v6[:rot6]
+            first, second = (v6_rot, v4_rot) if shift % 2 else (v4_rot, v6_rot)
+            ordered = [ip for pair in itertools.zip_longest(first, second) for ip in pair if ip is not None]
+        else:
+            family = v4 or v6
+            rot = shift % len(family) if shift and family else 0
+            ordered = family[rot:] + family[:rot]
+        if preferred and preferred in ordered:
+            ordered.remove(preferred)
             ordered.insert(0, preferred)
         return ordered
 

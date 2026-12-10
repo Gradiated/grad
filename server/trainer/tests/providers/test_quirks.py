@@ -528,7 +528,9 @@ class PostHogQuirks(Served):
         server4.requests.clear()
         p4_legacy = self.provider(fx4, server4)
         p4_legacy.fetch_traces(None, json.dumps(["2026-11-27T10:00:00.000000Z", "evt-0"]))
-        self.assertIn("FROM posthog.ai_events ", server4.requests[0].body["query"]["query"])
+        legacy_sql = server4.requests[0].body["query"]["query"]
+        self.assertIn("FROM posthog.ai_events ", legacy_sql)
+        self.assertNotIn("evt-0", legacy_sql)
 
         # Non-finite score values (NaN / Inf) are rejected across all providers and file imports.
         from grad_trainer.records import coerce_scores, score_value

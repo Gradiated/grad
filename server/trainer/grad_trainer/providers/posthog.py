@@ -116,11 +116,15 @@ class PostHogProvider(Provider):
                 mode = "events"
                 inner_cursor = json.dumps(parsed_cursor[1:])
             elif isinstance(parsed_cursor, list) and len(parsed_cursor) == 2:
-                # Pre-upgrade bare [timestamp, uuid] cursors share the same timestamp/uuid order
-                # as posthog.ai_events, so resume on ai_events (falling through to content-bearing
-                # events afterwards) unless this host fell back to events.
-                mode = "events" if self._use_events_fallback else "ai"
-                inner_cursor = cursor
+                # A bare [timestamp, uuid] cursor came from pre-upgrade `events` pagination.
+                # Restart `posthog.ai_events` from `window_start` so stripped generations earlier
+                # in the window are repaired (MergeSync deduplicates already-stored rows).
+                if self._use_events_fallback:
+                    mode = "events"
+                    inner_cursor = cursor
+                else:
+                    mode = "ai"
+                    inner_cursor = None
 
         table = "events" if (mode == "events" or (mode != "ai" and self._use_events_fallback)) else "posthog.ai_events"
         where = " AND ".join(["event = '$ai_generation'", *self._where(table)])
@@ -134,7 +138,7 @@ class PostHogProvider(Provider):
                 self._use_events_fallback = True
                 self.note("PostHog host does not expose posthog.ai_events; reading $ai_generation rows from events.")
                 where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
-                ev_page = self._events(where, "timestamp", window_start, window_end, inner_cursor, table="events")
+                ev_page = self._events(where, "timestamp", window_start, window_end, None, table="events")
                 next_c = json.dumps(["events", *json.loads(ev_page.cursor)]) if ev_page.cursor else None
                 return Page(ev_page.items, next_c)
             raise
@@ -312,21 +316,23 @@ class PostHogProvider(Provider):
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
         # Compare across different generations by event timestamp first (so newer generations win
         # regardless of table/revision tier), skipping malformed/unusable generations when a valid
-        # generation exists on the same trace.
+        # generation exists on the same trace, and retaining only the winning record in memory.
         traces = [obj for obj in objects if obj.kind == "trace"]
         if not traces:
             return None
-        mapped: list[tuple[ProviderObject, Raw]] = []
+        best_key: tuple[str, int] | None = None
+        best_record: Raw | None = None
         for obj in traces:
             try:
                 rec = self.to_record(obj.payload)
             except Exception:
                 continue
             if rec and rec.get("messages"):
-                mapped.append((obj, rec))
-        if mapped:
-            _, winner = max(mapped, key=lambda pair: (self.object_time(pair[0]) or "", pair[0].order))
-            return winner
+                key = (self.object_time(obj) or "", obj.order)
+                if best_key is None or key > best_key:
+                    best_key, best_record = key, rec
+        if best_record is not None:
+            return best_record
         latest = max(traces, key=lambda obj: (self.object_time(obj) or "", obj.order))
         return self.to_record(latest.payload)
 

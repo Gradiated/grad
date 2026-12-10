@@ -270,14 +270,14 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(fallback.get("/fallback")["path"], "/base/fallback")
         self.assertEqual(attempts, ["127.0.0.2", "127.0.0.3"])
 
-        # Dual-stack hosts interleave families and rotate to 3rd+ addresses across retries.
+        # Dual-stack hosts interleave families and keep every vetted IP reachable across retries.
         interleaved = HttpClient(
             "https://api.braintrust.dev",
             resolve=resolver("1.1.1.1", "2.2.2.2", "3.3.3.3", "2600::1", "2600::2"),
         )
         self.assertEqual(
             interleaved._vetted_ips(interleaved.base),
-            ["1.1.1.1", "2600::1", "2.2.2.2", "2600::2"],
+            ["1.1.1.1", "2600::1", "2.2.2.2", "2600::2", "3.3.3.3"],
         )
         rot_attempts: list[str] = []
 
@@ -298,22 +298,27 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(rotating.get("/rotated")["path"], "/base/rotated")
         self.assertIn("127.0.0.4", rot_attempts)
 
-        # If a connected IPv4 address returns HTTP 503 on a dual-stack host, retry rotates to IPv6.
-        dual_503 = HttpClient(
+        # After a post-connect transport failure, retry alternates leading family while keeping
+        # one IPv4 and one IPv6 in the first two slots (within the 2x connect budget).
+        dual_rot = HttpClient(
             "https://api.braintrust.dev",
             resolve=resolver("1.1.1.1", "2600::1"),
         )
-        self.assertEqual(dual_503._vetted_ips(dual_503.base), ["1.1.1.1", "2600::1"])
-        dual_503._attempt_offset[("api.braintrust.dev", None)] = 1
-        self.assertEqual(dual_503._vetted_ips(dual_503.base), ["2600::1", "1.1.1.1"])
+        self.assertEqual(dual_rot._vetted_ips(dual_rot.base), ["1.1.1.1", "2600::1"])
+        dual_rot._attempt_offset[("api.braintrust.dev", None)] = 1
+        self.assertEqual(dual_rot._vetted_ips(dual_rot.base), ["2600::1", "1.1.1.1"])
 
-        # Rotation with 1 IPv4 + 4 IPv6 still keeps an IPv4 address in the 4-entry window.
+        # Rotation with 1 IPv4 + 4 IPv6 keeps IPv4 at index 1 so a silently dropped IPv6
+        # cannot exhaust the 2x connect budget before IPv4 is tried.
         one_v4_four_v6 = HttpClient(
             "https://api.braintrust.dev",
             resolve=resolver("1.1.1.1", "2600::1", "2600::2", "2600::3", "2600::4"),
         )
         one_v4_four_v6._attempt_offset[("api.braintrust.dev", None)] = 1
-        self.assertIn("1.1.1.1", one_v4_four_v6._vetted_ips(one_v4_four_v6.base))
+        self.assertEqual(
+            one_v4_four_v6._vetted_ips(one_v4_four_v6.base),
+            ["2600::1", "1.1.1.1", "2600::2", "2600::3", "2600::4"],
+        )
 
 
 if __name__ == "__main__":

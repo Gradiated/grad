@@ -139,7 +139,7 @@ def _sync(
     return ImportSummary(
         records=result.records,
         skipped=result.skipped,
-        errors=[*result.notes(), *result.errors],
+        errors=[*result.notes(), *getattr(provider, "notes", ()), *result.errors],
         watermark=result.watermark,
         traces=result.traces,
     )

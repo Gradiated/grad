@@ -115,6 +115,48 @@ class EngineTests(unittest.TestCase):
         some_empty = [Page([], "1"), Page([{"id": "y"}])]
         self.assertEqual(len(list(pages(lambda _s, c: some_empty[int(c or 0)], None))), 2)
 
+    def test_multi_generation_filter_and_same_timestamp_revision_guards(self) -> None:
+        from grad_trainer.providers.base import SourceSpec
+
+        class MultiGen(Scripted):
+            def __init__(self, rows: list[dict[str, Any]], filters: dict[str, Any] | None = None) -> None:
+                Provider.__init__(self, SourceSpec(filters=filters or {}))
+                self.trace_pages, self.score_pages = [Page(rows)], [Page([])]
+
+            def object_revision(self, raw: dict[str, Any]) -> str | None:
+                return raw.get("rev")
+
+            def to_record(self, raw: dict[str, Any]) -> dict[str, Any] | None:
+                rec: dict[str, Any] = {"id": raw["trace"], "messages": raw["messages"], "timestamp": raw["at"]}
+                if "model" in raw:
+                    rec["metadata"] = {"model": raw["model"]}
+                return rec
+
+        # A later non-matching generation must not mark an already-accepted trace LEFT_OUT.
+        t0, t1, t2 = "2026-11-27T09:00:00Z", "2026-11-27T09:01:00Z", "2026-11-27T09:02:00Z"
+        p_filter = MultiGen(
+            [
+                {"uuid": "e1", "trace": "t1", "at": t0, "model": "gpt-4", "messages": [{"role": "user", "content": "g1"}]},
+                {"uuid": "e2", "trace": "t1", "at": t1, "messages": []},
+                {"uuid": "e3", "trace": "t1", "at": t2, "model": "gpt-4", "messages": [{"role": "user", "content": "g3"}]},
+            ],
+            filters={"model": "gpt-4"},
+        )
+        batches, res = run(p_filter)
+        emitted = merge_records([r for b in batches for r in b])
+        self.assertEqual(res.filtered, 0)
+        self.assertEqual(emitted[0]["messages"][0]["content"], "g3")
+
+        # Two same-timestamp generations A & B followed by a lower-revision copy of A must keep B.
+        p_rev = MultiGen([
+            {"uuid": "a", "trace": "t2", "at": t0, "rev": "m3:" + t0, "messages": [{"role": "user", "content": "A-full"}]},
+            {"uuid": "b", "trace": "t2", "at": t0, "rev": "m3:" + t0, "messages": [{"role": "user", "content": "B-full"}]},
+            {"uuid": "a", "trace": "t2", "at": t0, "rev": "m1:" + t0, "messages": [{"role": "user", "content": "A-stale"}]},
+        ])
+        batches2, _ = run(p_rev)
+        emitted2 = merge_records([r for b in batches2 for r in b])
+        self.assertEqual(emitted2[0]["messages"][0]["content"], "B-full")
+
 
 class MergeTests(unittest.TestCase):
     def test_a_sync_has_a_wall_clock_cap(self) -> None:
