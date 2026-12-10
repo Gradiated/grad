@@ -1,0 +1,36 @@
+# Replies on AI review findings. This event runs from the PR's merge ref, so a PR
+# can edit this file. It therefore passes no secrets and grants only the two
+# permissions below, and reply.yml only dispatches ai-review-gate.yml on main.
+#
+# reply.yml's one job requests exactly those permissions. It skips replies that
+# aren't on a Claude or Codex finding, then dispatches the gate with only `pr` and
+# `mode=review`. That run reviews head if it hasn't been reviewed. Every gate run,
+# gate-only ones included, re-checks every finding with an unanswered reply from
+# the PR author or a collaborator, so whichever run replaces another in the
+# ai-review-gate-<pr> group, no reply is lost.
+# GitHub doesn't run this event while a PR conflicts with main; those replies are
+# re-checked on the next push.
+# See https://github.com/Gradiated/ai-review for full behavior and rules.
+name: AI review reply
+
+on:
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  ai-review-reply:
+    # Human replies on same-repo PRs, from collaborators (everyone who can comment
+    # on a private repo). Fork PRs get a read-only token here, so maintainers post a
+    # top-level PR comment with `@gradiated-review` on those instead.
+    if: >-
+      github.event.comment.in_reply_to_id &&
+      github.event.comment.user.type == 'User' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.repository.visibility == 'private' ||
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@e88f86091fc0d973ea808abb139a938d0da631e8 # v1.3.5
+    permissions:
+      actions: write
+      pull-requests: read
