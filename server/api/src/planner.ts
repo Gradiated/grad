@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { ModelCatalog } from "./catalog.js";
+import { nanoUsd, type ModelCatalog } from "./catalog.js";
 import { isArtifactRef, resolveContinuation } from "./continued-training.js";
 import { planDistill, type DistillPlan } from "./distill-plan.js";
 import { analyzeRouterPlan } from "./router-plan.js";
@@ -1214,7 +1214,7 @@ export const planRun = (
   const runCostUsd = (estimatedTokens / 1_000_000) * price;
   const teacherUsd = distill?.teacher?.estimated_cost_usd ?? 0;
   const evalUsd = labeling?.estimated_cost_usd ?? 0;
-  const estimatedCostUsd = Number((runCostUsd + evalUsd).toFixed(4));
+  const estimatedCostUsd = Number((runCostUsd + evalUsd).toFixed(6));
   if (labeling && offPolicy) {
     warnings.push(
       `Before training, the teacher '${recipe.teacher ?? ""}' answers each prompt in a labeling eval: ${labeling.estimated_model_calls} model calls, about $${labeling.estimated_cost_usd.toFixed(4)} (billed as an eval).`,
@@ -1226,10 +1226,10 @@ export const planRun = (
   }
   if (
     request.max_cost_usd !== undefined &&
-    estimatedCostUsd > request.max_cost_usd
+    nanoUsd(runCostUsd) > nanoUsd(request.max_cost_usd)
   ) {
     warnings.push(
-      `Estimated cost (${formatUsd(estimatedCostUsd)}) exceeds max_cost_usd (${formatUsd(request.max_cost_usd)}); the run will stop early with status stopped_budget.`,
+      `Estimated training cost (${formatUsd(runCostUsd)}) exceeds max_cost_usd (${formatUsd(request.max_cost_usd)}); the run will stop early with status stopped_budget.`,
     );
   }
 
@@ -1308,9 +1308,9 @@ export const planRun = (
     labeling,
     teacher: distill?.teacher ?? null,
     cost_breakdown: {
-      train_usd: Number(Math.max(0, runCostUsd - teacherUsd).toFixed(4)),
+      train_usd: Number(Math.max(0, runCostUsd - teacherUsd).toFixed(6)),
       teacher_usd: teacherUsd,
-      eval_usd: Number(evalUsd.toFixed(4)),
+      eval_usd: Number(evalUsd.toFixed(6)),
     },
     router_summary: routerSummary,
     warnings,

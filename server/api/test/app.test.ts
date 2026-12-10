@@ -432,6 +432,80 @@ describe("grad-server HTTP API", () => {
     await denied.close();
   });
 
+  it("caps the run-create billing pre-check at max_cost_usd when set below the plan estimate", async () => {
+    const checked: number[] = [];
+    const balanceUsd = 5;
+    const metered = await makeTestApp({
+      billing: {
+        checkCanStartRun: async (_ws, estimatedCostUsd) => {
+          checked.push(estimatedCostUsd);
+          return estimatedCostUsd <= balanceUsd
+            ? { allowed: true }
+            : { allowed: false, reason: "insufficient_balance" };
+        },
+      },
+    });
+    const longText = "token ".repeat(4000);
+    await metered.json("/v1/datasets/big/records", {
+      body: {
+        records: Array.from({ length: 400 }, () => ({
+          messages: [
+            { role: "user", content: longText },
+            { role: "assistant", content: longText },
+          ],
+        })),
+      },
+    });
+
+    const plan = await metered.json<{ estimated_cost_usd: number }>(
+      "/v1/runs/plan",
+      {
+        body: {
+          dataset: "big",
+          name: "big-sft",
+          recipe: { kind: "sft", model: "test/tiny-qwen3", epochs: 10 },
+        },
+      },
+    );
+    expect(plan.status).toBe(200);
+    expect(plan.body.estimated_cost_usd).toBeGreaterThan(balanceUsd);
+
+    const uncapped = await metered.json("/v1/runs", {
+      body: {
+        dataset: "big",
+        name: "big-uncapped",
+        recipe: { kind: "sft", model: "test/tiny-qwen3", epochs: 10 },
+      },
+    });
+    expect(uncapped.status).toBe(403);
+    expect(uncapped.body).toMatchObject({ code: "billing_denied" });
+    expect(checked.at(-1)).toBe(plan.body.estimated_cost_usd);
+
+    const capped = await metered.json("/v1/runs", {
+      body: {
+        dataset: "big",
+        name: "big-capped",
+        recipe: { kind: "sft", model: "test/tiny-qwen3", epochs: 10 },
+        max_cost_usd: 3,
+      },
+    });
+    expect(capped.status).toBe(202);
+    expect(checked.at(-1)).toBe(3);
+
+    const highCap = await metered.json("/v1/runs", {
+      body: {
+        dataset: "big",
+        name: "small-high-cap",
+        recipe: { kind: "sft", model: "test/tiny-qwen3", epochs: 1 },
+        max_cost_usd: 100,
+      },
+    });
+    expect(highCap.status).toBe(202);
+    expect(checked.at(-1)).toBeLessThan(balanceUsd);
+
+    await metered.close();
+  });
+
   it("resume replays on an active run and refuses one still finalizing", async () => {
     const run = await createSftRun(t);
     // A replayed resume (r8 A5) gets the current state, not 409.

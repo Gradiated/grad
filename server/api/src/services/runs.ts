@@ -833,9 +833,20 @@ export const createRunLifecycle = (
             workspaceId,
             request,
           );
+          const evalNano = nanoUsd(plan.cost_breakdown.eval_usd);
+          const trainingEstimateNano = Math.max(
+            0,
+            nanoUsd(plan.estimated_cost_usd) - evalNano,
+          );
+          const precheckCostUsd =
+            request.max_cost_usd === undefined
+              ? plan.estimated_cost_usd
+              : (Math.min(trainingEstimateNano, nanoUsd(request.max_cost_usd)) +
+                  evalNano) /
+                1e9;
           const check = await deps.billing.checkCanStartRun(
             workspaceId,
-            plan.estimated_cost_usd,
+            precheckCostUsd,
           );
           // The price and its list version, read together: the run bills
           // at them whatever the price list says later.
