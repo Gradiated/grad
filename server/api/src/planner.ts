@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { ModelCatalog } from "./catalog.js";
+import { nanoUsd, type ModelCatalog } from "./catalog.js";
 import { isArtifactRef, resolveContinuation } from "./continued-training.js";
 import { planDistill, type DistillPlan } from "./distill-plan.js";
 import { analyzeRouterPlan } from "./router-plan.js";
@@ -1224,7 +1224,10 @@ export const planRun = (
       `Before training, a labeling eval replays each prompt against ${(recipe.models ?? []).join(", ")} and scores the answers with your rubric: ${labeling.estimated_model_calls} model calls and ${labeling.estimated_judge_calls} judge calls, about $${labeling.estimated_cost_usd.toFixed(4)} (billed as an eval).`,
     );
   }
-  if (request.max_cost_usd !== undefined && runCostUsd > request.max_cost_usd) {
+  if (
+    request.max_cost_usd !== undefined &&
+    nanoUsd(runCostUsd) > nanoUsd(request.max_cost_usd)
+  ) {
     warnings.push(
       `Estimated training cost (${formatUsd(runCostUsd)}) exceeds max_cost_usd (${formatUsd(request.max_cost_usd)}); the run will stop early with status stopped_budget.`,
     );

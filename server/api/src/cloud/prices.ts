@@ -241,6 +241,7 @@ export const pricedCatalog = (
         .map((s) => s.slice("inference:".length))
         .sort(),
     charsPerToken: (id) => catalog.charsPerToken(id),
+    paramCountBillions: (id) => catalog.paramCountBillions(id),
     servingId: (id) => catalog.servingId(id),
     get priceVersion() {
       return prices.current()?.version ?? "unpriced";

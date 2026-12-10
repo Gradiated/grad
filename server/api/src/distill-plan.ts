@@ -128,16 +128,15 @@ const onPolicyTeacher = (
 const smallerTeacherWarning = (
   teacher: TrainableModel | undefined,
   student: TrainableModel,
+  catalog: ModelCatalog,
 ): string[] => {
   if (!teacher) return [];
 
-  const smaller =
-    teacher.min_gpu_memory_gb !== null && student.min_gpu_memory_gb !== null
-      ? teacher.min_gpu_memory_gb < student.min_gpu_memory_gb
-      : teacher.price_per_million_tokens_usd <
-        student.price_per_million_tokens_usd;
+  const teacherParams = catalog.paramCountBillions(teacher.id);
+  const studentParams = catalog.paramCountBillions(student.id);
+  if (teacherParams === undefined || studentParams === undefined) return [];
 
-  return smaller
+  return teacherParams < studentParams
     ? [
         `Teacher '${teacher.id}' is smaller than the student '${student.id}'; distillation usually copies a larger model.`,
       ]
@@ -182,7 +181,7 @@ export const planDistill = (
         trainPrompts.reduce((sum, p) => sum + p + expected, 0) * epochs * scale,
       ),
       teacher: null,
-      warnings: smallerTeacherWarning(teacher, student),
+      warnings: smallerTeacherWarning(teacher, student, catalog),
     };
   }
 
@@ -220,6 +219,6 @@ export const planDistill = (
       estimated_tokens: teacherTokens,
       estimated_cost_usd: Number(teacherCost.toFixed(6)),
     },
-    warnings: smallerTeacherWarning(teacher, student),
+    warnings: smallerTeacherWarning(teacher, student, catalog),
   };
 };

@@ -22,6 +22,8 @@ type CatalogEntry = Omit<TrainableModel, "recipes"> & {
   chars_per_token?: number | undefined;
   /** The id a gateway serves it under (see ModelCatalog.servingId). */
   serving_id?: string | undefined;
+  /** Total (or effective, for E2B/E4B) parameter count in billions for size checks. */
+  param_billions?: number | undefined;
 };
 
 export const DEFAULT_CHARS_PER_TOKEN = 4;
@@ -81,6 +83,7 @@ const qwen = (
   minGpuMemoryGb: number,
   adapters: TrainableModel["adapters"],
   defaultFor: RecipeKind[],
+  paramBillions: number,
 ): CatalogEntry => ({
   id,
   hf_repo: hfRepo,
@@ -93,6 +96,7 @@ const qwen = (
   template_revision: "qwen3@3",
   calibrated_lrs: QWEN_LRS[id],
   min_gpu_memory_gb: minGpuMemoryGb,
+  param_billions: paramBillions,
 });
 
 /**
@@ -116,6 +120,7 @@ const base = (
   lrs: Partial<Record<RecipeKind | "rl", number>>,
   charsPerToken: number,
   modalities: Modality[],
+  paramBillions: number,
   defaultFor: RecipeKind[] = [],
 ): CatalogEntry => ({
   id,
@@ -130,6 +135,7 @@ const base = (
   calibrated_lrs: lrs,
   min_gpu_memory_gb: minGpuMemoryGb,
   chars_per_token: charsPerToken,
+  param_billions: paramBillions,
 });
 
 const encoder = (
@@ -160,8 +166,8 @@ const encoder = (
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
-  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.1, 8, ["lora"], []),
-  qwen("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", 0.2, 12, ["lora"], []),
+  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.1, 8, ["lora"], [], 0.6),
+  qwen("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", 0.2, 12, ["lora"], [], 1.7),
   qwen(
     "qwen/qwen3-4b",
     "Qwen/Qwen3-4B",
@@ -169,6 +175,7 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     20,
     ["lora", "prefix_kv"],
     ["distill"],
+    4,
   ),
   qwen(
     "qwen/qwen3-8b",
@@ -177,23 +184,40 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     36,
     ["lora", "prefix_kv"],
     ["sft", "dpo", "cartridge", "reward", "grpo"],
+    8,
   ),
-  qwen("qwen/qwen3-14b", "Qwen/Qwen3-14B", 0.8, 56, ["lora", "prefix_kv"], []),
-  qwen("qwen/qwen3-32b", "Qwen/Qwen3-32B", 1.5, 96, ["lora", "prefix_kv"], []),
+  qwen(
+    "qwen/qwen3-14b",
+    "Qwen/Qwen3-14B",
+    0.8,
+    56,
+    ["lora", "prefix_kv"],
+    [],
+    14,
+  ),
+  qwen(
+    "qwen/qwen3-32b",
+    "Qwen/Qwen3-32B",
+    1.5,
+    96,
+    ["lora", "prefix_kv"],
+    [],
+    32,
+  ),
   // prettier-ignore
   ...[
-    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.2, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.2, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"], 0.8),
     // The router recipe's only backbone (frozen, cut after layer 12; its MLP head picks its own LR from a grid, so this one is unused).
-    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.4, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], ["router"]),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.8, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 1.5, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 4.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.4, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.8, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 2.0, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 1.2, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 4.8, 96, {}, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.4, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], 2, ["router"]),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.8, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 4),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 1.5, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 9),
+    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 4.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"], 27),
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"], 35),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.4, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"], 2),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.8, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"], 4),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 2.0, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 12),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 1.2, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"], 26),
+    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 4.8, 96, {}, 4.5, ["text", "image"], 31),
   ],
   // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
   // (record, question) prompt, with per-question heads fitted on the cached states (its
@@ -213,6 +237,7 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
     min_gpu_memory_gb: 78,
+    param_billions: 31,
   },
   encoder(
     "baai/bge-small-en-v1.5",
@@ -284,6 +309,7 @@ const ExtraModelSchema = TrainableModelSchema.omit({ recipes: true }).extend({
   max_context_tokens: z.number().int().positive().default(32_768),
   min_gpu_memory_gb: z.number().positive().nullable().default(null),
   chars_per_token: z.number().positive().optional(),
+  param_billions: z.number().positive().optional(),
 });
 
 export interface ModelCatalog {
@@ -303,6 +329,8 @@ export interface ModelCatalog {
   judgeModels(): readonly string[];
   /** The tokenizer's characters per token that plan estimates use (default 4). */
   charsPerToken(modelId: string): number;
+  /** Parameter count in billions when known, used for teacher-vs-student size warnings. */
+  paramCountBillions(modelId: string): number | undefined;
   /**
    * The id an exact-match gateway (Gradiated Cloud's) serves a catalog model
    * or configured judge under, in its canonical casing: a judge's id as
@@ -320,6 +348,7 @@ const RECIPE_KIND_SET = new Set<string>(V0_RECIPE_KINDS);
 const withRecipes = ({
   chars_per_token: _density,
   serving_id: _serving,
+  param_billions: _params,
   ...entry
 }: CatalogEntry): TrainableModel => ({
   ...entry,
@@ -391,11 +420,15 @@ export const createModelCatalog = (
   const byId = new Map<string, TrainableModel>();
   const density = new Map<string, number>();
   const serving = new Map<string, string>();
+  const params = new Map<string, number>();
   for (const raw of [...BUILTIN_MODELS, ...extras]) {
     const entry = { ...raw, id: raw.id.toLowerCase() };
     byId.set(entry.id, withRecipes(entry));
     density.set(entry.id, entry.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN);
     serving.set(entry.id, raw.serving_id ?? raw.hf_repo ?? raw.id);
+    if (entry.param_billions !== undefined) {
+      params.set(entry.id, entry.param_billions);
+    }
   }
   for (const judge of judgeList) serving.set(judge.id.toLowerCase(), judge.id);
 
@@ -432,6 +465,7 @@ export const createModelCatalog = (
     judgeModels: () => [...new Set([...judges.keys(), ...byId.keys()])].sort(),
     charsPerToken: (modelId) =>
       density.get(modelId.trim().toLowerCase()) ?? DEFAULT_CHARS_PER_TOKEN,
+    paramCountBillions: (modelId) => params.get(modelId.trim().toLowerCase()),
     servingId: (modelId) => serving.get(modelId.trim().toLowerCase()),
   };
 };

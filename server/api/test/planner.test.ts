@@ -1590,6 +1590,32 @@ describe("planRun", () => {
     expect(crossFamilyOffPolicy.warnings.join(" ")).not.toMatch(
       /smaller than the student/,
     );
+    const smallerGemmaTeacher = planRun(
+      request({
+        kind: "distill",
+        model: "qwen/qwen3-4b",
+        teacher: "google/gemma-4-e2b-it",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog, datasetVersion: 3, labeling },
+    );
+    expect(smallerGemmaTeacher.warnings.join(" ")).toMatch(
+      /smaller than the student/,
+    );
+    const moeTeacher = planRun(
+      request({
+        kind: "distill",
+        model: "google/gemma-4-12b-it",
+        teacher: "google/gemma-4-26b-a4b-it",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog, datasetVersion: 3, labeling },
+    );
+    expect(moeTeacher.warnings.join(" ")).not.toMatch(
+      /smaller than the student/,
+    );
     expect(() =>
       plan(
         { kind: "distill", teacher: "x/y", rollout: { kind: "off_policy" } },

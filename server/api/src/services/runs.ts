@@ -833,17 +833,17 @@ export const createRunLifecycle = (
             workspaceId,
             request,
           );
-          const trainingEstimateUsd = Math.max(
+          const evalNano = nanoUsd(plan.cost_breakdown.eval_usd);
+          const trainingEstimateNano = Math.max(
             0,
-            plan.estimated_cost_usd - plan.cost_breakdown.eval_usd,
+            nanoUsd(plan.estimated_cost_usd) - evalNano,
           );
           const precheckCostUsd =
             request.max_cost_usd === undefined
               ? plan.estimated_cost_usd
-              : plan.cost_breakdown.eval_usd === 0
-                ? Math.min(plan.estimated_cost_usd, request.max_cost_usd)
-                : Math.min(trainingEstimateUsd, request.max_cost_usd) +
-                  plan.cost_breakdown.eval_usd;
+              : (Math.min(trainingEstimateNano, nanoUsd(request.max_cost_usd)) +
+                  evalNano) /
+                1e9;
           const check = await deps.billing.checkCanStartRun(
             workspaceId,
             precheckCostUsd,
