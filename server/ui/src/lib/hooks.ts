@@ -31,7 +31,9 @@ export interface ResourceOptions<T> {
   keepPreviousData?: boolean | undefined;
 }
 
-/** Fetches on mount and when `deps` change; reads same-key cache synchronously and drops stale cache on error. */
+const MISSING_OR_FORBIDDEN = new Set([401, 403, 404, 410]);
+
+/** Fetches on mount and when `deps` change; reads same-key cache synchronously and drops stale cache on 401/403/404/410. */
 export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[], options: ResourceOptions<T> = {}): Resource<T> => {
   const api = useContext(ApiContext);
   const depsKey = JSON.stringify(deps);
@@ -54,7 +56,7 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
   // Error belongs only to the active query key (never carry an old query's error onto a new selection).
   const error = errState?.key === activeKey ? errState.value : null;
   const keyMatches = state?.key === activeKey;
-  const cacheHit = cached !== undefined && !error;
+  const cacheHit = cached !== undefined;
   // Same-key live state or cache hit renders immediately; cross-key fallback is opt-in via `keepPreviousData`.
   const stale = !keyMatches && !cacheHit && Boolean(options.keepPreviousData) && state !== undefined && !error;
   const data = keyMatches ? state.value : cacheHit ? cached : stale ? state!.value : undefined;
@@ -67,6 +69,7 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
     let timer: ReturnType<typeof setTimeout> | undefined;
     let latest: T | undefined = currentRef.current;
     const run = async () => {
+      let stopPolling = false;
       try {
         latest = await fetchRef.current(ctrl.signal);
         if (ctrl.signal.aborted) return;
@@ -75,8 +78,9 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
         setErrState((prev) => (prev?.key === activeKey ? null : prev));
       } catch (e) {
         if (ctrl.signal.aborted) return;
-        if (fullKey && store) store.delete(fullKey);
-        if (e instanceof APIError && e.status >= 400 && e.status < 500) {
+        if (e instanceof APIError && MISSING_OR_FORBIDDEN.has(e.status)) {
+          stopPolling = true;
+          if (fullKey && store) store.delete(fullKey);
           latest = undefined;
           setState((prev) => (prev?.key === activeKey ? undefined : prev));
         }
@@ -84,7 +88,7 @@ export const useResource = <T>(fetcher: (signal: AbortSignal) => Promise<T>, dep
       } finally {
         if (!ctrl.signal.aborted) setSettledKey(activeKey);
       }
-      schedule();
+      if (!stopPolling) schedule();
     };
     const schedule = () => {
       const p = pollRef.current;
@@ -154,8 +158,11 @@ export const usePagedList = <T extends { id?: string | null | undefined }>(
   const moreCtrlRef = useRef<AbortController | null>(null);
   useEffect(
     () => () => {
-      moreCtrlRef.current?.abort();
-      moreCtrlRef.current = null;
+      if (moreCtrlRef.current) {
+        moreCtrlRef.current.abort();
+        moreCtrlRef.current = null;
+        setMore((m) => (m.busy ? { ...m, busy: false } : m));
+      }
     },
     [key],
   );

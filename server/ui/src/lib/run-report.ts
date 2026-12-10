@@ -89,17 +89,21 @@ export const niceAxis = (vs: number[], pad: number) => {
   const end = Math.ceil(hi / step) * step;
   const rawDecimals = Math.max(0, -Math.floor(Math.log10(step)));
   const count = Math.max(1, Math.min(20, Math.round((end - start) / step)));
+  const maxMag = Math.max(Math.abs(start), Math.abs(end), step);
+  const sigFigs = Math.max(3, Math.min(15, Math.ceil(Math.log10(maxMag / step)) + 2));
   const ticks: number[] = [];
   for (let i = 0; i <= count; i++) {
     const raw = start + i * step;
-    ticks.push(rawDecimals <= 10 ? Number(raw.toFixed(rawDecimals)) : Number(raw.toPrecision(6)));
+    ticks.push(rawDecimals <= 10 ? Number(raw.toFixed(rawDecimals)) : Number(raw.toPrecision(sigFigs)));
   }
   return {
     domain: [ticks[0]!, ticks[ticks.length - 1]!] as [number, number],
     ticks,
     label: (v: number, minDecimals = 0) =>
       rawDecimals > 10
-        ? sig(v)
+        ? v === 0
+          ? "0"
+          : Number(v.toPrecision(Math.min(sigFigs, 12))).toExponential()
         : v.toLocaleString("en-US", {
             minimumFractionDigits: Math.max(rawDecimals, minDecimals),
             maximumFractionDigits: Math.max(rawDecimals, minDecimals),

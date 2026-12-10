@@ -3110,9 +3110,14 @@ details.disclosure:not([open]) > summary.card-header {
 .head-tip .info-tip-pop {
   bottom: auto;
   top: calc(100% + 8px);
+  left: 0;
+  right: auto;
+  transform: none;
+}
+
+th.right .head-tip .info-tip-pop {
   left: auto;
   right: 0;
-  transform: none;
 }
 
 .xy-chart {

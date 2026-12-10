@@ -870,11 +870,22 @@ describe("datasets, evals, usage, health", () => {
     expect(container.textContent).not.toContain("kind import");
   });
 
-  it("renders a deep-linked eval detail page for grad evals view", async () => {
-    const { container } = await boot(undefined, "/evals/eval_1");
-    await waitFor(() => expect(container.textContent).toContain("support-compare"));
+  it("renders a deep-linked eval detail page with gate and awaiting banners for grad evals view", async () => {
+    const gated = {
+      ...EVAL,
+      status: "completed",
+      gate: { passed: false, rule: "ci_upper", max_drop: 0.02, paired_tasks: 50, min_detectable_drop: 0.015, regressed: ["support-sft@1"] },
+    };
+    const { container } = await boot(fakeServer(routes({ "GET /v1/evals/eval_1": gated })), "/evals/eval_1");
+    await waitFor(() => expect(container.textContent).toContain("Regression gate failed"));
+    expect(container.textContent).toContain("support-compare");
+    expect(container.textContent).toContain("regressed");
     expect(container.textContent).toContain("grad evals get eval_1");
-    expect(container.textContent).toContain("Summary");
+    app?.unmount();
+
+    const awaiting = { ...EVAL, status: "awaiting_scores", local_scorers: ["exact_match"], progress: { generated: 10, total_outputs: 10, pending_local_scores: 4 }, gate: null };
+    const { container: c2 } = await boot(fakeServer(routes({ "GET /v1/evals/eval_1": awaiting })), "/evals/eval_1");
+    await waitFor(() => expect(c2.textContent).toContain("Waiting for 4 local scores from the SDK (exact_match)"));
   });
 
   it("renders a not-found page for unknown routes", async () => {

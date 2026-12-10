@@ -470,7 +470,7 @@ const Checkpoints = ({
   const [editing, setEditing] = useState<Checkpoint | null>(null);
   const [name, setName] = useState("");
   const rows = [...list.items].sort((a, b) => b.step - a.step);
-  if (hideWhenEmpty && !list.loading && !list.error && rows.length === 0) return null;
+  if (hideWhenEmpty && !list.error && rows.length === 0) return null;
   return (
     <Card title="Checkpoints" count={rows.length ? `${rows.length}${list.hasMore ? "+" : ""}` : undefined} tight>
       <ErrorBanner error={list.error} onRetry={list.reload} />

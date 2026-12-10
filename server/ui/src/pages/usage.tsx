@@ -52,26 +52,18 @@ const GROUPS: { value: UsageGroupBy; label: string }[] = [
 
 const isGroup = (v: string | null): v is UsageGroupBy => GROUPS.some((g) => g.value === v);
 
-const refHref = (kind: UsageKind, id: string): string | null =>
+const refHref = (kind: UsageKind, id: string): string =>
   kind === "training"
     ? `/runs/${encodeURIComponent(id)}`
     : kind === "trainer"
       ? `/trainers/${encodeURIComponent(id)}`
-      : kind === "eval" || kind === "scoring"
-        ? `/evals/${encodeURIComponent(id)}`
-        : null;
+      : `/evals/${encodeURIComponent(id)}`;
 
-const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => {
-  const href = refHref(kind, id);
-  const label = name ?? <span className="mono">{id}</span>;
-  return href ? (
-    <Link className="link" href={href}>
-      {label}
-    </Link>
-  ) : (
-    <span>{label}</span>
-  );
-};
+const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => (
+  <Link className="link" href={refHref(kind, id)}>
+    {name ?? <span className="mono">{id}</span>}
+  </Link>
+);
 
 const TopTable = ({ title, refs }: { title: string; refs: UsageRefTotal[] }) => (
   <Card title={title} tight>
@@ -236,7 +228,7 @@ export const UsagePage = () => {
               <tr>
                 <th>Time</th>
                 <th>Kind</th>
-                <th>Run</th>
+                <th>Run / eval</th>
                 <th className="right">Attempt</th>
                 <th className="right">Tokens</th>
                 <th className="right">Sampled</th>

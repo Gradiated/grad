@@ -266,6 +266,9 @@ describe("run-report model", () => {
     const subCentAxis = niceAxis([1e-12, 2e-12], 0.1);
     expect(subCentAxis.domain[1]).toBeGreaterThan(subCentAxis.domain[0]);
     expect(subCentAxis.label(1e-12)).toBe("1e-12");
+    const closeSmall = niceAxis([1.2e-7, 1.200002e-7], 0.1);
+    expect(new Set(closeSmall.ticks).size).toBe(closeSmall.ticks.length);
+    expect(closeSmall.domain[1]).toBeGreaterThan(closeSmall.domain[0]);
   });
 });
 

@@ -85,6 +85,7 @@ export const RunsPage = () => {
   const list = usePagedList((cursor, signal) => client.listRuns({ limit: PAGE, cursor, status: STATUS_QUERY[status], q: search || undefined }, { signal }), [status, search], {
     pollMs: (page) => (page?.data.some((r) => !isTerminalRun(r)) ? 3000 : 10_000),
     cacheKey: "runs",
+    keepPreviousData: true,
   });
   const trainers = usePagedList(
     (cursor, signal) =>
@@ -98,6 +99,7 @@ export const RunsPage = () => {
     {
       pollMs: (page) => (page?.data.some((t) => !isEndedTrainer(t)) ? 3000 : 15_000),
       cacheKey: "trainers",
+      keepPreviousData: true,
     },
   );
   const counts = useResource((signal) => client.countRuns({ q: search || undefined }, { signal }), [search], {
@@ -204,8 +206,8 @@ export const RunsPage = () => {
                 <th className="right">Created</th>
               </tr>
             </thead>
-            <tbody aria-busy={loading}>
-              {loading && <SkeletonRows cols={6} />}
+            <tbody aria-busy={loading || stale}>
+              {(loading || (stale && merged.length === 0)) && <SkeletonRows cols={6} />}
               {merged.map((item) =>
                 item.kind === "run" ? (
                   <RunRow key={item.run.id} run={item.run} now={now} picked={picked.includes(item.run.id)} full={picked.length >= MAX_COMPARE} onPick={() => toggle(item.run.id)} />
