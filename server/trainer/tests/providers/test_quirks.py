@@ -180,10 +180,10 @@ class LangSmithQuirks(Served):
             chain_rec["metrics"],
             {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.000135},
         )
-        # Missing run_type (e.g. JSONL file export) keeps unprefixed LLM metric keys.
+        # Missing run_type (e.g. JSONL file export) uses trace_* prefix matching Braintrust.
         no_type_run = {k: v for k, v in llm_run.items() if k != "run_type"}
         no_type_rec = LangSmithProvider().to_record(no_type_run)
-        self.assertEqual(no_type_rec["metrics"]["input_tokens"], 20)
+        self.assertEqual(no_type_rec["metrics"]["trace_input_tokens"], 20)
 
     def test_min_start_time_respects_langsmith_401_day_limit(self) -> None:
         from grad_trainer.providers.base import parse_time
@@ -202,7 +202,7 @@ class LangSmithQuirks(Served):
         start2 = parse_time(body2["min_start_time"])
         assert start2 is not None
         self.assertLessEqual(NOW - start2, timedelta(days=400))
-        self.assertTrue(any("401 days" in n for n in p_clipped.notes))
+        self.assertTrue(any("400 days" in n for n in p_clipped.notes))
 
         # Future `to` filter does not push min_start_time floor into the future.
         p_future = self.provider(fx, server, filters={"to": "2099-01-01T00:00:00Z"})
@@ -210,6 +210,14 @@ class LangSmithQuirks(Served):
         future_min = parse_time(p_future._min_start_time(None))
         assert future_min is not None
         self.assertLessEqual(future_min, NOW)
+
+        # Unwrapped pre-upgrade cursor restarts cleanly instead of sending a mismatched cursor.
+        server.requests.clear()
+        p_old_cur = self.provider(fx, server)
+        p_old_cur.set_sync_window(NOW)
+        p_old_cur.fetch_traces(None, "legacy-raw-cursor")
+        q_old = next(r.body for r in server.requests if r.path == "/api/v2/runs/query")
+        self.assertNotIn("cursor", q_old)
 
         # When min_start_time >= max_start_time (e.g. a bounded window already synced), return empty
         # instead of sending an invalid range that LangSmith rejects with HTTP 400.
@@ -450,6 +458,20 @@ class PostHogQuirks(Served):
         flat_no_ai_keys = normalize_traces([{"event": "$ai_generation", "input": "hi", "output": "ok", "environment": "prod", "release": "v2"}])[0]
         self.assertEqual(flat_no_ai_keys["metadata"].get("environment"), "prod")
         self.assertEqual(flat_no_ai_keys["metadata"].get("release"), "v2")
+
+        # ClickHouse non-nullable 0 defaults on posthog.ai_events must not invent zero metrics
+        # when properties carry no matching $ai_* value.
+        zero_defaults_rec = p.to_record({
+            **ai_row,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "total_cost_usd": 0,
+            "latency": 0,
+            "properties": "",
+        })
+        assert zero_defaults_rec is not None
+        self.assertNotIn("metrics", zero_defaults_rec)
 
         # Non-dict items in $ai_tools are ignored so invalid tool lists don't drop the trace,
         # while valid object tool schemas map into record["tools"].

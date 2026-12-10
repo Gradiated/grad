@@ -73,19 +73,20 @@ class LangSmithProvider(Provider):
         return str(found[0]["id"])
 
     def _min_start_time(self, since: str | None) -> str:
-        now_ref = parse_time(self.sync_window_end()) or datetime.now(timezone.utc)
+        real_now = datetime.now(timezone.utc)
+        now_ref = min(parse_time(self.sync_window_end()) or real_now, real_now)
         raw_end = parse_time(self.window_end())
         end = min(raw_end, now_ref) if raw_end is not None else now_ref
         floor = end - MAX_LOOKBACK
         start = parse_time(self.window_start(since))
         if start is not None and start < floor:
             self.note(
-                f"LangSmith allows at most 401 days per query; clamped query start from {iso(start)} to {iso(floor)}."
+                f"Grad reads at most {MAX_LOOKBACK.days} days per LangSmith query; clamped query start from {iso(start)} to {iso(floor)}."
             )
         return iso(max(start, floor) if start is not None else floor)
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
-        raw_cursor = cursor
+        raw_cursor: str | None = None
         pinned_min: str | None = None
         if cursor:
             try:
@@ -94,6 +95,7 @@ class LangSmithProvider(Provider):
                     pinned_min, raw_cursor = decoded[1], decoded[2]
             except ValueError:
                 pass
+            # Unwrapped pre-upgrade cursors belong to a different min_start_time query; restart cleanly.
         min_start = pinned_min or self._min_start_time(since)
         max_start = self.window_end()
         if max_start:
@@ -174,8 +176,7 @@ class LangSmithProvider(Provider):
             tags=raw.get("tags") or None,
             name=raw.get("name"),
         )
-        run_type = raw.get("run_type")
-        prefix = "trace_" if (run_type and run_type != "llm") else ""
+        prefix = "" if raw.get("run_type") == "llm" else "trace_"
         metric_fields = {
             "input_tokens": "prompt_tokens",
             "output_tokens": "completion_tokens",

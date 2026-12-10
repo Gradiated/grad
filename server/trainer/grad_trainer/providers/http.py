@@ -346,11 +346,10 @@ class HttpClient:
                 chunks.append(chunk)
             if expired.is_set():
                 raise SourceUnreachableError(too_slow)
-            with self._pace_lock:
-                if raw.status in RETRY_STATUSES:
-                    self._preferred_ips.pop(host_key, None)
-                    self._attempt_offset[host_key] = self._attempt_offset.get(host_key, 0) + 1
-                elif connected_ip is not None:
+            # Any HTTP response proves connected_ip is reachable; do not drop it or rotate away
+            # on 429/5xx (otherwise IPv4-only clusters could rotate onto unreachable IPv6 on retry).
+            if connected_ip is not None:
+                with self._pace_lock:
                     self._preferred_ips[host_key] = connected_ip
                     self._attempt_offset.pop(host_key, None)
             return Response(raw.status, {k.lower(): v for k, v in raw.getheaders()}, b"".join(chunks))

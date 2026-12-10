@@ -345,14 +345,12 @@ class PostHogProvider(Provider):
         for key, col, prop in metric_sources:
             col_val = _number(raw.get(col))
             prop_val = _number(props.get(prop))
-            # Prefer a positive column value; fall back to properties when a ClickHouse column
-            # defaults to 0 or is empty/unparseable while properties carries a real value.
+            # Prefer a positive column value; fall back to explicit $ai_* properties (including 0)
+            # so ClickHouse's non-nullable 0 defaults on ai_events never invent cost_usd=0/latency_s=0.
             if col_val is not None and col_val > 0:
                 metrics[key] = col_val
             elif prop_val is not None and prop_val >= 0:
                 metrics[key] = prop_val
-            elif col_val is not None and col_val >= 0:
-                metrics[key] = col_val
         if "input_tokens" in metrics and "output_tokens" in metrics:
             derived = metrics["input_tokens"] + metrics["output_tokens"]
             if "total_tokens" not in metrics or (derived > 0 and metrics["total_tokens"] <= 0):
