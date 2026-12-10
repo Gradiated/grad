@@ -301,7 +301,10 @@ async fn login_oauth(
     profile.oauth_client_id = Some(outcome.client_id);
     profile.oauth_resource = Some(outcome.resource);
     profile.oauth_scope = saved_scope.clone();
-    profile.oauth_session_id = Some(crate::oauth::random_base64url(16));
+    profile.extra.insert(
+        crate::oauth::OAUTH_SESSION_ID_KEY.to_string(),
+        serde_json::Value::String(crate::oauth::random_base64url(16)),
+    );
     file.profiles.insert(name.clone(), profile);
     file.save(&path)?;
     tighten_config_dir(&path);
@@ -343,7 +346,7 @@ async fn login_oauth(
 
 pub async fn logout(ctx: &Ctx) -> CliResult {
     let path = config_path()?;
-    let mut file = ConfigFile::load(&path)?;
+    let file = ConfigFile::load(&path)?;
     let name = profile_name(ctx);
     let mut revoked = false;
     let mut was_oauth = false;
@@ -389,6 +392,16 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         }
     }
 
+    let lock_target = path.clone();
+    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
+        .await
+        .map_err(|e| {
+            CliError::general(
+                "oauth_lock_failed",
+                format!("could not acquire OAuth config lock: {}", e),
+            )
+        })??;
+    let mut file = ConfigFile::load(&path)?;
     let removed = match file.profiles.get_mut(&name) {
         Some(p) if p.has_credentials() => {
             p.api_key = None;

@@ -196,12 +196,13 @@ impl From<SdkError> for CliError {
                 _ => "Rate limited after automatic retries; wait a moment and try again."
                     .to_string(),
             }),
-            SdkError::PermissionDenied(b)
+            SdkError::PermissionDenied(b) | SdkError::Api(b)
                 if matches!(
                     b.code.as_str(),
                     "insufficient_balance"
                         | "payment_required"
                         | "billing_error"
+                        | "billing_denied"
                         | "workspace_suspended"
                         | "organization_suspended"
                 ) =>

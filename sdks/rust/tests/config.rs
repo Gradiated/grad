@@ -188,7 +188,6 @@ fn precedence_and_file_handling() {
             oauth_client_id: Some("grad-cli".into()),
             oauth_resource: Some("https://api.gradiated.com".into()),
             oauth_scope: Some("training offline_access".into()),
-            oauth_session_id: Some("sess_oauth_test".into()),
             extra: Default::default(),
         },
     );

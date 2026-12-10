@@ -137,13 +137,14 @@ fn artifact_download_command(
 fn retry_deploy_command(
     global: &crate::cli::Global,
     a: &DeployArgs,
+    artifact_id: &str,
     override_model: Option<&str>,
     override_version: Option<&str>,
 ) -> String {
     let mut parts = vec!["grad".to_string()];
     push_global_target_flags(&mut parts, global);
     parts.push("deploy".to_string());
-    parts.push(shell_quote(&a.reference));
+    parts.push(shell_quote(artifact_id));
     if let Some(m) = override_model {
         parts.push("--model".to_string());
         parts.push(if m.starts_with('<') && m.ends_with('>') {
@@ -215,7 +216,7 @@ fn deploy_error(
                 )
             };
             err.human = Some((headline, None));
-            let cmd = retry_deploy_command(global, args, Some("<other-name>"), None);
+            let cmd = retry_deploy_command(global, args, &artifact.id, Some("<other-name>"), None);
             return err.hint(format!(
                 "Model names are shared across workspaces in your organization ({org_slug}/<name>). Re-run with a different name{key_note}:\n  {cmd}"
             ));
@@ -240,12 +241,19 @@ fn deploy_error(
                 ));
             }
             "version_name_taken" => {
-                let cmd = retry_deploy_command(global, args, Some(model), Some("<other-version>"));
+                let cmd = retry_deploy_command(
+                    global,
+                    args,
+                    &artifact.id,
+                    Some(model),
+                    Some("<other-version>"),
+                );
                 return CliError::from(e)
                     .hint(format!("Pass a different version name{key_note}:\n  {cmd}"));
             }
             "model_base_mismatch" => {
-                let cmd = retry_deploy_command(global, args, Some("<new-name>"), None);
+                let cmd =
+                    retry_deploy_command(global, args, &artifact.id, Some("<new-name>"), None);
                 return CliError::from(e).hint(format!(
                     "Each deployed model serves one base model. Deploy under a new model name{key_note}:\n  {cmd}"
                 ));

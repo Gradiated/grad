@@ -61,10 +61,6 @@ pub struct Profile {
     pub oauth_resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_scope: Option<String>,
-    /// Random identifier written by `grad login` to bind long-running refreshes
-    /// to the login session that started the command.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_session_id: Option<String>,
     /// Fields written by other tools (for example `grad local up`'s trainer key).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -81,7 +77,7 @@ impl Profile {
         self.oauth_client_id = None;
         self.oauth_resource = None;
         self.oauth_scope = None;
-        self.oauth_session_id = None;
+        self.extra.remove("oauth_session_id");
     }
 
     /// True if this profile holds an OAuth access or refresh token.
@@ -115,7 +111,6 @@ impl std::fmt::Debug for Profile {
             .field("oauth_client_id", &self.oauth_client_id)
             .field("oauth_resource", &self.oauth_resource)
             .field("oauth_scope", &self.oauth_scope)
-            .field("oauth_session_id", &self.oauth_session_id)
             .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
