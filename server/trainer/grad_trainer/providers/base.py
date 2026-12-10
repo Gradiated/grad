@@ -30,7 +30,7 @@ from ..errors import SourceAPIChangedError, SourceUnavailableError
 from ..records import SCORE_UPDATE, is_usable
 from .filters import COMMON_FILTERS, Filters
 from .http import HttpClient
-from .raw import ProviderObject, content_hash, raw_record, read_objects
+from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects
 
 Raw = dict[str, Any]
 RESCAN_WINDOW = timedelta(seconds=float(os.environ.get("GRAD_SOURCES_RESCAN_SECONDS") or 3600))
@@ -209,6 +209,9 @@ class Provider(ABC):
     def score_object(self, raw: Raw) -> ProviderObject | None:
         trace_id = self.score_trace_id(raw)
         return self.provider_object(raw, trace_id, "score") if trace_id else None
+
+    def merge_objects(self, existing: list[ProviderObject], incoming: list[ProviderObject]) -> list[ProviderObject]:
+        return merge_objects(existing, incoming)
 
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
         latest = max((obj for obj in objects if obj.kind == "trace"), key=lambda obj: obj.order, default=None)

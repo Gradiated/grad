@@ -446,7 +446,7 @@ class MergeSync:
         self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
     ) -> Raw | None:
         old_objects = read_objects((old or {}).get("raw"))
-        record = self._map(rid, merge_objects(old_objects, objects), old, excluded)
+        record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
         if record is None:
             return None
         if old is not None:

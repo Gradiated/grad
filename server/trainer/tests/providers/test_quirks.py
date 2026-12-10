@@ -444,9 +444,15 @@ class PostHogQuirks(Served):
         pre_upgrade_complete = replace(old_with_msgs, revision="2026-12-09T17:28:10.000000Z")
         partial_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2", "output": "", "output_choices": ""})
         assert partial_ai_obj is not None
-        preserved_partial = p.map_objects(merge_objects([pre_upgrade_complete], [partial_ai_obj]))
+        preserved_partial = p.map_objects(p.merge_objects([pre_upgrade_complete], [partial_ai_obj]))
         assert preserved_partial is not None
         self.assertEqual(len(preserved_partial["messages"]), 2)
+
+        # Conversely, a pre-upgrade stripped row (ISO revision, 0 messages) IS repaired by a partial ai_events row.
+        pre_upgrade_stripped = replace(old_events_obj, id="evt-ai-2", trace_id="tr-ai-2", revision="2026-12-09T17:46:10.000000Z")
+        repaired_partial = p.map_objects(p.merge_objects([pre_upgrade_stripped], [partial_ai_obj]))
+        assert repaired_partial is not None
+        self.assertEqual(len(repaired_partial["messages"]), 1)
 
         enriched_ai_obj = p.trace_object({**ai_row, "uuid": "evt-ai-2", "trace_id": "tr-ai-2"})
         assert enriched_ai_obj is not None

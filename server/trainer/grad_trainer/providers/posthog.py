@@ -22,13 +22,14 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import replace
 from datetime import timezone
 from typing import Any
 
 from ..errors import SourceAPIChangedError, SourceUnavailableError
 from ..records import coerce_messages, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso, iso_or_none, parse_time
-from .raw import ProviderObject
+from .raw import ProviderObject, merge_objects as merge_raw_objects
 
 EVENTS_COLUMNS = "uuid, event, timestamp, created_at, distinct_id, properties"
 AI_EVENTS_COLUMNS = (
@@ -153,6 +154,8 @@ class PostHogProvider(Provider):
         return page
 
     def _where(self, table: str = "events") -> list[str]:
+        # posthog.ai_events exposes model/span_name/session_id as top-level columns while retaining
+        # custom properties (environment, release, user metadata) in its properties JSON column.
         f = self.query_filters
         columns = AI_EVENTS_COLUMNS_BY_FILTER if table == "posthog.ai_events" else COLUMNS_BY_FILTER
         where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in columns.items() if f.get(key)]
@@ -250,9 +253,10 @@ class PostHogProvider(Provider):
 
     @staticmethod
     def _props(raw: Raw) -> dict[str, Any]:
-        # Prefer nested properties when present as a dict/JSON object. For flat JSONL uploads or
-        # ai_events rows where properties is null/empty, strip raw table/column keys so prompts
-        # never leak into metadata while preserving custom flat fields (environment, release, etc.).
+        # Prefer nested properties when present as a dict/JSON object (PostHog Cloud keeps custom
+        # properties in posthog.ai_events.properties). For flat JSONL uploads where properties is
+        # omitted/null, strip raw table column keys so prompts never leak into metadata while
+        # preserving custom flat fields (environment, release, etc.).
         props = maybe_json(raw.get("properties"))
         if isinstance(props, dict):
             return props
@@ -261,10 +265,10 @@ class PostHogProvider(Provider):
     def object_revision(self, raw: Raw) -> str | None:
         # Total order for the same event UUID across tables and upgrades:
         #   "m3:{ts}" (complete ai_events) > "m2:{ts}" (complete legacy events) >
-        #   "2026-..." (pre-upgrade ISO revision) > "0:{ts}" (partial 1-side row) > None (stripped).
-        # Complete enriched ai_events rows supersede stripped or legacy copies, while partial
-        # rows never overwrite complete conversations (including pre-upgrade rows whose
-        # created_at equals timestamp).
+        #   "m1:{ts}" (partial 1-side row) > "2026-..." (pre-upgrade ISO revision) > None (stripped).
+        # Because m1 > "2026-...", MergeSync always inspects pre-upgrade stored rows on repair,
+        # and merge_objects re-ranks pre-upgrade stored rows by their actual payload completeness
+        # so partial ai_events rows repair stripped rows without overwriting complete ones.
         if raw.get("event") == "$ai_generation":
             props = self._props(raw)
             has_in = bool(_first_messages((props.get("$ai_input"), raw.get("input")), "user"))
@@ -281,8 +285,17 @@ class PostHogProvider(Provider):
                 return f"{tier}:{ts}" if ts else super().object_revision(raw)
             if not has_in and not has_out:
                 return None
-            return f"0:{ts}" if ts else super().object_revision(raw)
+            return f"m1:{ts}" if ts else super().object_revision(raw)
         return super().object_revision(raw)
+
+    def merge_objects(self, existing: list[ProviderObject], incoming: list[ProviderObject]) -> list[ProviderObject]:
+        normalized = [
+            replace(obj, revision=self.object_revision(obj.payload))
+            if obj.kind == "trace" and obj.revision is not None and not obj.revision.startswith("m")
+            else obj
+            for obj in existing
+        ]
+        return merge_raw_objects(normalized, incoming)
 
     def trace_id(self, raw: Raw) -> str | None:
         return identifier(raw.get("trace_id")) or identifier(self._props(raw).get("$ai_trace_id")) or super().trace_id(raw)
