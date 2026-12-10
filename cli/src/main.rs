@@ -123,6 +123,7 @@ async fn main() -> ExitCode {
             Err(CliError::interrupted(msg))
         }
     };
+    oauth::drain_in_flight_refreshes().await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

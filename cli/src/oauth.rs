@@ -1236,6 +1236,43 @@ fn profile_session_id(profile: &Profile) -> Option<&str> {
         .and_then(|s| non_empty(Some(s)))
 }
 
+static IN_FLIGHT_REFRESH_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static IN_FLIGHT_REFRESH_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+struct InFlightRefreshGuard;
+
+impl InFlightRefreshGuard {
+    fn enter() -> Self {
+        IN_FLIGHT_REFRESH_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if IN_FLIGHT_REFRESH_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            IN_FLIGHT_REFRESH_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+/// Wait briefly for any in-flight OAuth refresh-and-persist tasks to finish saving rotated
+/// credentials to `config.json` before the CLI exits (for example after Ctrl-C).
+pub async fn drain_in_flight_refreshes() {
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = IN_FLIGHT_REFRESH_NOTIFY.notified();
+            if IN_FLIGHT_REFRESH_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await;
+}
+
 /// Captures the server, login session ID, JWT identity, and next proactive refresh time of
 /// the OAuth session that started a command so mid-command refreshes stay bound to the
 /// original server, user, and workspace and never loop when expiry is unknown or short-lived.
@@ -1246,6 +1283,7 @@ pub struct LoginSessionBinding {
     pub identity: Option<TokenIdentity>,
     proactive_refresh_at: std::sync::Mutex<Option<SystemTime>>,
     disabled: std::sync::atomic::AtomicBool,
+    refresh_gate: tokio::sync::Mutex<()>,
 }
 
 impl LoginSessionBinding {
@@ -1262,6 +1300,7 @@ impl LoginSessionBinding {
             identity: extract_token_identity(token),
             proactive_refresh_at: std::sync::Mutex::new(refresh_at),
             disabled: std::sync::atomic::AtomicBool::new(false),
+            refresh_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1347,9 +1386,21 @@ impl LoginSessionBinding {
 /// env override is active, when the profile uses an API key, when targeting a different
 /// `--base-url`, or when the current access token has more than 60 s remaining.
 pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
-    ensure_fresh_token_for(&ctx.global, None, false, None)
-        .await
-        .map(|(outcome, _)| outcome)
+    let global = ctx.global.clone();
+    let guard = InFlightRefreshGuard::enter();
+    let handle = tokio::spawn(async move {
+        let _guard = guard;
+        ensure_fresh_token_for(&global, None, false, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    });
+    match handle.await {
+        Ok(res) => res,
+        Err(e) => Err(CliError::general(
+            "oauth_refresh_failed",
+            format!("OAuth refresh task panicked: {}", e),
+        )),
+    }
 }
 
 /// Refresh the active OAuth profile's access token if expiring (or unconditionally when `force`
@@ -1357,9 +1408,9 @@ pub async fn ensure_fresh_token(ctx: &Ctx) -> CliResult<RefreshOutcome> {
 /// user/workspace/org identity) so a profile re-bound to another server, user, or workspace
 /// mid-command never leaks or switches identities.
 ///
-/// Runs the refresh-and-persist step in a detached Tokio task so cancelling the caller's
-/// request future (e.g. Ctrl-C or `tokio::select!`) never discards a rotated single-use
-/// refresh token before it reaches `config.json`.
+/// Runs the refresh-and-persist step in a tracked detached Tokio task (drained on CLI exit)
+/// so cancelling the caller's request future (e.g. Ctrl-C or `tokio::select!`) never discards
+/// a rotated single-use refresh token before it reaches `config.json`.
 pub async fn refresh_login_token(
     global: crate::cli::Global,
     binding: std::sync::Arc<LoginSessionBinding>,
@@ -1372,7 +1423,16 @@ pub async fn refresh_login_token(
     if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
         return Ok(None);
     }
+    let guard = InFlightRefreshGuard::enter();
     let handle = tokio::spawn(async move {
+        let _guard = guard;
+        let _gate = binding.refresh_gate.lock().await;
+        if binding.is_disabled() {
+            return Ok(None);
+        }
+        if !force && !binding.needs_proactive_refresh(SystemTime::now()) {
+            return Ok(None);
+        }
         let result =
             ensure_fresh_token_for(&global, Some(&binding), force, current_token.as_deref()).await;
         match result {
