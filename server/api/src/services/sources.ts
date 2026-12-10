@@ -794,7 +794,11 @@ export const createSourceService = (
       );
     }
 
-    if (kind === "posthog" && provider.project && !/^\d+$/.test(provider.project)) {
+    if (
+      kind === "posthog" &&
+      provider.project &&
+      !/^\d+$/.test(provider.project)
+    ) {
       throw invalid(
         "source_project_invalid",
         `The posthog source project must be the numeric PostHog project id (Project settings > Project ID), got '${provider.project}'.`,

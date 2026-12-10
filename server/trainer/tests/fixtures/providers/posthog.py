@@ -81,7 +81,13 @@ class PostHogFixture(ProviderFixture):
         results = [[e[c] if c != "properties" else json.dumps(e[c]) for c in COLUMNS] for e in rows]
         return 200, {"results": results, "columns": COLUMNS, "types": [], "hogql": sql}, {}
 
-    FIELDS = {"properties.$ai_model": "model", "properties.$ai_span_name": "name", "properties.$ai_session_id": "session_id", "distinct_id": "user_id"}
+    FIELDS = {
+        "properties.$ai_model": "model",
+        "properties.$ai_span_name": "name",
+        "properties.$ai_session_id": "session_id",
+        "span_name": "name",
+        "distinct_id": "user_id",
+    }
 
     def conditions(self, sql: str) -> list[Condition]:
         found: list[Condition] = []

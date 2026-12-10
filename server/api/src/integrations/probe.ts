@@ -13,11 +13,6 @@ export interface ProbeResult {
 
 const PROBE_TIMEOUT_MS = 10_000;
 
-/**
- * One authenticated request to the provider. The host must not resolve to a
- * blocked address (metadata and link-local always; private ranges on Cloud),
- * and redirects are not followed, so the credentials reach only `host`.
- */
 const authHint = (
   provider: IntegrationProvider,
   credentials: Credentials,
@@ -25,9 +20,9 @@ const authHint = (
   switch (provider) {
     case "posthog":
       if (credentials.personal_api_key?.startsWith("phc_")) {
-        return " That looks like a project capture token (phc_...); create a Personal API key (phx_...) with query:read permission.";
+        return " That looks like a project capture token (phc_...); create a Personal API key (phx_...) with user and query read access (user:read, query:read).";
       }
-      return " Check that the Personal API key (POSTHOG_PERSONAL_API_KEY) has query:read permission and access to the project.";
+      return " Check that the Personal API key (POSTHOG_PERSONAL_API_KEY) is valid and has read access (including user:read for verification and query:read for syncing).";
     case "langsmith":
       if (credentials.api_key?.startsWith("lsv2_tr_")) {
         return " A tracing-only key (lsv2_tr_...) cannot read runs back; create a personal access token or workspace-scoped service key with read access.";
@@ -40,6 +35,11 @@ const authHint = (
   }
 };
 
+/**
+ * One authenticated request to the provider. The host must not resolve to a
+ * blocked address (metadata and link-local always; private ranges on Cloud),
+ * and redirects are not followed, so the credentials reach only `host`.
+ */
 export const probeIntegration = async (
   provider: IntegrationProvider,
   host: string,

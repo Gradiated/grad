@@ -266,20 +266,35 @@ class HttpClient:
         watchdog.daemon = True
         watchdog.start()
         too_slow = f"{parts.hostname} took longer than {budget:.0f}s for one page"
+        started = self.clock()
         conn: http.client.HTTPConnection | None = None
+        first_err: OSError | None = None
         try:
             for idx, ip in enumerate(ips):
-                conn = cls(str(parts.hostname), parts.port, ip, self.connect_timeout_s)
+                remaining = budget - (self.clock() - started)
+                if expired.is_set() or remaining <= 0:
+                    raise SourceUnreachableError(too_slow)
+                conn = cls(str(parts.hostname), parts.port, ip, min(self.connect_timeout_s, remaining))
                 active_conn[0] = conn
                 try:
                     conn.connect()
                     break
-                except OSError:
+                except ssl.SSLError:
                     conn.close()
                     active_conn[0] = None
-                    if expired.is_set() or idx + 1 >= len(ips):
-                        raise
+                    raise
+                except OSError as exc:
+                    conn.close()
+                    active_conn[0] = None
+                    if first_err is None:
+                        first_err = exc
+                    if expired.is_set():
+                        raise SourceUnreachableError(too_slow) from None
+                    if idx + 1 >= len(ips):
+                        raise first_err
             assert conn is not None
+            if expired.is_set() or (budget - (self.clock() - started)) <= 0:
+                raise SourceUnreachableError(too_slow)
             send = dict(headers)
             if payload is not None:
                 send["Content-Type"] = "application/json"

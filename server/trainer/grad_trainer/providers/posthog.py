@@ -49,6 +49,12 @@ COLUMNS_BY_FILTER = {
     "environment": "properties.environment",
     "release": "properties.release",
 }
+AI_EVENTS_COLUMNS_BY_FILTER = {
+    **COLUMNS_BY_FILTER,
+    "model": "model",
+    "name": "span_name",
+    "session_id": "session_id",
+}
 
 
 def _quote(value: str) -> str:
@@ -72,21 +78,23 @@ class PostHogProvider(Provider):
         return {"Authorization": f"Bearer {secret}"}
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
-        where = " AND ".join(["event = '$ai_generation'", *self._where()])
         table = "events" if getattr(self, "_use_events_fallback", False) else "posthog.ai_events"
+        where = " AND ".join(["event = '$ai_generation'", *self._where(table)])
         try:
             return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table=table)
         except SourceAPIChangedError as exc:
-            # Older or self-hosted PostHog instances without the posthog.ai_events table reject
-            # it with HTTP 400; fall back to the legacy events table once for this provider instance.
-            if table == "posthog.ai_events" and "HTTP 400" in str(exc):
+            # Only fall back to the legacy events table if the server actually lacks
+            # posthog.ai_events; do not mask real filter/query 400s on PostHog Cloud.
+            if table == "posthog.ai_events" and "HTTP 400" in str(exc) and not self._supports_ai_events():
                 self._use_events_fallback = True
+                where = " AND ".join(["event = '$ai_generation'", *self._where("events")])
                 return self._events(where, "timestamp", self.window_start(since), self.window_end(), cursor, table="events")
             raise
 
-    def _where(self) -> list[str]:
+    def _where(self, table: str = "events") -> list[str]:
         f = self.query_filters
-        where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in COLUMNS_BY_FILTER.items() if f.get(key)]
+        columns = AI_EVENTS_COLUMNS_BY_FILTER if table == "posthog.ai_events" else COLUMNS_BY_FILTER
+        where = [f"{column} IN ({', '.join(_quote(v) for v in f.get(key))})" for key, column in columns.items() if f.get(key)]
         where += [f"properties.{k} = {_quote(v)}" for k, v in f.metadata.items() if IDENTIFIER.match(k)]
         return where
 
@@ -94,6 +102,26 @@ class PostHogProvider(Provider):
         return self._events(
             "event = 'survey sent' AND properties.$ai_trace_id IS NOT NULL", "created_at", since, self.sync_window_end(), cursor, table="events",
         )
+
+    def _supports_ai_events(self) -> bool:
+        project = self.require_project()
+        resp = self.http.request(
+            "POST",
+            f"/api/projects/{project}/query/",
+            body={"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM posthog.ai_events LIMIT 0"}},
+            check_status=False,
+        )
+        return resp.status != 400
+
+    def _supports_force_blocking(self) -> bool:
+        project = self.require_project()
+        resp = self.http.request(
+            "POST",
+            f"/api/projects/{project}/query/",
+            body={"query": {"kind": "HogQLQuery", "query": "SELECT 1 FROM events LIMIT 0"}, "refresh": "force_blocking"},
+            check_status=False,
+        )
+        return resp.status != 400
 
     def _events(self, where: str, field: str, since: str | None, until: str | None, cursor: str | None, *, table: str = "events") -> Page:
         project = self.require_project()
@@ -112,11 +140,20 @@ class PostHogProvider(Provider):
             f"ORDER BY {field} ASC, toString(uuid) ASC LIMIT {self.page_size}"
         )
         # force_blocking bypasses PostHog's default HogQL query cache so newly ingested
-        # generations and surveys aren't hidden behind stale cached results.
-        body = self.http.post(
-            f"/api/projects/{project}/query/",
-            {"query": {"kind": "HogQLQuery", "query": sql}, "refresh": "force_blocking"},
-        )
+        # generations and surveys aren't hidden behind stale cached results. Older self-hosted
+        # PostHog instances that reject refresh="force_blocking" fall back to omitting refresh.
+        payload: dict[str, Any] = {"query": {"kind": "HogQLQuery", "query": sql}}
+        if not getattr(self, "_no_force_refresh", False):
+            payload["refresh"] = "force_blocking"
+        try:
+            body = self.http.post(f"/api/projects/{project}/query/", payload)
+        except SourceAPIChangedError as exc:
+            if "refresh" in payload and "HTTP 400" in str(exc) and not self._supports_force_blocking():
+                self._no_force_refresh = True
+                payload.pop("refresh", None)
+                body = self.http.post(f"/api/projects/{project}/query/", payload)
+            else:
+                raise
         results = body.get("results") if isinstance(body, dict) else None
         if not isinstance(results, list):
             raise SourceAPIChangedError("posthog query response has no 'results' list")
@@ -136,8 +173,22 @@ class PostHogProvider(Provider):
 
     @staticmethod
     def _props(raw: Raw) -> dict[str, Any]:
-        props = maybe_json(raw.get("properties"))
-        return props if isinstance(props, dict) else raw
+        # Never fall back to the full row when it's an events / posthog.ai_events record
+        # (even if properties is null or ""), or raw prompts/columns would leak into metadata.
+        if "properties" in raw or "event" in raw or "input" in raw or "output_choices" in raw:
+            props = maybe_json(raw.get("properties"))
+            return props if isinstance(props, dict) else {}
+        return raw
+
+    def object_revision(self, raw: Raw) -> str | None:
+        # posthog.ai_events omits created_at, whereas legacy events rows stored created_at as
+        # their revision. Prefixing ai_events revisions with "ai:" keeps deterministic ordering
+        # within ai_events while letting an ai_events repair supersede a legacy events row
+        # (ASCII 'a' > '2' in revision_key).
+        if raw.get("event") == "$ai_generation" and ("input" in raw or "output_choices" in raw):
+            ts = iso_or_none(raw.get("timestamp"))
+            return f"ai:{ts}" if ts else super().object_revision(raw)
+        return super().object_revision(raw)
 
     def trace_id(self, raw: Raw) -> str | None:
         return identifier(raw.get("trace_id")) or identifier(self._props(raw).get("$ai_trace_id")) or super().trace_id(raw)
@@ -159,12 +210,11 @@ class PostHogProvider(Provider):
         props = self._props(raw)
         # PostHog Cloud strips $ai_input / $ai_output_choices from events.properties and exposes
         # them as top-level columns on posthog.ai_events (input, output_choices, output).
-        raw_input = props.get("$ai_input") if props.get("$ai_input") is not None else raw.get("input")
-        raw_output = props.get("$ai_output_choices") if props.get("$ai_output_choices") is not None else raw.get("output_choices")
-        if raw_output is None:
-            raw_output = props.get("$ai_output") if props.get("$ai_output") is not None else raw.get("output")
-        messages = coerce_messages(maybe_json(raw_input), default_role="user")
-        messages += coerce_messages(maybe_json(raw_output), default_role="assistant")
+        messages = _first_messages((props.get("$ai_input"), raw.get("input")), "user")
+        messages += _first_messages(
+            (props.get("$ai_output_choices"), raw.get("output_choices"), props.get("$ai_output"), raw.get("output")),
+            "assistant",
+        )
         record: Raw = {"messages": messages}
         trace_id = raw.get("trace_id") or props.get("$ai_trace_id") or raw.get("uuid") or raw.get("id")
         if trace_id:
@@ -196,11 +246,20 @@ class PostHogProvider(Provider):
         )
         metrics: dict[str, float] = {}
         for key, col, prop in metric_sources:
-            val = _number(raw.get(col)) if raw.get(col) is not None else _number(props.get(prop))
-            if val is not None and val >= 0:
-                metrics[key] = val
-        if "total_tokens" not in metrics and "input_tokens" in metrics and "output_tokens" in metrics:
-            metrics["total_tokens"] = metrics["input_tokens"] + metrics["output_tokens"]
+            col_val = _number(raw.get(col))
+            prop_val = _number(props.get(prop))
+            # Prefer a positive column value; fall back to properties when a ClickHouse column
+            # defaults to 0 or is empty/unparseable while properties carries a real value.
+            if col_val is not None and col_val > 0:
+                metrics[key] = col_val
+            elif prop_val is not None and prop_val >= 0:
+                metrics[key] = prop_val
+            elif col_val is not None and col_val >= 0:
+                metrics[key] = col_val
+        if "input_tokens" in metrics and "output_tokens" in metrics:
+            derived = metrics["input_tokens"] + metrics["output_tokens"]
+            if derived > 0 and metrics.get("total_tokens", 0) <= 0:
+                metrics["total_tokens"] = derived
         if metrics:
             record["metrics"] = metrics
         return record
@@ -225,6 +284,19 @@ class PostHogProvider(Provider):
         if not scores:
             return None
         return ScoreUpdate(str(props["$ai_trace_id"]), scores, updated_at=iso_or_none(raw.get("created_at") or raw.get("timestamp")))
+
+
+def _first_messages(candidates: tuple[Any, ...], default_role: str) -> list[dict[str, Any]]:
+    for candidate in candidates:
+        if candidate is None or candidate == "":
+            continue
+        parsed = maybe_json(candidate)
+        if not parsed:
+            continue
+        msgs = coerce_messages(parsed, default_role=default_role)
+        if msgs:
+            return msgs
+    return []
 
 
 def _number(value: Any) -> float | None:

@@ -251,10 +251,13 @@ class SyncEngine:
 
     def _take_trace(self, raw: dict[str, Any], since: str | None) -> None:
         record = self.provider.to_record(raw)
-        if record is None or not record.get("id") or not is_usable(record):
+        if record is None or not record.get("id"):
             self._skip("no trace id or no messages")
             return
         if not self._in_window(record.get("timestamp"), since):
+            return
+        if not is_usable(record):
+            self._skip("no trace id or no messages")
             return
         rid = str(record["id"])
         if self._seen.get(rid) == LEFT_OUT:

@@ -146,9 +146,9 @@ class LangSmithProvider(Provider):
         }
         mapped_metrics: dict[str, float] = {}
         for key, field in metric_fields.items():
-            val = raw.get(field)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-                mapped_metrics[f"{prefix}{key}"] = float(val) if isinstance(val, float) else val
+            val = _number(raw.get(field))
+            if val is not None and val >= 0:
+                mapped_metrics[f"{prefix}{key}"] = val
         if mapped_metrics:
             record["metrics"] = mapped_metrics
         return record
@@ -165,6 +165,20 @@ class LangSmithProvider(Provider):
             _correction(raw.get("correction")),
             iso_or_none(raw.get("modified_at") or raw.get("created_at")),
         )
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            parsed = float(value)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+    return None
 
 
 def _output_messages(outputs: Any) -> list[dict[str, Any]]:

@@ -173,10 +173,12 @@ class LangSmithQuirks(Served):
             rec["metrics"],
             {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25, "cost_usd": 0.0005},
         )
-        chain_rec = LangSmithProvider().to_record({**llm_run, "id": "r-chain", "run_type": "chain"})
+        chain_rec = LangSmithProvider().to_record(
+            {**llm_run, "id": "r-chain", "run_type": "chain", "total_cost": "0.000135"}
+        )
         self.assertEqual(
             chain_rec["metrics"],
-            {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.0005},
+            {"trace_input_tokens": 20, "trace_output_tokens": 5, "trace_total_tokens": 25, "trace_cost_usd": 0.000135},
         )
 
 
@@ -249,7 +251,7 @@ class PostHogQuirks(Served):
         fx, server = self.serve(PostHogFixture())
         self.sync(self.provider(fx, server, filters={"model": ["m-'1"], "to": "2026-11-27T11:30:00Z"}))
         sql = next(r.body["query"]["query"] for r in server.requests if "$ai_generation" in r.body["query"]["query"])
-        self.assertIn("properties.$ai_model IN ('m-\\'1')", sql)
+        self.assertIn("model IN ('m-\\'1')", sql)
         self.assertIn("timestamp < '2026-11-27 11:30:00.000000'", sql)
 
     def test_unexpected_response_shape_is_typed(self) -> None:
@@ -259,6 +261,8 @@ class PostHogQuirks(Served):
             self.sync(self.provider(fx, server))
 
     def test_ai_events_columns_force_blocking_and_events_fallback(self) -> None:
+        from grad_trainer.providers.raw import merge_objects
+
         # 1. PostHog Cloud moves $ai_input/$ai_output_choices out of events.properties into posthog.ai_events columns.
         ai_row = {
             "uuid": "evt-ai-1",
@@ -272,11 +276,13 @@ class PostHogQuirks(Served):
             "provider": "openai",
             "input_tokens": 35,
             "output_tokens": 12,
+            "total_tokens": 0,  # ClickHouse default 0 should derive 35 + 12 = 47
             "total_cost_usd": 0.00071,
             "latency": 0.42,
             "input": json.dumps([{"role": "user", "content": "Capital of France?"}]),
-            "output_choices": json.dumps([{"role": "assistant", "content": "Paris."}]),
-            "properties": json.dumps({"$ai_trace_id": "tr-ai-1", "environment": "prod"}),
+            "output_choices": "[]",  # empty choices should fall back to output
+            "output": json.dumps([{"role": "assistant", "content": "Paris."}]),
+            "properties": "",  # empty properties must not leak raw columns into metadata
         }
         self.assertEqual(detect_source(ai_row), "posthog")
         rec = normalize_traces([ai_row])[0]
@@ -285,36 +291,72 @@ class PostHogQuirks(Served):
         self.assertEqual(rec["messages"], [{"role": "user", "content": "Capital of France?"}, {"role": "assistant", "content": "Paris."}])
         self.assertEqual(rec["metadata"]["provider"], "openai")
         self.assertEqual(rec["metadata"]["model"], "gpt-4o-mini")
+        self.assertNotIn("input", rec["metadata"])
+        self.assertNotIn("output", rec["metadata"])
         self.assertEqual(
             rec["metrics"],
             {"input_tokens": 35.0, "output_tokens": 12.0, "total_tokens": 47.0, "cost_usd": 0.00071, "latency_s": 0.42},
         )
 
-        # 2. Live queries pass refresh=force_blocking, query posthog.ai_events first, and fall back to events on HTTP 400.
+        # 2. An ai_events row supersedes a previously-stored events row even when created_at > timestamp.
+        p = PostHogProvider()
+        old_events_obj = p.trace_object({
+            "uuid": "evt-ai-1",
+            "event": "$ai_generation",
+            "timestamp": "2026-12-09T17:28:10Z",
+            "created_at": "2026-12-09T17:46:10Z",
+            "distinct_id": "user-1",
+            "properties": json.dumps({"$ai_trace_id": "tr-ai-1"}),
+        })
+        new_ai_obj = p.trace_object(ai_row)
+        assert old_events_obj is not None and new_ai_obj is not None
+        merged_objs = merge_objects([old_events_obj], [new_ai_obj])
+        repaired = p.map_objects(merged_objs)
+        assert repaired is not None
+        self.assertEqual(len(repaired["messages"]), 2)
+
+        # 3. Older self-hosted PostHog rejecting posthog.ai_events and refresh=force_blocking falls back cleanly.
         fx, server = self.serve(PostHogFixture(), traces=1)
         seen_bodies: list[dict[str, Any]] = []
         orig_respond = fx.respond
 
-        def reject_ai_events(req: Any) -> tuple[int, Any, dict[str, str]]:
+        def reject_ai_events_and_refresh(req: Any) -> tuple[int, Any, dict[str, str]]:
             seen_bodies.append(req.body)
-            if "FROM posthog.ai_events" in req.body["query"]["query"]:
+            sql = req.body["query"]["query"]
+            if req.body.get("refresh") == "force_blocking":
+                return 400, {"detail": "Invalid refresh value"}, {}
+            if "FROM posthog.ai_events" in sql:
                 return 400, {"detail": "Unknown table posthog.ai_events"}, {}
+            if "LIMIT 0" in sql:
+                return 200, {"results": [], "columns": ["1"]}, {}
             return orig_respond(req)
 
-        fx.respond = reject_ai_events
+        fx.respond = reject_ai_events_and_refresh
         provider = self.provider(fx, server)
         records, _ = self.sync(provider)
         self.assertEqual(len(records), 1)
-        self.assertTrue(all(b.get("refresh") == "force_blocking" for b in seen_bodies))
-        trace_sqls = [b["query"]["query"] for b in seen_bodies if "$ai_generation" in b["query"]["query"]]
-        self.assertIn("FROM posthog.ai_events", trace_sqls[0])
-        self.assertIn("FROM events", trace_sqls[1])
+        self.assertTrue(getattr(provider, "_no_force_refresh", False))
+        self.assertTrue(getattr(provider, "_use_events_fallback", False))
 
-        # Subsequent calls reuse the cached events fallback without hitting 400 again.
+        # Subsequent calls reuse the cached fallbacks cleanly.
         seen_bodies.clear()
         provider.fetch_traces(None, None)
         self.assertEqual(len(seen_bodies), 1)
+        self.assertNotIn("refresh", seen_bodies[0])
         self.assertIn("FROM events", seen_bodies[0]["query"]["query"])
+
+        # 4. When posthog.ai_events IS supported, a query 400 (e.g. bad filter) raises instead of silently falling back.
+        fx2, server2 = self.serve(PostHogFixture(), traces=1)
+
+        def reject_query_only(req: Any) -> tuple[int, Any, dict[str, str]]:
+            sql = req.body["query"]["query"]
+            if "LIMIT 0" in sql:
+                return 200, {"results": [], "columns": ["1"]}, {}
+            return 400, {"detail": "Bad filter"}, {}
+
+        fx2.respond = reject_query_only
+        with self.assertRaises(SourceAPIChangedError):
+            self.sync(self.provider(fx2, server2))
 
     def test_sync_engine_skips_empty_messages(self) -> None:
         fx, server = self.serve(PostHogFixture(), traces=1)

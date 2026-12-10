@@ -407,7 +407,7 @@ describe("integrations API", () => {
     const fake403: typeof fetch = async () => new Response("", { status: 403 });
     const phcProbe = await probeIntegration(
       "posthog",
-      "https://us.posthog.com",
+      "http://127.0.0.1:9",
       { personal_api_key: "phc_project_capture_token" },
       { blockPrivate: false, fetchImpl: fake401 },
     );
@@ -417,7 +417,7 @@ describe("integrations API", () => {
 
     const lsProbe = await probeIntegration(
       "langsmith",
-      "https://api.smith.langchain.com",
+      "http://127.0.0.1:9",
       { api_key: "lsv2_tr_tracing_only" },
       { blockPrivate: false, fetchImpl: fake403 },
     );
@@ -426,7 +426,7 @@ describe("integrations API", () => {
 
     const btProbe = await probeIntegration(
       "braintrust",
-      "https://api.braintrust.dev",
+      "http://127.0.0.1:9",
       { api_key: "sk-bad" },
       { blockPrivate: false, fetchImpl: fake401 },
     );
