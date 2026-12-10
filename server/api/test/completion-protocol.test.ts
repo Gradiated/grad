@@ -50,7 +50,7 @@ describe("trainer-job completion protocol", () => {
 
     await seedDataset(t, "qa", qaRecords(2));
     const created = await t.json<{ id: string }>("/v1/evals", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa", name: "e" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", name: "e" },
     });
     const ev = (await worker.claim({ kinds: ["eval"] }))!;
     expect(ev.id).toBe(created.body.id);
@@ -86,7 +86,7 @@ describe("trainer-job completion protocol", () => {
     t.deps.settings.maxPreemptions = 2;
     await seedDataset(t, "qa", qaRecords(4));
     const created = await t.json("/v1/evals", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa", name: "reclaimed" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", name: "reclaimed" },
     });
     expect(created.status).toBe(202);
     const worker = new FakeWorker(t);
@@ -96,7 +96,7 @@ describe("trainer-job completion protocol", () => {
         const res = await worker.call(`/v1/trainer-jobs/${job.id}/outputs`, {
           ...worker.ref(job),
           outputs: Array.from({ length: outputs }, (_, i) => ({
-            model: "qwen/qwen3-8b",
+            model: "qwen/qwen3.5-9b",
             task_index: job.attempt - 1 + i,
             task_id: `q${job.attempt - 1 + i}`,
             sample_index: 0,

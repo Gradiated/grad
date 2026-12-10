@@ -192,8 +192,10 @@ const fewStepsWarning = (p: {
 
 const isThinkingModel = (model: TrainableModel): boolean =>
   model.family === "llm" &&
-  (/(?:^|\/)(?:qwen3|gemma-4)/i.test(model.id) ||
-    /^(?:qwen3(?:\.\d+)?@|gemma4(?:-e)?@)/i.test(model.template_revision));
+  (/(?:^|\/)(?:qwen3|gemma-4|inkling-2)/i.test(model.id) ||
+    /^(?:qwen3(?:\.\d+)?@|gemma4(?:-e)?@|inkling2@)/i.test(
+      model.template_revision,
+    ));
 
 const hasAssistantReasoning = (message: ChatMessage): boolean => {
   const fields = message as {

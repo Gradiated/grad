@@ -631,13 +631,13 @@ describe("fair queue over HTTP", () => {
         })
       ).body.warnings.filter((w) => w.includes("CPU-only"));
     // No worker online yet: nothing to say.
-    expect(await warnings("qwen/qwen3-8b")).toEqual([]);
+    expect(await warnings("qwen/qwen3.5-9b")).toEqual([]);
     await new FakeWorker(t, "local-cpu-trainer").claim({
       kinds: ["train"],
       device: "cpu",
     });
-    const [warning] = await warnings("qwen/qwen3-8b");
-    expect(warning).toContain("qwen/qwen3-8b is sized for a GPU");
+    const [warning] = await warnings("qwen/qwen3.5-9b");
+    expect(warning).toContain("qwen/qwen3.5-9b is sized for a GPU");
     expect(warning).toContain("grad-trainer-gpu pane");
     expect(await warnings("test/tiny-qwen3")).toEqual([]);
     // A GPU worker online: the run will land there.
@@ -646,7 +646,7 @@ describe("fair queue over HTTP", () => {
       device: "gpu",
       gpu: { name: "NVIDIA H100", memory_gb: 80 },
     });
-    expect(await warnings("qwen/qwen3-8b")).toEqual([]);
+    expect(await warnings("qwen/qwen3.5-9b")).toEqual([]);
   });
 
   it("shows the queue position, the cap reason and the GPU reason on the run", async () => {

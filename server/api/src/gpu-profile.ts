@@ -36,48 +36,9 @@ const DEV_PROFILE: GpuProfile = {
 };
 
 const PROFILES: Record<string, GpuProfile> = {
-  // Measured on an H100 80 GB (r7): train_tokens_per_s is the median SFT step rate; load_s
-  // is create-to-first-step plus last-step-to-completed through the stack, less the final
-  // eval (8B, 14B and the 0.6B router measured, the rest interpolated).
-  "qwen/qwen3-0.6b": {
-    weights_gb: 1.5,
-    train_tokens_per_s: 19_700,
-    load_s: 25,
-    checkpoint_s: 1,
-  },
-  "qwen/qwen3-1.7b": {
-    weights_gb: 4.1,
-    train_tokens_per_s: 13_700,
-    load_s: 35,
-    checkpoint_s: 1,
-  },
-  "qwen/qwen3-4b": {
-    weights_gb: 8.8,
-    train_tokens_per_s: 7_500,
-    load_s: 55,
-    checkpoint_s: 1,
-  },
-  "qwen/qwen3-8b": {
-    weights_gb: 16.4,
-    train_tokens_per_s: 5_500,
-    load_s: 95,
-    checkpoint_s: 1,
-  },
-  "qwen/qwen3-14b": {
-    weights_gb: 29.5,
-    train_tokens_per_s: 3_600,
-    load_s: 135,
-    checkpoint_s: 2,
-  },
-  "qwen/qwen3-32b": {
-    weights_gb: 65.5,
-    train_tokens_per_s: 1_600,
-    load_s: 250,
-    checkpoint_s: 3,
-  },
   // p4 (H100 80 GB): train_tokens_per_s is the median step rate through the stack (batch 32,
   // fla-core kernels for Qwen3.5+, which train on padded rows); load_s is claim-to-first-step plus
-  // last-step-to-completed (warm page cache). 35B-A3B: in-process probe; 31B is eval-only.
+  // last-step-to-completed (warm page cache).
   "qwen/qwen3.5-0.8b": {
     weights_gb: 1.7,
     train_tokens_per_s: 15_600,
@@ -108,41 +69,13 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 85,
     checkpoint_s: 3,
   },
-  "qwen/qwen3.6-35b-a3b": {
-    weights_gb: 71.9,
-    train_tokens_per_s: 4_400,
-    load_s: 80,
-    checkpoint_s: 3,
-  },
-  "google/gemma-4-e2b-it": {
-    weights_gb: 10.2,
-    train_tokens_per_s: 8_000,
-    load_s: 30,
-    checkpoint_s: 1,
-  },
-  "google/gemma-4-e4b-it": {
-    weights_gb: 16.0,
-    train_tokens_per_s: 5_500,
-    load_s: 35,
-    checkpoint_s: 1,
-  },
-  "google/gemma-4-12b-it": {
-    weights_gb: 23.9,
-    train_tokens_per_s: 2_900,
-    load_s: 60,
-    checkpoint_s: 2,
-  },
-  "google/gemma-4-26b-a4b-it": {
-    weights_gb: 51.6,
+  // Estimated for 26.4B total MoE (3.4B active / 5.4B effective active across 3 looped passes;
+  // ~20 GB NVFP4/MXFP8 checkpoint, ~52.8 GB BF16 equivalent).
+  "thinkingmachines/inkling-2-mini": {
+    weights_gb: 52.8,
     train_tokens_per_s: 4_600,
-    load_s: 35,
+    load_s: 40,
     checkpoint_s: 2,
-  },
-  "google/gemma-4-31b-it": {
-    weights_gb: 62.5,
-    train_tokens_per_s: 1_350,
-    load_s: 200,
-    checkpoint_s: 3,
   },
   // Forward only (frozen backbone, the decision recipe): the rate is Gemma 4 31B's SFT
   // rate, and RECIPE_SPEED.decision scales it.
@@ -157,16 +90,10 @@ const PROFILES: Record<string, GpuProfile> = {
   "test/tiny-qwen3": DEV_PROFILE,
   "test/tiny-qwen3-teacher": DEV_PROFILE,
   "test/tiny-bert": DEV_PROFILE,
-  "baai/bge-small-en-v1.5": {
-    weights_gb: 0.1,
-    train_tokens_per_s: 100_000,
-    load_s: 5,
-    checkpoint_s: 1,
-  },
 };
 
-/** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like an 8B. */
-const FALLBACK = PROFILES["qwen/qwen3-8b"] as GpuProfile;
+/** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like a 9B. */
+const FALLBACK = PROFILES["qwen/qwen3.5-9b"] as GpuProfile;
 
 /** Training throughput relative to SFT on the same base (derived from the recipes' passes). */
 const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {

@@ -262,7 +262,7 @@ export const DatasetRecordsPageSchema = z
 
 export const RenderDatasetRequestSchema = z
   .strictObject({
-    model: ModelIdSchema.default("qwen/qwen3-8b"),
+    model: ModelIdSchema.default("qwen/qwen3.5-9b"),
     train_on: z.enum(["last", "all_assistant"]).default("last"),
     thinking: z.enum(["auto", "on", "off"]).default("auto"),
     preserve_thinking: z.boolean().default(false),

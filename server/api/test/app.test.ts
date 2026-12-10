@@ -386,8 +386,15 @@ describe("grad-server HTTP API", () => {
     }>("/v1/base-models");
     expect(res.body.data.map((m) => m.id)).toContain("test/tiny-qwen3");
     expect(
-      res.body.data.find((m) => m.id === "baai/bge-small-en-v1.5")?.recipes,
-    ).toEqual(["embedding"]);
+      res.body.data.find((m) => m.id === "gradiated/linden-1")?.recipes,
+    ).toEqual(["decision"]);
+    expect(
+      res.body.data.find((m) => m.id === "thinkingmachines/inkling-2-mini")
+        ?.recipes,
+    ).toEqual(["distill", "dpo", "grpo", "reward", "sft"]);
+    expect(
+      res.body.data.find((m) => m.id === "qwen/qwen3.5-2b")?.recipes,
+    ).toEqual(["distill", "dpo", "grpo", "reward", "router", "sft"]);
   });
 
   it("gates run creation on billing and rejects wave 2 recipes", async () => {

@@ -129,7 +129,7 @@ describe("list filters: an eval's status and an artifact's name", () => {
     try {
       await seedDataset(h.t, "qa", qaRecords(2));
       const created = await h.t.json<{ id: string }>("/v1/evals", {
-        body: { models: ["qwen/qwen3-8b"], dataset: "qa", name: "nightly" },
+        body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", name: "nightly" },
       });
       expect(created.status).toBe(202);
       const ids = async (path: string) =>
@@ -139,7 +139,7 @@ describe("list filters: an eval's status and an artifact's name", () => {
       expect(await ids("/v1/evals?status=queued")).toEqual([created.body.id]);
       expect(await ids("/v1/evals?status=completed,failed")).toEqual([]);
       const other = await h.t.json<{ id: string }>("/v1/evals", {
-        body: { models: ["qwen/qwen3-8b"], dataset: "qa", name: "weekly" },
+        body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", name: "weekly" },
       });
       expect(await ids("/v1/evals?q=NIGHT")).toEqual([created.body.id]);
       expect(await ids(`/v1/evals?q=${other.body.id}`)).toEqual([

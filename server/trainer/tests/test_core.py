@@ -221,6 +221,16 @@ class ModelResolutionTests(TempDirCase):
         self.addCleanup(patcher.stop)
         for var in ("GRAD_MODEL_PATHS", "GRAD_MODELS_MIRROR", "HF_HUB_OFFLINE", "GRAD_OFFLINE", "TRANSFORMERS_OFFLINE", "GRAD_DEV_MODELS", "GRAD_DEV_MODELS_DIR"):
             os.environ.pop(var, None)
+        cache = str(self.tmpdir())
+        os.environ["HF_HUB_CACHE"] = cache
+        try:
+            import huggingface_hub.constants as hf_constants
+        except ImportError:
+            pass
+        else:
+            hf_cache_patcher = mock.patch.object(hf_constants, "HF_HUB_CACHE", cache)
+            hf_cache_patcher.start()
+            self.addCleanup(hf_cache_patcher.stop)
 
     def model_dir(self, model_type: str = "qwen3") -> Path:
         path = self.tmpdir()
@@ -229,9 +239,9 @@ class ModelResolutionTests(TempDirCase):
 
     def test_model_paths_override(self) -> None:
         path = self.model_dir()
-        os.environ["GRAD_MODEL_PATHS"] = json.dumps({"Qwen/Qwen3-8B": "unused", "qwen/qwen3-8b": str(path)})
-        resolved = resolve_model("Qwen/Qwen3-8b")
-        self.assertEqual((resolved.path, resolved.repo, resolved.source), (path, "Qwen/Qwen3-8B", "path"))
+        os.environ["GRAD_MODEL_PATHS"] = json.dumps({"Qwen/Qwen3.5-9B": "unused", "qwen/qwen3.5-9b": str(path)})
+        resolved = resolve_model("Qwen/Qwen3.5-9b")
+        self.assertEqual((resolved.path, resolved.repo, resolved.source), (path, "Qwen/Qwen3.5-9B", "path"))
         enc = self.model_dir("bert")
         os.environ["GRAD_MODEL_PATHS"] = json.dumps({"my/encoder": str(enc)})
         self.assertEqual(resolve_model("my/encoder").family, "encoder")
@@ -246,22 +256,22 @@ class ModelResolutionTests(TempDirCase):
 
     def test_mirror_directory_by_id_or_repo(self) -> None:
         mirror = self.tmpdir()
-        (mirror / "qwen" / "qwen3-0.6b").mkdir(parents=True)
-        (mirror / "qwen" / "qwen3-0.6b" / "config.json").write_text("{}")
-        (mirror / "BAAI" / "bge-small-en-v1.5").mkdir(parents=True)
-        (mirror / "BAAI" / "bge-small-en-v1.5" / "config.json").write_text('{"model_type": "bert"}')
+        (mirror / "qwen" / "qwen3.5-0.8b").mkdir(parents=True)
+        (mirror / "qwen" / "qwen3.5-0.8b" / "config.json").write_text("{}")
+        (mirror / "thinkingmachines" / "Inkling-2-Mini").mkdir(parents=True)
+        (mirror / "thinkingmachines" / "Inkling-2-Mini" / "config.json").write_text("{}")
         os.environ["GRAD_MODELS_MIRROR"] = str(mirror)
         os.environ["GRAD_OFFLINE"] = "1"
-        self.assertEqual(resolve_model("qwen/qwen3-0.6b").source, "mirror")
-        self.assertEqual(resolve_model("baai/bge-small-en-v1.5").family, "encoder")
+        self.assertEqual(resolve_model("qwen/qwen3.5-0.8b").source, "mirror")
+        self.assertEqual(resolve_model("thinkingmachines/inkling-2-mini").source, "mirror")
         with self.assertRaisesRegex(ModelUnavailableError, "offline"):
-            resolve_model("qwen/qwen3-8b")
+            resolve_model("qwen/qwen3.5-9b")
         # r8 P2-22: a model id never reaches outside the mirror.
         private = mirror.parent / f"{mirror.name}-private"
         private.mkdir()
         self.addCleanup(shutil.rmtree, private, True)
         (private / "config.json").write_text("{}")
-        for model_id in (f"../{private.name}", f"x/../../{private.name}", str(private), "qwen//qwen3-0.6b"):
+        for model_id in (f"../{private.name}", f"x/../../{private.name}", str(private), "qwen//qwen3.5-0.8b"):
             with self.subTest(model_id=model_id), self.assertRaises(ModelUnavailableError):
                 resolve_model(model_id)
 
@@ -312,8 +322,8 @@ class ModelResolutionTests(TempDirCase):
         snap.mkdir(parents=True)
         (snap / "config.json").write_text("{}")
         with mock.patch.object(huggingface_hub, "snapshot_download", return_value=str(snap)) as dl:
-            resolved = resolve_model("qwen/qwen3-8b")
-        self.assertEqual((resolved.repo, resolved.revision, resolved.source), ("Qwen/Qwen3-8B", "abc123", "hub"))
+            resolved = resolve_model("qwen/qwen3.5-9b")
+        self.assertEqual((resolved.repo, resolved.revision, resolved.source), ("Qwen/Qwen3.5-9B", "abc123", "hub"))
         self.assertFalse(dl.call_args.kwargs["local_files_only"])
         self.assertIsNone(dl.call_args.kwargs["revision"])
         with mock.patch.object(huggingface_hub, "snapshot_download", return_value=str(snap)) as dl:
@@ -321,7 +331,7 @@ class ModelResolutionTests(TempDirCase):
         self.assertEqual(dl.call_args.kwargs["revision"], "eba925a94f6308f486334be5669399bd620f8fce")
         with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=OSError("boom")):
             with self.assertRaisesRegex(ModelUnavailableError, "download from the Hugging Face Hub failed") as ctx:
-                resolve_model("qwen/qwen3-8b")
+                resolve_model("qwen/qwen3.5-9b")
         # A network failure may pass: the worker hands the attempt back instead of failing the run.
         self.assertTrue(ctx.exception.transient)
         from huggingface_hub.errors import GatedRepoError
@@ -329,17 +339,17 @@ class ModelResolutionTests(TempDirCase):
         gated = GatedRepoError("gated", response=mock.Mock(status_code=403))
         with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=gated):
             with self.assertRaises(ModelUnavailableError) as ctx:
-                resolve_model("qwen/qwen3-8b")
+                resolve_model("qwen/qwen3.5-9b")
         self.assertFalse(ctx.exception.transient)
         os.environ["HF_HUB_OFFLINE"] = "1"
         self.assertTrue(is_offline())
         with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=OSError("missing")):
             with self.assertRaisesRegex(ModelUnavailableError, "offline mode") as ctx:
-                resolve_model("qwen/qwen3-8b")
+                resolve_model("qwen/qwen3.5-9b")
         self.assertFalse(ctx.exception.transient)
 
     def test_s3_mirror(self) -> None:
-        objects = {"models/qwen/qwen3-4b/config.json": b"{}", "models/qwen/qwen3-4b/model.safetensors": b"w"}
+        objects = {"models/qwen/qwen3.5-4b/config.json": b"{}", "models/qwen/qwen3.5-4b/model.safetensors": b"w"}
 
         class FakeClient:
             def get_paginator(self, _name):
@@ -355,20 +365,20 @@ class ModelResolutionTests(TempDirCase):
         os.environ.update({"GRAD_MODELS_MIRROR": "s3://bucket/models", "GRAD_MODELS_CACHE": str(cache), "GRAD_OFFLINE": "1"})
         fake = types.SimpleNamespace(client=lambda _name: FakeClient())
         with mock.patch.dict(sys.modules, {"boto3": fake}):
-            resolved = resolve_model("qwen/qwen3-4b")
-            self.assertEqual(resolved.path, cache / "qwen/qwen3-4b")
+            resolved = resolve_model("qwen/qwen3.5-4b")
+            self.assertEqual(resolved.path, cache / "qwen/qwen3.5-4b")
             self.assertEqual((resolved.path / "model.safetensors").read_bytes(), b"w")
             with self.assertRaisesRegex(ModelUnavailableError, "offline"):
-                resolve_model("qwen/qwen3-14b")
+                resolve_model("qwen/qwen3.5-9b")
         shutil.rmtree(cache)
         with mock.patch.dict(sys.modules, {"boto3": None}):
             with self.assertRaisesRegex(ModelUnavailableError, "boto3"):
-                resolve_model("qwen/qwen3-4b")
+                resolve_model("qwen/qwen3.5-4b")
 
     def test_s3_mirror_sync_cut_short_is_finished_and_concurrent_syncs_download_once(self) -> None:
         import threading
 
-        objects = {"models/qwen/qwen3-4b/config.json": b"{}", "models/qwen/qwen3-4b/model.safetensors": b"weights"}
+        objects = {"models/qwen/qwen3.5-4b/config.json": b"{}", "models/qwen/qwen3.5-4b/model.safetensors": b"weights"}
         downloads: list[str] = []
         state = {"fail": True}
 
@@ -390,20 +400,20 @@ class ModelResolutionTests(TempDirCase):
         os.environ.update({"GRAD_MODELS_MIRROR": "s3://bucket/models", "GRAD_MODELS_CACHE": str(cache), "GRAD_OFFLINE": "1"})
         with mock.patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _name: FakeClient())}):
             with self.assertRaises(OSError):
-                resolve_model("qwen/qwen3-4b")
-            self.assertTrue((cache / "qwen/qwen3-4b/config.json").is_file())
+                resolve_model("qwen/qwen3.5-4b")
+            self.assertTrue((cache / "qwen/qwen3.5-4b/config.json").is_file())
             state["fail"] = False
             downloads.clear()
             results: list[Path] = []
-            threads = [threading.Thread(target=lambda: results.append(resolve_model("qwen/qwen3-4b").path)) for _ in range(4)]
+            threads = [threading.Thread(target=lambda: results.append(resolve_model("qwen/qwen3.5-4b").path)) for _ in range(4)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
-        self.assertEqual(results, [cache / "qwen/qwen3-4b"] * 4)
-        self.assertEqual((cache / "qwen/qwen3-4b/model.safetensors").read_bytes(), b"weights")
-        self.assertEqual(downloads, ["models/qwen/qwen3-4b/model.safetensors"])  # once, and config.json kept
-        self.assertEqual(sorted(p.name for p in (cache / "qwen/qwen3-4b").iterdir()), [".grad_synced", "config.json", "model.safetensors"])
+        self.assertEqual(results, [cache / "qwen/qwen3.5-4b"] * 4)
+        self.assertEqual((cache / "qwen/qwen3.5-4b/model.safetensors").read_bytes(), b"weights")
+        self.assertEqual(downloads, ["models/qwen/qwen3.5-4b/model.safetensors"])  # once, and config.json kept
+        self.assertEqual(sorted(p.name for p in (cache / "qwen/qwen3.5-4b").iterdir()), [".grad_synced", "config.json", "model.safetensors"])
 
     def test_waiting_on_a_stuck_model_sync_hands_the_attempt_back(self) -> None:
         import fcntl
@@ -413,11 +423,11 @@ class ModelResolutionTests(TempDirCase):
         cache = self.tmpdir()
         os.environ.update({"GRAD_MODELS_MIRROR": "s3://bucket/models", "GRAD_MODELS_CACHE": str(cache), "GRAD_OFFLINE": "1"})
         (cache / "qwen").mkdir()
-        with open(cache / "qwen" / ".qwen3-4b.lock", "a") as held:  # another worker, alive but stuck
+        with open(cache / "qwen" / ".qwen3.5-4b.lock", "a") as held:  # another worker, alive but stuck
             fcntl.flock(held, fcntl.LOCK_EX)
             with mock.patch.object(models, "SYNC_LOCK_TIMEOUT_S", 0.2), mock.patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=lambda _name: None)}):
                 with self.assertRaisesRegex(ModelUnavailableError, "has been syncing") as ctx:
-                    resolve_model("qwen/qwen3-4b")
+                    resolve_model("qwen/qwen3.5-4b")
         self.assertTrue(ctx.exception.transient)
 
 

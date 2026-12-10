@@ -303,7 +303,7 @@ describe("eval worker credential faults", () => {
 
   const request = (raw: Record<string, unknown>) =>
     PlanEvalRequestSchema.parse({
-      models: ["qwen/qwen3-8b"],
+      models: ["qwen/qwen3.5-9b"],
       dataset: "qa",
       ...raw,
     });
@@ -335,7 +335,7 @@ describe("eval worker credential faults", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(6));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer" }));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
@@ -369,7 +369,7 @@ describe("eval worker credential faults", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(40));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer", delayMs: 2 }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer", delayMs: 2 }));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,

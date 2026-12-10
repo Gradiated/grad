@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import { createModelCatalog } from "../src/catalog.js";
 import { parseServerEnvironment } from "../src/environment.js";
-import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
+import {
+  makeTestApp,
+  TINY_MODELS_JSON,
+  WORKSPACE_A,
+  type TestApp,
+} from "./fixtures/app.js";
 import { qaRecords, seedArtifact, seedDataset } from "./fixtures/evals.js";
 import {
   createSftRun,
@@ -121,13 +127,31 @@ describe("Phase 9 Wave 1B wire features", () => {
   });
 
   it("supports mode=sample trainers including eval-only models, rejects training ops with 422 sample_only_trainer, and parks without a checkpoint", async () => {
-    t = await makeTestApp({ settings: { maxAttempts: 3 } });
+    t = await makeTestApp({
+      settings: { maxAttempts: 3 },
+      catalog: createModelCatalog(
+        JSON.stringify([
+          ...JSON.parse(TINY_MODELS_JSON),
+          {
+            id: "test/eval-only-32b",
+            hf_repo: null,
+            family: "llm",
+            adapters: ["lora"],
+            price_per_million_tokens_usd: 1.2,
+            max_context_tokens: 32_768,
+            template_revision: "qwen3@3",
+            calibrated_lrs: {},
+            min_gpu_memory_gb: 96,
+          },
+        ]),
+      ),
+    });
     const worker = new FakeWorker(t);
 
-    // Eval-only model (qwen/qwen3-32b) fails in train mode, succeeds in sample mode
+    // Eval-only model fails in train mode, succeeds in sample mode
     const trainEvalOnly = await t.json<{ code: string }>("/v1/trainers", {
       method: "POST",
-      body: { model: "qwen/qwen3-32b", max_cost_usd: 1, mode: "train" },
+      body: { model: "test/eval-only-32b", max_cost_usd: 1, mode: "train" },
     });
     expect([trainEvalOnly.status, trainEvalOnly.body.code]).toEqual([
       422,
@@ -138,12 +162,12 @@ describe("Phase 9 Wave 1B wire features", () => {
       "/v1/trainers",
       {
         method: "POST",
-        body: { model: "qwen/qwen3-32b", max_cost_usd: 1, mode: "sample" },
+        body: { model: "test/eval-only-32b", max_cost_usd: 1, mode: "sample" },
       },
     );
     expect(sampler32b.status).toBe(202);
     expect(sampler32b.body.mode).toBe("sample");
-    expect(sampler32b.body.name).toBe("qwen3-32b-sampler");
+    expect(sampler32b.body.name).toBe("eval-only-32b-sampler");
     await t.json(`/v1/trainers/${sampler32b.body.id}/close`, {
       method: "POST",
       body: { abort: true },
@@ -608,7 +632,7 @@ describe("Phase 9 Wave 1B wire features", () => {
       {
         body: {
           name: "console-eval",
-          models: ["qwen/qwen3-8b"],
+          models: ["qwen/qwen3.5-9b"],
           dataset: "ds-console",
         },
       },

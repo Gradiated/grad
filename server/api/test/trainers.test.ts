@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { createModelCatalog } from "../src/catalog.js";
 import {
   ADMIN_KEY,
   makeTestApp,
@@ -641,17 +642,35 @@ describe("trainers", () => {
   });
 
   it("returns 422 trainer_unsupported_model when opening a Trainer on an encoder model", async () => {
-    for (const model of ["baai/bge-small-en-v1.5", "baai/bge-m3"]) {
-      const res = await t.json<{ code: string; detail: string }>(
+    const encApp = await makeTestApp({
+      catalog: createModelCatalog(
+        JSON.stringify([
+          {
+            id: "test/tiny-bert",
+            hf_repo: null,
+            family: "encoder",
+            adapters: ["encoder_full"],
+            price_per_million_tokens_usd: 0.08,
+            max_context_tokens: 512,
+            template_revision: "bge@1",
+            calibrated_lrs: { embedding: 2e-5 },
+          },
+        ]),
+      ),
+    });
+    try {
+      const res = await encApp.json<{ code: string; detail: string }>(
         "/v1/trainers",
         {
           method: "POST",
-          body: { model, max_cost_usd: 1 },
+          body: { model: "test/tiny-bert", max_cost_usd: 1 },
         },
       );
       expect(res.status).toBe(422);
       expect(res.body.code).toBe("trainer_unsupported_model");
       expect(res.body.detail).toContain("EmbeddingRecipe");
+    } finally {
+      await encApp.close();
     }
   });
 

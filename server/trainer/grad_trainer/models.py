@@ -39,13 +39,7 @@ class CatalogModel:
 
 
 BUILTIN_MODELS: dict[str, CatalogModel] = {
-    "qwen/qwen3-0.6b": CatalogModel("Qwen/Qwen3-0.6B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-1.7b": CatalogModel("Qwen/Qwen3-1.7B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-4b": CatalogModel("Qwen/Qwen3-4B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-8b": CatalogModel("Qwen/Qwen3-8B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-14b": CatalogModel("Qwen/Qwen3-14B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
-    # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
+    # Multimodal checkpoints (LoRA on language decoder; frozen vision towers).
     "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
     # Pinned: the router recipe's backbone (recipes/router.py), which Gradiated Cloud serves at this commit.
     "qwen/qwen3.5-2b": CatalogModel(
@@ -54,19 +48,15 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
-    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1", ("text", "image")),
-    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
-    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
-    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "thinkingmachines/inkling-2-mini": CatalogModel(
+        "thinkingmachines/Inkling-2-Mini", "causal_lm", "inkling2@1", ("text", "image")
+    ),
     # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
     # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
     # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.
     "gradiated/linden-1": CatalogModel(
         "gradiated/linden-1", "causal_lm", "gemma4@1", ("text",), "eba925a94f6308f486334be5669399bd620f8fce"
     ),
-    "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
 }
 
 _ENCODER_TYPES = {"bert", "roberta", "xlm-roberta", "distilbert", "electra", "deberta-v2", "modernbert"}

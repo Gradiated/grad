@@ -43,11 +43,8 @@ JUDGE_ID = "test/tiny-judge"
 CHAT_MODELS = tuple(m for m in dev_models.DEV_MODELS if m != dev_models.BERT_ID)
 #: Small real catalog causal LMs (<= 2B) that dev_inference can also serve locally when available.
 SMALL_CATALOG_MODELS: tuple[str, ...] = (
-    "qwen/qwen3-0.6b",
-    "qwen/qwen3-1.7b",
     "qwen/qwen3.5-0.8b",
     "qwen/qwen3.5-2b",
-    "google/gemma-4-e2b-it",
 )
 SERVABLE_FORMATS = ("peft_lora", "merged_safetensors")
 CONTEXT_TOKENS = 512

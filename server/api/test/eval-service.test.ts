@@ -45,14 +45,14 @@ describe("eval service", () => {
       await expect(
         t.services.evals.plan(
           WORKSPACE_A,
-          request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+          request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
         ),
       ).rejects.toMatchObject({ status: 501, code: "inference_unavailable" });
       await expect(
         createEval(
           t.services.evals,
           WORKSPACE_A,
-          request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+          request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
         ),
       ).rejects.toMatchObject({ status: 501, code: "inference_unavailable" });
     } finally {
@@ -88,14 +88,14 @@ describe("eval service", () => {
     await expect(
       evals.plan(
         WORKSPACE_A,
-        request({ models: ["qwen/qwen3-8b"], dataset: "missing" }),
+        request({ models: ["qwen/qwen3.5-9b"], dataset: "missing" }),
       ),
     ).rejects.toMatchObject({ status: 404 });
     await expect(
       evals.plan(
         WORKSPACE_A,
         request({
-          models: ["qwen/qwen3-8b"],
+          models: ["qwen/qwen3.5-9b"],
           dataset: "qa",
           rubric: [
             { name: "a", kind: "validator", validator: "json" },
@@ -118,14 +118,14 @@ describe("eval service", () => {
     const plan = await t.services.evals.plan(
       WORKSPACE_A,
       request({
-        models: ["qwen/qwen3-8b", "test/tiny-qwen3"],
-        baseline: "qwen/qwen3-32b",
+        models: ["qwen/qwen3.5-9b", "test/tiny-qwen3"],
+        baseline: "qwen/qwen3.8-27b",
         dataset: "qa",
         dataset_version: 1,
         samples: 2,
         limit: 3,
         rubric: [
-          { name: "j", kind: "judge", model: "qwen/qwen3-32b" },
+          { name: "j", kind: "judge", model: "qwen/qwen3.8-27b" },
           { name: "fn", kind: "code" },
         ],
       }),
@@ -135,7 +135,7 @@ describe("eval service", () => {
     expect(plan.estimated_model_calls).toBe(12);
     expect(plan.estimated_judge_calls).toBe(12);
     expect(plan.estimated_cost_usd).toBeGreaterThan(0);
-    expect(plan.judge_models).toEqual(["qwen/qwen3-32b"]);
+    expect(plan.judge_models).toEqual(["qwen/qwen3.8-27b"]);
     expect(plan.local_scorers).toEqual(["fn"]);
     expect(plan.pass_threshold).toBe(0.5);
     expect(plan.warnings.join("\n")).toMatch(/baseline/);
@@ -143,7 +143,11 @@ describe("eval service", () => {
 
     const all = await t.services.evals.plan(
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa", dataset_version: 1 }),
+      request({
+        models: ["qwen/qwen3.5-9b"],
+        dataset: "qa",
+        dataset_version: 1,
+      }),
     );
     expect(all.estimated_tasks).toBe(4);
     expect(all.pass_threshold).toBe(1);
@@ -154,14 +158,14 @@ describe("eval service", () => {
     await seedDataset(t, "empty", [{ id: "x", query: "q", positive: "p" }]);
     const empty = await t.services.evals.plan(
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "empty" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "empty" }),
     );
     expect(empty.warnings.join("\n")).toMatch(/nothing would be evaluated/);
     await expect(
       createEval(
         t.services.evals,
         WORKSPACE_A,
-        request({ models: ["qwen/qwen3-8b"], dataset: "empty" }),
+        request({ models: ["qwen/qwen3.5-9b"], dataset: "empty" }),
       ),
     ).rejects.toMatchObject({ status: 422, code: "empty_eval" });
   });
@@ -172,15 +176,15 @@ describe("eval service", () => {
     await seedDataset(t, "qa", qaRecords(6));
     const artifact = await seedArtifact(t, "tuned");
     fake.setModel(artifact.id, goldResponder);
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "wrong" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "wrong" }));
 
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
       request({
         name: "gold-check",
-        models: ["qwen/qwen3-8b", "tuned@latest"],
-        baseline: "qwen/qwen3-8b",
+        models: ["qwen/qwen3.5-9b", "tuned@latest"],
+        baseline: "qwen/qwen3.5-9b",
         dataset: "qa",
         rubric: exactRubric,
       }),
@@ -199,7 +203,7 @@ describe("eval service", () => {
     const done = await t.services.evals.get(WORKSPACE_A, created.id);
     expect(done.status).toBe("completed");
     expect(done.progress.generated).toBe(12);
-    const base = done.summary.find((s) => s.model === "qwen/qwen3-8b");
+    const base = done.summary.find((s) => s.model === "qwen/qwen3.5-9b");
     const tuned = done.summary.find((s) => s.model === "tuned@latest");
     expect(base?.overall).toBe(0);
     expect(tuned?.overall).toBe(1);
@@ -221,7 +225,7 @@ describe("eval service", () => {
       created.id,
       {
         limit: 50,
-        model: "qwen/qwen3-8b",
+        model: "qwen/qwen3.5-9b",
       },
     );
     expect(failures.data).toHaveLength(6);
@@ -246,20 +250,20 @@ describe("eval service", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-32b", judgeResponder(0.8));
+    fake.setModel("qwen/qwen3.8-27b", judgeResponder(0.8));
 
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
       request({
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         samples: 2,
         rubric: [
           {
             name: "quality",
             kind: "judge",
-            model: "qwen/qwen3-32b",
+            model: "qwen/qwen3.8-27b",
             prompt: "Be strict.",
           },
         ],
@@ -271,11 +275,11 @@ describe("eval service", () => {
     expect(done.summary[0]?.overall).toBe(0.8);
     expect(done.summary[0]?.pass_at_k).toEqual({ "pass@1": 1, "pass@2": 1 });
     const judgeCalls = fake.requests.filter(
-      (r) => r.model === "qwen/qwen3-32b",
+      (r) => r.model === "qwen/qwen3.8-27b",
     );
     expect(judgeCalls).toHaveLength(6);
     expect(String(judgeCalls[0]?.messages[1]?.content)).toContain("Be strict.");
-    expect(done.judge_models).toEqual(["qwen/qwen3-32b"]);
+    expect(done.judge_models).toEqual(["qwen/qwen3.8-27b"]);
   });
 
   it("waits in awaiting_scores for local code scorers and aggregates once all are posted", async () => {
@@ -287,7 +291,7 @@ describe("eval service", () => {
       evals,
       WORKSPACE_A,
       request({
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         rubric: [
           { name: "nonempty", kind: "validator", validator: "non_empty" },
@@ -375,12 +379,12 @@ describe("eval service", () => {
     const scored = await createEval(
       evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa", rubric }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa", rubric }),
     );
     const abandoned = await createEval(
       evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa", rubric }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa", rubric }),
     );
     await h.worker.drain();
 
@@ -412,11 +416,11 @@ describe("eval service", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(2));
-    fake.setModel("qwen/qwen3-8b", () => ({ status: 500 }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ status: 500 }));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     await h.worker.drain();
     const failed = await t.services.evals.get(WORKSPACE_A, created.id);
@@ -433,7 +437,7 @@ describe("eval service", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(2));
-    fake.setModel("qwen/qwen3-8b", (r) =>
+    fake.setModel("qwen/qwen3.5-9b", (r) =>
       JSON.stringify(r.messages).includes("question 1")
         ? { status: 400 }
         : { content: "ok" },
@@ -441,7 +445,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     await h.worker.drain();
     const done = await t.services.evals.get(WORKSPACE_A, created.id);
@@ -467,14 +471,14 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const dead = deadWorker(t);
     const crashed = await dead.claim(["eval"], 30);
     expect(crashed?.id).toBe(created.id);
     expect(crashed?.eval?.done).toEqual({});
     const pre = {
-      model: "qwen/qwen3-8b",
+      model: "qwen/qwen3.5-9b",
       task_index: 0,
       task_id: "q0",
       sample_index: 0,
@@ -511,7 +515,7 @@ describe("eval service", () => {
     expect(done.error).toBeNull();
     expect(done.progress.generated).toBe(4);
     expect(
-      fake.requests.filter((r) => r.model === "qwen/qwen3-8b"),
+      fake.requests.filter((r) => r.model === "qwen/qwen3.5-9b"),
     ).toHaveLength(2);
     // The dead attempt's late writes are refused: its lease is gone.
     await expect(dead.postOutputs(ref, { outputs: [pre] })).rejects.toThrow(
@@ -526,7 +530,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const evals = t.deps.store.evals;
     const insert = evals.insertOutputs.bind(evals);
@@ -552,7 +556,7 @@ describe("eval service", () => {
       const second = await createEval(
         t.services.evals,
         WORKSPACE_A,
-        request({ models: ["qwen/qwen3-8b"], dataset: "qa", name: "down" }),
+        request({ models: ["qwen/qwen3.5-9b"], dataset: "qa", name: "down" }),
       );
       resets = Infinity;
       expect(await h.worker.drain()).toBe(3);
@@ -571,7 +575,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     await deadWorker(t).claim(["eval"], 30);
     t.clock.advanceSeconds(41);
@@ -588,7 +592,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const dead = deadWorker(t);
     await dead.claim(["eval"], 30);
@@ -629,7 +633,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const cancelled = await t.services.evals.cancel(WORKSPACE_A, created.id);
     expect(cancelled.status).toBe("cancelled");
@@ -653,7 +657,7 @@ describe("eval service", () => {
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const running = h.worker.run(5);
     const deadline = Date.now() + 5000;
@@ -671,11 +675,11 @@ describe("eval service", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "slow", delayMs: 150 }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "slow", delayMs: 150 }));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
-      request({ models: ["qwen/qwen3-8b"], dataset: "qa" }),
+      request({ models: ["qwen/qwen3.5-9b"], dataset: "qa" }),
     );
     const running = h.worker.run(5);
     // Stop while all three calls are in flight.
@@ -697,7 +701,7 @@ describe("eval service", () => {
       (await t.services.evals.get(WORKSPACE_A, created.id)).progress.generated,
     ).toBe(3);
 
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "fast" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "fast" }));
     const next = startEvalWorker(t, fakeInference(fake));
     try {
       expect(await next.drain()).toBe(1);

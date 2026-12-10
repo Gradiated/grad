@@ -90,11 +90,15 @@ describe("usage summary and filters (GET /v1/usage/summary, GET /v1/usage)", () 
     await seedDataset(t, "prompts", qaRecords(3));
     const sft = await createSftRun(t, { name: "support-sft" });
     const plain = await t.json<{ id: string }>("/v1/evals", {
-      body: { name: "nightly", models: ["qwen/qwen3-8b"], dataset: "prompts" },
+      body: {
+        name: "nightly",
+        models: ["qwen/qwen3.5-9b"],
+        dataset: "prompts",
+      },
     });
     const scoring = await t.json<{ id: string }>("/v1/datasets/prompts/score", {
       body: {
-        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3-32b" }],
+        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3.8-27b" }],
       },
     });
     const router = await t.json<{
@@ -107,8 +111,8 @@ describe("usage summary and filters (GET /v1/usage/summary, GET /v1/usage)", () 
         recipe: {
           kind: "router",
           model: "test/tiny-qwen3",
-          models: ["qwen/qwen3-8b", "qwen/qwen3-1.7b"],
-          rubric: [{ name: "ok", kind: "judge", model: "qwen/qwen3-32b" }],
+          models: ["qwen/qwen3.5-9b", "qwen/qwen3.5-2b"],
+          rubric: [{ name: "ok", kind: "judge", model: "qwen/qwen3.8-27b" }],
         },
       },
     });
@@ -122,7 +126,7 @@ describe("usage summary and filters (GET /v1/usage/summary, GET /v1/usage)", () 
         recipe: {
           kind: "distill",
           model: "test/tiny-qwen3",
-          teacher: "qwen/qwen3-32b",
+          teacher: "qwen/qwen3.8-27b",
           rollout: { kind: "off_policy", max_new_tokens: 64 },
         },
       },
@@ -200,11 +204,11 @@ describe("usage summary and filters (GET /v1/usage/summary, GET /v1/usage)", () 
     ]);
     const byModel = (await summary("?group_by=model")).body.groups;
     expect(byModel.map((g) => [g.key, g.tokens])).toEqual([
-      ["qwen/qwen3-32b", 500],
-      ["qwen/qwen3-1.7b, qwen/qwen3-8b", 400],
+      ["qwen/qwen3.8-27b", 500],
+      ["qwen/qwen3.5-2b, qwen/qwen3.5-9b", 400],
       ["test/tiny-qwen3", 1000],
       [expect.any(String), 300],
-      ["qwen/qwen3-8b", 200],
+      ["qwen/qwen3.5-9b", 200],
     ]);
   });
 

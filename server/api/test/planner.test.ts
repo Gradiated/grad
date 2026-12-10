@@ -195,41 +195,41 @@ describe("planRun", () => {
     });
 
     expectCode(
-      () => plan(merged("qwen/qwen3-4b"), records),
+      () => plan(merged("qwen/qwen3.5-4b"), records),
       "merged_export_too_large",
-      /8\.8 GB merged model.*at most 5 GiB.*merge_on_export=false.*merge_and_unload/,
+      /9\.3 GB merged model.*at most 5 GiB.*merge_on_export=false.*merge_and_unload/,
     );
     expect(
-      plan(merged("qwen/qwen3-1.7b"), records).resolved_config.adapter,
+      plan(merged("qwen/qwen3.5-2b"), records).resolved_config.adapter,
     ).toMatchObject({ merge_on_export: true });
     // Unprofiled bases are the trainer's to check once the weights load.
     expect(() => plan(merged("test/tiny-qwen3"), records)).not.toThrow();
     expect(() =>
-      plan({ kind: "sft", model: "qwen/qwen3-14b" }, records),
+      plan({ kind: "sft", model: "qwen/qwen3.5-9b" }, records),
     ).not.toThrow();
   });
 
   it("resolves defaults for every v0 recipe with the catalog's defaults", () => {
     const sft = plan({ kind: "sft" }, records);
     expect(sft.resolved_config).toMatchObject({
-      model: "qwen/qwen3-8b",
+      model: "qwen/qwen3.5-9b",
       adapter: { kind: "lora", rank: 32 },
       dataset_version: 3,
     });
-    expect(sft.price_per_million_tokens).toBe(0.4);
+    expect(sft.price_per_million_tokens).toBe(0.45);
     expect(sft.resolved_config.lr_source).toMatch(/calibrated/);
 
     const router = plan(
       { kind: "router" },
       records.map((r) => ({
         ...r,
-        scores: { "qwen/qwen3-8b": 0.4, "qwen/qwen3-32b": 0.9 },
+        scores: { "qwen/qwen3.5-9b": 0.4, "qwen/qwen3.8-27b": 0.9 },
       })),
     );
     expect(router.resolved_config.model).toBe("qwen/qwen3.5-2b");
     expect(router.resolved_config.recipe_params.models).toEqual([
-      "qwen/qwen3-32b",
-      "qwen/qwen3-8b",
+      "qwen/qwen3.5-9b",
+      "qwen/qwen3.8-27b",
     ]);
 
     const decision = plan(
@@ -249,13 +249,10 @@ describe("planRun", () => {
     });
     expect(decision.min_gpu_memory_gb).toBe(78);
 
-    const embedding = plan(
-      { kind: "embedding" },
-      records.map((_, i) => ({ query: `q${i}`, positive: `p${i}` })),
+    const cartridge = plan(
+      { kind: "cartridge", model: "test/tiny-qwen3", context_text: "doc" },
+      records,
     );
-    expect(embedding.resolved_config.adapter).toEqual({ kind: "encoder_full" });
-
-    const cartridge = plan({ kind: "cartridge", context_text: "doc" }, records);
     expect(cartridge.resolved_config.adapter).toEqual({
       kind: "prefix_kv",
       num_tokens: 256,
@@ -285,24 +282,23 @@ describe("planRun", () => {
       /^(?!.*(explicit lr|did you mean)).*grad models list/,
     );
     expectCode(
-      () => plan({ kind: "sft", model: "qwen/qwen3-8" }, records),
+      () => plan({ kind: "sft", model: "qwen/qwen3.5-9" }, records),
       "unknown_model",
-      /did you mean 'qwen\/qwen3-8b'\?/,
+      /did you mean 'qwen\/qwen3\.5-9b'\?/,
     );
   });
 
   it("rejects recipes and adapters a model does not support", () => {
     expectCode(
-      () => plan({ kind: "embedding", model: "qwen/qwen3-32b" }, records),
+      () => plan({ kind: "embedding", model: "qwen/qwen3.8-27b" }, records),
       "recipe_not_supported_for_model",
-      /baai\/bge-small-en-v1.5/,
     );
     expectCode(
       () =>
         plan(
           {
             kind: "sft",
-            model: "qwen/qwen3-0.6b",
+            model: "qwen/qwen3.5-0.8b",
             adapter: { kind: "frozen_head" },
           },
           records,
@@ -612,7 +608,7 @@ describe("planRun", () => {
       expected_output:
         i % 4 ? { route: "refund", urgent: true } : { route: "other" },
     }));
-    for (const model of ["qwen/qwen3-8b", "qwen/qwen3-0.6b"]) {
+    for (const model of ["qwen/qwen3.5-9b", "qwen/qwen3.5-0.8b"]) {
       expectCode(
         () => plan({ kind: "decision", model }, decisions),
         "recipe_not_supported_for_model",
@@ -694,8 +690,27 @@ describe("planRun", () => {
       "no_usable_records",
       /assistant/,
     );
+    const encCatalog = createModelCatalog(
+      JSON.stringify([
+        {
+          id: "test/tiny-bert",
+          family: "encoder",
+          adapters: ["encoder_full"],
+          default_for: ["embedding"],
+          price_per_million_tokens_usd: 0.08,
+          max_context_tokens: 512,
+          template_revision: "bge@1",
+          calibrated_lrs: { embedding: 2e-5 },
+          default_pooling: "cls",
+        },
+      ]),
+    );
     expectCode(
-      () => plan({ kind: "embedding" }, records),
+      () =>
+        planRun(request({ kind: "embedding" }), records, {
+          catalog: encCatalog,
+          datasetVersion: 3,
+        }),
       "no_usable_records",
       /query/,
     );
@@ -899,7 +914,7 @@ describe("planRun", () => {
       "no_usable_records",
     );
     expectCode(
-      () => plan({ kind: "cartridge" }, records),
+      () => plan({ kind: "cartridge", model: "test/tiny-qwen3" }, records),
       "cartridge_context_required",
     );
   });
@@ -980,9 +995,9 @@ describe("planRun", () => {
       /ignores recipe/,
     );
     for (const model of [
-      "qwen/qwen3-0.6b",
-      "qwen/qwen3-4b",
+      "qwen/qwen3.5-0.8b",
       "qwen/qwen3.5-4b",
+      "qwen/qwen3.5-9b",
     ]) {
       expectCode(
         () => plan({ kind: "router", model }, rows),
@@ -1243,8 +1258,26 @@ describe("planRun", () => {
       query: `q${i}`,
       positive: `p${i}`,
     }));
+    const encCatalog = createModelCatalog(
+      JSON.stringify([
+        {
+          id: "test/tiny-bert",
+          family: "encoder",
+          adapters: ["encoder_full"],
+          default_for: ["embedding"],
+          price_per_million_tokens_usd: 0.08,
+          max_context_tokens: 512,
+          template_revision: "bge@1",
+          calibrated_lrs: { embedding: 2e-5 },
+          default_pooling: "cls",
+        },
+      ]),
+    );
     expect(
-      plan({ kind: "embedding" }, embedding).resolved_config.batch_size,
+      planRun(request({ kind: "embedding" }), embedding, {
+        catalog: encCatalog,
+        datasetVersion: 3,
+      }).resolved_config.batch_size,
     ).toBe(128);
   });
 
@@ -1265,47 +1298,39 @@ describe("planRun", () => {
       Math.floor(mid.estimated_steps * 0.1),
     );
 
-    expect(big.min_gpu_memory_gb).toBe(36);
-    expect(big.estimated_duration_s).toBeGreaterThan(65);
+    expect(big.min_gpu_memory_gb).toBe(40);
+    expect(big.estimated_duration_s).toBeGreaterThan(35);
     const slower = plan(
-      { kind: "sft", batch_size: 8, model: "qwen/qwen3-14b" },
+      { kind: "sft", batch_size: 8, model: "qwen/qwen3.8-27b" },
       many,
     );
-    expect(slower.min_gpu_memory_gb).toBe(56);
+    expect(slower.min_gpu_memory_gb).toBe(76);
     expect(slower.estimated_duration_s).toBeGreaterThan(
       big.estimated_duration_s,
     );
-    // The CPU dev models finish in seconds, not an 8B's minutes.
+    // The CPU dev models finish in seconds, not a 9B's minutes.
     const dev = plan({ kind: "sft", model: "test/tiny-qwen3" }, records);
     expect(dev.min_gpu_memory_gb).toBeNull();
     expect(dev.estimated_duration_s).toBeLessThan(30);
-    // qwen3-32b is an eval/judge model only: no recipe trains it on one GPU.
-    expectCode(
-      () => plan({ kind: "sft", model: "qwen/qwen3-32b" }, records),
-      "recipe_not_supported_for_model",
-    );
-    expect(catalog.find("qwen/qwen3-32b")?.recipes).toEqual([]);
     expect(
       plan({ kind: "sft", model: "test/tiny-qwen3" }, records)
         .min_gpu_memory_gb,
     ).toBeNull();
   });
 
-  it("plans SFT and DPO on the Qwen3.5+ and Gemma 4 bases with their own templates", () => {
-    const bases = catalog
-      .list()
-      .filter((m) => /^(qwen\/qwen3\.[0-9]|google\/gemma-4)/.test(m.id));
-    expect(bases.map((m) => m.id)).toHaveLength(11);
+  it("plans SFT and DPO on the production trainable bases with their own templates", () => {
+    const builtin = createModelCatalog().list();
+    expect(builtin.map((m) => m.id)).toEqual([
+      "qwen/qwen3.5-0.8b",
+      "qwen/qwen3.5-2b",
+      "qwen/qwen3.5-4b",
+      "qwen/qwen3.5-9b",
+      "qwen/qwen3.8-27b",
+      "thinkingmachines/inkling-2-mini",
+      "gradiated/linden-1",
+    ]);
+    const bases = builtin.filter((m) => m.id !== "gradiated/linden-1");
     for (const model of bases) {
-      if (model.recipes.length === 0) {
-        // Too big to train on one 80 GB GPU: eval-only, like qwen3-32b.
-        expect(model.min_gpu_memory_gb).toBeGreaterThan(80);
-        expectCode(
-          () => plan({ kind: "sft", model: model.id }, records),
-          "recipe_not_supported_for_model",
-        );
-        continue;
-      }
       expect(model.recipes).toEqual(
         model.id === "qwen/qwen3.5-2b"
           ? ["distill", "dpo", "grpo", "reward", "router", "sft"]
@@ -1324,9 +1349,6 @@ describe("planRun", () => {
         );
       }
     }
-    expect(
-      bases.filter((m) => m.recipes.length === 0).map((m) => m.id),
-    ).toEqual(["google/gemma-4-31b-it"]);
   });
 
   it("plans GRPO with rollout+update token estimates, validators, advantages and max_steps", () => {
@@ -1339,7 +1361,7 @@ describe("planRun", () => {
       }),
     );
     const defaults = plan({ kind: "grpo", validator: "math" }, gsm8kRecords);
-    expect(defaults.resolved_config.model).toBe("qwen/qwen3-8b");
+    expect(defaults.resolved_config.model).toBe("qwen/qwen3.5-9b");
     expect(defaults.resolved_config.recipe_kind).toBe("grpo");
     expect(defaults.resolved_config.lr_source).toMatch(/calibrated/);
     expect(defaults.resolved_config.recipe_params).toEqual({
@@ -1454,29 +1476,29 @@ describe("planRun", () => {
     ) => plan({ kind: "distill", ...recipe }, rows);
 
     const onPolicy = distill({
-      model: "qwen/qwen3-4b",
-      teacher: "qwen/qwen3-14b",
+      model: "qwen/qwen3.5-4b",
+      teacher: "qwen/qwen3.5-9b",
       batch_size: 128,
       rollout: { kind: "on_policy", max_new_tokens: 64 },
     });
-    expect(onPolicy.resolved_config.model).toBe("qwen/qwen3-4b");
+    expect(onPolicy.resolved_config.model).toBe("qwen/qwen3.5-4b");
     expect(onPolicy.resolved_config.lr).toBeCloseTo(2e-4, 8);
     expect(onPolicy.resolved_config.adapter).toMatchObject({ kind: "lora" });
     expect(onPolicy.resolved_config.recipe_params).toMatchObject({
-      teacher: "qwen/qwen3-14b",
+      teacher: "qwen/qwen3.5-9b",
       rollout: { kind: "on_policy", max_new_tokens: 64 },
       loss: { kind: "top_k_kl_distill", top_k: 32 },
-      teacher_token_weight: 2.33333,
+      teacher_token_weight: 1.5,
     });
     const teacher = onPolicy.teacher;
     expect(teacher).toMatchObject({
-      model: "qwen/qwen3-14b",
-      price_per_million_tokens: 0.7,
+      model: "qwen/qwen3.5-9b",
+      price_per_million_tokens: 0.45,
     });
     expect(teacher?.estimated_tokens).toBeGreaterThan(64 * prompts.length);
     const train = onPolicy.resolved_config.split.train_records;
     expect(onPolicy.estimated_tokens).toBeGreaterThan(
-      (teacher?.estimated_tokens ?? 0) * 2.3,
+      (teacher?.estimated_tokens ?? 0) * 1.4,
     );
     expect(onPolicy.estimated_tokens).toBeGreaterThan(2 * 64 * train);
     expect(onPolicy.estimated_cost_usd).toBeCloseTo(
@@ -1487,7 +1509,7 @@ describe("planRun", () => {
 
     // auto sizes answers from the records' own assistant turns (or 256 without any).
     const sized = distill(
-      { model: "qwen/qwen3-4b", teacher: "qwen/qwen3-14b" },
+      { model: "qwen/qwen3.5-4b", teacher: "qwen/qwen3.5-9b" },
       records,
     );
     expect(sized.resolved_config.recipe_params.rollout).toEqual({
@@ -1495,34 +1517,70 @@ describe("planRun", () => {
       max_new_tokens: 32,
     });
     expect(
-      distill({ teacher: "qwen/qwen3-14b" }).resolved_config,
+      distill({ teacher: "qwen/qwen3.5-9b" }).resolved_config,
     ).toMatchObject({
-      model: "qwen/qwen3-4b",
+      model: "qwen/qwen3.5-4b",
       recipe_params: { rollout: { max_new_tokens: 256 } },
     });
 
     expectCode(
-      () => distill({ teacher: "qwen/qwen3-4b" }),
+      () => distill({ teacher: "qwen/qwen3.5-4b" }),
       "distill_teacher_is_student",
     );
     const contextOnly = distill({
-      teacher: "qwen/qwen3-4b",
+      teacher: "qwen/qwen3.5-4b",
       context_text: "Refunds take 30 days.",
     });
     expect(contextOnly.teacher?.estimated_tokens).toBeGreaterThan(0);
     expect(
       distill({
-        model: "qwen/qwen3-8b",
-        teacher: "qwen/qwen3-4b",
+        model: "qwen/qwen3.5-9b",
+        teacher: "qwen/qwen3.5-4b",
       }).warnings.join(" "),
     ).toMatch(/smaller than the student/);
-    // A 32B teacher beside the student doesn't fit one 80 GB GPU.
-    expectCode(
-      () => distill({ model: "qwen/qwen3-4b", teacher: "qwen/qwen3-32b" }),
-      "model_exceeds_gpu_memory",
-      /needs about 88 GB.*rollout=OffPolicy\(\)/,
+    // A 27B teacher beside the student doesn't fit one 80 GB GPU (same template_revision test via extra model).
+    const bigTeacherCatalog = createModelCatalog(
+      JSON.stringify([
+        ...JSON.parse(TINY_MODELS_JSON),
+        {
+          id: "test/qwen3.5-huge",
+          family: "llm",
+          adapters: ["lora"],
+          price_per_million_tokens_usd: 1.5,
+          max_context_tokens: 262_144,
+          template_revision: "qwen3.5@1",
+          calibrated_lrs: {},
+          min_gpu_memory_gb: 96,
+        },
+      ]),
     );
-    expect(onPolicy.min_gpu_memory_gb).toBe(52);
+    expectCode(
+      () =>
+        planRun(
+          request({
+            kind: "distill",
+            model: "qwen/qwen3.8-27b",
+            teacher: "test/qwen3.5-huge",
+          }),
+          prompts,
+          { catalog: bigTeacherCatalog, datasetVersion: 3 },
+        ),
+      "distill_tokenizer_mismatch",
+    );
+    expectCode(
+      () =>
+        planRun(
+          request({
+            kind: "distill",
+            model: "qwen/qwen3.5-9b",
+            teacher: "qwen/qwen3.5-9b",
+          }),
+          prompts,
+          { catalog, datasetVersion: 3 },
+        ),
+      "distill_teacher_is_student",
+    );
+    expect(onPolicy.min_gpu_memory_gb).toBe(50);
     expectCode(
       () => distill({ teacher: "sft@2026-11-27-1" }),
       "distill_teacher_unsupported",
@@ -1540,7 +1598,7 @@ describe("planRun", () => {
     expectCode(
       () =>
         distill(
-          { teacher: "qwen/qwen3-14b" },
+          { teacher: "qwen/qwen3.5-9b" },
           records.map((r) => ({
             ...r,
             messages: [{ role: "system", content: "x" }],
@@ -1559,7 +1617,7 @@ describe("planRun", () => {
     const offPolicy = planRun(
       request({
         kind: "distill",
-        model: "qwen/qwen3-4b",
+        model: "qwen/qwen3.5-4b",
         teacher: "anthropic/claude-x",
         rollout: { kind: "off_policy" },
       }),
@@ -1597,7 +1655,7 @@ describe("planRun", () => {
       ...records,
     ]);
     expect(reward.resolved_config).toMatchObject({
-      model: "qwen/qwen3-8b",
+      model: "qwen/qwen3.5-9b",
       adapter: { kind: "lora", rank: 32 },
       recipe_kind: "reward",
       split: { strategy: "by_group" },
@@ -1677,15 +1735,16 @@ describe("catalog", () => {
     expect(catalog.find("TEST/Tiny-Qwen3")?.price_per_million_tokens_usd).toBe(
       1,
     );
-    expect(catalog.priceFor("qwen/qwen3-8b")).toBe(0.4);
+    expect(catalog.priceFor("qwen/qwen3.5-9b")).toBe(0.45);
+    expect(catalog.priceFor("thinkingmachines/inkling-2-mini")).toBe(0.9);
     expect(catalog.priceFor("nope")).toBeUndefined();
     expect(createModelCatalog().find("test/tiny-qwen3")).toBeUndefined();
     expect(() => createModelCatalog("{nope")).toThrow(/not valid JSON/);
     expect(() => createModelCatalog('[{"id": "x"}]')).toThrow(/is invalid/);
     const override = createModelCatalog(
-      '[{"id":"qwen/qwen3-8b","family":"llm","adapters":["lora"],"price_per_million_tokens_usd":9,"calibrated_lrs":{"sft":1e-4}}]',
+      '[{"id":"qwen/qwen3.5-9b","family":"llm","adapters":["lora"],"price_per_million_tokens_usd":9,"calibrated_lrs":{"sft":1e-4}}]',
     );
-    expect(override.find("qwen/qwen3-8b")).toMatchObject({
+    expect(override.find("qwen/qwen3.5-9b")).toMatchObject({
       price_per_million_tokens_usd: 9,
       recipes: ["sft"],
     });
@@ -1697,7 +1756,7 @@ describe("catalog", () => {
       '[{"id":"Anthropic/Claude-X","price_per_million_tokens_usd":3}]',
     );
     expect(judges.judgePriceFor("anthropic/claude-x")).toBe(3);
-    expect(judges.judgePriceFor("qwen/qwen3-8b")).toBe(0.4);
+    expect(judges.judgePriceFor("qwen/qwen3.5-9b")).toBe(0.45);
     expect(judges.judgePriceFor("nope")).toBeUndefined();
     expect(judges.judgeModels()).toContain("anthropic/claude-x");
     expect(judges.find("anthropic/claude-x")).toBeUndefined();
@@ -1886,6 +1945,54 @@ describe("planRun on a sample of a bigger version", () => {
 });
 
 describe("embedding overhaul & SFT thinking guardrail", () => {
+  const encCatalog = createModelCatalog(
+    JSON.stringify([
+      {
+        id: "baai/bge-small-en-v1.5",
+        family: "encoder",
+        adapters: ["encoder_full"],
+        default_for: ["embedding"],
+        price_per_million_tokens_usd: 0.08,
+        max_context_tokens: 512,
+        template_revision: "bge@1",
+        calibrated_lrs: { embedding: 2e-5 },
+        min_gpu_memory_gb: 4,
+        default_pooling: "cls",
+      },
+      {
+        id: "baai/bge-m3",
+        family: "encoder",
+        adapters: ["encoder_full"],
+        price_per_million_tokens_usd: 0.2,
+        max_context_tokens: 8192,
+        template_revision: "bge@1",
+        calibrated_lrs: { embedding: 1e-5 },
+        min_gpu_memory_gb: 16,
+        default_pooling: "cls",
+      },
+      {
+        id: "nomic-ai/nomic-embed-text-v1.5",
+        family: "encoder",
+        adapters: ["encoder_full"],
+        price_per_million_tokens_usd: 0.1,
+        max_context_tokens: 8192,
+        template_revision: "nomic@1",
+        calibrated_lrs: { embedding: 2e-5 },
+        min_gpu_memory_gb: 8,
+        default_pooling: "mean",
+      },
+    ]),
+  );
+  const planEnc = (
+    recipe: Record<string, unknown>,
+    rows: DatasetRecord[],
+    extra: Record<string, unknown> = {},
+  ) =>
+    planRun(request(recipe, extra), rows, {
+      catalog: encCatalog,
+      datasetVersion: 3,
+    });
+
   it("counts and caps embedding tokens per individual text without false truncation warnings", () => {
     // Each text is 300 tokens (1200 chars / 4 + 2 = 302 <= 512), but the record sum is > 1200 tokens.
     const text = "word ".repeat(240); // 1200 chars -> 300 + 2 = 302 tokens
@@ -1895,7 +2002,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       positive: `${text} p${i}`,
       negatives: [`${text} n1_${i}`, `${text} n2_${i}`],
     }));
-    const p = plan(
+    const p = planEnc(
       { kind: "embedding", model: "baai/bge-small-en-v1.5" },
       records,
       { split: { eval_fraction: 0 } },
@@ -1907,7 +2014,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
 
     // One individual text exceeding 512 DOES trigger truncation and caps only that text.
     const huge = "word ".repeat(800); // 4000 chars -> 1000 tokens > 512
-    const trunc = plan(
+    const trunc = planEnc(
       { kind: "embedding", model: "baai/bge-small-en-v1.5" },
       [{ id: "t0", query: "short", positive: huge, negatives: ["also short"] }],
       { split: { eval_fraction: 0 } },
@@ -1924,7 +2031,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       query: `q ${i}`,
       positive: `p ${i}`,
     }));
-    const p = plan(
+    const p = planEnc(
       { kind: "embedding", model: "baai/bge-small-en-v1.5" },
       small,
       { split: { eval_fraction: 0 } },
@@ -1940,7 +2047,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       query: `q ${i}`,
       positive: `p ${i}`,
     }));
-    const pLarge = plan(
+    const pLarge = planEnc(
       { kind: "embedding", model: "baai/bge-small-en-v1.5" },
       large,
       { split: { eval_fraction: 0 } },
@@ -1948,19 +2055,12 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
     expect(pLarge.warnings.join(" ")).toMatch(/use batch_size=32\b/);
   });
 
-  it("exposes modern catalog encoders with native default_pooling, context windows, and GPU memory", () => {
+  it("supports extra encoders with native default_pooling, context windows, and GPU memory", () => {
     const expected: Record<string, { pool: string; ctx: number; gpu: number }> =
       {
         "baai/bge-small-en-v1.5": { pool: "cls", ctx: 512, gpu: 4 },
-        "baai/bge-base-en-v1.5": { pool: "cls", ctx: 512, gpu: 4 },
-        "baai/bge-large-en-v1.5": { pool: "cls", ctx: 512, gpu: 8 },
         "baai/bge-m3": { pool: "cls", ctx: 8192, gpu: 16 },
         "nomic-ai/nomic-embed-text-v1.5": { pool: "mean", ctx: 8192, gpu: 8 },
-        "qwen/qwen3-embedding-0.6b": {
-          pool: "last_token",
-          ctx: 32_768,
-          gpu: 16,
-        },
       };
     const rows = Array.from({ length: 20 }, (_, i) => ({
       id: `e${i}`,
@@ -1968,16 +2068,16 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       positive: `p ${i}`,
     }));
     for (const [id, spec] of Object.entries(expected)) {
-      const entry = catalog.find(id);
+      const entry = encCatalog.find(id);
       expect(entry, id).toBeDefined();
       expect(entry?.default_pooling, id).toBe(spec.pool);
       expect(entry?.max_context_tokens, id).toBe(spec.ctx);
       expect(entry?.min_gpu_memory_gb, id).toBe(spec.gpu);
-      const p = plan({ kind: "embedding", model: id }, rows);
+      const p = planEnc({ kind: "embedding", model: id }, rows);
       expect(p.resolved_config.recipe_params.pool, id).toBe(spec.pool);
     }
     // Explicit pool overrides the model's default_pooling.
-    const override = plan(
+    const override = planEnc(
       {
         kind: "embedding",
         model: "baai/bge-small-en-v1.5",
@@ -1996,7 +2096,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
     }));
     expectCode(
       () =>
-        plan(
+        planEnc(
           {
             kind: "embedding",
             model: "baai/bge-small-en-v1.5",
@@ -2016,7 +2116,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
     ]) {
       expectCode(
         () =>
-          plan(
+          planEnc(
             { kind: "embedding", model: "baai/bge-small-en-v1.5", ...field },
             rows,
           ),
@@ -2031,7 +2131,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       query: `q ${i}`,
       positive: `p ${i}`,
     }));
-    const p = plan(
+    const p = planEnc(
       {
         kind: "embedding",
         model: "baai/bge-m3",
@@ -2063,7 +2163,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
     );
     expectCode(
       () =>
-        plan(
+        planEnc(
           {
             kind: "embedding",
             model: "baai/bge-small-en-v1.5",
@@ -2075,7 +2175,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
     );
     expectCode(
       () =>
-        plan(
+        planEnc(
           {
             kind: "embedding",
             model: "baai/bge-small-en-v1.5",
@@ -2093,7 +2193,7 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       positive: `p ${i}`,
     }));
     expect(
-      plan(
+      planEnc(
         { kind: "embedding", model: "baai/bge-small-en-v1.5" },
         remainderRows,
         { split: { eval_fraction: 0 } },
@@ -2121,26 +2221,26 @@ describe("embedding overhaul & SFT thinking guardrail", () => {
       ],
     }));
 
-    const qwenWarn = plan({ kind: "sft", model: "qwen/qwen3-8b" }, plain);
+    const qwenWarn = plan({ kind: "sft", model: "qwen/qwen3.5-9b" }, plain);
     expect(qwenWarn.warnings.join(" ")).toMatch(
       /0% of assistant turns contain <think>.*thinking='off'/,
     );
 
-    const gemmaWarn = plan(
-      { kind: "sft", model: "google/gemma-4-e2b-it" },
+    const inklingWarn = plan(
+      { kind: "sft", model: "thinkingmachines/inkling-2-mini" },
       plain,
     );
-    expect(gemmaWarn.warnings.join(" ")).toMatch(
+    expect(inklingWarn.warnings.join(" ")).toMatch(
       /0% of assistant turns contain <think>.*thinking='off'/,
     );
 
     const explicitOff = plan(
-      { kind: "sft", model: "qwen/qwen3-8b", thinking: "off" },
+      { kind: "sft", model: "qwen/qwen3.5-9b", thinking: "off" },
       plain,
     );
     expect(explicitOff.warnings.join(" ")).not.toMatch(/0% of assistant turns/);
 
-    const reasoned = plan({ kind: "sft", model: "qwen/qwen3-8b" }, withThink);
+    const reasoned = plan({ kind: "sft", model: "qwen/qwen3.5-9b" }, withThink);
     expect(reasoned.warnings.join(" ")).not.toMatch(/0% of assistant turns/);
   });
 

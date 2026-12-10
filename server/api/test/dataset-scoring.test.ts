@@ -31,7 +31,7 @@ type Json = Record<string, unknown> & {
 const JUDGE = {
   name: "resolved",
   kind: "judge",
-  model: "qwen/qwen3-32b",
+  model: "qwen/qwen3.8-27b",
   prompt: "Did it resolve the request?",
 };
 
@@ -226,7 +226,7 @@ describe("POST /v1/datasets/{name}/score", () => {
       { messages: [{ role: "user", content: "no id" }] },
     ]);
     h.fake.setModel(
-      "qwen/qwen3-32b",
+      "qwen/qwen3.8-27b",
       judgeResponder((req) =>
         JSON.stringify(req.messages).includes("gold 1") ? 0.2 : 0.9,
       ),
@@ -254,7 +254,9 @@ describe("POST /v1/datasets/{name}/score", () => {
     await h.worker.drain();
 
     // Judges saw the stored answer; no model was asked to generate one.
-    const judged = h.fake.requests.filter((r) => r.model === "qwen/qwen3-32b");
+    const judged = h.fake.requests.filter(
+      (r) => r.model === "qwen/qwen3.8-27b",
+    );
     expect(judged).toHaveLength(3);
     expect(h.fake.requests).toHaveLength(3);
 
@@ -309,7 +311,7 @@ describe("POST /v1/datasets/{name}/score", () => {
     h = await makeEvalHarness();
     await seedDataset(h.t, "logs", qaRecords(2));
     h.fake.setModel(
-      "qwen/qwen3-32b",
+      "qwen/qwen3.8-27b",
       judgeResponder(() => 0.9),
     );
     const send = () =>
@@ -335,7 +337,7 @@ describe("POST /v1/datasets/{name}/score", () => {
   it("keeps a failed judge's score out of the dataset", async () => {
     h = await makeEvalHarness();
     await seedDataset(h.t, "logs", qaRecords(1));
-    h.fake.setModel("qwen/qwen3-32b", () => ({ content: "no idea" }));
+    h.fake.setModel("qwen/qwen3.8-27b", () => ({ content: "no idea" }));
     const created = await h.t.json<Json>("/v1/datasets/logs/score", {
       body: { rubric: [JUDGE] },
     });

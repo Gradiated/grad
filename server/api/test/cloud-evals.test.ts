@@ -151,12 +151,12 @@ describe("evals on Gradiated Cloud: the gateway's eval lane", () => {
   });
 
   it("calls the gateway with a catalog model's canonical-case id; grad's ids, prices and SKUs stay lowercase", async () => {
-    // The gateway matches model ids exactly (`Qwen/Qwen3-8B`); grad's catalog
-    // and the price list use `qwen/qwen3-8b`.
+    // The gateway matches model ids exactly (`Qwen/Qwen3.5-9B`); grad's catalog
+    // and the price list use `qwen/qwen3.5-9b`.
     cloud.setPrices("pv_case", {
       ...TEST_PRICES,
-      "train:qwen/qwen3-8b": 400_000_000,
-      "inference:qwen/qwen3-8b": 400_000_000,
+      "train:qwen/qwen3.5-9b": 450_000_000,
+      "inference:qwen/qwen3.5-9b": 450_000_000,
     });
     const clock = new ManualClock();
     t = await makeTestApp({
@@ -176,7 +176,7 @@ describe("evals on Gradiated Cloud: the gateway's eval lane", () => {
       PlanEvalRequestSchema.parse({
         dataset: "qa",
         // The id `grad models list` shows.
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         rubric: [{ name: "quality", kind: "judge", model: TEST_JUDGE }],
       }),
     );
@@ -191,9 +191,9 @@ describe("evals on Gradiated Cloud: the gateway's eval lane", () => {
     await worker.drain();
     const done = await t.services.evals.get(WORKSPACE_A, created.id);
     expect(done.status).toBe("completed");
-    expect(done.summary.map((m) => m.model)).toEqual(["qwen/qwen3-8b"]);
+    expect(done.summary.map((m) => m.model)).toEqual(["qwen/qwen3.5-9b"]);
     expect(new Set(cloud.gatewayCalls.map((c) => c.model))).toEqual(
-      new Set(["Qwen/Qwen3-8B", TEST_JUDGE]),
+      new Set(["Qwen/Qwen3.5-9B", TEST_JUDGE]),
     );
   });
 
@@ -220,8 +220,11 @@ describe("evals on Gradiated Cloud: the gateway's eval lane", () => {
         { id: "Meta/Llama-Judge", price_per_million_tokens_usd: 2 },
       ]),
     );
-    expect(catalog.servingId("qwen/qwen3-0.6b")).toBe("Qwen/Qwen3-0.6B");
-    expect(catalog.servingId(" QWEN/qwen3-0.6B ")).toBe("Qwen/Qwen3-0.6B");
+    expect(catalog.servingId("qwen/qwen3.5-0.8b")).toBe("Qwen/Qwen3.5-0.8B");
+    expect(catalog.servingId(" QWEN/qwen3.5-0.8B ")).toBe("Qwen/Qwen3.5-0.8B");
+    expect(catalog.servingId("thinkingmachines/inkling-2-mini")).toBe(
+      "thinkingmachines/Inkling-2-Mini",
+    );
     expect(catalog.servingId("acme/big-model")).toBe("Acme/Big-Model");
     expect(catalog.servingId("acme/other")).toBe("ACME/Other-v2");
     expect(catalog.servingId("meta/llama-judge")).toBe("Meta/Llama-Judge");

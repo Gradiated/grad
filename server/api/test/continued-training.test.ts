@@ -215,6 +215,20 @@ describe("continued training from an artifact", () => {
     });
 
     it("allows continued training for embedding runs from encoder_safetensors artifacts", () => {
+      const embCatalog = createModelCatalog(
+        JSON.stringify([
+          {
+            id: "test/tiny-bert",
+            hf_repo: null,
+            family: "encoder",
+            adapters: ["encoder_full"],
+            price_per_million_tokens_usd: 0.08,
+            max_context_tokens: 512,
+            template_revision: "bge@1",
+            calibrated_lrs: { embedding: 2e-5 },
+          },
+        ]),
+      );
       const embRecipe = RecipeSpecSchema.parse({
         kind: "embedding",
         model: "emb@latest",
@@ -222,14 +236,14 @@ describe("continued training from an artifact", () => {
       const embArt = artifact({
         id: "emb@2026-11-27-1",
         name: "emb",
-        base_model: "baai/bge-small-en-v1.5",
+        base_model: "test/tiny-bert",
         recipe_kind: "embedding",
         format: "encoder_safetensors",
         manifest: { adapter: { kind: "encoder_full" } },
       });
-      const cont = resolveContinuation(embRecipe, embArt, catalog);
+      const cont = resolveContinuation(embRecipe, embArt, embCatalog);
       expect(cont).toMatchObject({
-        model: { id: "baai/bge-small-en-v1.5" },
+        model: { id: "test/tiny-bert" },
         adapter: { kind: "encoder_full" },
         base: {
           id: embArt.id,
@@ -241,9 +255,9 @@ describe("continued training from an artifact", () => {
 
       // Rejects peft_lora for embedding, encoder_safetensors for sft, and explicit adapter on embedding.
       expect(
-        code(() => resolveContinuation(embRecipe, artifact(), catalog)),
+        code(() => resolveContinuation(embRecipe, artifact(), embCatalog)),
       ).toBe("continued_training_unsupported");
-      expect(code(() => resolveContinuation(recipe, embArt, catalog))).toBe(
+      expect(code(() => resolveContinuation(recipe, embArt, embCatalog))).toBe(
         "continued_training_unsupported",
       );
       expect(
@@ -255,7 +269,7 @@ describe("continued training from an artifact", () => {
               adapter: { kind: "lora", rank: 8 },
             }),
             embArt,
-            catalog,
+            embCatalog,
           ),
         ),
       ).toBe("adapter_not_supported");

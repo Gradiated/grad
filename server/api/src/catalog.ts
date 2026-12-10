@@ -26,86 +26,13 @@ type CatalogEntry = Omit<TrainableModel, "recipes"> & {
 
 export const DEFAULT_CHARS_PER_TOKEN = 4;
 
-const QWEN_LRS = {
-  "qwen/qwen3-0.6b": {
-    sft: 8e-4,
-    rl: 5e-5,
-    grpo: 5e-5,
-    dpo: 3e-5,
-    distill: 3e-4,
-    reward: 1.5e-4,
-  },
-  "qwen/qwen3-1.7b": {
-    sft: 7e-4,
-    rl: 4e-5,
-    grpo: 4e-5,
-    dpo: 3e-5,
-    distill: 2.5e-4,
-    reward: 1.2e-4,
-  },
-  "qwen/qwen3-4b": {
-    sft: 6e-4,
-    rl: 3e-5,
-    grpo: 3e-5,
-    dpo: 2.5e-5,
-    cartridge: 1.2e-2,
-    distill: 2e-4,
-    reward: 1e-4,
-  },
-  "qwen/qwen3-8b": {
-    sft: 5e-4,
-    rl: 2.5e-5,
-    grpo: 2.5e-5,
-    dpo: 2e-5,
-    cartridge: 1e-2,
-    distill: 2e-4,
-    reward: 1e-4,
-  },
-  "qwen/qwen3-14b": {
-    sft: 4e-4,
-    rl: 2e-5,
-    grpo: 2e-5,
-    dpo: 1.5e-5,
-    cartridge: 1e-2,
-    distill: 1.5e-4,
-    reward: 8e-5,
-  },
-  // Eval and judge model only: no recipe trains it on one 80 GB GPU (r6/r7 GPU runs).
-  "qwen/qwen3-32b": {},
-} as const;
-
-const qwen = (
-  id: keyof typeof QWEN_LRS,
-  hfRepo: string,
-  price: number,
-  minGpuMemoryGb: number,
-  adapters: TrainableModel["adapters"],
-  defaultFor: RecipeKind[],
-): CatalogEntry => ({
-  id,
-  hf_repo: hfRepo,
-  family: "llm",
-  modalities: ["text"],
-  adapters,
-  default_for: defaultFor,
-  price_per_million_tokens_usd: price,
-  max_context_tokens: 32_768,
-  template_revision: "qwen3@3",
-  calibrated_lrs: QWEN_LRS[id],
-  min_gpu_memory_gb: minGpuMemoryGb,
-});
-
 /**
- * Qwen3.5+ and Gemma 4 bases: multimodal checkpoints the trainer trains as language models
- * (LoRA on the text decoder, with optional multimodal projector/merger LoRA adaptation),
- * supporting SFT, DPO, off-policy distill, and reward modeling. Eval-only entries (`lrs` empty) don't fit
- * training on one 80 GB GPU. Qwen3.6-35B-A3B fits with 9 GiB to spare (69.8 GiB reserved), so it
- * gets 6 GB of headroom instead of 20%: an "80 GB" H100 reports 79.6, and a run asking for 80 would
- * never be claimed. min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded
- * up to 4. LRs: the Qwen3 curve by size (LoRA r32, alpha 32); a 12-step sweep at 0.5-2x (Qwen3.5
- * 2B/9B, Gemma E4B/12B) moved Qwen3.5 under 1% and favoured 1.5-2x on Gemma, so Gemma's SFT LRs
- * are 1.5x the curve. Prices
- * (placeholders) follow the Qwen3 per-size curve: total parameters, E2B/E4B by their effective size.
+ * Production trainable LLM bases: multimodal checkpoints the trainer trains as
+ * language models (LoRA on the text decoder, with optional multimodal
+ * projector/merger LoRA adaptation), supporting SFT, DPO, GRPO, distill, and
+ * reward modeling (plus the pinned Qwen3.5-2B router backbone).
+ * min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded up to 4.
+ * LRs: calibrated LoRA r32, alpha 32 curve by size. Prices are placeholders.
  */
 const base = (
   id: string,
@@ -133,68 +60,19 @@ const base = (
   chars_per_token: charsPerToken,
 });
 
-const encoder = (
-  id: string,
-  hfRepo: string,
-  price: number,
-  maxContextTokens: number,
-  minGpuMemoryGb: number,
-  lr: number,
-  defaultPooling: NonNullable<TrainableModel["default_pooling"]>,
-  templateRevision = "bge@1",
-  defaultFor: RecipeKind[] = [],
-): CatalogEntry => ({
-  id,
-  hf_repo: hfRepo,
-  family: "encoder",
-  modalities: ["text"],
-  adapters: ["encoder_full"],
-  default_for: defaultFor,
-  price_per_million_tokens_usd: price,
-  max_context_tokens: maxContextTokens,
-  template_revision: templateRevision,
-  calibrated_lrs: { embedding: lr },
-  min_gpu_memory_gb: minGpuMemoryGb,
-  default_pooling: defaultPooling,
-});
-
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // min_gpu_memory_gb: peak reserved memory at the defaults (SFT, the most demanding
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
-  qwen("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", 0.15, 8, ["lora"], []),
-  qwen("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", 0.22, 12, ["lora"], []),
-  qwen(
-    "qwen/qwen3-4b",
-    "Qwen/Qwen3-4B",
-    0.3,
-    20,
-    ["lora", "prefix_kv"],
-    ["distill"],
-  ),
-  qwen(
-    "qwen/qwen3-8b",
-    "Qwen/Qwen3-8B",
-    0.4,
-    36,
-    ["lora", "prefix_kv"],
-    ["sft", "dpo", "cartridge", "reward", "grpo"],
-  ),
-  qwen("qwen/qwen3-14b", "Qwen/Qwen3-14B", 0.7, 56, ["lora", "prefix_kv"], []),
-  qwen("qwen/qwen3-32b", "Qwen/Qwen3-32B", 1.2, 96, ["lora", "prefix_kv"], []),
   // prettier-ignore
   ...[
     base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
     // The router recipe's only backbone (frozen, cut after layer 12; its MLP head picks its own LR from a grid, so this one is unused).
     base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], ["router"]),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["distill"]),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["sft", "dpo", "reward", "grpo"]),
     base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
+    // 26.4B total MoE (3.4B active, 5.4B effective active across 3 looped passes; 1M context).
+    base("thinkingmachines/inkling-2-mini", "thinkingmachines/Inkling-2-Mini", "inkling2@1", 1_048_576, 0.9, 68, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
   ],
   // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
   // (record, question) prompt, with per-question heads fitted on the cached states (its
@@ -215,58 +93,6 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     calibrated_lrs: { decision: 3e-4 },
     min_gpu_memory_gb: 78,
   },
-  encoder(
-    "baai/bge-small-en-v1.5",
-    "BAAI/bge-small-en-v1.5",
-    0.08,
-    512,
-    4,
-    2e-5,
-    "cls",
-    "bge@1",
-    ["embedding"],
-  ),
-  encoder(
-    "baai/bge-base-en-v1.5",
-    "BAAI/bge-base-en-v1.5",
-    0.1,
-    512,
-    4,
-    2e-5,
-    "cls",
-    "bge@1",
-  ),
-  encoder(
-    "baai/bge-large-en-v1.5",
-    "BAAI/bge-large-en-v1.5",
-    0.15,
-    512,
-    8,
-    1.5e-5,
-    "cls",
-    "bge@1",
-  ),
-  encoder("baai/bge-m3", "BAAI/bge-m3", 0.2, 8192, 16, 1e-5, "cls", "bge@1"),
-  encoder(
-    "nomic-ai/nomic-embed-text-v1.5",
-    "nomic-ai/nomic-embed-text-v1.5",
-    0.1,
-    8192,
-    8,
-    2e-5,
-    "mean",
-    "nomic@1",
-  ),
-  encoder(
-    "qwen/qwen3-embedding-0.6b",
-    "Qwen/Qwen3-Embedding-0.6B",
-    0.2,
-    32_768,
-    16,
-    1e-5,
-    "last_token",
-    "qwen3-embedding@1",
-  ),
 ];
 
 // Ids are lowercased for lookups and prices; the casing as configured is the

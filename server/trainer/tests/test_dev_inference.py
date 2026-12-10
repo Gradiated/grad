@@ -248,7 +248,7 @@ class ServiceTests(TorchCase):
         root = Path(tempfile.mkdtemp(prefix="grad-dev-small-"))
         self.addCleanup(shutil.rmtree, root, True)
         tiny_qwen = ensure_tiny_models()[QWEN_ID]
-        small_id = "qwen/qwen3-0.6b"
+        small_id = "qwen/qwen3.5-0.8b"
         lora = Path(build_tiny_loras(root)["lora"])
         self.grad.add("small-sft@1", lora, "peft_lora", base=small_id)
         existing_paths = json.loads(os.environ.get("GRAD_MODEL_PATHS", "{}"))
