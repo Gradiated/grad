@@ -135,6 +135,7 @@ export const RunDetailPage = ({ id }: { id: string }) => {
         </div>
       </div>
 
+      <ErrorBanner error={polled.error} onRetry={polled.reload} stale />
       {run.status === "failed" && run.error && <Banner>{run.error}</Banner>}
       {stopping && <Banner tone="warn">The worker is stopping. Resume becomes available when it releases the run.</Banner>}
       {run.status === "stopped_balance" && <Banner tone="warn">{run.error ?? "Stopped: the workspace ran out of balance."} Resume it once the balance is topped up.</Banner>}

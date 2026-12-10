@@ -15,6 +15,7 @@ import {
   deployCommand,
   deployName,
   routerCandidates,
+  routerFallback,
   routerGo,
   routerPython,
   routerRust,
@@ -41,7 +42,7 @@ const INSTALL: Record<Language, string> = {
   rust: ["cargo add grad-sdk --rename grad", "cargo add schemars serde_json", "cargo add serde --features derive"].join("\n"),
 };
 
-const ROUTER_CODE: Record<Language, (model: string, candidates: string[]) => string> = {
+const ROUTER_CODE: Record<Language, (model: string, candidates: string[], fallback?: string | null) => string> = {
   python: routerPython,
   typescript: routerTypeScript,
   go: routerGo,
@@ -235,7 +236,7 @@ export const DeployRunDialog = ({ run, shape, onClose }: { run: Run; shape: Mode
   const code = !SHOW_SDK_SNIPPETS
     ? null
     : shape === "router"
-      ? ROUTER_CODE[lang](name, routerCandidates(run))
+      ? ROUTER_CODE[lang](name, routerCandidates(run), routerFallback(run))
       : decision
         ? DECISION_CODE[lang](name, decision.questions)
         : null;

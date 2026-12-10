@@ -3107,6 +3107,14 @@ details.disclosure:not([open]) > summary.card-header {
   gap: 5px;
 }
 
+.head-tip .info-tip-pop {
+  bottom: auto;
+  top: calc(100% + 8px);
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
 .xy-chart {
   margin: 0;
   position: relative;

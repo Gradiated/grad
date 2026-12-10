@@ -93,11 +93,11 @@ const LossInfo = ({ who, best, discarded }: { who: string; best: boolean; discar
     <strong className="info-tip-title">Did the {who} learn, or just memorise?</strong>
     <span className="info-tip-keys">
       <TipKey mark="solid">Train loss: error on examples it learned from</TipKey>
-      <TipKey mark="dashed">Test loss: error on examples it never saw</TipKey>
+      <TipKey mark="dashed">Validation loss: error on the epoch-selection split</TipKey>
       {best && <TipKey mark="dot">Best epoch: the version we kept</TipKey>}
       {discarded && <TipKey mark="faint">Discarded runs: {discarded}</TipKey>}
     </span>
-    <span className="info-tip-note">Both lines should fall. If test loss starts rising while train loss keeps falling, it's memorising, so we keep the epoch where test loss was lowest.</span>
+    <span className="info-tip-note">Both lines should fall. If validation loss starts rising while train loss keeps falling, it's memorising, so we keep the epoch where validation loss was lowest.</span>
   </>
 );
 
@@ -267,6 +267,8 @@ const ParetoCard = ({ run }: { run: Run }) => {
 
   const modelMarks: XYMark[] = breakdown.flatMap(([model, b]) => {
     if (b.meanQuality === null || !Number.isFinite(b.meanQuality)) return [];
+    // When unpriced with >2 candidates, all non-fallback models share x = 1 and would overlap; keep only the fallback mark.
+    if (!priced && breakdown.length > 2 && model !== fallback) return [];
     const x = priced ? b.meanCostUsd : model === fallback ? 0 : 1;
     if (x === null || !Number.isFinite(x)) return [];
     return [
@@ -436,7 +438,7 @@ const CurvesBlock = ({
     const out: ChartSeries[] = curves.series.map((s) => {
       const color = COLORS[runs.indexOf(s.label.replace(/ (train|held-out)$/, "")) % COLORS.length]!;
       return {
-        label: s.label.replace(/held-out$/, "test").trim() || s.split,
+        label: s.label.replace(/held-out$/, "validation").trim() || s.split,
         values: s.values,
         color,
         dashed: s.split === "selection",
@@ -467,7 +469,7 @@ const CurvesBlock = ({
             {hasTest && (
               <span className="key">
                 <span className="swatch dashed" style={{ borderColor: "var(--chart-1)" }} />
-                Test loss
+                Validation loss
               </span>
             )}
             {curves.bestEpoch !== null && (

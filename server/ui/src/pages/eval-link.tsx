@@ -1,13 +1,20 @@
+import type { EvalStatus } from "@sdk/generated/models.js";
+
 import { Banner, Card, Command, CopyButton, CopyLinkButton, DetailSkeleton, ErrorBanner, Kv, StatusBadge } from "../components/ui.js";
 import { useApi } from "../lib/api.js";
 import { ago, dateTime, int, num, usd } from "../lib/format.js";
 import { useNow, useResource, useTitle } from "../lib/hooks.js";
 
+const TERMINAL_EVAL = new Set<EvalStatus>(["completed", "failed", "cancelled"]);
+
 /** Deep-link target for `/evals/:id` (used by `grad evals view` and eval `console_url` links). */
 export const EvalDetailPage = ({ id }: { id: string }) => {
   const { client } = useApi();
   const now = useNow();
-  const res = useResource((signal) => client.getEval(id, { signal }), [id], { cacheKey: `eval:${id}` });
+  const res = useResource((signal) => client.getEval(id, { signal }), [id], {
+    pollMs: (e) => (e && TERMINAL_EVAL.has(e.status) ? undefined : 3000),
+    cacheKey: `eval:${id}`,
+  });
   const e = res.data;
   useTitle(e?.name);
 
@@ -41,6 +48,7 @@ export const EvalDetailPage = ({ id }: { id: string }) => {
         </div>
       </div>
 
+      <ErrorBanner error={res.error} onRetry={res.reload} stale />
       {e.error && <Banner>{e.error}</Banner>}
 
       <Card title="Details">

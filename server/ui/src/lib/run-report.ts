@@ -7,11 +7,12 @@ import type { DecisionQuestionReport, DecisionReport, EvalReport, RouterReport, 
 
 export type ModelShape = "router" | "decision";
 
-/** Router runs train on router-1 (a frozen cut of Qwen3.5-2B), so they display router-1. */
+/** Router runs train on router-1 (a frozen cut of Qwen3.5-2B), so that backbone displays as router-1. */
 export const ROUTER_MODEL_ID = "gradiated/router-1";
+const ROUTER_BASE_MODEL = "qwen/qwen3.5-2b";
 
 export const runModelId = (run: Pick<Run, "recipeKind" | "resolvedConfig">): string =>
-  run.recipeKind === "router" ? ROUTER_MODEL_ID : run.resolvedConfig.model;
+  run.recipeKind === "router" && run.resolvedConfig.model === ROUTER_BASE_MODEL ? ROUTER_MODEL_ID : run.resolvedConfig.model;
 
 /** Router and decision runs get their own run view; every other recipe keeps the general page. */
 export const modelShapeOf = (run: Pick<Run, "recipeKind">): ModelShape | null => (run.recipeKind === "router" || run.recipeKind === "decision" ? run.recipeKind : null);
@@ -31,7 +32,8 @@ export const yesNoAsConfidence = (bins: CalibrationBin[]): CalibrationBin[] => {
 
   for (const b of bins) {
     if (!b.count || b.meanPredicted === null || b.meanObserved === null) continue;
-    const low = b.meanPredicted < 0.5;
+    // Use bin boundary so a [0.4, 0.5] bin whose mean rounds to 0.5000 still folds as a No bin.
+    const low = b.hi <= 0.5 + 1e-9 || (b.lo < 0.5 && b.meanPredicted < 0.5);
     const key = Math.round((low ? 1 - b.hi : b.lo) * 1000);
     const acc = folded.get(key) ?? { n: 0, p: 0, y: 0 };
     acc.n += b.count;
@@ -56,6 +58,7 @@ export const yesNoAsConfidence = (bins: CalibrationBin[]): CalibrationBin[] => {
 export const sig = (v: number | null | undefined): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
   if (Math.abs(v) >= 1000) return Math.round(v).toLocaleString("en-US");
+  if (v !== 0 && Math.abs(v) < 1e-6) return Number(v.toPrecision(3)).toExponential();
   return Number(v.toPrecision(3)).toLocaleString("en-US", { maximumFractionDigits: 12 });
 };
 
@@ -75,7 +78,7 @@ export const niceAxis = (vs: number[], pad: number) => {
   const max = Math.max(...vs);
   // Enforce a minimum visible span so near-equal floats (e.g. 0.8 and 0.8 + 2e-16) can never stall tick generation.
   const span = max - min;
-  const minSpan = Math.max(Math.abs(max) * 1e-6, 1e-9);
+  const minSpan = Math.abs(max) * 1e-6 || 1e-15;
   const range = span >= minSpan ? span : Math.abs(max) * 0.1 || 1;
   const lo = min >= 0 ? Math.max(0, min - range * pad) : min - range * pad;
   const hi = max + range * pad;
@@ -84,18 +87,23 @@ export const niceAxis = (vs: number[], pad: number) => {
   const step = power * ([1, 2, 5, 10].find((m) => m * power >= rough) ?? 10);
   const start = Math.floor(lo / step) * step;
   const end = Math.ceil(hi / step) * step;
-  const decimals = Math.max(0, Math.min(10, -Math.floor(Math.log10(step))));
+  const rawDecimals = Math.max(0, -Math.floor(Math.log10(step)));
   const count = Math.max(1, Math.min(20, Math.round((end - start) / step)));
   const ticks: number[] = [];
-  for (let i = 0; i <= count; i++) ticks.push(Number((start + i * step).toFixed(decimals)));
+  for (let i = 0; i <= count; i++) {
+    const raw = start + i * step;
+    ticks.push(rawDecimals <= 10 ? Number(raw.toFixed(rawDecimals)) : Number(raw.toPrecision(6)));
+  }
   return {
     domain: [ticks[0]!, ticks[ticks.length - 1]!] as [number, number],
     ticks,
     label: (v: number, minDecimals = 0) =>
-      v.toLocaleString("en-US", {
-        minimumFractionDigits: Math.max(decimals, minDecimals),
-        maximumFractionDigits: Math.max(decimals, minDecimals),
-      }),
+      rawDecimals > 10
+        ? sig(v)
+        : v.toLocaleString("en-US", {
+            minimumFractionDigits: Math.max(rawDecimals, minDecimals),
+            maximumFractionDigits: Math.max(rawDecimals, minDecimals),
+          }),
   };
 };
 
@@ -495,7 +503,7 @@ const goTag = (parts: string[]): string => {
 
 const GO_IMPORT = 'import grad "github.com/Gradiated/grad/sdks/go"';
 
-export const routerGo = (model: string, candidates: string[]): string =>
+export const routerGo = (model: string, candidates: string[], fallback?: string | null): string =>
   [
     GO_IMPORT,
     "",
@@ -504,14 +512,18 @@ export const routerGo = (model: string, candidates: string[]): string =>
     `func (Model) Values() []Model { return []Model{${candidates.map((c) => JSON.stringify(c)).join(", ")}} }`,
     "",
     "client := grad.NewClient()",
-    `router := grad.Router[Model](client, ${JSON.stringify(model)}, grad.RouterOptions{})`,
+    `router := grad.Router[Model](client, ${JSON.stringify(model)}, grad.RouterOptions{${fallback ? `Fallback: ${JSON.stringify(fallback)}` : ""}})`,
     "",
-    'pick, _ := router.Select(ctx, []map[string]any{{"role": "user", "content": prompt}}, nil)',
+    'pick, err := router.Select(ctx, []map[string]any{{"role": "user", "content": prompt}}, nil)',
+    "if err != nil {",
+    "\treturn err",
+    "}",
     "_ = pick.Model // a Model; the fallback if the router is unavailable",
   ].join("\n");
 
-export const routerRust = (model: string, candidates: string[]): string => {
+export const routerRust = (model: string, candidates: string[], fallback?: string | null): string => {
   const variants = uniqueNames(candidates, (m) => typeName(m, "Model"));
+  const opts = fallback ? `grad::RouterOptions::new(${rustQuoted(fallback)})` : "grad::RouterOptions::default()";
   return [
     "#[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]",
     "enum Model {",
@@ -519,7 +531,7 @@ export const routerRust = (model: string, candidates: string[]): string => {
     "}",
     "",
     "let client = grad::Client::new();",
-    `let router = client.router::<Model>(${rustQuoted(model)}, grad::RouterOptions::default())?;`,
+    `let router = client.router::<Model>(${rustQuoted(model)}, ${opts})?;`,
     "",
     'let messages = [serde_json::json!({ "role": "user", "content": prompt })];',
     "let pick = router.select(&messages, grad::SelectOptions::default()).await?;",
@@ -563,8 +575,14 @@ export const decisionGo = (model: string, questions: Record<string, DecisionQues
     "}",
     "",
     "client := grad.NewClient()",
-    `decision, _ := grad.Decision[${struct}](client, ${JSON.stringify(model)})`,
-    "r, _ := decision.Decide(ctx, state, nil) // text, a JSON-serializable value or chat messages",
+    `decision, err := grad.Decision[${struct}](client, ${JSON.stringify(model)})`,
+    "if err != nil {",
+    "\treturn err",
+    "}",
+    "r, err := decision.Decide(ctx, state, nil) // text, a JSON-serializable value or chat messages",
+    "if err != nil {",
+    "\treturn err",
+    "}",
     ...(fields[0] ? [`_ = r.Data.${fields[0]}`] : []),
   ].join("\n");
 };

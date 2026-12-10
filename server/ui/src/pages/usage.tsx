@@ -53,7 +53,13 @@ const GROUPS: { value: UsageGroupBy; label: string }[] = [
 const isGroup = (v: string | null): v is UsageGroupBy => GROUPS.some((g) => g.value === v);
 
 const refHref = (kind: UsageKind, id: string): string | null =>
-  kind === "training" ? `/runs/${encodeURIComponent(id)}` : kind === "trainer" ? `/trainers/${encodeURIComponent(id)}` : null;
+  kind === "training"
+    ? `/runs/${encodeURIComponent(id)}`
+    : kind === "trainer"
+      ? `/trainers/${encodeURIComponent(id)}`
+      : kind === "eval" || kind === "scoring"
+        ? `/evals/${encodeURIComponent(id)}`
+        : null;
 
 const RefLink = ({ kind, id, name }: { kind: UsageKind; id: string; name: string | null }) => {
   const href = refHref(kind, id);

@@ -196,12 +196,12 @@ describe("run-report model", () => {
     expect(deployCommand({ id: "run_1", name: "chat router!" })).toBe("grad deploy run_1 --model chat-router");
 
     // Go and Rust snippets (router + decision, including reserved words & special chars)
-    const rGo = routerGo("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"]);
-    expect(rGo).toContain('grad.Router[Model](client, "chat-router"');
+    const rGo = routerGo("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"], "claude-opus-5-5");
+    expect(rGo).toContain('grad.Router[Model](client, "chat-router", grad.RouterOptions{Fallback: "claude-opus-5-5"})');
     expect(rGo).toContain('"claude-sonnet-5-5", "claude-opus-5-5"');
-    const rRust = routerRust("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"]);
+    const rRust = routerRust("chat-router", ["claude-sonnet-5-5", "claude-opus-5-5"], "claude-opus-5-5");
     expect(rRust).toContain('#[serde(rename = "claude-sonnet-5-5")] ClaudeSonnet55');
-    expect(rRust).toContain('client.router::<Model>("chat-router"');
+    expect(rRust).toContain('client.router::<Model>("chat-router", grad::RouterOptions::new("claude-opus-5-5"))');
 
     const dGo = decisionGo("support-triage", questions as never);
     expect(dGo).toContain("type SupportTriage struct {");
@@ -223,6 +223,7 @@ describe("run-report model", () => {
     expect(trickyGo).toContain('grad:"ordinal"');
     expect(trickyGo).toContain("enum=1,enum=3,enum=5");
     expect(trickyGo).toContain('func (Reason) Values() []Reason { return []Reason{"billing, refunds", "technical"} }');
+    expect(trickyGo).toContain("if err != nil {");
     expect(trickyGo).toContain("_ = r.Data.Type");
     expect(rGo).toContain("_ = pick.Model");
     expect(decisionRust("tricky", tricky as never)).toContain("type_: bool");
@@ -235,21 +236,25 @@ describe("run-report model", () => {
     const folded = yesNoAsConfidence([
       { lo: 0.0, hi: 0.1, count: 10, meanPredicted: 0.05, meanObserved: 0.1 },
       { lo: 0.9, hi: 1.0, count: 10, meanPredicted: 0.95, meanObserved: 0.9 },
-      { lo: 0.4, hi: 0.5, count: 0, meanPredicted: null, meanObserved: null },
+      { lo: 0.4, hi: 0.5, count: 4, meanPredicted: 0.5, meanObserved: 0.0 },
     ]);
-    expect(folded).toHaveLength(1);
-    expect(folded[0]).toMatchObject({ lo: 0.9, count: 20 });
-    expect(folded[0]!.meanPredicted).toBeCloseTo(0.95);
-    expect(folded[0]!.meanObserved).toBeCloseTo(0.9);
+    expect(folded).toHaveLength(2);
+    expect(folded[0]).toMatchObject({ lo: 0.5, count: 4, meanPredicted: 0.5, meanObserved: 1 });
+    expect(folded[1]).toMatchObject({ lo: 0.9, count: 20 });
+    expect(folded[1]!.meanPredicted).toBeCloseTo(0.95);
+    expect(folded[1]!.meanObserved).toBeCloseTo(0.9);
 
     expect(runModelId(toRun(ROUTER))).toBe(ROUTER_MODEL_ID);
+    expect(runModelId(toRun({ ...ROUTER, resolved_config: { ...ROUTER.resolved_config, model: "test/tiny-router" } }))).toBe("test/tiny-router");
     expect(runModelId(toRun(DECISION))).toBe("gradiated/linden-1");
     expect(isRunStopping(toRun({ ...ROUTER, status: "cancelled", phase: null, finished_at: null }))).toBe(true);
     expect(isRunStopping(toRun({ ...ROUTER, status: "cancelled", phase: null, finished_at: "2026-11-28T10:00:00Z" }))).toBe(false);
     expect(sig(0.8842)).toBe("0.884");
     expect(sig(1250)).toBe("1,250");
+    expect(sig(4e-13)).toBe("4e-13");
     expect(sig(null)).toBe("—");
     expect(perTaskUsd(0.012)).toBe("$0.012");
+    expect(perTaskUsd(4e-13)).toBe("$4e-13");
     expect(perTaskUsd(1.5)).toBe("$1.50");
     expect(perTaskUsd(null)).toBe("—");
     const axis = niceAxis([0.7, 0.95], 0.1);
@@ -258,6 +263,9 @@ describe("run-report model", () => {
     const tinyAxis = niceAxis([0.8, 0.8000000000000002], 0.2);
     expect(tinyAxis.ticks.length).toBeGreaterThan(1);
     expect(tinyAxis.ticks.length).toBeLessThanOrEqual(21);
+    const subCentAxis = niceAxis([1e-12, 2e-12], 0.1);
+    expect(subCentAxis.domain[1]).toBeGreaterThan(subCentAxis.domain[0]);
+    expect(subCentAxis.label(1e-12)).toBe("1e-12");
   });
 });
 

@@ -154,8 +154,11 @@ export const XYChart = (props: XYChartProps) => {
                 return (
                   <g
                     key={`${s.label}-${i}`}
+                    tabIndex={0}
                     onMouseEnter={() => hoverPoint(p.x, p.y, p.tooltipTitle, p.tooltipRows, p.label)}
+                    onMouseLeave={() => setHover(null)}
                     onFocus={() => hoverPoint(p.x, p.y, p.tooltipTitle, p.tooltipRows, p.label)}
+                    onBlur={() => setHover(null)}
                   >
                     {visible && (
                       <circle cx={sx(p.x)} cy={sy(p.y)} r={r} fill="var(--panel)" stroke={s.color} strokeWidth={1.75}>
@@ -172,8 +175,11 @@ export const XYChart = (props: XYChartProps) => {
             {props.marks?.map((m) => (
               <g
                 key={m.label}
+                tabIndex={0}
                 onMouseEnter={() => hoverPoint(m.x, m.y, m.tooltipTitle ?? m.label, m.tooltipRows)}
+                onMouseLeave={() => setHover(null)}
                 onFocus={() => hoverPoint(m.x, m.y, m.tooltipTitle ?? m.label, m.tooltipRows)}
+                onBlur={() => setHover(null)}
               >
                 <circle cx={sx(m.x)} cy={sy(m.y)} r={m.radius ?? 5.5} fill={m.color} stroke="var(--panel)" strokeWidth={1.75}>
                   <title>{m.label}</title>
