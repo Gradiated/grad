@@ -125,8 +125,7 @@ func TestPushBatchesByCountAndBytes(t *testing.T) {
 			"workspace_id": "ws_go",
 			"workspace_name": "Go Corp",
 			"auth_kind": "api_key",
-			"deployment_mode": "self-hosted",
-			"capabilities": {"inference_evals": true}
+			"deployment_mode": "self-hosted"
 		}`)),
 	})
 	c, _ := f.client()
@@ -134,7 +133,7 @@ func TestPushBatchesByCountAndBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if me.WorkspaceID != "ws_go" || me.DeploymentMode != "self-hosted" || !me.Capabilities.InferenceEvals {
+	if me.WorkspaceID != "ws_go" || me.DeploymentMode != "self-hosted" {
 		t.Fatalf("unexpected whoami: %+v", me)
 	}
 

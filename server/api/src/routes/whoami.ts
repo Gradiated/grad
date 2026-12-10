@@ -29,7 +29,7 @@ export const registerWhoamiRoutes = (
       responses: {
         200: jsonResponse(
           WhoamiResponseSchema,
-          "Authenticated identity and server capabilities.",
+          "Authenticated identity and server mode.",
         ),
         ...defaultErrors,
       },
@@ -47,9 +47,6 @@ export const registerWhoamiRoutes = (
           workspace_name: principal.workspaceName ?? null,
           auth_kind: resolveAuthKind(principal),
           deployment_mode,
-          capabilities: {
-            inference_evals: deps.inferenceConfigured,
-          },
           console_url:
             consoleUrlField(deps.settings.consoleUrl, consolePath.runs())
               .console_url ?? null,

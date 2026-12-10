@@ -124,7 +124,9 @@ describe("Cloud price list", () => {
       expect.objectContaining({ status: 503, code: "billing_unavailable" }),
     );
     expect(() => catalog.find("test/tiny-qwen3")).toThrow(ApiError);
+    expect(() => catalog.findRetired?.("qwen/qwen3-8b")).toThrow(ApiError);
     expect(catalog.priceFor("test/tiny-qwen3")).toBeUndefined();
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-8b")).toBeUndefined();
     expect(catalog.priceVersion).toBe("unpriced");
     await p.refresh(true);
 
@@ -134,12 +136,37 @@ describe("Cloud price list", () => {
     ]);
     expect(catalog.priceFor("test/tiny-qwen3")).toBe(1);
     expect(catalog.find("qwen/qwen3-8b")).toBeUndefined();
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-8b")).toBeUndefined();
     expect(catalog.judgePriceFor(TEST_JUDGE)).toBe(10);
     expect(catalog.judgePriceFor("unpriced/judge")).toBeUndefined();
     expect(catalog.judgeModels()).toEqual([TEST_JUDGE, "test/tiny-qwen3"]);
     expect(catalog.priceVersion).toBe("pv_1");
     expect(catalog.defaultModelFor("sft")).toBeUndefined();
     expect(catalog.charsPerToken("test/tiny-qwen3")).toBe(4);
+  });
+
+  it("prices retired models strictly from Cloud train SKUs without throwing during outages", async () => {
+    const p = prices();
+    const catalog = pricedCatalog(
+      createModelCatalog(TINY_MODELS_JSON, TEST_JUDGES_JSON),
+      p,
+    );
+    // Before any price list is fetched: retiredPriceFor returns undefined without throwing 503.
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-8b")).toBeUndefined();
+
+    cloud.respondOnce("/api/internal/v1/billing/prices", 200, {
+      price_version: "pv_retired",
+      skus: [
+        { sku: "train:qwen/qwen3-8b", price_nano_usd_per_mtok: 750_000_000 },
+      ],
+    });
+    expect(await p.refresh(true)).toBe(true);
+    expect(catalog.find("qwen/qwen3-8b")).toBeUndefined();
+    expect(
+      catalog.findRetired?.("qwen/qwen3-8b")?.price_per_million_tokens_usd,
+    ).toBe(0.75);
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-8b")).toBe(0.75);
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-14b")).toBeUndefined();
   });
 
   it("emits a structured warning log when pricedCatalog drops catalog models missing a train SKU", async () => {

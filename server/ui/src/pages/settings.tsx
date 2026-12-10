@@ -17,28 +17,9 @@ export interface WhoamiInfo {
   workspaceName?: string | undefined;
   deploymentMode?: string | undefined;
   authKind?: string | undefined;
-  capabilities: string[];
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
-
-const parseCapabilities = (raw: unknown): string[] => {
-  if (Array.isArray(raw)) {
-    return raw.filter((x): x is string => typeof x === "string" && x.trim() !== "");
-  }
-
-  if (raw && typeof raw === "object") {
-    const out: string[] = [];
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-      if (v === true) out.push(k);
-      else if (typeof v === "string" && v.trim() !== "") out.push(`${k}: ${v.trim()}`);
-      else if (typeof v === "number") out.push(`${k}: ${v}`);
-    }
-    return out;
-  }
-
-  return [];
-};
 
 /** Parses the optional `GET /v1/whoami` payload; returns null if empty or invalid. */
 export const parseWhoami = (raw: unknown): WhoamiInfo | null => {
@@ -48,13 +29,12 @@ export const parseWhoami = (raw: unknown): WhoamiInfo | null => {
   const workspaceName = str(obj.workspace_name ?? obj.workspaceName);
   const deploymentMode = str(obj.deployment_mode ?? obj.deploymentMode);
   const authKind = str(obj.auth_kind ?? obj.authKind);
-  const capabilities = parseCapabilities(obj.capabilities);
 
-  if (!workspaceId && !workspaceName && !deploymentMode && !authKind && capabilities.length === 0) {
+  if (!workspaceId && !workspaceName && !deploymentMode && !authKind) {
     return null;
   }
 
-  return { workspaceId, workspaceName, deploymentMode, authKind, capabilities };
+  return { workspaceId, workspaceName, deploymentMode, authKind };
 };
 
 /** Gracefully probes `GET /v1/whoami` with current session headers; returns null on 404 or older servers. */
@@ -236,24 +216,6 @@ const ConnectionSection = ({ apiKey, onSignOut }: SettingsPageProps) => {
           <div className="settings-row-control">
             {info.workspaceName && <span>{info.workspaceName}</span>}
             {info.workspaceId && <span className="chip mono">{info.workspaceId}</span>}
-          </div>
-        </div>
-      )}
-
-      {info && info.capabilities.length > 0 && (
-        <div className="settings-row">
-          <div className="settings-row-label">
-            <span className="settings-row-title">Capabilities</span>
-            <span className="small muted">Features advertised by this server.</span>
-          </div>
-          <div className="settings-row-control">
-            <div className="chips">
-              {info.capabilities.map((cap) => (
-                <span key={cap} className="chip mono">
-                  {cap}
-                </span>
-              ))}
-            </div>
           </div>
         </div>
       )}

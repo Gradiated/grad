@@ -910,7 +910,6 @@ async fn push_file_validates_then_commits_atomically_and_whoami_works() {
                 "workspace_name": "Rust Org",
                 "auth_kind": "api_key",
                 "deployment_mode": "cloud",
-                "capabilities": {"inference_evals": false},
             }),
         ),
         _ => Reply::problem(404, "not_found", "nope"),
@@ -933,7 +932,6 @@ async fn push_file_validates_then_commits_atomically_and_whoami_works() {
     assert_eq!(me.workspace_id, "ws_rs");
     assert_eq!(me.workspace_name.as_deref(), Some("Rust Org"));
     assert_eq!(me.deployment_mode, DeploymentMode::Cloud);
-    assert!(!me.capabilities.inference_evals);
 
     let mut progress = vec![];
     let ds = c

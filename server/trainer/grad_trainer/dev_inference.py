@@ -181,7 +181,7 @@ class ModelStore:
         return loaded
 
     def _load_dev_model(self, model_id: str) -> LoadedModel:
-        _need_chat_model(model_id, f"Model '{model_id}'")
+        _need_chat_model(model_id, f"Model '{model_id}'", allow_legacy=True)
         model, tokenizer, template_revision = _load_base(model_id)
         logs.log("info", "loaded dev model", model=model_id)
         return LoadedModel(model.eval(), tokenizer, template_revision=template_revision)

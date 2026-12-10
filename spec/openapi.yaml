@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.2.0-alpha.27
+  version: 0.3.0
 components:
   schemas:
     IdempotencyKey:
@@ -229,8 +229,6 @@ components:
           description: How the request authenticated (e.g. `"api_key"`, `"session"`, `"dev"`, `"worker"`).
         deployment_mode:
           $ref: "#/components/schemas/DeploymentMode"
-        capabilities:
-          $ref: "#/components/schemas/WhoamiCapabilities"
         console_url:
           anyOf:
             - type: string
@@ -242,21 +240,12 @@ components:
         - workspace_name
         - auth_kind
         - deployment_mode
-        - capabilities
     DeploymentMode:
       type: string
       enum:
         - cloud
         - self-hosted
       description: Whether this server is Gradiated Cloud (`cloud`) or a self-hosted deployment (`self-hosted`).
-    WhoamiCapabilities:
-      type: object
-      properties:
-        inference_evals:
-          type: boolean
-          description: Whether server-side evals, LLM judges, and prompt-labeling evals are enabled on this server.
-      required:
-        - inference_evals
     DeploymentIdentity:
       type: object
       properties:
@@ -11625,7 +11614,7 @@ paths:
         - Auth
       responses:
         "200":
-          description: Authenticated identity and server capabilities.
+          description: Authenticated identity and server mode.
           content:
             application/json:
               schema:

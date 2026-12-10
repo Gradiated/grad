@@ -11,7 +11,7 @@ import {
 } from "./fixtures/evals.js";
 import { ledgerOf } from "./fixtures/postgres.js";
 
-/** Every call reports 100k prompt tokens: $0.045 on qwen/qwen3.5-9b ($0.45/M). */
+/** Every call reports 100k prompt tokens: $0.15 on qwen/qwen3.5-9b ($1.50/M). */
 const EXPENSIVE = () => ({
   content: "answer",
   usage: { prompt_tokens: 100_000, completion_tokens: 0 },
@@ -81,7 +81,7 @@ describe("eval billing", () => {
     await h.worker.drain();
     const done = await evals.get(WORKSPACE_A, created.id);
     expect(done.status).toBe("completed");
-    expect(done.total_cost_usd).toBeCloseTo(0.135, 6);
+    expect(done.total_cost_usd).toBeCloseTo(0.45, 6);
 
     // The attempt closed under the flush threshold: one ledger row.
     expect(await ledgerOf(created.id)).toEqual([
@@ -90,7 +90,7 @@ describe("eval billing", () => {
         ref_id: created.id,
         attempt: 1,
         tokens: 300_000,
-        cost_usd: 0.135,
+        cost_usd: 0.45,
         idempotency_key: `eval-usage:${created.id}:1:300000`,
         tokens_from: 0,
         tokens_through: 300_000,

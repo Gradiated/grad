@@ -76,8 +76,8 @@ LEGACY_MODELS: dict[str, CatalogModel] = {
     "baai/bge-base-en-v1.5": CatalogModel("BAAI/bge-base-en-v1.5", "encoder", "bge@1"),
     "baai/bge-large-en-v1.5": CatalogModel("BAAI/bge-large-en-v1.5", "encoder", "bge@1"),
     "baai/bge-m3": CatalogModel("BAAI/bge-m3", "encoder", "bge@1"),
-    "nomic-ai/nomic-embed-text-v1.5": CatalogModel("nomic-ai/nomic-embed-text-v1.5", "encoder", "bge@1"),
-    "qwen/qwen3-embedding-0.6b": CatalogModel("Qwen/Qwen3-Embedding-0.6B", "encoder", "bge@1"),
+    "nomic-ai/nomic-embed-text-v1.5": CatalogModel("nomic-ai/nomic-embed-text-v1.5", "encoder", "nomic@1"),
+    "qwen/qwen3-embedding-0.6b": CatalogModel("Qwen/Qwen3-Embedding-0.6B", "encoder", "qwen3-embedding@1"),
 }
 
 

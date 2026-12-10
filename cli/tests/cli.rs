@@ -505,13 +505,12 @@ fn handler(r: &Recorded) -> Reply {
 // ---------------------------------------------------------------- help & usage
 
 #[test]
-fn help_documents_exit_codes_and_every_command_has_help() {
+fn help_is_concise_and_every_command_has_help() {
     let sb = Sandbox::new("help");
     let r = run(sb.grad(None), &["--help"]);
     expect(&r, 0);
     for needle in [
-        "Exit codes:",
-        "130",
+        "Browse and search offline documentation",
         "grad login",
         "GRADIATED_API_KEY",
         "--json",
@@ -521,6 +520,39 @@ fn help_documents_exit_codes_and_every_command_has_help() {
             "missing {}: {}",
             needle,
             r.stdout
+        );
+    }
+    for removed in [
+        "Exit codes:",
+        "Quickstart:",
+        "Configuration (highest precedence first):",
+        "Pass --json to any command",
+        "Documentation:",
+        "  eval ",
+        "  evals ",
+        "  envs ",
+        "  proxy ",
+        "  tools ",
+        "  import ",
+        "  imports ",
+        "  render ",
+    ] {
+        assert!(
+            !r.stdout.contains(removed),
+            "unexpected {}: {}",
+            removed,
+            r.stdout
+        );
+    }
+    // Missing subcommand with global flags must not leak hidden commands either.
+    let missing = run(sb.grad(None), &["--plain"]);
+    expect(&missing, 2);
+    for hidden in ["eval", "evals", "envs", "proxy", "tools"] {
+        assert!(
+            !missing.stderr.contains(hidden),
+            "leaked hidden command {} in missing-subcommand error: {}",
+            hidden,
+            missing.stderr
         );
     }
     for cmd in [
@@ -843,7 +875,6 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
                 "workspace_name": "CLI Team",
                 "auth_kind": "api_key",
                 "deployment_mode": "cloud",
-                "capabilities": {"inference_evals": false},
             }),
         ),
         "/v1/keys" => Reply::problem(403, "insufficient_scope", "This key lacks the admin scope."),
@@ -914,13 +945,13 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
     expect(&r, 0);
     assert!(r.stdout.contains("CLI Team (ws_cli)"));
     assert!(r.stdout.contains("cloud"));
-    assert!(r.stdout.contains("disabled"));
+    assert!(!r.stdout.contains("inference_evals"));
     let r = run(sb.grad(u), &["--json", "whoami"]);
     expect(&r, 0);
     let me = r.json();
     assert_eq!(me["data"]["workspace_id"], "ws_cli");
     assert_eq!(me["data"]["deployment_mode"], "cloud");
-    assert_eq!(me["data"]["capabilities"]["inference_evals"], false);
+    assert!(me["data"].get("capabilities").is_none());
     let r = run(
         sb.grad(u),
         &["keys", "create", "--name", "k", "--scopes", "admin"],
@@ -2029,6 +2060,18 @@ fn import_uploads_streams_and_waits() {
     let r = run(sb.grad(Some(&srv.url)), &["imports", "status", "imp_1"]);
     expect(&r, 0);
     let r = run(sb.grad(Some(&srv.url)), &["imports", "wait", "imp_1"]);
+    expect(&r, 0);
+    let r = run(sb.grad(Some(&srv.url)), &["datasets", "imports", "list"]);
+    expect(&r, 0);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "imports", "get", "imp_1"],
+    );
+    expect(&r, 0);
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["datasets", "imports", "wait", "imp_1"],
+    );
     expect(&r, 0);
 }
 
@@ -3326,7 +3369,7 @@ fn sources_add_list_sync_and_remove() {
     let r = run(sb.grad(u), &["sources", "sync", "src_01J9X"]);
     expect(&r, 0);
     assert!(
-        r.stdout.contains("grad imports get imp_7c1d"),
+        r.stdout.contains("grad datasets imports get imp_7c1d"),
         "{}",
         r.stdout
     );
@@ -4431,7 +4474,6 @@ fn view_api(cloud: bool) -> MockServer {
             json!({
                 "workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
                 "deployment_mode": if cloud { "cloud" } else { "self-hosted" },
-                "capabilities": {"inference_evals": true},
                 "console_url": if cloud { json!(fake_console("home")) } else { Value::Null },
             }),
         ),
@@ -4544,7 +4586,7 @@ fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
         "/v1/whoami" => Reply::json(
             200,
             json!({"workspace_id": "ws", "workspace_name": null, "auth_kind": "api_key",
-                   "deployment_mode": "cloud", "capabilities": {"inference_evals": false}}),
+                   "deployment_mode": "cloud"}),
         ),
         "/v1/runs/run_1" => Reply::json(200, run_obj("run_1", "support-sft", "completed")),
         _ => Reply::problem(404, "not_found", "no route"),
@@ -4668,7 +4710,7 @@ fn latest_api(variant: &'static str) -> MockServer {
         ("GET", "/v1/whoami") => Reply::json(
             200,
             json!({"workspace_id": "ws_cli", "workspace_name": null, "auth_kind": "api_key",
-                   "deployment_mode": "self-hosted", "capabilities": {"inference_evals": true}}),
+                   "deployment_mode": "self-hosted"}),
         ),
         ("GET", "/v1/runs/support-sft") | ("GET", "/v1/runs/latest") => {
             Reply::problem(404, "run_not_found", "Run not found.")
@@ -7996,8 +8038,7 @@ fn deploy_api(
         ("GET", "/v1/whoami") => Reply::json(
             200,
             json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key",
-                   "deployment_mode": if cloud { "cloud" } else { "self-hosted" },
-                   "capabilities": {"inference_evals": true}}),
+                   "deployment_mode": if cloud { "cloud" } else { "self-hosted" }}),
         ),
         ("GET", "/api/v1/credentials/current") => Reply::json(
             200,
@@ -8511,7 +8552,7 @@ fn check_api() -> MockServer {
         match (r.method.as_str(), r.path()) {
             ("GET", "/v1/whoami") => Reply::json(
                 200,
-                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": "cloud", "capabilities": {"inference_evals": true}}),
+                json!({"workspace_id": WS, "workspace_name": "Acme", "auth_kind": "api_key", "deployment_mode": "cloud"}),
             ),
             ("GET", "/api/v1/credentials/current") => Reply::json(
                 200,

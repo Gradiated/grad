@@ -22,6 +22,8 @@ type CatalogEntry = Omit<TrainableModel, "recipes"> & {
   chars_per_token?: number | undefined;
   /** The id a gateway serves it under (see ModelCatalog.servingId). */
   serving_id?: string | undefined;
+  /** Total (or effective, for E2B/E4B) parameter count in billions for size checks. */
+  param_billions?: number | undefined;
 };
 
 export const DEFAULT_CHARS_PER_TOKEN = 4;
@@ -32,7 +34,8 @@ export const DEFAULT_CHARS_PER_TOKEN = 4;
  * projector/merger LoRA adaptation), supporting SFT, DPO, GRPO, distill, and
  * reward modeling (plus the pinned Qwen3.5-2B router backbone).
  * min_gpu_memory_gb: measured peak reserved + max(4 GB, 20%), rounded up to 4.
- * LRs: calibrated LoRA r32, alpha 32 curve by size. Prices are placeholders.
+ * LRs: calibrated LoRA r32, alpha 32 curve by size.
+ * Prices match the production training rate card (per million tokens).
  */
 const base = (
   id: string,
@@ -44,6 +47,7 @@ const base = (
   lrs: Partial<Record<RecipeKind | "rl", number>>,
   charsPerToken: number,
   modalities: Modality[],
+  paramBillions: number,
   defaultFor: RecipeKind[] = [],
 ): CatalogEntry => ({
   id,
@@ -58,6 +62,7 @@ const base = (
   calibrated_lrs: lrs,
   min_gpu_memory_gb: minGpuMemoryGb,
   chars_per_token: charsPerToken,
+  param_billions: paramBillions,
 });
 
 const BUILTIN_MODELS: readonly CatalogEntry[] = [
@@ -65,12 +70,12 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
   // recipe), measured on an H100 80 GB, plus headroom; see server/trainer/README.md.
   // prettier-ignore
   ...[
-    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.15, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-0.8b", "Qwen/Qwen3.5-0.8B", "qwen3.5@1", 262_144, 0.2, 12, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4.5, ["text", "image"], 0.8),
     // The router recipe's only backbone (frozen, cut after layer 12; its MLP head picks its own LR from a grid, so this one is unused).
-    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.22, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], ["router"]),
-    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.3, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["distill"]),
-    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 0.45, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], ["sft", "dpo", "reward", "grpo"]),
-    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 1.0, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
+    base("qwen/qwen3.5-2b", "Qwen/Qwen3.5-2B", "qwen3.5@1", 262_144, 0.4, 16, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4, router: 5e-4 }, 4.5, ["text", "image"], 2, ["router"]),
+    base("qwen/qwen3.5-4b", "Qwen/Qwen3.5-4B", "qwen3.5@1", 262_144, 0.8, 28, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 4, ["distill"]),
+    base("qwen/qwen3.5-9b", "Qwen/Qwen3.5-9B", "qwen3.5@1", 262_144, 1.5, 40, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 9, ["sft", "dpo", "reward", "grpo"]),
+    base("qwen/qwen3.8-27b", "Qwen/Qwen3.8-27B", "qwen3.8@1", 262_144, 4.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"], 27),
   ],
   // The decision recipe's only backbone (recipes/decision.py): frozen, read once per
   // (record, question) prompt, with per-question heads fitted on the cached states (its
@@ -85,11 +90,12 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
     modalities: ["text"],
     adapters: ["frozen_head"],
     default_for: ["decision"],
-    price_per_million_tokens_usd: 0.2,
+    price_per_million_tokens_usd: 0.5,
     max_context_tokens: 32_768,
     template_revision: "gemma4@1",
     calibrated_lrs: { decision: 3e-4 },
     min_gpu_memory_gb: 78,
+    param_billions: 31,
   },
 ];
 
@@ -101,18 +107,18 @@ const BUILTIN_MODELS: readonly CatalogEntry[] = [
 const RETIRED_MODELS: readonly CatalogEntry[] = [
   // prettier-ignore
   ...[
-    base("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", "qwen3@3", 32_768, 0.15, 8, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4, ["text"]),
-    base("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", "qwen3@3", 32_768, 0.22, 12, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4, ["text"]),
-    { ...base("qwen/qwen3-4b", "Qwen/Qwen3-4B", "qwen3@3", 32_768, 0.3, 20, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, cartridge: 1e-2, distill: 2e-4, reward: 1e-4 }, 4, ["text"]), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
-    { ...base("qwen/qwen3-8b", "Qwen/Qwen3-8B", "qwen3@3", 32_768, 0.4, 36, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, cartridge: 1e-2, distill: 2e-4, reward: 1e-4 }, 4, ["text"]), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
-    { ...base("qwen/qwen3-14b", "Qwen/Qwen3-14B", "qwen3@3", 32_768, 0.7, 56, { sft: 4e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, cartridge: 1e-2, distill: 1.5e-4, reward: 8e-5 }, 4, ["text"]), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
-    { ...base("qwen/qwen3-32b", "Qwen/Qwen3-32B", "qwen3@3", 32_768, 1.2, 96, {}, 4, ["text"]), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
-    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.22, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.3, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"]),
-    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 0.6, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 0.9, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"]),
-    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 1.2, 96, {}, 4.5, ["text", "image"]),
+    base("qwen/qwen3-0.6b", "Qwen/Qwen3-0.6B", "qwen3@3", 32_768, 0.1, 8, { sft: 8e-4, rl: 5e-5, grpo: 5e-5, dpo: 3e-5, distill: 3e-4, reward: 1.5e-4 }, 4, ["text"], 0.6),
+    base("qwen/qwen3-1.7b", "Qwen/Qwen3-1.7B", "qwen3@3", 32_768, 0.2, 12, { sft: 7e-4, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 2.5e-4, reward: 1.2e-4 }, 4, ["text"], 1.7),
+    { ...base("qwen/qwen3-4b", "Qwen/Qwen3-4B", "qwen3@3", 32_768, 0.3, 20, { sft: 6e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, cartridge: 1.2e-2, distill: 2e-4, reward: 1e-4 }, 4, ["text"], 4), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
+    { ...base("qwen/qwen3-8b", "Qwen/Qwen3-8B", "qwen3@3", 32_768, 0.5, 36, { sft: 5e-4, rl: 2.5e-5, grpo: 2.5e-5, dpo: 2e-5, cartridge: 1e-2, distill: 2e-4, reward: 1e-4 }, 4, ["text"], 8), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
+    { ...base("qwen/qwen3-14b", "Qwen/Qwen3-14B", "qwen3@3", 32_768, 0.8, 56, { sft: 4e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, cartridge: 1e-2, distill: 1.5e-4, reward: 8e-5 }, 4, ["text"], 14), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
+    { ...base("qwen/qwen3-32b", "Qwen/Qwen3-32B", "qwen3@3", 32_768, 1.5, 96, {}, 4, ["text"], 32), adapters: ["lora", "prefix_kv"] as TrainableModel["adapters"] },
+    base("qwen/qwen3.6-35b-a3b", "Qwen/Qwen3.6-35B-A3B", "qwen3.6@1", 262_144, 1.2, 76, { sft: 3e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1e-4, reward: 6e-5 }, 4.5, ["text", "image"], 35),
+    base("google/gemma-4-e2b-it", "google/gemma-4-E2B-it", "gemma4-e@1", 131_072, 0.4, 24, { sft: 1e-3, rl: 4e-5, grpo: 4e-5, dpo: 3e-5, distill: 3.5e-4, reward: 1.5e-4 }, 4.5, ["text", "image", "audio"], 2),
+    base("google/gemma-4-e4b-it", "google/gemma-4-E4B-it", "gemma4-e@1", 131_072, 0.8, 32, { sft: 9e-4, rl: 3e-5, grpo: 3e-5, dpo: 2.5e-5, distill: 3e-4, reward: 1.2e-4 }, 4.5, ["text", "image", "audio"], 4),
+    base("google/gemma-4-12b-it", "google/gemma-4-12B-it", "gemma4@1", 262_144, 2.0, 48, { sft: 6e-4, rl: 2e-5, grpo: 2e-5, dpo: 1.5e-5, distill: 2e-4, reward: 1e-4 }, 4.5, ["text", "image"], 12),
+    base("google/gemma-4-26b-a4b-it", "google/gemma-4-26B-A4B-it", "gemma4@1", 262_144, 1.2, 68, { sft: 4.5e-4, rl: 1.5e-5, grpo: 1.5e-5, dpo: 1e-5, distill: 1.5e-4, reward: 8e-5 }, 4.5, ["text", "image"], 26),
+    base("google/gemma-4-31b-it", "google/gemma-4-31B-it", "gemma4@1", 262_144, 4.8, 96, {}, 4.5, ["text", "image"], 31),
   ],
   {
     id: "baai/bge-small-en-v1.5",
@@ -121,7 +127,7 @@ const RETIRED_MODELS: readonly CatalogEntry[] = [
     modalities: ["text"],
     adapters: ["encoder_full"],
     default_for: [],
-    price_per_million_tokens_usd: 0.08,
+    price_per_million_tokens_usd: 0.1,
     max_context_tokens: 512,
     template_revision: "bge@1",
     calibrated_lrs: { embedding: 2e-5 },
@@ -149,7 +155,7 @@ const RETIRED_MODELS: readonly CatalogEntry[] = [
     modalities: ["text"],
     adapters: ["encoder_full"],
     default_for: [],
-    price_per_million_tokens_usd: 0.15,
+    price_per_million_tokens_usd: 0.2,
     max_context_tokens: 512,
     template_revision: "bge@1",
     calibrated_lrs: { embedding: 1.5e-5 },
@@ -216,6 +222,7 @@ const ExtraModelSchema = TrainableModelSchema.omit({ recipes: true }).extend({
   max_context_tokens: z.number().int().positive().default(32_768),
   min_gpu_memory_gb: z.number().positive().nullable().default(null),
   chars_per_token: z.number().positive().optional(),
+  param_billions: z.number().positive().optional(),
 });
 
 export interface ModelCatalog {
@@ -225,6 +232,8 @@ export interface ModelCatalog {
   findRetired?(modelId: string): TrainableModel | undefined;
   defaultModelFor(kind: RecipeKind): TrainableModel | undefined;
   priceFor(modelId: string): number | undefined;
+  /** Non-throwing price lookup for retired built-in models (for existing runs/evals). */
+  retiredPriceFor?(modelId: string): number | undefined;
   /**
    * A judge's price: a catalog model's, or an operator-configured judge's
    * (`GRAD_JUDGE_MODELS_JSON`, e.g. a frontier model behind the gateway).
@@ -237,6 +246,8 @@ export interface ModelCatalog {
   judgeModels(): readonly string[];
   /** The tokenizer's characters per token that plan estimates use (default 4). */
   charsPerToken(modelId: string): number;
+  /** Parameter count in billions when known, used for teacher-vs-student size warnings. */
+  paramCountBillions(modelId: string): number | undefined;
   /**
    * The id an exact-match gateway (Gradiated Cloud's) serves a catalog model
    * or configured judge under, in its canonical casing: a judge's id as
@@ -254,6 +265,7 @@ const RECIPE_KIND_SET = new Set<string>(V0_RECIPE_KINDS);
 const withRecipes = ({
   chars_per_token: _density,
   serving_id: _serving,
+  param_billions: _params,
   ...entry
 }: CatalogEntry): TrainableModel => ({
   ...entry,
@@ -326,11 +338,15 @@ export const createModelCatalog = (
   const retiredById = new Map<string, TrainableModel>();
   const density = new Map<string, number>();
   const serving = new Map<string, string>();
+  const params = new Map<string, number>();
   for (const raw of RETIRED_MODELS) {
     const entry = { ...raw, id: raw.id.toLowerCase() };
     retiredById.set(entry.id, withRecipes(entry));
     density.set(entry.id, entry.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN);
     serving.set(entry.id, raw.serving_id ?? raw.hf_repo ?? raw.id);
+    if (entry.param_billions !== undefined) {
+      params.set(entry.id, entry.param_billions);
+    }
   }
   for (const raw of [...BUILTIN_MODELS, ...extras]) {
     const entry = { ...raw, id: raw.id.toLowerCase() };
@@ -338,6 +354,9 @@ export const createModelCatalog = (
     retiredById.delete(entry.id);
     density.set(entry.id, entry.chars_per_token ?? DEFAULT_CHARS_PER_TOKEN);
     serving.set(entry.id, raw.serving_id ?? raw.hf_repo ?? raw.id);
+    if (entry.param_billions !== undefined) {
+      params.set(entry.id, entry.param_billions);
+    }
   }
   for (const judge of judgeList) serving.set(judge.id.toLowerCase(), judge.id);
 
@@ -362,6 +381,9 @@ export const createModelCatalog = (
     defaultModelFor: (kind) => models.find((m) => m.default_for.includes(kind)),
     priceFor: (modelId) =>
       byId.get(modelId.trim().toLowerCase())?.price_per_million_tokens_usd,
+    retiredPriceFor: (modelId) =>
+      retiredById.get(modelId.trim().toLowerCase())
+        ?.price_per_million_tokens_usd,
     judgePriceFor: (modelId) => {
       const id = modelId.trim().toLowerCase();
 
@@ -383,6 +405,7 @@ export const createModelCatalog = (
     judgeModels: () => [...new Set([...judges.keys(), ...byId.keys()])].sort(),
     charsPerToken: (modelId) =>
       density.get(modelId.trim().toLowerCase()) ?? DEFAULT_CHARS_PER_TOKEN,
+    paramCountBillions: (modelId) => params.get(modelId.trim().toLowerCase()),
     servingId: (modelId) => serving.get(modelId.trim().toLowerCase()),
   };
 };

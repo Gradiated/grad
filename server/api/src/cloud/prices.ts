@@ -162,7 +162,7 @@ const usdOf = (nanoPerMtok: number): number => nanoPerMtok / 1e9;
  * and bills them. Until a list is fetched (a boot during a billing outage)
  * model lookups answer 503 billing_unavailable: plans and creates fail,
  * retryably, rather than use a price billing would reject or call a model
- * unknown. Prices of existing runs and evals (`priceFor`) never throw.
+ * unknown. Prices of existing runs and evals (`priceFor`, `retiredPriceFor`) never throw.
  */
 export const pricedCatalog = (
   catalog: ModelCatalog,
@@ -231,6 +231,8 @@ export const pricedCatalog = (
       return priced(catalog.defaultModelFor(kind));
     },
     priceFor: (id) => priced(catalog.find(id))?.price_per_million_tokens_usd,
+    retiredPriceFor: (id) =>
+      priced(catalog.findRetired?.(id))?.price_per_million_tokens_usd,
     judgePriceFor: (id) => {
       const nano = prices
         .current()
@@ -245,6 +247,7 @@ export const pricedCatalog = (
         .map((s) => s.slice("inference:".length))
         .sort(),
     charsPerToken: (id) => catalog.charsPerToken(id),
+    paramCountBillions: (id) => catalog.paramCountBillions(id),
     servingId: (id) => catalog.servingId(id),
     get priceVersion() {
       return prices.current()?.version ?? "unpriced";

@@ -216,7 +216,7 @@ describe("planRun", () => {
       adapter: { kind: "lora", rank: 32 },
       dataset_version: 3,
     });
-    expect(sft.price_per_million_tokens).toBe(0.45);
+    expect(sft.price_per_million_tokens).toBe(1.5);
     expect(sft.resolved_config.lr_source).toMatch(/calibrated/);
 
     const router = plan(
@@ -1487,12 +1487,12 @@ describe("planRun", () => {
       teacher: "qwen/qwen3.5-9b",
       rollout: { kind: "on_policy", max_new_tokens: 64 },
       loss: { kind: "top_k_kl_distill", top_k: 32 },
-      teacher_token_weight: 1.5,
+      teacher_token_weight: 1.875,
     });
     const teacher = onPolicy.teacher;
     expect(teacher).toMatchObject({
       model: "qwen/qwen3.5-9b",
-      price_per_million_tokens: 0.45,
+      price_per_million_tokens: 1.5,
     });
     expect(teacher?.estimated_tokens).toBeGreaterThan(64 * prompts.length);
     const train = onPolicy.resolved_config.split.train_records;
@@ -1501,7 +1501,7 @@ describe("planRun", () => {
     );
     expect(onPolicy.estimated_tokens).toBeGreaterThan(2 * 64 * train);
     expect(onPolicy.estimated_cost_usd).toBeCloseTo(
-      (onPolicy.estimated_tokens / 1e6) * 0.3,
+      (onPolicy.estimated_tokens / 1e6) * 0.8,
       4,
     );
     expect(onPolicy.labeling).toBeNull();
@@ -1634,6 +1634,67 @@ describe("planRun", () => {
     expect(offPolicy.warnings.join(" ")).toMatch(
       /teacher 'anthropic\/claude-x' answers each prompt/,
     );
+    const crossFamilyOffPolicy = planRun(
+      request({
+        kind: "distill",
+        model: "qwen/qwen3.5-4b",
+        teacher: "qwen/qwen3.8-27b",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog, datasetVersion: 3, labeling },
+    );
+    expect(crossFamilyOffPolicy.warnings.join(" ")).not.toMatch(
+      /smaller than the student/,
+    );
+    const smallerOffPolicyTeacher = planRun(
+      request({
+        kind: "distill",
+        model: "qwen/qwen3.5-4b",
+        teacher: "qwen/qwen3.5-2b",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog, datasetVersion: 3, labeling },
+    );
+    expect(smallerOffPolicyTeacher.warnings.join(" ")).toMatch(
+      /smaller than the student/,
+    );
+    const moeCatalog = createModelCatalog(
+      JSON.stringify([
+        {
+          id: "test/dense-12b",
+          family: "llm",
+          adapters: ["lora"],
+          price_per_million_tokens_usd: 2.0,
+          calibrated_lrs: { distill: 2e-4 },
+          min_gpu_memory_gb: 48,
+          param_billions: 12,
+        },
+        {
+          id: "test/moe-26b-a4b",
+          family: "llm",
+          adapters: ["lora"],
+          price_per_million_tokens_usd: 1.2,
+          calibrated_lrs: { distill: 1.5e-4 },
+          min_gpu_memory_gb: 68,
+          param_billions: 26,
+        },
+      ]),
+    );
+    const moeTeacher = planRun(
+      request({
+        kind: "distill",
+        model: "test/dense-12b",
+        teacher: "test/moe-26b-a4b",
+        rollout: { kind: "off_policy" },
+      }),
+      prompts,
+      { catalog: moeCatalog, datasetVersion: 3, labeling },
+    );
+    expect(moeTeacher.warnings.join(" ")).not.toMatch(
+      /smaller than the student/,
+    );
     expect(() =>
       plan(
         { kind: "distill", teacher: "x/y", rollout: { kind: "off_policy" } },
@@ -1734,13 +1795,14 @@ describe("catalog", () => {
     expect(catalog.find("TEST/Tiny-Qwen3")?.price_per_million_tokens_usd).toBe(
       1,
     );
-    expect(catalog.priceFor("qwen/qwen3.5-9b")).toBe(0.45);
-    expect(catalog.priceFor("qwen/qwen3.8-27b")).toBe(1.0);
+    expect(catalog.priceFor("qwen/qwen3.5-9b")).toBe(1.5);
+    expect(catalog.priceFor("qwen/qwen3.8-27b")).toBe(4.2);
     expect(catalog.find("qwen/qwen3-8b")).toBeUndefined();
     expect(catalog.findRetired?.("qwen/qwen3-8b")?.hf_repo).toBe(
       "Qwen/Qwen3-8B",
     );
-    expect(catalog.judgePriceFor("qwen/qwen3-32b")).toBe(1.2);
+    expect(catalog.retiredPriceFor?.("qwen/qwen3-8b")).toBe(0.5);
+    expect(catalog.judgePriceFor("qwen/qwen3-32b")).toBe(1.5);
     expect(catalog.priceFor("nope")).toBeUndefined();
     expect(createModelCatalog().find("test/tiny-qwen3")).toBeUndefined();
     expect(() => createModelCatalog("{nope")).toThrow(/not valid JSON/);
@@ -1760,7 +1822,7 @@ describe("catalog", () => {
       '[{"id":"Anthropic/Claude-X","price_per_million_tokens_usd":3}]',
     );
     expect(judges.judgePriceFor("anthropic/claude-x")).toBe(3);
-    expect(judges.judgePriceFor("qwen/qwen3.5-9b")).toBe(0.45);
+    expect(judges.judgePriceFor("qwen/qwen3.5-9b")).toBe(1.5);
     expect(judges.judgePriceFor("nope")).toBeUndefined();
     expect(judges.judgeModels()).toContain("anthropic/claude-x");
     expect(judges.find("anthropic/claude-x")).toBeUndefined();
