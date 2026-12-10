@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.2.0-alpha.26] - 2026-12-10
+
 - Reconcile late provider data and repair source syncs by time range without duplicating records.
 - Preserve raw provider data, map Langfuse usage and cost, and import completed blob manifests.
 - Inspect dataset versions, sync counts, and pinned records through the CLI and SDKs.
