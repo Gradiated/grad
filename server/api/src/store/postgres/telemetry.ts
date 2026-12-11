@@ -13,15 +13,17 @@ export const createTelemetryRepository = (
   db: Db,
   workerPresence: WorkerPresence,
 ): TelemetryRepository => ({
-  activeWorkerIds: async (now, kinds): Promise<string[]> => {
+  activeWorkerIds: async (_now, kinds): Promise<string[]> => {
     if (kinds.length === 0) return [];
+    // Include every worker that still owns a running job (covering reaper
+    // grace and post-revoke checkpointing until the job completes or is reaped).
     const rows = await db.query<{ worker_id: string }>(
       `SELECT DISTINCT worker_id
        FROM grad_jobs
        WHERE worker_id IS NOT NULL
-         AND lease_expires_at > $1::timestamptz
-         AND kind = ANY($2::text[])`,
-      [now.toISOString(), [...kinds]],
+         AND status = 'running'
+         AND kind = ANY($1::text[])`,
+      [[...kinds]],
     );
     return rows.map((r) => r.worker_id);
   },

@@ -223,7 +223,10 @@ export const createInternalApp = (deps: {
     app.use("/internal/v1/workers/*", orchestratorOnly);
     app.get("/internal/v1/workers/active", async (c) => {
       const orchestrator = c.get("orchestrator");
-      const workerIds = await listActive(deps.clock.now(), orchestrator.kinds);
+      const expanded = new Set<string>(orchestrator.kinds);
+      if (expanded.has("train")) expanded.add("trainer");
+      if (expanded.has("import")) expanded.add("dataset");
+      const workerIds = await listActive(deps.clock.now(), [...expanded]);
       return c.json({ worker_ids: workerIds }, 200, {
         "Cache-Control": "no-store",
       });
