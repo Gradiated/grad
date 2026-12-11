@@ -54,6 +54,8 @@ const main = async () => {
             tokens: deps.store.workerTokens,
             clock: deps.clock,
             orchestratorKeys,
+            activeWorkerIds: (now, kinds) =>
+              deps.store.telemetry.activeWorkerIds(now, kinds),
             cloud: deps.jwt
               ? {
                   jwt: deps.jwt,

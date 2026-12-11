@@ -79,6 +79,10 @@ export const createInternalApp = (deps: {
   clock: Clock;
   /** Empty: no lease-token routes. */
   orchestratorKeys: readonly TrainerKey[];
+  /** Active leased worker_ids per job kind (for autoscaler idle scale-down). */
+  activeWorkerIds?:
+    | ((now: Date, kinds: readonly string[]) => Promise<string[]>)
+    | undefined;
   /** Cloud: the product API's artifact resolve route. */
   cloud?: CloudInternalDeps | undefined;
 }): Hono<InternalEnv> => {
@@ -213,6 +217,21 @@ export const createInternalApp = (deps: {
 
     return c.json({ lease_id: leaseId, revoked }, 200);
   });
+
+  if (deps.activeWorkerIds) {
+    const listActive = deps.activeWorkerIds;
+    app.use("/internal/v1/workers/*", orchestratorOnly);
+    app.get("/internal/v1/workers/active", async (c) => {
+      const orchestrator = c.get("orchestrator");
+      const expanded = new Set<string>(orchestrator.kinds);
+      if (expanded.has("train")) expanded.add("trainer");
+      if (expanded.has("import")) expanded.add("dataset");
+      const workerIds = await listActive(deps.clock.now(), [...expanded]);
+      return c.json({ worker_ids: workerIds }, 200, {
+        "Cache-Control": "no-store",
+      });
+    });
+  }
 
   return app;
 };

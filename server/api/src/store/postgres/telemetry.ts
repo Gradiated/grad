@@ -13,6 +13,21 @@ export const createTelemetryRepository = (
   db: Db,
   workerPresence: WorkerPresence,
 ): TelemetryRepository => ({
+  activeWorkerIds: async (_now, kinds): Promise<string[]> => {
+    if (kinds.length === 0) return [];
+    // Include every worker that still owns a running job (covering reaper
+    // grace and post-revoke checkpointing until the job completes or is reaped).
+    const rows = await db.query<{ worker_id: string }>(
+      `SELECT DISTINCT worker_id
+       FROM grad_jobs
+       WHERE worker_id IS NOT NULL
+         AND status IN ('running', 'cancelled')
+         AND kind = ANY($1::text[])`,
+      [[...kinds]],
+    );
+    return rows.map((r) => r.worker_id);
+  },
+
   snapshot: async (now, options): Promise<TelemetrySnapshot> => {
     const at = now.toISOString();
     // Open jobs. A queued job whose latest phase event is waiting_for_compute
