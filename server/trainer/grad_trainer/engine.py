@@ -300,7 +300,8 @@ class LoraEngine:
                 groups.append(cur)
             return examples, has_media, groups
         if not has_media:
-            rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, self.varlen)]
+            pack_limit = min(self.max_len, self.micro_batch_tokens)
+            rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], pack_limit, self.varlen)]
             return examples, False, tc.group_rows(rows, lengths, self.micro_batch_tokens)
         rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, False)]
         media_counts = [

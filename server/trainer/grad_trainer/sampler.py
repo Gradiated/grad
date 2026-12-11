@@ -49,6 +49,9 @@ _MiB = 1024**2
 _GiB = 1024**3
 _VLLM_LARGE_GPU_BYTES = 60 * _GiB
 _VLLM_LARGE_GPU_BATCH_TOKENS = 256 * 1024
+_VLLM_OVERHEAD_BYTES = 3 * _GiB
+_VLLM_KV_SAFETY_FACTOR = 0.85
+_VLLM_MIN_MAX_MODEL_LEN = 1024
 _ABORT_POLL_S = 0.02
 _SHUTDOWN_WAIT_S = 5.0
 _STREAM_BATCH_TOKENS = 4
@@ -512,9 +515,17 @@ def _model_architectures(engine: LoraEngine) -> list[str]:
     return [str(a) for a in archs] if archs else [type(engine.lm).__name__]
 
 
-def _vllm_max_model_len(engine: LoraEngine) -> int:
-    """Return vLLM ``max_model_len`` from the model/engine context limit, respecting an
-    explicit ``GRAD_VLLM_MAX_MODEL_LEN`` override if set."""
+def _vllm_max_model_len(
+    engine: LoraEngine,
+    *,
+    total_vram: int = 0,
+    gpu_memory_utilization: float = 0.0,
+    base_bytes: int | None = None,
+    kv_per_tok: int | None = None,
+) -> int:
+    """Return vLLM ``max_model_len`` from the model/engine context limit, capped to what fits
+    in the GPU's vLLM KV-cache budget when VRAM info is available, and respecting an explicit
+    ``GRAD_VLLM_MAX_MODEL_LEN`` override if set."""
     raw = os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()
     if raw:
         try:
@@ -526,7 +537,16 @@ def _vllm_max_model_len(engine: LoraEngine) -> int:
         model_pos = tc.text_max_len(engine.lm.config, override, cap=override)
         return min(model_pos, override)
     model_pos = tc.text_max_len(engine.lm.config, None)
-    return min(int(engine.max_len), model_pos)
+    limit = min(int(engine.max_len), model_pos)
+    if total_vram > 0 and gpu_memory_utilization > 0.0:
+        est_base = _estimate_base_bytes(engine) if base_bytes is None else base_bytes
+        est_kv = _estimate_kv_bytes_per_token(engine.lm.config) if kv_per_tok is None else kv_per_tok
+        vllm_budget = int(total_vram * gpu_memory_utilization)
+        kv_budget = int((vllm_budget - est_base - _VLLM_OVERHEAD_BYTES) * _VLLM_KV_SAFETY_FACTOR)
+        if est_kv > 0:
+            fit_tokens = max(_VLLM_MIN_MAX_MODEL_LEN, (max(0, kv_budget) // est_kv) // 256 * 256)
+            limit = min(limit, fit_tokens)
+    return limit
 
 
 _SCRUB_ENV_EXACT = frozenset(
@@ -682,8 +702,11 @@ def _cuda_memory_bytes(device: torch.device) -> tuple[int, int]:
 
 
 def _estimate_base_bytes(engine: LoraEngine) -> int:
-    frozen = sum(p.numel() * 2 for p in engine.lm.parameters() if not p.requires_grad)
-    return frozen if frozen > 0 else sum(p.numel() * 2 for p in engine.lm.parameters())
+    params_fn = getattr(engine.lm, "parameters", None)
+    if not callable(params_fn):
+        return 0
+    frozen = sum(p.numel() * 2 for p in params_fn() if not p.requires_grad)
+    return frozen if frozen > 0 else sum(p.numel() * 2 for p in params_fn())
 
 
 def _positive_int(obj: Any, name: str) -> int | None:
@@ -720,6 +743,11 @@ def _estimate_kv_bytes_per_token(config: Any) -> int:
         if total > 0:
             return total
     layers = _positive_int(text_cfg, "num_hidden_layers") or 32
+    layer_types = getattr(text_cfg, "layer_types", None)
+    if isinstance(layer_types, (list, tuple)) and layer_types:
+        kv_layers = sum(1 for lt in layer_types if lt != "linear_attention")
+        if kv_layers > 0:
+            layers = kv_layers
     attn_heads = global_attn or 16
     kv_heads = global_kv or attn_heads
     head_dim = global_head_dim
@@ -786,6 +814,8 @@ class _VLLMPlan:
     memory_mode: str  # "coresident" | "sleep"
     gpu_memory_utilization: float
     total_vram: int
+    base_bytes: int | None = None
+    kv_per_tok: int | None = None
 
 
 def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
@@ -831,6 +861,8 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
         memory_mode=memory_mode,
         gpu_memory_utilization=util,
         total_vram=total_vram,
+        base_bytes=base_bytes,
+        kv_per_tok=kv_per_tok,
     ), ""
 
 
@@ -860,6 +892,8 @@ class VLLMSampler:
         memory_mode: str,
         gpu_memory_utilization: float,
         total_vram: int = 0,
+        base_bytes: int | None = None,
+        kv_per_tok: int | None = None,
         strict: bool = False,
         worker_script: Path | None = None,
         shm_dir: Path = Path("/dev/shm"),
@@ -868,6 +902,10 @@ class VLLMSampler:
         self.python_bin = python_bin
         self.memory_mode = memory_mode
         self.gpu_memory_utilization = gpu_memory_utilization
+        self.total_vram = total_vram
+        self._base_bytes = base_bytes
+        self._kv_per_tok = kv_per_tok
+        self._max_model_len: int | None = None
         self.strict = strict
         self._worker_script = worker_script or Path(__file__).with_name("_vllm_worker.py")
         self._shm_dir = shm_dir
@@ -1066,6 +1104,7 @@ class VLLMSampler:
         self._proc = None
         self._sock = None
         self._asleep = False
+        self._max_model_len = None
         if proc is not None and graceful and sock is not None and proc.poll() is None:
             try:
                 _send_msg(sock, {"cmd": "shutdown"})
@@ -1147,6 +1186,23 @@ class VLLMSampler:
         self._refresh_finalizer()
         try:
             sample_only = bool(getattr(self.engine, "sample_only", False))
+            max_model_len = _vllm_max_model_len(
+                self.engine,
+                total_vram=self.total_vram,
+                gpu_memory_utilization=self.gpu_memory_utilization,
+                base_bytes=self._base_bytes,
+                kv_per_tok=self._kv_per_tok,
+            )
+            if max_model_len < int(self.engine.max_len):
+                logs.log(
+                    "info",
+                    f"Capping colocated vLLM max_model_len to {max_model_len} (model max_seq_len={self.engine.max_len}) to fit GPU KV cache.",
+                    sampler="vllm",
+                    max_model_len=max_model_len,
+                    engine_max_len=int(self.engine.max_len),
+                    memory_mode=self.memory_mode,
+                    gpu_memory_utilization=self.gpu_memory_utilization,
+                )
             init_msg: dict[str, Any] = {
                 "cmd": "init",
                 "model": str(self.engine.resolved.path),
@@ -1155,7 +1211,7 @@ class VLLMSampler:
                 "max_loras": 4 if sample_only else 2,
                 "max_cpu_loras": 8 if sample_only else 4,
                 "max_lora_rank": max(64, int(self.engine.lora["rank"])),
-                "max_model_len": _vllm_max_model_len(self.engine),
+                "max_model_len": max_model_len,
                 "enable_sleep_mode": self.memory_mode == "sleep",
                 "gpu_memory_utilization": self.gpu_memory_utilization,
             }
@@ -1167,6 +1223,7 @@ class VLLMSampler:
             if mm_limits:
                 init_msg["limit_mm_per_prompt"] = mm_limits
             self._rpc(init_msg)
+            self._max_model_len = max_model_len
         except BaseException:
             self._cleanup_worker(graceful=False)
             raise
@@ -1335,6 +1392,17 @@ class VLLMSampler:
             if on_chunk is not None:
                 return self._fallback.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
             return self._fallback.sample_many(items, weights=weights, abort=abort)
+
+        vllm_max_len = getattr(self, "_max_model_len", None)
+        if vllm_max_len is not None:
+            for orig_idx, item in zip(active_indices, active_items):
+                need = len(item.prompt_tokens) + item.max_tokens
+                if need > vllm_max_len:
+                    raise RecipeDataError(
+                        f"prompts[{orig_idx}] needs {need} tokens ({len(item.prompt_tokens)} prompt + {item.max_tokens} max_tokens), "
+                        f"exceeding colocated vLLM's max_model_len ({vllm_max_len}). "
+                        "Shorten the prompt/max_tokens, set GRAD_VLLM_MAX_MODEL_LEN, or use a GPU with more VRAM."
+                    )
 
         if self.memory_mode == "sleep" and self._asleep:
             if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
@@ -1590,5 +1658,7 @@ def make_sampler(engine: LoraEngine) -> Sampler:
         memory_mode=plan.memory_mode,
         gpu_memory_utilization=plan.gpu_memory_utilization,
         total_vram=plan.total_vram,
+        base_bytes=plan.base_bytes,
+        kv_per_tok=plan.kv_per_tok,
         strict=(mode == "vllm"),
     )

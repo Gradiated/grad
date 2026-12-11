@@ -83,6 +83,103 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
             with self.assertRaises(RecipeConfigError):
                 _vllm_max_model_len(fake_engine)  # type: ignore[arg-type]
 
+    def test_vllm_max_model_len_respects_gpu_kv_budget(self) -> None:
+        from grad_trainer.sampler import _GiB, _vllm_max_model_len
+
+        # Qwen3.5-9B-like hybrid config: 32 layers, 8 full_attention, 4 KV heads, head_dim 256 -> 32 KiB/tok
+        hybrid_cfg = SimpleNamespace(
+            max_position_embeddings=262144,
+            num_hidden_layers=32,
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=256,
+            layer_types=["linear_attention"] * 24 + ["full_attention"] * 8,
+        )
+        hybrid_engine = SimpleNamespace(max_len=262144, lm=SimpleNamespace(config=hybrid_cfg))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GRAD_VLLM_MAX_MODEL_LEN", None)
+            # H100 80 GiB coresident (0.45 = 36 GiB): 18 GiB weights + 3 GiB overhead -> 15 GiB * 0.85 = 12.75 GiB -> fits full 256K
+            self.assertEqual(
+                _vllm_max_model_len(
+                    hybrid_engine,  # type: ignore[arg-type]
+                    total_vram=80 * _GiB,
+                    gpu_memory_utilization=0.45,
+                    base_bytes=18 * _GiB,
+                ),
+                262144,
+            )
+
+            # Dense 14B on H100 80 GiB sleep (0.55 = 44 GiB): 28 GiB weights, 160 KiB/tok -> ~11 GiB usable -> capped below 256K
+            dense_cfg = SimpleNamespace(
+                max_position_embeddings=262144,
+                num_hidden_layers=40,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+            dense_engine = SimpleNamespace(max_len=262144, lm=SimpleNamespace(config=dense_cfg))
+            capped = _vllm_max_model_len(
+                dense_engine,  # type: ignore[arg-type]
+                total_vram=80 * _GiB,
+                gpu_memory_utilization=0.55,
+                base_bytes=28 * _GiB,
+            )
+            self.assertGreaterEqual(capped, 65536)
+            self.assertLess(capped, 262144)
+            self.assertEqual(capped % 256, 0)
+
+            # Explicit GRAD_VLLM_MAX_MODEL_LEN still overrides the KV-budget cap.
+            with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "131072"}):
+                self.assertEqual(
+                    _vllm_max_model_len(
+                        dense_engine,  # type: ignore[arg-type]
+                        total_vram=80 * _GiB,
+                        gpu_memory_utilization=0.55,
+                        base_bytes=28 * _GiB,
+                    ),
+                    131072,
+                )
+
+    def test_estimate_kv_bytes_accounts_for_hybrid_linear_attention_layers(self) -> None:
+        from grad_trainer.sampler import _estimate_kv_bytes_per_token
+
+        hybrid_cfg = SimpleNamespace(
+            num_hidden_layers=32,
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=256,
+            layer_types=["linear_attention"] * 24 + ["full_attention"] * 8,
+        )
+        # 8 full-attention layers * 2 (K+V) * 4 kv_heads * 256 head_dim * 2 bytes = 32768
+        self.assertEqual(_estimate_kv_bytes_per_token(hybrid_cfg), 32768)
+
+    def test_engine_varlen_packing_respects_micro_batch_tokens_at_256k_max_len(self) -> None:
+        import numpy as np
+
+        from grad_trainer.engine import Datum, LoraEngine
+
+        eng = object.__new__(LoraEngine)
+        eng.max_len = 262144
+        eng.micro_batch_tokens = 16384
+        eng.varlen = True
+
+        # 32 examples of 2048 tokens (65536 total) must pack into 4 micro-batches of <=16384, not one 65536-token row.
+        datums = [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(32)]
+        masks = [np.ones(2048, dtype=bool) for _ in range(32)]
+        _, has_media, groups = eng._plan_micro(datums, masks)
+        self.assertFalse(has_media)
+        self.assertEqual(len(groups), 4)
+        for group in groups:
+            total = sum(len(datums[i].tokens) for row in group for i in row)
+            self.assertLessEqual(total, 16384)
+
+        # A single 65536-token sequence exceeds micro_batch_tokens and lands alone while shorter examples stay packed to <=16384.
+        mixed = [Datum(tokens=np.ones(65536, dtype=np.int64))] + [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(10)]
+        mixed_masks = [np.ones(len(d.tokens), dtype=bool) for d in mixed]
+        _, _, mixed_groups = eng._plan_micro(mixed, mixed_masks)
+        group_totals = sorted(sum(len(mixed[i].tokens) for row in g for i in row) for g in mixed_groups)
+        self.assertEqual(group_totals, [4096, 16384, 65536])
+
     def test_estimate_kv_bytes_handles_heterogeneous_per_layer_config(self) -> None:
         from grad_trainer.sampler import _estimate_kv_bytes_per_token
 
