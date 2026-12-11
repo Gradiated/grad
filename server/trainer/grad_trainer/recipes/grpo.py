@@ -317,9 +317,22 @@ class GRPOTask(TorchTask):
         adv[:1] = 0.0
         return Datum(tokens=tokens, weights=weights, sampling_logprobs=slp, advantages=adv)
 
+    def _rollout_prompts(self, items: Sequence[dict[str, Any]]) -> list[list[int]]:
+        """Re-check the active sampler's context limit before sampling so a strict vLLM
+        worker restart with a smaller profiled KV cache clips prompts instead of raising."""
+        current_max_len = self.engine.sample_max_len()
+        if current_max_len < self.max_len:
+            budget = current_max_len - self.settings.max_tokens
+            if budget <= 0:
+                raise RecipeConfigError(
+                    f"GRPO max_tokens ({self.settings.max_tokens}) must be less than active sampler max_seq_len ({current_max_len})."
+                )
+            return [it["prompt_ids"][-budget:] if len(it["prompt_ids"]) > budget else it["prompt_ids"] for it in items]
+        return [it["prompt_ids"] for it in items]
+
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
         items = [self.train_items[i] for i in indices]
-        prompts = [it["prompt_ids"] for it in items]
+        prompts = self._rollout_prompts(items)
         groups = self.engine.sample(
             prompts,
             num_samples=self.settings.group_size,
@@ -334,8 +347,7 @@ class GRPOTask(TorchTask):
         skipped_groups = 0
         metered_tokens = 0
 
-        for item, group in zip(items, groups):
-            prompt_ids = item["prompt_ids"]
+        for item, prompt_ids, group in zip(items, prompts, groups):
             ref = item["reference"]
             rewards: list[float] = []
             for sample in group:
@@ -428,7 +440,7 @@ class GRPOTask(TorchTask):
     def evaluate(self) -> EvalResult | None:
         if not self.eval_items:
             return None
-        prompts = [it["prompt_ids"] for it in self.eval_items]
+        prompts = self._rollout_prompts(self.eval_items)
         groups = self.engine.sample(
             prompts,
             num_samples=1,

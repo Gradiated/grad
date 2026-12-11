@@ -82,10 +82,10 @@ class CartridgeTask(TorchTask):
             self.teacher = tc.load_causal_lm(teacher_resolved, self.device)
             self.teacher.requires_grad_(False)
 
-        max_pos = int(getattr(self.base.config, "max_position_embeddings", 32768))
+        max_pos = tc.text_max_len(self.base.config)
         if self.num_tokens >= max_pos:
             raise RecipeConfigError(f"num_tokens must be below the model's context length ({max_pos}).")
-        self.max_len = tc.model_max_len(self.base, spec)
+        self.max_len = min(tc.model_max_len(self.base, spec), tc.model_max_len(self.teacher, spec))
         self.slot_token, self.slot_id = self._slot_token(params.get("slot_token"))
         self.eos_id = int(self.tokenizer.convert_tokens_to_ids("<|im_end|>"))
         self.pad_id = int(self.tokenizer.pad_token_id)
@@ -132,6 +132,7 @@ class CartridgeTask(TorchTask):
 
     def _prompts(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
+        budget = self.max_len - self.max_new_tokens
         for index, rec in enumerate(records):
             messages = prompt_messages(rec)
             if not messages or messages[-1].get("role") != "user":
@@ -142,14 +143,14 @@ class CartridgeTask(TorchTask):
             slots = [i for i, t in enumerate(student) if t == self.slot_id]
             if len(slots) != self.num_tokens:
                 raise RecipeDataError(f"Record '{rid}' already contains the cartridge slot token.")
-            out.append(
-                {
-                    "student": student,
-                    "slots": slots,
-                    "teacher": self.generation_ids(self._system(messages, self.context), rid),
-                    "plain": self.generation_ids(messages, rid),
-                }
-            )
+            teacher = self.generation_ids(self._system(messages, self.context), rid)
+            plain = self.generation_ids(messages, rid)
+            if len(teacher) > budget or len(student) > budget or len(plain) > budget:
+                raise RecipeDataError(
+                    f"Record '{rid}' leaves no room for a {self.max_new_tokens}-token answer within {self.max_len} "
+                    f"tokens (student {len(student)}, teacher {len(teacher)})."
+                )
+            out.append({"student": student, "slots": slots, "teacher": teacher, "plain": plain})
         return out
 
     # -- teacher preparation ------------------------------------------------------------------

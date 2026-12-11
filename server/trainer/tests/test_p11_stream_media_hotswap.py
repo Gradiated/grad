@@ -275,6 +275,29 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         # Missing attributes entirely falls back cleanly to positive estimate.
         self.assertGreater(_estimate_kv_bytes_per_token(SimpleNamespace()), 0)
 
+    def test_grpo_rollout_prompts_clips_when_strict_vllm_restarts_smaller(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.recipes.grpo import GRPOTask
+
+        current_limit = [100]
+        task = GRPOTask.__new__(GRPOTask)
+        task.max_len = 100
+        task.settings = SimpleNamespace(max_tokens=20)
+        task.engine = SimpleNamespace(sample_max_len=lambda: current_limit[0])
+
+        items = [{"prompt_ids": list(range(70))}, {"prompt_ids": list(range(10))}]
+        self.assertEqual(task._rollout_prompts(items), [list(range(70)), list(range(10))])
+
+        # Worker restarts with a smaller profiled KV cache limit (60 -> prompt budget 40).
+        current_limit[0] = 60
+        self.assertEqual(task._rollout_prompts(items), [list(range(30, 70)), list(range(10))])
+
+        # If the restarted limit no longer fits even max_tokens, raise a clear config error.
+        current_limit[0] = 20
+        with self.assertRaises(RecipeConfigError):
+            task._rollout_prompts(items)
+
+
 
 class StreamingTests(TorchCase):
     def test_incremental_decoder_holds_incomplete_utf8(self) -> None:
