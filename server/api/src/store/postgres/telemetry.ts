@@ -21,7 +21,7 @@ export const createTelemetryRepository = (
       `SELECT DISTINCT worker_id
        FROM grad_jobs
        WHERE worker_id IS NOT NULL
-         AND status = 'running'
+         AND status IN ('running', 'cancelled')
          AND kind = ANY($1::text[])`,
       [[...kinds]],
     );
