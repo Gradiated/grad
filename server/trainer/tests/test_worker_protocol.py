@@ -1167,6 +1167,64 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIsNone(self.worker(srv).run_once())
         self.assertRegex(json.loads(srv.calls("claim")[0].body)["worker_id"], r"^w-test-[0-9a-f]{6}$")
 
+    def test_slow_first_step_emits_progress_events_while_compiling_or_warming_up(self) -> None:
+        # Cold TRITON_CACHE_DIR: a slow first step emits compiling-kernel log events before
+        # step 1 completes, even when heartbeat_interval_s is much longer.
+        cold_dir = Path(self.tmp.name) / "triton-empty"
+        cold_dir.mkdir()
+        srv = self.server(jobs=[train_job()])
+        prev = os.environ.get("TRITON_CACHE_DIR")
+        os.environ["TRITON_CACHE_DIR"] = str(cold_dir)
+        try:
+            worker = self.worker(
+                srv,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.3),
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.1,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = worker.run_once()
+        finally:
+            if prev is None:
+                os.environ.pop("TRITON_CACHE_DIR", None)
+            else:
+                os.environ["TRITON_CACHE_DIR"] = prev
+        self.assertEqual(result["status"], "completed")
+        logs = [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+        self.assertGreaterEqual(len(logs), 2, logs)
+        self.assertIn("Compiling GPU kernels for the first step", logs[0])
+        self.assertTrue(logs[-1].startswith("Ready to train in "), logs)
+
+        # Warm TRITON_CACHE_DIR: slow first step says "Preparing the first training step"
+        # instead of claiming cold kernel compilation.
+        warm_dir = Path(self.tmp.name) / "triton-warm"
+        warm_dir.mkdir()
+        (warm_dir / "cached.cubin").write_bytes(b"ok")
+        srv2 = self.server(jobs=[train_job()])
+        prev2 = os.environ.get("TRITON_CACHE_DIR")
+        os.environ["TRITON_CACHE_DIR"] = str(warm_dir)
+        try:
+            worker2 = self.worker(
+                srv2,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.2),
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.2,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                result2 = worker2.run_once()
+        finally:
+            if prev2 is None:
+                os.environ.pop("TRITON_CACHE_DIR", None)
+            else:
+                os.environ["TRITON_CACHE_DIR"] = prev2
+        self.assertEqual(result2["status"], "completed")
+        logs2 = [e["message"] for e in srv2.bodies("events") if e.get("type") == "log"]
+        self.assertGreaterEqual(len(logs2), 2, logs2)
+        self.assertIn("Preparing the first training step", logs2[0])
+        self.assertTrue(logs2[-1].startswith("Ready to train in "), logs2)
+
 
 if __name__ == "__main__":
     unittest.main()

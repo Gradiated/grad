@@ -1444,7 +1444,11 @@ fn empty_chart_message(m: &Model) -> String {
     }
     match v.key {
         "training" | "evaluating" | "checkpointing" => {
-            "Training: waiting for the first step…".into()
+            if v.key == "training" && (m.now - m.phase_since) >= 15 {
+                "Training: waiting for the first step (compiling kernels / warming up)…".into()
+            } else {
+                "Training: waiting for the first step…".into()
+            }
         }
         _ => format!("{}…", v.label.trim_end_matches('…')),
     }

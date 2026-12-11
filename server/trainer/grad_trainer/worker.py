@@ -452,6 +452,10 @@ class _JobState:
     # Setup up to the first training step (telemetry.setup_step seconds), reported once.
     setup: dict[str, float] | None = None
     setup_started: float | None = None
+    setup_notice_phase: str | None = None
+    setup_notice_at: float | None = None
+    setup_notice_count: int = 0
+    triton_cache_cold: bool = False
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
@@ -465,6 +469,20 @@ class _JobState:
         if self.stop_reason is None:
             self.stop_reason = reason
         self.stop.set()
+
+
+_MAX_SETUP_NOTICES = 10
+
+
+def _triton_cache_is_cold(env: Mapping[str, str] | None = None) -> bool:
+    """Whether Triton's compiled kernel cache looks empty on this worker."""
+    source = os.environ if env is None else env
+    raw = source.get("TRITON_CACHE_DIR", "").strip()
+    cache_dir = Path(raw) if raw else Path.home() / ".triton" / "cache"
+    try:
+        return not cache_dir.is_dir() or next(cache_dir.iterdir(), None) is None
+    except OSError:
+        return True
 
 
 def _now_iso() -> str:
@@ -482,11 +500,28 @@ class _Heartbeat(threading.Thread):
         self.done = threading.Event()
 
     def run(self) -> None:
-        wait = self.interval_s
-        while not self.done.wait(wait):
+        next_hb = time.monotonic() + self.interval_s
+        while True:
+            now = time.monotonic()
+            hb_wait = max(0.0, next_hb - now)
+            setup_wait = self.worker._next_setup_notice_wait(self.state, now)
+            wait = hb_wait if setup_wait is None else min(hb_wait, setup_wait)
+            if wait > 0 and self.done.wait(wait):
+                return
+            if self.done.is_set():
+                return
+            now = time.monotonic()
+            try:
+                self.worker._maybe_report_setup_progress(self.state, now)
+            except WorkerAuthError as exc:
+                self.state.auth_error = exc
+                self.state.request_stop("auth")
+                return
+            if now < next_hb:
+                continue
             # After a failure, retry fast (1-5 s) instead of a full interval, so
             # the lease is renewed as soon as the server is back.
-            wait = min(self.interval_s, random.uniform(1.0, 5.0))
+            retry_delay = min(self.interval_s, random.uniform(1.0, 5.0))
             try:
                 resp = self.worker.client.post_json(
                     f"/v1/trainer-jobs/{self.state.job_id}/heartbeat",
@@ -508,11 +543,13 @@ class _Heartbeat(threading.Thread):
                     self.state.request_stop("lease_lost")
                     return
                 _log(f"heartbeat failed ({exc}); retrying", "warn", status=exc.status, code=exc.code)
+                next_hb = time.monotonic() + retry_delay
                 continue
             except ServerUnreachable as exc:
                 _log(f"heartbeat failed ({exc}); retrying", "warn")
+                next_hb = time.monotonic() + retry_delay
                 continue
-            wait = self.interval_s
+            next_hb = time.monotonic() + self.interval_s
             if resp.get("should_stop"):
                 self.state.request_stop(str(resp.get("stop_reason") or "cancelled"))
             idle = self.worker._stalled(self.state)
@@ -546,6 +583,8 @@ class TrainerWorker:
         gpu: dict[str, Any] | None | bool = True,
         stall_min_s: float = 1800.0,
         max_jobs: int | None = None,
+        setup_notice_s: float = 15.0,
+        setup_progress_interval_s: float = 30.0,
     ) -> None:
         unknown = sorted(set(kinds) - set(JOB_KINDS))
         if not kinds or unknown:
@@ -588,6 +627,8 @@ class TrainerWorker:
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
+        self.setup_notice_s = setup_notice_s
+        self.setup_progress_interval_s = max(0.05, setup_progress_interval_s)
         if max_jobs is not None and max_jobs < 0:
             raise ValueError(f"max_jobs must be >= 0; got {max_jobs}")
         self.max_jobs: int | None = max_jobs if max_jobs else None
@@ -733,15 +774,92 @@ class TrainerWorker:
             _log(f"event not reported: {exc}", "warn")
 
     def _phase(self, state: _JobState, phase: str, step: int | None = None) -> None:
-        if state.phase == phase:
-            return
-        state.phase, state.phase_at = phase, time.monotonic()
+        with self._lock:
+            if state.phase == phase:
+                return
+            state.phase, state.phase_at = phase, time.monotonic()
+            state.setup_notice_phase = None
+            state.setup_notice_at = None
+            if phase == "training" and state.setup is not None:
+                state.triton_cache_cold = _triton_cache_is_cold()
         self.telemetry.set_phase(phase)
         if state.kind != "trainer" or phase not in ("training", "waiting"):  # a trainer flips per op
             _log(f"phase {phase}", phase=phase, step=state.step if step is None else step)
         if phase == "checkpointing":
             state.checkpoint_started = time.monotonic()
         self._report(state, {"type": "phase", "phase": phase, "step": state.step if step is None else step})
+
+    def _next_setup_notice_wait(self, state: _JobState, now: float) -> float | None:
+        """Seconds until the next setup progress check while waiting for the first step."""
+        with self._lock:
+            if (
+                state.kind != "train"
+                or state.last_step_at is not None
+                or state.stop.is_set()
+                or state.lease_lost
+                or state.handed_back
+                or state.setup_notice_count >= _MAX_SETUP_NOTICES
+                or self.setup_notice_s <= 0
+            ):
+                return None
+            if state.setup is None:
+                return min(self.setup_notice_s, 0.5) if state.phase is None else None
+            if state.phase not in ("loading_model", "training") or state.phase_at is None:
+                return min(self.setup_notice_s, 0.5)
+            if state.setup_notice_phase != state.phase:
+                due_at = state.phase_at + self.setup_notice_s
+            else:
+                base = state.setup_notice_at if state.setup_notice_at is not None else now
+                due_at = base + self.setup_progress_interval_s
+            return max(0.0, due_at - now)
+
+    def _maybe_report_setup_progress(self, state: _JobState, now: float) -> None:
+        """Emit periodic log events while a slow model load or cold first-step kernel compile runs."""
+        message: str | None = None
+        with self._lock:
+            if (
+                state.kind != "train"
+                or state.setup is None
+                or state.last_step_at is not None
+                or state.stop.is_set()
+                or state.lease_lost
+                or state.handed_back
+                or state.setup_notice_count >= _MAX_SETUP_NOTICES
+                or self.setup_notice_s <= 0
+                or state.phase not in ("loading_model", "training")
+                or state.phase_at is None
+            ):
+                return
+            elapsed = now - state.phase_at
+            first_for_phase = state.setup_notice_phase != state.phase
+            if first_for_phase:
+                if elapsed < self.setup_notice_s:
+                    return
+            elif state.setup_notice_at is None or (now - state.setup_notice_at) < self.setup_progress_interval_s:
+                return
+            state.setup_notice_phase = state.phase
+            state.setup_notice_at = now
+            state.setup_notice_count += 1
+            secs = max(1, int(round(elapsed)))
+            if state.phase == "training":
+                if state.triton_cache_cold:
+                    if first_for_phase:
+                        message = (
+                            f"Compiling GPU kernels for the first step ({secs} s elapsed; "
+                            "first run on a fresh worker typically takes 1–2 min)"
+                        )
+                    else:
+                        message = f"Still compiling GPU kernels for the first step ({secs} s elapsed)"
+                else:
+                    if first_for_phase:
+                        message = f"Preparing the first training step ({secs} s elapsed)"
+                    else:
+                        message = f"Still preparing the first training step ({secs} s elapsed)"
+            else:
+                message = f"Still downloading and loading the model ({secs} s elapsed)"
+        if message is not None:
+            _log(message, phase=state.phase)
+            self._note(state, "log", message)
 
     def _note(self, state: _JobState, kind: str, message: str) -> None:
         # The training and checkpoint threads both post notes; the server keeps one per seq.
@@ -757,7 +875,8 @@ class TrainerWorker:
     def _report_setup(self, state: _JobState, now: float) -> None:
         """Once, at the first step: where the time from the claim to it went (a run note,
         the worker's log and grad_trainer_setup_duration_seconds)."""
-        setup, state.setup = state.setup or {}, None
+        with self._lock:
+            setup, state.setup = state.setup or {}, None
         if state.phase == "training" and state.phase_at is not None:
             setup["first_step"] = now - state.phase_at
         total = now - (state.setup_started or now)
