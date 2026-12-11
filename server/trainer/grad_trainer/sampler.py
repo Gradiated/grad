@@ -926,6 +926,18 @@ class VLLMSampler:
         self._initial_lora: tuple[int, int, Path] | None = None  # (initial_version, lora_id, path)
         self._finalizer: weakref.finalize | None = None
 
+    @property
+    def max_model_len(self) -> int:
+        if self._max_model_len is not None:
+            return self._max_model_len
+        return _vllm_max_model_len(
+            self.engine,
+            total_vram=self.total_vram,
+            gpu_memory_utilization=self.gpu_memory_utilization,
+            base_bytes=self._base_bytes,
+            kv_per_tok=self._kv_per_tok,
+        )
+
     @staticmethod
     def _reap_resources(
         proc: subprocess.Popen[Any] | None,
@@ -1212,6 +1224,7 @@ class VLLMSampler:
                 "max_cpu_loras": 8 if sample_only else 4,
                 "max_lora_rank": max(64, int(self.engine.lora["rank"])),
                 "max_model_len": max_model_len,
+                "allow_kv_len_retry": not bool(os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()),
                 "enable_sleep_mode": self.memory_mode == "sleep",
                 "gpu_memory_utilization": self.gpu_memory_utilization,
             }
@@ -1222,8 +1235,18 @@ class VLLMSampler:
                 mm_limits["audio"] = MAX_AUDIO_PER_DATUM
             if mm_limits:
                 init_msg["limit_mm_per_prompt"] = mm_limits
-            self._rpc(init_msg)
-            self._max_model_len = max_model_len
+            init_reply = self._rpc(init_msg)
+            actual_max_len = int(init_reply.get("max_model_len") or max_model_len)
+            self._max_model_len = actual_max_len
+            if actual_max_len < max_model_len:
+                logs.log(
+                    "info",
+                    f"Colocated vLLM initialized with profiled max_model_len={actual_max_len} (requested {max_model_len}).",
+                    sampler="vllm",
+                    max_model_len=actual_max_len,
+                    requested_max_model_len=max_model_len,
+                    memory_mode=self.memory_mode,
+                )
         except BaseException:
             self._cleanup_worker(graceful=False)
             raise
@@ -1394,15 +1417,68 @@ class VLLMSampler:
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         vllm_max_len = getattr(self, "_max_model_len", None)
+        hf_overflow: list[tuple[int, SampleItem]] = []
         if vllm_max_len is not None:
+            kept_indices: list[int] = []
+            kept_items: list[SampleItem] = []
             for orig_idx, item in zip(active_indices, active_items):
                 need = len(item.prompt_tokens) + item.max_tokens
                 if need > vllm_max_len:
-                    raise RecipeDataError(
-                        f"prompts[{orig_idx}] needs {need} tokens ({len(item.prompt_tokens)} prompt + {item.max_tokens} max_tokens), "
-                        f"exceeding colocated vLLM's max_model_len ({vllm_max_len}). "
-                        "Shorten the prompt/max_tokens, set GRAD_VLLM_MAX_MODEL_LEN, or use a GPU with more VRAM."
-                    )
+                    if self.strict:
+                        raise RecipeDataError(
+                            f"prompts[{orig_idx}] needs {need} tokens ({len(item.prompt_tokens)} prompt + {item.max_tokens} max_tokens), "
+                            f"exceeding the active sampler's context limit ({vllm_max_len}). "
+                            "Shorten the prompt or reduce max_tokens."
+                        )
+                    hf_overflow.append((orig_idx, item))
+                else:
+                    kept_indices.append(orig_idx)
+                    kept_items.append(item)
+            active_indices, active_items = kept_indices, kept_items
+
+        def _run_hf_overflow() -> None:
+            if not hf_overflow:
+                return
+            logs.log(
+                "info",
+                f"Routing {len(hf_overflow)} sample prompt(s) exceeding vLLM max_model_len ({vllm_max_len}) to HFSampler.",
+                sampler="hf",
+                vllm_max_model_len=vllm_max_len,
+                overflow_count=len(hf_overflow),
+            )
+            if self.memory_mode == "sleep" and self._proc is not None and not self._asleep:
+                try:
+                    self._rpc({"cmd": "sleep", "level": 1})
+                    self._asleep = True
+                except Exception:
+                    self._cleanup_worker(graceful=False)
+            hf_items = [it for _, it in hf_overflow]
+            hf_cb: StreamCallback = None
+            if on_chunk is not None:
+                local_to_global: dict[int, int] = {}
+                local_off = 0
+                for orig_idx, it in hf_overflow:
+                    global_off = sum(items[k].num_samples for k in range(orig_idx))
+                    for s_i in range(it.num_samples):
+                        local_to_global[local_off + s_i] = global_off + s_i
+                    local_off += it.num_samples
+
+                def _remap_chunks(chunks: list[dict[str, Any]]) -> None:
+                    on_chunk([{**c, "index": local_to_global.get(int(c["index"]), int(c["index"]))} for c in chunks])
+
+                hf_cb = _remap_chunks
+            hf_sampler = HFSampler(self.engine)
+            hf_groups = (
+                hf_sampler.sample_many(hf_items, weights=weights, abort=abort, on_chunk=hf_cb)
+                if hf_cb is not None
+                else hf_sampler.sample_many(hf_items, weights=weights, abort=abort)
+            )
+            for (orig_idx, _), group in zip(hf_overflow, hf_groups):
+                results[orig_idx] = group
+
+        if not active_items:
+            _run_hf_overflow()
+            return results
 
         if self.memory_mode == "sleep" and self._asleep:
             if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
@@ -1599,6 +1675,7 @@ class VLLMSampler:
         finally:
             if mm_dir is not None:
                 shutil.rmtree(mm_dir, ignore_errors=True)
+        _run_hf_overflow()
         return results
 
     def on_train_start(self) -> None:

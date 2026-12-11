@@ -2490,6 +2490,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/LoggerSpec"
+        max_seq_len:
+          type: integer
+          minimum: 8
+          description: Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog
+            context limit.
       required:
         - rule_version
         - dataset

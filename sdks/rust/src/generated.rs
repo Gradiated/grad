@@ -2711,6 +2711,9 @@ pub struct ResolvedRunConfig {
     pub checkpoint_evals: Option<Vec<ResolvedRunConfigCheckpointEvalsItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loggers: Option<Vec<LoggerSpec>>,
+    /// Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog context limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<i64>,
 }
 
 /// A union of object shapes: set the fields of exactly one variant.

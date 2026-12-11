@@ -1756,6 +1756,7 @@ ResolvedRunConfig = TypedDict(
         "recipe_params": "dict[str, Any]",
         "checkpoint_evals": "NotRequired[list[dict[str, Any]]]",
         "loggers": "NotRequired[list[LoggerSpec]]",
+        "max_seq_len": "NotRequired[int]",
     },
 )
 
@@ -3372,7 +3373,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RenderedDatum": frozenset({"media", "tokens", "truncated", "weights"}),
     "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "worker_id"}),
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
-    "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
+    "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "max_seq_len", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),
     "RetrievalMetrics": frozenset({"mrr", "ndcg_at_10", "recall_at_1", "recall_at_10", "recall_at_5"}),
     "RouterCandidateBreakdown": frozenset({"ece", "mean_cost_usd", "mean_predicted_prob", "mean_quality", "routed_count", "routed_quality", "routed_share", "temperature"}),

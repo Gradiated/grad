@@ -180,6 +180,33 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         group_totals = sorted(sum(len(mixed[i].tokens) for row in g for i in row) for g in mixed_groups)
         self.assertEqual(group_totals, [4096, 16384, 65536])
 
+    def test_vllm_kv_capacity_retry_helper_and_effective_sample_limit(self) -> None:
+        from grad_trainer._vllm_worker import _is_kv_capacity_error, _next_retry_max_model_len
+        from grad_trainer.session import _effective_sample_max_len
+
+        err = ValueError(
+            "The model's max seq len (72192) is larger than the maximum number of tokens "
+            "that can be stored in KV cache (54016). Try decreasing max_model_len."
+        )
+        self.assertTrue(_is_kv_capacity_error(err))
+        self.assertEqual(_next_retry_max_model_len(72192, err), 54016)
+        self.assertEqual(
+            _next_retry_max_model_len(72192, ValueError("max_model_len exceeds kv cache")),
+            36096,
+        )
+        self.assertFalse(_is_kv_capacity_error(ValueError("unrelated error")))
+
+        strict_eng = SimpleNamespace(
+            max_len=262144,
+            _sampler=SimpleNamespace(strict=True, max_model_len=72192),
+        )
+        auto_eng = SimpleNamespace(
+            max_len=262144,
+            _sampler=SimpleNamespace(strict=False, max_model_len=72192),
+        )
+        self.assertEqual(_effective_sample_max_len(strict_eng), 72192)  # type: ignore[arg-type]
+        self.assertEqual(_effective_sample_max_len(auto_eng), 262144)  # type: ignore[arg-type]
+
     def test_estimate_kv_bytes_handles_heterogeneous_per_layer_config(self) -> None:
         from grad_trainer.sampler import _estimate_kv_bytes_per_token
 

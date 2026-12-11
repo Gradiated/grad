@@ -598,6 +598,10 @@ export const ResolvedRunConfigSchema = z
           "recipe.evals, with the dataset version and rubric pinned.",
       }),
     loggers: z.array(LoggerSpecSchema).optional(),
+    max_seq_len: z.number().int().min(8).optional().openapi({
+      description:
+        "Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog context limit.",
+    }),
   })
   .openapi("ResolvedRunConfig");
 

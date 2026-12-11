@@ -616,6 +616,17 @@ export const createRunLifecycle = (
       );
     }
 
+    const modelEntry =
+      deps.catalog.find(run.resolved_config.model) ??
+      deps.catalog.findRetired?.(run.resolved_config.model);
+    const workerConfig =
+      modelEntry &&
+      run.recipe_kind !== "router" &&
+      run.recipe_kind !== "decision" &&
+      run.resolved_config.max_seq_len === undefined
+        ? { ...run.resolved_config, max_seq_len: modelEntry.max_context_tokens }
+        : run.resolved_config;
+
     return {
       id: run.id,
       kind: "train",
@@ -627,7 +638,7 @@ export const createRunLifecycle = (
         workspace_id: run.workspace_id,
         name: run.name,
         recipe_kind: run.recipe_kind,
-        resolved_config: run.resolved_config,
+        resolved_config: workerConfig,
         total_steps: run.total_steps,
       },
       import: null,

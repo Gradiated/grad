@@ -30,6 +30,7 @@ import {
   type ParsedToolCall,
   type StreamTagEvent,
 } from "../services/trainer-endpoint-parser.js";
+import { MAX_SAMPLE_TOKENS } from "../services/trainers.js";
 import {
   defaultErrors,
   IdParamSchema,
@@ -696,7 +697,7 @@ export const registerTrainerEndpointRoutes = (
           body.max_completion_tokens ?? body.max_tokens,
           "max_tokens",
           DEFAULT_MAX_TOKENS,
-          { low: 1 },
+          { low: 1, high: MAX_SAMPLE_TOKENS },
         ) ?? DEFAULT_MAX_TOKENS;
       const temperature = parseNumber(body.temperature, "temperature", 1.0, {
         low: 0,
@@ -1060,6 +1061,7 @@ export const registerTrainerEndpointRoutes = (
       const maxTokens =
         parseIntOpt(body.max_tokens, "max_tokens", DEFAULT_MAX_TOKENS, {
           low: 1,
+          high: MAX_SAMPLE_TOKENS,
         }) ?? DEFAULT_MAX_TOKENS;
       const temperature = parseNumber(body.temperature, "temperature", 1.0, {
         low: 0,
