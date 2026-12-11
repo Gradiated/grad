@@ -349,10 +349,19 @@ class ModelResolutionTests(TempDirCase):
             resolved = resolve_model("qwen/qwen3.5-9b")
         self.assertEqual((resolved.repo, resolved.revision, resolved.source), ("Qwen/Qwen3.5-9B", "abc123", "hub"))
         self.assertFalse(dl.call_args.kwargs["local_files_only"])
-        self.assertIsNone(dl.call_args.kwargs["revision"])
-        with mock.patch.object(huggingface_hub, "snapshot_download", return_value=str(snap)) as dl:
-            resolve_model("gradiated/linden-1")  # pinned: the decision recipe's BF16 commit
-        self.assertEqual(dl.call_args.kwargs["revision"], "eba925a94f6308f486334be5669399bd620f8fce")
+        # Pinned: an adapter publishes to Gradiated Cloud only from the base commits it serves.
+        for model, revision in {
+            "qwen/qwen3.5-0.8b": "2fc06364715b967f1860aea9cf38778875588b17",
+            "qwen/qwen3.5-2b": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+            "qwen/qwen3.5-4b": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+            "qwen/qwen3.5-9b": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+            "qwen/qwen3.8-27b": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+            "gradiated/linden-1": "eba925a94f6308f486334be5669399bd620f8fce",
+            "qwen/qwen3-8b": None,  # retired: the repo's main branch
+        }.items():
+            with mock.patch.object(huggingface_hub, "snapshot_download", return_value=str(snap)) as dl:
+                resolve_model(model)
+            self.assertEqual(dl.call_args.kwargs["revision"], revision, model)
         with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=OSError("boom")):
             with self.assertRaisesRegex(ModelUnavailableError, "download from the Hugging Face Hub failed") as ctx:
                 resolve_model("qwen/qwen3.5-9b")

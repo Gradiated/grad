@@ -373,7 +373,8 @@ class ArtifactImportTests(TorchCase):
             "huggingface_hub.hf_hub_download", return_value=str(snapshot / "config.json")
         ) as fetch:
             resolved, config = models.resolve_config("qwen/qwen3.5-9b")
-        fetch.assert_called_once_with("Qwen/Qwen3.5-9B", "config.json", revision=None, local_files_only=mock.ANY)
+        pinned = models.BUILTIN_MODELS["qwen/qwen3.5-9b"].revision
+        fetch.assert_called_once_with("Qwen/Qwen3.5-9B", "config.json", revision=pinned, local_files_only=mock.ANY)
         self.assertEqual((resolved.repo, resolved.revision, config["model_type"]), ("Qwen/Qwen3.5-9B", "e" * 40, "qwen3"))
         # A base the catalog pins (the router's Qwen3.5-2B) is fetched at that commit.
         with mock.patch.dict("os.environ", {"GRAD_MODEL_PATHS": "{}", "GRAD_MODELS_MIRROR": ""}), mock.patch(
