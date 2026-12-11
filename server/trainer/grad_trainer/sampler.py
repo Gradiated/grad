@@ -910,6 +910,7 @@ class VLLMSampler:
         self._kv_per_tok = kv_per_tok
         self._max_model_len: int | None = None
         self._known_max_model_len: int | None = None
+        self._init_error: Exception | None = None
         self.strict = strict
         self._worker_script = worker_script or Path(__file__).with_name("_vllm_worker.py")
         self._shm_dir = shm_dir
@@ -1253,8 +1254,12 @@ class VLLMSampler:
                     mm_limits["audio"] = MAX_AUDIO_PER_DATUM
                 if mm_limits:
                     init_msg["limit_mm_per_prompt"] = mm_limits
-                _send_msg(parent_sock, init_msg)
-                init_reply = _recv_msg(parent_sock)
+                try:
+                    _send_msg(parent_sock, init_msg)
+                    init_reply = _recv_msg(parent_sock)
+                except (EOFError, BrokenPipeError, OSError) as exc:
+                    rc = proc.poll()
+                    raise RuntimeError(f"vLLM worker exited unexpectedly during init (rc={rc}): {exc}") from exc
                 if not init_reply.get("ok"):
                     retry_len = init_reply.get("retry_max_model_len")
                     if (
@@ -1299,11 +1304,15 @@ class VLLMSampler:
             return False
         if self._proc is not None and self._proc.poll() is None and self._sock is not None:
             return True
+        if self.strict and self._init_error is not None:
+            raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
         try:
             self._start_worker()
+            self._init_error = None
             return True
         except Exception as exc:
             if self.strict:
+                self._init_error = exc
                 raise RecipeConfigError(f"vLLM sampler initialization failed: {exc}") from exc
             logs.log(
                 "warn",
@@ -1462,33 +1471,12 @@ class VLLMSampler:
                 vllm_max_model_len=limit_used,
                 overflow_count=len(overflow),
             )
-            if self._proc is not None:
-                if self.memory_mode == "sleep":
-                    if not self._asleep:
-                        try:
-                            self._rpc({"cmd": "sleep", "level": 1})
-                            self._asleep = True
-                        except Exception:
-                            self._cleanup_worker(graceful=False)
-                else:
-                    # Keep the warm coresident worker running when free VRAM already fits the
-                    # HF overflow KV cache; stop it cleanly only when VRAM is tight.
-                    est_kv = (
-                        self._kv_per_tok
-                        if self._kv_per_tok is not None
-                        else _estimate_kv_bytes_per_token(self.engine.lm.config)
-                    )
-                    max_need_tokens = max(len(it.prompt_tokens) + it.max_tokens for _, it in overflow)
-                    need_vram = max_need_tokens * est_kv + 4 * _GiB
-                    stop_worker = True
-                    if self.engine.device.type == "cuda":
-                        try:
-                            _, free_vram = _cuda_memory_bytes(self.engine.device)
-                            stop_worker = free_vram < need_vram
-                        except Exception:
-                            stop_worker = True
-                    if stop_worker:
-                        self._cleanup_worker(graceful=True)
+            if self._proc is not None and self.memory_mode == "sleep" and not self._asleep:
+                try:
+                    self._rpc({"cmd": "sleep", "level": 1})
+                    self._asleep = True
+                except Exception:
+                    self._cleanup_worker(graceful=False)
             if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
             hf_items = [it for _, it in overflow]
@@ -1507,7 +1495,11 @@ class VLLMSampler:
 
                 hf_cb = _remap_chunks
             saved_batch_tokens = self.engine.sample_batch_tokens
-            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+            # In coresident mode the warm vLLM worker stays loaded alongside HF; chunk overflow
+            # one prompt at a time (bounded by _hf_sample_batch_tokens) so HF never over-batches.
+            self.engine.sample_batch_tokens = (
+                1 if (self._proc is not None and self.memory_mode != "sleep") else self._hf_sample_batch_tokens
+            )
             try:
                 hf_sampler = HFSampler(self.engine)
                 hf_groups = (

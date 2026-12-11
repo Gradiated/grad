@@ -618,6 +618,10 @@ export const createRunLifecycle = (
       );
     }
 
+    // Runs created before max_seq_len was pinned on resolved_config were planned and
+    // checkpointed under the legacy 32,768-token cap; keep that cap on resume/retry so
+    // dataset truncation and TrainingLoop._restore() n_items never shift mid-run.
+    const LEGACY_TRAINER_MAX_SEQ_LEN = 32_768;
     const modelEntry =
       deps.catalog.find(run.resolved_config.model) ??
       deps.catalog.findRetired?.(run.resolved_config.model);
@@ -626,7 +630,13 @@ export const createRunLifecycle = (
       run.recipe_kind !== "router" &&
       run.recipe_kind !== "decision" &&
       run.resolved_config.max_seq_len === undefined
-        ? { ...run.resolved_config, max_seq_len: modelEntry.max_context_tokens }
+        ? {
+            ...run.resolved_config,
+            max_seq_len: Math.min(
+              modelEntry.max_context_tokens,
+              LEGACY_TRAINER_MAX_SEQ_LEN,
+            ),
+          }
         : run.resolved_config;
 
     return {

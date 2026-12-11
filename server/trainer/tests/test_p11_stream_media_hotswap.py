@@ -190,6 +190,13 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         )
         self.assertTrue(_is_kv_capacity_error(err))
         self.assertEqual(_next_retry_max_model_len(72192, err), 54016)
+        v1_err = ValueError(
+            "To serve at least one request with the models's max seq len (262144), "
+            "(24.00 GiB KV cache is needed, which is larger than the available KV cache memory (4.00 GiB). "
+            "Based on the available memory, the estimated maximum model length is 30000."
+        )
+        self.assertTrue(_is_kv_capacity_error(v1_err))
+        self.assertEqual(_next_retry_max_model_len(262144, v1_err), 29952)
         self.assertEqual(
             _next_retry_max_model_len(72192, ValueError("max_model_len exceeds kv cache")),
             36096,

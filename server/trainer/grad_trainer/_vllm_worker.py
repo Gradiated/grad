@@ -32,7 +32,9 @@ _STREAM_BATCH_TOKENS = 4
 _STREAM_FLUSH_INTERVAL_S = 0.04
 _VLLM_MIN_MAX_MODEL_LEN = 1024
 _KV_CAPACITY_RE = re.compile(
-    r"can be stored in kv cache\s*\(\s*(\d+)\s*\)|kv cache\s*\(\s*(\d+)\s*\)",
+    r"estimated maximum model length is\s*(\d+)"
+    r"|can be stored in kv cache\s*\(\s*(\d+)\s*\)"
+    r"|kv cache\s*\(\s*(\d+)\s*\)",
     re.IGNORECASE,
 )
 
@@ -234,7 +236,12 @@ class _KVCapacityRetryError(RuntimeError):
 
 def _is_kv_capacity_error(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return "kv cache" in msg and ("max seq len" in msg or "max_model_len" in msg or "maximum number of tokens" in msg)
+    return ("kv cache" in msg or "estimated maximum model length" in msg) and (
+        "max seq len" in msg
+        or "max_model_len" in msg
+        or "maximum number of tokens" in msg
+        or "estimated maximum model length" in msg
+    )
 
 
 def _next_retry_max_model_len(current_len: int, exc: Exception) -> int | None:
@@ -242,7 +249,7 @@ def _next_retry_max_model_len(current_len: int, exc: Exception) -> int | None:
         return None
     m = _KV_CAPACITY_RE.search(str(exc))
     if m is not None:
-        raw = m.group(1) or m.group(2)
+        raw = m.group(1) or m.group(2) or m.group(3)
         if raw:
             cap = int(raw)
             if cap > 0:
@@ -301,7 +308,10 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
     args = EngineArgs(**raw_kwargs)
     try:
         engine = LLMEngine.from_engine_args(args)
-        if has_max_len:
+        actual_len = getattr(getattr(engine, "model_config", None), "max_model_len", None)
+        if isinstance(actual_len, int) and actual_len > 0:
+            cfg["max_model_len"] = actual_len
+        elif has_max_len:
             cfg["max_model_len"] = current_len
         return engine, SamplingParams, TokensPrompt, LoRARequest
     except Exception as exc:
