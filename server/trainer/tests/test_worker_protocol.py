@@ -1167,6 +1167,100 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIsNone(self.worker(srv).run_once())
         self.assertRegex(json.loads(srv.calls("claim")[0].body)["worker_id"], r"^w-test-[0-9a-f]{6}$")
 
+    def test_slow_first_step_emits_progress_events_while_compiling_or_warming_up(self) -> None:
+        from unittest import mock
+
+        # Cold TRITON_CACHE_DIR on a GPU worker with Triton installed: a slow first step emits
+        # compiling-kernel log events before step 1 completes, even when heartbeat_interval_s is long.
+        cold_dir = Path(self.tmp.name) / "triton-empty"
+        cold_dir.mkdir()
+        srv = self.server(jobs=[train_job()])
+        with (
+            mock.patch.dict(os.environ, {"TRITON_CACHE_DIR": str(cold_dir)}),
+            mock.patch.object(worker_module, "_triton_installed", return_value=True),
+        ):
+            worker = self.worker(
+                srv,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.3),
+                gpu={"name": "NVIDIA H200", "memory_gb": 140.0},
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.1,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = worker.run_once()
+        self.assertEqual(result["status"], "completed")
+        logs = [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+        compile_logs = [m for m in logs if "Compiling GPU kernels for the first step" in m]
+        self.assertTrue(compile_logs, logs)
+        self.assertTrue(any(m.startswith("Ready to train in ") for m in logs), logs)
+
+        # Warm TRITON_CACHE_DIR (or CPU worker): slow first step uses the neutral message.
+        warm_dir = Path(self.tmp.name) / "triton-warm"
+        warm_dir.mkdir()
+        (warm_dir / "cached.cubin").write_bytes(b"ok")
+        srv2 = self.server(jobs=[train_job()])
+        with (
+            mock.patch.dict(os.environ, {"TRITON_CACHE_DIR": str(warm_dir)}),
+            mock.patch.object(worker_module, "_triton_installed", return_value=True),
+        ):
+            worker2 = self.worker(
+                srv2,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.25),
+                gpu={"name": "NVIDIA H200", "memory_gb": 140.0},
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.2,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                result2 = worker2.run_once()
+        self.assertEqual(result2["status"], "completed")
+        logs2 = [e["message"] for e in srv2.bodies("events") if e.get("type") == "log"]
+        prep_logs = [m for m in logs2 if "Preparing the first training step" in m]
+        self.assertTrue(prep_logs, logs2)
+        self.assertFalse(any("Compiling GPU kernels" in m for m in logs2), logs2)
+        self.assertTrue(any(m.startswith("Ready to train in ") for m in logs2), logs2)
+
+        # Unresolvable home directory never crashes cache detection.
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            self.assertFalse(worker_module._triton_cache_is_cold({}))
+
+    def test_blocked_setup_events_do_not_delay_heartbeats(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        notice_entered = threading.Event()
+        release_notice = threading.Event()
+        worker = self.worker(
+            srv,
+            StubRunner(steps=1, checkpoint_at=None, step_sleep=0.45),
+            heartbeat_interval_s=0.06,
+            setup_notice_s=0.05,
+            setup_progress_interval_s=0.1,
+        )
+        orig_post = worker.client.post_json
+
+        def slow_log_event(path: str, payload: dict[str, Any], *, attempts: int = 1) -> dict[str, Any]:
+            if path.endswith("/events") and payload.get("type") == "log" and "Ready to train" not in str(payload.get("message", "")):
+                notice_entered.set()
+                release_notice.wait(timeout=5.0)
+            return orig_post(path, payload, attempts=attempts)
+
+        worker.client.post_json = slow_log_event  # type: ignore[method-assign]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                thread = threading.Thread(target=worker.run_once)
+                thread.start()
+                self.assertTrue(notice_entered.wait(timeout=3.0), "expected setup progress event to fire")
+                # While the setup log /events POST is blocked, heartbeats must keep renewing the lease.
+                deadline = time.monotonic() + 2.0
+                while len(srv.calls("heartbeat")) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                heartbeats_while_blocked = len(srv.calls("heartbeat"))
+                release_notice.set()
+                thread.join(timeout=10.0)
+        finally:
+            release_notice.set()
+        self.assertGreaterEqual(heartbeats_while_blocked, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

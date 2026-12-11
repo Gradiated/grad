@@ -1278,6 +1278,12 @@ fn the_empty_chart_says_what_the_run_is_doing() {
         empty_chart_message(&m),
         "Training: waiting for the first step…"
     );
+    // After 15 s on step 0 (e.g. cold Triton kernel compilation), explain the wait.
+    m.tick(m.now + 20);
+    assert_eq!(
+        empty_chart_message(&m),
+        "Training: waiting for the first step (compiling kernels / warming up)…"
+    );
     let mut r = m.run.clone();
     r.status = RunStatus::Failed;
     m.apply_run(r);
