@@ -279,7 +279,9 @@ def text_max_len(config: Any, max_seq_len: int | None = None, cap: int | None = 
     fallback = cap if cap is not None else _DEFAULT_MAX_POSITION_EMBEDDINGS
     limit = int(getattr(text_cfg, "max_position_embeddings", fallback) or fallback)
     effective_limit = min(limit, cap) if cap is not None else limit
-    return min(max_seq_len, effective_limit) if max_seq_len is not None else effective_limit
+    if max_seq_len is not None and max_seq_len > 0:
+        return min(max_seq_len, effective_limit)
+    return effective_limit
 
 
 def model_max_len(model: Any, spec: TrainSpec, cap: int | None = None) -> int:
