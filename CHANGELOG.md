@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Every Qwen3.5 and Qwen3.8 base is pinned to one Hugging Face commit:** the trainer now loads the commit Gradiated Cloud serves instead of the repo's latest, so a LoRA trained on any of them can be deployed with `grad deploy`. These are the repos' current commits, so adapters already trained on them are unaffected. Air-gapped installs that cached an older commit need to cache the pinned one.
+
 ## [0.3.0] - 2026-12-11
 
 First stable release of `grad`. It rolls up the `0.2.0` alpha series and adds a redesigned CLI, login that stays valid during long commands, a polished local console and a smaller model catalog. The CLI now sends anonymous usage telemetry by default; run `grad telemetry disable` to turn it off. No new database migrations since `0.2.0-alpha.27`.
