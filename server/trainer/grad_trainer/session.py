@@ -353,12 +353,14 @@ class TokenizerRenderer:
 def _effective_sample_max_len(engine: LoraEngine) -> int:
     """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``.
 
-    In strict vLLM mode, tightens ``engine.max_len`` to the colocated vLLM's KV-fitted
-    ``max_model_len`` so the API, per-op pre-batch validation, and message-prompt clamping
-    all enforce the exact same limit. In auto mode, items above vLLM's limit route to
-    HFSampler per item, so ``engine.max_len`` stays unchanged."""
+    In strict vLLM mode, ensures the worker is started so ``max_model_len`` reflects the
+    profiled KV-cache limit before validating or coalescing sample ops. In auto mode, items
+    above vLLM's limit route to HFSampler per item, so ``engine.max_len`` stays unchanged."""
     sampler = getattr(engine, "_sampler", None)
     if sampler is not None and bool(getattr(sampler, "strict", False)):
+        ensure = getattr(sampler, "ensure_ready", None)
+        if callable(ensure):
+            ensure()
         vllm_max = getattr(sampler, "max_model_len", None)
         if isinstance(vllm_max, int) and vllm_max > 0:
             return min(int(engine.max_len), vllm_max)
@@ -1063,7 +1065,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             "tokenizer_revision": engine.resolved.revision,
             "template_revision": engine.template_revision,
             "stop_token_ids": engine.stop_ids()[:64],
-            "max_seq_len": _effective_sample_max_len(engine),
+            "max_seq_len": engine.max_len,
         },
     )
     worker._phase(state, "waiting")

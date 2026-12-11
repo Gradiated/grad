@@ -856,6 +856,9 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
     if memory_mode is None:
         return None, reason
 
+    if os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip():
+        _vllm_max_model_len(engine)
+
     return _VLLMPlan(
         python_bin=python_bin,
         memory_mode=memory_mode,
@@ -937,6 +940,10 @@ class VLLMSampler:
             base_bytes=self._base_bytes,
             kv_per_tok=self._kv_per_tok,
         )
+
+    def ensure_ready(self) -> bool:
+        """Start the worker if needed so ``max_model_len`` reflects the profiled vLLM limit."""
+        return self._ensure_worker_or_fallback()
 
     @staticmethod
     def _reap_resources(
@@ -1446,12 +1453,20 @@ class VLLMSampler:
                 vllm_max_model_len=vllm_max_len,
                 overflow_count=len(hf_overflow),
             )
-            if self.memory_mode == "sleep" and self._proc is not None and not self._asleep:
-                try:
-                    self._rpc({"cmd": "sleep", "level": 1})
-                    self._asleep = True
-                except Exception:
-                    self._cleanup_worker(graceful=False)
+            if self._proc is not None:
+                if self.memory_mode == "sleep":
+                    if not self._asleep:
+                        try:
+                            self._rpc({"cmd": "sleep", "level": 1})
+                            self._asleep = True
+                        except Exception:
+                            self._cleanup_worker(graceful=False)
+                else:
+                    # Coresident vLLM holds a fixed GPU memory fraction; stop it cleanly before
+                    # HF overflow so long-context HF generation gets full VRAM (it restarts lazily).
+                    self._cleanup_worker(graceful=True)
+            if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
             hf_items = [it for _, it in hf_overflow]
             hf_cb: StreamCallback = None
             if on_chunk is not None:
@@ -1467,12 +1482,17 @@ class VLLMSampler:
                     on_chunk([{**c, "index": local_to_global.get(int(c["index"]), int(c["index"]))} for c in chunks])
 
                 hf_cb = _remap_chunks
-            hf_sampler = HFSampler(self.engine)
-            hf_groups = (
-                hf_sampler.sample_many(hf_items, weights=weights, abort=abort, on_chunk=hf_cb)
-                if hf_cb is not None
-                else hf_sampler.sample_many(hf_items, weights=weights, abort=abort)
-            )
+            saved_batch_tokens = self.engine.sample_batch_tokens
+            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+            try:
+                hf_sampler = HFSampler(self.engine)
+                hf_groups = (
+                    hf_sampler.sample_many(hf_items, weights=weights, abort=abort, on_chunk=hf_cb)
+                    if hf_cb is not None
+                    else hf_sampler.sample_many(hf_items, weights=weights, abort=abort)
+                )
+            finally:
+                self.engine.sample_batch_tokens = saved_batch_tokens
             for (orig_idx, _), group in zip(hf_overflow, hf_groups):
                 results[orig_idx] = group
 
@@ -1487,7 +1507,9 @@ class VLLMSampler:
             self._asleep = False
 
         lora_spec = self._resolve_lora(weights)
-        any_unseeded = any(item.seed is None for item in active_items)
+        any_unseeded = any(item.seed is None for item in active_items) or any(
+            it.seed is None for _, it in hf_overflow
+        )
         any_media = any(item.media for item in active_items)
         rng = tc.rng_state() if any_unseeded else None
         mm_dir: Path | None = None
@@ -1668,6 +1690,7 @@ class VLLMSampler:
                         sample_dict["prompt_logprobs"] = plp_list
                     decoded_group.append(sample_dict)
                 results[orig_idx] = decoded_group
+            _run_hf_overflow()
         except BaseException:
             if rng is not None:
                 tc.set_rng_state(rng)
@@ -1675,7 +1698,6 @@ class VLLMSampler:
         finally:
             if mm_dir is not None:
                 shutil.rmtree(mm_dir, ignore_errors=True)
-        _run_hf_overflow()
         return results
 
     def on_train_start(self) -> None:

@@ -289,15 +289,18 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         raw_kwargs["disable_log_stats"] = True
     if accepted is not None:
         raw_kwargs = {k: v for k, v in raw_kwargs.items() if k in accepted}
-    allow_retry = bool(cfg.get("allow_kv_len_retry", False))
+    has_max_len = "max_model_len" in raw_kwargs
+    allow_retry = bool(cfg.get("allow_kv_len_retry", False)) and has_max_len
     attempts = 4 if allow_retry else 1
-    current_len = int(raw_kwargs["max_model_len"])
+    current_len = int(raw_kwargs["max_model_len"]) if has_max_len else 0
     for attempt in range(attempts):
-        raw_kwargs["max_model_len"] = current_len
+        if has_max_len:
+            raw_kwargs["max_model_len"] = current_len
         args = EngineArgs(**raw_kwargs)
         try:
             engine = LLMEngine.from_engine_args(args)
-            cfg["max_model_len"] = current_len
+            if has_max_len:
+                cfg["max_model_len"] = current_len
             return engine, SamplingParams, TokensPrompt, LoRARequest
         except Exception as exc:
             if not allow_retry or attempt + 1 >= attempts or not _is_kv_capacity_error(exc):
