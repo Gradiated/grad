@@ -1915,6 +1915,8 @@ export interface ResolvedRunConfig {
     limit: number | null;
   }> | undefined;
   loggers?: Array<LoggerSpec> | undefined;
+  /** Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog context limit. */
+  maxSeqLen?: number | undefined;
 }
 
 export interface ResumeRunRequest {

@@ -107,12 +107,12 @@ class OnPolicyDistillTask(TorchTask):
         self.merge = bool(spec.adapter.get("merge_on_export", False))
         if self.merge:
             tc.check_merged_export_fits(base_lm)
-        self.max_len = tc.model_max_len(base_lm, spec)
         if teacher_resolved.model_id == self.resolved.model_id:
             self.teacher = tc.load_causal_lm(self.resolved, self.device)
         else:
             self.teacher = tc.load_causal_lm(teacher_resolved, self.device)
         self.teacher.requires_grad_(False)
+        self.max_len = min(tc.model_max_len(base_lm, spec), tc.model_max_len(self.teacher, spec))
         self.eos_id = int(self.tokenizer.convert_tokens_to_ids("<|im_end|>"))
         self.pad_id = int(self.tokenizer.pad_token_id)
 

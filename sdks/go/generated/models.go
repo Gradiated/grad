@@ -3879,6 +3879,8 @@ type ResolvedRunConfig struct {
 	// CheckpointEvals recipe.evals, with the dataset version and rubric pinned.
 	CheckpointEvals []ResolvedRunConfigCheckpointEvalsItem `json:"checkpoint_evals,omitzero"`
 	Loggers         []LoggerSpec                           `json:"loggers,omitzero"`
+	// MaxSeqLen Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog context limit.
+	MaxSeqLen *int `json:"max_seq_len,omitempty"`
 }
 
 // ResolvedRunConfigAdapter is a union of object shapes; set the fields of exactly one variant.

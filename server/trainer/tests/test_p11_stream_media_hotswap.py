@@ -49,27 +49,28 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         self.assertIn("Qwen3_5ForConditionalGeneration", DEFAULT_VLLM_ALLOW_ARCHS)
         self.assertIn("Qwen3ForCausalLM", DEFAULT_VLLM_ALLOW_ARCHS)
 
-    def test_text_max_len_caps_at_32768(self) -> None:
+    def test_text_max_len_uses_model_max_position_embeddings(self) -> None:
         from grad_trainer.backends import torch_common as tc
 
         cfg_256k = SimpleNamespace(max_position_embeddings=262144)
-        self.assertEqual(tc.text_max_len(cfg_256k, None), 32768)
+        self.assertEqual(tc.text_max_len(cfg_256k, None), 262144)
         self.assertEqual(tc.text_max_len(cfg_256k, 16384), 16384)
-        self.assertEqual(tc.text_max_len(cfg_256k, 32768), 32768)
+        self.assertEqual(tc.text_max_len(cfg_256k, 65536), 65536)
+        self.assertEqual(tc.text_max_len(cfg_256k, 300000), 262144)
         cfg_4k = SimpleNamespace(max_position_embeddings=4096)
         self.assertEqual(tc.text_max_len(cfg_4k, None), 4096)
 
-    def test_vllm_max_model_len_cap_and_env_override(self) -> None:
+    def test_vllm_max_model_len_and_env_override(self) -> None:
         from grad_trainer.errors import RecipeConfigError
         from grad_trainer.sampler import _vllm_max_model_len
 
         fake_engine = SimpleNamespace(
-            max_len=32768,
+            max_len=262144,
             lm=SimpleNamespace(config=SimpleNamespace(max_position_embeddings=262144)),
         )
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GRAD_VLLM_MAX_MODEL_LEN", None)
-            self.assertEqual(_vllm_max_model_len(fake_engine), 32768)  # type: ignore[arg-type]
+            self.assertEqual(_vllm_max_model_len(fake_engine), 262144)  # type: ignore[arg-type]
 
         with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "12288"}):
             self.assertEqual(_vllm_max_model_len(fake_engine), 12288)  # type: ignore[arg-type]
@@ -81,6 +82,137 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "not-a-number"}):
             with self.assertRaises(RecipeConfigError):
                 _vllm_max_model_len(fake_engine)  # type: ignore[arg-type]
+
+    def test_vllm_max_model_len_respects_gpu_kv_budget(self) -> None:
+        from grad_trainer.sampler import _GiB, _vllm_max_model_len
+
+        # Qwen3.5-9B-like hybrid config: 32 layers, 8 full_attention, 4 KV heads, head_dim 256 -> 32 KiB/tok
+        hybrid_cfg = SimpleNamespace(
+            max_position_embeddings=262144,
+            num_hidden_layers=32,
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=256,
+            layer_types=["linear_attention"] * 24 + ["full_attention"] * 8,
+        )
+        hybrid_engine = SimpleNamespace(max_len=262144, lm=SimpleNamespace(config=hybrid_cfg))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GRAD_VLLM_MAX_MODEL_LEN", None)
+            # H100 80 GiB coresident (0.45 = 36 GiB): 18 GiB weights + 3 GiB overhead -> 15 GiB * 0.85 = 12.75 GiB -> fits full 256K
+            self.assertEqual(
+                _vllm_max_model_len(
+                    hybrid_engine,  # type: ignore[arg-type]
+                    total_vram=80 * _GiB,
+                    gpu_memory_utilization=0.45,
+                    base_bytes=18 * _GiB,
+                ),
+                262144,
+            )
+
+            # Dense 14B on H100 80 GiB sleep (0.55 = 44 GiB): 28 GiB weights, 160 KiB/tok -> ~11 GiB usable -> capped below 256K
+            dense_cfg = SimpleNamespace(
+                max_position_embeddings=262144,
+                num_hidden_layers=40,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+            dense_engine = SimpleNamespace(max_len=262144, lm=SimpleNamespace(config=dense_cfg))
+            capped = _vllm_max_model_len(
+                dense_engine,  # type: ignore[arg-type]
+                total_vram=80 * _GiB,
+                gpu_memory_utilization=0.55,
+                base_bytes=28 * _GiB,
+            )
+            self.assertGreaterEqual(capped, 65536)
+            self.assertLess(capped, 262144)
+            self.assertEqual(capped % 256, 0)
+
+            # Explicit GRAD_VLLM_MAX_MODEL_LEN still overrides the KV-budget cap.
+            with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "131072"}):
+                self.assertEqual(
+                    _vllm_max_model_len(
+                        dense_engine,  # type: ignore[arg-type]
+                        total_vram=80 * _GiB,
+                        gpu_memory_utilization=0.55,
+                        base_bytes=28 * _GiB,
+                    ),
+                    131072,
+                )
+
+    def test_estimate_kv_bytes_accounts_for_hybrid_linear_attention_layers(self) -> None:
+        from grad_trainer.sampler import _estimate_kv_bytes_per_token
+
+        hybrid_cfg = SimpleNamespace(
+            num_hidden_layers=32,
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=256,
+            layer_types=["linear_attention"] * 24 + ["full_attention"] * 8,
+        )
+        # 8 full-attention layers * 2 (K+V) * 4 kv_heads * 256 head_dim * 2 bytes = 32768
+        self.assertEqual(_estimate_kv_bytes_per_token(hybrid_cfg), 32768)
+
+    def test_engine_varlen_packing_respects_micro_batch_tokens_at_256k_max_len(self) -> None:
+        import numpy as np
+
+        from grad_trainer.engine import Datum, LoraEngine
+
+        eng = object.__new__(LoraEngine)
+        eng.max_len = 262144
+        eng.micro_batch_tokens = 16384
+        eng.varlen = True
+
+        # 32 examples of 2048 tokens (65536 total) must pack into 4 micro-batches of <=16384, not one 65536-token row.
+        datums = [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(32)]
+        masks = [np.ones(2048, dtype=bool) for _ in range(32)]
+        _, has_media, groups = eng._plan_micro(datums, masks)
+        self.assertFalse(has_media)
+        self.assertEqual(len(groups), 4)
+        for group in groups:
+            total = sum(len(datums[i].tokens) for row in group for i in row)
+            self.assertLessEqual(total, 16384)
+
+        # A single 65536-token sequence exceeds micro_batch_tokens and lands alone while shorter examples stay packed to <=16384.
+        mixed = [Datum(tokens=np.ones(65536, dtype=np.int64))] + [Datum(tokens=np.ones(2048, dtype=np.int64)) for _ in range(10)]
+        mixed_masks = [np.ones(len(d.tokens), dtype=bool) for d in mixed]
+        _, _, mixed_groups = eng._plan_micro(mixed, mixed_masks)
+        group_totals = sorted(sum(len(mixed[i].tokens) for row in g for i in row) for g in mixed_groups)
+        self.assertEqual(group_totals, [4096, 16384, 65536])
+
+    def test_vllm_kv_capacity_retry_helper_and_effective_sample_limit(self) -> None:
+        from grad_trainer._vllm_worker import _is_kv_capacity_error, _next_retry_max_model_len
+        from grad_trainer.session import _effective_sample_max_len
+
+        err = ValueError(
+            "The model's max seq len (72192) is larger than the maximum number of tokens "
+            "that can be stored in KV cache (54016). Try decreasing max_model_len."
+        )
+        self.assertTrue(_is_kv_capacity_error(err))
+        self.assertEqual(_next_retry_max_model_len(72192, err), 54016)
+        v1_err = ValueError(
+            "To serve at least one request with the models's max seq len (262144), "
+            "(24.00 GiB KV cache is needed, which is larger than the available KV cache memory (4.00 GiB). "
+            "Based on the available memory, the estimated maximum model length is 30000."
+        )
+        self.assertTrue(_is_kv_capacity_error(v1_err))
+        self.assertEqual(_next_retry_max_model_len(262144, v1_err), 29952)
+        self.assertEqual(
+            _next_retry_max_model_len(72192, ValueError("max_model_len exceeds kv cache")),
+            36096,
+        )
+        self.assertFalse(_is_kv_capacity_error(ValueError("unrelated error")))
+
+        strict_eng = SimpleNamespace(
+            max_len=262144,
+            _sampler=SimpleNamespace(strict=True, max_model_len=72192),
+        )
+        auto_eng = SimpleNamespace(
+            max_len=262144,
+            _sampler=SimpleNamespace(strict=False, max_model_len=72192),
+        )
+        self.assertEqual(_effective_sample_max_len(strict_eng), 72192)  # type: ignore[arg-type]
+        self.assertEqual(_effective_sample_max_len(auto_eng), 262144)  # type: ignore[arg-type]
 
     def test_estimate_kv_bytes_handles_heterogeneous_per_layer_config(self) -> None:
         from grad_trainer.sampler import _estimate_kv_bytes_per_token
@@ -142,6 +274,29 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
 
         # Missing attributes entirely falls back cleanly to positive estimate.
         self.assertGreater(_estimate_kv_bytes_per_token(SimpleNamespace()), 0)
+
+    def test_grpo_rollout_prompts_clips_when_strict_vllm_restarts_smaller(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+        from grad_trainer.recipes.grpo import GRPOTask
+
+        current_limit = [100]
+        task = GRPOTask.__new__(GRPOTask)
+        task.max_len = 100
+        task.settings = SimpleNamespace(max_tokens=20)
+        task.engine = SimpleNamespace(sample_max_len=lambda: current_limit[0])
+
+        items = [{"prompt_ids": list(range(70))}, {"prompt_ids": list(range(10))}]
+        self.assertEqual(task._rollout_prompts(items), [list(range(70)), list(range(10))])
+
+        # Worker restarts with a smaller profiled KV cache limit (60 -> prompt budget 40).
+        current_limit[0] = 60
+        self.assertEqual(task._rollout_prompts(items), [list(range(30, 70)), list(range(10))])
+
+        # If the restarted limit no longer fits even max_tokens, raise a clear config error.
+        current_limit[0] = 20
+        with self.assertRaises(RecipeConfigError):
+            task._rollout_prompts(items)
+
 
 
 class StreamingTests(TorchCase):

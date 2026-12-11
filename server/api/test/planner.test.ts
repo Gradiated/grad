@@ -1136,7 +1136,7 @@ describe("planRun", () => {
     expect(splitCounts!.heldout_groups % 3).toBe(0);
   });
 
-  it("estimates chat tokens with exact ChatML framing and the trainer's 8,192-token cut", () => {
+  it("estimates chat tokens with exact ChatML framing and the model's context cut", () => {
     const one = (content: string): DatasetRecord => ({
       id: "x",
       messages: [
@@ -1155,11 +1155,11 @@ describe("planRun", () => {
     expect(rendered.total_tokens).toBe(16);
     expect(rendered.trained_tokens).toBe(2);
     expect(rendered.spans[0]?.text).toContain("<think>\n\n</think>");
-    const long = plan({ kind: "sft" }, [one("y".repeat(160_000))], {
+    const long = plan({ kind: "sft" }, [one("y".repeat(1_200_000))], {
       split: { eval_fraction: 0 },
     });
-    expect(long.estimated_tokens).toBe(32768);
-    expect(long.warnings.join(" ")).toMatch(/exceed 32768 tokens/);
+    expect(long.estimated_tokens).toBe(262144);
+    expect(long.warnings.join(" ")).toMatch(/exceed 262144 tokens/);
   });
 
   it("estimates what the trainer bills: tokenizer density, both pair sides, whole batches per epoch", () => {

@@ -350,6 +350,22 @@ class TokenizerRenderer:
         return None
 
 
+def _effective_sample_max_len(engine: LoraEngine) -> int:
+    """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``."""
+    fn = getattr(engine, "sample_max_len", None)
+    if callable(fn):
+        return int(fn())
+    sampler = getattr(engine, "_sampler", None)
+    if sampler is not None and bool(getattr(sampler, "strict", False)):
+        ensure = getattr(sampler, "ensure_ready", None)
+        if callable(ensure):
+            ensure()
+        vllm_max = getattr(sampler, "max_model_len", None)
+        if isinstance(vllm_max, int) and vllm_max > 0:
+            return min(int(engine.max_len), vllm_max)
+    return int(engine.max_len)
+
+
 class Session:
     """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
     saved state records it, and a resume checks it)."""
@@ -442,18 +458,26 @@ class Session:
         )
         check_op_media_bytes((media for _, _, media in prompts), where="sample")
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
+        if all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts)):
+            return
+        sample_limit = _effective_sample_max_len(e)
+        limit_desc = (
+            f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
+            if sample_limit < e.max_len
+            else f"this trainer's max_seq_len is {sample_limit}"
+        )
         for i, (p, (tokens, _, _)) in enumerate(zip(wire, prompts)):
             if "continue" in p:
                 continue
             if "messages" in p:
-                if len(tokens) >= e.max_len:
+                if len(tokens) >= sample_limit:
                     raise RecipeDataError(
-                        f"prompts[{i}] has {len(tokens)} tokens; this trainer's max_seq_len is {e.max_len}, leaving no room to generate."
+                        f"prompts[{i}] has {len(tokens)} tokens; {limit_desc}, leaving no room to generate."
                     )
                 continue
-            if len(tokens) + asked > e.max_len:
+            if len(tokens) + asked > sample_limit:
                 raise RecipeDataError(
-                    f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over this trainer's {e.max_len}."
+                    f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over {limit_desc}."
                 )
 
     def _sample(
@@ -488,8 +512,10 @@ class Session:
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
+        all_full_continue = all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts))
+        sample_limit = e.max_len if all_full_continue else _effective_sample_max_len(e)
         budgets = [
-            min(asked, e.max_len - len(tokens)) if ("continue" in p or "messages" in p) else asked
+            min(asked, sample_limit - len(tokens)) if ("continue" in p or "messages" in p) else asked
             for p, (tokens, _, _) in zip(wire, prompts)
         ]
         budget_rank = {b: idx for idx, b in enumerate(sorted(set(budgets)))}
@@ -1263,7 +1289,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 session.validate_sample_prompts(req, rendered_prompts)
                 snap_seq = int(sop.get("snapshot_seq") or 0)
                 weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
-                isolate = bool(req.get("stream", False))
+                sampler = getattr(engine, "_sampler", None)
+                vllm_limit = (
+                    getattr(sampler, "max_model_len", None)
+                    if sampler is not None and not getattr(sampler, "strict", False)
+                    else None
+                )
+                asked = int(req["max_tokens"])
+                needs_hf_overflow = isinstance(vllm_limit, int) and any(
+                    len(tokens) + (min(asked, max(0, engine.max_len - len(tokens))) if ("continue" in p or "messages" in p) else asked)
+                    > vllm_limit
+                    for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
+                )
+                isolate = bool(req.get("stream", False)) or needs_hf_overflow
                 gkey: Any = (snap_seq, weights, _generation_key(req), idx if isolate else None)
             except Exception as exc:
                 submit_result(

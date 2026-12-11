@@ -2490,6 +2490,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/LoggerSpec"
+        max_seq_len:
+          type: integer
+          minimum: 8
+          description: Effective sequence length cap passed to the trainer worker so truncation matches the planner's catalog
+            context limit.
       required:
         - rule_version
         - dataset
@@ -3008,7 +3013,6 @@ components:
         max_seq_len:
           type: integer
           minimum: 16
-          maximum: 32768
           description: "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe:
             prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of
             one question's prompt (default 8192); longer records are skipped."
@@ -10493,7 +10497,6 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          maximum: 32768
         temperature:
           type: number
           minimum: 0
@@ -10827,7 +10830,6 @@ components:
         max_tokens:
           type: integer
           minimum: 1
-          maximum: 32768
         temperature:
           type: number
           minimum: 0
