@@ -13,6 +13,19 @@ export const createTelemetryRepository = (
   db: Db,
   workerPresence: WorkerPresence,
 ): TelemetryRepository => ({
+  activeWorkerIds: async (now, kinds): Promise<string[]> => {
+    if (kinds.length === 0) return [];
+    const rows = await db.query<{ worker_id: string }>(
+      `SELECT DISTINCT worker_id
+       FROM grad_jobs
+       WHERE worker_id IS NOT NULL
+         AND lease_expires_at > $1::timestamptz
+         AND kind = ANY($2::text[])`,
+      [now.toISOString(), [...kinds]],
+    );
+    return rows.map((r) => r.worker_id);
+  },
+
   snapshot: async (now, options): Promise<TelemetrySnapshot> => {
     const at = now.toISOString();
     // Open jobs. A queued job whose latest phase event is waiting_for_compute

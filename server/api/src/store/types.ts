@@ -2207,6 +2207,7 @@ export interface TelemetryRepository {
     now: Date,
     options: { byWorkspace: boolean; maxRunning?: QueueCaps | undefined },
   ): Promise<TelemetrySnapshot>;
+  activeWorkerIds(now: Date, kinds: readonly string[]): Promise<string[]>;
 }
 
 export interface Store extends Repositories {
