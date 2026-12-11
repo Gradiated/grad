@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
+import { createModelCatalog } from "../src/catalog.js";
 import {
   assertModalitiesSupported,
   chatMediaAwareTokenBound,
@@ -10,7 +11,7 @@ import {
 } from "../src/media.js";
 import { renderMessages } from "../src/render.js";
 import { buildJudgeMessages } from "../src/services/evals/scoring.js";
-import { makeTestApp, type TestApp } from "./fixtures/app.js";
+import { makeTestApp, TINY_MODELS_JSON, type TestApp } from "./fixtures/app.js";
 import { makeEvalHarness, seedDataset } from "./fixtures/evals.js";
 import { FakeWorker, type ClaimedJob } from "./fixtures/worker.js";
 
@@ -267,8 +268,41 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     expect(bound).toBeLessThan(7000);
   });
 
+  const MM_EXTRA_CATALOG = () =>
+    createModelCatalog(
+      JSON.stringify([
+        ...JSON.parse(TINY_MODELS_JSON),
+        {
+          id: "test/omni-audio",
+          hf_repo: null,
+          family: "llm",
+          modalities: ["text", "image", "audio"],
+          adapters: ["lora"],
+          price_per_million_tokens_usd: 0.22,
+          max_context_tokens: 131_072,
+          template_revision: "gemma4-e@1",
+          calibrated_lrs: { sft: 1e-3, dpo: 3e-5, reward: 1.5e-4 },
+          min_gpu_memory_gb: 24,
+        },
+        {
+          id: "test/tiny-bert",
+          hf_repo: null,
+          family: "encoder",
+          modalities: ["text"],
+          adapters: ["encoder_full"],
+          price_per_million_tokens_usd: 0.08,
+          max_context_tokens: 512,
+          template_revision: "bge@1",
+          calibrated_lrs: { embedding: 2e-5 },
+        },
+      ]),
+    );
+
   it("exposes catalog modalities and gates Trainer API ops + S3 offload + tight budget", async () => {
-    t = await makeTestApp({ settings: { maxAttempts: 3 } });
+    t = await makeTestApp({
+      settings: { maxAttempts: 3 },
+      catalog: MM_EXTRA_CATALOG(),
+    });
     const worker = new FakeWorker(t);
 
     const models = await t.json<{
@@ -276,14 +310,10 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     }>("/v1/base-models");
     expect(models.status).toBe(200);
     const byId = new Map(models.body.data.map((m) => [m.id, m.modalities]));
-    expect(byId.get("qwen/qwen3-8b")).toEqual(["text"]);
+    expect(byId.get("gradiated/linden-1")).toEqual(["text"]);
     expect(byId.get("qwen/qwen3.5-2b")).toEqual(["text", "image"]);
-    expect(byId.get("google/gemma-4-12b-it")).toEqual(["text", "image"]);
-    expect(byId.get("google/gemma-4-e2b-it")).toEqual([
-      "text",
-      "image",
-      "audio",
-    ]);
+    expect(byId.get("qwen/qwen3.8-27b")).toEqual(["text", "image"]);
+    expect(byId.get("test/omni-audio")).toEqual(["text", "image", "audio"]);
 
     // 1. Text-only trainer rejects image in render/sample/forward
     const txtTrainer = await t.json<{ id: string; modalities: string[] }>(
@@ -425,7 +455,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
       "/v1/trainers",
       {
         method: "POST",
-        body: { model: "google/gemma-4-e2b-it", max_cost_usd: 2 },
+        body: { model: "test/omni-audio", max_cost_usd: 2 },
       },
     );
     expect(omniTrainer.status).toBe(202);
@@ -459,7 +489,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
   });
 
   it("validates SFT vs non-SFT recipe modalities in runs/plan", async () => {
-    t = await makeTestApp();
+    t = await makeTestApp({ catalog: MM_EXTRA_CATALOG() });
     await seedDataset(t, "mm-vision", [
       {
         schema: "grad.trajectory/1",
@@ -499,13 +529,13 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
       body: {
         name: "mm-vision-bad",
         dataset: "mm-vision",
-        recipe: { kind: "sft", model: "qwen/qwen3-8b" },
+        recipe: { kind: "sft", model: "test/tiny-qwen3" },
       },
     });
     expect(badModel.status).toBe(422);
     expect(badModel.body.code).toBe("unsupported_modality");
 
-    // Audio dataset fails on vision-only qwen3.5-2b, succeeds on gemma-4-e2b-it
+    // Audio dataset fails on vision-only qwen3.5-2b, succeeds on audio-capable model
     await seedDataset(t, "mm-audio", [
       {
         schema: "grad.trajectory/1",
@@ -536,7 +566,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
         body: {
           name: "mm-audio-sft",
           dataset: "mm-audio",
-          recipe: { kind: "sft", model: "google/gemma-4-e2b-it" },
+          recipe: { kind: "sft", model: "test/omni-audio" },
         },
       },
     );
@@ -610,7 +640,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
       body: {
         name: "mm-dpo-text-model",
         dataset: "mm-dpo",
-        recipe: { kind: "dpo", model: "qwen/qwen3-8b" },
+        recipe: { kind: "dpo", model: "test/tiny-qwen3" },
       },
     });
     expect(badDpoTextModel.status).toBe(422);
@@ -652,7 +682,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
           dataset: "mm-reward",
           recipe: {
             kind: "reward",
-            model: "google/gemma-4-e2b-it",
+            model: "test/omni-audio",
             rubric: "quality",
             adapter: { kind: "lora", train_multimodal_projector: true },
           },
@@ -704,8 +734,8 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     for (const badRecipe of [
       { kind: "router", model: "qwen/qwen3.5-2b", models: ["a", "b"] },
       { kind: "decision" },
-      { kind: "cartridge", model: "qwen/qwen3-4b", context_text: "doc" },
-      { kind: "embedding", model: "baai/bge-small-en-v1.5" },
+      { kind: "cartridge", model: "test/tiny-qwen3", context_text: "doc" },
+      { kind: "embedding", model: "test/tiny-bert" },
     ]) {
       const res = await t.json<{ code: string }>("/v1/runs/plan", {
         method: "POST",
@@ -727,7 +757,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
         dataset: "mm-vision",
         recipe: {
           kind: "sft",
-          model: "qwen/qwen3-8b",
+          model: "test/tiny-qwen3",
           adapter: { kind: "lora", train_multimodal_projector: true },
         },
       },
@@ -738,7 +768,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
     const badProjTrainer = await t.json<{ code: string }>("/v1/trainers", {
       method: "POST",
       body: {
-        model: "qwen/qwen3-8b",
+        model: "test/tiny-qwen3",
         max_cost_usd: 2,
         adapter: { kind: "lora", train_multimodal_projector: true },
       },
@@ -847,7 +877,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
       "/v1/datasets/mm-vision/render",
       {
         method: "POST",
-        body: { model: "qwen/qwen3-8b" },
+        body: { model: "test/tiny-qwen3" },
       },
     );
     expect(badRenderTextModel.status).toBe(422);
@@ -927,7 +957,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
             recipe: {
               kind: "distill",
               model: "qwen/qwen3.5-2b",
-              teacher: "qwen/qwen3-8b",
+              teacher: "test/tiny-qwen3",
               rollout: { kind: "off_policy", max_new_tokens: 64 },
             },
           },
@@ -1055,7 +1085,7 @@ describe("multimodal validation, planner, trainer API, render, and evals", () =>
         method: "POST",
         body: {
           dataset: "eval-mm",
-          models: ["qwen/qwen3-8b"],
+          models: ["test/tiny-qwen3"],
           rubric: [
             { name: "exact", kind: "validator", validator: "exact_match" },
           ],

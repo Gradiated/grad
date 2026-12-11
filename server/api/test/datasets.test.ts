@@ -2,6 +2,7 @@ import { gzipSync } from "node:zlib";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createModelCatalog } from "../src/catalog.js";
 import {
   makeTestApp,
   TRAINER_KEY,
@@ -501,20 +502,43 @@ describe("datasets, uploads and imports", () => {
     });
     const res = await t.json<{ examples: unknown[]; token_counts: string }>(
       "/v1/datasets/support/render",
-      { body: { model: "qwen/qwen3-8b", limit: 2 } },
+      { body: { model: "qwen/qwen3.5-9b", limit: 2 } },
     );
     expect(res.status).toBe(200);
     expect(res.body.examples).toHaveLength(2);
     expect(res.body.token_counts).toBe("estimated");
-    const encoder = await t.json("/v1/datasets/support/render", {
-      body: { model: "baai/bge-small-en-v1.5" },
-    });
-    expect(encoder.status).toBe(422);
     const conflict = await t.json("/v1/datasets/support/render", {
-      body: { model: "qwen/qwen3-8b", thinking: "on" },
+      body: { model: "qwen/qwen3.5-9b", thinking: "on" },
     });
     expect(conflict.status).toBe(422);
     expect(conflict.body).toMatchObject({ code: "render_conflict" });
+    const encApp = await makeTestApp({
+      catalog: createModelCatalog(
+        JSON.stringify([
+          {
+            id: "test/tiny-bert",
+            hf_repo: null,
+            family: "encoder",
+            adapters: ["encoder_full"],
+            price_per_million_tokens_usd: 0.1,
+            max_context_tokens: 512,
+            template_revision: "bge@1",
+            calibrated_lrs: { embedding: 2e-5 },
+          },
+        ]),
+      ),
+    });
+    try {
+      await encApp.json("/v1/datasets/support/records", {
+        body: { records: sftRecords(2) },
+      });
+      const encoder = await encApp.json("/v1/datasets/support/render", {
+        body: { model: "test/tiny-bert" },
+      });
+      expect(encoder.status).toBe(422);
+    } finally {
+      await encApp.close();
+    }
   });
 
   it("estimates render tokens with the base's chars_per_token, like the plan", async () => {
@@ -539,10 +563,10 @@ describe("datasets, uploads and imports", () => {
         )
       ).body.examples[0]?.total_tokens ?? 0;
 
-    // Qwen3.5 has 4.5 characters a token in the catalog, Qwen3 the default 4.
+    // Qwen3.5 has 4.5 characters a token in the catalog, test/tiny-qwen3 the default 4.
     expect(t.deps.catalog.charsPerToken("qwen/qwen3.5-4b")).toBe(4.5);
     const qwen35 = await tokens("qwen/qwen3.5-4b");
-    const qwen3 = await tokens("qwen/qwen3-8b");
+    const qwen3 = await tokens("test/tiny-qwen3");
     expect(qwen35).toBeLessThan(qwen3 * 0.95);
     expect(qwen35).toBeGreaterThan(qwen3 * 0.85);
   });
@@ -558,7 +582,7 @@ describe("datasets, uploads and imports", () => {
     });
     const res = await t.json<{ examples: Array<{ record_id: string }> }>(
       "/v1/datasets/mixed/render",
-      { body: { model: "qwen/qwen3-8b", limit: 2 } },
+      { body: { model: "qwen/qwen3.5-9b", limit: 2 } },
     );
     expect(res.status).toBe(200);
     expect(res.body.examples).toHaveLength(2);

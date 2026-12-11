@@ -300,12 +300,12 @@ func TestLiveSelfHosted(t *testing.T) {
 		}
 		ev := must(client.Evals.Create(ctx, grad.EvalParams{
 			Name:    "smoke",
-			Models:  []string{"qwen/qwen3-8b"},
+			Models:  []string{"qwen/qwen3.5-9b"},
 			Dataset: evalDs,
 			Rubric:  rubric,
 			Limit:   4,
 		}).Wait(ctx))(t)
-		if ev.Status != "completed" || !strings.Contains(ev.SummaryTable(), "qwen/qwen3-8b") {
+		if ev.Status != "completed" || !strings.Contains(ev.SummaryTable(), "qwen/qwen3.5-9b") {
 			t.Fatalf("eval %s\n%s", ev.Status, ev.SummaryTable())
 		}
 		failures := must(ev.Failures(ctx, grad.FailureOptions{Threshold: grad.Float(0.9)}))(t)

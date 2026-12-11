@@ -226,10 +226,9 @@ def _build_tiny_vlm_dir(root: Path, family: str) -> Path:
 
 class MultimodalUnitTests(TempDirCase):
     def test_catalog_and_config_modalities(self) -> None:
-        self.assertEqual(BUILTIN_MODELS["qwen/qwen3-8b"].modalities, ("text",))
+        self.assertEqual(BUILTIN_MODELS["gradiated/linden-1"].modalities, ("text",))
         self.assertEqual(BUILTIN_MODELS["qwen/qwen3.5-2b"].modalities, ("text", "image"))
-        self.assertEqual(BUILTIN_MODELS["google/gemma-4-12b-it"].modalities, ("text", "image"))
-        self.assertEqual(BUILTIN_MODELS["google/gemma-4-e2b-it"].modalities, ("text", "image", "audio"))
+        self.assertEqual(BUILTIN_MODELS["qwen/qwen3.8-27b"].modalities, ("text", "image"))
 
         d_v = self.tmpdir()
         (d_v / "config.json").write_text(json.dumps({"vision_config": {}}))

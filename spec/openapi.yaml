@@ -1502,7 +1502,7 @@ components:
           type: string
           minLength: 1
           maxLength: 160
-          default: qwen/qwen3-8b
+          default: qwen/qwen3.5-9b
         train_on:
           type: string
           enum:
@@ -9261,7 +9261,7 @@ components:
           type: string
           minLength: 1
           maxLength: 160
-          description: A trainable causal-LM catalog id (`qwen/qwen3-8b`), or any catalog LLM when `mode` is `sample`.
+          description: A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
         mode:
           $ref: "#/components/schemas/TrainerMode"
         from_artifact:

@@ -1009,7 +1009,7 @@ describe("trainer phase 2", () => {
   });
 
   it("resolves calibrated lr='auto' on optim_step, returns lr on result, and refuses uncalibrated models with 422", async () => {
-    const tr = await c.create({ model: "qwen/qwen3-1.7b" });
+    const tr = await c.create({ model: "qwen/qwen3.5-2b" });
     expect(
       (tr as unknown as { calibrated_lrs: Record<string, number> })
         .calibrated_lrs,
@@ -1180,7 +1180,7 @@ describe("trainer phase 2", () => {
     // Out-of-range checkpoint_ttl_s rejected with 422
     const badCreate = await t.json("/v1/trainers", {
       body: {
-        model: "qwen/qwen3-1.7b",
+        model: "qwen/qwen3.5-2b",
         max_cost_usd: 5,
         checkpoint_ttl_s: 60,
       },
@@ -1188,7 +1188,7 @@ describe("trainer phase 2", () => {
     expect(badCreate.status).toBe(422);
 
     const tr = await c.create({
-      model: "qwen/qwen3-1.7b",
+      model: "qwen/qwen3.5-2b",
       checkpoint_ttl_s: 600,
     });
     expect(
@@ -1273,7 +1273,7 @@ describe("trainer phase 2", () => {
       },
     );
     expect(resumedBefore.status).toBe(202);
-    expect(resumedBefore.body.model).toBe("qwen/qwen3-1.7b");
+    expect(resumedBefore.body.model).toBe("qwen/qwen3.5-2b");
 
     // Permanent save_state (no ttl_s)
     const pulled2 = await c.next(job, 1);
@@ -1355,7 +1355,7 @@ describe("trainer phase 2", () => {
 
   it("handles S3 delete failures during checkpoint expiry sweep without losing track, deletes outside DB locks, and upgrades same-seq close checkpoints to permanent", async () => {
     const tr = await c.create({
-      model: "qwen/qwen3-1.7b",
+      model: "qwen/qwen3.5-2b",
       checkpoint_ttl_s: 300,
     });
     const op1 = await c.submit(tr.id, "save_state", {
@@ -1526,6 +1526,15 @@ describe("trainer phase 2", () => {
 
   it("calibrates sft/rl/dpo for every builtin trainable causal LM without leaking rl into TrainableModel.recipes", async () => {
     const models = t.deps.catalog.list();
+    const builtin = models.filter((m) => !m.id.startsWith("test/"));
+    expect(builtin.map((m) => m.id)).toEqual([
+      "qwen/qwen3.5-0.8b",
+      "qwen/qwen3.5-2b",
+      "qwen/qwen3.5-4b",
+      "qwen/qwen3.5-9b",
+      "qwen/qwen3.8-27b",
+      "gradiated/linden-1",
+    ]);
     for (const m of models) {
       expect(m.recipes as string[]).not.toContain("rl");
       if (
@@ -1537,12 +1546,6 @@ describe("trainer phase 2", () => {
         expect(m.calibrated_lrs.rl).toBeGreaterThan(0);
         expect(m.calibrated_lrs.dpo).toBeGreaterThan(0);
       }
-    }
-    for (const evalOnly of ["qwen/qwen3-32b", "google/gemma-4-31b-it"]) {
-      const m = t.deps.catalog.find(evalOnly);
-      expect(m).toBeDefined();
-      expect(m?.recipes).toEqual([]);
-      expect(m?.calibrated_lrs).toEqual({});
     }
   });
 

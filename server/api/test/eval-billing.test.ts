@@ -11,7 +11,7 @@ import {
 } from "./fixtures/evals.js";
 import { ledgerOf } from "./fixtures/postgres.js";
 
-/** Every call reports 100k prompt tokens: $0.05 on qwen/qwen3-8b ($0.50/M). */
+/** Every call reports 100k prompt tokens: $0.15 on qwen/qwen3.5-9b ($1.50/M). */
 const EXPENSIVE = () => ({
   content: "answer",
   usage: { prompt_tokens: 100_000, completion_tokens: 0 },
@@ -19,7 +19,7 @@ const EXPENSIVE = () => ({
 
 const request = (raw: Record<string, unknown>) =>
   PlanEvalRequestSchema.parse({
-    models: ["qwen/qwen3-8b"],
+    models: ["qwen/qwen3.5-9b"],
     dataset: "qa",
     ...raw,
   });
@@ -45,7 +45,7 @@ describe("eval billing", () => {
     const { t } = h;
     await seedDataset(t, "qa", qaRecords(3));
     const ev = await t.json("/v1/evals", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa" },
     });
     expect([ev.status, ev.body.code, ev.body.detail]).toEqual([
       403,
@@ -54,7 +54,7 @@ describe("eval billing", () => {
     ]);
     const scored = await t.json("/v1/datasets/qa/score", {
       body: {
-        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3-32b" }],
+        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3.8-27b" }],
       },
     });
     expect([scored.status, scored.body.code]).toEqual([403, "billing_denied"]);
@@ -71,7 +71,7 @@ describe("eval billing", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-8b", EXPENSIVE);
+    fake.setModel("qwen/qwen3.5-9b", EXPENSIVE);
     const evals = t.services.evals;
 
     const plan = await evals.plan(WORKSPACE_A, request({}));
@@ -81,7 +81,7 @@ describe("eval billing", () => {
     await h.worker.drain();
     const done = await evals.get(WORKSPACE_A, created.id);
     expect(done.status).toBe("completed");
-    expect(done.total_cost_usd).toBeCloseTo(0.15, 6);
+    expect(done.total_cost_usd).toBeCloseTo(0.45, 6);
 
     // The attempt closed under the flush threshold: one ledger row.
     expect(await ledgerOf(created.id)).toEqual([
@@ -90,7 +90,7 @@ describe("eval billing", () => {
         ref_id: created.id,
         attempt: 1,
         tokens: 300_000,
-        cost_usd: 0.15,
+        cost_usd: 0.45,
         idempotency_key: `eval-usage:${created.id}:1:300000`,
         tokens_from: 0,
         tokens_through: 300_000,
@@ -107,7 +107,7 @@ describe("eval billing", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-8b", () => ({ ...EXPENSIVE(), delayMs: 200 }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ ...EXPENSIVE(), delayMs: 200 }));
     const evals = t.services.evals;
     const created = await createEval(evals, WORKSPACE_A, request({}));
     const running = h.worker.drain();
@@ -130,7 +130,7 @@ describe("eval billing", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(1));
-    fake.setModel("qwen/qwen3-8b", EXPENSIVE);
+    fake.setModel("qwen/qwen3.5-9b", EXPENSIVE);
     const evals = t.services.evals;
 
     const local = await createEval(

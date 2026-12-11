@@ -36,9 +36,8 @@ const DEV_PROFILE: GpuProfile = {
 };
 
 const PROFILES: Record<string, GpuProfile> = {
-  // Measured on an H100 80 GB (r7): train_tokens_per_s is the median SFT step rate; load_s
-  // is create-to-first-step plus last-step-to-completed through the stack, less the final
-  // eval (8B, 14B and the 0.6B router measured, the rest interpolated).
+  // Measured profiles for retired bases kept so operators who re-register them via
+  // GRAD_EXTRA_MODELS_JSON get accurate GPU fit and merged-export checks.
   "qwen/qwen3-0.6b": {
     weights_gb: 1.5,
     train_tokens_per_s: 19_700,
@@ -77,7 +76,7 @@ const PROFILES: Record<string, GpuProfile> = {
   },
   // p4 (H100 80 GB): train_tokens_per_s is the median step rate through the stack (batch 32,
   // fla-core kernels for Qwen3.5+, which train on padded rows); load_s is claim-to-first-step plus
-  // last-step-to-completed (warm page cache). 35B-A3B: in-process probe; 31B is eval-only.
+  // last-step-to-completed (warm page cache).
   "qwen/qwen3.5-0.8b": {
     weights_gb: 1.7,
     train_tokens_per_s: 15_600,
@@ -144,8 +143,8 @@ const PROFILES: Record<string, GpuProfile> = {
     load_s: 200,
     checkpoint_s: 3,
   },
-  // Forward only (frozen backbone, the decision recipe): the rate is Gemma 4 31B's SFT
-  // rate, and RECIPE_SPEED.decision scales it.
+  // Forward only (frozen backbone, the decision recipe): estimated from the
+  // 31B-class SFT rate, scaled by RECIPE_SPEED.decision.
   "gradiated/linden-1": {
     weights_gb: 62.5,
     train_tokens_per_s: 1_350,
@@ -165,8 +164,8 @@ const PROFILES: Record<string, GpuProfile> = {
   },
 };
 
-/** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like an 8B. */
-const FALLBACK = PROFILES["qwen/qwen3-8b"] as GpuProfile;
+/** Unknown bases (GRAD_EXTRA_MODELS_JSON) are estimated like a 9B. */
+const FALLBACK = PROFILES["qwen/qwen3.5-9b"] as GpuProfile;
 
 /** Training throughput relative to SFT on the same base (derived from the recipes' passes). */
 const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {

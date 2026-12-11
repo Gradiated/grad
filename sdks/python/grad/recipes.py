@@ -436,7 +436,11 @@ class DecisionModelRecipe(Recipe):
 class CartridgeRecipe(Recipe):
     """Compresses a long document into a trainable PrefixKV cartridge.
 
+    Requires a self-hosted ``prefix_kv``-capable model configured via
+    ``GRAD_EXTRA_MODELS_JSON`` (no built-in default model is configured).
+
     Attributes:
+        model: Explicit ``prefix_kv``-capable model id registered on the server.
         context: Required. ``Context.from_text(...)`` or ``Context.from_file(...)``
             (a plain string is read as text).
         num_tokens: Size of the prefix (``256``).
@@ -485,8 +489,11 @@ class CartridgeRecipe(Recipe):
 class EmbeddingRecipe(Recipe):
     """Contrastive fine-tuning of a full embedding encoder on query/positive(/negatives) records.
 
+    Requires a self-hosted encoder model configured via ``GRAD_EXTRA_MODELS_JSON``
+    (no built-in encoder default is configured on a stock server).
+
     Attributes:
-        model: ``baai/bge-small-en-v1.5``, chosen by the recipe.
+        model: Explicit encoder model id registered on the server.
         pool: ``pooling.CLS()``, ``pooling.Mean()``, or ``pooling.LastToken()`` (default: the
             model's native pooling from the catalog).
         loss: ``losses.InfoNCE(temp=0.05)``.

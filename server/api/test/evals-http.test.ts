@@ -31,7 +31,7 @@ describe("evals HTTP API", () => {
 
   const createEval = async (body: Record<string, unknown>) => {
     const res = await h.t.json<Json>("/v1/evals", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa", ...body },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", ...body },
     });
     expect(res.status).toBe(202);
 
@@ -40,7 +40,7 @@ describe("evals HTTP API", () => {
 
   it("plans, queues, executes and reports an eval end to end", async () => {
     const plan = await h.t.json<Json>("/v1/evals/plan", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa", samples: 2 },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa", samples: 2 },
     });
     expect(plan.status).toBe(200);
     expect(plan.body.estimated_model_calls).toBe(6);
@@ -55,7 +55,7 @@ describe("evals HTTP API", () => {
     expect((got.body.summary as unknown[]).length).toBe(1);
 
     const outputs = await h.t.json<Json>(
-      `/v1/evals/${created.id}/outputs?limit=2&model=qwen/qwen3-8b`,
+      `/v1/evals/${created.id}/outputs?limit=2&model=qwen/qwen3.5-9b`,
     );
     expect(outputs.status).toBe(200);
     expect(outputs.body.data).toHaveLength(2);
@@ -142,7 +142,7 @@ describe("evals HTTP API", () => {
     expect(invalid.status).toBe(422);
     const judgeWithoutModel = await h.t.json<Json>("/v1/evals/plan", {
       body: {
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         rubric: [{ name: "j", kind: "judge" }],
       },
@@ -166,7 +166,7 @@ describe("evals HTTP API", () => {
 
     for (const path of ["/v1/evals/plan", "/v1/evals"]) {
       const res = await h.t.json<Json>(path, {
-        body: { models: ["qwen/qwen3-8b"], dataset: "graded" },
+        body: { models: ["qwen/qwen3.5-9b"], dataset: "graded" },
       });
       expect(res.status, path).toBe(422);
       expect(res.body.code).toBe("validation_error");
@@ -178,7 +178,7 @@ describe("evals HTTP API", () => {
     // The eval's own rubric still wins over the dataset's.
     const own = await h.t.json<Json>("/v1/evals/plan", {
       body: {
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "graded",
         rubric: [{ name: "ok", kind: "validator", validator: "non_empty" }],
       },
@@ -219,20 +219,20 @@ describe("evals HTTP API", () => {
     expect(list.body.data).toEqual([]);
     const plan = await h.t.json<Json>("/v1/evals/plan", {
       token: other,
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa" },
     });
     expect(plan.status).toBe(404);
 
     const reader = await h.t.mintKey("ws_a", ["datasets:read"]);
     const denied = await h.t.json<Json>("/v1/evals/plan", {
       token: reader,
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa" },
     });
     expect(denied.status).toBe(403);
     const runsReader = await h.t.mintKey("ws_a", ["runs:read"]);
     const noWrite = await h.t.json<Json>("/v1/evals", {
       token: runsReader,
-      body: { models: ["qwen/qwen3-8b"], dataset: "qa" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "qa" },
     });
     expect(noWrite.status).toBe(403);
     const unauth = await h.t.json<Json>("/v1/evals", { token: null });
@@ -325,7 +325,7 @@ describe("evals HTTP API without inference", () => {
       await seedDataset(t, "qa", qaRecords(1));
       for (const path of ["/v1/evals/plan", "/v1/evals"]) {
         const res = await t.json<Json>(path, {
-          body: { models: ["qwen/qwen3-8b"], dataset: "qa" },
+          body: { models: ["qwen/qwen3.5-9b"], dataset: "qa" },
         });
         expect(res.status).toBe(501);
         expect(res.body.code).toBe("inference_unavailable");
@@ -336,14 +336,14 @@ describe("evals HTTP API without inference", () => {
       // Wave 2 sources (benchmarks, environments) are unknown keys, not ignored.
       const benchmarks = await t.json<Json>("/v1/evals/plan", {
         body: {
-          models: ["qwen/qwen3-8b"],
+          models: ["qwen/qwen3.5-9b"],
           dataset: "qa",
           benchmarks: [{ name: "gsm8k" }],
         },
       });
       expect(benchmarks.status).toBe(422);
       const noDataset = await t.json<Json>("/v1/evals/plan", {
-        body: { models: ["qwen/qwen3-8b"] },
+        body: { models: ["qwen/qwen3.5-9b"] },
       });
       expect(noDataset.status).toBe(422);
     } finally {

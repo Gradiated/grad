@@ -82,7 +82,7 @@ const requireTeacher = (recipe: PlanRunRequest["recipe"]): string => {
   if (recipe.teacher === undefined) {
     throw invalid(
       "distill_teacher_required",
-      "DistillRecipe needs teacher=: a larger catalog model (such as qwen/qwen3-14b) or, with rollout=OffPolicy(), an artifact or any model your inference endpoint serves.",
+      "DistillRecipe needs teacher=: a larger catalog model (such as qwen/qwen3.5-9b) or, with rollout=OffPolicy(), an artifact or any model your inference endpoint serves.",
     );
   }
 

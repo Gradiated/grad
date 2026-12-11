@@ -59,8 +59,8 @@ def teacher_answers(records: list[dict], teacher: str, max_new_tokens: int) -> l
 
 def main() -> None:
     p = parser(__doc__.splitlines()[0])
-    p.add_argument("--student", default="qwen/qwen3-0.6b")
-    p.add_argument("--teacher", default="qwen/qwen3-1.7b")
+    p.add_argument("--student", default="qwen/qwen3.5-0.8b")
+    p.add_argument("--teacher", default="qwen/qwen3.5-2b")
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--top-k", type=int, default=32)
     p.add_argument("--off-policy", action="store_true")

@@ -493,7 +493,7 @@ describe("workspace purge passes", () => {
           WORKSPACE_A,
           PlanEvalRequestSchema.parse({
             name: `e${i}`,
-            models: ["qwen/qwen3-8b"],
+            models: ["qwen/qwen3.5-9b"],
             dataset: "qa",
           }),
         );

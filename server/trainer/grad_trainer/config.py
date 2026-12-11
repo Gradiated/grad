@@ -32,10 +32,13 @@ DEFAULT_BATCH_SIZE = 128
 DEFAULT_CHECKPOINT_MINUTES = 5.0
 DEFAULT_EVAL_FRACTION: dict[str, float] = {"router": 0.15, "decision": 0.15}
 DEFAULT_MODEL: dict[str, str] = {
-    "router": "qwen/qwen3-0.6b",
+    "sft": "qwen/qwen3.5-9b",
+    "dpo": "qwen/qwen3.5-9b",
+    "reward": "qwen/qwen3.5-9b",
+    "grpo": "qwen/qwen3.5-9b",
+    "router": "qwen/qwen3.5-2b",
     "decision": "gradiated/linden-1",
-    "embedding": "baai/bge-small-en-v1.5",
-    "distill": "qwen/qwen3-4b",
+    "distill": "qwen/qwen3.5-4b",
 }
 
 _SCHEDULES = ("linear", "cosine", "constant")
@@ -179,7 +182,10 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
     if kind not in DEFAULT_LR:
         raise RecipeConfigError(f"Unknown recipe kind '{kind}'.")
 
-    model = str(config.get("model") or DEFAULT_MODEL.get(kind, "qwen/qwen3-8b")).strip()
+    raw_model = config.get("model") or DEFAULT_MODEL.get(kind)
+    if not raw_model or not str(raw_model).strip():
+        raise RecipeConfigError(f"Recipe '{kind}' has no built-in default model; pass 'model'.")
+    model = str(raw_model).strip()
     batch_size = _int(config.get("batch_size", DEFAULT_BATCH_SIZE), "batch_size")
     lr, lr_source = resolve_lr(kind, config, batch_size)
 

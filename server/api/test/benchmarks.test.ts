@@ -616,7 +616,7 @@ describe("datasets.from_benchmark", () => {
     // The fake model echoes "answer: What is i + 1?": its last number is 1,
     // right for the first problem (1) and wrong for the second (2).
     const ev = await h.t.json<Json>("/v1/evals", {
-      body: { models: ["qwen/qwen3-8b"], dataset: "gsm8k-2" },
+      body: { models: ["qwen/qwen3.5-9b"], dataset: "gsm8k-2" },
     });
     expect(ev.body.rubric).toEqual(BENCHMARKS.gsm8k.rubric);
     await h.worker.drain();

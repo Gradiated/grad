@@ -472,7 +472,7 @@ fn live_self_hosted_quickstart() {
             "--name",
             "smoke",
             "--models",
-            "qwen/qwen3-8b",
+            "qwen/qwen3.5-9b",
             "--dataset",
             "support-prod",
             "--rubric",
@@ -484,7 +484,7 @@ fn live_self_hosted_quickstart() {
         &[],
     );
     ok(&o);
-    assert!(o.stdout.contains("qwen/qwen3-8b"), "{}", o.stdout);
+    assert!(o.stdout.contains("qwen/qwen3.5-9b"), "{}", o.stdout);
 
     // grad datasets score / filter: score the records' own answers, then keep the passing ones.
     std::fs::write(

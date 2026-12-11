@@ -6,7 +6,7 @@ held-out pair accuracy beats chance, and the reward_bundle loads with the refere
 docs/ARTIFACT_FORMATS.md (plain transformers + peft + safetensors) and scores a correct answer
 above a wrong one.
 
-    PYTHONPATH=server/trainer python scripts/gpu-smoke/reward.py [--model qwen/qwen3-0.6b]
+    PYTHONPATH=server/trainer python scripts/gpu-smoke/reward.py [--model qwen/qwen3.5-0.8b]
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ def reference_loader() -> dict:
 
 def main() -> None:
     p = parser(__doc__.splitlines()[0])
-    p.add_argument("--model", default="qwen/qwen3-0.6b")
+    p.add_argument("--model", default="qwen/qwen3.5-0.8b")
     # 8 steps of 4 pairs stays at chance on an H100 (accuracy 0.5); 40 steps of 8 reach about
     # 0.95 in under 30 s.
     p.set_defaults(steps=40, batch_size=8)

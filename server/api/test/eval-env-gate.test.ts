@@ -339,13 +339,13 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     const { t: app, fake } = h;
     const records = qaRecords(4);
     await seedDataset(app, "parity-ds", records);
-    fake.setModel("qwen/qwen3-8b", (req) => ({
+    fake.setModel("qwen/qwen3.5-9b", (req) => ({
       content: req.messages.some((m) => String(m.content).includes("0"))
         ? "answer 0"
         : "wrong",
       usage: { prompt_tokens: 10, completion_tokens: 5 },
     }));
-    fake.setModel("qwen/qwen3-32b", (req) => ({
+    fake.setModel("qwen/qwen3.8-27b", (req) => ({
       content: req.messages.some(
         (m) =>
           String(m.content).includes("0") || String(m.content).includes("1"),
@@ -367,8 +367,8 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
       method: "POST",
       body: {
         name: "single-parity",
-        models: ["qwen/qwen3-8b", "qwen/qwen3-32b"],
-        baseline: "qwen/qwen3-8b",
+        models: ["qwen/qwen3.5-9b", "qwen/qwen3.8-27b"],
+        baseline: "qwen/qwen3.5-9b",
         dataset: "parity-ds",
         rubric,
         samples: 1,
@@ -399,8 +399,8 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
       method: "POST",
       body: {
         name: "env-parity",
-        models: ["qwen/qwen3-8b", "qwen/qwen3-32b"],
-        baseline: "qwen/qwen3-8b",
+        models: ["qwen/qwen3.5-9b", "qwen/qwen3.8-27b"],
+        baseline: "qwen/qwen3.5-9b",
         dataset: "parity-ds",
         rubric,
         samples: 1,
@@ -445,7 +445,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     const { t: app, fake } = h;
     await seedDataset(app, "judge-env", qaRecords(3));
     const judgeInputs: string[] = [];
-    fake.setModel("qwen/qwen3-32b", (req) => {
+    fake.setModel("qwen/qwen3.8-27b", (req) => {
       const text = String(req.messages.at(-1)?.content ?? "");
       judgeInputs.push(text);
       return {
@@ -467,7 +467,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
           {
             name: "quality",
             kind: "judge",
-            model: "qwen/qwen3-32b",
+            model: "qwen/qwen3.8-27b",
             prompt: "Score trajectory quality.",
             weight: 1,
           },
@@ -903,7 +903,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     const { t: app, fake } = h;
     await seedDataset(app, "corrupt-traj-ds", qaRecords(2));
     const seen: string[] = [];
-    fake.setModel("qwen/qwen3-32b", (req) => {
+    fake.setModel("qwen/qwen3.8-27b", (req) => {
       const text = String(req.messages.at(-1)?.content ?? "");
       seen.push(text);
       return {
@@ -923,7 +923,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
             {
               name: "quality",
               kind: "judge",
-              model: "qwen/qwen3-32b",
+              model: "qwen/qwen3.8-27b",
               weight: 1,
             },
           ],
@@ -1192,7 +1192,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
     const { t: app, fake } = h;
     await seedDataset(app, "retry-judge-ds", qaRecords(4));
     let judgeCalls = 0;
-    fake.setModel("qwen/qwen3-32b", () => {
+    fake.setModel("qwen/qwen3.8-27b", () => {
       judgeCalls += 1;
       return {
         content: '{"score": 0.8}',
@@ -1211,7 +1211,7 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
             {
               name: "quality",
               kind: "judge",
-              model: "qwen/qwen3-32b",
+              model: "qwen/qwen3.8-27b",
               weight: 1,
             },
           ],
@@ -1276,12 +1276,12 @@ describe("eval phase 2: env mode, judges over trajectories, gates, golden reward
               {
                 output_id: okRow.id,
                 scores: { quality: 0.8 },
-                judge_tokens: { "qwen/qwen3-32b": 50 },
+                judge_tokens: { "qwen/qwen3.8-27b": 50 },
               },
               {
                 output_id: errRow.id,
                 scores: { quality: 1.0 },
-                judge_tokens: { "qwen/qwen3-32b": 50 },
+                judge_tokens: { "qwen/qwen3.8-27b": 50 },
               },
             ],
           },

@@ -483,11 +483,18 @@ const resolveModel = (
     ? catalog.find(requested)
     : catalog.defaultModelFor(kind);
   if (!model) {
+    if (requested) {
+      throw invalid("unknown_model", unknownModelMessage(requested, catalog));
+    }
+    const supported = catalog
+      .list()
+      .filter((m) => m.recipes.includes(kind))
+      .map((m) => m.id);
     throw invalid(
       "unknown_model",
-      requested
-        ? unknownModelMessage(requested, catalog)
-        : `No default model is configured for recipe '${kind}'; pass recipe.model.`,
+      supported.length > 0
+        ? `No default model is configured for recipe '${kind}'; pass recipe.model (supported: ${supported.join(", ")}).`
+        : `No built-in model is configured for recipe '${kind}'; self-hosted servers can register a compatible model with GRAD_EXTRA_MODELS_JSON and pass recipe.model.`,
     );
   }
   if (kind === "router") assertRouterModel(model);

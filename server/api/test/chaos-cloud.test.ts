@@ -64,13 +64,13 @@ describe("chaos: the inference gateway down during an eval", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(4));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer" }));
     fake.setModel(TEST_JUDGE, judgeResponder(0.9));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
       PlanEvalRequestSchema.parse({
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         rubric: [{ name: "quality", kind: "judge", model: TEST_JUDGE }],
       }),
@@ -106,7 +106,7 @@ describe("chaos: the inference gateway down during an eval", () => {
       t.services.evals,
       WORKSPACE_A,
       PlanEvalRequestSchema.parse({
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         rubric: [{ name: "quality", kind: "judge", model: TEST_JUDGE }],
       }),
@@ -116,7 +116,7 @@ describe("chaos: the inference gateway down during an eval", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(4));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer" }));
     fake.setModel(TEST_JUDGE, judgeResponder(0.9));
     const created = await judged(t);
 
@@ -173,7 +173,7 @@ describe("chaos: no capacity for an eval's model (503 capacity_unavailable)", ()
       t.services.evals,
       WORKSPACE_A,
       PlanEvalRequestSchema.parse({
-        models: ["qwen/qwen3-8b"],
+        models: ["qwen/qwen3.5-9b"],
         dataset: "qa",
         rubric: [{ name: "quality", kind: "judge", model: TEST_JUDGE }],
       }),
@@ -183,7 +183,7 @@ describe("chaos: no capacity for an eval's model (503 capacity_unavailable)", ()
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer" }));
     fake.setModel(TEST_JUDGE, judgeResponder(0.9));
     const created = await judgedEval(t);
 
@@ -265,7 +265,7 @@ describe("chaos: no capacity for an eval's model (503 capacity_unavailable)", ()
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(2));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "answer" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "answer" }));
     fake.setModel(TEST_JUDGE, judgeResponder(0.9));
     const created = await judgedEval(t);
 

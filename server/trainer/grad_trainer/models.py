@@ -39,13 +39,7 @@ class CatalogModel:
 
 
 BUILTIN_MODELS: dict[str, CatalogModel] = {
-    "qwen/qwen3-0.6b": CatalogModel("Qwen/Qwen3-0.6B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-1.7b": CatalogModel("Qwen/Qwen3-1.7B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-4b": CatalogModel("Qwen/Qwen3-4B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-8b": CatalogModel("Qwen/Qwen3-8B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-14b": CatalogModel("Qwen/Qwen3-14B", "causal_lm", "qwen3@3"),
-    "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
-    # Multimodal checkpoints (LoRA on language decoder; frozen vision/audio towers).
+    # Multimodal checkpoints (LoRA on language decoder; frozen vision towers).
     "qwen/qwen3.5-0.8b": CatalogModel("Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image")),
     # Pinned: the router recipe's backbone (recipes/router.py), which Gradiated Cloud serves at this commit.
     "qwen/qwen3.5-2b": CatalogModel(
@@ -54,20 +48,42 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3.5-4b": CatalogModel("Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.5-9b": CatalogModel("Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image")),
     "qwen/qwen3.8-27b": CatalogModel("Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image")),
-    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1", ("text", "image")),
-    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
-    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
-    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
     # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
     # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
     # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.
     "gradiated/linden-1": CatalogModel(
         "gradiated/linden-1", "causal_lm", "gemma4@1", ("text",), "eba925a94f6308f486334be5669399bd620f8fce"
     ),
-    "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
 }
+
+# Retired built-in bases kept out of BUILTIN_MODELS (not offered for new runs) so queued,
+# resumable, or self-hosted jobs persisted before catalog retirement still resolve their
+# Hub repo, chat template, and modalities.
+LEGACY_MODELS: dict[str, CatalogModel] = {
+    "qwen/qwen3-0.6b": CatalogModel("Qwen/Qwen3-0.6B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3-1.7b": CatalogModel("Qwen/Qwen3-1.7B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3-4b": CatalogModel("Qwen/Qwen3-4B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3-8b": CatalogModel("Qwen/Qwen3-8B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3-14b": CatalogModel("Qwen/Qwen3-14B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3-32b": CatalogModel("Qwen/Qwen3-32B", "causal_lm", "qwen3@3"),
+    "qwen/qwen3.6-35b-a3b": CatalogModel("Qwen/Qwen3.6-35B-A3B", "causal_lm", "qwen3.6@1", ("text", "image")),
+    "google/gemma-4-e2b-it": CatalogModel("google/gemma-4-E2B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
+    "google/gemma-4-e4b-it": CatalogModel("google/gemma-4-E4B-it", "causal_lm", "gemma4-e@1", ("text", "image", "audio")),
+    "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
+    "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
+    "baai/bge-base-en-v1.5": CatalogModel("BAAI/bge-base-en-v1.5", "encoder", "bge@1"),
+    "baai/bge-large-en-v1.5": CatalogModel("BAAI/bge-large-en-v1.5", "encoder", "bge@1"),
+    "baai/bge-m3": CatalogModel("BAAI/bge-m3", "encoder", "bge@1"),
+    "nomic-ai/nomic-embed-text-v1.5": CatalogModel("nomic-ai/nomic-embed-text-v1.5", "encoder", "nomic@1"),
+    "qwen/qwen3-embedding-0.6b": CatalogModel("Qwen/Qwen3-Embedding-0.6B", "encoder", "qwen3-embedding@1"),
+}
+
+
+def _lookup_catalog(model_id: str) -> CatalogModel | None:
+    return BUILTIN_MODELS.get(model_id) or LEGACY_MODELS.get(model_id)
+
 
 _ENCODER_TYPES = {"bert", "roberta", "xlm-roberta", "distilbert", "electra", "deberta-v2", "modernbert"}
 
@@ -134,7 +150,7 @@ def _revision_from_path(path: Path) -> str | None:
 
 
 def _resolved(model_id: str, path: Path, repo: str, source: str) -> ResolvedModel:
-    catalog = BUILTIN_MODELS.get(model_id)
+    catalog = _lookup_catalog(model_id)
     family = _family_from_config(path, catalog.family if catalog else "causal_lm")
     template = catalog.template_revision if catalog else ("bge@1" if family == "encoder" else "qwen3@3")
     modalities = catalog.modalities if catalog else _modalities_from_config(path, ("text",))
@@ -270,7 +286,7 @@ def _hub_transient(exc: BaseException) -> bool:
 
 def _pinned_revision(model_id: str, repo: str) -> str | None:
     """The catalog's pinned commit, when ``repo`` is the catalog's repo (not a GRAD_MODEL_PATHS override)."""
-    catalog = BUILTIN_MODELS.get(model_id)
+    catalog = _lookup_catalog(model_id)
     return catalog.revision if catalog and catalog.repo == repo else None
 
 
@@ -300,7 +316,7 @@ def _from_hub(model_id: str, repo: str) -> ResolvedModel:
 
 def resolve_model(model_id: str) -> ResolvedModel:
     key = model_id.strip().lower()
-    catalog = BUILTIN_MODELS.get(key)
+    catalog = _lookup_catalog(key)
     repo = catalog.repo if catalog else None
 
     override = _model_paths().get(key)
@@ -380,7 +396,7 @@ def resolve_config(model_id: str) -> tuple[ResolvedModel, dict[str, Any]]:
     The resolution order is :func:`resolve_model`'s; a Hub base fetches ``config.json`` only.
     """
     key = model_id.strip().lower()
-    catalog = BUILTIN_MODELS.get(key)
+    catalog = _lookup_catalog(key)
     repo = catalog.repo if catalog else None
     override = _model_paths().get(key)
     resolved: ResolvedModel | None = None

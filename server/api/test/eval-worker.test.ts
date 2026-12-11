@@ -23,7 +23,7 @@ import { ledgerOf } from "./fixtures/postgres.js";
 
 const request = (raw: Record<string, unknown>) =>
   PlanEvalRequestSchema.parse({
-    models: ["qwen/qwen3-8b"],
+    models: ["qwen/qwen3.5-9b"],
     dataset: "qa",
     ...raw,
   });
@@ -87,7 +87,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(10));
-    fake.setModel("qwen/qwen3-8b", () => PRICED(20));
+    fake.setModel("qwen/qwen3.5-9b", () => PRICED(20));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
@@ -158,7 +158,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
 
     for (const stall of ["slow call", "capacity wait"]) {
       if (stall === "slow call")
-        fake.setModel("qwen/qwen3-8b", () => PRICED(30_000));
+        fake.setModel("qwen/qwen3.5-9b", () => PRICED(30_000));
       else
         fake.failNext(50, 503, {
           code: "capacity_unavailable",
@@ -186,7 +186,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(8));
-    fake.setModel("qwen/qwen3-8b", () => PRICED(10));
+    fake.setModel("qwen/qwen3.5-9b", () => PRICED(10));
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
@@ -233,7 +233,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     expect(bill.billedTokens).toBe(8 * 1000);
     expect(bill.billedCost).toBe(bill.storedCost);
     expect(
-      fake.requests.filter((r) => r.model === "qwen/qwen3-8b"),
+      fake.requests.filter((r) => r.model === "qwen/qwen3.5-9b"),
     ).toHaveLength(8);
   });
 
@@ -241,8 +241,8 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(3));
-    fake.setModel("qwen/qwen3-8b", () => PRICED());
-    fake.setModel("qwen/qwen3-32b", judgeResponder(1));
+    fake.setModel("qwen/qwen3.5-9b", () => PRICED());
+    fake.setModel("qwen/qwen3.8-27b", judgeResponder(1));
     const counter = async (c: typeof metrics.evalOutputs, result: string) =>
       (await c.get()).values.find(
         (v) => (v.labels as { result?: string }).result === result,
@@ -255,7 +255,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
       t.services.evals,
       WORKSPACE_A,
       request({
-        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3-32b" }],
+        rubric: [{ name: "j", kind: "judge", model: "qwen/qwen3.8-27b" }],
       }),
     );
     await h.worker.drain();
@@ -276,7 +276,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(2));
-    fake.setModel("qwen/qwen3-8b", () => ({ content: "ok" }));
+    fake.setModel("qwen/qwen3.5-9b", () => ({ content: "ok" }));
     const rateLimited = async () =>
       (await metrics.evalInferenceErrors.get()).values.find(
         (v) =>
@@ -390,7 +390,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
       kind: "eval",
       run: null,
       import: null,
-      eval: { mode: "eval", models: ["qwen/qwen3-8b"], done: {} },
+      eval: { mode: "eval", models: ["qwen/qwen3.5-9b"], done: {} },
       dataset: { version: 1, record_count: 2 },
     });
 
@@ -488,7 +488,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
     h = await makeEvalHarness();
     const { t, fake } = h;
     await seedDataset(t, "qa", qaRecords(2));
-    fake.setModel("qwen/qwen3-8b", () => PRICED());
+    fake.setModel("qwen/qwen3.5-9b", () => PRICED());
     const created = await createEval(
       t.services.evals,
       WORKSPACE_A,
@@ -511,7 +511,7 @@ describe("eval worker (grad-server worker --kinds eval)", () => {
       {
         outputs: [
           {
-            model: "qwen/qwen3-8b",
+            model: "qwen/qwen3.5-9b",
             task_index: 0,
             task_id: "q0",
             sample_index: 0,

@@ -184,7 +184,7 @@ class LiveWorkerTest(unittest.TestCase):
             self.assertEqual(imported_records[0]["messages"][2]["name"], "calc")
 
             render_req = {
-                "model": "qwen/qwen3-8b",
+                "model": "qwen/qwen3.5-9b",
                 "train_on": "all_assistant",
                 "thinking": "on",
             }
