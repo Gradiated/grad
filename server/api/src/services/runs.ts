@@ -176,19 +176,21 @@ const billableTokens = (run: RunRecord, tokens: number): number => {
   return Math.max(0, Math.min(tokens, capTokens - run.billed_tokens));
 };
 
-/** A run's config as the API shows it: loggers name their integration, not its id. */
-export const publicConfig = (config: ResolvedRunConfig): ResolvedRunConfig =>
-  config.loggers
+/** A run's config as the API shows it: loggers name their integration, not its id, and internal worker caps stay private. */
+export const publicConfig = (config: ResolvedRunConfig): ResolvedRunConfig => {
+  const { max_seq_len: _maxSeqLen, ...base } = config;
+  return base.loggers
     ? {
-        ...config,
-        loggers: config.loggers.map((logger) => {
+        ...base,
+        loggers: base.loggers.map((logger) => {
           const { integration_id: _id, ...rest } = logger as LoggerSpec & {
             integration_id?: string;
           };
           return rest;
         }),
       }
-    : config;
+    : base;
+};
 
 const formatPublicRun = (
   run: RunRecord,
@@ -878,6 +880,20 @@ export const createRunLifecycle = (
             ? await evals.planRecord(workspaceId, labelRequest)
             : null;
 
+          const plannedModel =
+            deps.catalog.find(plan.resolved_config.model) ??
+            deps.catalog.findRetired?.(plan.resolved_config.model);
+          const storedConfig: ResolvedRunConfig =
+            plannedModel &&
+            request.recipe.kind !== "router" &&
+            request.recipe.kind !== "decision" &&
+            plan.resolved_config.max_seq_len === undefined
+              ? {
+                  ...plan.resolved_config,
+                  max_seq_len: plannedModel.max_context_tokens,
+                }
+              : plan.resolved_config;
+
           // Router rubric items: the labeling eval runs first, the run waits
           // on it. Both commit together (or neither, on a key race).
           const { run, labels } = await store.transaction(async () => {
@@ -892,8 +908,8 @@ export const createRunLifecycle = (
               datasetVersion: plan.dataset_version,
               recipeKind: request.recipe.kind,
               resolvedConfig: labels
-                ? { ...plan.resolved_config, label_eval_id: labels.id }
-                : plan.resolved_config,
+                ? { ...storedConfig, label_eval_id: labels.id }
+                : storedConfig,
               maxCostUsd: request.max_cost_usd ?? null,
               pricePerMillionTokens: price,
               priceVersion,

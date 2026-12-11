@@ -909,6 +909,7 @@ class VLLMSampler:
         self._base_bytes = base_bytes
         self._kv_per_tok = kv_per_tok
         self._max_model_len: int | None = None
+        self._known_max_model_len: int | None = None
         self.strict = strict
         self._worker_script = worker_script or Path(__file__).with_name("_vllm_worker.py")
         self._shm_dir = shm_dir
@@ -933,6 +934,8 @@ class VLLMSampler:
     def max_model_len(self) -> int:
         if self._max_model_len is not None:
             return self._max_model_len
+        if self._known_max_model_len is not None:
+            return self._known_max_model_len
         return _vllm_max_model_len(
             self.engine,
             total_vram=self.total_vram,
@@ -1183,80 +1186,112 @@ class VLLMSampler:
             return
         if self._proc is not None:
             self._cleanup_worker(graceful=False)
-        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            child_fd = child_sock.fileno()
-            cmd = [self.python_bin, str(self._worker_script), "--ipc-fd", str(child_fd)]
-            proc = subprocess.Popen(
-                cmd,
-                pass_fds=(child_fd,),
-                env=self._worker_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=sys.stderr,
-                stderr=None,
-            )
-        except BaseException:
-            parent_sock.close()
-            child_sock.close()
-            raise
-        child_sock.close()
-        self._proc = proc
-        self._sock = parent_sock
-        self._refresh_finalizer()
-        try:
-            sample_only = bool(getattr(self.engine, "sample_only", False))
-            max_model_len = _vllm_max_model_len(
+        sample_only = bool(getattr(self.engine, "sample_only", False))
+        allow_retry = not bool(os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip())
+        max_model_len = (
+            self._known_max_model_len
+            if self._known_max_model_len is not None and allow_retry
+            else _vllm_max_model_len(
                 self.engine,
                 total_vram=self.total_vram,
                 gpu_memory_utilization=self.gpu_memory_utilization,
                 base_bytes=self._base_bytes,
                 kv_per_tok=self._kv_per_tok,
             )
-            if max_model_len < int(self.engine.max_len):
-                logs.log(
-                    "info",
-                    f"Capping colocated vLLM max_model_len to {max_model_len} (model max_seq_len={self.engine.max_len}) to fit GPU KV cache.",
-                    sampler="vllm",
-                    max_model_len=max_model_len,
-                    engine_max_len=int(self.engine.max_len),
-                    memory_mode=self.memory_mode,
-                    gpu_memory_utilization=self.gpu_memory_utilization,
+        )
+        initial_max_len = max_model_len
+        if max_model_len < int(self.engine.max_len):
+            logs.log(
+                "info",
+                f"Capping colocated vLLM max_model_len to {max_model_len} (model max_seq_len={self.engine.max_len}) to fit GPU KV cache.",
+                sampler="vllm",
+                max_model_len=max_model_len,
+                engine_max_len=int(self.engine.max_len),
+                memory_mode=self.memory_mode,
+                gpu_memory_utilization=self.gpu_memory_utilization,
+            )
+        attempts = 4 if allow_retry else 1
+        for attempt in range(attempts):
+            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                child_fd = child_sock.fileno()
+                cmd = [self.python_bin, str(self._worker_script), "--ipc-fd", str(child_fd)]
+                proc = subprocess.Popen(
+                    cmd,
+                    pass_fds=(child_fd,),
+                    env=self._worker_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=sys.stderr,
+                    stderr=None,
                 )
-            init_msg: dict[str, Any] = {
-                "cmd": "init",
-                "model": str(self.engine.resolved.path),
-                "dtype": "bfloat16",
-                "lora_dtype": "bfloat16",
-                "max_loras": 4 if sample_only else 2,
-                "max_cpu_loras": 8 if sample_only else 4,
-                "max_lora_rank": max(64, int(self.engine.lora["rank"])),
-                "max_model_len": max_model_len,
-                "allow_kv_len_retry": not bool(os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()),
-                "enable_sleep_mode": self.memory_mode == "sleep",
-                "gpu_memory_utilization": self.gpu_memory_utilization,
-            }
-            mm_limits: dict[str, int] = {}
-            if "image" in self.engine.resolved.modalities:
-                mm_limits["image"] = MAX_IMAGES_PER_DATUM
-            if "audio" in self.engine.resolved.modalities:
-                mm_limits["audio"] = MAX_AUDIO_PER_DATUM
-            if mm_limits:
-                init_msg["limit_mm_per_prompt"] = mm_limits
-            init_reply = self._rpc(init_msg)
-            actual_max_len = int(init_reply.get("max_model_len") or max_model_len)
-            self._max_model_len = actual_max_len
-            if actual_max_len < max_model_len:
-                logs.log(
-                    "info",
-                    f"Colocated vLLM initialized with profiled max_model_len={actual_max_len} (requested {max_model_len}).",
-                    sampler="vllm",
-                    max_model_len=actual_max_len,
-                    requested_max_model_len=max_model_len,
-                    memory_mode=self.memory_mode,
-                )
-        except BaseException:
-            self._cleanup_worker(graceful=False)
-            raise
+            except BaseException:
+                parent_sock.close()
+                child_sock.close()
+                raise
+            child_sock.close()
+            self._proc = proc
+            self._sock = parent_sock
+            self._refresh_finalizer()
+            try:
+                init_msg: dict[str, Any] = {
+                    "cmd": "init",
+                    "model": str(self.engine.resolved.path),
+                    "dtype": "bfloat16",
+                    "lora_dtype": "bfloat16",
+                    "max_loras": 4 if sample_only else 2,
+                    "max_cpu_loras": 8 if sample_only else 4,
+                    "max_lora_rank": max(64, int(self.engine.lora["rank"])),
+                    "max_model_len": max_model_len,
+                    "allow_kv_len_retry": allow_retry and attempt + 1 < attempts,
+                    "enable_sleep_mode": self.memory_mode == "sleep",
+                    "gpu_memory_utilization": self.gpu_memory_utilization,
+                }
+                mm_limits: dict[str, int] = {}
+                if "image" in self.engine.resolved.modalities:
+                    mm_limits["image"] = MAX_IMAGES_PER_DATUM
+                if "audio" in self.engine.resolved.modalities:
+                    mm_limits["audio"] = MAX_AUDIO_PER_DATUM
+                if mm_limits:
+                    init_msg["limit_mm_per_prompt"] = mm_limits
+                _send_msg(parent_sock, init_msg)
+                init_reply = _recv_msg(parent_sock)
+                if not init_reply.get("ok"):
+                    retry_len = init_reply.get("retry_max_model_len")
+                    if (
+                        allow_retry
+                        and attempt + 1 < attempts
+                        and init_reply.get("code") == "kv_capacity"
+                        and isinstance(retry_len, int)
+                        and 0 < retry_len < max_model_len
+                    ):
+                        logs.log(
+                            "info",
+                            f"Colocated vLLM KV cache could not fit max_model_len={max_model_len}; retrying in a fresh subprocess with max_model_len={retry_len}.",
+                            sampler="vllm",
+                            requested_max_model_len=max_model_len,
+                            retry_max_model_len=retry_len,
+                            memory_mode=self.memory_mode,
+                        )
+                        self._cleanup_worker(graceful=False)
+                        max_model_len = retry_len
+                        continue
+                    raise RuntimeError(str(init_reply.get("error") or "vLLM worker init failed"))
+                actual_max_len = int(init_reply.get("max_model_len") or max_model_len)
+                self._max_model_len = actual_max_len
+                self._known_max_model_len = actual_max_len
+                if actual_max_len < initial_max_len:
+                    logs.log(
+                        "info",
+                        f"Colocated vLLM initialized with profiled max_model_len={actual_max_len} (requested {initial_max_len}).",
+                        sampler="vllm",
+                        max_model_len=actual_max_len,
+                        requested_max_model_len=initial_max_len,
+                        memory_mode=self.memory_mode,
+                    )
+                return
+            except BaseException:
+                self._cleanup_worker(graceful=False)
+                raise
 
     def _ensure_worker_or_fallback(self) -> bool:
         """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
@@ -1417,6 +1452,97 @@ class VLLMSampler:
         if not active_items:
             return results
 
+        def _run_hf_overflow(overflow: list[tuple[int, SampleItem]], limit_used: int | None) -> None:
+            if not overflow:
+                return
+            logs.log(
+                "info",
+                f"Routing {len(overflow)} sample prompt(s) exceeding vLLM max_model_len ({limit_used}) to HFSampler.",
+                sampler="hf",
+                vllm_max_model_len=limit_used,
+                overflow_count=len(overflow),
+            )
+            if self._proc is not None:
+                if self.memory_mode == "sleep":
+                    if not self._asleep:
+                        try:
+                            self._rpc({"cmd": "sleep", "level": 1})
+                            self._asleep = True
+                        except Exception:
+                            self._cleanup_worker(graceful=False)
+                else:
+                    # Keep the warm coresident worker running when free VRAM already fits the
+                    # HF overflow KV cache; stop it cleanly only when VRAM is tight.
+                    est_kv = (
+                        self._kv_per_tok
+                        if self._kv_per_tok is not None
+                        else _estimate_kv_bytes_per_token(self.engine.lm.config)
+                    )
+                    max_need_tokens = max(len(it.prompt_tokens) + it.max_tokens for _, it in overflow)
+                    need_vram = max_need_tokens * est_kv + 4 * _GiB
+                    stop_worker = True
+                    if self.engine.device.type == "cuda":
+                        try:
+                            _, free_vram = _cuda_memory_bytes(self.engine.device)
+                            stop_worker = free_vram < need_vram
+                        except Exception:
+                            stop_worker = True
+                    if stop_worker:
+                        self._cleanup_worker(graceful=True)
+            if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
+            hf_items = [it for _, it in overflow]
+            hf_cb: StreamCallback = None
+            if on_chunk is not None:
+                local_to_global: dict[int, int] = {}
+                local_off = 0
+                for orig_idx, it in overflow:
+                    global_off = sum(items[k].num_samples for k in range(orig_idx))
+                    for s_i in range(it.num_samples):
+                        local_to_global[local_off + s_i] = global_off + s_i
+                    local_off += it.num_samples
+
+                def _remap_chunks(chunks: list[dict[str, Any]]) -> None:
+                    on_chunk([{**c, "index": local_to_global.get(int(c["index"]), int(c["index"]))} for c in chunks])
+
+                hf_cb = _remap_chunks
+            saved_batch_tokens = self.engine.sample_batch_tokens
+            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+            try:
+                hf_sampler = HFSampler(self.engine)
+                hf_groups = (
+                    hf_sampler.sample_many(hf_items, weights=weights, abort=abort, on_chunk=hf_cb)
+                    if hf_cb is not None
+                    else hf_sampler.sample_many(hf_items, weights=weights, abort=abort)
+                )
+            finally:
+                self.engine.sample_batch_tokens = saved_batch_tokens
+            for (orig_idx, _), group in zip(overflow, hf_groups):
+                results[orig_idx] = group
+
+        # In auto mode, skip starting vLLM altogether if every active prompt already exceeds
+        # the known/planned vLLM max_model_len.
+        if (
+            not getattr(self, "strict", False)
+            and getattr(self, "_fallback", None) is None
+            and (getattr(self, "_proc", None) is None or self._proc.poll() is not None)
+        ):
+            planned_limit = getattr(self, "_known_max_model_len", None)
+            if planned_limit is None and hasattr(self, "total_vram"):
+                planned_limit = self.max_model_len
+            if planned_limit is not None and all(
+                len(it.prompt_tokens) + it.max_tokens > planned_limit for it in active_items
+            ):
+                all_overflow = list(zip(active_indices, active_items))
+                overflow_rng = tc.rng_state() if any(it.seed is None for it in active_items) else None
+                try:
+                    _run_hf_overflow(all_overflow, planned_limit)
+                except BaseException:
+                    if overflow_rng is not None:
+                        tc.set_rng_state(overflow_rng)
+                    raise
+                return results
+
         if not self._ensure_worker_or_fallback():
             assert self._fallback is not None
             if on_chunk is not None:
@@ -1443,61 +1569,14 @@ class VLLMSampler:
                     kept_items.append(item)
             active_indices, active_items = kept_indices, kept_items
 
-        def _run_hf_overflow() -> None:
-            if not hf_overflow:
-                return
-            logs.log(
-                "info",
-                f"Routing {len(hf_overflow)} sample prompt(s) exceeding vLLM max_model_len ({vllm_max_len}) to HFSampler.",
-                sampler="hf",
-                vllm_max_model_len=vllm_max_len,
-                overflow_count=len(hf_overflow),
-            )
-            if self._proc is not None:
-                if self.memory_mode == "sleep":
-                    if not self._asleep:
-                        try:
-                            self._rpc({"cmd": "sleep", "level": 1})
-                            self._asleep = True
-                        except Exception:
-                            self._cleanup_worker(graceful=False)
-                else:
-                    # Coresident vLLM holds a fixed GPU memory fraction; stop it cleanly before
-                    # HF overflow so long-context HF generation gets full VRAM (it restarts lazily).
-                    self._cleanup_worker(graceful=True)
-            if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
-                torch.cuda.empty_cache()
-            hf_items = [it for _, it in hf_overflow]
-            hf_cb: StreamCallback = None
-            if on_chunk is not None:
-                local_to_global: dict[int, int] = {}
-                local_off = 0
-                for orig_idx, it in hf_overflow:
-                    global_off = sum(items[k].num_samples for k in range(orig_idx))
-                    for s_i in range(it.num_samples):
-                        local_to_global[local_off + s_i] = global_off + s_i
-                    local_off += it.num_samples
-
-                def _remap_chunks(chunks: list[dict[str, Any]]) -> None:
-                    on_chunk([{**c, "index": local_to_global.get(int(c["index"]), int(c["index"]))} for c in chunks])
-
-                hf_cb = _remap_chunks
-            saved_batch_tokens = self.engine.sample_batch_tokens
-            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
-            try:
-                hf_sampler = HFSampler(self.engine)
-                hf_groups = (
-                    hf_sampler.sample_many(hf_items, weights=weights, abort=abort, on_chunk=hf_cb)
-                    if hf_cb is not None
-                    else hf_sampler.sample_many(hf_items, weights=weights, abort=abort)
-                )
-            finally:
-                self.engine.sample_batch_tokens = saved_batch_tokens
-            for (orig_idx, _), group in zip(hf_overflow, hf_groups):
-                results[orig_idx] = group
-
         if not active_items:
-            _run_hf_overflow()
+            overflow_rng = tc.rng_state() if any(it.seed is None for _, it in hf_overflow) else None
+            try:
+                _run_hf_overflow(hf_overflow, vllm_max_len)
+            except BaseException:
+                if overflow_rng is not None:
+                    tc.set_rng_state(overflow_rng)
+                raise
             return results
 
         if self.memory_mode == "sleep" and self._asleep:
@@ -1690,7 +1769,7 @@ class VLLMSampler:
                         sample_dict["prompt_logprobs"] = plp_list
                     decoded_group.append(sample_dict)
                 results[orig_idx] = decoded_group
-            _run_hf_overflow()
+            _run_hf_overflow(hf_overflow, vllm_max_len)
         except BaseException:
             if rng is not None:
                 tc.set_rng_state(rng)

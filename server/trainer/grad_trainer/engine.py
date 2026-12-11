@@ -738,6 +738,22 @@ class LoraEngine:
         sampler = self._sampler
         return isinstance(sampler, HFSampler) or getattr(sampler, "_fallback", None) is not None
 
+    def sample_max_len(self) -> int:
+        """Effective maximum total tokens (prompt + max_tokens) for sampling.
+
+        In strict vLLM mode, ensures the worker is started so the limit reflects the profiled
+        KV-cache capacity; in auto mode, items over vLLM's limit route per-item to HFSampler so
+        the full ``self.max_len`` remains available."""
+        sampler = getattr(self, "_sampler", None)
+        if sampler is not None and bool(getattr(sampler, "strict", False)):
+            ensure = getattr(sampler, "ensure_ready", None)
+            if callable(ensure):
+                ensure()
+            vllm_max = getattr(sampler, "max_model_len", None)
+            if isinstance(vllm_max, int) and vllm_max > 0:
+                return min(int(self.max_len), vllm_max)
+        return int(self.max_len)
+
     def sample_many(
         self,
         items: Sequence[SampleItem],

@@ -351,11 +351,10 @@ class TokenizerRenderer:
 
 
 def _effective_sample_max_len(engine: LoraEngine) -> int:
-    """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``.
-
-    In strict vLLM mode, ensures the worker is started so ``max_model_len`` reflects the
-    profiled KV-cache limit before validating or coalescing sample ops. In auto mode, items
-    above vLLM's limit route to HFSampler per item, so ``engine.max_len`` stays unchanged."""
+    """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``."""
+    fn = getattr(engine, "sample_max_len", None)
+    if callable(fn):
+        return int(fn())
     sampler = getattr(engine, "_sampler", None)
     if sampler is not None and bool(getattr(sampler, "strict", False)):
         ensure = getattr(sampler, "ensure_ready", None)
@@ -460,18 +459,23 @@ class Session:
         check_op_media_bytes((media for _, _, media in prompts), where="sample")
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
         sample_limit = _effective_sample_max_len(e)
+        limit_desc = (
+            f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
+            if sample_limit < e.max_len
+            else f"this trainer's max_seq_len is {sample_limit}"
+        )
         for i, (p, (tokens, _, _)) in enumerate(zip(wire, prompts)):
             if "continue" in p:
                 continue
             if "messages" in p:
                 if len(tokens) >= sample_limit:
                     raise RecipeDataError(
-                        f"prompts[{i}] has {len(tokens)} tokens; this trainer's max_seq_len is {sample_limit}, leaving no room to generate."
+                        f"prompts[{i}] has {len(tokens)} tokens; {limit_desc}, leaving no room to generate."
                     )
                 continue
             if len(tokens) + asked > sample_limit:
                 raise RecipeDataError(
-                    f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over this trainer's {sample_limit}."
+                    f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over {limit_desc}."
                 )
 
     def _sample(
@@ -521,7 +525,7 @@ class Session:
                 empty: dict[str, Any] = {"tokens": [], "logprobs": [], "text": "", "finish_reason": "context_full"}
                 if top_logprobs > 0:
                     empty["top_logprobs"] = []
-                if prompt_logprobs and len(tokens) <= sample_limit:
+                if prompt_logprobs and len(tokens) <= e.max_len:
                     full_plp_indices.append(i)
                 groups[i] = [dict(empty) for _ in range(n)]
                 if want_stream and on_chunk is not None:

@@ -209,7 +209,7 @@ class GRPOTask(TorchTask):
         self.model, self.lm, self.lora = self.engine.model, self.engine.lm, self.engine.lora
         self.params, self.optimizer = self.engine.params, self.engine.optimizer
         self.micro_batch_tokens = self.engine.micro_batch_tokens
-        self.max_len, self.varlen = self.engine.max_len, self.engine.varlen
+        self.max_len, self.varlen = self.engine.sample_max_len(), self.engine.varlen
 
         if self.settings.max_tokens >= self.max_len:
             self.engine.close()

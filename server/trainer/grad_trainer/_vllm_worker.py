@@ -226,6 +226,12 @@ def _accepted_kwargs(cls: Any) -> set[str] | None:
     return set(sig.parameters)
 
 
+class _KVCapacityRetryError(RuntimeError):
+    def __init__(self, retry_max_model_len: int, message: str) -> None:
+        super().__init__(message)
+        self.retry_max_model_len = retry_max_model_len
+
+
 def _is_kv_capacity_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return "kv cache" in msg and ("max seq len" in msg or "max_model_len" in msg or "maximum number of tokens" in msg)
@@ -291,25 +297,19 @@ def _create_vllm_engine(cfg: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         raw_kwargs = {k: v for k, v in raw_kwargs.items() if k in accepted}
     has_max_len = "max_model_len" in raw_kwargs
     allow_retry = bool(cfg.get("allow_kv_len_retry", False)) and has_max_len
-    attempts = 4 if allow_retry else 1
     current_len = int(raw_kwargs["max_model_len"]) if has_max_len else 0
-    for attempt in range(attempts):
+    args = EngineArgs(**raw_kwargs)
+    try:
+        engine = LLMEngine.from_engine_args(args)
         if has_max_len:
-            raw_kwargs["max_model_len"] = current_len
-        args = EngineArgs(**raw_kwargs)
-        try:
-            engine = LLMEngine.from_engine_args(args)
-            if has_max_len:
-                cfg["max_model_len"] = current_len
-            return engine, SamplingParams, TokensPrompt, LoRARequest
-        except Exception as exc:
-            if not allow_retry or attempt + 1 >= attempts or not _is_kv_capacity_error(exc):
-                raise
+            cfg["max_model_len"] = current_len
+        return engine, SamplingParams, TokensPrompt, LoRARequest
+    except Exception as exc:
+        if allow_retry and _is_kv_capacity_error(exc):
             next_len = _next_retry_max_model_len(current_len, exc)
-            if next_len is None:
-                raise
-            current_len = next_len
-    raise RuntimeError("Unreachable vLLM engine initialization state.")
+            if next_len is not None:
+                raise _KVCapacityRetryError(next_len, str(exc)) from exc
+        raise
 
 
 def _abort_pending(engine: Any, pending: dict[str, int]) -> None:
@@ -759,6 +759,10 @@ def serve_loop(
             }
             if isinstance(exc, _InvalidMediaError):
                 err_reply["code"] = "invalid_datum"
+                err_reply["error"] = str(exc)
+            elif isinstance(exc, _KVCapacityRetryError):
+                err_reply["code"] = "kv_capacity"
+                err_reply["retry_max_model_len"] = exc.retry_max_model_len
                 err_reply["error"] = str(exc)
             try:
                 send_msg(sock, err_reply)
