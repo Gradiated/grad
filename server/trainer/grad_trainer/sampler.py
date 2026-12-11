@@ -49,7 +49,6 @@ _MiB = 1024**2
 _GiB = 1024**3
 _VLLM_LARGE_GPU_BYTES = 60 * _GiB
 _VLLM_LARGE_GPU_BATCH_TOKENS = 256 * 1024
-_VLLM_DEFAULT_MAX_MODEL_LEN = 32768
 _ABORT_POLL_S = 0.02
 _SHUTDOWN_WAIT_S = 5.0
 _STREAM_BATCH_TOKENS = 4
@@ -514,9 +513,8 @@ def _model_architectures(engine: LoraEngine) -> list[str]:
 
 
 def _vllm_max_model_len(engine: LoraEngine) -> int:
-    """Cap vLLM ``max_model_len`` safely at ``min(model_max_pos, 32768)`` (respecting
-    ``GRAD_VLLM_MAX_MODEL_LEN`` override) so 256K-config models don't over-allocate KV
-    cache metadata on 80 GB GPUs while supporting 32K sequences."""
+    """Return vLLM ``max_model_len`` from the model/engine context limit, respecting an
+    explicit ``GRAD_VLLM_MAX_MODEL_LEN`` override if set."""
     raw = os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()
     if raw:
         try:
@@ -527,8 +525,8 @@ def _vllm_max_model_len(engine: LoraEngine) -> int:
             raise RecipeConfigError(f"GRAD_VLLM_MAX_MODEL_LEN must be >= 1, not {override}.")
         model_pos = tc.text_max_len(engine.lm.config, override, cap=override)
         return min(model_pos, override)
-    model_pos = tc.text_max_len(engine.lm.config, None, cap=_VLLM_DEFAULT_MAX_MODEL_LEN)
-    return min(int(engine.max_len), model_pos, _VLLM_DEFAULT_MAX_MODEL_LEN)
+    model_pos = tc.text_max_len(engine.lm.config, None)
+    return min(int(engine.max_len), model_pos)
 
 
 _SCRUB_ENV_EXACT = frozenset(

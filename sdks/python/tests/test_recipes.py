@@ -120,9 +120,10 @@ class RecipeTests(unittest.TestCase):
                 RouterRecipe(score_range=bad)  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "score_range"):
             RouterRecipe(models=["a/b", "c/d"], rubric=grad.Judge(model="m/judge", name="ok"), score_range=(1, 5))
-        for bad in (8, 40000, True, 1.5):
+        for bad in (8, 0, -1, True, 1.5):
             with self.assertRaisesRegex(ValueError, "max_seq_len"):
                 RouterRecipe(max_seq_len=bad)  # type: ignore[arg-type]
+        self.assertEqual(RouterRecipe(max_seq_len=65536).to_spec()["max_seq_len"], 65536)
         labelled = RouterRecipe(rubric="resolved", pricing={"cheap/m": 0.001, "strong/m": 1}, fallback="strong/m").to_spec()
         self.assertEqual(labelled, {"kind": "router", "rubric": "resolved", "pricing": {"cheap/m": 0.001, "strong/m": 1.0}, "fallback": "strong/m"})
         self.assert_contract(labelled)
@@ -179,9 +180,10 @@ class RecipeTests(unittest.TestCase):
             DecisionModelRecipe(loss=losses.CrossEntropy())
         # The model defaults to linden-1 on the server; max_seq_len caps one question's prompt.
         self.assertEqual(coerce_recipe(DecisionModelRecipe(max_seq_len=4096))[0], {"kind": "decision", "max_seq_len": 4096})
-        for bad in (8, 40000, True, 1.5):
+        for bad in (8, 0, -1, True, 1.5):
             with self.assertRaises(ValueError):
                 DecisionModelRecipe(max_seq_len=bad)  # type: ignore[arg-type]
+        self.assertEqual(DecisionModelRecipe(max_seq_len=65536).to_spec()["max_seq_len"], 65536)
 
     def test_cartridge_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

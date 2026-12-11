@@ -217,7 +217,7 @@ Usage appears in `GET /v1/usage` and `GET /v1/usage/summary` under `kind: "train
 
 ## Limits and error codes
 
-- **Payload & batch limits:** 32 MiB max op body; `max_seq_len = min(base_context, 32768)`; up to 4,096 datums per op, 256 chats per `render`, 1,024 prompts per `sample`, 64 samples per prompt, 16 `stop` entries (≤ 64 chars each), 1,048,576 max generated tokens per sample (`prompts × num_samples × max_tokens`), and 1,024 active sample-lane ops per trainer.
+- **Payload & batch limits:** 32 MiB max op body; `max_seq_len = base_context` (the base model's context length); up to 4,096 datums per op, 256 chats per `render`, 1,024 prompts per `sample`, 64 samples per prompt, 16 `stop` entries (≤ 64 chars each), 1,048,576 max generated tokens per sample (`prompts × num_samples × max_tokens`), and 1,024 active sample-lane ops per trainer.
 
 | Code | HTTP / Scope | Cause |
 | --- | --- | --- |

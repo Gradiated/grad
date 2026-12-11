@@ -346,7 +346,7 @@ export const RecipeSpecSchema = z
           additionalProperties: false,
         },
       }),
-    max_seq_len: z.number().int().min(16).max(32_768).optional().openapi({
+    max_seq_len: z.number().int().min(16).optional().openapi({
       description:
         "EmbeddingRecipe: maximum token length per text (capped at the encoder's context window). RouterRecipe: prompt tokens the router reads, keeping the last ones (default 8192). DecisionModelRecipe: maximum tokens of one question's prompt (default 8192); longer records are skipped.",
     }),

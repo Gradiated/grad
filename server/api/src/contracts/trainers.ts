@@ -804,7 +804,7 @@ export const SAMPLE_WEIGHTS_RE =
 const SampleShape = {
   prompts: z.array(SamplePromptSchema).min(1).max(1024),
   num_samples: z.number().int().min(1).max(64).default(1),
-  max_tokens: z.number().int().min(1).max(32768),
+  max_tokens: z.number().int().min(1),
   temperature: z.number().min(0).max(2).default(1),
   top_p: z.number().gt(0).max(1).default(1),
   top_k: nullable(z.number().int().min(1).max(1000)).optional().openapi({

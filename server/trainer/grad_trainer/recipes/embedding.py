@@ -144,9 +144,9 @@ class EmbeddingTask(TorchTask):
         if req_max is not None:
             if isinstance(req_max, bool) or not isinstance(req_max, int) or req_max < 8:
                 raise RecipeConfigError(f"max_seq_len must be an integer >= 8, got {req_max!r}.")
-            self.max_len = min(req_max, model_max, tok_max, 32768)
+            self.max_len = min(req_max, model_max, tok_max)
         else:
-            self.max_len = min(model_max, tok_max, 32768)
+            self.max_len = min(model_max, tok_max)
         self.dropped = 0
         self.train = self._pairs(train)
         self.held_out = self._pairs(held_out)

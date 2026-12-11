@@ -49,27 +49,28 @@ class ContextAndVllmDefaultTests(unittest.TestCase):
         self.assertIn("Qwen3_5ForConditionalGeneration", DEFAULT_VLLM_ALLOW_ARCHS)
         self.assertIn("Qwen3ForCausalLM", DEFAULT_VLLM_ALLOW_ARCHS)
 
-    def test_text_max_len_caps_at_32768(self) -> None:
+    def test_text_max_len_uses_model_max_position_embeddings(self) -> None:
         from grad_trainer.backends import torch_common as tc
 
         cfg_256k = SimpleNamespace(max_position_embeddings=262144)
-        self.assertEqual(tc.text_max_len(cfg_256k, None), 32768)
+        self.assertEqual(tc.text_max_len(cfg_256k, None), 262144)
         self.assertEqual(tc.text_max_len(cfg_256k, 16384), 16384)
-        self.assertEqual(tc.text_max_len(cfg_256k, 32768), 32768)
+        self.assertEqual(tc.text_max_len(cfg_256k, 65536), 65536)
+        self.assertEqual(tc.text_max_len(cfg_256k, 300000), 262144)
         cfg_4k = SimpleNamespace(max_position_embeddings=4096)
         self.assertEqual(tc.text_max_len(cfg_4k, None), 4096)
 
-    def test_vllm_max_model_len_cap_and_env_override(self) -> None:
+    def test_vllm_max_model_len_and_env_override(self) -> None:
         from grad_trainer.errors import RecipeConfigError
         from grad_trainer.sampler import _vllm_max_model_len
 
         fake_engine = SimpleNamespace(
-            max_len=32768,
+            max_len=262144,
             lm=SimpleNamespace(config=SimpleNamespace(max_position_embeddings=262144)),
         )
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GRAD_VLLM_MAX_MODEL_LEN", None)
-            self.assertEqual(_vllm_max_model_len(fake_engine), 32768)  # type: ignore[arg-type]
+            self.assertEqual(_vllm_max_model_len(fake_engine), 262144)  # type: ignore[arg-type]
 
         with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "12288"}):
             self.assertEqual(_vllm_max_model_len(fake_engine), 12288)  # type: ignore[arg-type]

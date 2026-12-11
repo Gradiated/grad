@@ -136,7 +136,7 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
     return job!;
   };
 
-  it("supports 32K max_seq_len on long-context models and rejects > 32768", async () => {
+  it("uses full model max_seq_len on long-context models and rejects prompts exceeding it", async () => {
     const res = await t.json<{
       id: string;
       max_seq_len: number;
@@ -146,7 +146,7 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
       body: { model: "test/long-qwen35", max_cost_usd: 5 },
     });
     expect(res.status, JSON.stringify(res.body)).toBe(202);
-    expect(res.body.max_seq_len).toBe(32768);
+    expect(res.body.max_seq_len).toBe(65536);
     expect(res.body.template_revision).toBe("qwen3.5@1");
 
     const sampleRes = await t.json("/v1/trainers/" + res.body.id + "/sample", {
@@ -154,7 +154,7 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
       body: {
         seq: 1,
         prompts: [{ tokens: tensor([1, 2, 3], "int32") }],
-        max_tokens: 16384,
+        max_tokens: 40000,
       },
     });
     expect(sampleRes.status, JSON.stringify(sampleRes.body)).toBe(202);
@@ -164,7 +164,7 @@ describe("p11 Wave 1B: 32K context, streaming, media uploads, hot-swap weights",
       body: {
         seq: 2,
         prompts: [{ tokens: tensor([1, 2, 3], "int32") }],
-        max_tokens: 32769,
+        max_tokens: 65534,
       },
     });
     expect(tooBig.status).toBe(422);

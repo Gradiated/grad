@@ -349,9 +349,9 @@ class RouterRecipe(Recipe):
                 raise ValueError("RouterRecipe(score_range=...) rescales scores on your records; a Judge or Rubric labels them in [0, 1].")
             self.score_range = (float(low_high[0]), float(low_high[1]))
         if self.max_seq_len is not None and (
-            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or self.max_seq_len < 16
         ):
-            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
+            raise ValueError(f"max_seq_len must be an integer >= 16, got {self.max_seq_len!r}.")
         if self.rubric is not None and not isinstance(self.rubric, str):
             rubric = coerce_rubric(self.rubric)
             if rubric.local_scorers or rubric.group_scorers or any(isinstance(i, StatefulScorer) for i in rubric.items):
@@ -419,9 +419,9 @@ class DecisionModelRecipe(Recipe):
         if self.loss is not None:
             raise _unsupported("DecisionModelRecipe", "loss=", "the loss is chosen per question type by the recipe.")
         if self.max_seq_len is not None and (
-            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or self.max_seq_len < 16
         ):
-            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
+            raise ValueError(f"max_seq_len must be an integer >= 16, got {self.max_seq_len!r}.")
 
     def _extra_spec(self) -> dict[str, Any]:
         out: dict[str, Any] = {} if self.max_seq_len is None else {"max_seq_len": self.max_seq_len}
@@ -548,9 +548,9 @@ class EmbeddingRecipe(Recipe):
         if self.doc_prefix is not None and (not isinstance(self.doc_prefix, str) or len(self.doc_prefix) > 512):
             raise ValueError("doc_prefix must be a string of at most 512 characters.")
         if self.max_seq_len is not None and (
-            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or not 16 <= self.max_seq_len <= 32768
+            isinstance(self.max_seq_len, bool) or not isinstance(self.max_seq_len, int) or self.max_seq_len < 16
         ):
-            raise ValueError(f"max_seq_len must be an integer in 16-32768, got {self.max_seq_len!r}.")
+            raise ValueError(f"max_seq_len must be an integer >= 16, got {self.max_seq_len!r}.")
 
     def _extra_spec(self) -> dict[str, Any]:
         out: dict[str, Any] = {} if self.temp is None else {"temp": self.temp}

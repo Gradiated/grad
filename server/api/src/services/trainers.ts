@@ -40,7 +40,6 @@ import {
 } from "../media.js";
 import { ObjectExistsError } from "../storage/types.js";
 import { createOnce, type Created } from "../idempotency.js";
-import { TRAINER_MAX_SEQ_LEN } from "../planner.js";
 import { log } from "../telemetry/log.js";
 import type {
   CheckpointRecord,
@@ -1487,7 +1486,7 @@ export const createTrainerService = (
             maxCostUsd: body.max_cost_usd,
             idleTimeoutS: body.idle_timeout_s,
             autosaveEvery: body.autosave_every ?? null,
-            maxSeqLen: Math.min(entry.max_context_tokens, TRAINER_MAX_SEQ_LEN),
+            maxSeqLen: entry.max_context_tokens,
             pricePerMillionTokens: price,
             priceVersion: catalog.priceVersion,
             fromArtifactId: fromArtifact,

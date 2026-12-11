@@ -124,9 +124,6 @@ export const splitRecords = (
   };
 };
 
-/** The trainer cuts every sequence to this many tokens (torch_common.model_max_len). */
-export const TRAINER_MAX_SEQ_LEN = 32768;
-
 /** USD for a message: cents, or two significant digits below a cent ($0.00041). */
 export const formatUsd = (usd: number): string => {
   if (usd === 0 || Math.abs(usd) >= 0.01) return `$${usd.toFixed(2)}`;
@@ -1072,12 +1069,8 @@ export const planRun = (
       ? recipeParams.max_seq_len
       : (recipe.kind === "embedding" || recipe.kind === "router") &&
           typeof resolvedParams.params.max_seq_len === "number"
-        ? Math.min(
-            resolvedParams.params.max_seq_len,
-            model.max_context_tokens,
-            TRAINER_MAX_SEQ_LEN,
-          )
-        : Math.min(model.max_context_tokens, TRAINER_MAX_SEQ_LEN);
+        ? Math.min(resolvedParams.params.max_seq_len, model.max_context_tokens)
+        : model.max_context_tokens;
   const counted = countTokens(
     recipe,
     { train, eval: evalSet },
