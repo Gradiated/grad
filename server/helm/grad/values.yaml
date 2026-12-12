@@ -470,6 +470,8 @@ networkPolicy:
   # preserves access to any resolver. Check the resolver and its target
   # port first. This rule requires port 53. If the Service maps to a different
   # port, allow that destination and port explicitly in workerEgress.
+  # Helm replaces the entire list. Copy the default HTTPS rule below into
+  # your override if workers still need public storage or model downloads.
   # For CoreDNS, combine both selectors in one peer (AND). Separate list
   # items are alternatives (OR). A lone podSelector matches the release namespace.
   #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}

@@ -26,8 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def kubectl(*args: str, ns: str) -> str:
-    return subprocess.run(["kubectl", "-n", ns, *args], check=True, capture_output=True, text=True).stdout
+def kubectl(*args: str, ns: str, timeout: float | None = None) -> str:
+    return subprocess.run(["kubectl", "-n", ns, *args], check=True, capture_output=True, text=True, timeout=timeout).stdout
 
 
 class Api:
@@ -143,6 +143,7 @@ def check_worker_dns(policy: dict) -> None:
             raise SystemExit("FAIL: unexpected all-port worker egress in the kind fixture")
         for port in rule["ports"]:
             start = port.get("port")
+            # A named port can resolve to 53 on a destination pod. Keep this fixture numeric.
             if not isinstance(start, int):
                 raise SystemExit("FAIL: expected explicit numeric worker ports in the kind fixture")
             end = port.get("endPort", start)
@@ -151,6 +152,32 @@ def check_worker_dns(policy: dict) -> None:
                     raise SystemExit("FAIL: expected worker DNS only to CoreDNS on port 53")
                 protocols.add(port.get("protocol", "TCP"))
     check(protocols == {"TCP", "UDP"}, "installed worker policy selects CoreDNS for TCP and UDP port 53")
+
+
+# A refused connection could mean Postgres is down. Only a connect timeout
+# counts as the expected drop in this kind cluster.
+EGRESS_PROBE = """import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close()
+except socket.gaierror:
+    print("DNS lookup failed")
+except socket.timeout:
+    print("timeout")
+except OSError as exc:
+    print(type(exc).__name__, exc.errno)
+else:
+    print("open")
+"""
+
+
+def check_worker_egress(ns: str, full: str) -> None:
+    for host, port, expected in (("seaweedfs", "8333", "open"), ("postgres", "5432", "timeout")):
+        try:
+            result = kubectl("exec", f"deploy/{full}-worker-import", "-c", "grad-trainer", "--",
+                             "python", "-c", EGRESS_PROBE, host, port, ns=ns, timeout=20).strip()
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"FAIL: worker probe to {host}:{port} exceeded 20s including DNS and kubectl exec") from None
+        check(result == expected, f"worker to {host}:{port} expected {expected}, got {result}")
 
 
 def main() -> None:
@@ -222,13 +249,7 @@ def main() -> None:
                            "jsonpath={.items[*].status.containerStatuses[*].restartCount}", ns=ns).split()
         check(set(restarts) == {"0"}, f"worker pods never restarted ({restarts})")
 
-        probe = ("import socket,sys\ntry: socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close(); print('open')\n"
-                 "except socket.gaierror: raise\n"
-                 "except OSError: print('blocked')")
-        reach = {t: kubectl("exec", f"deploy/{full}-worker-import", "-c", "grad-trainer", "--", "python", "-c", probe,
-                            *t.split(":"), ns=ns).strip()
-                 for t in ("postgres:5432", "seaweedfs:8333")}
-        check(reach == {"postgres:5432": "blocked", "seaweedfs:8333": "open"}, f"worker NetworkPolicy egress allowlist {reach}")
+        check_worker_egress(ns, full)
     finally:
         api.close()
 
