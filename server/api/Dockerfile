@@ -51,7 +51,8 @@ RUN mkdir -p /var/lib/grad && chown node:node /var/lib/grad
 USER node
 EXPOSE 8787
 
-HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+# Allow for bootstrap and the optional Redis startup wait before counting failures.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=200s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/health/live').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["node", "dist/main.js"]

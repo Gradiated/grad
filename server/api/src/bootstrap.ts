@@ -48,13 +48,19 @@ export const waitForRedis = async (
   ping: () => Promise<boolean>,
 ): Promise<void> => {
   const deadline = performance.now() + 75_000;
+  let inFlight: Promise<boolean> | undefined;
   while (true) {
     // Redis URL options can override the shared client's command timeout.
     let timer: NodeJS.Timeout | undefined;
     let reason: string;
     try {
+      // A timeout stops waiting, but cannot cancel a queued Redis command.
+      // Reuse it until it settles instead of queueing another PING.
+      inFlight ??= ping().finally(() => {
+        inFlight = undefined;
+      });
       const pong = await Promise.race([
-        ping(),
+        inFlight,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("PING timed out")), 2_000);
         }),

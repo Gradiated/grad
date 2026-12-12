@@ -40,15 +40,38 @@ describe("Redis startup check", () => {
     }
   });
 
-  it("recovers when Redis becomes reachable after 74 seconds", async () => {
+  it.each([74_000, 75_000])(
+    "recovers when Redis becomes reachable at %i ms",
+    async (delay) => {
+      vi.useFakeTimers();
+      try {
+        const start = performance.now();
+        const ready = waitForRedis(
+          async () => performance.now() - start >= delay,
+        );
+        await vi.advanceTimersByTimeAsync(delay);
+        await ready;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("reuses a slow PING and retries once it settles", async () => {
     vi.useFakeTimers();
     try {
-      const start = performance.now();
-      const ready = waitForRedis(
-        async () => performance.now() - start >= 74_000,
-      );
-      await vi.advanceTimersByTimeAsync(74_000);
+      const ping = vi
+        .fn<() => Promise<boolean>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => setTimeout(() => resolve(false), 4_000)),
+        )
+        .mockResolvedValue(true);
+      const ready = waitForRedis(ping);
+      await vi.advanceTimersByTimeAsync(5_000);
       await ready;
+      expect(ping).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -61,12 +84,10 @@ describe("Redis startup check", () => {
       const failure = expect(waitForRedis(ping)).rejects.toThrow(
         "PING timed out",
       );
-      // The final PING starts at the retry deadline and has its own timeout.
-      await vi.advanceTimersByTimeAsync(76_999);
-      expect(ping.mock.calls.length).toBeGreaterThan(1);
-      expect(vi.getTimerCount()).toBe(1);
-      await vi.advanceTimersByTimeAsync(1);
+      // Allow up to two extra seconds for the last attempt.
+      await vi.advanceTimersByTimeAsync(77_000);
       await failure;
+      expect(ping).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
