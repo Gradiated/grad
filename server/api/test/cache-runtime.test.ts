@@ -22,6 +22,7 @@ import {
   type CacheBackend,
 } from "../src/cache/index.js";
 import { createRedisOpStreamBus } from "../src/services/op-stream-bus.js";
+import { metrics } from "../src/telemetry/metrics.js";
 import { ManualClock } from "./fixtures/clock.js";
 import { createTestStore, sql } from "./fixtures/postgres.js";
 
@@ -377,6 +378,32 @@ describe("Redis/Valkey EphemeralRuntime (live Valkey 8 + Postgres)", () => {
   afterAll(async () => {
     if (adminRedis) adminRedis.disconnect(false);
     if (stopValkey) await stopValkey();
+  });
+
+  it("probes a fresh Valkey connection without closing the shared client", async () => {
+    const runtime = createEphemeralRuntime({
+      redisUrl: valkeyUrl,
+      clock: new ManualClock(),
+    });
+    metrics.redisProbeLastSuccess.reset();
+    metrics.redisProbeFailures.reset();
+    const stop = runtime.startRedisProbe?.();
+    try {
+      expect(stop).toBeDefined();
+      await expect
+        .poll(
+          async () =>
+            (await metrics.redisProbeLastSuccess.get()).values[0]?.value,
+          { timeout: 4000 },
+        )
+        .toBeGreaterThan(0);
+      expect((await metrics.redisProbeFailures.get()).values[0]?.value).toBe(0);
+      stop?.();
+      expect(await runtime.ping()).toBe(true);
+    } finally {
+      stop?.();
+      await runtime.close();
+    }
   });
 
   it("shares ReadThroughCache across two replicas and invalidates immediately", async () => {
