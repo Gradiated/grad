@@ -142,6 +142,10 @@ api:
   # behind a load balancer that registers pod IPs itself (AWS ALB IP targets),
   # use its deregistration delay. The pod's termination grace is this + 25 s.
   shutdownDrainSeconds: 5
+  # The startup probe runs every 2 seconds. Leave unset for 60 failures
+  # (100 when api.env.REDIS_REQUIRED_AT_STARTUP is true or 1).
+  # Increase for slow boot migrations.
+  startupFailureThreshold: null
   # Keeps one replica up through node drains when replicaCount > 1. A
   # percentage of replicas ("50%") also works, for an autoscaled API.
   podDisruptionBudget:

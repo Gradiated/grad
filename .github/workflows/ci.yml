@@ -464,6 +464,23 @@ jobs:
           db=postgres://grad:ci@postgres:5432/grad
           helm lint "$chart" --strict --set storage.s3Bucket=lint --set secrets.databaseUrl="$db"
           helm lint "$chart" --strict -f "$chart/ci/kind-values.yaml"
+          check_startup_probe() {
+            local expected=$1; shift
+            helm template grad "$chart" -f "$chart/ci/kind-values.yaml" --show-only templates/api-deployment.yaml "$@" \
+              > "$RUNNER_TEMP/api.yaml"
+            awk -v expected="$expected" '
+              $1 == "startupProbe:" { indent = index($0, $1); next }
+              indent && NF && index($0, $1) <= indent { indent = 0 }
+              indent && $1 == "failureThreshold:" { found = ($2 == expected) }
+              END { exit !found }
+            ' "$RUNNER_TEMP/api.yaml" || {
+              echo "Expected startup failure threshold $expected"; exit 1
+            }
+          }
+          check_startup_probe 60
+          check_startup_probe 100 --set-string api.env.REDIS_REQUIRED_AT_STARTUP=true
+          check_startup_probe 100 --set api.env.REDIS_REQUIRED_AT_STARTUP=1
+          check_startup_probe 150 --set api.env.REDIS_REQUIRED_AT_STARTUP=true --set api.startupFailureThreshold=150
           refuses() {  # refuses <why> <helm template args...>
             local why=$1; shift
             if out=$(helm template grad "$chart" "$@" 2>&1); then echo "the chart must refuse to render $why"; exit 1; fi

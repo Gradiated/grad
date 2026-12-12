@@ -187,7 +187,8 @@ spec:
               path: /health/live
               port: http
             periodSeconds: 2
-            failureThreshold: 60
+            {{- $requiresRedis := has (toString (get (.Values.api.env | default dict) "REDIS_REQUIRED_AT_STARTUP")) (list "true" "1") }}
+            failureThreshold: {{ .Values.api.startupFailureThreshold | default (ternary 100 60 $requiresRedis) }}
           livenessProbe:
             httpGet:
               path: /health/live

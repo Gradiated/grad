@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- **Optional Redis startup check.** Set `REDIS_REQUIRED_AT_STARTUP=true` to wait for Redis or Valkey before the API serves requests or starts maintenance.
+- **Optional Redis startup check.** Set `REDIS_REQUIRED_AT_STARTUP=true` to give Redis or Valkey a 75-second retry window before the API serves requests or starts maintenance. The Docker image allows 200 seconds for startup, as does Helm when the check is enabled.
 - **Every Qwen3.5 and Qwen3.8 base is pinned to one Hugging Face commit:** the trainer now loads the commit Gradiated Cloud serves instead of the repo's latest, so a LoRA trained on any of them can be deployed with `grad deploy`. These are the repos' current commits, so adapters already trained on them are unaffected. Air-gapped installs that cached an older commit need to cache the pinned one.
 
 ## [0.3.0] - 2026-12-11

@@ -47,16 +47,21 @@ import { buildWorkerAuthenticator } from "./worker-auth/index.js";
 export const waitForRedis = async (
   ping: () => Promise<boolean>,
 ): Promise<void> => {
-  const deadline = performance.now() + 30_000;
+  const deadline = performance.now() + 75_000;
   while (true) {
-    // Redis URL options can override the shared client's command timeout.
+    // The client normally times out commands after two seconds, but its URL
+    // can override that. Wait for the actual result without queuing a second
+    // PING. Even a hung command gets at most the startup window plus 2s.
     let timer: NodeJS.Timeout | undefined;
     let reason: string;
     try {
       const pong = await Promise.race([
         ping(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("PING timed out")), 2_000);
+          timer = setTimeout(
+            () => reject(new Error("PING timed out")),
+            Math.max(0, deadline + 2_000 - performance.now()),
+          );
         }),
       ]);
       if (pong) return;
