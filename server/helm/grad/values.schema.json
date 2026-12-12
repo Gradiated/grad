@@ -730,7 +730,25 @@
         "additionalProperties": false,
         "properties": {
           "to": {"$ref": "#/definitions/networkPeers"},
-          "ports": {"type": "array"}
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "protocol": {"enum": ["TCP", "UDP", "SCTP"]},
+                "port": {
+                  "oneOf": [
+                    {"type": "integer", "minimum": 1, "maximum": 65535},
+                    {"type": "string", "minLength": 1}
+                  ]
+                },
+                "endPort": {"type": "integer", "minimum": 1, "maximum": 65535}
+              },
+              "if": {"required": ["endPort"]},
+              "then": {"required": ["port"], "properties": {"port": {"type": "integer"}}}
+            }
+          }
         }
       }
     },
@@ -758,7 +776,7 @@
     },
     "cidr": {
       "type": "string",
-      "description": "Check address and prefix syntax. Kubernetes validates the network and exclusion ranges.",
+      "description": "Check CIDR shape and prefix length only. Kubernetes validates IP addresses, networks and exclusion ranges.",
       "pattern": "^(([0-9]{1,3}[.]){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])|[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
     },
     "labelSelector": {
@@ -775,9 +793,12 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["key", "operator"],
-            "if": {"properties": {"operator": {"enum": ["In", "NotIn"]}}},
+            "if": {"required": ["operator"], "properties": {"operator": {"enum": ["In", "NotIn"]}}},
             "then": {"required": ["values"], "properties": {"values": {"minItems": 1}}},
-            "else": {"properties": {"values": {"maxItems": 0}}},
+            "else": {
+              "if": {"required": ["operator"], "properties": {"operator": {"enum": ["Exists", "DoesNotExist"]}}},
+              "then": {"properties": {"values": {"maxItems": 0}}}
+            },
             "properties": {
               "key": {"type": "string", "minLength": 1},
               "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist"]},

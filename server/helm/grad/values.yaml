@@ -470,8 +470,6 @@ networkPolicy:
   # preserves access to any resolver. Check the resolver and its target
   # port first. This rule requires port 53. If the Service maps to a different
   # port, allow that destination and port explicitly in workerEgress.
-  # Helm replaces the entire list. Copy the default HTTPS rule below into
-  # your override if workers still need public storage or model downloads.
   # For CoreDNS, combine both selectors in one peer (AND). Separate list
   # items are alternatives (OR). A lone podSelector matches the release namespace.
   #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
@@ -486,6 +484,8 @@ networkPolicy:
   # cloud metadata 169.254.169.254/32 and EKS Pod Identity 169.254.170.23/32).
   # IPv6 egress (including fd00:ec2::254/128) is denied by default because no IPv6
   # ipBlock is allowed.
+  # Helm replaces the entire list. Copy the default HTTPS rule below into
+  # your override if workers still need public storage or model downloads.
   workerEgress:
     - to:
         - ipBlock:
