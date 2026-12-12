@@ -466,6 +466,15 @@ networkPolicy:
   internalIngressFrom: []
   #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: gpu-fleet}}
   #  - ipBlock: {cidr: 10.20.0.0/16}
+  # Destinations for worker DNS queries on UDP and TCP port 53. An empty list
+  # preserves access to any resolver. To restrict DNS, verify the resolver
+  # your pods use first. For CoreDNS, combine both selectors in one peer:
+  #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+  #    podSelector: {matchLabels: {k8s-app: kube-dns}}
+  # NodeLocal DNSCache may need an ipBlock for the resolver IP instead.
+  # Check resolution from a new worker before widening the rollout. Other
+  # matching egress rules are additive and can also allow DNS traffic.
+  workerDnsTo: []
   # Egress allowlist for worker pods besides DNS and the API: by default HTTPS to
   # public IPv4 addresses only (S3, the Hugging Face Hub, observability providers),
   # excluding private ranges, CGNAT, and link-local 169.254.0.0/16 (which blocks

@@ -697,6 +697,20 @@
             "type": "object"
           }
         },
+        "workerDnsTo": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "namespaceSelector": {"type": "object"},
+              "podSelector": {"type": "object"},
+              "ipBlock": {"type": "object", "required": ["cidr"]}
+            },
+            "not": {"required": ["ipBlock"], "minProperties": 2}
+          }
+        },
         "workerEgress": {
           "type": "array"
         },

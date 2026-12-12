@@ -4,7 +4,7 @@
 2. A reference-backend `train` worker claims and completes a run, the `import`
    worker never claims it, and force-deleting both API pods mid-run (one at a
    time) neither fails the run nor costs it an attempt.
-3. The worker NetworkPolicy lets workers reach S3 but not the database.
+3. The worker NetworkPolicy scopes DNS to CoreDNS and permits S3 but blocks the database.
 4. Worker auth (workers.auth=kubernetes): each pool's projected service-account
    token claims only its pool's kinds; tokens for another audience or an
    unmapped service account are refused.
@@ -131,6 +131,23 @@ def worker_auth_checks(api: Api, ns: str, release: str, full: str) -> None:
           "an unmapped service account is refused")
 
 
+def check_worker_dns(policy: dict) -> None:
+    resolver = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+    }
+    protocols = set()
+    for rule in policy["spec"]["egress"]:
+        if not rule.get("ports"):
+            raise SystemExit("FAIL: unexpected all-port worker egress in the kind fixture")
+        for port in rule["ports"]:
+            if port.get("port") == 53:
+                if rule.get("to") != [resolver] or "endPort" in port:
+                    raise SystemExit("FAIL: expected worker DNS only to CoreDNS on port 53")
+                protocols.add(port.get("protocol", "TCP"))
+    check(protocols == {"TCP", "UDP"}, "worker DNS uses TCP and UDP port 53 to CoreDNS")
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--namespace", required=True)
@@ -151,6 +168,8 @@ def main() -> None:
                                  "jsonpath={.spec.template.spec.containers[0].env}", ns=ns))
         check({"name": "MIGRATE_ON_BOOT", "value": "false"} in env, "API replicas do not migrate at boot")
 
+        policy = json.loads(kubectl("get", "networkpolicy", f"{full}-workers", "-o", "json", ns=ns))
+        check_worker_dns(policy)
         worker_auth_checks(api, ns, a.release, full)
 
         records = [

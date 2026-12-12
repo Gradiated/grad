@@ -67,6 +67,10 @@ spec:
     - ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+      {{- with .Values.networkPolicy.workerDnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     - to:
         - podSelector:
             matchLabels:
