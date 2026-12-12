@@ -57,7 +57,46 @@ describe("Redis startup check", () => {
     },
   );
 
-  it("reuses a slow PING and retries once it settles", async () => {
+  it("accepts a PONG after 2.5 seconds without issuing another PING", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) =>
+            setTimeout(() => resolve(true), 2_500),
+          ),
+      );
+      const ready = waitForRedis(ping);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(ping).toHaveBeenCalledTimes(1);
+      await ready;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a slow final rejection instead of an earlier timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = performance.now();
+      const ping = async () => {
+        if (performance.now() - start < 73_000) return false;
+        await new Promise((resolve) => setTimeout(resolve, 2_500));
+        throw new Error("NOPERM for redis://example:placeholder@localhost");
+      };
+      const failure = expect(waitForRedis(ping)).rejects.toThrow(
+        "Redis startup check failed: NOPERM for redis://***@localhost",
+      );
+      await vi.advanceTimersByTimeAsync(75_500);
+      await failure;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries a slow PING only after it settles", async () => {
     vi.useFakeTimers();
     try {
       const ping = vi

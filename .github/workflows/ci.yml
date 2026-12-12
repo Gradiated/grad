@@ -468,7 +468,12 @@ jobs:
             local expected=$1; shift
             helm template grad "$chart" -f "$chart/ci/kind-values.yaml" --show-only templates/api-deployment.yaml "$@" \
               > "$RUNNER_TEMP/api.yaml"
-            grep -A5 '^          startupProbe:' "$RUNNER_TEMP/api.yaml" | grep -Eq "failureThreshold: ${expected}$" || {
+            awk -v expected="$expected" '
+              $1 == "startupProbe:" { indent = index($0, $1); next }
+              indent && NF && index($0, $1) <= indent { indent = 0 }
+              indent && $1 == "failureThreshold:" { found = ($2 == expected) }
+              END { exit !found }
+            ' "$RUNNER_TEMP/api.yaml" || {
               echo "Expected startup failure threshold $expected"; exit 1
             }
           }
