@@ -141,8 +141,12 @@ def check_worker_dns(policy: dict) -> None:
         if not rule.get("ports"):
             raise SystemExit("FAIL: unexpected all-port worker egress in the kind fixture")
         for port in rule["ports"]:
-            if port.get("port") == 53:
-                if rule.get("to") != [resolver] or "endPort" in port:
+            start = port.get("port")
+            if not isinstance(start, int):
+                raise SystemExit("FAIL: expected explicit numeric worker ports in the kind fixture")
+            end = port.get("endPort", start)
+            if start <= 53 <= end:
+                if rule.get("to") != [resolver] or start != end:
                     raise SystemExit("FAIL: expected worker DNS only to CoreDNS on port 53")
                 protocols.add(port.get("protocol", "TCP"))
     check(protocols == {"TCP", "UDP"}, "worker DNS uses TCP and UDP port 53 to CoreDNS")
