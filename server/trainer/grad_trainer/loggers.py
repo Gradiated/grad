@@ -173,16 +173,21 @@ class Loggers:
     def __init__(self, specs: list[dict[str, Any]], run: dict[str, Any], warn: Callable[[str], None]) -> None:
         self.warn = warn
         self.active: list[Any] = []
+        self.secrets: dict[int, tuple[str, ...]] = {}
         for spec in specs:
             kind = str(spec.get("kind"))
             factory = KINDS.get(kind)
             if factory is None:
                 warn(f"logger '{kind}' is not supported (wandb, mlflow); skipped")
                 continue
+            secrets = _secrets(spec)
             try:
-                self.active.append(factory(spec, run))
+                tracker = factory(spec, run)
             except Exception as exc:  # noqa: BLE001 - a tracker must never fail the run
-                warn(f"logger '{kind}' disabled: could not start ({_describe(exc)})")
+                warn(f"logger '{kind}' disabled: could not start ({_describe(exc, secrets)})")
+                continue
+            self.active.append(tracker)
+            self.secrets[id(tracker)] = secrets
 
     def log(self, metric: dict[str, Any]) -> None:
         step = metric.get("step")
@@ -201,8 +206,21 @@ class Loggers:
                 getattr(tracker, method)(*args)
             except Exception as exc:  # noqa: BLE001
                 self.active.remove(tracker)
-                self.warn(f"logger '{tracker.name}' disabled: {method} failed ({_describe(exc)})")
+                secrets = self.secrets.pop(id(tracker), ())
+                self.warn(f"logger '{tracker.name}' disabled: {method} failed ({_describe(exc, secrets)})")
 
 
-def _describe(exc: Exception) -> str:
-    return str(exc)[:200] or type(exc).__name__
+def _secrets(spec: dict[str, Any]) -> tuple[str, ...]:
+    """The tracker key and the forms it is sent in, so a host that echoes one cannot put it in a warning."""
+    key = spec.get("api_key")
+    if not isinstance(key, str) or len(key) < 4:
+        return ()
+    encoded = (base64.b64encode(raw.encode()).decode() for raw in (key, f"api:{key}"))
+    return (key, urllib.parse.quote(key, safe=""), *encoded)
+
+
+def _describe(exc: Exception, secrets: tuple[str, ...] = ()) -> str:
+    text = str(exc)
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text[:200] or type(exc).__name__
