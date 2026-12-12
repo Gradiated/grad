@@ -302,7 +302,7 @@ def _check_hf_pattern(repo: str, pattern: Any, base_path: Any) -> None:
     if not _inside_hf_repo(base_path, repo):
         raise _outside_repo(repo, "it would be read from a directory outside the repository")
     if not relative or not _inside_hf_repo(posixpath.join(base_path, pattern), repo):
-        raise _outside_repo(repo, f"its dataset card points at data outside the repository ({str(pattern)[:200]!r})")
+        raise _outside_repo(repo, "its dataset card points at data outside the repository")
 
 
 def _scope_hf_data_files(datasets: Any) -> None:
@@ -342,7 +342,7 @@ def _check_hf_builder(builder: Any, repo: str) -> None:
     for split_files in files.values():
         for data_file in split_files:
             if not _inside_hf_repo(data_file, repo):
-                raise _outside_repo(repo, f"it would read a file outside the repository ({str(data_file)[:200]!r})")
+                raise _outside_repo(repo, "it would read a file outside the repository")
 
 
 def _without_media_decoding(datasets: Any, ds: Any) -> Any:
@@ -382,6 +382,17 @@ def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revisi
     finally:
         _hf_import_repo.reset(scope)
     return _without_media_decoding(datasets, ds)
+
+
+def _json_safe(value: Any) -> Any:
+    """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<{len(value)} bytes omitted>"
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
@@ -469,6 +480,6 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             for meta_key, col_name in meta_columns.items():
                 meta[meta_key] = _get_nested(row, col_name, repo=repo)
             if meta:
-                record["metadata"] = meta
+                record["metadata"] = _json_safe(meta)
         record.setdefault("id", f"{repo}:{split}:{index}")
         yield f"row {index}", record, None

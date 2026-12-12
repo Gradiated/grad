@@ -231,6 +231,21 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(rows[0]["prompt"], "p0")
         self.assertEqual(rows[0]["metadata"]["picture"], {"bytes": None, "path": str(self.secret)})
 
+    def test_embedded_media_bytes_stay_json_serializable(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        features = datasets.Features({"prompt": datasets.Value("string"), "picture": datasets.Image()})
+        table = pa.table(
+            {"prompt": ["p0"], "picture": [{"bytes": b"\x89PNG", "path": None}]},
+            schema=pa.schema(features.arrow_schema, metadata={"huggingface": json.dumps({"info": {"features": features.to_dict()}})}),
+        )
+        pq.write_table(table, self.root / "embedded.parquet")
+        self.hub("org/embedded", {"train.parquet": (self.root / "embedded.parquet").read_bytes()})
+        rows = hf_rows({"repo": "org/embedded", "keep_extra_metadata": True})
+        self.assertEqual(rows[0]["metadata"]["picture"], {"bytes": "<4 bytes omitted>", "path": None})
+        json.dumps(rows[0])
+
     # --- a card can't take the import outside the repository -------------------------------
 
     def test_an_absolute_http_url_is_refused(self) -> None:
