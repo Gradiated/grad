@@ -484,6 +484,9 @@ networkPolicy:
   # cloud metadata 169.254.169.254/32 and EKS Pod Identity 169.254.170.23/32).
   # IPv6 egress (including fd00:ec2::254/128) is denied by default because no IPv6
   # ipBlock is allowed.
+  # In all three egress lists, omit unused fields. Only port entries accept
+  # explicit nulls for protocol, port and endPort. An omitted or null port
+  # permits every port for that protocol. Use integers for numeric ports.
   # Helm replaces the entire list. Copy the default HTTPS rule below into
   # your override if workers still need public storage or model downloads.
   workerEgress:

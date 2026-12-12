@@ -741,7 +741,9 @@
                   "type": ["integer", "string", "null"],
                   "minimum": 1,
                   "maximum": 65535,
-                  "minLength": 1
+                  "maxLength": 15,
+                  "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                  "allOf": [{"pattern": "[a-z]"}]
                 },
                 "endPort": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535}
               },

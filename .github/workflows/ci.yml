@@ -483,10 +483,16 @@ jobs:
           refuses "a misspelled worker egress port" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" \
             --set networkPolicy.enabled=true --set 'networkPolicy.workerEgress[0].ports[0].prot=443'
           [[ $out == *workerEgress/0/ports/0*"'prot' not allowed"* ]] || { echo "expected a workerEgress port error"; exit 1; }
-          # Existing values may use explicit nulls for optional NetworkPolicyPort fields.
-          helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" \
-            --set networkPolicy.enabled=true \
-            --set-json 'networkPolicy.workerEgress=[{"ports":[{"port":443,"protocol":null},{"port":"https","endPort":null},{"protocol":"UDP","port":null}]}]' >/dev/null
+          # Preserve legacy nulls at input and omit them from the rendered port fields.
+          policy=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set networkPolicy.enabled=true)
+          helm template grad "$chart" "${policy[@]}" --show-only templates/networkpolicy.yaml \
+            --set-json 'networkPolicy.workerEgress=[{"ports":[{"port":443,"protocol":null},{"port":"https","endPort":null},{"protocol":"UDP","port":null}]}]' \
+            > "$RUNNER_TEMP/egress.yaml"
+          if grep -Eq '(protocol|port|endPort): null' "$RUNNER_TEMP/egress.yaml"; then exit 1; fi
+          kubeconform -strict -summary -kubernetes-version 1.37.0 "$RUNNER_TEMP/egress.yaml"
+          for invalid in '{"port":null,"endPort":8443}' '{"port":"https","endPort":8443}' '{"port":9000,"endPort":8000}' '{"port":"443"}'; do
+            refuses "an invalid egress port $invalid" "${policy[@]}" --set-json "networkPolicy.workerEgress=[{\"ports\":[$invalid]}]"
+          done
           refuses "an unknown workers.auth" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set workers.auth=oauth
           refuses "lease without api.internalPort" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}'
           refuses "lease without orchestrator keys" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}' --set api.internalPort=8788

@@ -80,10 +80,10 @@ spec:
         - protocol: TCP
           port: {{ .Values.api.service.port }}
     {{- with .Values.networkPolicy.workerEgress }}
-    {{- toYaml . | nindent 4 }}
+    {{- include "grad.egressRules" . | nindent 4 }}
     {{- end }}
     {{- with .Values.networkPolicy.inferenceEgress }}
-    {{- toYaml . | nindent 4 }}
+    {{- include "grad.egressRules" . | nindent 4 }}
     {{- end }}
 {{- if .Values.networkPolicy.redisEgress }}
 ---
@@ -101,6 +101,6 @@ spec:
       app.kubernetes.io/component: api
   policyTypes: [Egress]
   egress:
-    {{- toYaml .Values.networkPolicy.redisEgress | nindent 4 }}
+    {{- include "grad.egressRules" .Values.networkPolicy.redisEgress | nindent 4 }}
 {{- end }}
 {{- end }}
