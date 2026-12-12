@@ -153,6 +153,14 @@ class LoggerTests(unittest.TestCase):
         self.assertIn("logger 'wandb' disabled: log failed (HTTP 500)", warnings)
         self.assertFalse(any("secret-value" in w for w in warnings))
 
+    def test_a_host_that_echoes_the_key_cannot_put_it_in_a_warning(self) -> None:
+        key = "local-wandb-reflection-7f3e9c2a"
+        basic = base64.b64encode(f"api:{key}".encode()).decode()
+        echo = self.tracker({"/graphql": (200, {"errors": [{"message": f"bad credential {key} (Basic {basic})"}]})})
+        warnings: list[str] = []
+        loggers.Loggers([{"kind": "wandb", "host": echo.url, "project": "p", "api_key": key}], RUN, warnings.append)
+        self.assertEqual(warnings, ["logger 'wandb' disabled: could not start (W&B rejected the request: bad credential *** (Basic ***))"])
+
 
 class LoggerEgressTests(unittest.TestCase):
     """r8 P1-7: tracker hosts go through the source egress guard."""
