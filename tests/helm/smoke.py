@@ -4,7 +4,8 @@
 2. A reference-backend `train` worker claims and completes a run, the `import`
    worker never claims it, and force-deleting both API pods mid-run (one at a
    time) neither fails the run nor costs it an attempt.
-3. The worker NetworkPolicy lets workers reach S3 but not the database.
+3. The installed policy selects CoreDNS for worker DNS. The import worker
+   resolves both fixture names, reaches S3 and cannot connect to Postgres.
 4. Worker auth (workers.auth=kubernetes): each pool's projected service-account
    token claims only its pool's kinds; tokens for another audience or an
    unmapped service account are refused.
@@ -25,8 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def kubectl(*args: str, ns: str) -> str:
-    return subprocess.run(["kubectl", "-n", ns, *args], check=True, capture_output=True, text=True).stdout
+def kubectl(*args: str, ns: str, timeout: float | None = None) -> str:
+    return subprocess.run(["kubectl", "-n", ns, *args], check=True, capture_output=True, text=True, timeout=timeout).stdout
 
 
 class Api:
@@ -131,6 +132,54 @@ def worker_auth_checks(api: Api, ns: str, release: str, full: str) -> None:
           "an unmapped service account is refused")
 
 
+def check_worker_dns(policy: dict) -> None:
+    resolver = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+    }
+    protocols = set()
+    for rule in policy["spec"]["egress"]:
+        if not rule.get("ports"):
+            raise SystemExit("FAIL: unexpected all-port worker egress in the kind fixture")
+        for port in rule["ports"]:
+            start = port.get("port")
+            # A named port can resolve to 53 on a destination pod. Keep this fixture numeric.
+            if not isinstance(start, int):
+                raise SystemExit("FAIL: expected explicit numeric worker ports in the kind fixture")
+            end = port.get("endPort", start)
+            if start <= 53 <= end:
+                if rule.get("to") != [resolver] or start != end:
+                    raise SystemExit("FAIL: expected worker DNS only to CoreDNS on port 53")
+                protocols.add(port.get("protocol", "TCP"))
+    check(protocols == {"TCP", "UDP"}, "installed worker policy selects CoreDNS for TCP and UDP port 53")
+
+
+# A refused connection could mean Postgres is down. Only a connect timeout
+# counts as the expected drop in this kind cluster.
+EGRESS_PROBE = """import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close()
+except socket.gaierror:
+    print("DNS lookup failed")
+except socket.timeout:
+    print("timeout")
+except OSError as exc:
+    print(type(exc).__name__, exc.errno)
+else:
+    print("open")
+"""
+
+
+def check_worker_egress(ns: str, full: str) -> None:
+    for host, port, expected in (("seaweedfs", "8333", "open"), ("postgres", "5432", "timeout")):
+        try:
+            result = kubectl("exec", f"deploy/{full}-worker-import", "-c", "grad-trainer", "--",
+                             "python", "-c", EGRESS_PROBE, host, port, ns=ns, timeout=20).strip()
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"FAIL: worker probe to {host}:{port} exceeded 20s including DNS and kubectl exec") from None
+        check(result == expected, f"worker to {host}:{port} expected {expected}, got {result}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--namespace", required=True)
@@ -151,6 +200,8 @@ def main() -> None:
                                  "jsonpath={.spec.template.spec.containers[0].env}", ns=ns))
         check({"name": "MIGRATE_ON_BOOT", "value": "false"} in env, "API replicas do not migrate at boot")
 
+        policy = json.loads(kubectl("get", "networkpolicy", f"{full}-workers", "-o", "json", ns=ns))
+        check_worker_dns(policy)
         worker_auth_checks(api, ns, a.release, full)
 
         records = [
@@ -198,12 +249,7 @@ def main() -> None:
                            "jsonpath={.items[*].status.containerStatuses[*].restartCount}", ns=ns).split()
         check(set(restarts) == {"0"}, f"worker pods never restarted ({restarts})")
 
-        probe = ("import socket,sys\ntry: socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close(); print('open')\n"
-                 "except OSError: print('blocked')")
-        reach = {t: kubectl("exec", f"deploy/{full}-worker-import", "-c", "grad-trainer", "--", "python", "-c", probe,
-                            *t.split(":"), ns=ns).strip()
-                 for t in ("postgres:5432", "seaweedfs:8333")}
-        check(reach == {"postgres:5432": "blocked", "seaweedfs:8333": "open"}, f"worker NetworkPolicy egress allowlist {reach}")
+        check_worker_egress(ns, full)
     finally:
         api.close()
 

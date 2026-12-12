@@ -207,3 +207,19 @@ ca.pem
 {{- .Values.database.caBundle.configMap.key | default "ca.pem" -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Omit explicit null port fields without changing the caller's values. */}}
+{{- define "grad.egressRules" -}}
+{{- $rules := deepCopy . -}}
+{{- range $rule := $rules -}}
+  {{- range $port := $rule.ports -}}
+    {{- range $key, $value := $port -}}
+      {{- if eq $value nil }}{{ $_ := unset $port $key }}{{ end -}}
+    {{- end -}}
+    {{- if and (hasKey $port "endPort") (lt (int $port.endPort) (int $port.port)) -}}
+      {{- fail "networkPolicy egress endPort must be greater than or equal to port" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $rules -}}
+{{- end -}}
