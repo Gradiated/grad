@@ -4,6 +4,7 @@ import {
   createRedisOpStreamBus,
   type OpStreamBus,
 } from "../services/op-stream-bus.js";
+import { startRedisProbe } from "../telemetry/redis-probe.js";
 import {
   closeRedisClient,
   createRedisClient,
@@ -69,6 +70,7 @@ export {
 export interface EphemeralRuntime {
   readonly mode: "redis" | "memory";
   ping(): Promise<boolean>;
+  startRedisProbe?(): () => void;
   readonly cache: CacheBackend;
   readonly workers: WorkerPresence;
   readonly notify: NotifyBus;
@@ -122,6 +124,7 @@ export const createEphemeralRuntime = (
 
   return {
     mode: "redis",
+    startRedisProbe: () => startRedisProbe(client),
     ping: async () => (await client.ping()) === "PONG",
     cache,
     workers,

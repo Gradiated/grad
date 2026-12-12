@@ -417,6 +417,14 @@ export const metrics = {
     "grad_usage_flush_lag_seconds",
     "Longest time a running attempt has gone without writing usage.",
   ),
+  redisProbeLastSuccess: gauge(
+    "grad_redis_probe_last_success_timestamp_seconds",
+    "Unix time this API replica last received PONG on a fresh Redis/Valkey connection (0 before success or in memory mode).",
+  ),
+  redisProbeFailures: counter(
+    "grad_redis_probe_failures_total",
+    "Failed fresh Redis/Valkey connection probes on this API replica, including timeouts.",
+  ),
   dbPool: new Gauge<"state">({
     name: "grad_db_pool_connections",
     help: "Postgres pool connections by state (in_use, idle, waiting).",

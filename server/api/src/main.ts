@@ -47,6 +47,9 @@ const main = async () => {
     }
   }
   services.maintenance.start(env.MAINTENANCE_INTERVAL_MS);
+  const stopRedisProbe = env.METRICS_ENABLED
+    ? deps.ephemeral?.startRedisProbe?.()
+    : undefined;
 
   const server = serve({
     fetch: app.fetch,
@@ -114,6 +117,7 @@ const main = async () => {
       startDraining,
       drainMs: env.SHUTDOWN_DRAIN_SECONDS * 1000,
       stopBackground: async () => {
+        stopRedisProbe?.();
         await services.maintenance.stop();
         // Ends every SSE stream now; clients resume on another replica with Last-Event-ID.
         await services.events.close();
