@@ -38,6 +38,9 @@ workers:
       limits: {cpu: "1", memory: 768Mi}
 networkPolicy:
   enabled: true
+  workerDnsTo:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
   workerEgress:
     # The in-cluster SeaweedFS fixture (presigned dataset and artifact URLs).
     - to:
