@@ -526,9 +526,7 @@
         "workspaceLabel": {
           "type": "boolean"
         },
-        "allowFrom": {
-          "type": "array"
-        },
+        "allowFrom": {"$ref": "#/definitions/networkPeers"},
         "serviceMonitor": {
           "type": "object",
           "additionalProperties": false,
@@ -685,49 +683,12 @@
         "enabled": {
           "type": "boolean"
         },
-        "apiIngressFrom": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
-        },
-        "internalIngressFrom": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
-        },
-        "workerDnsTo": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "minProperties": 1,
-            "additionalProperties": false,
-            "properties": {
-              "namespaceSelector": {"$ref": "#/definitions/dnsLabelSelector"},
-              "podSelector": {"$ref": "#/definitions/dnsLabelSelector"},
-              "ipBlock": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["cidr"],
-                "properties": {
-                  "cidr": {"type": "string", "minLength": 1},
-                  "except": {"type": "array", "items": {"type": "string"}}
-                }
-              }
-            },
-            "not": {"required": ["ipBlock"], "minProperties": 2}
-          }
-        },
-        "workerEgress": {
-          "type": "array"
-        },
-        "inferenceEgress": {
-          "type": "array"
-        },
-        "redisEgress": {
-          "type": "array"
-        }
+        "apiIngressFrom": {"$ref": "#/definitions/networkPeers"},
+        "internalIngressFrom": {"$ref": "#/definitions/networkPeers"},
+        "workerDnsTo": {"$ref": "#/definitions/networkPeers"},
+        "workerEgress": {"$ref": "#/definitions/egressRules"},
+        "inferenceEgress": {"$ref": "#/definitions/egressRules"},
+        "redisEgress": {"$ref": "#/definitions/egressRules"}
       }
     },
     "ui": {
@@ -762,7 +723,45 @@
     }
   },
   "definitions": {
-    "dnsLabelSelector": {
+    "egressRules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "to": {"$ref": "#/definitions/networkPeers"},
+          "ports": {"type": "array"}
+        }
+      }
+    },
+    "networkPeers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "namespaceSelector": {"$ref": "#/definitions/labelSelector"},
+          "podSelector": {"$ref": "#/definitions/labelSelector"},
+          "ipBlock": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cidr"],
+            "properties": {
+              "cidr": {"$ref": "#/definitions/cidr"},
+              "except": {"type": "array", "items": {"$ref": "#/definitions/cidr"}}
+            }
+          }
+        },
+        "not": {"required": ["ipBlock"], "minProperties": 2}
+      }
+    },
+    "cidr": {
+      "type": "string",
+      "description": "Check address and prefix syntax. Kubernetes validates the network and exclusion ranges.",
+      "pattern": "^(([0-9]{1,3}[.]){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])|[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:.]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
+    },
+    "labelSelector": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -776,6 +775,9 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["key", "operator"],
+            "if": {"properties": {"operator": {"enum": ["In", "NotIn"]}}},
+            "then": {"required": ["values"], "properties": {"values": {"minItems": 1}}},
+            "else": {"properties": {"values": {"maxItems": 0}}},
             "properties": {
               "key": {"type": "string", "minLength": 1},
               "operator": {"enum": ["In", "NotIn", "Exists", "DoesNotExist"]},

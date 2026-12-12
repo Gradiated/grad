@@ -479,6 +479,7 @@ jobs:
           refuses "a worker pod with 2 GPUs (a worker trains on one)" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set workers.train.gpuCount=2
           refuses "a misspelled worker DNS selector" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" \
             --set networkPolicy.enabled=true --set 'networkPolicy.workerDnsTo[0].namespaceSelector.matchLabel.name=kube-system'
+          [[ $out == *workerDnsTo* && $out == *matchLabel* ]] || { echo "expected a workerDnsTo selector error"; exit 1; }
           refuses "an unknown workers.auth" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set workers.auth=oauth
           refuses "lease without api.internalPort" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}'
           refuses "lease without orchestrator keys" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}' --set api.internalPort=8788
