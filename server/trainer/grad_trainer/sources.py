@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import functools
 import gzip
 import json
 import math
 import os
+import posixpath
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import IO, Any, Iterable, Iterator
+from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
@@ -256,6 +260,130 @@ def jsonl_rows(lines: Iterable[bytes], start: int = 1) -> Iterator[Row]:
             yield f"line {number}", None, f"invalid JSON ({getattr(exc, 'msg', exc)})"
 
 
+# A Hugging Face import reads only files stored in the named Hub dataset repo. The repo's
+# dataset card is the tenant's: `datasets` resolves its `data_files` / `data_dir`, and takes an
+# absolute URL, another fsspec protocol or a local path as it stands. Three allowlists hold the
+# import inside the repo, whatever the card says:
+#   1. every pattern `datasets` resolves while it builds the dataset must be relative to a base
+#      inside the repo, checked before the pattern is looked up (no request, no file access);
+#   2. every data file the builder ends up with must be inside the repo, and the builder must be
+#      one that reads nothing but its data files;
+#   3. media columns are not decoded, since decoding opens the path a row names.
+_HF_BUILDERS = frozenset({"arrow", "csv", "json", "parquet", "text"})
+_hf_import_repo: ContextVar[str | None] = ContextVar("grad_hf_import_repo", default=None)
+
+
+def _inside_hf_repo(path: Any, repo: str) -> bool:
+    """Whether ``path`` is ``hf://datasets/<repo>@<commit>`` or a path below it."""
+    if not isinstance(path, str) or "::" in path or ".." in re.split(r"[/\\]", path):
+        return False
+    return re.match(rf"hf://datasets/{re.escape(repo)}@[0-9a-f]{{40,64}}(?:/|$)", path) is not None
+
+
+def _outside_repo(repo: str, what: str) -> SourceUnavailableError:
+    return SourceUnavailableError(
+        f"Can't import Hugging Face dataset '{repo}': {what}. "
+        "An import reads only csv, json, parquet, arrow or text files stored in the dataset's own Hub repository."
+    )
+
+
+def _check_hf_pattern(repo: str, pattern: Any, base_path: Any) -> None:
+    try:
+        relative = (
+            isinstance(pattern, str)
+            and bool(pattern)
+            and "://" not in pattern
+            and urlparse(pattern).scheme == ""
+            and not os.path.isabs(pattern)
+            and not pattern.startswith(("/", "\\", "~"))
+        )
+    except ValueError:
+        relative = False
+    if not _inside_hf_repo(base_path, repo):
+        raise _outside_repo(repo, "it would be read from a directory outside the repository")
+    if not relative or not _inside_hf_repo(posixpath.join(base_path, pattern), repo):
+        raise _outside_repo(repo, f"its dataset card points at data outside the repository ({str(pattern)[:200]!r})")
+
+
+def _scope_hf_data_files(datasets: Any) -> None:
+    """Wraps ``datasets.data_files.resolve_pattern``, the one place a data file pattern is looked up.
+
+    The wrapper only acts inside ``_open_hf_stream``; any other use of ``datasets`` is untouched.
+    """
+    module = getattr(datasets, "data_files", None)
+    resolve = getattr(module, "resolve_pattern", None)
+    if not callable(resolve):
+        raise SourceUnavailableError(
+            "Hugging Face imports don't support the installed 'datasets' version (no data_files.resolve_pattern)."
+        )
+    if getattr(resolve, "_grad_scoped", False):
+        return
+
+    @functools.wraps(resolve)
+    def scoped(pattern: Any, base_path: Any = None, *args: Any, **kwargs: Any) -> Any:
+        repo = _hf_import_repo.get()
+        if repo is not None:
+            _check_hf_pattern(repo, pattern, base_path)
+        return resolve(pattern, base_path, *args, **kwargs)
+
+    scoped._grad_scoped = True  # type: ignore[attr-defined]
+    module.resolve_pattern = scoped
+
+
+def _check_hf_builder(builder: Any, repo: str) -> None:
+    name = getattr(builder, "name", None)
+    if name not in _HF_BUILDERS:
+        raise _outside_repo(repo, f"its files need the '{name}' loader")
+    files = getattr(getattr(builder, "config", None), "data_files", None)
+    if not isinstance(files, dict) or not files or not all(files.values()):
+        raise _outside_repo(repo, "no data files were found in the repository")
+    if not _inside_hf_repo(getattr(builder, "base_path", None), repo):
+        raise _outside_repo(repo, "it would be read from outside the repository")
+    for split_files in files.values():
+        for data_file in split_files:
+            if not _inside_hf_repo(data_file, repo):
+                raise _outside_repo(repo, f"it would read a file outside the repository ({str(data_file)[:200]!r})")
+
+
+def _without_media_decoding(datasets: Any, ds: Any) -> Any:
+    """``ds`` with image, audio and other media columns left as stored (bytes and path).
+
+    Decoding one opens the path the row gives, which a data file can set to any URL or local file.
+    Json columns still decode: that only parses the stored string.
+    """
+    features = getattr(ds, "features", None)
+    if not features:
+        return ds  # untyped rows are never decoded
+    try:
+        from datasets.features.features import _visit
+    except ImportError:
+        return ds.decode(False)
+    json_type = getattr(datasets, "Json", ())
+    features = features.copy()
+    changed: list[Any] = []
+
+    def leave_stored(feature: Any) -> None:
+        if getattr(feature, "decode", False) and not isinstance(feature, json_type):
+            feature.decode = False
+            changed.append(feature)
+
+    _visit(features, leave_stored)
+    return ds.cast(features) if changed else ds
+
+
+def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revision: Any, token: Any) -> Any:
+    """``datasets.load_dataset(..., streaming=True)``, held to the files of ``repo`` on the Hub."""
+    _scope_hf_data_files(datasets)
+    scope = _hf_import_repo.set(repo)
+    try:
+        builder = datasets.load_dataset_builder(repo, config, revision=revision, token=token)
+        _check_hf_builder(builder, repo)
+        ds = builder.as_streaming_dataset(split=split)
+    finally:
+        _hf_import_repo.reset(scope)
+    return _without_media_decoding(datasets, ds)
+
+
 def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
     repo = source.get("repo") or source.get("dataset") or source.get("path")
     if not repo:
@@ -293,11 +421,13 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
     keep_extra_metadata = bool(source.get("keep_extra_metadata", False))
     limit = source.get("limit")
     try:
-        ds = datasets.load_dataset(
-            str(repo), config, split=split, revision=source.get("revision"), streaming=True,
+        ds = _open_hf_stream(
+            datasets, repo, config, split=split, revision=source.get("revision"),
             # The workspace's token or none: never the worker's own HF login.
             token=source.get("token") or False,
         )
+    except SourceUnavailableError:
+        raise
     except Exception as exc:
         detail = redact(str(exc), source.get("token"))
         raise SourceUnavailableError(f"Can't load Hugging Face dataset '{repo}' split '{split}': {detail}") from exc

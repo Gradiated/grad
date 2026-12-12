@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
-import types
 import unittest
 from unittest import mock
 
-from helpers import TempDirCase
+from helpers import TempDirCase, fake_hf_datasets
 
 from grad_trainer import benchmarks, import_runner
 from grad_trainer.errors import SourceUnavailableError
@@ -218,7 +217,7 @@ class BenchmarkImportTests(TempDirCase):
             calls.append((repo, config, kwargs))
             return iter([GSM8K_ROW, GSM8K_ROW, GSM8K_ROW])
 
-        fake = types.SimpleNamespace(load_dataset=load_dataset)
+        fake = fake_hf_datasets(load_dataset)
         batches: list[list[dict]] = []
         source = {"type": "hf", "repo": "openai/gsm8k", "config": "main", "split": "test", "revision": "abc", "benchmark": "gsm8k", "limit": 2}
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
