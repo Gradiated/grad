@@ -483,6 +483,10 @@ jobs:
           refuses "a misspelled worker egress port" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" \
             --set networkPolicy.enabled=true --set 'networkPolicy.workerEgress[0].ports[0].prot=443'
           [[ $out == *workerEgress/0/ports/0*"'prot' not allowed"* ]] || { echo "expected a workerEgress port error"; exit 1; }
+          # Existing values may use explicit nulls for optional NetworkPolicyPort fields.
+          helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" \
+            --set networkPolicy.enabled=true \
+            --set-json 'networkPolicy.workerEgress=[{"ports":[{"port":443,"protocol":null},{"port":"https","endPort":null},{"protocol":"UDP","port":null}]}]' >/dev/null
           refuses "an unknown workers.auth" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set workers.auth=oauth
           refuses "lease without api.internalPort" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}'
           refuses "lease without orchestrator keys" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set 'workers.auth={kubernetes,lease}' --set api.internalPort=8788

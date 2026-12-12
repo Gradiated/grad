@@ -736,16 +736,16 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "protocol": {"enum": ["TCP", "UDP", "SCTP"]},
+                "protocol": {"enum": ["TCP", "UDP", "SCTP", null]},
                 "port": {
-                  "oneOf": [
-                    {"type": "integer", "minimum": 1, "maximum": 65535},
-                    {"type": "string", "minLength": 1}
-                  ]
+                  "type": ["integer", "string", "null"],
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "minLength": 1
                 },
-                "endPort": {"type": "integer", "minimum": 1, "maximum": 65535}
+                "endPort": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535}
               },
-              "if": {"required": ["endPort"]},
+              "if": {"required": ["endPort"], "properties": {"endPort": {"type": "integer"}}},
               "then": {"required": ["port"], "properties": {"port": {"type": "integer"}}}
             }
           }
