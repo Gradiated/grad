@@ -4,7 +4,8 @@
 2. A reference-backend `train` worker claims and completes a run, the `import`
    worker never claims it, and force-deleting both API pods mid-run (one at a
    time) neither fails the run nor costs it an attempt.
-3. The worker NetworkPolicy scopes DNS to CoreDNS and permits S3 but blocks the database.
+3. The installed policy selects CoreDNS for worker DNS. The import worker
+   resolves both fixture names, reaches S3 and cannot connect to Postgres.
 4. Worker auth (workers.auth=kubernetes): each pool's projected service-account
    token claims only its pool's kinds; tokens for another audience or an
    unmapped service account are refused.
@@ -149,7 +150,7 @@ def check_worker_dns(policy: dict) -> None:
                 if rule.get("to") != [resolver] or start != end:
                     raise SystemExit("FAIL: expected worker DNS only to CoreDNS on port 53")
                 protocols.add(port.get("protocol", "TCP"))
-    check(protocols == {"TCP", "UDP"}, "worker DNS uses TCP and UDP port 53 to CoreDNS")
+    check(protocols == {"TCP", "UDP"}, "installed worker policy selects CoreDNS for TCP and UDP port 53")
 
 
 def main() -> None:
@@ -222,6 +223,7 @@ def main() -> None:
         check(set(restarts) == {"0"}, f"worker pods never restarted ({restarts})")
 
         probe = ("import socket,sys\ntry: socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close(); print('open')\n"
+                 "except socket.gaierror: raise\n"
                  "except OSError: print('blocked')")
         reach = {t: kubectl("exec", f"deploy/{full}-worker-import", "-c", "grad-trainer", "--", "python", "-c", probe,
                             *t.split(":"), ns=ns).strip()

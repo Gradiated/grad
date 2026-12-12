@@ -467,8 +467,11 @@ networkPolicy:
   #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: gpu-fleet}}
   #  - ipBlock: {cidr: 10.20.0.0/16}
   # Destinations for worker DNS queries on UDP and TCP port 53. An empty list
-  # preserves access to any resolver. To restrict DNS, verify the resolver
-  # your pods use first. For CoreDNS, combine both selectors in one peer:
+  # preserves access to any resolver. Check the resolver and its target
+  # port first. This rule requires port 53. If the Service maps to a different
+  # port, allow that destination and port explicitly in workerEgress.
+  # For CoreDNS, combine both selectors in one peer (AND). Separate list
+  # items are alternatives (OR). A lone podSelector matches the release namespace.
   #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
   #    podSelector: {matchLabels: {k8s-app: kube-dns}}
   # NodeLocal DNSCache may need an ipBlock for the resolver IP instead.
