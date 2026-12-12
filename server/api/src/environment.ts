@@ -249,6 +249,7 @@ export const EnvironmentSchema = z.object({
     .default(DEFAULT_SETTINGS.ssePollMs),
   /** Optional Redis / Valkey Streams URL for cross-replica trainer SSE (`redis://` or `rediss://`); unset: in-memory bus. */
   REDIS_URL: optionalString,
+  /** Require a Redis PONG after migrations and before API traffic or maintenance. */
   REDIS_REQUIRED_AT_STARTUP: booleanFlag("false"),
   /** Optional PEM CA bundle path for `rediss://` connections. */
   REDIS_CA_FILE: optionalString,

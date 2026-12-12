@@ -38,7 +38,11 @@ const main = async () => {
       }
       await waitForRedis(deps.ephemeral.ping);
     } catch (error) {
-      await Promise.allSettled([deps.ephemeral?.close(), deps.store.close()]);
+      await Promise.allSettled([
+        deps.ephemeral?.close(),
+        deps.store.close(),
+        stopTracing(),
+      ]);
       throw error;
     }
   }

@@ -54,6 +54,22 @@ describe("Redis startup check", () => {
     }
   });
 
+  it("bounds startup even when the Redis client never settles a PING", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi.fn(() => new Promise<boolean>(() => {}));
+      const failure = expect(waitForRedis(ping)).rejects.toThrow(
+        "PING timed out",
+      );
+      await vi.advanceTimersByTimeAsync(32_000);
+      await failure;
+      expect(ping.mock.calls.length).toBeGreaterThan(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("fails startup with the last sanitized Redis error", async () => {
     vi.useFakeTimers();
     try {

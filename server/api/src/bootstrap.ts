@@ -47,16 +47,24 @@ import { buildWorkerAuthenticator } from "./worker-auth/index.js";
 export const waitForRedis = async (
   ping: () => Promise<boolean>,
 ): Promise<void> => {
-  // Allow the shared client to reconnect with its own backoff. Each PING
-  // has the command client's two-second timeout, including during reconnect.
   const deadline = performance.now() + 30_000;
-  let reason = "unexpected PING response";
   while (true) {
+    // Redis URL options can override the shared client's command timeout.
+    let timer: NodeJS.Timeout | undefined;
+    let reason: string;
     try {
-      if (await ping()) return;
+      const pong = await Promise.race([
+        ping(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("PING timed out")), 2_000);
+        }),
+      ]);
+      if (pong) return;
       reason = "unexpected PING response";
     } catch (error) {
       reason = sanitizeRedisError(error).message;
+    } finally {
+      clearTimeout(timer);
     }
 
     const remaining = deadline - performance.now();
