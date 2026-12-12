@@ -263,7 +263,7 @@ Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafan
 
 ### Fresh Valkey / Redis connections
 
-With `REDIS_URL` and metrics enabled, each API replica opens a separate connection at startup and every 30 seconds using the configured credentials and TLS settings. It expects a `PONG` within 3 seconds including connection setup, then disconnects. The probe never accesses keys. It runs independently of scrapes, worker processes, readiness and `REDIS_REQUIRED_AT_STARTUP`.
+With `REDIS_URL` and metrics enabled, each API replica opens a separate connection at startup and every 30 seconds using the configured credentials and TLS settings. The probe inherits the shared client's 2-second connection timeout and 2-second command timeout. It allows at most 3 seconds overall to connect and receive a `PONG`, then disconnects. The probe never accesses keys. It runs independently of scrapes, worker processes, readiness and `REDIS_REQUIRED_AT_STARTUP`.
 
 Check `grad_redis_probe_last_success_timestamp_seconds` **per scrape target**. After a network change, allow for clock skew and require a timestamp more than 3 seconds after the change on every expected replica and check `grad_redis_probe_failures_total` for increases. A missing target or a zero timestamp gives no evidence of success. Failures leave the timestamp unchanged. Both values start at zero on process restart and stay zero in memory mode. A successful probe confirms a fresh connection to the configured endpoint only, without testing worker isolation or permissions on keys.
 

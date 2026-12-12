@@ -38,9 +38,11 @@ it("opens a new socket each time and records only fresh PONGs", async () => {
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
     socket.on("data", (chunk) => {
-      const received = (commands.get(socket) ?? "") + chunk.toString();
+      const previous = commands.get(socket) ?? "";
+      const received = previous + chunk.toString();
       commands.set(socket, received);
-      if (received === hello) socket.write("%1\r\n+proto\r\n:3\r\n");
+      if (previous.length < hello.length && received.startsWith(hello))
+        socket.write("%1\r\n+proto\r\n:3\r\n");
       if (received === hello + ping) socket.write(`${replies.shift()}\r\n`);
     });
   });
