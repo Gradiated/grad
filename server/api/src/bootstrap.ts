@@ -47,7 +47,7 @@ import { buildWorkerAuthenticator } from "./worker-auth/index.js";
 export const waitForRedis = async (
   ping: () => Promise<boolean>,
 ): Promise<void> => {
-  const deadline = performance.now() + 30_000;
+  const deadline = performance.now() + 75_000;
   while (true) {
     // Redis URL options can override the shared client's command timeout.
     let timer: NodeJS.Timeout | undefined;

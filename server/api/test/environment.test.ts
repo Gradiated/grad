@@ -40,14 +40,14 @@ describe("Redis startup check", () => {
     }
   });
 
-  it("allows reconnect backoff to extend past the first 15 seconds", async () => {
+  it("recovers when Redis becomes reachable after 74 seconds", async () => {
     vi.useFakeTimers();
     try {
       const start = performance.now();
       const ready = waitForRedis(
-        async () => performance.now() - start >= 16_000,
+        async () => performance.now() - start >= 74_000,
       );
-      await vi.advanceTimersByTimeAsync(16_000);
+      await vi.advanceTimersByTimeAsync(74_000);
       await ready;
     } finally {
       vi.useRealTimers();
@@ -61,9 +61,12 @@ describe("Redis startup check", () => {
       const failure = expect(waitForRedis(ping)).rejects.toThrow(
         "PING timed out",
       );
-      await vi.advanceTimersByTimeAsync(32_000);
-      await failure;
+      // The final PING starts at the retry deadline and has its own timeout.
+      await vi.advanceTimersByTimeAsync(76_999);
       expect(ping.mock.calls.length).toBeGreaterThan(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await failure;
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -82,8 +85,11 @@ describe("Redis startup check", () => {
       const failure = expect(waitForRedis(ping)).rejects.toThrow(
         "Redis startup check failed: NOPERM for redis://***@localhost",
       );
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(74_999);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
       await failure;
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
