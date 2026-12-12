@@ -40,16 +40,34 @@ describe("Redis startup check", () => {
     }
   });
 
-  it("fails startup when the cache stays unavailable", async () => {
+  it("allows reconnect backoff to extend past the first 15 seconds", async () => {
     vi.useFakeTimers();
     try {
-      const ping = vi.fn().mockResolvedValue(false);
-      const failure = expect(waitForRedis(ping)).rejects.toThrow(
-        /Redis did not respond/,
+      const start = performance.now();
+      const ready = waitForRedis(
+        async () => performance.now() - start >= 16_000,
       );
-      await vi.advanceTimersByTimeAsync(14000);
+      await vi.advanceTimersByTimeAsync(16_000);
+      await ready;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails startup with the last sanitized Redis error", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("connecting"))
+        .mockRejectedValue(
+          new Error("NOPERM for redis://example:placeholder@localhost"),
+        );
+      const failure = expect(waitForRedis(ping)).rejects.toThrow(
+        "Redis startup check failed: NOPERM for redis://***@localhost",
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
       await failure;
-      expect(ping).toHaveBeenCalledTimes(15);
     } finally {
       vi.useRealTimers();
     }

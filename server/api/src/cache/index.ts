@@ -122,8 +122,7 @@ export const createEphemeralRuntime = (
 
   return {
     mode: "redis",
-    ping: async () =>
-      client.status === "ready" && (await client.ping()) === "PONG",
+    ping: async () => (await client.ping()) === "PONG",
     cache,
     workers,
     notify,

@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import { serve } from "@hono/node-server";
 
 import { API_VERSION, createGradApp, createMetricsApp } from "./app.js";
-import { buildDependencies } from "./bootstrap.js";
+import { buildDependencies, waitForRedis } from "./bootstrap.js";
 import { reportIgnoredLocalIntegrations } from "./integrations/adapter.js";
 import { log, setLogComponent } from "./telemetry/log.js";
 import { parseServerEnvironment } from "./environment.js";
@@ -31,6 +31,17 @@ const main = async () => {
   // secrets): say how many, once.
   if (deps.integrations) await reportIgnoredLocalIntegrations(deps.store);
 
+  if (env.REDIS_REQUIRED_AT_STARTUP) {
+    try {
+      if (deps.ephemeral?.mode !== "redis") {
+        throw new Error("Redis startup check requires a Redis client.");
+      }
+      await waitForRedis(deps.ephemeral.ping);
+    } catch (error) {
+      await Promise.allSettled([deps.ephemeral?.close(), deps.store.close()]);
+      throw error;
+    }
+  }
   services.maintenance.start(env.MAINTENANCE_INTERVAL_MS);
 
   const server = serve({
