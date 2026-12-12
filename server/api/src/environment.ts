@@ -249,6 +249,7 @@ export const EnvironmentSchema = z.object({
     .default(DEFAULT_SETTINGS.ssePollMs),
   /** Optional Redis / Valkey Streams URL for cross-replica trainer SSE (`redis://` or `rediss://`); unset: in-memory bus. */
   REDIS_URL: optionalString,
+  REDIS_REQUIRED_AT_STARTUP: booleanFlag("false"),
   /** Optional PEM CA bundle path for `rediss://` connections. */
   REDIS_CA_FILE: optionalString,
   /** Serve Prometheus metrics at /metrics. */
@@ -480,6 +481,8 @@ export const parseServerEnvironment = (
 
   if (env.REDIS_URL) {
     validateRedisUrl(env.REDIS_URL);
+  } else if (env.REDIS_REQUIRED_AT_STARTUP) {
+    throw new Error("REDIS_REQUIRED_AT_STARTUP requires REDIS_URL.");
   }
 
   const consoleUrl = env.GRAD_CONSOLE_URL

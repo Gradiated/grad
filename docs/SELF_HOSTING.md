@@ -107,6 +107,7 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
 | `SSE_POLL_MS` | `2000` | Safety poll interval backing Postgres `LISTEN/NOTIFY` run event streams. |
 | `REDIS_URL` | none (in-memory) | Valkey/Redis 6.2+ URL (`redis://` or `rediss://`) for multi-replica API deployments (worker presence, caches, pub/sub, leader locks, and trainer SSE token streaming). |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require `REDIS_URL` and a successful PING before starting the API and maintenance. After 15 unsuccessful attempts, startup fails. Allow for one second between attempts and a two-second command timeout. Later outages leave the existing readiness and retry behavior unchanged. |
 | `REDIS_CA_FILE` | none | Optional PEM CA bundle for `rediss://` connections. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |

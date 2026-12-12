@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { createJwksCache, createVerifier } from "@gradiated/auth";
 
 import {
@@ -43,6 +45,17 @@ import { log } from "./telemetry/log.js";
 import { instrumentObjectStore } from "./telemetry/storage.js";
 import { buildWorkerAuthenticator } from "./worker-auth/index.js";
 
+export const waitForRedis = async (
+  ping: () => Promise<boolean>,
+): Promise<void> => {
+  // Use the shared command client. Cache reads treat connection errors as misses.
+  for (let attempt = 0; attempt < 15; attempt++) {
+    if (attempt > 0) await delay(1_000);
+    if (await ping().catch(() => false)) return;
+  }
+  throw new Error("Redis did not respond to PING during API startup.");
+};
+
 export const buildDependencies = async (
   env: ServerEnvironment,
 ): Promise<AppDependencies> => {
@@ -52,6 +65,15 @@ export const buildDependencies = async (
     caFile: env.REDIS_CA_FILE,
     clock,
   });
+  if (env.REDIS_REQUIRED_AT_STARTUP) {
+    try {
+      await waitForRedis(ephemeral.ping);
+    } catch (error) {
+      await ephemeral.close();
+      throw error;
+    }
+  }
+
   const store = createPostgresStore({
     connectionString: env.DATABASE_URL,
     clock,

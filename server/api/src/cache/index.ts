@@ -68,6 +68,7 @@ export {
  */
 export interface EphemeralRuntime {
   readonly mode: "redis" | "memory";
+  ping(): Promise<boolean>;
   readonly cache: CacheBackend;
   readonly workers: WorkerPresence;
   readonly notify: NotifyBus;
@@ -96,6 +97,7 @@ export const createEphemeralRuntime = (
 
     return {
       mode: "memory",
+      ping: async () => true,
       cache,
       workers,
       notify,
@@ -120,6 +122,8 @@ export const createEphemeralRuntime = (
 
   return {
     mode: "redis",
+    ping: async () =>
+      client.status === "ready" && (await client.ping()) === "PONG",
     cache,
     workers,
     notify,
