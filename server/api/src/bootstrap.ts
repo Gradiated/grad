@@ -25,6 +25,7 @@ import {
 } from "./cloud/integrations.js";
 import { createCloudTracesAdapter } from "./cloud/traces.js";
 import { createEphemeralRuntime } from "./cache/index.js";
+import { sanitizeRedisError } from "./cache/backend.js";
 import { createModelCatalog } from "./catalog.js";
 import { createDbAnchoredClock } from "./clock.js";
 import { resolveSettings, type AppDependencies } from "./deps.js";
@@ -42,6 +43,39 @@ import { createPostgresStore } from "./store/postgres/index.js";
 import { log } from "./telemetry/log.js";
 import { instrumentObjectStore } from "./telemetry/storage.js";
 import { buildWorkerAuthenticator } from "./worker-auth/index.js";
+
+export const waitForRedis = async (
+  ping: () => Promise<boolean>,
+): Promise<void> => {
+  const deadline = performance.now() + 30_000;
+  while (true) {
+    // Redis URL options can override the shared client's command timeout.
+    let timer: NodeJS.Timeout | undefined;
+    let reason: string;
+    try {
+      const pong = await Promise.race([
+        ping(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("PING timed out")), 2_000);
+        }),
+      ]);
+      if (pong) return;
+      reason = "unexpected PING response";
+    } catch (error) {
+      reason = sanitizeRedisError(error).message;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new Error(`Redis startup check failed: ${reason}`);
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(1_000, remaining)),
+    );
+  }
+};
 
 export const buildDependencies = async (
   env: ServerEnvironment,

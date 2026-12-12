@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { hashApiKey } from "../src/adapters.js";
-import { buildDependencies } from "../src/bootstrap.js";
+import { buildDependencies, waitForRedis } from "../src/bootstrap.js";
 import {
   isLoopbackHost,
   parseEvalWorkerEnvironment,
@@ -12,6 +12,83 @@ import { s3Target } from "./fixtures/s3.js";
 
 const ADMIN_HASH = hashApiKey("admin");
 const DB = { DATABASE_URL: "postgres://x", S3_BUCKET: "grad" };
+
+describe("Redis startup check", () => {
+  it("only accepts the opt-in with a configured URL", () => {
+    const env = { ...DB, AUTH_MODE: "none", REDIS_REQUIRED_AT_STARTUP: "true" };
+    expect(() => parseServerEnvironment(env)).toThrow(/requires REDIS_URL/);
+    expect(
+      parseServerEnvironment({ ...env, REDIS_URL: "redis://localhost" })
+        .REDIS_REQUIRED_AT_STARTUP,
+    ).toBe(true);
+  });
+
+  it("waits through a disconnected client and a failed PING", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi
+        .fn<() => Promise<boolean>>()
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error("disconnected"))
+        .mockResolvedValue(true);
+      const ready = waitForRedis(ping);
+      await vi.advanceTimersByTimeAsync(2000);
+      await ready;
+      expect(ping).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows reconnect backoff to extend past the first 15 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = performance.now();
+      const ready = waitForRedis(
+        async () => performance.now() - start >= 16_000,
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      await ready;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds startup even when the Redis client never settles a PING", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi.fn(() => new Promise<boolean>(() => {}));
+      const failure = expect(waitForRedis(ping)).rejects.toThrow(
+        "PING timed out",
+      );
+      await vi.advanceTimersByTimeAsync(32_000);
+      await failure;
+      expect(ping.mock.calls.length).toBeGreaterThan(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails startup with the last sanitized Redis error", async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("connecting"))
+        .mockRejectedValue(
+          new Error("NOPERM for redis://example:placeholder@localhost"),
+        );
+      const failure = expect(waitForRedis(ping)).rejects.toThrow(
+        "Redis startup check failed: NOPERM for redis://***@localhost",
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      await failure;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("parseServerEnvironment", () => {
   it("defaults to loopback, api_key auth and noop billing", () => {
@@ -24,6 +101,7 @@ describe("parseServerEnvironment", () => {
       PORT: 8787,
       AUTH_MODE: "api_key",
       BILLING_MODE: "noop",
+      REDIS_REQUIRED_AT_STARTUP: false,
       MAX_ATTEMPTS: 10,
     });
     expect(env.warnings).toEqual([]);
