@@ -991,7 +991,13 @@ class TrainerWorker:
         if pending is None:
             return
         # A signal handler must never try to acquire the progress waiter's lock.
-        while timeout is None and not pending.done() and not state.stop.is_set() and state.reclaim_deadline is None:
+        while timeout is None and not pending.done() and state.reclaim_deadline is None:
+            # Cancellation and budget stops can still export weights. Only reclaim
+            # bounds that lease check, and loss of ownership stops it immediately.
+            if state.lease_lost or state.handed_back or state.auth_error:
+                break
+            if state.stop.is_set() and not before_export:
+                break
             wait((pending,), timeout=0.1)
         if not quiet and (state.lease_lost or state.handed_back):
             raise LeaseLost()

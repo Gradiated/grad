@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import InvalidManifestError, SourceUnavailableError
-from .formats import FORMATS, is_otel, is_standard_layout, otel_attributes, otel_model
+from .formats import FORMATS, BinaryModelLabelError, is_otel, is_standard_layout
 from .providers import PROVIDERS, SyncEngine, build_provider
+from .providers.langfuse import _field as langfuse_field
 from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.posthog import PostHogProvider
 from .providers.merge_sync import Lookup, MergeSync
@@ -77,15 +78,12 @@ def _metadata_maps(row: dict[str, Any], name: str) -> dict[str, Any]:
 def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     if name == "otel":
-        attrs = otel_attributes(row)
-        if contains_binary(otel_model(attrs)):
-            return "binary_model_label"
-        return None  # parse_otel handles binary OTLP identifiers before text conversion.
+        return None  # parse_otel checks selected model values and binary OTLP identifiers.
     elif name in FORMATS:
         values = [row.get(k) for k in ("id", "session_id", "group_id", "scores")]
     elif name == "langfuse":
         # Langfuse preserves the selected model's type. Check it after provider mapping.
-        values = [row.get(k) for k in ("id", "traceId", "trace_id", "sessionId", "session_id", "scores")]
+        values = [langfuse_field(row, "traceId") or row.get("id"), langfuse_field(row, "sessionId"), row.get("scores")]
     elif name == "langsmith":
         extra = row.get("extra")
         if not isinstance(row.get("metadata"), dict) and isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
@@ -124,6 +122,8 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
             if reason := _binary_input_error(row, name):
                 return None, reason
         record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
+    except BinaryModelLabelError:
+        return None, "binary_model_label"
     except BinaryContentError:
         return None, "binary_content"
     if record is None:

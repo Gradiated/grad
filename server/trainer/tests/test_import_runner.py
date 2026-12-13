@@ -41,6 +41,30 @@ class ImportRunnerTests(TempDirCase):
                               ("gen_ai.request.model", {"data": b"private"})]}
         self.assertEqual(import_runner.parse_row(row), (None, "binary_model_label"))
 
+    def test_otel_empty_decoded_model_falls_back_in_order(self) -> None:
+        attrs = [
+            {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "q"}},
+            {"key": "gen_ai.request.model", "value": {"stringValue": ""}},
+            {"key": "gen_ai.response.model", "value": {"stringValue": "response"}},
+            {"key": "llm.model_name", "value": {"stringValue": "fallback"}},
+        ]
+        record, error = import_runner.parse_row({"attributes": attrs})
+        self.assertIsNone(error)
+        self.assertEqual(record["metadata"]["model"], "response")
+        attrs[2]["value"] = {"stringValue": ""}
+        self.assertEqual(import_runner.parse_row({"attributes": attrs})[0]["metadata"]["model"], "fallback")
+        attrs[2]["value"] = {"intValue": b"123"}
+        self.assertEqual(import_runner.parse_row({"attributes": attrs}), (None, "binary_model_label"))
+
+    def test_langfuse_files_validate_only_selected_ids(self) -> None:
+        row = {"input": "question", "id": b"unused", "traceId": "trace", "trace_id": b"unused",
+               "sessionId": "session", "session_id": b"unused"}
+        record, error = import_runner.parse_row(row, "langfuse")
+        self.assertIsNone(error)
+        self.assertEqual((record["id"], record["session_id"]), ("trace", "session"))
+        for value in ({"traceId": None}, {"sessionId": b"selected"}, {"traceId": b"selected"}):
+            self.assertEqual(import_runner.parse_row({**row, **value}, "langfuse"), (None, "binary_content"))
+
     def test_otel_model_precedence_before_decoding(self) -> None:
         for value in ({"intValue": b"123"}, {"intValue": b"private"}, {"intValue": None}):
             fields = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": "keep", "gen_ai.response.model": value}

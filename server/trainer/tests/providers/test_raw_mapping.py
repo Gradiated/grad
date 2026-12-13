@@ -205,6 +205,9 @@ class ManifestTests(unittest.TestCase):
                 {"metadata": pa.array([[("model", b"private")]], type=pa.map_(pa.string(), pa.binary()))},
                 {"metadata": pa.array([[(b"foo", "a"), (b"bar", "b")]], type=pa.map_(pa.binary(), pa.string()))},
                 {"input": [b"private"]},
+                {"input": [{"role": "user", "content": [{"type": "text", "text": b"private"}]}]},
+                {"output": [{"role": "assistant", "content": [{"type": "image_url", "image_url": b"private"}]}]},
+                {"input": [{"role": "assistant", "tool_calls": [{"function": {"arguments": b"private"}}]}]},
                 {"session_id": [b"private"]},
                 {"scores": [{"accuracy": b"private"}]},
             ]:
@@ -213,6 +216,13 @@ class ManifestTests(unittest.TestCase):
                 self.assertNotIn("private", str(error.exception))
 
             self.assertEqual(read(metadata=[{"photo": b"abc"}])["metadata"], {"photo": "<3 bytes omitted>"})
+            mixed = [{"type": "text", "text": "keep"}, {"type": "image", "data": b"unused"}]
+            row = read(input=[{"messages": [{"role": "user", "content": mixed}]}],
+                       output=[{"role": "assistant", "content": mixed}])
+            self.assertEqual(LangfuseProvider().to_record(row)["messages"], [
+                {"role": "user", "content": "keep"}, {"role": "assistant", "content": "keep"},
+            ])
+            self.assertEqual(row["output"]["content"][1]["data"], "<6 bytes omitted>")
             row = read(input=["question"], output=["answer"], attachment=[b"private"])
             self.assertEqual(row["attachment"], "<7 bytes omitted>")
             self.assertEqual(row["output"], "answer")

@@ -16,7 +16,9 @@ import json
 from decimal import Decimal
 from typing import Any, Callable
 
-from .records import NATIVE_FIELDS, check_content, coerce_messages, coerce_scores, message, record_metadata
+from .records import (
+    NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary, message, record_metadata,
+)
 
 _SHAREGPT_ROLES: dict[str, str] = {
     "human": "user",
@@ -289,8 +291,18 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     return messages
 
 
-def otel_model(attrs: dict[str, Any]) -> Any:
-    return attrs.get("gen_ai.request.model") or attrs.get("gen_ai.response.model") or attrs.get("llm.model_name")
+class BinaryModelLabelError(BinaryContentError):
+    """The selected model attribute contains bytes before OTLP decoding."""
+
+
+def _otel_model(attrs: dict[str, Any]) -> Any:
+    for key in _MODEL_KEYS:
+        value = attrs.get(key)
+        if contains_binary(value):
+            raise BinaryModelLabelError
+        if model := _otlp_value(value):
+            return model
+    return None
 
 
 def _otel_id(value: Any, width: int) -> str:
@@ -312,7 +324,7 @@ def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     span = row.get("span_id") or row.get("spanId")
     if span:
         record["id"] = _otel_id(span, 8)
-    model = _otlp_value(otel_model(attrs))
+    model = _otel_model(attrs)
     record["metadata"] = record_metadata("otel", model=str(model) if model else None)
     return record
 

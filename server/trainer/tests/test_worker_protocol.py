@@ -529,6 +529,37 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("progress"), [])
         self.assertEqual(srv.bodies("checkpoints"), [])
 
+    def test_ordinary_stop_waits_for_final_lease_reply_before_export(self) -> None:
+        for reason in ("cancelled", "budget"):
+            with self.subTest(reason=reason):
+                srv = self.server(jobs=[train_job()])
+                runner = StubRunner(steps=2, checkpoint_at=None)
+                worker = self.worker(srv, runner, heartbeat_interval_s=60)
+                pending = Future()
+                submit = worker._reports.submit
+                wait = worker_module.wait
+
+                def report(fn):
+                    if worker._current.step != 2:
+                        return submit(fn)
+                    worker._current.request_stop(reason)
+                    return pending
+
+                def reply(futures, timeout):
+                    if futures == (pending,):
+                        pending.set_exception(worker_module.LeaseLost())
+                    return wait(futures, timeout=timeout)
+
+                with mock.patch.object(worker._reports, "submit", side_effect=report), mock.patch.object(
+                    worker_module, "wait", side_effect=reply
+                ), mock.patch.object(worker_module, "_HAND_BACK_SETTLE_S", 0):
+                    result = worker.run_once()
+
+                self.assertEqual(result["status"], "lease_lost")
+                self.assertEqual(runner.exports, 0)
+                self.assertEqual(srv.bodies("uploads"), [])
+                self.assertEqual(srv.bodies("complete"), [])
+
     def test_final_background_progress_conflict_prevents_export(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=2, checkpoint_at=None)
