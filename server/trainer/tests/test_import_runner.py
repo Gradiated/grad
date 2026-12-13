@@ -6,10 +6,9 @@ import gzip
 import json
 import os
 import sys
-import types
 from unittest import mock
 
-from helpers import TempDirCase
+from helpers import TempDirCase, fake_hf_datasets
 
 from grad_trainer import import_runner
 from grad_trainer.errors import SourceUnavailableError
@@ -111,7 +110,7 @@ class ImportRunnerTests(TempDirCase):
             calls.append((repo, config, kwargs))
             return iter(rows)
 
-        fake = types.SimpleNamespace(load_dataset=load_dataset)
+        fake = fake_hf_datasets(load_dataset)
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
             summary, batches = self.run_import(
                 {"type": "hf", "repo": "org/chats", "split": "train_sft", "messages": "conv", "limit": 3}
@@ -210,7 +209,7 @@ class ImportRunnerTests(TempDirCase):
                 self.run_import({"type": "hf", "repo": "org/chats"})
 
     def test_huggingface_nested_columns_expanded_fields_and_auto_detect(self) -> None:
-        fake = types.SimpleNamespace(load_dataset=lambda *a, **k: iter([]))
+        fake = fake_hf_datasets(lambda *a, **k: iter([]))
         with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
             # 1. Dotted nested paths + system + prompt/completion + label + id/group_id/session_id + metadata
             nested_rows = [
