@@ -649,7 +649,38 @@ class MergeSyncTests(unittest.TestCase):
              "model": "model", "usage_details": {"input": 42}},
         ])
 
-    def test_sampled_out_manifest_hides_stored_trace_before_mapping_binary_update(self):
+    def test_sampling_down_preserves_valid_updates_for_replay(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([trace("t")], [score("t", 0.1)]))
+        rid, = dataset.records
+        dataset.records[rid]["scores"]["local"] = 0.6
+        edit = {**trace("t"), "input": "edited", "updatedAt": iso(NOW + timedelta(minutes=1))}
+        fresh = Provider([edit], [score("t", 0.9, edited=1)])
+        result = dataset.sync(self.path, fresh, full=True, sample_rate=0.0, now=NOW + timedelta(minutes=3))
+        self.assertEqual(result.sampled_out_rows, 1)
+        self.assertFalse(passes_score_filter(record_to_row(dataset.records[rid], 0)))
+        dataset.sync(self.path, Provider(), replay=True)
+        restored = dataset.records[rid]
+        self.assertTrue(passes_score_filter(record_to_row(restored, 0)))
+        self.assertEqual(restored["messages"][0]["content"], "edited")
+        self.assertEqual(restored["scores"], {"review": 0.9, "local": 0.6})
+
+    def test_sampling_down_keeps_a_pending_root_completed_by_the_last_page(self):
+        dataset = Dataset()
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "input": "edited", "usage_details": {"input": b"unused"}},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
+             "model": "model", "usage_details": {"input": 42}},
+        ])
+        self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+        self.assertFalse(sync(dataset, sample_rate=0.0).has_more)
+        record, = dataset.records.values()
+        self.assertFalse(passes_score_filter(record_to_row(record, 0)))
+        self.assertNotIn("pending_observations", record["raw"])
+        self.assertEqual(record["messages"][0]["content"], "edited")
+        self.assertEqual(record["metrics"]["input_tokens"], 42)
+
+    def test_sampled_out_manifest_hides_stored_trace_on_invalid_binary_update(self):
         dataset = Dataset()
         dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}], [score("t", 0.8)]))
         rid, = dataset.records
@@ -666,7 +697,7 @@ class MergeSyncTests(unittest.TestCase):
             self.assertEqual(record[field], before[field])
         self.assertEqual(sync(dataset, sample_rate=0.0).records, 0)
 
-    def test_sampling_out_a_pending_manifest_hides_our_trace_without_remapping(self):
+    def test_sampling_out_an_incomplete_manifest_preserves_the_committed_trace(self):
         for existing in (True, False):
             with self.subTest(existing=existing):
                 dataset = Dataset()

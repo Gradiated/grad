@@ -514,20 +514,9 @@ class MergeSync:
     ) -> Raw | None:
         raw = (old or {}).get("raw")
         batches = _pending_batches(raw)
-        # A retry maps committed data only. Sampling out can retire a pending
-        # batch even if no subsequent page will visit the trace.
-        batch = self.manifest_batch if not cap_retry or excluded == "sample" else None
+        # A cap retry maps committed data only.
+        batch = None if cap_retry else self.manifest_batch
         pending = batches.pop(batch, None) if batch else None
-        if excluded == "sample" and old:
-            # Sampling depends only on identity. Hide our committed snapshot
-            # without mapping excluded objects or replacing stored feedback.
-            cleaned = self._retire_pending(rid, old, batches, None) if pending else old
-            prior = cleaned.get("metadata") or {}
-            if prior.get(OWNER, self.scope) != self.scope:
-                return cleaned if pending else None
-            hidden = {"provider_pending": True, "provider_excluded": "sample", "provider_snapshot": True}
-            metadata = {**prior, POLICY: self.policy, SCORE_FILTER: hidden}
-            return {**cleaned, "metadata": metadata} if pending or metadata != prior else None
         old_objects = read_objects(raw)
         if batch and self.scope:
             # A new export replaces this source's abandoned batch only.
@@ -537,7 +526,8 @@ class MergeSync:
         try:
             record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
         except BinaryObservationError as error:
-            if not batch or not self.more_observations or (raw is not None and not isinstance(raw, dict)):
+            if (excluded == "sample" or not batch or not self.more_observations
+                    or (raw is not None and not isinstance(raw, dict))):
                 raise
             # Keep incomplete objects out of the committed mapping. Existing
             # visible content and feedback stay usable until a later page
@@ -685,12 +675,38 @@ class MergeSync:
                 ]
             )
 
+    def _sampled_record(self, rid: str, objects: list[ProviderObject], old: Raw, cap_retry: bool) -> Raw | None:
+        # Retire only this manifest's incomplete batch, even on a cap retry
+        # that will never see another page for the trace.
+        batches = _pending_batches(old.get("raw"))
+        pending = batches.pop(self.manifest_batch, None)
+        cleaned = self._retire_pending(rid, old, batches, None) if pending else old
+        prior = cleaned.get("metadata") or {}
+        if prior.get(OWNER, self.scope) != self.scope:
+            return cleaned if pending else None
+        if not cap_retry and not self.source.get("replay"):
+            # Keep valid incoming revisions and feedback available for replay.
+            # An excluded update that cannot map must not block the manifest.
+            try:
+                if pending:
+                    objects = self.provider.merge_objects(read_objects(pending), objects)
+                updated = self._candidate(rid, objects, cleaned, "sample")
+            except (BinaryObservationError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                updated = None
+            if updated is not None:
+                return updated
+        hidden = {"provider_pending": True, "provider_excluded": "sample", "provider_snapshot": True}
+        metadata = {**prior, POLICY: self.policy, SCORE_FILTER: hidden}
+        return {**cleaned, "metadata": metadata} if pending or metadata != prior else None
+
     def _guarded(
         self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None,
         *, cap_retry: bool = False,
     ) -> Raw | None:
         """``_candidate``, skipping a record whose provider data the mapper can't read."""
         try:
+            if excluded == "sample" and old:
+                return self._sampled_record(rid, objects, old, cap_retry)
             return self._candidate(rid, objects, old, excluded, cap_retry=cap_retry)
         except BinaryObservationError:
             if isinstance(self.provider, LangfuseManifestProvider):

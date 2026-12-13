@@ -366,6 +366,37 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
             _parquet_object({**score, "updated_at": "invalid"}, "scores", "row 0")
 
+    def test_parquet_score_payload_requires_a_supported_trace(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for target in ({"subject": {"kind": "session", "id": "s"}, "trace_id": "shadowed"},
+                       {"subject": {"kind": "observation"}}, {"trace_id": ""}):
+            for kind in ("NUMERIC", "CORRECTION", b"unused"):
+                with self.subTest(target=target, kind=kind):
+                    raw = {**target, "data_type": kind, "value": b"unused", "name": "review"}
+                    row = _parquet_object(raw, "scores", "row 1")
+                    self.assertIsNone(provider.score_object(row))
+                    self.assertEqual(row["value"], "<6 bytes omitted>")
+        for subject in ({"kind": b"bad"}, {"kind": "trace", "id": b"bad"}):
+            with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                _parquet_object({"subject": subject}, "scores", "row 2")
+
+    def test_parquet_observation_root_supersedes_trace_before_time_selection(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        row = _parquet_object({"id": "trace", "project_id": "project", "updated_at": iso(NOW),
+                               "start_time": b"unused", "input": "fallback"}, "observations_v2", "row 2")
+        fallback, preferred = provider.trace_object(row), provider.trace_object(root())
+        for pair in ([fallback, preferred], [preferred, fallback]):
+            record = provider.map_objects(pair)
+            self.assertEqual(record["timestamp"], iso(NOW))
+            self.assertEqual(record["messages"][0]["content"], "Question")
+            self.assertEqual(provider.map_objects(read_objects(json.loads(json.dumps(record["raw"])))), record)
+        with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 2"):
+            provider.map_trace([fallback])
+
     def test_parquet_score_uses_only_selected_subject_identity(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

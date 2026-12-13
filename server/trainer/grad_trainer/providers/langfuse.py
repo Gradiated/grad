@@ -164,14 +164,7 @@ class LangfuseProvider(Provider):
         return self.provider_object(raw, trace_id, kind, omissions=omissions)
 
     def score_trace_id(self, raw: Raw) -> str | None:
-        subject = raw.get("subject")
-        if isinstance(subject, dict):
-            if subject.get("kind") == "trace":
-                return identifier(subject.get("id"))
-            if subject.get("kind") == "observation":
-                return identifier(subject.get("traceId"))
-            return None
-        return identifier(_field(raw, "traceId"))
+        return identifier(_score_target(raw))
 
     def object_time(self, obj: ProviderObject) -> str | None:
         raw = obj.payload
@@ -183,7 +176,10 @@ class LangfuseProvider(Provider):
         if not roots:
             return None
 
-        root = min(roots, key=lambda obj: (obj.kind != "observation", self.object_time(obj) or "", obj.id))
+        # A v1 trace is only a fallback. Its timestamp cannot break a tie
+        # between v2 observation roots and may be absent from the export.
+        preferred = [obj for obj in roots if obj.kind == "observation"]
+        root = min(preferred or roots, key=lambda obj: (self.object_time(obj) or "", obj.id))
         record = self.to_record(root.payload)
         generations = [obj for obj in observations if _is_generation(obj.payload)]
         candidate = _apply_metrics(record, root, generations)
@@ -277,6 +273,17 @@ def _io(value: Any) -> Any:
             return value
         return parsed if parsed != "" else None
     return value
+
+
+def _score_target(raw: Raw) -> Any:
+    subject = raw.get("subject")
+    if isinstance(subject, dict):
+        if subject.get("kind") == "trace":
+            return subject.get("id")
+        if subject.get("kind") == "observation":
+            return subject.get("traceId")
+        return None
+    return _field(raw, "traceId")
 
 
 def _score_type(raw: Raw) -> str:

@@ -15,8 +15,8 @@ import pyarrow as pa
 from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import BinaryContentError, check_content, contains_binary, score_value
 from ..sources import Row, file_rows, json_safe
-from .base import REVISION_FIELDS, Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
+from .base import REVISION_FIELDS, Page, Raw, SourceSpec, identifier, iso, parse_time
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_target, _score_type, _score_value
 from .raw import FIELDS_LIMITED, OmittedBytes, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -195,16 +195,6 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
         # Manifest scores use the file cursor. Only revision lookup can
         # select their timestamp. The mapper checks observation root times.
         yield _field(row, "dataType")
-        subject = row.get("subject")
-        if isinstance(subject, dict):
-            kind = subject.get("kind")
-            yield kind
-            if kind == "trace":
-                yield subject.get("id")
-            elif kind == "observation":
-                yield subject.get("traceId")
-        else:
-            yield _field(row, "traceId")
     else:
         yield _field(row, "traceId")
         yield _field(row, "isRootObservation")
@@ -233,7 +223,16 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
         for field, alias in FILE_ALIASES.items():
             if field in row and contains_binary(row.get(alias)):
                 del row[alias]
-        if any(contains_binary(value) for value in _selected_fields(row, table)):
+        # Unsupported subjects never enter the spool. Check the actual
+        # identity before a size marker could turn bytes into a valid ID.
+        skipped_score = False
+        if table == "scores":
+            subject = row.get("subject")
+            target = _score_target(row)
+            if contains_binary(target) or (isinstance(subject, dict) and contains_binary(subject.get("kind"))):
+                raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
+            skipped_score = identifier(target) is None
+        if not skipped_score and any(contains_binary(value) for value in _selected_fields(row, table)):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
             # Use the same selection as the mapper before replacing raw bytes
@@ -244,7 +243,7 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
                 return marker
 
             safe = json_safe(row, marker=omitted)
-            if table == "scores":
+            if table == "scores" and not skipped_score:
                 kind = _score_type(row)
                 if kind == "CORRECTION":
                     check_content(_score_value(row))
