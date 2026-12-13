@@ -464,8 +464,14 @@ class _JobState:
     reclaim_deadline: float | None = None
     emergency: bool = False
     handed_back: bool = False
+    hand_back_started: bool = False
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
+
+    def mark_hand_back(self) -> None:
+        # Training can reach trackers.finish as soon as it sees handed_back.
+        self.final_status = "abandoned"
+        self.handed_back = True
 
     def request_stop(self, reason: str) -> None:
         # A heartbeat or pending progress reply can carry a spending stop
@@ -698,7 +704,7 @@ class TrainerWorker:
         if state is None:
             return
         with self._lock:
-            if state.reclaim_deadline is not None or state.handed_back:
+            if state.reclaim_deadline is not None or state.handed_back or state.completing:
                 return
             grace = self.reclaim_grace_s if grace_s is None else grace_s
             now = time.monotonic()
@@ -725,7 +731,7 @@ class TrainerWorker:
                 self._arm_deadline(state, grace)
                 return
             _log(f"job {state.job_id}: compute reclaimed; no time to checkpoint in phase {state.phase}; handing it back now", "warn", phase=state.phase, grace_s=round(grace))
-            state.handed_back = True
+            state.mark_hand_back()
             state.request_stop("reclaimed")
         # Too little time to save: hand the attempt back now (off the signal handler).
         threading.Thread(target=self._hand_back, args=(state,), daemon=True).start()
@@ -741,7 +747,7 @@ class TrainerWorker:
                 if self._current is not state or state.handed_back or state.completing:
                     return
                 _log(f"job {state.job_id}: the {grace:.0f}s grace ran out mid-{state.phase}; handing it back")
-                state.handed_back = True
+                state.mark_hand_back()
                 state.request_stop("reclaimed")
             self._hand_back(state)
 
@@ -760,10 +766,14 @@ class TrainerWorker:
     ) -> dict[str, Any]:
         """Close the attempt with a bounded wait for the last progress reply.
         Requeue interrupted work unless training must stay stopped for billing."""
-        state.handed_back = True
+        with self._lock:
+            if state.hand_back_started:
+                return {"job_id": state.job_id, "status": "handed_back"}
+            state.hand_back_started = True
+            state.mark_hand_back()
         self.telemetry.set_phase("completing")
         try:
-            self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
+            self._settle_progress(state, quiet=True, hand_back=True)
             payload: dict[str, Any] = {"tokens_processed": state.max_tokens}
             if state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
                 # The server accepts a checkpoint without an exported artifact.
@@ -980,7 +990,7 @@ class TrainerWorker:
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
         if state.progress is not None:
-            # A stop interrupted the wait. Keep the outstanding lease reply for
+            # Reclaim interrupted the wait. Keep the outstanding lease reply for
             # final settlement. Hand-back still carries this step's max_tokens.
             return True
 
@@ -996,44 +1006,43 @@ class TrainerWorker:
         return state.stop.is_set()
 
     def _settle_progress(
-        self, state: _JobState, *, quiet: bool = False, timeout: float | None = None, before_export: bool = False
+        self, state: _JobState, *, quiet: bool = False, hand_back: bool = False, before_export: bool = False
     ) -> None:
-        """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
-        answer. ``quiet``: only wait (the job is ending; its /complete gets the final word)."""
+        """Settle an in-flight report. Hand-back has its own bounded wait for
+        spending stops, even when the time available for a checkpoint ran out."""
         pending = state.progress
         if pending is None:
             return
         # A signal handler must never try to acquire the progress waiter's lock.
-        while timeout is None and not pending.done() and state.reclaim_deadline is None:
-            # Cancellation and budget stops can still export weights. Only reclaim
-            # bounds that lease check, and loss of ownership stops it immediately.
+        while not hand_back and not pending.done() and state.reclaim_deadline is None:
+            # Ordinary stops still submit the last trained step in order.
             if state.lease_lost or state.handed_back or state.auth_error:
                 break
-            # Ordinary stops must drain trackers.log before trackers.finish.
-            # A reclaim can still interrupt this wait on the next iteration.
-            if state.stop.is_set() and not (before_export or quiet):
-                break
             wait((pending,), timeout=0.1)
+        if quiet and state.handed_back and not hand_back:
+            return  # The hand-back thread owns the final reply.
         if not quiet and (state.lease_lost or state.handed_back):
             raise LeaseLost()
         if not quiet and state.auth_error:
             raise state.auth_error
-        if not pending.done() and timeout is None:
-            if not (quiet or before_export):
-                return  # Keep the emergency checkpoint independent of the progress POST.
-            timeout = _HAND_BACK_SETTLE_S
-        if state.reclaim_deadline is not None:
+        if not pending.done() and not (quiet or before_export):
+            return  # Keep the emergency checkpoint independent of the progress POST.
+        timeout = _HAND_BACK_SETTLE_S if hand_back or not pending.done() else None
+        if not hand_back and state.reclaim_deadline is not None:
             remaining = max(0.0, state.reclaim_deadline - time.monotonic())
-            timeout = min(_HAND_BACK_SETTLE_S if timeout is None else timeout, remaining)
-        state.progress = None
+            timeout = min(_HAND_BACK_SETTLE_S, remaining)
+        retain_for_hand_back = False
         try:
             resp = pending.result(timeout=timeout)
-        except FutureTimeout:
-            if before_export and state.reclaim_deadline is not None:
+        except FutureTimeout as exc:
+            # A TimeoutError raised by the report itself is a completed attempt.
+            report_timed_out = pending.done() and not pending.cancelled() and pending.exception() is exc
+            if before_export and timeout is not None and not report_timed_out:
+                retain_for_hand_back = timeout < _HAND_BACK_SETTLE_S or pending.done()
                 if state.handed_back or state.lease_lost:
                     raise LeaseLost()
                 raise _HandBack()
-            if timeout is None:
+            if report_timed_out or timeout is None:
                 _log("progress report timed out", "warn")
             else:
                 _log(f"progress report still in flight after {timeout:.0f}s; not waiting for it", "warn")
@@ -1045,8 +1054,14 @@ class TrainerWorker:
         except Exception as exc:  # the server, the network, a tracker: the step stays reported locally
             _log(f"progress report skipped: {exc}", "warn")
             return
-        if resp.get("should_stop"):
-            state.request_stop(str(resp.get("stop_reason") or "cancelled"))
+        else:
+            if resp.get("should_stop"):
+                state.request_stop(str(resp.get("stop_reason") or "cancelled"))
+        finally:
+            # Keep the future visible to the deadline thread until the reply
+            # has been applied. A shorter export wait can expire before it arrives.
+            if not retain_for_hand_back and state.progress is pending:
+                state.progress = None
 
     def _tracker_warning(self, state: _JobState, run: dict[str, Any], message: str) -> None:
         _log(f"run {run.get('id')}: {message}", "warn")
@@ -1336,9 +1351,11 @@ class TrainerWorker:
         self._settle_progress(state, quiet=True)
         if isinstance(payload.get("error"), str):
             payload = {**payload, "error": logs.redact_secrets(payload["error"])[:4000]}
-        state.final_status = str(payload.get("status") or "failed")
         with self._lock:
+            if state.handed_back or state.lease_lost:
+                raise LeaseLost()
             state.completing = True
+            state.final_status = str(payload.get("status") or "failed")
             setup_progress = state.setup_progress
         if setup_progress is not None:
             setup_progress.stop()
@@ -1413,6 +1430,8 @@ class TrainerWorker:
         )
         try:
             return self._train(job, run, state, job_dir, records, resume, base, runner, trackers)
+        except _HandBack:
+            return self._hand_back(state)
         finally:
             self._settle_progress(state, quiet=True)  # its trackers.log goes before finish
             trackers.finish(state.final_status)
@@ -1551,8 +1570,14 @@ class TrainerWorker:
             # reported step and must settle its lease before exporting weights.
             before_export = phase == "evaluating" and step == state.step
             state.step = step
-            # Apply completed lease replies before periodic and final saves.
-            if phase in ("checkpointing", "evaluating"):
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
+            if before_export and state.emergency:
+                # The runner can skip a checkpoint already saved at this step.
+                raise _HandBack()
+            # Periodic saves and evaluations consume only completed replies.
+            pending = state.progress
+            if before_export or (phase in ("checkpointing", "evaluating") and pending is not None and pending.done()):
                 self._settle_progress(state, before_export=before_export)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()
@@ -1618,6 +1643,10 @@ class TrainerWorker:
 
         tokens = max(int(output.tokens_processed or 0), state.max_tokens)
         state.max_tokens = tokens
+        if state.lease_lost or state.handed_back:
+            raise LeaseLost()
+        if state.emergency:
+            return self._hand_back(state)
         self._settle_progress(state, before_export=True)
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
@@ -1625,6 +1654,8 @@ class TrainerWorker:
         if status == "cancelled" and state.stop_reason == "reclaimed":
             status = "abandoned"
         elif status == "cancelled" and state.stop_reason in ("budget", "insufficient_balance"):
+            if state.reclaim_deadline is not None:
+                return self._hand_back(state)
             # Out of workspace balance completes like the run's own cap: resumable.
             status = "stopped_budget"
 

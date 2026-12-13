@@ -171,8 +171,14 @@ class TransformTests(unittest.TestCase):
     def test_unknown_benchmark_and_changed_columns_fail_clearly(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'not_a_real_benchmark'"):
             benchmarks.to_record("not_a_real_benchmark", {}, 0)
-        with self.assertRaisesRegex(SourceUnavailableError, "expected columns"):
+        with self.assertRaisesRegex(SourceUnavailableError, "missing field 'choices'.*expected columns"):
             benchmarks.to_record("mmlu", {"question": "q"}, 3)
+        with self.assertRaisesRegex(SourceUnavailableError, "missing field 'question'"):
+            benchmarks.to_record("gsm8k", {"answer": "42"}, 0)
+        with mock.patch.dict(benchmarks.TRANSFORMS, {"gsm8k": mock.Mock(side_effect=KeyError("private-key"))}):
+            with self.assertRaisesRegex(SourceUnavailableError, "KeyError") as error:
+                benchmarks.to_record("gsm8k", {}, 0)
+            self.assertNotIn("private-key", str(error.exception))
         # Negative and out-of-range indices must fail rather than wrap around LETTERS[-1]
         for bad_idx in (-1, 4):
             with self.assertRaises(SourceUnavailableError):

@@ -577,6 +577,166 @@ class WorkerProtocolTests(unittest.TestCase):
                     self.assertEqual(complete["stop_reason"], reason)
                     self.assertNotIn("reason", complete)
 
+    def test_reclaim_without_a_new_checkpoint_does_not_export_on_a_spending_stop(self) -> None:
+        for reason in ("budget", "insufficient_balance"):
+            for final_phase in (True, False):
+                with self.subTest(reason=reason, final_phase=final_phase):
+                    srv = self.server(jobs=[train_job()])
+                    runner = StubRunner(steps=1, checkpoint_at=None)
+                    worker = self.worker(srv, runner, heartbeat_interval_s=60)
+                    run = runner.run
+
+                    def interrupt(*args, callbacks, **kwargs):
+                        step = callbacks.on_step
+                        phase = callbacks.on_phase
+
+                        def reclaim(metric):
+                            worker.request_shutdown(grace_s=30)
+                            worker._current.request_stop(reason)
+                            return step(metric)
+
+                        callbacks.on_step = reclaim
+                        callbacks.on_checkpoint = lambda *args: None  # already saved
+                        callbacks.on_phase = lambda name, n: phase(name, n) if final_phase or name != "evaluating" else None
+                        return run(*args, callbacks=callbacks, **kwargs)
+
+                    with mock.patch.object(runner, "run", side_effect=interrupt):
+                        worker.run_once()
+
+                    self.assertEqual(runner.exports, 0 if final_phase else 1)
+                    self.assertEqual(srv.bodies("uploads"), [])
+                    complete, = srv.bodies("complete")
+                    self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", reason))
+                    self.assertEqual(complete["tokens_processed"], 100)
+
+    def test_periodic_phases_consume_only_finished_reports(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+
+        def periodic(*args, callbacks, **kwargs):
+            state = worker._current
+            pending = state.progress = Future()
+            with mock.patch.object(worker_module, "wait", side_effect=AssertionError("waited for progress")):
+                callbacks.on_phase("checkpointing", 1)
+                callbacks.on_phase("evaluating", 2)
+                self.assertIs(state.progress, pending)
+                pending.set_result({})
+                callbacks.on_phase("checkpointing", 2)
+                self.assertIsNone(state.progress)
+            return run(*args, callbacks=callbacks, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=periodic):
+            self.assertEqual(worker.run_once()["status"], "completed")
+
+    def test_tracker_sees_preemption_while_hand_back_waits_for_progress(self) -> None:
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                srv = self.server(jobs=[train_job()])
+                worker = self.worker(srv, heartbeat_interval_s=60)
+                pending = Future()
+                waiting = threading.Event()
+                completed = threading.Event()
+                result = pending.result
+                post = worker._post
+
+                def delayed(timeout=None):
+                    waiting.set()
+                    return result(timeout=timeout)
+
+                def observe(state, suffix, *args, **kwargs):
+                    response = post(state, suffix, *args, **kwargs)
+                    if suffix == "complete":
+                        completed.set()
+                    return response
+
+                def interrupt(job, run, state, *args):
+                    state.progress = pending
+                    if expired:
+                        state.reclaim_deadline = time.monotonic()
+                        worker._arm_deadline(state, 0)
+                    else:
+                        worker.request_shutdown(grace_s=0)
+                    if waiting.wait(3):
+                        raise worker_module.LeaseLost()
+                    raise AssertionError("hand-back did not start")
+
+                def finish(status):
+                    pending.set_result({"should_stop": True, "stop_reason": "insufficient_balance"})
+
+                with mock.patch.object(pending, "result", side_effect=delayed), mock.patch.object(
+                    worker, "_post", side_effect=observe
+                ), mock.patch.object(worker, "_train", side_effect=interrupt), mock.patch.object(
+                    worker_module.Loggers, "finish", side_effect=finish
+                ) as tracker:
+                    self.assertEqual(worker.run_once()["status"], "handed_back")
+                    self.assertTrue(completed.wait(3))
+
+                tracker.assert_called_once_with("abandoned")
+                complete, = srv.bodies("complete")
+                self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
+
+    def test_short_export_wait_preserves_reply_for_hand_back(self) -> None:
+        srv = self.server(jobs=[])
+        worker = self.worker(srv)
+        pending = Future()
+        state = worker_module._JobState(job_id="j1", attempt=1, progress=pending, reclaim_deadline=time.monotonic())
+        with self.assertRaises(worker_module._HandBack):
+            worker._settle_progress(state, before_export=True)
+        pending.set_result({"should_stop": True, "stop_reason": "budget"})
+        worker._hand_back(state)
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "budget"))
+
+    def test_expired_checkpoint_deadline_still_settles_spending_stop(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="j1", attempt=1, reclaim_deadline=time.monotonic() - 1)
+        state.request_stop("reclaimed")
+        pending = state.progress = Future()
+        observed = []
+
+        def delayed(timeout=None):
+            observed.append((state.handed_back, state.final_status, timeout))
+            if not timeout:
+                raise TimeoutError
+            return {"should_stop": True, "stop_reason": "insufficient_balance"}
+
+        with mock.patch.object(pending, "result", side_effect=delayed):
+            worker._hand_back(state)
+
+        self.assertEqual(observed, [(True, "abandoned", worker_module._HAND_BACK_SETTLE_S)])
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
+
+    def test_ordinary_stop_during_previous_report_keeps_final_metric(self) -> None:
+        for reason in ("budget", "cancelled"):
+            with self.subTest(reason=reason):
+                srv = self.server(jobs=[])
+                worker = self.worker(srv)
+                state = worker_module._JobState(job_id="j1", attempt=1)
+                pending = state.progress = Future()
+                trackers = mock.Mock()
+                metric = {"step": 3, "tokens": 300, "loss": 0.1, "eval_metrics": {"score": 0.8}}
+                wait = worker_module.wait
+
+                def stop(futures, timeout):
+                    if futures != (pending,):
+                        return wait(futures, timeout=timeout)
+                    if not state.stop.is_set():
+                        state.request_stop(reason)
+                    else:
+                        pending.set_result({})
+
+                with mock.patch.object(worker_module, "wait", side_effect=stop):
+                    self.assertTrue(worker._report_step(state, trackers, metric))
+
+                trackers.log.assert_called_once()
+                report, = srv.bodies("progress")
+                self.assertEqual(report["metric"], trackers.log.call_args.args[0])
+                self.assertEqual(report["metric"]["eval_metrics"], metric["eval_metrics"])
+
     def test_reclaim_honors_balance_reply_received_during_hand_back(self) -> None:
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv)

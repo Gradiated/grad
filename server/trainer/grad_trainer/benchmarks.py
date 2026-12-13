@@ -237,6 +237,15 @@ TRANSFORMS: dict[str, Callable[[Mapping[str, Any], int], dict[str, Any]]] = {
 }
 
 
+# Report only schema names used by the built-in transforms. Exception messages
+# and arbitrary keys from nested mappings can contain row data.
+_BENCHMARK_FIELDS = {
+    "answer", "answerKey", "choices", "ctx", "endings", "instruction_id_list",
+    "kwargs", "label", "labels", "mc1_targets", "option1", "option2", "options",
+    "passage", "problem", "prompt", "question", "question_stem", "sentence", "text",
+}
+
+
 def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
     transform = TRANSFORMS.get(name)
     if transform is None:
@@ -244,7 +253,10 @@ def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
     try:
         return transform(row, index)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
+        detail = type(exc).__name__
+        if isinstance(exc, KeyError) and exc.args and type(exc.args[0]) is str and exc.args[0] in _BENCHMARK_FIELDS:
+            detail = f"missing field '{exc.args[0]}'"
         raise SourceUnavailableError(
-            f"Benchmark '{name}' has an invalid benchmark row at index {index} ({type(exc).__name__}). "
+            f"Benchmark '{name}' has an invalid benchmark row at index {index} ({detail}). "
             "Check the expected columns and values against the pinned revision."
         ) from None
