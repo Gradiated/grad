@@ -526,44 +526,63 @@ jobs:
           helm template grad "$chart" "${workers[@]}" | grep -qF '{name: GRAD_RECLAIM_GRACE_SECONDS, value: "270"}' || { echo "the train pool must reclaim with its grace less 30 s"; exit 1; }
           [[ $(helm template grad "$chart" "${workers[@]}" --set workers.import.enabled=false --set workers.train.env.GRAD_RECLAIM_GRACE_SECONDS=25 | grep -c 'name: GRAD_RECLAIM_GRACE_SECONDS') == 1 ]] || { echo "env.GRAD_RECLAIM_GRACE_SECONDS must replace the chart's"; exit 1; }
           # Only the API tag changes within the same chart version.
+          reviewed=$(sed -n 's/^version: //p' "$chart/Chart.yaml")
+          version=(--set-string evals.workerImageTagChartVersion="$reviewed")
+          refuses "an eval override without a reviewed chart version" "${workers[@]}" --set-string evals.workerImageTag=prev
+          [[ $out == *evals.workerImageTagChartVersion* ]] || { echo "Expected an eval chart version error"; exit 1; }
           for pin in prev "prev@sha256:$(printf '%064d' 1)"; do
             helm template grad "$chart" "${workers[@]}" --set-string api.image.tag="$pin" > "$RUNNER_TEMP/workers.yaml"
             grep -Fq "image: \"docker.io/gradiated/grad-server:$pin\"" "$RUNNER_TEMP/workers.yaml" || {
               echo "Expected the default eval image to follow api.image.tag=$pin"; exit 1
             }
-            helm template grad "$chart" "${workers[@]}" --set-string api.image.tag=next --set-string evals.workerImageTag="$pin" > "$RUNNER_TEMP/pinned.yaml"
+            helm template grad "$chart" "${workers[@]}" --set-string api.image.tag=next "${version[@]}" --set-string evals.workerImageTag="$pin" > "$RUNNER_TEMP/pinned.yaml"
             diff -u "$RUNNER_TEMP/workers.yaml" "$RUNNER_TEMP/pinned.yaml" || {
               echo "Changing only the API tag changed workers pinned to $pin"; exit 1
             }
           done
           for template in api-deployment migrations-job; do
             helm template grad "$chart" --set storage.s3Bucket=a --set secrets.databaseUrl="$db" \
-              --show-only "templates/$template.yaml" --set-string api.image.tag=next,evals.workerImageTag=prev > "$RUNNER_TEMP/$template.yaml"
+              --show-only "templates/$template.yaml" "${version[@]}" --set-string api.image.tag=next,evals.workerImageTag=prev > "$RUNNER_TEMP/$template.yaml"
             grep -Fq 'image: "docker.io/gradiated/grad-server:next"' "$RUNNER_TEMP/$template.yaml" || {
               echo "Expected $template to follow the API tag with a pinned eval image"; exit 1
             }
           done
-          # A chart upgrade preserves the image pin but updates worker pod labels.
+          grep -Fxq '    grad.gradiated.com/eval-image-override: "docker.io/gradiated/grad-server:prev"' "$RUNNER_TEMP/api-deployment.yaml" || {
+            echo "Expected a visible eval image override on the API Deployment"; exit 1
+          }
+          # Reusing a reviewed pin on another chart version must fail even when both tags match.
           upgraded="$RUNNER_TEMP/upgraded"
           cp -rL "$chart" "$upgraded"
           sed -i -e 's/^version: .*/version: 99.0.0/' -e 's/^appVersion: .*/appVersion: "99.0.0"/' "$upgraded/Chart.yaml"
-          helm template grad "$upgraded" "${workers[@]}" --set-string api.image.tag=next --set-string evals.workerImageTag=prev > "$RUNNER_TEMP/upgraded.yaml"
+          for api in prev next; do
+            if out=$(helm template grad "$upgraded" "${workers[@]}" "${version[@]}" --set-string api.image.tag="$api",evals.workerImageTag=prev 2>&1); then
+              echo "The upgraded chart accepted the old eval pin"; exit 1
+            fi
+            [[ $out == *evals.workerImageTagChartVersion* ]] || { echo "Expected a stale eval chart version error"; exit 1; }
+          done
+          helm template grad "$upgraded" "${workers[@]}" --set-string api.image.tag=next,evals.workerImageTag=prev,evals.workerImageTagChartVersion=99.0.0 > "$RUNNER_TEMP/upgraded.yaml"
           grep -Fq 'image: "docker.io/gradiated/grad-server:prev"' "$RUNNER_TEMP/upgraded.yaml" || {
-            echo "The chart upgrade lost the eval image pin"; exit 1
+            echo "The chart upgrade lost the renewed eval image pin"; exit 1
           }
           grep -Fxq '        helm.sh/chart: "grad-99.0.0"' "$RUNNER_TEMP/upgraded.yaml" || {
             echo "Expected the upgraded chart version in worker pod labels"; exit 1
           }
           for tag in "" next prev; do
             helm install grad "$upgraded" --dry-run=client --hide-secret --set storage.s3Bucket=a,secrets.create=false,secrets.existingSecret=grad \
-              --set-string api.image.tag=next --set-string evals.workerImageTag="$tag" > "$RUNNER_TEMP/release.txt"
+              --set-string api.image.repository=mirror.example:5000/server,api.image.tag=next,evals.workerImageTagChartVersion=99.0.0,evals.workerImageTag="$tag" > "$RUNNER_TEMP/release.txt"
             if grep -Fq 'WARNING: evals.workerImageTag differs from api.image.tag' "$RUNNER_TEMP/release.txt"; then
+              grep -Fq 'Eval workers use mirror.example:5000/server:prev while the API uses mirror.example:5000/server:next.' "$RUNNER_TEMP/release.txt" || {
+                echo "Expected both image references in the eval warning"; exit 1
+              }
               [[ $tag == prev ]] || { echo "Unexpected eval image warning for '$tag'"; exit 1; }
             else
+              if grep -Fq 'grad.gradiated.com/eval-image-override:' "$RUNNER_TEMP/release.txt"; then
+                echo "Unexpected override annotation for '$tag'"; exit 1
+              fi
               [[ $tag != prev ]] || { echo "Missing warning for a retained eval image override"; exit 1; }
             fi
           done
-          refuses "an invalid eval digest" "${workers[@]}" --set-string evals.workerImageTag=prev@sha256:bad
+          refuses "an invalid eval digest" "${workers[@]}" "${version[@]}" --set-string evals.workerImageTag=prev@sha256:bad
           # As a dependency of an umbrella chart, which always passes `global`.
           umbrella="$RUNNER_TEMP/umbrella" && mkdir -p "$umbrella/charts" && cp -rL "$chart" "$umbrella/charts/grad"
           printf 'apiVersion: v2\nname: umbrella\nversion: 0.1.0\ndependencies: [{name: grad, version: "%s"}]\n' "$(sed -n 's/^version: //p' "$chart/Chart.yaml")" > "$umbrella/Chart.yaml"

@@ -118,6 +118,9 @@ capabilities:
 
 {{/* Fails the render on values that cannot work (values.schema.json checks keys and types). */}}
 {{- define "grad.validate" -}}
+{{- if and .Values.evals.workerImageTag (ne (default "" .Values.evals.workerImageTagChartVersion) .Chart.Version) -}}
+{{- fail (printf "evals.workerImageTag requires evals.workerImageTagChartVersion to match chart %s. Clear both settings or review worker compatibility before renewing the pin." .Chart.Version) -}}
+{{- end -}}
 {{- if not .Values.storage.s3Bucket -}}
 {{- fail "storage.s3Bucket is required: grad-server replicas and workers share artifacts through S3-compatible storage (set storage.s3Endpoint for SeaweedFS, MinIO or R2)." -}}
 {{- end -}}

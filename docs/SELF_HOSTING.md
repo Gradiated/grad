@@ -59,14 +59,30 @@ immediately following it. Copy the rest unchanged into `evals.workerImageTag`.
 For example, `registry:5000/grad-server:0.3.0` gives `0.3.0`. Keep a digest
 only if already present. The override accepts SHA-256, SHA-384 and SHA-512
 digests and applies to all eval pools. The repository and pull policy still
-come from the API settings.
+come from the API settings. Before changing `api.image.repository`, mirror
+both images there and verify that the workers can pull the pinned image.
+
+Set `evals.workerImageTagChartVersion` to the exact `version` from the
+reviewed chart's `Chart.yaml`. For example, for chart `0.3.0` and an eval
+image already deployed with the bare tag `0.3.0`, use
+
+```yaml
+evals:
+  workerImageTag: "0.3.0"
+  workerImageTagChartVersion: "0.3.0"
+```
+
+Keep the reviewed version literal in GitOps. With a nonempty tag, a missing
+or different chart version stops rendering, including with `--reuse-values`.
+Before a chart change, clear both values or review the new worker command,
+environment and API compatibility before explicitly renewing the pin.
+Matching the chart version alone cannot establish image compatibility.
 
 A mutable tag preserves only the image reference. A replacement pod can pull
 a different build if the tag moves. Use an immutable tag or a digest to lock
-the build. Reusing the values file or passing `--reuse-values` retains the
-override across upgrades. Helm release notes warn when the tags differ.
-Check both image references before every upgrade, including GitOps renders
-where release notes may be hidden.
+the build. When the tags differ, Helm release notes warn and the API
+Deployment's `grad.gradiated.com/eval-image-override` annotation shows the
+configured eval image in GitOps renders. Check both images on each API change.
 
 Compare each rendered worker Deployment's `spec.template` with the deployed
 template before changing `api.image.tag`. An unchanged template avoids a worker
