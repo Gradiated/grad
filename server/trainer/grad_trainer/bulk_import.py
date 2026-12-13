@@ -123,7 +123,9 @@ def _encode(chunk: _Chunk, connector: str | None, workdir: str, id_prefix: str) 
         kept.append(replace(part, path=path))
 
     writer = PartWriter(out, keep, id_prefix=id_prefix, max_records=1 << 62, max_bytes=1 << 62, seq=chunk.index)
-    summary = import_runner.emit_rows(sources.jsonl_rows(chunk.lines, chunk.first_line), connector, emit_batch=writer.write)
+    summary = import_runner.emit_rows(
+        sources.jsonl_rows(chunk.lines, chunk.first_line), connector, emit_batch=writer.write, decoded_json=True,
+    )
     writer.close()
     return _Done(chunk.index, kept[0] if kept else None, summary, writer.dropped, writer.reasons)
 

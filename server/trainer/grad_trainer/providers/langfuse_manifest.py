@@ -34,7 +34,10 @@ class LangfuseManifestProvider(LangfuseProvider):
     cursor_watermark = True
     rescan_window = None
 
-    def __init__(self, spec: SourceSpec, key: str, manifest: Raw, open_file: Callable[[str], Path]) -> None:
+    def __init__(
+        self, spec: SourceSpec, key: str, manifest: Raw, open_file: Callable[[str], Path],
+        *, check_stop: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(spec)
         folder, separator, leaf = key.rpartition("/manifests/")
         window = manifest.get("window")
@@ -61,6 +64,7 @@ class LangfuseManifestProvider(LangfuseProvider):
         if len({f.key for f in self.files}) != len(self.files):
             raise InvalidManifestError("Langfuse manifest names a file more than once")
         self.open_file = open_file
+        self.check_stop = check_stop
         self._streams: dict[str, tuple[int, Iterator[Raw]]] = {}
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
@@ -125,12 +129,16 @@ class LangfuseManifestProvider(LangfuseProvider):
                 continue
             if entry.size == 0 and entry.row_count == 0 and entry.format == "jsonl":
                 continue
+            if self.check_stop is not None:
+                self.check_stop()
             path = self.open_file(entry.key)
             if path.stat().st_size != entry.size:
                 raise InvalidManifestError(f"Langfuse {table} export size differs from the completed manifest")
             count = 0
             held: Raw | None = None
             for at, row, error in _decoded(path, entry.format, table):
+                if self.check_stop is not None:
+                    self.check_stop()
                 if error or not isinstance(row, dict):
                     raise InvalidManifestError(f"Invalid Langfuse {table} export object at {at}")
                 if row.get("project_id", self.project_id) != self.project_id:

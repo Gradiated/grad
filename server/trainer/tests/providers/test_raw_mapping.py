@@ -293,6 +293,22 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(downloads.count(key), 2)
             self.assertEqual([url for url in downloads if url != key], [file["key"] for file in files])
 
+            cancelled = Path(directory) / "cancelled"
+            cancelled.mkdir()
+            downloads.clear()
+            records.clear()
+
+            def check_stop():
+                if len(downloads) > 1:
+                    raise RuntimeError("lease lost after staging first file")
+
+            with self.assertRaisesRegex(RuntimeError, "lease lost"):
+                run(claim, None, emit_batch=records.extend, workdir=cancelled, source_records=lookup,
+                    manifest_download=download, check_stop=check_stop)
+
+            self.assertEqual(len(downloads), 2)
+            self.assertEqual(records, [])
+
     def test_a_continuation_does_not_reopen_completed_export_files(self):
         with TemporaryDirectory() as directory:
             paths, files = {}, []

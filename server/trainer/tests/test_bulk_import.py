@@ -64,6 +64,15 @@ class BulkImportTest(unittest.TestCase):
         writer.close()
         return summary, writer, got
 
+    def test_jsonl_chunk_skips_the_binary_scan(self) -> None:
+        chunk = bulk_import._Chunk(0, 1, [b'{"prompt":"test"}'])
+
+        with mock.patch.object(import_runner, "contains_binary", side_effect=AssertionError) as scan:
+            result = bulk_import._encode(chunk, None, str(self.dir), "job")
+
+        scan.assert_not_called()
+        self.assertEqual(result.summary.records, 1)
+
     def test_equals_the_per_row_path(self) -> None:
         path = self._write(_lines(random.Random(5)))
         summary, writer, want = self._per_row(path)

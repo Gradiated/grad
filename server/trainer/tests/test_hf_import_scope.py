@@ -249,7 +249,7 @@ class HubScopeTests(TempDirCase):
         # A mapped column and a binary id keep their own values: only kept metadata is rewritten.
         mapped = hf_rows({"repo": "org/embedded", "columns": {"prompt": "prompt", "completion": "picture.bytes"}})
         self.assertEqual(mapped[0]["completion"], b"\x89PNG")
-        self.assertEqual(sources._json_safe(memoryview(b"12345678").cast("I")), "<8 bytes omitted>")
+        self.assertEqual(sources.json_safe(memoryview(b"12345678").cast("I")), "<8 bytes omitted>")
 
     def test_binary_model_labels_cannot_become_placeholder_names(self) -> None:
         import pyarrow as pa

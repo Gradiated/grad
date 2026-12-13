@@ -15,6 +15,49 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_bad_binary_metadata_skips_one_row_and_keeps_context(self) -> None:
+        nested = b"private"
+        for _ in range(sys.getrecursionlimit() + 10):
+            nested = [nested]
+        rows = [
+            {"prompt": "deep", "metadata": {"thumb": nested}},
+            {"prompt": "key", "metadata": {b"private": "value"}},
+            {"prompt": "list", "metadata": [b"private"]},
+            {"prompt": "keep"},
+        ]
+
+        records, skipped = import_runner.normalize_traces_with_stats(rows)
+
+        self.assertEqual(skipped, {"binary_metadata": 3})
+        self.assertEqual(records, rows[-1:])
+
+        summary = import_runner.emit_rows(
+            ((f"row {i}", row, None) for i, row in enumerate(rows)), None, emit_batch=lambda batch: None,
+        )
+
+        self.assertEqual((summary.records, summary.skipped), (1, 3))
+        for i, error in enumerate(summary.errors):
+            self.assertIn(f"row {i}: binary metadata", error)
+            self.assertNotIn("private", error)
+
+        fake = fake_hf_datasets(lambda *args, **kwargs: iter([rows[0], rows[-1]]))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
+            summary, _ = self.run_import({"kind": "hf", "repo": "org/deep", "split": "sample"})
+
+        self.assertEqual((summary.records, summary.skipped), (1, 1))
+        self.assertIn("row 0: Hugging Face dataset 'org/deep' split 'sample': binary metadata", summary.errors[0])
+
+    def test_json_file_decoders_bypass_the_binary_scan(self) -> None:
+        path = self.tmpdir() / "data"
+        for fmt, data in [("json", '[{"prompt":"a"}]'), ("jsonl", '{"prompt":"a"}')]:
+            path.write_text(data)
+            for mode in ("auto", fmt):
+                with mock.patch.object(import_runner, "contains_binary", side_effect=AssertionError) as scan:
+                    summary, _ = self.run_import({"path": str(path), "format": mode})
+
+                scan.assert_not_called()
+                self.assertEqual(summary.records, 1)
+
     def test_binary_skip_codes_and_deep_json_model(self) -> None:
         nested = json.loads("[" * 550 + '"label"' + "]" * 550)
         rows = [

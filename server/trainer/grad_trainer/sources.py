@@ -218,14 +218,23 @@ def _parquet_rows(path: Path) -> Iterator[Row]:
 
 def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
     """Rows of a JSONL, JSON-array or Parquet file; gzip is detected by content, not name."""
+    rows, _ = file_reader(path, fmt)
+    yield from rows
+
+
+def file_reader(path: Path, fmt: str = "auto") -> tuple[Iterator[Row], bool]:
+    """Return the selected decoder and whether it produces only JSON values."""
     if not path.is_file():
         raise SourceUnavailableError(f"Import file {path} does not exist.")
     fmt = (fmt or "auto").lower()
     if fmt not in ("auto", "jsonl", "json", "parquet"):
         raise SourceUnavailableError(f"Unknown import file format '{fmt}' (auto, jsonl, json or parquet).")
     if fmt == "parquet" or (fmt == "auto" and _sniff(path) == _PARQUET_MAGIC):
-        yield from _parquet_rows(path)
-        return
+        return _parquet_rows(path), False
+    return _json_rows(path, fmt), True
+
+
+def _json_rows(path: Path, fmt: str) -> Iterator[Row]:
     # Bytes, decoded per line (json.loads detects UTF-8/16/32 and a BOM): one row that isn't
     # valid UTF-8 or JSON, or nests too deep to parse, is dropped with its line number
     # instead of failing the import.
@@ -448,14 +457,14 @@ def model_label_error(metadata: Any) -> str | None:
     return None
 
 
-def _json_safe(value: Any) -> Any:
+def json_safe(value: Any) -> Any:
     """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>"
     if isinstance(value, dict):
-        return {k: _json_safe(v) for k, v in value.items()}
+        return {k: json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
+        return [json_safe(v) for v in value]
     return value
 
 
@@ -550,9 +559,9 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
 
         if isinstance(metadata, dict) and metadata:
             try:
-                record["metadata"] = _json_safe(metadata) if contains_binary(metadata) else metadata
+                record["metadata"] = json_safe(metadata) if contains_binary(metadata) else metadata
             except RecursionError:
-                yield f"row {index}", None, "binary metadata nested too deeply"
+                yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': binary metadata nested too deeply"
                 continue
 
         record.setdefault("id", f"{repo}:{split}:{index}")

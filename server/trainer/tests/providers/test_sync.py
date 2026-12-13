@@ -204,6 +204,19 @@ class MergeTests(unittest.TestCase):
 
 
 class ImportSeamTests(unittest.TestCase):
+    def test_stop_propagates_between_skipped_provider_rows(self) -> None:
+        fx = GradiatedFixture()
+        for i in range(5):
+            fx.add_trace(i, NOW)
+        source = {"kind": "provider", "provider": "gradiated", "sample_rate": 0}
+        batches = []
+        stop = mock.Mock(side_effect=[None, None, None, RuntimeError("lease lost")])
+
+        with self.assertRaisesRegex(RuntimeError, "lease lost"):
+            import_runner.run(source, None, emit_batch=batches.append, workdir=None, source_page=fx.pull, check_stop=stop)
+
+        self.assertEqual(batches, [])
+
     def test_provider_source_job_returns_the_watermark(self) -> None:
         fx = LangfuseFixture()
         for i in range(3):

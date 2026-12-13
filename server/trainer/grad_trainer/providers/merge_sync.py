@@ -186,6 +186,7 @@ class MergeSync:
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         max_pages: int = MAX_BATCH_PAGES,
         max_bytes: int = MAX_BATCH_BYTES,
+        check_stop: Callable[[], None] | None = None,
     ) -> None:
         self.provider = provider
         provider.whole_traces = True
@@ -196,6 +197,7 @@ class MergeSync:
         self.now = now()
         self.max_pages = max(1, max_pages)
         self.max_bytes = max(1, max_bytes)
+        self.check_stop = check_stop
         self.watermark = dict(source.get("merge_watermark", source.get("watermark")) or {})
         self.result = Result(checkpoint=dict(self.watermark))
         self.deadline = time.monotonic() + MAX_SYNC_SECONDS
@@ -211,6 +213,8 @@ class MergeSync:
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
+        if self.check_stop is not None:
+            self.check_stop()
         if time.monotonic() > self.deadline:
             raise SourceUnreachableError(
                 f"{self.provider.name} sync exceeded its job time limit; the checkpoint is unchanged"
@@ -371,6 +375,8 @@ class MergeSync:
             else:
                 self.result.fetched_traces += len(page.items)
             for raw in page.items:
+                if self.check_stop is not None:
+                    self.check_stop()
                 try:
                     item = convert(raw)
                     if item is None:

@@ -166,6 +166,7 @@ class SyncEngine:
         clock: Callable[[], float] = time.monotonic,
         sample_rate: float = 1.0,
         max_records: int | None = None,
+        check_stop: Callable[[], None] | None = None,
     ) -> None:
         self.provider = provider
         self.emit_batch = emit_batch
@@ -176,6 +177,7 @@ class SyncEngine:
         self.clock = clock
         self.sample_rate = sample_rate
         self.max_records = max_records
+        self.check_stop = check_stop
 
     def run(self, watermark: dict[str, Any] | None = None, *, full: bool = False) -> SyncResult:
         p = self.provider
@@ -233,12 +235,16 @@ class SyncEngine:
     def _drain(self, stream: Prefetch, take: Callable[[dict[str, Any]], None]) -> str | None:
         resume = None
         for page in stream:
+            if self.check_stop is not None:
+                self.check_stop()
             if self.clock() > self._deadline:
                 raise SourceUnreachableError(
                     f"{self.provider.name} sync took longer than {self.max_seconds:.0f}s (GRAD_SOURCES_SYNC_MAX_SECONDS); "
                     "the next sync starts again from the last completed sync"
                 )
             for raw in page.items:
+                if self.check_stop is not None:
+                    self.check_stop()
                 try:
                     take(raw)
                 except Exception as exc:  # one malformed row must not stop the sync

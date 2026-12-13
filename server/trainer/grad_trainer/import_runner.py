@@ -32,7 +32,8 @@ from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import _json_safe, contains_binary, file_rows, hf_rows, model_label_error
+from .sources import contains_binary, file_reader, hf_rows, json_safe, model_label_error
+from .sources import file_rows as file_rows
 
 DEFAULT_BATCH_SIZE = 500
 MAX_ERRORS = 100
@@ -51,7 +52,7 @@ def detect_source(row: dict[str, Any]) -> str:
     return "grad_trajectories"
 
 
-def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, str | None]:
+def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     """Parse one row. Returns (record, None) or (None, skip reason)."""
     if source != "auto" and source not in SUPPORTED_CONNECTORS:
         raise ValueError(f"Unknown trace connector '{source}'. Supported: {', '.join(SUPPORTED_CONNECTORS)}.")
@@ -62,12 +63,19 @@ def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, st
     if record is None:
         return None, f"{name}:no_messages"
     # Native Parquet uploads can carry binary labels even without a Hub mapping.
-    if contains_binary(record):
+    if not decoded_json and contains_binary(record):
         metadata = record.get("metadata")
         if model_label_error(metadata):
             return None, "binary_model_label"
-        if isinstance(metadata, dict):
-            record["metadata"] = _json_safe(metadata)
+        if contains_binary(metadata):
+            if not isinstance(metadata, dict):
+                return None, "binary_metadata"
+            try:
+                record["metadata"] = json_safe(metadata)
+            except RecursionError:
+                return None, "binary_metadata"
+            if contains_binary(record["metadata"]):
+                return None, "binary_metadata"
         if contains_binary(record):
             return None, "binary_content"
 
@@ -96,7 +104,10 @@ def normalize_traces(rows: Iterable[Any], *, source: str = "auto") -> list[dict[
 def _sync(
     source: dict[str, Any], emit_batch: Callable[[list[dict[str, Any]]], None], source_page: Any,
     source_records: Lookup | None, workdir: Path, manifest_download: Callable[[str, Path], None] | None,
+    check_stop: Callable[[], None] | None,
 ) -> ImportSummary:
+    if check_stop is not None:
+        check_stop()
     provider = build_provider(source, pull=source_page)
     if source.get("manifest") is not None:
         if source_records is None or manifest_download is None or provider.name != "langfuse":
@@ -127,9 +138,9 @@ def _sync(
             raise InvalidManifestError("The staged Langfuse manifest is not valid JSON") from None
         if not isinstance(contents, dict):
             raise InvalidManifestError("The staged Langfuse manifest must be a JSON object")
-        provider = LangfuseManifestProvider(provider.spec, manifest["key"], contents, open_file)
+        provider = LangfuseManifestProvider(provider.spec, manifest["key"], contents, open_file, check_stop=check_stop)
     if source_records is not None:
-        result = MergeSync(provider, source, source_records, emit_batch, workdir).run()
+        result = MergeSync(provider, source, source_records, emit_batch, workdir, check_stop=check_stop).run()
         return ImportSummary(
             records=result.records, skipped=result.error_count, errors=result.errors,
             watermark=result.checkpoint, traces=result.new_rows, sync=result.stats(),
@@ -144,6 +155,7 @@ def _sync(
         batch_size=batch_size,
         sample_rate=float(source.get("sample_rate", 1.0)),
         max_records=None if max_records is None else int(max_records),
+        check_stop=check_stop,
     )
     result = engine.run(source.get("watermark"), full=bool(source.get("full")))
     return ImportSummary(
@@ -170,18 +182,19 @@ def run(
         raise SourceUnavailableError(f"Unknown connector '{connector}'. Supported: {', '.join(SUPPORTED_CONNECTORS)}.")
     kind = str(source.get("type") or source.get("kind") or "file").lower()
     if kind == "provider":
-        return _sync(source, emit_batch, source_page, source_records, workdir, manifest_download)
+        return _sync(source, emit_batch, source_page, source_records, workdir, manifest_download, check_stop)
     if kind == "file":
         if not source.get("path"):
             raise SourceUnavailableError("File source needs a local 'path'.")
-        rows = file_rows(Path(source["path"]), str(source.get("format") or "auto"))
+        rows, decoded_json = file_reader(Path(source["path"]), str(source.get("format") or "auto"))
     elif kind in ("hf", "huggingface"):
         rows = hf_rows(source)
+        decoded_json = False
     else:
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
-    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop)
+    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop, decoded_json=decoded_json)
 
 
 def emit_rows(
@@ -191,6 +204,7 @@ def emit_rows(
     emit_batch: Callable[[list[dict[str, Any]]], None],
     batch_size: int = DEFAULT_BATCH_SIZE,
     check_stop: Callable[[], None] | None = None,
+    decoded_json: bool = False,
 ) -> ImportSummary:
     """Parses file rows ``(location, row, error)`` into records, emitted in batches."""
     summary = ImportSummary(records=0, skipped=0, errors=[])
@@ -210,13 +224,15 @@ def emit_rows(
             fail(location, error)
             continue
         try:
-            record, reason = parse_row(row, connector or "auto")
+            record, reason = parse_row(row, connector or "auto", decoded_json=decoded_json)
         except Exception as exc:  # a malformed row must not stop the import
             fail(location, f"{type(exc).__name__}: {exc}")
             continue
         if record is None:
             if reason == "binary_model_label":
                 fail(location, "binary metadata.model. Store the model label as text or omit it.")
+            elif reason == "binary_metadata":
+                fail(location, "binary metadata. Use a shallow object with text keys.")
             elif reason == "binary_content":
                 fail(location, "binary content. Use JSON-compatible values outside metadata.")
             else:
