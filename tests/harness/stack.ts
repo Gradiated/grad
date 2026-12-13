@@ -25,9 +25,10 @@
  *          "tiny_lora_invalid"}
  * `eval_worker_pid` is the eval worker, so a chaos test can kill -9 it.
  * `--cloud` runs grad in AUTH_MODE/BILLING_MODE=cloud against
- * server/api/test/fixtures/fake-cloud-api.ts at `cloud_url` (auth view in a
- * schema of the stack's Postgres, JWKS, billing, prices, the gateway in front
- * of the fake inference server). Its `/_control/*` routes mint console and
+ * server/api/test/fixtures/fake-cloud-api.ts at `cloud_url` (auth functions in a
+ * throwaway database on the stack's Postgres (requires CREATEDB), JWKS,
+ * billing, prices, the gateway in front of the fake inference server).
+ * Its `/_control/*` routes mint console and
  * service JWTs, add keys and set balances; `internal_url` takes the service
  * JWTs (workspace state, artifact pins).
  * `ui_url` is the web UI (null in --cloud mode or until `pnpm -C server/ui
@@ -293,7 +294,7 @@ const main = async () => {
     }
     const bucket = (await s3).target;
     if (args.cloud) {
-      // The product side: the auth view (in a schema of the stack's
+      // The product side: auth functions (in a database on the stack's
       // Postgres), JWKS, billing and prices, and the gateway in front of
       // the fake inference server.
       cloud = await startFakeCloudApi({

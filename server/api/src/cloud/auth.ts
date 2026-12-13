@@ -54,13 +54,13 @@ interface CloudAuthOptions {
    */
   userClients?: ReadonlySet<string>;
   clock: Clock;
-  /** Worker credentials are grad-local (static, Kubernetes, lease) and never touch the view. */
+  /** Worker credentials are grad-local (static, Kubernetes, lease) and never call the lookup functions. */
   workers: WorkerAuthenticator;
   cache?: {
     backend?: CacheBackend | undefined;
     positiveTtlMs?: number;
     negativeTtlMs?: number;
-    /** With the view unreachable, a key's last answer is reused this long (default 5 min). */
+    /** With the lookup unavailable, a key's last answer is reused this long (default 5 min). */
     staleTtlMs?: number;
     maxEntries?: number;
     /** How long a membership answer is reused (default and maximum 15 s). */
@@ -234,15 +234,13 @@ const principalOfRow = (row: AuthViewRow, now: Date): AuthPrincipal | null => {
  * - `grada_` + a JWT: a user's access token for grad, verified locally
  *   by @gradiated/auth (JWKS, ES256, `typ: at+jwt`, the training audience),
  *   from a first-party user client or delegated to the hosted MCP service.
- *   It carries no role:
- *   the membership is read from the product's `auth_members_v1` view on
- *   every request, cached at most 15 s, so a removed member or demoted
- *   admin loses access within that bound. No stale answer is served: the
- *   view unreachable means 503.
+ *   It carries no role. Cache the product's membership result for at most
+ *   15 s, so a removed member or demoted admin loses access within that
+ *   bound. A failed membership lookup returns 503 without stale data.
  * - `gradr_`: 401 before any lookup; refresh tokens are not bearers.
  * - A bare JWT this issuer signed (today's console tokens): refused.
  * - Anything else: worker credentials first, then a `grad_` key, looked up
- *   by SHA-256 in `auth_principals_v1` and cached (5 s either way, bounded
+ *   by SHA-256 with `grad_lookup_key_v1` and cached (5 s either way, bounded
  *   LRU; no revocation push). With the database unreachable (a failover,
  *   say), a key's last answer stands in for up to 5 min (never past the
  *   key's own expiry); a key without one gets 503 auth_unavailable.

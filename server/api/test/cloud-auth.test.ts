@@ -63,7 +63,7 @@ describe("Cloud roles", () => {
   });
 });
 
-describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", () => {
+describe("Cloud auth: key and member lookups, console JWTs, worker keys", () => {
   let cloud: FakeCloudApi;
   let clock: ManualClock;
   let view: AuthView;
@@ -93,6 +93,24 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
   beforeEach(() => {
     lookups = 0;
     memberLookups = 0;
+  });
+
+  it("looks up only the requested digest and user/workspace pair", async () => {
+    const key = "grad_" + randomUUID();
+    await cloud.addKey(key, { workspace_id: WS, role: "member" });
+    const user = await cloud.addMember({ workspace_id: WS, role: "admin" });
+    expect(await view.find(Buffer.from(hashApiKey(key), "hex"))).toMatchObject({
+      workspace_id: WS,
+      role: "member",
+    });
+    expect(await view.find(Buffer.alloc(32))).toBeNull();
+    expect(await view.member(user, WS)).toMatchObject({
+      user_id: user,
+      workspace_id: WS,
+      role: "admin",
+    });
+    expect(await view.member(user, randomUUID())).toBeNull();
+    expect(await view.member(randomUUID(), WS)).toBeNull();
   });
 
   const auth = (options: { maxEntries?: number } = {}) =>
@@ -241,7 +259,7 @@ describe("Cloud auth: the auth_principals_v1 view, console JWTs, worker keys", (
     await dead.close();
   });
 
-  it("maps an access token to its member's role, read from auth_members_v1", async () => {
+  it("maps an access token to its member's role, read from grad_lookup_member_v1", async () => {
     const a = auth();
     const member = await cloud.consoleToken(WS, "member");
     expect(member.startsWith("grada_")).toBe(true);

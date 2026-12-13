@@ -265,7 +265,7 @@ describe("the shared vectors (spec/fixtures/auth) at grad's routes, against a re
   });
 });
 
-describe("membership: re-checked through auth_members_v1, trusted at most 15 s", () => {
+describe("membership: re-checked through grad_lookup_member_v1, trusted at most 15 s", () => {
   const WS = "0198ae5a-2529-7c1a-801b-dc9d5f876a94";
   let cloud: FakeCloudApi;
   let clock: ManualClock;
