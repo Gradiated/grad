@@ -406,6 +406,24 @@ class FileFormatDetectionTests(TempDirCase):
         self.assertEqual(summary.records, 2)
         self.assertEqual(records[0]["messages"][0]["role"], "user")
 
+    def test_parquet_skips_only_the_row_with_a_binary_model(self) -> None:
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("pyarrow not installed")
+
+        path = self.tmpdir() / "import-input"
+        rows = [{**self.RECORD, "metadata": {"model": value}} for value in (None, b"private", None)]
+        pq.write_table(pa.Table.from_pylist(rows), path)
+
+        summary, records = self.run_import(path)
+
+        self.assertEqual((summary.records, summary.skipped, len(records)), (2, 1, 2))
+        self.assertIn("row 1:", summary.errors[0])
+        self.assertIn("binary metadata.model", summary.errors[0])
+        self.assertNotIn("private", summary.errors[0])
+
     def test_explicit_json_format_requires_an_array(self) -> None:
         path = self.tmpdir() / "import-input"
         path.write_text(json.dumps(self.RECORD))

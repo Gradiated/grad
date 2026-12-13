@@ -423,6 +423,21 @@ def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revisi
     return _without_media_decoding(datasets, ds)
 
 
+def _contains_binary(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_contains_binary(k) or _contains_binary(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_binary(v) for v in value)
+    return isinstance(value, (bytes, bytearray, memoryview))
+
+
+def model_label_error(metadata: Any) -> str | None:
+    # A size marker in a router identity would merge unrelated labels.
+    if isinstance(metadata, dict) and _contains_binary(metadata.get("model")):
+        return "binary metadata.model. Map a text model label or omit the binary column."
+    return None
+
+
 def _json_safe(value: Any) -> Any:
     """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -519,12 +534,11 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             for meta_key, col_name in meta_columns.items():
                 metadata[meta_key] = _get_nested(row, col_name, repo=repo)
 
-        # Routers use the final model label as an identity. A size marker would merge unrelated labels.
-        if isinstance(metadata, dict) and isinstance(metadata.get("model"), (bytes, bytearray, memoryview)):
-            raise SourceUnavailableError(
-                f"Row {index} has binary metadata.model. Map a text model label or omit the binary column."
-            )
-        if (meta_columns or keep_extra_metadata) and metadata:
+        if error := model_label_error(metadata):
+            yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': {error}"
+            continue
+
+        if isinstance(metadata, dict) and metadata:
             record["metadata"] = _json_safe(metadata)
 
         record.setdefault("id", f"{repo}:{split}:{index}")

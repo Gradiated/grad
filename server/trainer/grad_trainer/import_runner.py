@@ -32,7 +32,7 @@ from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import file_rows, hf_rows
+from .sources import file_rows, hf_rows, model_label_error
 
 DEFAULT_BATCH_SIZE = 500
 MAX_ERRORS = 100
@@ -61,6 +61,10 @@ def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, st
     record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
     if record is None:
         return None, f"{name}:no_messages"
+    # Native Parquet uploads can carry binary labels even without a Hub mapping.
+    if error := model_label_error(record.get("metadata")):
+        return None, error
+
     # A score update (metadata.score_update, an id, scores) overlays an earlier record.
     if not is_usable(record) and not (is_score_update(record) and record.get("id")):
         return None, f"{name}:no_messages"

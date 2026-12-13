@@ -19,7 +19,7 @@ from unittest import mock
 
 from helpers import TempDirCase, fake_hf_datasets
 
-from grad_trainer import sources
+from grad_trainer import import_runner, sources
 from grad_trainer.errors import SourceUnavailableError
 
 try:
@@ -267,10 +267,16 @@ class HubScopeTests(TempDirCase):
 
         for options in ({"metadata_columns": ["model"]}, {"keep_extra_metadata": True}):
             with self.subTest(options=options):
-                with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model") as raised:
-                    hf_rows({"repo": "org/labels", **options})
+                rows = list(sources.hf_rows({"repo": "org/labels", **options}))
 
-                self.assertNotIn("private-label", str(raised.exception))
+                self.assertEqual(len(rows), 1)
+                location, record, error = rows[0]
+
+                self.assertEqual(location, "row 0")
+                self.assertIsNone(record)
+                self.assertIn("binary metadata.model", error)
+                self.assertIn("'org/labels' split 'train'", error)
+                self.assertNotIn("private-label", error)
 
         unselected = hf_rows({"repo": "org/labels"})
 
@@ -294,11 +300,41 @@ class HubScopeTests(TempDirCase):
         pq.write_table(table, self.root / "native.parquet")
         self.hub("org/native", {"train.parquet": (self.root / "native.parquet").read_bytes()})
 
-        with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model"):
-            hf_rows({"repo": "org/native"})
+        for options in ({}, {"columns": {"prompt": "prompt"}, "metadata_columns": {"model": "metadata.model"}}):
+            with self.subTest(options=options):
+                (location, record, error), = sources.hf_rows({"repo": "org/native", **options})
 
-        with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model"):
-            hf_rows({"repo": "org/native", "columns": {"prompt": "prompt"}, "metadata_columns": {"model": "metadata.model"}})
+                self.assertEqual(location, "row 0")
+                self.assertIsNone(record)
+                self.assertIn("binary metadata.model", error)
+
+    def test_bad_model_after_a_batch_skips_one_row_and_keeps_native_media_safe(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({
+            "prompt": ["p0", "p1", "p2"],
+            "completion": ["a0", "a1", "a2"],
+            "metadata": [{"model": label, "thumb": b"data"} for label in (None, [{"bytes": b"hidden"}], None)],
+        })
+        path = self.root / "mixed.parquet"
+        pq.write_table(table, path)
+        self.hub("org/mixed", {"train.parquet": path.read_bytes()})
+
+        batches = []
+        summary = import_runner.run(
+            {"kind": "hf", "repo": "org/mixed", "batch_size": 1}, None,
+            emit_batch=batches.append, workdir=self.root,
+        )
+
+        self.assertEqual((summary.records, summary.skipped), (2, 1))
+        self.assertEqual(len(summary.errors), 1)
+        self.assertIn("row 1:", summary.errors[0])
+        self.assertIn("binary metadata.model", summary.errors[0])
+        self.assertNotIn("hidden", summary.errors[0])
+        self.assertEqual([batch[0]["id"] for batch in batches], ["org/mixed:train:0", "org/mixed:train:2"])
+        self.assertEqual([batch[0]["metadata"]["thumb"] for batch in batches], ["<4 bytes omitted>"] * 2)
+        json.dumps(batches)
 
     # --- a card can't take the import outside the repository -------------------------------
 
