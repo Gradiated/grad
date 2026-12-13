@@ -2162,7 +2162,7 @@ export interface WorkspaceRepository {
 /** Aggregates behind the queue and worker gauges (one maintenance tick's read). */
 export interface TelemetrySnapshot {
   jobs: Array<{
-    /** train, import, sync (an import a source started) or eval. */
+    /** A job kind, with source-initiated imports reported as sync. */
     kind: string;
     /** queued, blocked, waiting_for_compute, running, awaiting_scores, or a leased terminal status. */
     state: string;

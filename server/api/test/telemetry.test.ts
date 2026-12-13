@@ -13,7 +13,7 @@ import {
   currentTraceparent,
   tracingEnabled,
 } from "../src/telemetry/tracing.js";
-import { makeTestApp, type TestApp } from "./fixtures/app.js";
+import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { createSftRun, FakeWorker } from "./fixtures/worker.js";
 
 interface Sample {
@@ -429,6 +429,52 @@ describe("Prometheus metrics", () => {
     expect(
       (await t.json("/metrics/queue?kinds=import", { token: null })).body,
     ).toMatchObject({ open: 0 });
+  });
+
+  it("reports queued and leased dataset work separately from imports", async () => {
+    await t.close();
+    t = await makeTestApp({ foldWorker: false });
+    await t.services.maintenance.tick();
+    expect(await scrape(t)).toContainEqual({
+      name: "grad_jobs_open",
+      labels: { kind: "dataset" },
+      value: 0,
+    });
+
+    const dataset = await t.deps.store.datasets.getOrCreate({
+      workspaceId: WORKSPACE_A,
+      name: "export",
+      metadata: {},
+    });
+    const job = await t.services.datasetJobs.createExport(
+      WORKSPACE_A,
+      { dataset_id: dataset.id, version: 0 },
+      "jsonl",
+    );
+
+    const check = async (queued: number, running: number) => {
+      await t.services.maintenance.tick();
+      const samples = await scrape(t);
+      const kind = "dataset";
+      expect(value(samples, "grad_jobs_open", { kind })).toBe(1);
+      expect(value(samples, "grad_jobs_open", { kind: "import" })).toBe(0);
+      expect(value(samples, "grad_workers_online", { kind })).toBe(running);
+      for (const [status, count] of Object.entries({ queued, running })) {
+        expect(samples).toContainEqual({
+          name: "grad_jobs",
+          labels: { kind, status },
+          value: count,
+        });
+      }
+      expect(
+        (await t.json("/metrics/queue?kinds=dataset", { token: null })).body,
+      ).toMatchObject({ open: 1, queued, running });
+    };
+
+    await check(1, 0);
+    const claimed = await new FakeWorker(t).claim({ kinds: ["dataset"] });
+    expect(claimed?.id).toBe(job.id);
+    await check(0, 1);
   });
 
   it("counts a lost lease as a requeue", async () => {

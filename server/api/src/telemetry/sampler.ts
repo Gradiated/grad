@@ -3,13 +3,7 @@ import { JOB_KINDS } from "../contracts.js";
 import type { QueueCaps, Store, TelemetrySnapshot } from "../store/types.js";
 import { metrics, type MetricJobKind } from "./metrics.js";
 
-const KINDS: readonly MetricJobKind[] = [
-  "train",
-  "import",
-  "sync",
-  "eval",
-  "trainer",
-];
+const KINDS: readonly MetricJobKind[] = [...JOB_KINDS, "sync"];
 const STATES = [
   "queued",
   "blocked",
@@ -26,6 +20,7 @@ const METRIC_KINDS: Record<string, readonly MetricJobKind[]> = {
   import: ["import", "sync"],
   eval: ["eval"],
   trainer: ["trainer"],
+  dataset: ["dataset"],
 };
 
 interface QueueDepth {
