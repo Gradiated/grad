@@ -16,7 +16,7 @@ from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary
 from ..sources import Row, file_rows, json_safe, metadata_fields
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _is_generation, _score_type, _score_value
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _is_generation, _score_type, _score_value, _usage
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -186,9 +186,10 @@ _OBJECT_FIELDS = {
     "id", "uuid", "score_id", "traceId", "trace_id", "project_id", "timestamp",
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
-_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {"dataType", "model"}) | {
+_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {
+    "dataType", "model", "usageDetails", "costDetails", "totalCost",
+}) | {
     "type", "version", "release", "tags", "environment", "name",
-    "inputUsage", "outputUsage", "totalUsage", "inputCost", "outputCost",
 }
 _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
@@ -220,6 +221,9 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
                     check_content(_score_value(row))
                     check_content(row["name"])
             elif table == "observations_v2":
+                # Check the selected counters on the original row. Extra
+                # vendor fields and shadowed cost details stay raw-only.
+                _usage(row)
                 # to_record prefers metadata. A generation's own model wins
                 # in _apply_metrics. Even empty bytes become a nonempty marker.
                 use_metadata = _fields(safe.get("metadata")).get("model") and not (

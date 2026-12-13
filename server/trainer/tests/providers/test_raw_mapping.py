@@ -181,6 +181,28 @@ class ProviderMappingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_parquet_usage_validates_only_selected_counters(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        root = {"id": "o", "project_id": "project", "input": "hello", "type": "GENERATION"}
+        for usage, cost in (("usage_details", "cost_details"), ("usageDetails", "costDetails")):
+            raw = {**root, usage: {"input": 21, "output": 9, "vendor": b"unused"},
+                   cost: {"total": 0.25, "input": b"unused", "vendor": b"unused"}}
+            row = _parquet_object(raw, "observations_v2", "row 0")
+            metrics = provider.map_trace([provider.trace_object(row)])["metrics"]
+            self.assertEqual((metrics["input_tokens"], metrics["output_tokens"], metrics["total_tokens"]), (21, 9, 30))
+            self.assertEqual(metrics["cost_usd"], 0.25)
+            self.assertEqual(row[usage]["vendor"], "<6 bytes omitted>")
+            self.assertEqual(row[cost]["vendor"], "<6 bytes omitted>")
+            override = {**root, usage: [("input", b"unused")], "inputUsage": 0, "totalCost": 0, "inputCost": b"unused"}
+            row = _parquet_object(override, "observations_v2", "row 0")
+            self.assertEqual(provider.map_trace([provider.trace_object(row)])["metrics"]["input_tokens"], 0)
+            for fields in ({usage: {"input": b"123"}}, {usage: [("total", b"bad")]},
+                           {cost: {"output": b"bad"}}, {"total_cost": b"bad"}, {"outputUsage": b"bad"}):
+                with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 0"):
+                    _parquet_object({**root, **fields}, "observations_v2", "row 0")
+
     def test_parquet_raw_only_scores_keep_binary_size_markers(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

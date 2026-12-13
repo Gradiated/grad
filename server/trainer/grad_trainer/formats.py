@@ -235,11 +235,16 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        if name in _MODEL_KEYS:
+        if name in ("llm.input_messages", "llm.output_messages") and isinstance(val, dict):
+            # Expand the OpenInference message array without decoding its leaves.
+            array = val.get("arrayValue")
+            if isinstance(array, dict) and isinstance(array.get("values"), list):
+                val = array["values"]
+        # Keep AnyValue leaves intact until a message, session or model is
+        # selected. Detection needs only keys, even for malformed vendor data.
+        if name in _MODEL_KEYS or (isinstance(val, dict) and val and val.keys() <= _ANY_VALUE_FIELDS):
             out[name] = val
             continue
-        if isinstance(val, dict) and val.keys() <= _ANY_VALUE_FIELDS:
-            val = _otlp_value(val)
         if isinstance(val, dict):
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
@@ -258,10 +263,7 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(attrs, list):
         if attrs and all(isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str) for a in attrs):
             return _flatten(dict(attrs))
-        return {
-            str(a["key"]): a.get("value") if a["key"] in _MODEL_KEYS else _otlp_value(a.get("value"))
-            for a in attrs if isinstance(a, dict) and "key" in a
-        }
+        return {str(a["key"]): a.get("value") for a in attrs if isinstance(a, dict) and "key" in a}
     return {}
 
 
@@ -269,8 +271,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content
     messages = []
     idx = 0
     while f"{prefix}.{idx}.{content_key}" in attrs or f"{prefix}.{idx}.{role_key}" in attrs:
-        role = attrs.get(f"{prefix}.{idx}.{role_key}")
-        content = attrs.get(f"{prefix}.{idx}.{content_key}")
+        role = _otlp_value(attrs.get(f"{prefix}.{idx}.{role_key}"))
+        content = _otlp_value(attrs.get(f"{prefix}.{idx}.{content_key}"))
         check_content(role)
         check_content(content)
         messages.append(
@@ -284,6 +286,7 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content
 
 
 def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
+    value = _otlp_value(value)
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -370,7 +373,7 @@ def _otel_id(value: Any, width: int) -> str:
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}
-    session = attrs.get("session.id") or attrs.get("gen_ai.conversation.id")
+    session = _otlp_value(attrs.get("session.id")) or _otlp_value(attrs.get("gen_ai.conversation.id"))
     if session:
         check_content(session)
         record["session_id"] = str(session)

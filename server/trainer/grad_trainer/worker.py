@@ -480,6 +480,10 @@ class _JobState:
         self.final_status = "abandoned"
         self.handed_back = True
 
+    def wait_for_hand_back(self) -> None:
+        if self.handed_back and not self.hand_back_done.wait(timeout=_HAND_BACK_EXIT_WAIT_S):
+            _log(f"job {self.job_id}: hand-back still pending at shutdown", "warn")
+
     def request_stop(self, reason: str) -> None:
         # A heartbeat or pending progress reply can carry a spending stop
         # after a reclaim notice. The deadline still governs the save.
@@ -828,7 +832,12 @@ class TrainerWorker:
         except BaseException:  # nothing may stop the exit
             _log_traceback(f"hand-back of hung job {state.job_id} failed", "warn")
         finally:
-            self._exit(70)
+            # The reclaim timer may have claimed completion during the note.
+            # Give that owner the same bounded wait as a graceful shutdown.
+            try:
+                state.wait_for_hand_back()
+            finally:
+                self._exit(70)
 
     def _report(self, state: _JobState, payload: dict[str, Any], *, attempts: int = 2) -> None:
         """Best effort: a lifecycle event never fails the job. Trainers have no run events
@@ -1225,9 +1234,8 @@ class TrainerWorker:
             # Wait outside it so a daemon that claimed the attempt can finish.
             with self._lock:
                 self._current = None
-            if state.handed_back and not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
-                if not state.hand_back_done.wait(timeout=_HAND_BACK_EXIT_WAIT_S):
-                    _log(f"job {state.job_id}: hand-back still pending at shutdown", "warn")
+            if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
+                state.wait_for_hand_back()
             self.telemetry.observe_job(kind, state.final_status)
             self.telemetry.set_phase("idle")
             self.client.traceparent = None

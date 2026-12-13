@@ -152,6 +152,24 @@ class ImportRunnerTests(TempDirCase):
             self.assertIsNone(error)
             self.assertEqual(record["messages"][0]["content"], "123")
 
+    def test_otel_ignores_unused_any_values_during_detection_and_mapping(self) -> None:
+        fields = {"vendor": {"intValue": "label"}, "gen_ai.prompt.0.content": {"stringValue": "keep"},
+                  "gen_ai.input.messages": {"intValue": "unused"}, "session.id": {"stringValue": "s"},
+                  "gen_ai.conversation.id": {"intValue": "unused"}}
+        for attrs in (fields, list(fields.items()), [{"key": k, "value": v} for k, v in fields.items()]):
+            for source in ("auto", "otel"):
+                record, error = import_runner.parse_row({"attributes": attrs}, source)
+                self.assertIsNone(error)
+                self.assertEqual(record["messages"], [{"role": "user", "content": "keep"}])
+                self.assertEqual(record["session_id"], "s")
+
+    def test_otel_openinference_array_keeps_selected_any_values(self) -> None:
+        message = {"message": {"content": {"stringValue": "keep"}, "vendor": {"intValue": "label"}}}
+        attrs = {"llm.input_messages": {"arrayValue": {"values": [message]}}}
+        record, error = import_runner.parse_row({"attributes": attrs})
+        self.assertIsNone(error)
+        self.assertEqual(record["messages"], [{"role": "user", "content": "keep"}])
+
     def test_otel_nested_binary_prompt_maps_are_not_text(self) -> None:
         binary = {"kvlistValue": {"values": [{"key": "data", "value": {"bytesValue": "YQ=="}}]}}
         prompt = "gen_ai.prompt.0.content"

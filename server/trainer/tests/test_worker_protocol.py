@@ -1339,6 +1339,58 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual((complete[0]["status"], complete[0]["reason"]), ("abandoned", "compute_reclaimed"))
         self.assertEqual(out["result"]["status"], "abandoned")
 
+    def test_watchdog_waits_for_reclaim_owner_before_exiting(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        worker._current = state
+        sending = threading.Event()
+        release = threading.Event()
+        post = worker._post
+        wait = state.hand_back_done.wait
+        exits = []
+        worker._exit = lambda code: exits.append((code, state.hand_back_done.is_set()))
+
+        def delayed(*args, **kwargs):
+            sending.set()
+            release.wait(5)
+            return post(*args, **kwargs)
+
+        def reclaim(*args):
+            worker._arm_deadline(state, 0)
+            sending.wait(3)
+
+        def drain(timeout):
+            release.set()
+            return wait(timeout=timeout)
+
+        with mock.patch.object(worker, "_note", side_effect=reclaim), mock.patch.object(
+            worker, "_post", side_effect=delayed
+        ), mock.patch.object(state.hand_back_done, "wait", side_effect=drain) as waited:
+            try:
+                worker._abandon_stalled(state, 2000.0)
+            finally:
+                release.set()
+                self.assertTrue(wait(3))
+        self.assertEqual(exits, [(70, True)])
+        waited.assert_called_once_with(timeout=worker_module._HAND_BACK_EXIT_WAIT_S)
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["reason"], "compute_reclaimed")
+
+    def test_watchdog_exits_if_reclaim_owner_is_stuck(self) -> None:
+        worker = self.worker(self.server())
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        state.mark_hand_back()
+        state.hand_back_started = True
+        exits = []
+        worker._exit = exits.append
+        with mock.patch.object(worker_module, "_HAND_BACK_EXIT_WAIT_S", 0), mock.patch.object(
+            state.hand_back_done, "wait", wraps=state.hand_back_done.wait
+        ) as waited:
+            worker._abandon_stalled(state, 2000.0)
+        waited.assert_called_once_with(timeout=0)
+        self.assertEqual(exits, [70])
+
     def test_the_hung_step_watchdog_exits_even_with_a_step_report_hung_in_flight(self) -> None:
         # A hung training step and a hung tracker call together: the hand-back used to wait
         # for that report forever, so the exit (and the GPU's release) never came.

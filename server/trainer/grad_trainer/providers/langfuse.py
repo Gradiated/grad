@@ -21,7 +21,7 @@ from functools import cached_property
 from typing import Any
 
 from ..errors import SourceAuthError, SourceUnavailableError, SourceUnreachableError
-from ..records import coerce_messages, coerce_scores, maybe_json, record_metadata, score_value
+from ..records import check_content, coerce_messages, coerce_scores, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none
 from .raw import ProviderObject
 
@@ -246,6 +246,9 @@ def _number(*values: Any) -> float | None:
     for value in values:
         if value is None or isinstance(value, bool):
             continue
+        # float() accepts numeric bytes. Validate only the candidates reached
+        # by the mapper, before a staged export replaces bytes with markers.
+        check_content(value)
         try:
             number = float(value)
         except (ValueError, TypeError, OverflowError):
