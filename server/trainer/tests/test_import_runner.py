@@ -15,6 +15,55 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_only_selected_score_fields_reject_binary_data(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "scores.parquet"
+        scores = {"helpfulness": {"avg": 0.75, "comment": b"unused"}}
+        pq.write_table(pa.Table.from_pylist([{"prompt": "keep", "scores": scores}]), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(summary.records, 1, summary.errors)
+        self.assertEqual(batches[0][0]["scores"], {"helpfulness": 0.75})
+        for source, row in [("langfuse", {"input": "q"}), ("braintrust", {"input": "q"}),
+                            ("gradiated", {"type": "trace", "messages": [{"role": "user", "content": "q"}]})]:
+            record, error = import_runner.parse_row({**row, "scores": scores}, source)
+            self.assertIsNone(error)
+            self.assertEqual(record["scores"], {"helpfulness": 0.75})
+            invalid = {**row, "scores": {"helpfulness": {"avg": b"value"}}}
+            self.assertEqual(import_runner.parse_row(invalid, source), (None, "binary_content"))
+        for bad in [{b"name": 1}, {"score": {"avg": b"value"}}, [{"name": "score", "value": b"value"}]]:
+            self.assertEqual(import_runner.parse_row({"prompt": "q", "scores": bad}), (None, "binary_content"))
+
+    def test_nested_otlp_model_bytes_rejected_only_in_selected_candidate(self) -> None:
+        def kv(value):
+            return {"kvlistValue": {"values": [{"key": "label", "value": value}]}}
+
+        binary = kv({"arrayValue": {"values": [kv({"bytesValue": "YQ=="})]}})
+        attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": binary, "gen_ai.response.model": "fallback"}
+        for data in (attrs, list(attrs.items()), [{"key": k, "value": v} for k, v in attrs.items()]):
+            self.assertEqual(import_runner.parse_row({"attributes": data}), (None, "binary_model_label"))
+        attrs.update({"gen_ai.request.model": "selected", "gen_ai.response.model": binary})
+        record, reason = import_runner.parse_row({"attributes": attrs}, decoded_json=True)
+        self.assertIsNone(reason)
+        self.assertEqual(record["metadata"]["model"], "selected")
+
+    def test_binary_system_fallback_is_checked_only_when_needed(self) -> None:
+        turns = [{"from": "system", "value": "keep"}, {"from": "human", "value": "question"}]
+        rows = [{"conversations": chat, "system": b"unused"} for chat in (turns, turns[1:])]
+        record, error = import_runner.parse_row(rows[0])
+        self.assertIsNone(error)
+        self.assertEqual(record["messages"][0], {"role": "system", "content": "keep"})
+        self.assertEqual(import_runner.parse_row(rows[1]), (None, "binary_content"))
+        for columns in ({}, {"system": "system", "messages": "conversations"}):
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import({"kind": "hf", "repo": "org/data", "columns": columns})
+            self.assertEqual((summary.records, summary.skipped), (1, 1))
+            self.assertEqual(batches[0][0]["messages"], record["messages"])
+
     def test_arrow_span_ids_are_hex_and_model_validation_precedes_flattening(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq

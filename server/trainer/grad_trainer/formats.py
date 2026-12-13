@@ -98,6 +98,15 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
     return out
 
 
+def with_system_fallback(messages: list[dict[str, Any]], value: Any) -> list[dict[str, Any]]:
+    if messages and messages[0].get("role") == "system":
+        return messages
+    check_content(value)
+    if isinstance(value, str) and value.strip():
+        return [{"role": "system", "content": value}, *messages]
+    return messages
+
+
 def has_native_content(row: dict[str, Any]) -> bool:
     return row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS)
 
@@ -114,12 +123,9 @@ def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str
         msgs = normalize_sharegpt_messages(row["conversations"])
         consumed = {"conversations"}
         sys_val = row.get("system")
-        check_content(sys_val)
         if isinstance(sys_val, str) and sys_val.strip():
-            if not msgs or msgs[0].get("role") != "system":
-                msgs = [{"role": "system", "content": sys_val}, *msgs]
             consumed.add("system")
-        return {"messages": msgs}, consumed
+        return {"messages": with_system_fallback(msgs, sys_val)}, consumed
     if isinstance(row.get("instruction"), str) and isinstance(row.get("output"), str):
         instr = row["instruction"]
         inp = row.get("input")
@@ -308,10 +314,28 @@ class BinaryModelLabelError(BinaryContentError):
     """The selected model attribute contains bytes before OTLP decoding."""
 
 
+def _has_otlp_bytes(value: Any) -> bool:
+    # OTLP JSON encodes binary leaves as text, including inside key-value lists.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        if item.get("bytesValue") is not None:
+            return True
+        array = item.get("arrayValue")
+        if isinstance(array, dict) and isinstance(array.get("values"), list):
+            pending.extend(array["values"])
+        pairs = item.get("kvlistValue")
+        if isinstance(pairs, dict) and isinstance(pairs.get("values"), list):
+            pending.extend(pair.get("value") for pair in pairs["values"] if isinstance(pair, dict))
+    return False
+
+
 def _otel_model(attrs: dict[str, Any]) -> Any:
     for key in _MODEL_KEYS:
         value = attrs.get(key)
-        if contains_binary(value):
+        if contains_binary(value) or _has_otlp_bytes(value):
             raise BinaryModelLabelError
         model = _otlp_value(value)
         if contains_binary(model):

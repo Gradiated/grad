@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
-from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
+from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages, with_system_fallback
 from .models import is_offline
 from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, contains_type
 
@@ -155,7 +155,7 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
         else:
             record["completion"] = out
     sys_val = raw.get("system")
-    if isinstance(sys_val, str) and sys_val.strip():
+    if sys_val is not None and (sys_val.strip() if isinstance(sys_val, str) else contains_binary(sys_val)):
         if "messages" in record:
             raw_msgs = record["messages"]
             msgs = (
@@ -163,15 +163,12 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
                 if is_sharegpt_conversations(raw_msgs)
                 else coerce_messages(raw_msgs)
             )
-            if not msgs or msgs[0].get("role") != "system":
-                msgs = [{"role": "system", "content": sys_val}, *msgs]
-            record["messages"] = msgs
+            record["messages"] = with_system_fallback(msgs, sys_val)
         elif "chosen" in record or "rejected" in record:
             prompt_msgs = coerce_messages(record.get("prompt"), default_role="user") if "prompt" in record else []
-            if not prompt_msgs or prompt_msgs[0].get("role") != "system":
-                prompt_msgs = [{"role": "system", "content": sys_val}, *prompt_msgs]
-            record["prompt"] = prompt_msgs
+            record["prompt"] = with_system_fallback(prompt_msgs, sys_val)
         elif "prompt" in record or "completion" in record:
+            check_content(sys_val)
             msgs = [{"role": "system", "content": sys_val}]
             if "prompt" in record:
                 msgs.extend(coerce_messages(record.pop("prompt"), default_role="user"))
@@ -588,7 +585,6 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
             try:
                 check_content(raw.get("negatives"))
-                check_content(raw.get("system"))
                 record = _map_hf_columns(raw)
             except BinaryContentError:
                 yield f"row {index}", None, "binary content in mapped Hugging Face columns"

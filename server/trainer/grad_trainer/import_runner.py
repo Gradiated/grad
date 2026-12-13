@@ -76,20 +76,21 @@ def _metadata_maps(row: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
+    # coerce_scores checks names and selected values after discarding unused fields.
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     if name == "otel":
         return None  # parse_otel checks selected model values and binary OTLP identifiers.
     elif name in FORMATS:
-        values = [row.get(k) for k in ("id", "session_id", "group_id", "scores")]
+        values = [row.get(k) for k in ("id", "session_id", "group_id")]
     elif name == "langfuse":
         # Langfuse preserves the selected model's type. Check it after provider mapping.
-        values = [langfuse_field(row, "traceId") or row.get("id"), langfuse_field(row, "sessionId"), row.get("scores")]
+        values = [langfuse_field(row, "traceId") or row.get("id"), langfuse_field(row, "sessionId")]
     elif name == "langsmith":
         extra = row.get("extra")
         if not isinstance(row.get("metadata"), dict) and isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
             meta = extra["metadata"]
         thread = row.get("thread_id") or meta.get("thread_id") or meta.get("session_id") or meta.get("conversation_id")
-        values = [row.get("id"), thread]  # coerce_scores checks the selected feedback fields.
+        values = [row.get("id"), thread]
     elif name == "posthog":
         props = PostHogProvider._props(row)
         values = [
@@ -98,9 +99,9 @@ def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
         ]
     elif name == "braintrust":
         session = meta.get("session_id") or meta.get("thread_id") or row.get("root_span_id")
-        values = [row.get("id"), session, row.get("scores")]
+        values = [row.get("id"), session]
     elif name == "gradiated":
-        values = [row.get("trace_id") or row.get("id"), row.get("session_id"), row.get("scores")]
+        values = [row.get("trace_id") or row.get("id"), row.get("session_id")]
     else:
         return None
     return "binary_content" if contains_binary(values) else None
