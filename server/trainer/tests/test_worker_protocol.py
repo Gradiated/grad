@@ -229,6 +229,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.worker(srv, runner).run_once()
         call = runner.calls[0]
         self.assertEqual(call["resume"].step, 10)
+        self.assertIn("Loaded checkpoint at step 10", [event.get("message") for event in srv.bodies("events")])
         self.assertEqual(call["resume_files"], ["manifest.json", "optimizer.pt"])
         self.assertEqual(srv.bodies("progress")[0]["metric"]["step"], 11)
         self.assertEqual(srv.bodies("complete")[0]["attempt"], 2)
@@ -1362,6 +1363,31 @@ class WorkerProtocolTests(unittest.TestCase):
         worker.request_shutdown()
         self.assertFalse(uploading.handed_back)
         self.assertIsNotNone(uploading.reclaim_deadline)
+
+    def test_aws_notice_during_final_progress_preserves_export_grace(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1, checkpoint_at=None, status="cancelled")
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        settle = worker._settle_progress
+
+        def notice(state, **kwargs):
+            if kwargs.get("before_export") and state.reclaim_deadline is None:
+                state.request_stop("insufficient_balance")
+                state.checkpoint_seconds = 80
+                pending = state.progress = Future()
+                worker._watch_aws_notice(poll_s=0, notice=lambda: 90)
+                pending.set_result({})
+            return settle(state, **kwargs)
+
+        with mock.patch.object(worker, "_settle_progress", side_effect=notice), mock.patch.object(
+            worker, "_arm_deadline"
+        ) as arm:
+            worker.run_once()
+        arm.assert_called_once()
+        self.assertAlmostEqual(arm.call_args.args[1], 85, delta=0.1)
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["status"], "stopped_budget")
+        self.assertIn("upload_id", complete)
 
     def test_aws_notice_after_progress_drain_preserves_final_export(self) -> None:
         srv = self.server(jobs=[train_job()])

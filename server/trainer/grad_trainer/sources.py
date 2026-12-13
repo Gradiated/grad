@@ -157,7 +157,9 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
         else:
             record["completion"] = out
     sys_val = raw.get("system")
-    if sys_val is not None and (sys_val.strip() if isinstance(sys_val, str) else contains_binary(sys_val)):
+    if not isinstance(sys_val, (dict, list, tuple)) and (
+        sys_val.strip() if isinstance(sys_val, str) else contains_binary(sys_val)
+    ):
         if "messages" in record:
             raw_msgs = record["messages"]
             msgs = (

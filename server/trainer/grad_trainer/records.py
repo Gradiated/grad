@@ -287,6 +287,8 @@ def coerce_scores(raw: Any) -> dict[str, float]:
             check_content(item.get("name"))
             if item.get("name"):
                 val = item.get("value")
+                if isinstance(val, (list, tuple, dict)):
+                    continue
                 check_content(val)
                 if not isinstance(val, bool) and (num := score_value(val)) is not None:
                     out[str(item["name"])] = num

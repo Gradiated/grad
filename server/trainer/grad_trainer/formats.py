@@ -101,7 +101,7 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
 
 
 def with_system_fallback(messages: list[dict[str, Any]], value: Any) -> list[dict[str, Any]]:
-    if messages and messages[0].get("role") == "system":
+    if isinstance(value, (dict, list, tuple)) or (messages and messages[0].get("role") == "system"):
         return messages
     check_content(value)
     if isinstance(value, str) and value.strip():
@@ -131,13 +131,15 @@ def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str
     if isinstance(row.get("instruction"), str) and isinstance(row.get("output"), str):
         instr = row["instruction"]
         inp = row.get("input")
-        check_content(inp)
+        if not isinstance(inp, (dict, list, tuple)):
+            check_content(inp)
         prompt = f"{instr}\n\n{inp}" if isinstance(inp, str) and inp.strip() else instr
         consumed = {"instruction", "output"}
         if "input" in row:
             consumed.add("input")
         sys_val = row.get("system")
-        check_content(sys_val)
+        if not isinstance(sys_val, (dict, list, tuple)):
+            check_content(sys_val)
         if isinstance(sys_val, str) and sys_val.strip():
             consumed.add("system")
             return (
@@ -246,6 +248,12 @@ _INDEXED_MESSAGE_VALUE = re.compile(
 )
 
 
+def _empty_group(value: Any) -> bool:
+    return isinstance(value, dict) and not value.keys() & _ANY_VALUE_FIELDS and all(
+        _empty_group(child) for child in value.values()
+    )
+
+
 def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
@@ -253,7 +261,9 @@ def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = F
         # Empty groups have no attributes. Preserve explicit AnyValues and
         # indexed fields so a gap cannot hide the rest of a message sequence.
         indexed = _INDEXED_MESSAGE_VALUE.fullmatch(name)
-        if isinstance(val, dict) and not val and not explicit_keys and not indexed:
+        if not explicit_keys and not indexed and isinstance(val, dict) and (
+            not val or (name in (*_MODEL_KEYS, "gen_ai.input.messages", "gen_ai.output.messages") and _empty_group(val))
+        ):
             continue
         if name in ("llm.input_messages", "llm.output_messages") and isinstance(val, dict):
             # Expand the OpenInference message array without decoding its leaves.
@@ -402,9 +412,7 @@ def _otel_id(value: Any, width: int) -> str:
             return raw.decode("ascii").lower()
         return raw.hex()
     check_content(value)
-    # Match the wire encoding without changing case-sensitive custom IDs.
-    if isinstance(value, str) and len(value) == 2 * width and re.fullmatch(r"[0-9a-fA-F]+", value):
-        return value.lower()
+    # Existing text IDs are case-sensitive dataset keys, including hex strings.
     return str(value)
 
 

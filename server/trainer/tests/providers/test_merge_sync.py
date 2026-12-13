@@ -431,22 +431,23 @@ class MergeSyncTests(unittest.TestCase):
         assert not finished.has_more and not finished.errors
         assert len(dataset.records) == 5
 
-    def staged_observations(self, rows, *, filters=None, scores_type=None):
+    def staged_observations(self, rows, *, filters=None, scores_type=None, scores=()):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
         directory = Path(self.enterContext(TemporaryDirectory(dir=self.path)))
         files, paths = [], {}
-        for i, row in enumerate(rows):
-            key = f"exports/production/observations_v2/{i}.parquet"
+        for i, row in enumerate([*rows, *scores]):
+            kind = "observations_v2" if i < len(rows) else "scores"
+            key = f"exports/production/{kind}/{i}.parquet"
             path = paths[key] = directory / f"{i}.parquet"
             data = {"trace_id": "t", **row}
-            scores = data.pop("scores", None) if scores_type is not None else None
+            inline = data.pop("scores", None) if scores_type is not None else None
             table = pa.Table.from_pylist([data])
             if scores_type is not None:
-                table = table.append_column("scores", pa.array([scores], type=scores_type))
+                table = table.append_column("scores", pa.array([inline], type=scores_type))
             pq.write_table(table, path)
-            files.append({"key": key, "table": "observations_v2", "format": "parquet",
+            files.append({"key": key, "table": kind, "format": "parquet",
                           "rowCount": 1, "sizeBytes": path.stat().st_size})
         manifest = {"version": 1, "projectId": "production", "files": files,
                     "window": {"minTimestamp": STARTED, "maxTimestamp": iso(NOW)}}
@@ -458,6 +459,16 @@ class MergeSyncTests(unittest.TestCase):
             provider.page_size = 1
             return dataset.sync(self.path, provider, manifest=claim, **limits)
         return sync
+
+    def test_manifest_binary_score_is_checked_only_after_sampling(self):
+        root = {"id": "root", "type": "SPAN", "start_time": STARTED, "input": "hello"}
+        sync = self.staged_observations([root], scores=[
+            {"id": "s", "name": "quality", "data_type": "NUMERIC", "value": b"unused"},
+        ])
+        result = sync(Dataset(), sample_rate=0.0)
+        self.assertEqual((result.sampled_out_rows, result.error_count, result.has_more), (1, 0, False))
+        with self.assertRaisesRegex(InvalidManifestError, "Binary content .*scores export"):
+            sync(Dataset())
 
     def test_unused_end_times_stay_raw_in_parquet_manifests(self):
         root = {"id": "root", "type": "SPAN", "start_time": STARTED, "input": "hello"}

@@ -55,6 +55,11 @@ class ImportRunnerTests(TempDirCase):
         summary, batches = self.run_import({"kind": "file", "path": str(path)})
         self.assertEqual(summary.records, 1, summary.errors)
         self.assertEqual(batches[0][0]["scores"], {"helpfulness": 0.75})
+        for value in ({"trace": b"unused"}, [b"unused"], (b"unused",)):
+            row = {"prompt": "keep", "scores": [{"name": "debug", "value": value}, {"name": "q", "value": 1}]}
+            record, error = import_runner.parse_row(row)
+            self.assertIsNone(error)
+            self.assertEqual(record["scores"], {"q": 1.0})
         for source, row in [("langfuse", {"input": "q"}), ("braintrust", {"input": "q"}),
                             ("gradiated", {"type": "trace", "messages": [{"role": "user", "content": "q"}]})]:
             record, error = import_runner.parse_row({**row, "scores": scores}, source)
@@ -78,6 +83,19 @@ class ImportRunnerTests(TempDirCase):
         record, reason = import_runner.parse_row({"attributes": attrs}, decoded_json=True)
         self.assertIsNone(reason)
         self.assertEqual(record["metadata"]["model"], "selected")
+
+    def test_hf_structured_context_does_not_replace_text(self) -> None:
+        for media in ({"image": b"unused"}, [b"unused"]):
+            rows = [{"instruction": "question", "input": media, "output": "answer", "system": media},
+                    {"conversations": [{"from": "human", "value": "question"}], "system": media}]
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import({"kind": "hf", "repo": "org/data"})
+            self.assertEqual((summary.records, summary.skipped), (2, 0), summary.errors)
+            self.assertEqual(batches[0][0]["prompt"], "question")
+            self.assertEqual(batches[0][1]["messages"], [{"role": "user", "content": "question"}])
 
     def test_binary_system_fallback_is_checked_only_when_needed(self) -> None:
         turns = [{"from": "system", "value": "keep"}, {"from": "human", "value": "question"}]
@@ -161,7 +179,7 @@ class ImportRunnerTests(TempDirCase):
         self.assertIsNone(error)
         self.assertEqual((record["session_id"], record["id"]), expected[0])
 
-    def test_otel_hex_ids_match_wire_bytes_across_encodings(self) -> None:
+    def test_otel_text_ids_keep_case_and_binary_ids_use_hex(self) -> None:
         span = "aBcDeF0123456789"
         trace = span * 2
         attrs = {"gen_ai.prompt.0.content": "q"}
@@ -170,7 +188,8 @@ class ImportRunnerTests(TempDirCase):
                 row = {"traceId": encode(trace), "spanId": encode(span), "attributes": attrs}
                 record, error = import_runner.parse_row(row)
                 self.assertIsNone(error)
-                self.assertEqual((record["session_id"], record["id"]), (trace.lower(), span.lower()))
+                expected = (trace, span) if encode is str else (trace.lower(), span.lower())
+                self.assertEqual((record["session_id"], record["id"]), expected)
 
         row = {"traceId": "ABCD", "spanId": "Z" * 16, "attributes": attrs}
         record, error = import_runner.parse_row(row)
@@ -263,6 +282,8 @@ class ImportRunnerTests(TempDirCase):
             {"llm.extra": {}},
             {"gen_ai": {"input": {"messages": {}}}},
             {"gen_ai.output.messages": {}},
+            {"gen_ai": {"input": {"messages": {"0": {}}}}},
+            {"gen_ai.output.messages": {"0": {"nested": {}}}},
         ):
             with self.subTest(attrs=attrs):
                 row = {"attributes": attrs, "messages": messages}

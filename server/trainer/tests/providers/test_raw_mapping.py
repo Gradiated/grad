@@ -287,8 +287,9 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(row[key], "<6 bytes omitted>")
         for key in ("value", "name"):
             raw = {"trace_id": "t", "dataType": "BOOLEAN", "name": "quality", "value": True, key: b"bad"}
-            with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
-                _parquet_object(raw, "scores", "row 0")
+            staged = _parquet_object(raw, "scores", "row 0")
+            with self.assertRaisesRegex(InvalidManifestError, "Binary content .*scores export at row 0"):
+                provider.to_score_update(staged)
 
     def test_parquet_model_selection_matches_trace_mapping(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
@@ -461,6 +462,8 @@ class ManifestTests(unittest.TestCase):
                 row = _parquet_object(fields, table, "row 0")
                 if table == "observations_v2":
                     provider.to_record(row)
+                else:
+                    provider.to_score_update(row)
 
     def test_arrow_binary_fields_are_checked_before_string_conversion(self):
         key = "exports/project/observations_v2/export.parquet"

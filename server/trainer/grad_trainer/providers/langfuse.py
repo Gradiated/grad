@@ -42,13 +42,13 @@ class BinaryObservationError(InvalidManifestError):
     """A later observation in this export may change which field is selected."""
 
 
-def _location(value: Any) -> str:
+def _location(value: Any, table: str = "observations_v2") -> str:
     if isinstance(value, OmittedBytes) and value.position is not None:
         file, row = value.position
-        return f" in observations_v2 export at row {row} (manifest file {file + 1})"
+        return f" in {table} export at row {row} (manifest file {file + 1})"
     if isinstance(value, (dict, list)):
         for item in value.values() if isinstance(value, dict) else value:
-            if location := _location(item):
+            if location := _location(item, table):
                 return location
     return ""
 
@@ -243,16 +243,24 @@ class LangfuseProvider(Provider):
         trace_id = self.score_trace_id(raw)
         if not trace_id:
             return None
+        def validate(field: Any) -> None:
+            if contains_type(field, (OmittedBytes,)):
+                raise InvalidManifestError(f"Binary content in Langfuse score{_location(field, 'scores')}")
+
+        validate(_field(raw, "dataType"))
         data_type = _score_type(raw)
         value = _score_value(raw)
         updated = self.object_revision(raw)
         if data_type == "CORRECTION":
+            validate(value)
             return ScoreUpdate(trace_id, expected_output=value if value != "" else None, updated_at=updated)
-        number = score_value(value) if data_type in ("NUMERIC", "BOOLEAN") else None
-        if number is None or not raw.get("name"):
+        if data_type not in ("NUMERIC", "BOOLEAN") or not raw.get("name"):
             return None
-        if contains_type(raw["name"], (OmittedBytes,)):
-            raise InvalidManifestError("Binary name in selected Langfuse score")
+        validate(value)
+        number = score_value(value)
+        if number is None:
+            return None
+        validate(raw["name"])
         return ScoreUpdate(trace_id, {str(raw["name"]): number}, updated_at=updated)
 
 

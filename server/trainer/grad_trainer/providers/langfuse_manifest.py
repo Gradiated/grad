@@ -13,10 +13,10 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..records import BinaryContentError, check_content, contains_binary, score_value
+from ..records import contains_binary
 from ..sources import Row, file_rows, json_safe
 from .base import REVISION_FIELDS, Page, Raw, SourceSpec, identifier, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_target, _score_type, _score_value
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_target
 from .raw import FIELDS_LIMITED, OmittedBytes, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -191,11 +191,7 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
         yield value
         if parse_time(value) is not None:
             break
-    if table == "scores":
-        # Manifest scores use the file cursor. Only revision lookup can
-        # select their timestamp. The mapper checks observation root times.
-        yield _field(row, "dataType")
-    else:
+    if table != "scores":
         trace_id = _field(row, "traceId")
         yield trace_id
         if trace_id:  # _is_root accepts a fallback trace without consulting either flag.
@@ -237,24 +233,13 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
             if field in row and contains_binary(row.get(alias)):
                 del row[alias]
         try:
-            # Use the same selection as the mapper before replacing raw bytes
-            # with size markers. An unused comment or alternate value is safe.
+            # Keep locations through the spool. Only retained traces map scores.
             def omitted(text: str) -> OmittedBytes:
                 marker = OmittedBytes(text)
                 marker.position = (file_index, int(at.removeprefix("row ")))
                 return marker
 
             safe = json_safe(row, marker=omitted)
-            if table == "scores" and not skipped_score:
-                kind = _score_type(row)
-                if kind == "CORRECTION":
-                    check_content(_score_value(row))
-                elif kind in ("NUMERIC", "BOOLEAN") and safe.get("name"):
-                    check_content(_score_value(row))
-                    if score_value(_score_value(row)) is not None:
-                        check_content(row["name"])
-        except BinaryContentError:
-            raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
         except RecursionError:
             raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}") from None
         if contains_binary(safe):

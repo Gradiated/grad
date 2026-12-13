@@ -472,7 +472,7 @@ class _JobState:
     progress: Future[dict[str, Any]] | None = None
     progress_submitted: Future[bool] = field(default_factory=Future)
     progress_wait_exhausted: bool = False
-    exporting: bool = False  # final report drained, no further steps
+    final_checkpoint_done: bool = False  # no more training, even if the last report is pending
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
     # On EC2 the last progress wait must also leave time to send /complete.
@@ -744,7 +744,7 @@ class TrainerWorker:
                 self._remaining_step(state, now) + (state.checkpoint_seconds or 0.0)
                 <= grace
             )
-            if state.exporting:
+            if state.final_checkpoint_done:
                 # The last checkpoint already finished. Give the export the
                 # remaining grace without budgeting for another step or save.
                 state.reclaim_deadline = now + grace
@@ -1150,7 +1150,7 @@ class TrainerWorker:
                     state = self._current
                     if state is not None and state.kind == "train":
                         state.hand_back_send_by = send_by
-                        reserve = 0.0 if state.exporting else _HAND_BACK_SETTLE_S
+                        reserve = 0.0 if state.final_checkpoint_done else _HAND_BACK_SETTLE_S
                         grace = max(0.0, send_by - time.monotonic() - reserve)
                     self.request_shutdown(grace_s=grace)
                 return
@@ -1504,6 +1504,8 @@ class TrainerWorker:
                 records = self._load_dataset(job, job_dir)
             with setup_step("resume"):
                 resume = self._load_resume(job, job_dir)
+            if resume is not None:
+                self._note(state, "log", f"Loaded checkpoint at step {resume.step}")
             with setup_step("base_artifact"):
                 base = self._load_base(job, job_dir)
             runner = self.recipe_runner_factory(str(run["recipe_kind"]))
@@ -1698,10 +1700,10 @@ class TrainerWorker:
             if state.emergency:
                 # The loop may have skipped a checkpoint already saved at this step.
                 raise _HandBack()
+            state.final_checkpoint_done = True
             self._settle_progress(state, before_export=True)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
-            state.exporting = True
 
         config = dict(run.get("resolved_config") or {})
         callbacks = RunCallbacks(
@@ -1716,7 +1718,7 @@ class TrainerWorker:
             shutil.rmtree(work, ignore_errors=True)
             work.mkdir()
             retry_tokens: int | None = None
-            state.exporting = False
+            state.final_checkpoint_done = False
             try:
                 output = runner.run(
                     config, records, budget=budget, callbacks=callbacks, resume=resume, workdir=work, base=base
