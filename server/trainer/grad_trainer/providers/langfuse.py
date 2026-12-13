@@ -175,7 +175,7 @@ class LangfuseProvider(Provider):
 
     def object_time(self, obj: ProviderObject) -> str | None:
         raw = obj.payload
-        return iso_or_none(raw.get("timestamp") if obj.kind == "score" else _field(raw, "startTime") or raw.get("timestamp"))
+        return iso_or_none(raw.get("timestamp")) if obj.kind == "score" else _observation_time(raw)
 
     def map_trace(self, objects: list[ProviderObject]) -> Raw | None:
         observations = [obj for obj in objects if obj.kind in ("trace", "observation")]
@@ -210,14 +210,14 @@ class LangfuseProvider(Provider):
             if contains_type(value, (OmittedBytes,)):
                 raise BinaryObservationError(f"Binary {field} in selected Langfuse observation{_location(value)}")
         messages = _messages(raw)
-        meta = _fields(raw.get("metadata"))
+        meta = _fields(raw.get("metadata"), record_metadata_keys=True)
         record: Raw = {"messages": messages}
         trace_id = self.trace_id(raw)
         if trace_id:
             record["id"] = trace_id
         if session_id := _field(raw, "sessionId"):
             record["session_id"] = str(session_id)
-        timestamp = iso_or_none(_field(raw, "startTime") or raw.get("timestamp"))
+        timestamp = _observation_time(raw)
         if timestamp:
             record["timestamp"] = timestamp
         inline = raw.get("scores")
@@ -287,6 +287,13 @@ def _score_value(raw: Raw) -> Any:
     return raw.get("string_value") if _score_type(raw) in ("CATEGORICAL", "TEXT", "CORRECTION") and "string_value" in raw else raw.get("value")
 
 
+def _observation_time(raw: Raw) -> str | None:
+    value = _field(raw, "startTime") or raw.get("timestamp")
+    if contains_type(value, (OmittedBytes,)):
+        raise BinaryObservationError(f"Binary content in Langfuse observation time{_location(value)}")
+    return iso_or_none(value)
+
+
 def _is_root(obj: ProviderObject) -> bool:
     if obj.kind == "trace":
         return True
@@ -317,16 +324,24 @@ def _number(*values: Any, strict: bool = True) -> float | None:
     return None
 
 
-def _fields(value: Any) -> Raw:
+def _fields(value: Any, *, record_metadata_keys: bool = False) -> Raw:
     value = maybe_json(value)
     if isinstance(value, dict):
         return value
     # Arrow represents a Parquet map as key/value pairs.
     if isinstance(value, list):
-        return {
-            entry[0]: entry[1] for entry in value
-            if isinstance(entry, (tuple, list)) and len(entry) == 2 and isinstance(entry[0], str)
-        }
+        fields = {}
+        for entry in value:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                continue
+            key, item = entry
+            # Check before dictionary insertion. Two omitted keys of the
+            # same size compare equal, even to a literal marker string.
+            if record_metadata_keys and isinstance(key, OmittedBytes):
+                raise BinaryObservationError(f"Binary metadata key in selected Langfuse observation{_location(key)}")
+            if isinstance(key, str):
+                fields[key] = item
+        return fields
     return {}
 
 

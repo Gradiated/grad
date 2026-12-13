@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import BinaryContentError, check_content, contains_binary, score_value
-from ..sources import Row, file_rows, json_safe, metadata_fields
+from ..sources import Row, file_rows, json_safe
 from .base import REVISION_FIELDS, Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
 from .raw import FIELDS_LIMITED, OmittedBytes, ProviderObject, content_hash
@@ -192,8 +192,8 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
         if parse_time(value) is not None:
             break
     if table == "scores":
-        # Manifest scores use the file cursor. Only the revision above can
-        # select their timestamp, unlike the start time on observations.
+        # Manifest scores use the file cursor. Only revision lookup can
+        # select their timestamp. The mapper checks observation root times.
         yield _field(row, "dataType")
         subject = row.get("subject")
         if isinstance(subject, dict):
@@ -207,7 +207,6 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
             yield _field(row, "traceId")
     else:
         yield _field(row, "traceId")
-        yield _field(row, "startTime") or row.get("timestamp")
         yield _field(row, "isRootObservation")
         if _field(row, "isRootObservation") is None:
             yield _field(row, "parentObservationId")
@@ -234,10 +233,6 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
         for field, alias in FILE_ALIASES.items():
             if field in row and contains_binary(row.get(alias)):
                 del row[alias]
-        try:
-            metadata_fields(row.get("metadata"))
-        except ValueError:
-            raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
         if any(contains_binary(value) for value in _selected_fields(row, table)):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:

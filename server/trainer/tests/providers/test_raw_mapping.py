@@ -311,6 +311,50 @@ class ManifestTests(unittest.TestCase):
                         row = _parquet_object(raw, "observations_v2", "row 0")
                         provider.map_trace([provider.trace_object(row)])
 
+    def test_parquet_child_event_time_only_used_for_revision_or_root_selection(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        parent = provider.trace_object(root())
+        for field in ("start_time", "startTime", "timestamp"):
+            with self.subTest(field=field):
+                child = {"id": "child", "trace_id": "trace", "project_id": "project", "type": "SPAN",
+                         "parent_observation_id": "ob-root", field: b"unused"}
+                row = _parquet_object({**child, "updated_at": iso(NOW)}, "observations_v2", "row 3")
+                obj = provider.trace_object(row)
+                self.assertEqual(obj.revision, iso(NOW))
+                record = provider.map_objects([parent, obj])
+                self.assertEqual(record["timestamp"], iso(NOW))
+                self.assertEqual(row[field], "<6 bytes omitted>")
+                self.assertEqual(provider.map_objects(read_objects(json.loads(json.dumps(record["raw"])))), record)
+                with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 3"):
+                    provider.map_trace([parent, provider.trace_object({**row, "is_root_observation": True})])
+                with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                    _parquet_object(child, "observations_v2", "row 3")
+
+    def test_parquet_metadata_keys_checked_only_on_selected_root(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        keys = pa.array([[(b"one", "a"), (b"two", "b")]], type=pa.map_(pa.binary(), pa.string()))
+        child = {"id": "child", "trace_id": "trace", "project_id": "project", "type": "SPAN",
+                 "parent_observation_id": "ob-root",
+                 "metadata": keys[0].as_py(), "start_time": iso(NOW + timedelta(seconds=1))}
+        row = _parquet_object(child, "observations_v2", "row 4")
+        parent = provider.trace_object(root(metadata={"owner": "keep"}))
+        self.assertEqual(row["metadata"], [["<3 bytes omitted>", "a"], ["<3 bytes omitted>", "b"]])
+        for is_root in (False, True):
+            obj = provider.trace_object({**row, "is_root_observation": is_root})
+            record = provider.map_objects([parent, obj])
+            self.assertEqual(record["metadata"]["owner"], "keep")
+            replay = read_objects(json.loads(json.dumps(record["raw"])))
+            self.assertEqual(provider.map_objects(replay), record)
+            if is_root:
+                with self.assertRaisesRegex(InvalidManifestError, "Binary metadata key .* at row 4"):
+                    provider.map_trace([o for o in replay if o.id == "child"])
+        literal = provider.to_record(root(metadata=[["<3 bytes omitted>", "literal"]]))
+        self.assertEqual(literal["metadata"]["<3 bytes omitted>"], "literal")
+
     def test_parquet_score_timestamp_only_when_selected_for_revision(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 
