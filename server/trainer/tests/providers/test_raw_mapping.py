@@ -311,6 +311,17 @@ class ManifestTests(unittest.TestCase):
                         row = _parquet_object(raw, "observations_v2", "row 0")
                         provider.map_trace([provider.trace_object(row)])
 
+    def test_parquet_score_timestamp_only_when_selected_for_revision(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        score = {"id": "s", "project_id": "project", "trace_id": "t", "name": "quality",
+                 "value": 0.75, "timestamp": b"unused"}
+        row = _parquet_object({**score, "updated_at": iso(NOW)}, "scores", "row 0")
+        self.assertEqual(row["timestamp"], "<6 bytes omitted>")
+        self.assertEqual(LangfuseProvider().score_object(row).revision, iso(NOW))
+        with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+            _parquet_object({**score, "updated_at": "invalid"}, "scores", "row 0")
+
     def test_parquet_score_uses_only_selected_subject_identity(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

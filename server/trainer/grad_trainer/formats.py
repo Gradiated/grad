@@ -240,6 +240,10 @@ def _otlp_value(value: Any) -> Any:
 
 
 _MODEL_KEYS = ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")
+_MESSAGE_VALUE = re.compile(
+    r"gen_ai\.(?:input|output)\.messages|gen_ai\.(?:prompt|completion)\.\d+\.content"
+    r"|llm\.(?:input|output)_messages\.\d+\.message\.content"
+)
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -253,7 +257,9 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
                 val = array["values"]
         # Keep AnyValue leaves intact until a message, session or model is
         # selected. Detection needs only keys, even for malformed vendor data.
-        if name in _MODEL_KEYS or (isinstance(val, dict) and val.keys() <= _ANY_VALUE_FIELDS):
+        if name in _MODEL_KEYS or (isinstance(val, dict) and (
+            val.keys() <= _ANY_VALUE_FIELDS or _MESSAGE_VALUE.fullmatch(name)
+        )):
             out[name] = val
             continue
         if isinstance(val, dict):

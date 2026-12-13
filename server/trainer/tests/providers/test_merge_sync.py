@@ -576,6 +576,25 @@ class MergeSyncTests(unittest.TestCase):
         self.assertEqual((last.new_rows, last.updated_rows, last.capped_rows), (0, 1, 0))
         self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
 
+    def test_sampled_out_cap_retry_retires_pending_without_a_later_observation(self):
+        for revisit in (False, True):
+            with self.subTest(revisit=revisit):
+                dataset = Dataset()
+                dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)
+                rid, = dataset.records
+                sync = self.staged_observations([
+                    {"id": "root-t", "type": "SPAN", "input": "edited", "start_time": STARTED,
+                     "usage_details": {"input": b"private"}},
+                    {"id": "other", "trace_id": "t" if revisit else "u", "type": "SPAN", "input": "other"},
+                ])
+                sync(dataset, max_pages=1, max_records=0)
+                self.assertEqual(dataset.checkpoint["manifest_batch"]["pending_count"], 1)
+                result = sync(dataset, max_records=2, sample_rate=0.0)
+                self.assertFalse(result.has_more)
+                self.assertNotIn("manifest_batch", dataset.checkpoint)
+                self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+                self.assertFalse(passes_score_filter(record_to_row(dataset.records[rid], 0)))
+
     def test_capped_retry_preserves_pending_until_later_generation(self):
         dataset = Dataset()
         dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)

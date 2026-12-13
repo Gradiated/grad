@@ -235,6 +235,7 @@ class MergeSync:
         self.capped: list[str] = []
         # Records the capped retry admitted: a later page of this sync updates them, uncharged.
         self.admitted: set[str] = set()
+        self.sampled_out_retries: set[str] = set()
         self.legacy = bool(self.watermark and self.watermark.get("format") != 2 or self.watermark.get("legacy_ids"))
 
     def _ensure_time(self) -> None:
@@ -286,6 +287,10 @@ class MergeSync:
         until = parse_time(batch["until"])
         assert until is not None
         self.provider.set_sync_window(until)
+        if isinstance(self.provider, LangfuseManifestProvider):
+            self.manifest_batch = content_hash([self.scope, targets, batch["started"]])
+            self.pending_count = batch.get("pending_count", 0)
+            self.pending_errors = dict(batch.get("pending_errors", {}))
 
         spool = Spool(self.workdir / "provider-objects.sqlite")
         try:
@@ -297,11 +302,8 @@ class MergeSync:
                     progressed.update(self._fetch(spool, batch, name, until))
             for message in getattr(self.provider, "notes", ()):
                 self.result.note(message)
-            if isinstance(self.provider, LangfuseManifestProvider):
-                self.manifest_batch = content_hash([self.scope, targets, batch["started"]])
+            if self.manifest_batch:
                 self.more_observations = not progressed.get("trace_done")
-                self.pending_count = batch.get("pending_count", 0)
-                self.pending_errors = dict(batch.get("pending_errors", {}))
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
                 self._merge(groups, spool)
@@ -507,11 +509,15 @@ class MergeSync:
         return record
 
     def _candidate(
-        self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
+        self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None,
+        *, cap_retry: bool = False,
     ) -> Raw | None:
         raw = (old or {}).get("raw")
         batches = _pending_batches(raw)
-        pending = batches.pop(self.manifest_batch, None) if self.manifest_batch else None
+        # A retry maps committed data only. Sampling out can retire a pending
+        # batch even if no subsequent page will visit the trace.
+        batch = self.manifest_batch if not cap_retry or excluded == "sample" else None
+        pending = batches.pop(batch, None) if batch else None
         if excluded == "sample" and old:
             foreign = old.get("metadata", {}).get(OWNER, self.scope) != self.scope
             if pending:
@@ -526,7 +532,7 @@ class MergeSync:
             if foreign:
                 return None
         old_objects = read_objects(raw)
-        if self.manifest_batch and self.scope:
+        if batch and self.scope:
             # A new export replaces this source's abandoned batch only.
             batches = {key: value for key, value in batches.items() if value.get("source_id") != self.scope}
         if pending:
@@ -534,12 +540,12 @@ class MergeSync:
         try:
             record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
         except BinaryObservationError as error:
-            if not self.manifest_batch or not self.more_observations or (raw is not None and not isinstance(raw, dict)):
+            if not batch or not self.more_observations or (raw is not None and not isinstance(raw, dict)):
                 raise
             # Keep incomplete objects out of the committed mapping. Existing
             # visible content and feedback stay usable until a later page
             # supplies the missing generation or superseding root.
-            batches[self.manifest_batch] = {**raw_record(objects), "source_id": self.scope}
+            batches[batch] = {**raw_record(objects), "source_id": self.scope}
             prior = old or {
                 "id": rid, "source": self.provider.name,
                 "metadata": {OWNER: self.scope, PROJECT: objects[0].project,
@@ -649,6 +655,8 @@ class MergeSync:
                 and legacy.get(PROJECT, objects[0].project) == objects[0].project
             ):
                 rid = original
+            if rid in self.sampled_out_retries:
+                continue  # The lookup still sees the pre-retry snapshot.
             previous = probe.get(rid, {}).get("metadata", {})
             shared = previous.get(OWNER, self.scope) != self.scope
             policy_changed = previous.get(OWNER) == self.scope and previous.get(POLICY) != self.policy
@@ -680,10 +688,13 @@ class MergeSync:
                 ]
             )
 
-    def _guarded(self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None) -> Raw | None:
+    def _guarded(
+        self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None,
+        *, cap_retry: bool = False,
+    ) -> Raw | None:
         """``_candidate``, skipping a record whose provider data the mapper can't read."""
         try:
-            return self._candidate(rid, objects, old, excluded)
+            return self._candidate(rid, objects, old, excluded, cap_retry=cap_retry)
         except BinaryObservationError:
             if isinstance(self.provider, LangfuseManifestProvider):
                 raise
@@ -739,8 +750,11 @@ class MergeSync:
                 if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
                     self.result.sampled_out_rows += 1
                     excluded = "sample"
-                if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded):
+                if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded,
+                                         cap_retry=retry is not None):
                     changed.append(item)
+                    if retry and excluded == "sample":
+                        self.sampled_out_retries.add(item["id"])
                     if retry and _visible(item):
                         retry.admit(item)
                         self.admitted.add(item["id"])

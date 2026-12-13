@@ -173,6 +173,18 @@ class ImportRunnerTests(TempDirCase):
             self.assertIsNone(error)
             self.assertEqual(record["messages"][0]["content"], "123")
 
+    def test_otel_keeps_structured_message_values_under_dotted_keys(self) -> None:
+        for key, value, expected in (
+            ("gen_ai.input.messages", {"messages": [{"role": "user", "content": "question"}]}, "question"),
+            ("gen_ai.prompt.0.content", {"text": "question"}, '{"text":"question"}'),
+            ("llm.input_messages.0.message.content", {"text": "question"}, '{"text":"question"}'),
+        ):
+            for attrs in ({key: value}, [(key, value)], [{"key": key, "value": value}]):
+                with self.subTest(key=key, attrs=attrs):
+                    record, error = import_runner.parse_row({"attributes": attrs})
+                    self.assertIsNone(error)
+                    self.assertEqual(record["messages"], [{"role": "user", "content": expected}])
+
     def test_otel_ignores_unused_any_values_during_detection_and_mapping(self) -> None:
         fields = {"vendor": {"intValue": "label"}, "gen_ai.prompt.0.content": {"stringValue": "keep"},
                   "gen_ai.input.messages": {"intValue": "unused"}, "session.id": {"stringValue": "s"},

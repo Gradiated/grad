@@ -192,7 +192,8 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
         if parse_time(value) is not None:
             break
     if table == "scores":
-        yield row.get("timestamp")
+        # Manifest scores use the file cursor. Only the revision above can
+        # select their timestamp, unlike the start time on observations.
         yield _field(row, "dataType")
         subject = row.get("subject")
         if isinstance(subject, dict):

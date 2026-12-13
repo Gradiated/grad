@@ -422,6 +422,37 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("checkpoints"), [])
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
 
+    def test_reclaim_does_not_checkpoint_while_preparing_progress(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None), heartbeat_interval_s=60)
+        entered, release = threading.Event(), threading.Event()
+        report = worker._report_step
+
+        def delayed_token():
+            if threading.current_thread().name.startswith("grad-progress") and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            return KEY
+
+        def reclaim(state, trackers, metric):
+            worker.request_shutdown(grace_s=30)
+            with mock.patch.object(worker.client, "_token", side_effect=delayed_token):
+                result = report(state, trackers, metric)
+                self.assertTrue(entered.wait(5))
+                return result
+
+        with mock.patch.object(worker, "_report_step", side_effect=reclaim), mock.patch.object(
+            worker_module, "_HAND_BACK_SETTLE_S", 0
+        ):
+            try:
+                worker.run_once()
+            finally:
+                release.set()
+                worker._reports.shutdown(wait=True)
+        self.assertEqual(srv.bodies("checkpoints"), [])
+        self.assertEqual(srv.bodies("progress"), [])
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
+
     def test_reclaim_saves_checkpoint_while_progress_is_in_flight(self) -> None:
         # A first step normally waits and a short step overlaps.
         for last_step, delayed_step in [(1, 1), (2, 2)]:
@@ -433,7 +464,7 @@ class WorkerProtocolTests(unittest.TestCase):
         runner = StubRunner(steps=last_step, checkpoint_at=None)
         worker = self.worker(srv, runner, heartbeat_interval_s=60)
         report = worker._report_step
-        post = worker.client.post_json
+        transport = worker.client._opener.open
         sent = threading.Event()
         saved = threading.Event()
         waited_for_checkpoint = []
@@ -446,17 +477,18 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertTrue(sent.wait(5))
             return stop
 
-        def delayed_progress(path, body, **kwargs):
-            if path.endswith("/progress") and body["metric"]["step"] == delayed_step:
+        def delayed_progress(request, **kwargs):
+            path = request.full_url
+            if path.endswith("/progress") and json.loads(request.data)["metric"]["step"] == delayed_step:
                 sent.set()
                 waited_for_checkpoint.append(saved.wait(5))
-            response = post(path, body, **kwargs)
+            response = transport(request, **kwargs)
             if path.endswith("/checkpoints"):
                 saved.set()
             return response
 
         with mock.patch.object(worker, "_report_step", side_effect=reclaim), mock.patch.object(
-            worker.client, "post_json", side_effect=delayed_progress
+            worker.client._opener, "open", side_effect=delayed_progress
         ):
             result = worker.run_once()
 
@@ -466,6 +498,35 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
         self.assertEqual(result["status"], "abandoned")
         self.assertEqual(runner.exports, 0)
+
+    def test_reclaim_has_time_for_previous_reply_before_saving_current_step(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner(steps=2, checkpoint_at=None), heartbeat_interval_s=60)
+        pending = Future()
+        report = worker._report_step
+        waits = []
+
+        def interrupt(state, trackers, metric):
+            if metric["step"] == 2:
+                state.checkpoint_seconds = 8
+                state.progress = pending
+                worker.request_shutdown(grace_s=30)
+            return report(state, trackers, metric)
+
+        def reply(futures, timeout):
+            if futures == (pending,):
+                waits.append(timeout)
+                pending.set_result({})
+            else:
+                futures[0].result(timeout=5)
+
+        with mock.patch.object(worker, "_report_step", side_effect=interrupt), mock.patch.object(
+            worker_module, "wait", side_effect=reply
+        ):
+            worker.run_once()
+        self.assertTrue(waits and 0 < waits[0] <= 22)
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")], [1, 2])
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2])
 
     def test_reclaim_does_not_checkpoint_a_step_blocked_by_an_earlier_report(self) -> None:
         srv = self.server(jobs=[train_job()])
@@ -621,6 +682,27 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(len(srv.bodies("uploads")), 1)
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
+
+    def test_reclaim_delivers_already_exported_spending_stop_with_grace(self) -> None:
+        for reason in ("budget", "insufficient_balance"):
+            with self.subTest(reason=reason):
+                srv = self.server(jobs=[train_job()])
+                runner = StubRunner(steps=1, checkpoint_at=None, status="cancelled")
+                worker = self.worker(srv, runner, heartbeat_interval_s=60)
+                run = runner.run
+
+                def finish(*args, **kwargs):
+                    output = run(*args, **kwargs)
+                    worker._current.request_stop(reason)
+                    worker.request_shutdown(grace_s=30)
+                    return output
+
+                with mock.patch.object(runner, "run", side_effect=finish):
+                    worker.run_once()
+                complete, = srv.bodies("complete")
+                self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", reason))
+                self.assertIn("upload_id", complete)
+                self.assertTrue(complete["manifest"])
 
     def test_reclaim_before_step_callback_saves_even_after_an_ordinary_stop(self) -> None:
         for reason in ("cancelled", "budget", "insufficient_balance"):
@@ -2257,11 +2339,11 @@ class WorkerProtocolTests(unittest.TestCase):
         )
         orig_post = worker.client.post_json
 
-        def slow_log_event(path: str, payload: dict[str, Any], *, attempts: int = 1) -> dict[str, Any]:
+        def slow_log_event(path: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             if path.endswith("/events") and payload.get("type") == "log" and "Ready to train" not in str(payload.get("message", "")):
                 notice_entered.set()
                 release_notice.wait(timeout=5.0)
-            return orig_post(path, payload, attempts=attempts)
+            return orig_post(path, payload, **kwargs)
 
         worker.client.post_json = slow_log_event  # type: ignore[method-assign]
         try:

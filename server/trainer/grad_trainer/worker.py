@@ -285,6 +285,7 @@ class ProtocolClient:
         *,
         data: bytes | BinaryIO | None = None,
         headers: dict[str, str] | None = None,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -300,6 +301,8 @@ class ProtocolClient:
                     hdrs["traceparent"] = self.traceparent
             req = urllib.request.Request(full, data=data, headers=hdrs, method=method)
             try:
+                if on_dispatch is not None:
+                    on_dispatch()
                 return self._opener.open(req, timeout=self.timeout_s)
             except urllib.error.HTTPError as exc:
                 body = exc.read() if same_origin else b""
@@ -316,7 +319,8 @@ class ProtocolClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def post_json(
-        self, path: str, payload: dict[str, Any], *, attempts: int = 1
+        self, path: str, payload: dict[str, Any], *, attempts: int = 1,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
         server committed), 429 and 5xx up to ``attempts`` times."""
@@ -329,6 +333,7 @@ class ProtocolClient:
                     path,
                     data=body,
                     headers={"Content-Type": "application/json"},
+                    on_dispatch=on_dispatch,
                 ) as resp:
                     try:
                         raw = resp.read()
@@ -1013,6 +1018,13 @@ class TrainerWorker:
         tokens = point.get("tokens")
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
+        previous = state.progress
+        if previous is not None and state.reclaim_deadline is not None:
+            # Only the previous reply holds up this report. Spend spare
+            # grace on it, leaving the measured save time for the checkpoint.
+            start_by = state.reclaim_deadline - (state.checkpoint_seconds or 0.0)
+            wait((previous,), timeout=max(0.0, start_by - time.monotonic()))
+            self._settle_progress(state)
         if state.progress is not None:
             # Reclaim interrupted the previous POST. We cannot advance the
             # checkpoint past the last submitted step if /complete is lost.
@@ -1338,14 +1350,20 @@ class TrainerWorker:
         # Once a reclaimed attempt was handed back, only that hand-back may still post.
         if state.lease_lost or (state.handed_back and not force):
             raise LeaseLost()
+
+        def dispatch_progress() -> None:
+            # Request preparation can block. Recheck ownership after token
+            # rotation and serialization, including before any retry.
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
+            state.progress_submitted.set()
+
         try:
-            if suffix == "progress":
-                # The report passed both tracker logging and the lease guard.
-                state.progress_submitted.set()
             return self.client.post_json(
                 f"/v1/trainer-jobs/{state.job_id}/{suffix}",
                 {**self._ref(state), **payload},
                 attempts=attempts,
+                **({"on_dispatch": dispatch_progress} if suffix == "progress" else {}),
             )
         except WorkerAuthError:
             raise
@@ -1737,7 +1755,12 @@ class TrainerWorker:
             status = "abandoned"
         elif status == "cancelled" and state.stop_reason in ("budget", "insufficient_balance"):
             if state.reclaim_deadline is not None:
-                return self._hand_back(state)
+                # The runner can finish exporting after a spending stop while
+                # the reclaim timer is armed. Deliver it under that timer.
+                exported = Path(output.artifact_dir)
+                if (time.monotonic() >= state.reclaim_deadline
+                        or not exported.is_dir() or not any(exported.iterdir())):
+                    return self._hand_back(state)
             # Out of workspace balance completes like the run's own cap: resumable.
             status = "stopped_budget"
 
