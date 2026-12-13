@@ -15,6 +15,36 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_binary_score_payloads_are_reported_without_losing_valid_rows(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for scores in (b"unreadable-score", [b"unreadable-score"]):
+            with self.subTest(scores=scores):
+                path = self.tmpdir() / "binary-scores.parquet"
+                pq.write_table(pa.Table.from_pylist([
+                    {"prompt": "bad", "scores": scores},
+                    {"prompt": "keep", "scores": None},
+                ]), path)
+                summary, batches = self.run_import({"kind": "file", "path": str(path)})
+                self.assertEqual((summary.skipped, summary.records), (1, 1))
+                self.assertIn("binary content", summary.errors[0])
+                self.assertNotIn("unreadable-score", summary.errors[0])
+                self.assertEqual(batches[0][0]["prompt"], "keep")
+
+        valid = [{"name": "quality", "value": 0.75, "comment": b"unused"}]
+        rows = [{"prompt": "q", "ratings": value} for value in (b"", [b"score"], valid, [*valid, b"score"])]
+        fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+            os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+        ):
+            summary, batches = self.run_import({
+                "kind": "hf", "repo": "org/data", "columns": {"prompt": "prompt", "scores": "ratings"},
+            })
+        self.assertEqual((summary.skipped, summary.records), (3, 1))
+        self.assertTrue(all("binary content" in error for error in summary.errors))
+        self.assertEqual(batches[0][0]["scores"], {"quality": 0.75})
+
     def test_only_selected_score_fields_reject_binary_data(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -32,7 +62,8 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(record["scores"], {"helpfulness": 0.75})
             invalid = {**row, "scores": {"helpfulness": {"avg": b"value"}}}
             self.assertEqual(import_runner.parse_row(invalid, source), (None, "binary_content"))
-        for bad in [{b"name": 1}, {"score": {"avg": b"value"}}, [{"name": "score", "value": b"value"}]]:
+        for bad in [{b"name": 1}, {"score": {"avg": b"value"}}, [{"name": "score", "value": b"value"}],
+                    [{"name": b"", "value": 1}], bytearray(b"score"), [memoryview(b"score")]]:
             self.assertEqual(import_runner.parse_row({"prompt": "q", "scores": bad}), (None, "binary_content"))
 
     def test_nested_otlp_model_bytes_rejected_only_in_selected_candidate(self) -> None:

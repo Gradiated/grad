@@ -254,14 +254,18 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         raw = dict(raw)
     if isinstance(raw, list):
         for item in raw:
-            if isinstance(item, dict) and item.get("name"):
+            if not isinstance(item, dict):
+                check_content(item)
+                continue
+            check_content(item.get("name"))
+            if item.get("name"):
                 val = item.get("value")
-                check_content(item["name"])
                 check_content(val)
                 if not isinstance(val, bool) and (num := score_value(val)) is not None:
                     out[str(item["name"])] = num
         return out
     if not isinstance(raw, dict):
+        check_content(raw)
         return out
     for k, v in raw.items():
         check_content(k)
