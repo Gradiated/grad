@@ -51,15 +51,24 @@ Public multi-arch container images are published on Docker Hub (no login require
 Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
-eval container. To stage a compatible API upgrade, set `evals.workerImageTag` to
-the current eval tag or `tag@sha256:<digest>` while changing `api.image.tag`.
-Eval containers still use the API repository and pull policy. Compare rendered
-worker pod templates before upgrading. Other changes can still restart workers.
+eval container. To change only the API and migration image tag within the same
+chart version, first check that all eval workers support the new API and have
+the required security fixes. Set `evals.workerImageTag` to the exact suffix
+after the repository colon in the deployed `grad-eval-worker` container's
+`image` field. Copy a bare tag as is. Include `@sha256:<digest>` only if it
+is already present. The override applies to every eval pool. Eval containers
+still share the API repository and pull policy.
 
-Check that the pinned worker supports the new API and includes required security
-fixes. Drain every pool that runs `eval` before changing its effective image,
-including any trainer work in the same pods. Clear the override after draining
-to resume following the API. Apply the same compatibility and drain checks on rollback.
+Compare each rendered worker Deployment's `spec.template` with the deployed
+template before changing `api.image.tag`. An unchanged template avoids a worker
+rollout. **A chart upgrade still rolls workers** because the chart and app
+versions appear in pod labels. Default trainer tags can also change. Even
+adding a digest to the same tag changes the pod template.
+
+Drain all work in each affected pool, including training and imports sharing
+eval pods, before applying any template change. This includes switching a bare
+tag to a digest pin and clearing the override to follow the API again. Repeat
+the compatibility, template and drain checks on rollback.
 
 ## Web UI
 
