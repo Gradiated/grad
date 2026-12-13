@@ -12,12 +12,13 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import pg from "pg";
+import "./fake-cloud-pg.js";
 
 /**
  * Test double for Gradiated Cloud, the product side of every contract in
  * docs/CLOUD_MODE.md, as real servers so grad's Cloud adapters run unmodified:
  *
- * - key and member lookup functions in a throwaway Postgres database
+ * - key and member lookup functions in a throwaway Postgres schema
  *   (`authDatabaseUrl`), filled with `addKey` and `addMember`;
  * - the product API's JWKS (ES256) and its tokens: `grada_` access tokens
  *   for users and services (docs/AUTH_TOKENS.md §4) and today's bare
@@ -199,7 +200,7 @@ export interface FakeCloudApi {
 
 export interface FakeCloudOptions {
   serviceToken?: string;
-  /** Test Postgres URL with CREATEDB for the isolated product database. */
+  /** Test Postgres URL with permission to create a schema. */
   databaseUrl?: string;
   /** Where gateway chat completions are forwarded (fake-openai); unset: echo. */
   gatewayUpstream?: string;
@@ -235,58 +236,45 @@ const b64url = (value: unknown): string =>
 const amountOf = (quantity: number, nanoPerMtok: number): number =>
   Number((BigInt(quantity) * BigInt(nanoPerMtok) + 500_000n) / 1_000_000n);
 
-// The client qualifies both functions with public. Give each fixture its own
-// database so concurrent suites never share functions or modify public in Grad.
-const createAuthDatabase = async (databaseUrl: string) => {
-  const name = `fake_product_${randomBytes(8).toString("hex")}`;
+const createAuthSchema = async (databaseUrl: string) => {
+  const schema = `fake_product_${randomBytes(8).toString("hex")}`;
   const url = new URL(databaseUrl);
-  url.pathname = "/" + name;
-  url.searchParams.delete("database");
-  // Exercise explicit schema qualification even if public is off the path.
-  url.searchParams.set("options", "-c search_path=pg_catalog");
-  const admin = new pg.Pool({ connectionString: databaseUrl, max: 1 });
-  const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+  url.searchParams.set("options", `-c search_path=${schema}`);
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
   const drop = async () => {
     try {
-      await pool.end();
-      await admin.query(`DROP DATABASE "${name}"`);
+      await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     } finally {
-      await admin.end();
+      await pool.end();
     }
   };
 
   try {
-    await admin.query(`CREATE DATABASE "${name}" TEMPLATE template0`);
-  } catch (error) {
-    await admin.end();
-    throw error;
-  }
-
-  try {
     await pool.query(`
-      CREATE TABLE public.api_keys (
+      CREATE SCHEMA ${schema};
+      CREATE TABLE ${schema}.api_keys (
         digest bytea PRIMARY KEY, id uuid NOT NULL, org_id uuid NOT NULL,
         org_slug text NOT NULL, workspace_id uuid NOT NULL, user_id uuid NOT NULL,
         role text NOT NULL, status text NOT NULL, scopes text[], expires_at timestamptz);
-      CREATE TABLE public.members (
+      CREATE TABLE ${schema}.members (
         user_id uuid NOT NULL, workspace_id uuid NOT NULL, organization_id uuid NOT NULL,
         organization_slug text NOT NULL, workspace_name text, role text NOT NULL,
         status text NOT NULL, PRIMARY KEY (user_id, workspace_id));
-      CREATE FUNCTION public.grad_lookup_member_v1(uuid, uuid)
-      RETURNS SETOF public.members LANGUAGE sql STABLE STRICT AS $$
-        SELECT * FROM public.members WHERE user_id = $1 AND workspace_id = $2
+      CREATE FUNCTION ${schema}.grad_lookup_member_v1(uuid, uuid)
+      RETURNS SETOF ${schema}.members LANGUAGE sql STABLE STRICT AS $$
+        SELECT * FROM ${schema}.members WHERE user_id = $1 AND workspace_id = $2
       $$;
-      CREATE FUNCTION public.grad_lookup_key_v1(bytea)
+      CREATE FUNCTION ${schema}.grad_lookup_key_v1(bytea)
       RETURNS TABLE(api_key_id uuid, workspace_id uuid, org_id uuid, org_slug text,
                     user_id uuid, actor text, role text, status text, scopes text[], expires_at timestamptz)
       LANGUAGE sql STABLE STRICT AS $$
         SELECT k.id, k.workspace_id, k.org_id, k.org_slug, k.user_id,
                'key:' || k.id, k.role, k.status, k.scopes, k.expires_at
-          FROM public.api_keys AS k WHERE k.digest = $1
+          FROM ${schema}.api_keys AS k WHERE k.digest = $1
       $$;
     `);
   } catch (error) {
-    await drop();
+    await pool.end();
     throw error;
   }
 
@@ -294,7 +282,7 @@ const createAuthDatabase = async (databaseUrl: string) => {
     url: url.toString(),
     add: async (token: string, key: FakeKey) => {
       await pool.query(
-        `INSERT INTO public.api_keys VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9)
+        `INSERT INTO ${schema}.api_keys VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9)
          ON CONFLICT (digest) DO UPDATE SET workspace_id = EXCLUDED.workspace_id,
            role = EXCLUDED.role, status = EXCLUDED.status, scopes = EXCLUDED.scopes,
            expires_at = EXCLUDED.expires_at`,
@@ -315,7 +303,7 @@ const createAuthDatabase = async (databaseUrl: string) => {
     addMember: async (member: FakeMember): Promise<string> => {
       const userId = member.user_id ?? randomUUID();
       await pool.query(
-        `INSERT INTO public.members VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO ${schema}.members VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (user_id, workspace_id) DO UPDATE SET
            organization_id = EXCLUDED.organization_id, role = EXCLUDED.role,
            status = EXCLUDED.status, workspace_name = EXCLUDED.workspace_name`,
@@ -334,12 +322,12 @@ const createAuthDatabase = async (databaseUrl: string) => {
     },
     removeMember: async (userId: string, workspaceId: string) => {
       await pool.query(
-        `DELETE FROM public.members WHERE user_id = $1 AND workspace_id = $2`,
+        `DELETE FROM ${schema}.members WHERE user_id = $1 AND workspace_id = $2`,
         [userId, workspaceId],
       );
     },
     remove: async (token: string) => {
-      await pool.query(`DELETE FROM public.api_keys WHERE digest = $1`, [
+      await pool.query(`DELETE FROM ${schema}.api_keys WHERE digest = $1`, [
         createHash("sha256").update(token).digest(),
       ]);
     },
@@ -353,7 +341,7 @@ export const startFakeCloudApi = async (
   const serviceToken = options.serviceToken ?? "svc_test_token";
   const gatewayToken = "gw_test_token";
   const auth = options.databaseUrl
-    ? await createAuthDatabase(options.databaseUrl)
+    ? await createAuthSchema(options.databaseUrl)
     : null;
 
   const signingKeys: Array<{ kid: string; key: KeyObject; jwk: object }> = [];

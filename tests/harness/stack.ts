@@ -26,7 +26,7 @@
  * `eval_worker_pid` is the eval worker, so a chaos test can kill -9 it.
  * `--cloud` runs grad in AUTH_MODE/BILLING_MODE=cloud against
  * server/api/test/fixtures/fake-cloud-api.ts at `cloud_url` (auth functions in a
- * throwaway database on the stack's Postgres (requires CREATEDB), JWKS,
+ * throwaway schema on the stack's Postgres, JWKS,
  * billing, prices, the gateway in front of the fake inference server).
  * Its `/_control/*` routes mint console and
  * service JWTs, add keys and set balances; `internal_url` takes the service
@@ -294,7 +294,7 @@ const main = async () => {
     }
     const bucket = (await s3).target;
     if (args.cloud) {
-      // The product side: auth functions (in a database on the stack's
+      // The product side: auth functions (in a schema of the stack's
       // Postgres), JWKS, billing and prices, and the gateway in front of
       // the fake inference server.
       cloud = await startFakeCloudApi({
@@ -375,7 +375,7 @@ const main = async () => {
       internalUrl ||= `http://127.0.0.1:${internalPort}`;
       const server = spawn(
         process.execPath,
-        ["--import", "tsx", "src/main.ts"],
+        ["--import", "tsx", cloud ? "test/fixtures/cloud-server.ts" : "src/main.ts"],
         {
           cwd: apiDir,
           env: {

@@ -63,6 +63,30 @@ describe("Cloud roles", () => {
   });
 });
 
+it("drops a fake product schema with a lookup pool still connected", async () => {
+  const first = await startFakeCloudApi({ databaseUrl: postgresUrl() });
+  const second = await startFakeCloudApi({ databaseUrl: postgresUrl() });
+  const one = createAuthView(first.authDatabaseUrl as string);
+  const two = createAuthView(second.authDatabaseUrl as string);
+  const user = randomUUID();
+  try {
+    try {
+      await first.addMember({ user_id: user, workspace_id: WS, role: "admin" });
+      await second.addMember({
+        user_id: user,
+        workspace_id: WS,
+        role: "member",
+      });
+      expect(await one.member(user, WS)).toMatchObject({ role: "admin" });
+    } finally {
+      await first.close();
+    }
+    expect(await two.member(user, WS)).toMatchObject({ role: "member" });
+  } finally {
+    await Promise.all([one.close(), two.close(), second.close()]);
+  }
+});
+
 describe("Cloud auth: key and member lookups, console JWTs, worker keys", () => {
   let cloud: FakeCloudApi;
   let clock: ManualClock;
