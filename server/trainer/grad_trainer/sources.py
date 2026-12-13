@@ -509,17 +509,23 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             else:
                 record = {k: v for k, v in row.items() if k in NATIVE_FIELDS}
                 mapped_roots = set(NATIVE_FIELDS)
+        metadata = record.get("metadata")
         if meta_columns or keep_extra_metadata:
-            existing_meta = record.get("metadata")
-            meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+            metadata = dict(metadata) if isinstance(metadata, dict) else {}
             if keep_extra_metadata:
                 for col, val in row.items():
                     if col not in mapped_roots:
-                        meta[col] = val
+                        metadata[col] = val
             for meta_key, col_name in meta_columns.items():
-                meta[meta_key] = _get_nested(row, col_name, repo=repo)
-            if meta:
-                # Undecoded media kept as metadata would stop the JSON writer; mapped fields stay as they are.
-                record["metadata"] = _json_safe(meta)
+                metadata[meta_key] = _get_nested(row, col_name, repo=repo)
+
+        # Routers use the final model label as an identity. A size marker would merge unrelated labels.
+        if isinstance(metadata, dict) and isinstance(metadata.get("model"), (bytes, bytearray, memoryview)):
+            raise SourceUnavailableError(
+                f"Row {index} has binary metadata.model. Map a text model label or omit the binary column."
+            )
+        if (meta_columns or keep_extra_metadata) and metadata:
+            record["metadata"] = _json_safe(metadata)
+
         record.setdefault("id", f"{repo}:{split}:{index}")
         yield f"row {index}", record, None

@@ -251,6 +251,55 @@ class HubScopeTests(TempDirCase):
         self.assertEqual(mapped[0]["completion"], b"\x89PNG")
         self.assertEqual(sources._json_safe(memoryview(b"12345678").cast("I")), "<8 bytes omitted>")
 
+    def test_binary_model_labels_cannot_become_placeholder_names(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({
+            "prompt": ["p0"],
+            "completion": ["a0"],
+            "scores": [{"quality": 0.75}],
+            "model": [b"private-label"],
+            "candidate": ["org/model"],
+        })
+        pq.write_table(table, self.root / "labels.parquet")
+        self.hub("org/labels", {"train.parquet": (self.root / "labels.parquet").read_bytes()})
+
+        for options in ({"metadata_columns": ["model"]}, {"keep_extra_metadata": True}):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model") as raised:
+                    hf_rows({"repo": "org/labels", **options})
+
+                self.assertNotIn("private-label", str(raised.exception))
+
+        unselected = hf_rows({"repo": "org/labels"})
+
+        self.assertNotIn("metadata", unselected[0])
+
+        rows = hf_rows({
+            "repo": "org/labels",
+            "keep_extra_metadata": True,
+            "metadata_columns": {"model": "candidate", "thumbnail": "model"},
+        })
+
+        self.assertEqual(rows[0]["metadata"]["model"], "org/model")
+        self.assertEqual(rows[0]["metadata"]["thumbnail"], "<13 bytes omitted>")
+        self.assertEqual(rows[0]["scores"], {"quality": 0.75})
+
+    def test_native_binary_model_label_is_rejected_without_extra_columns(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({"prompt": ["p0"], "metadata": [{"model": b"binary"}]})
+        pq.write_table(table, self.root / "native.parquet")
+        self.hub("org/native", {"train.parquet": (self.root / "native.parquet").read_bytes()})
+
+        with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model"):
+            hf_rows({"repo": "org/native"})
+
+        with self.assertRaisesRegex(SourceUnavailableError, r"metadata\.model"):
+            hf_rows({"repo": "org/native", "columns": {"prompt": "prompt"}, "metadata_columns": {"model": "metadata.model"}})
+
     # --- a card can't take the import outside the repository -------------------------------
 
     def test_an_absolute_http_url_is_refused(self) -> None:
