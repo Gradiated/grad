@@ -19,6 +19,7 @@ import bisect
 import json
 import math
 import shutil
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import accumulate
 from pathlib import Path
@@ -68,6 +69,32 @@ def contains_type(value: Any, types: tuple[type, ...]) -> bool:
 
 def contains_binary(value: Any) -> bool:
     return contains_type(value, (bytes, bytearray, memoryview))
+
+
+_ARROW_SCALARS = (date, time, timedelta, Decimal)
+
+
+def needs_conversion(value: Any) -> bool:
+    return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
+
+
+def json_safe(value: Any, *, preserve_binary: bool = False, marker: Callable[[str], str] = str) -> Any:
+    """Normalize Arrow values. Keep bytes until selected message content has been checked."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        if preserve_binary:
+            return value
+        return marker(f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>")
+    if isinstance(value, datetime) and value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, (timedelta, Decimal)):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: json_safe(v, preserve_binary=preserve_binary, marker=marker) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v, preserve_binary=preserve_binary, marker=marker) for v in value]
+    return value
 
 
 class BinaryContentError(Exception):
@@ -228,7 +255,7 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
         if isinstance(value.get("content"), (str, list)):
             return [message({"role": default_role, **value}, default_role)]
         check_content(value)
-        return [{"role": default_role, "content": json.dumps(value, sort_keys=True)}]
+        return [{"role": default_role, "content": json.dumps(json_safe(value, preserve_binary=True), sort_keys=True)}]
     if isinstance(value, list):
         out: list[dict[str, Any]] = []
         for item in value:

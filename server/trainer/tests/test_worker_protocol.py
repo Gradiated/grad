@@ -381,6 +381,7 @@ class WorkerProtocolTests(unittest.TestCase):
         pending = Future()
 
         def reclaim(state, now):
+            state.checkpoint_seconds = 29.8
             worker.request_shutdown(grace_s=30)
 
         with mock.patch.object(worker, "_report_setup", side_effect=reclaim), mock.patch.object(
@@ -390,6 +391,22 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(result["status"], "abandoned")
         self.assertEqual(srv.bodies("progress"), [])
         self.assertEqual(srv.bodies("checkpoints"), [])
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
+
+    def test_reclaim_allows_slow_tracker_when_dispatch_fits_before_save(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None), heartbeat_interval_s=60)
+
+        def reclaim(state, now):
+            state.checkpoint_seconds = 5
+            worker.request_shutdown(grace_s=30)
+
+        with mock.patch.object(worker, "_report_setup", side_effect=reclaim), mock.patch.object(
+            worker_module.Loggers, "log", side_effect=lambda point: time.sleep(1.25)
+        ):
+            worker.run_once()
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")], [1])
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 100)
 
     def test_reclaim_does_not_checkpoint_while_tracker_blocks_dispatch(self) -> None:
@@ -404,6 +421,7 @@ class WorkerProtocolTests(unittest.TestCase):
             release.wait(5)
 
         def reclaim(state, trackers, metric):
+            state.checkpoint_seconds = 29.8
             worker.request_shutdown(grace_s=30)
             stop = report(state, trackers, metric)
             self.assertTrue(entered.wait(5))
@@ -435,6 +453,7 @@ class WorkerProtocolTests(unittest.TestCase):
             return KEY
 
         def reclaim(state, trackers, metric):
+            state.checkpoint_seconds = 29.8
             worker.request_shutdown(grace_s=30)
             with mock.patch.object(worker.client, "_token", side_effect=delayed_token):
                 result = report(state, trackers, metric)

@@ -10,8 +10,7 @@ import os
 import posixpath
 import re
 import threading
-from collections.abc import Callable, Mapping
-from datetime import date, datetime, time, timedelta, timezone
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any, Iterable, Iterator
@@ -21,7 +20,9 @@ from . import benchmarks
 from .errors import SourceUnavailableError
 from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages, with_system_fallback
 from .models import is_offline
-from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, contains_type, score_value
+from .records import (
+    NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, json_safe, needs_conversion, score_value,
+)
 
 def redact(text: str, *secrets: Any) -> str:
     """``text`` with every secret (and each ``:``-separated part of one) replaced by ``***``."""
@@ -482,32 +483,6 @@ class _BenchmarkRow(Mapping[str, Any]):
 
     def copy(self) -> dict[str, Any]:
         return dict(self)
-
-
-_ARROW_SCALARS = (date, time, timedelta, Decimal)
-
-
-def needs_conversion(value: Any) -> bool:
-    return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
-
-
-def json_safe(value: Any, *, preserve_binary: bool = False, marker: Callable[[str], str] = str) -> Any:
-    """Normalize Arrow values. Keep bytes until selected message content has been checked."""
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        if preserve_binary:
-            return value
-        return marker(f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>")
-    if isinstance(value, datetime) and value.utcoffset() is None:
-        value = value.replace(tzinfo=timezone.utc)
-    if isinstance(value, (date, time)):
-        return value.isoformat()
-    if isinstance(value, (timedelta, Decimal)):
-        return str(value)
-    if isinstance(value, dict):
-        return {k: json_safe(v, preserve_binary=preserve_binary, marker=marker) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [json_safe(v, preserve_binary=preserve_binary, marker=marker) for v in value]
-    return value
 
 
 def hf_rows(source: dict[str, Any]) -> Iterator[Row]:

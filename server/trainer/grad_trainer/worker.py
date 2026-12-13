@@ -470,7 +470,7 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
-    progress_submitted: threading.Event = field(default_factory=threading.Event)
+    progress_submitted: Future[bool] = field(default_factory=Future)
     progress_wait_exhausted: bool = False
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
@@ -1031,11 +1031,19 @@ class TrainerWorker:
             # Hand-back settles that POST and carries this step's max_tokens.
             raise _HandBack()
 
-        def send() -> dict[str, Any]:
-            trackers.log(point)
-            return self._post(state, "progress", {"metric": point}, attempts=2)
+        submitted: Future[bool] = Future()
 
-        state.progress_submitted.clear()
+        def send() -> dict[str, Any]:
+            try:
+                trackers.log(point)
+                return self._post(state, "progress", {"metric": point}, attempts=2)
+            finally:
+                # A tracker or request preparation failure cannot dispatch.
+                # Release a checkpoint waiter without spending the whole grace.
+                if not submitted.done():
+                    submitted.set_result(False)
+
+        state.progress_submitted = submitted
         state.progress = self._reports.submit(send)
         if state.reclaim_deadline is None and (
             state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s
@@ -1356,7 +1364,8 @@ class TrainerWorker:
             # rotation and serialization, including before any retry.
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
-            state.progress_submitted.set()
+            if not state.progress_submitted.done():
+                state.progress_submitted.set_result(True)
 
         try:
             return self.client.post_json(
@@ -1552,10 +1561,14 @@ class TrainerWorker:
                 raise LeaseLost()
             if state.reclaim_deadline is None:
                 return stop
-            # A queued report may still be inside a tracker. Wait briefly
-            # for dispatch, never for the HTTP reply, reserving time to save.
+            # A queued report may still be inside a tracker. Use the spare
+            # grace for dispatch, never the HTTP reply, reserving time to save.
             start_by = state.reclaim_deadline - (state.checkpoint_seconds or 0.0)
-            if not state.progress_submitted.wait(timeout=min(1.0, max(0.0, start_by - time.monotonic()))):
+            try:
+                dispatched = state.progress_submitted.result(timeout=max(0.0, start_by - time.monotonic()))
+            except FutureTimeout:
+                raise _HandBack() from None
+            if not dispatched:
                 raise _HandBack()
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()

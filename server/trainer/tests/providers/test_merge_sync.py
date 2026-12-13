@@ -649,6 +649,23 @@ class MergeSyncTests(unittest.TestCase):
              "model": "model", "usage_details": {"input": 42}},
         ])
 
+    def test_sampled_out_manifest_hides_stored_trace_before_mapping_binary_update(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}], [score("t", 0.8)]))
+        rid, = dataset.records
+        before = deepcopy(dataset.records[rid])
+        sync = self.staged_observations([
+            {"id": "root-t", "input": "edited", "type": "SPAN", "start_time": STARTED, "version": b"unused"},
+        ])
+        result = sync(dataset, sample_rate=0.0)
+        self.assertEqual((result.sampled_out_rows, result.deferred_rows, result.has_more), (1, 0, False))
+        self.assertNotIn("manifest_batch", dataset.checkpoint)
+        record = dataset.records[rid]
+        self.assertFalse(passes_score_filter(record_to_row(record, 0)))
+        for field in ("scores", "messages", "raw"):
+            self.assertEqual(record[field], before[field])
+        self.assertEqual(sync(dataset, sample_rate=0.0).records, 0)
+
     def test_sampling_out_a_pending_manifest_hides_our_trace_without_remapping(self):
         for existing in (True, False):
             with self.subTest(existing=existing):

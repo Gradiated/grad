@@ -519,18 +519,15 @@ class MergeSync:
         batch = self.manifest_batch if not cap_retry or excluded == "sample" else None
         pending = batches.pop(batch, None) if batch else None
         if excluded == "sample" and old:
-            foreign = old.get("metadata", {}).get(OWNER, self.scope) != self.scope
-            if pending:
-                # Retire only this batch. The sample decision is independent
-                # of the uncommitted payload, which may still be incomplete.
-                cleaned = self._retire_pending(rid, old, batches, None)
-                if foreign:
-                    return cleaned
-                hidden = {"provider_pending": True, "provider_excluded": "sample", "provider_snapshot": True}
-                metadata = {**cleaned["metadata"], POLICY: self.policy, SCORE_FILTER: hidden}
-                return {**cleaned, "metadata": metadata}
-            if foreign:
-                return None
+            # Sampling depends only on identity. Hide our committed snapshot
+            # without mapping excluded objects or replacing stored feedback.
+            cleaned = self._retire_pending(rid, old, batches, None) if pending else old
+            prior = cleaned.get("metadata") or {}
+            if prior.get(OWNER, self.scope) != self.scope:
+                return cleaned if pending else None
+            hidden = {"provider_pending": True, "provider_excluded": "sample", "provider_snapshot": True}
+            metadata = {**prior, POLICY: self.policy, SCORE_FILTER: hidden}
+            return {**cleaned, "metadata": metadata} if pending or metadata != prior else None
         old_objects = read_objects(raw)
         if batch and self.scope:
             # A new export replaces this source's abandoned batch only.

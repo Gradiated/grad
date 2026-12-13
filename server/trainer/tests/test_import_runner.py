@@ -538,6 +538,27 @@ class ImportRunnerTests(TempDirCase):
                 self.assertEqual(batches[0][0]["messages"][0]["content"], "q")
                 json.dumps(batches)
 
+    def test_provider_import_keeps_structured_arrow_messages_and_rejects_binary_labels(self) -> None:
+        from datetime import datetime
+        from decimal import Decimal
+
+        payload = {"query": "q", "created": datetime(2026, 1, 2, 3, 4), "cost": Decimal("1.230")}
+        for connector, key in (("langfuse", "input"), ("langsmith", "inputs")):
+            row = {key: payload, "metadata": {"thumb": b"unused"}}
+            record, error = import_runner.parse_row(row, connector)
+            self.assertIsNone(error)
+            self.assertEqual(json.loads(record["messages"][0]["content"]),
+                             {"query": "q", "created": "2026-01-02T03:04:00+00:00", "cost": "1.230"})
+            self.assertEqual(record["metadata"]["thumb"], "<6 bytes omitted>")
+            self.assertEqual(import_runner.parse_row({key: {**payload, "blob": b"bad"}}, connector),
+                             (None, "binary_content"))
+            for label in ("version", "release", "environment", "user_id", "tags"):
+                with self.subTest(connector=connector, label=label):
+                    raw = {key: "q", "metadata": {label: [b"bad"] if label == "tags" else b"bad"}}
+                    self.assertEqual(import_runner.parse_row(raw, connector), (None, "binary_metadata"))
+        row = {"input": "q", "version": "keep", "metadata": {"version": b"unused"}}
+        self.assertEqual(import_runner.parse_row(row, "langfuse")[0]["metadata"]["version"], "keep")
+
     def test_provider_labels_and_selected_binary_fields_keep_their_skip_codes(self) -> None:
         for connector, row in [
             ("langsmith", {"inputs": "q", "extra": {"metadata": {"ls_model_name": b"private"}}}),

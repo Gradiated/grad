@@ -134,6 +134,12 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
         metadata = record.get("metadata")
         if model_label_error(metadata):
             return None, "binary_model_label"
+        # Check selected provider labels after mapping, so an unused binary
+        # fallback cannot reject the row or become a shared size-marker label.
+        if name in ("langfuse", "langsmith") and isinstance(metadata, dict):
+            labels = ("version", "release", "environment", "user_id", "tags", "name")
+            if any(contains_binary(metadata.get(key)) for key in labels):
+                return None, "binary_metadata"
         if metadata is not None and needs_conversion(metadata):
             invalid = "binary_metadata" if contains_binary(metadata) else "invalid_metadata"
             # DatasetRecord requires an object, even when the scalar values are convertible.
