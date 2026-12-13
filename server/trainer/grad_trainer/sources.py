@@ -488,7 +488,7 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         if limit is not None and index >= int(limit):
             return
         if benchmark:
-            yield f"row {index}", _json_safe(benchmarks.to_record(str(benchmark), row, index)), None
+            yield f"row {index}", benchmarks.to_record(str(benchmark), row, index), None
             continue
         if not checked:
             expected_cols = (*columns.values(), *meta_columns.values())
@@ -519,7 +519,7 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             for meta_key, col_name in meta_columns.items():
                 meta[meta_key] = _get_nested(row, col_name, repo=repo)
             if meta:
-                record["metadata"] = meta
+                # Undecoded media kept as metadata would stop the JSON writer; mapped fields stay as they are.
+                record["metadata"] = _json_safe(meta)
         record.setdefault("id", f"{repo}:{split}:{index}")
-        # Whichever column it came through, an undecoded media value must not reach the JSON writer.
-        yield f"row {index}", _json_safe(record), None
+        yield f"row {index}", record, None

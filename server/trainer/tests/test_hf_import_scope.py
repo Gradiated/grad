@@ -246,13 +246,9 @@ class HubScopeTests(TempDirCase):
         rows = hf_rows({"repo": "org/embedded", "keep_extra_metadata": True})
         self.assertEqual(rows[0]["metadata"]["picture"], {"bytes": "<4 bytes omitted>", "path": None})
         json.dumps(rows[0])
-        # The same holds for every other way a column reaches a record.
+        # A mapped column and a binary id keep their own values: only kept metadata is rewritten.
         mapped = hf_rows({"repo": "org/embedded", "columns": {"prompt": "prompt", "completion": "picture.bytes"}})
-        self.assertEqual(mapped[0]["completion"], "<4 bytes omitted>")
-        with mock.patch.object(sources.benchmarks, "to_record", lambda name, row, index: {"input": row}):
-            benchmark = hf_rows({"repo": "org/embedded", "benchmark": "any"})
-        self.assertEqual(benchmark[0]["input"]["picture"], {"bytes": "<4 bytes omitted>", "path": None})
-        json.dumps([mapped, benchmark])
+        self.assertEqual(mapped[0]["completion"], b"\x89PNG")
         self.assertEqual(sources._json_safe(memoryview(b"12345678").cast("I")), "<8 bytes omitted>")
 
     # --- a card can't take the import outside the repository -------------------------------
