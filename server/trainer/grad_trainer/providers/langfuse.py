@@ -20,10 +20,10 @@ import math
 from functools import cached_property
 from typing import Any
 
-from ..errors import SourceAuthError, SourceUnavailableError, SourceUnreachableError
-from ..records import check_content, coerce_messages, coerce_scores, maybe_json, record_metadata, score_value
+from ..errors import InvalidManifestError, SourceAuthError, SourceUnavailableError, SourceUnreachableError
+from ..records import check_content, coerce_messages, coerce_scores, contains_type, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none
-from .raw import ProviderObject
+from .raw import OmittedBytes, ProviderObject
 
 OBSERVATION_FIELDS = "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
 SCORE_FIELDS = "details,subject,annotation"
@@ -148,6 +148,11 @@ class LangfuseProvider(Provider):
         record = self.to_record(root.payload)
         generations = [obj for obj in observations if _is_generation(obj.payload)]
         candidate = _apply_metrics(record, root, generations)
+        # A non-root span may never contribute a label. Even the root's
+        # label can be superseded by the selected generation.
+        for key in ("model", "name"):
+            if contains_type(record["metadata"].get(key), (OmittedBytes,)):
+                raise InvalidManifestError(f"Binary {key} in selected Langfuse observation")
         if candidate is not None and candidate is not root and not record["messages"]:
             record["messages"] = self.to_record(candidate.payload)["messages"]
         return record
@@ -200,6 +205,8 @@ class LangfuseProvider(Provider):
         number = score_value(value) if data_type in ("NUMERIC", "BOOLEAN") else None
         if number is None or not raw.get("name"):
             return None
+        if contains_type(raw["name"], (OmittedBytes,)):
+            raise InvalidManifestError("Binary name in selected Langfuse score")
         return ScoreUpdate(trace_id, {str(raw["name"]): number}, updated_at=updated)
 
 
@@ -246,8 +253,10 @@ def _number(*values: Any) -> float | None:
     for value in values:
         if value is None or isinstance(value, bool):
             continue
-        # float() accepts numeric bytes. Validate only the candidates reached
-        # by the mapper, before a staged export replaces bytes with markers.
+        # Only the selected observations contribute usage. Check markers
+        # before float() can discard them and fall through to a fallback.
+        if contains_type(value, (OmittedBytes,)):
+            raise InvalidManifestError("Binary content in selected Langfuse usage")
         check_content(value)
         try:
             number = float(value)

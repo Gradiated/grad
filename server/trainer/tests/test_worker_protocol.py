@@ -639,6 +639,31 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(metric["eval_metrics"], {"score": 0.8})
         self.assertEqual(srv.bodies("complete")[0]["status"], "stopped_budget")
 
+    def test_checkpoint_stop_reply_keeps_next_trained_metric(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=3, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+
+        def checkpoint(*args, callbacks, **kwargs):
+            on_step = callbacks.on_step
+
+            def reported(metric):
+                stop = on_step(metric)
+                if metric["step"] == 1:
+                    pending = worker._current.progress = Future()
+                    pending.set_result({"should_stop": True, "stop_reason": "budget"})
+                    callbacks.on_phase("checkpointing", 1)
+                return stop
+
+            callbacks.on_step = reported
+            return run(*args, callbacks=callbacks, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=checkpoint):
+            worker.run_once()
+        self.assertEqual([p["metric"]["step"] for p in srv.bodies("progress")], [1, 2])
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
+
     def test_in_loop_evaluation_still_propagates_lease_loss(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=1)
@@ -655,7 +680,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("progress"), [])
         self.assertEqual(srv.bodies("complete"), [])
 
-    def test_periodic_phases_consume_only_finished_reports(self) -> None:
+    def test_periodic_phases_leave_successful_replies_for_step_reporting(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=1, checkpoint_at=None)
         worker = self.worker(srv, runner, heartbeat_interval_s=60)
@@ -670,11 +695,27 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertIs(state.progress, pending)
                 pending.set_result({})
                 callbacks.on_phase("checkpointing", 2)
-                self.assertIsNone(state.progress)
+                self.assertIs(state.progress, pending)
             return run(*args, callbacks=callbacks, **kwargs)
 
         with mock.patch.object(runner, "run", side_effect=periodic):
             self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(len(srv.bodies("progress")), 1)
+
+    def test_periodic_checkpoint_surfaces_lease_loss(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+
+        def checkpoint(*args, callbacks, **kwargs):
+            pending = worker._current.progress = Future()
+            pending.set_exception(worker_module.LeaseLost())
+            callbacks.on_phase("checkpointing", 1)
+            self.fail("checkpoint started after lease loss")
+
+        with mock.patch.object(runner, "run", side_effect=checkpoint):
+            self.assertEqual(worker.run_once()["status"], "lease_lost")
+        self.assertEqual(srv.bodies("complete"), [])
 
     def test_tracker_sees_preemption_while_hand_back_waits_for_progress(self) -> None:
         for expired in (False, True):
@@ -1317,6 +1358,27 @@ class WorkerProtocolTests(unittest.TestCase):
         warnings = [e["message"] for e in srv.bodies("events") if e.get("type") == "warning"]
         self.assertTrue(any("was handed back: grad-server did not take" in w for w in warnings), warnings)
         self.assertEqual(out["result"]["status"], "abandoned")
+
+    def test_spending_stop_interrupted_during_delivery_requeues_export(self) -> None:
+        for reason in ("budget", "insufficient_balance"):
+            for target in ("artifact upload", "/complete"):
+                with self.subTest(reason=reason, target=target):
+                    srv = self.server(jobs=[train_job()])
+                    worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, status="stopped_budget"))
+                    retry = worker._until_answered
+
+                    def interrupt(what, call):
+                        if what == target:
+                            worker._current.request_stop(reason)
+                            worker.request_shutdown()
+                            raise worker_module._HandBack()
+                        return retry(what, call)
+
+                    with mock.patch.object(worker, "_until_answered", side_effect=interrupt):
+                        worker.run_once()
+                    body, = srv.bodies("complete")
+                    self.assertEqual((body["status"], body["reason"]), ("abandoned", "compute_reclaimed"))
+                    self.assertNotIn("stop_reason", body)
 
     def test_a_sigterm_during_a_flaky_final_upload_is_a_preemption(self) -> None:
         # The retry loop ends at the shutdown; that hand-back is compute_reclaimed (not counted

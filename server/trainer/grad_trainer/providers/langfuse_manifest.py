@@ -13,11 +13,11 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary
+from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary, score_value
 from ..sources import Row, file_rows, json_safe, metadata_fields
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _is_generation, _score_type, _score_value, _usage
-from .raw import FIELDS_LIMITED, ProviderObject, content_hash
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
+from .raw import FIELDS_LIMITED, OmittedBytes, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 Position = tuple[int, int]  # file index, rows consumed
@@ -187,9 +187,9 @@ _OBJECT_FIELDS = {
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
 _OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {
-    "dataType", "model", "usageDetails", "costDetails", "totalCost",
+    "dataType", "model", "usageDetails", "costDetails", "totalCost", "traceName",
 }) | {
-    "type", "version", "release", "tags", "environment", "name",
+    "type", "version", "release", "tags", "environment",
 }
 _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
@@ -203,7 +203,7 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
             if field in row and contains_binary(row.get(alias)):
                 del row[alias]
         try:
-            metadata = metadata_fields(row.get("metadata"))
+            metadata_fields(row.get("metadata"))
         except ValueError:
             raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
         mapped = _SCORE_FIELDS if table == "scores" else _OBSERVATION_FIELDS
@@ -212,26 +212,18 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
         try:
             # Use the same selection as the mapper before replacing raw bytes
             # with size markers. An unused comment or alternate value is safe.
-            safe = json_safe(row)
+            safe = json_safe(row, marker=OmittedBytes)
             if table == "scores":
                 kind = _score_type(row)
                 if kind == "CORRECTION":
                     check_content(_score_value(row))
                 elif kind in ("NUMERIC", "BOOLEAN") and safe.get("name"):
                     check_content(_score_value(row))
-                    check_content(row["name"])
+                    if score_value(_score_value(row)) is not None:
+                        check_content(row["name"])
             elif table == "observations_v2":
-                # Check the selected counters on the original row. Extra
-                # vendor fields and shadowed cost details stay raw-only.
-                _usage(row)
-                # to_record prefers metadata. A generation's own model wins
-                # in _apply_metrics. Even empty bytes become a nonempty marker.
-                use_metadata = _fields(safe.get("metadata")).get("model") and not (
-                    _is_generation(safe) and _field(safe, "model")
-                )
-                model = _fields(metadata).get("model") if use_metadata else _field(row, "model")
-                if contains_binary(model):
-                    raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
+                # Defer names, models and counters until map_trace has
+                # selected a root and generations across files and pages.
                 coerce_scores(row.get("scores"))
                 # The mapper drops unsupported image blocks but retains image_url,
                 # input_audio and structured tool calls. Validate what survives.
@@ -239,13 +231,13 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
                     if contains_binary(row.get(field)):
                         normalized = json_safe(row[field], preserve_binary=True)
                         check_content(coerce_messages(normalized, default_role=role))
-            row = safe
         except BinaryContentError:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
         except RecursionError:
             raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}") from None
-        if contains_binary(row):
+        if contains_binary(safe):
             raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}")
+        return safe
     # Arrow exports can contain timestamps and fixed-precision decimals.
     return json.loads(json.dumps(json_safe(row), default=str))
 

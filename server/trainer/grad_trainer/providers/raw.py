@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 
@@ -12,6 +13,38 @@ RAW_VERSION = 1
 MAPPER_VERSION = 1
 # An export object that carries only some of the API object's fields.
 FIELDS_LIMITED = "fields_limited_by_export"
+
+
+class OmittedBytes(str):
+    """A size marker, distinct from a literal string with the same spelling."""
+
+
+def _binary_paths(value: Any) -> Iterable[list[str | int]]:
+    if isinstance(value, OmittedBytes):
+        yield []
+    elif isinstance(value, (dict, list)):
+        for key, child in (value.items() if isinstance(value, dict) else enumerate(value)):
+            for path in _binary_paths(child):
+                yield [key, *path]
+
+
+def _restore_payload(obj: dict[str, Any]) -> dict[str, Any]:
+    # Both the SQLite spool and a later replay cross a JSON boundary.
+    payload = obj["payload"]
+    if obj.get("binary_paths"):
+        payload = deepcopy(payload)
+        for path in obj["binary_paths"]:
+            parent = payload
+            for key in path[:-1]:
+                parent = parent[key]
+            parent[path[-1]] = OmittedBytes(parent[path[-1]])
+    return payload
+
+
+def _object_hash(provider: str, payload: dict[str, Any]) -> str:
+    if provider == "langfuse" and (paths := list(_binary_paths(payload))):
+        return content_hash([payload, sorted(paths, key=json.dumps)])
+    return content_hash(payload)
 
 
 def content_hash(payload: Any) -> str:
@@ -65,7 +98,7 @@ class ProviderObject:
         omissions: tuple[str, ...] = (),
     ) -> ProviderObject:
         payload = finite(payload)
-        digest = content_hash(payload)
+        digest = _object_hash(provider, payload)
         return cls(provider, project, trace_id, kind, object_id or f"unidentified:{digest}", revision, digest, payload, omissions)
 
     @property
@@ -78,7 +111,7 @@ class ProviderObject:
         return (revision_key(self.revision), self.hash)
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        obj = {
             "kind": self.kind,
             "id": self.id,
             "revision": self.revision,
@@ -86,6 +119,9 @@ class ProviderObject:
             "payload": self.payload,
             "omissions": list(self.omissions),
         }
+        if self.provider == "langfuse" and (paths := list(_binary_paths(self.payload))):
+            obj["binary_paths"] = paths
+        return obj
 
 
 def merge_objects(existing: Iterable[ProviderObject], incoming: Iterable[ProviderObject]) -> list[ProviderObject]:
@@ -100,7 +136,7 @@ def merge_objects(existing: Iterable[ProviderObject], incoming: Iterable[Provide
                 if value is not None:
                     camel = _camel(key)
                     payload[camel if camel in payload and key not in payload else key] = value
-            merged[obj.identity] = replace(previous, hash=content_hash(payload), payload=payload)
+            merged[obj.identity] = replace(previous, hash=_object_hash(previous.provider, payload), payload=payload)
         # On an equal revision the incoming (later fetched) object wins: providers don't
         # always bump the revision when an object changes (a run that finished).
         elif previous is None or obj.order[0] >= previous.order[0]:
@@ -133,7 +169,7 @@ def read_objects(raw: Any) -> list[ProviderObject]:
     return [
         ProviderObject(
             raw["provider"], raw["project"], raw["trace_id"], obj["kind"], obj["id"], obj.get("revision"),
-            obj["hash"], obj["payload"], tuple(obj.get("omissions", ())),
+            obj["hash"], _restore_payload(obj), tuple(obj.get("omissions", ())),
         )
         for obj in raw["objects"]
     ]

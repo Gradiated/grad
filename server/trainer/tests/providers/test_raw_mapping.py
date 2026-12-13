@@ -181,6 +181,76 @@ class ProviderMappingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_select_binary_fields_after_spooling_the_whole_trace(self):
+        from grad_trainer.providers.merge_sync import Spool
+
+        with TemporaryDirectory() as directory:
+            files, paths = [], {}
+            for ident, fields in [
+                ("root", {"input": "hello", "type": "SPAN", "metadata": {"model": "keep"},
+                          "trace_name": "trace", "name": b"unused", "usage_details": {"input": b"unused"}}),
+                ("span", {"parent_observation_id": "root", "type": "SPAN", "provided_model_name": b"unused"}),
+                ("gen", {"parent_observation_id": "root", "type": "GENERATION",
+                         "provided_model_name": b"unused", "usage_details": {"input": 21}}),
+            ]:
+                key = f"exports/project/observations_v2/{ident}.parquet"
+                path = paths[key] = Path(directory) / f"{ident}.parquet"
+                pq.write_table(pa.Table.from_pylist([{"id": ident, "trace_id": "t", **fields}]), path)
+                files.append({"key": key, "table": "observations_v2", "format": "parquet",
+                              "rowCount": 1, "sizeBytes": path.stat().st_size})
+            manifest = {"version": 1, "projectId": "project", "files": files,
+                        "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW + timedelta(hours=1))}}
+            provider = LangfuseManifestProvider(
+                SourceSpec(), "exports/project/manifests/export.json", manifest, paths.__getitem__,
+            )
+            provider.page_size = 1
+            spool = Spool(Path(directory) / "spool.db")
+            try:
+                cursor = None
+                while True:
+                    page = provider.fetch_traces(None, cursor)
+                    for row in page.items:
+                        spool.add("t", provider.trace_object(row))
+                    cursor = page.cursor
+                    if not cursor:
+                        break
+                (_, objects), = spool.groups()
+            finally:
+                spool.close()
+            record = provider.map_objects(objects)
+            self.assertEqual(record["metadata"]["model"], "keep")
+            self.assertEqual(record["metadata"]["name"], "trace")
+            self.assertEqual(record["metrics"], {"trace_input_tokens": 21})
+            wire = json.dumps(record["raw"])
+            self.assertNotIn("unused", wire)
+            self.assertEqual(wire.count("<6 bytes omitted>"), 4)
+            replay = read_objects(json.loads(wire))
+            self.assertEqual(provider.map_objects(replay), record)
+            with self.assertRaisesRegex(InvalidManifestError, "usage"):
+                provider.map_trace([obj for obj in replay if obj.id == "root"])
+            replacement = provider.trace_object({"id": "root", "trace_id": "t", "metadata": {"model": "keep"},
+                                                 "usage_details": {"input": 5}})
+            merged = merge_objects(replay, [replacement])
+            self.assertEqual(provider.map_trace([obj for obj in merged if obj.id == "root"])["metrics"]["input_tokens"], 5)
+
+    def test_binary_names_only_rejected_when_used(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for kind in ("NUMERIC", "BOOLEAN"):
+            for value in (None, "invalid", float("nan")):
+                score = {"trace_id": "t", "data_type": kind, "name": b"unused", "value": value}
+                row = _parquet_object(score, "scores", "row 0")
+                self.assertIsNone(provider.to_score_update(row))
+                self.assertEqual(row["name"], "<6 bytes omitted>")
+        root = {"id": "o", "project_id": "project", "input": "q"}
+        for field in ("name", "trace_name", "traceName"):
+            row = _parquet_object({**root, field: b"bad"}, "observations_v2", "row 0")
+            with self.assertRaisesRegex(InvalidManifestError, "Binary name"):
+                provider.map_trace([provider.trace_object(row)])
+        literal = provider.trace_object({**root, "name": "<3 bytes omitted>"})
+        self.assertEqual(provider.map_trace([literal])["metadata"]["name"], "<3 bytes omitted>")
+
     def test_parquet_usage_validates_only_selected_counters(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 
@@ -200,8 +270,9 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(provider.map_trace([provider.trace_object(row)])["metrics"]["input_tokens"], 0)
             for fields in ({usage: {"input": b"123"}}, {usage: [("total", b"bad")]},
                            {cost: {"output": b"bad"}}, {"total_cost": b"bad"}, {"outputUsage": b"bad"}):
-                with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 0"):
-                    _parquet_object({**root, **fields}, "observations_v2", "row 0")
+                with self.assertRaisesRegex(InvalidManifestError, "Binary content .* usage"):
+                    row = _parquet_object({**root, **fields}, "observations_v2", "row 0")
+                    provider.map_trace([provider.trace_object(row)])
 
     def test_parquet_raw_only_scores_keep_binary_size_markers(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
@@ -237,7 +308,8 @@ class ManifestTests(unittest.TestCase):
                 for invalid in (b"bad", b""):
                     raw = {**root, **generation, "metadata": {"model": "fallback"}, field: invalid}
                     with self.assertRaisesRegex(InvalidManifestError, "Binary model"):
-                        _parquet_object(raw, "observations_v2", "row 0")
+                        row = _parquet_object(raw, "observations_v2", "row 0")
+                        provider.map_trace([provider.trace_object(row)])
 
     def test_parquet_scores_validate_only_mapped_values(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
@@ -278,7 +350,9 @@ class ManifestTests(unittest.TestCase):
                 provider = LangfuseManifestProvider(
                     SourceSpec(), "exports/project/manifests/export.json", manifest, {key: path}.__getitem__,
                 )
-                return provider.fetch_traces(None, None).items[0]
+                row = provider.fetch_traces(None, None).items[0]
+                provider.map_trace([provider.trace_object(row)])
+                return row
 
             for fields in [
                 {"provided_model_name": [b"private"]},
@@ -294,7 +368,7 @@ class ManifestTests(unittest.TestCase):
                 {"session_id": [b"private"]},
                 {"scores": [{"accuracy": b"private"}]},
             ]:
-                with self.assertRaisesRegex(InvalidManifestError, "Binary .* at row 0") as error:
+                with self.assertRaisesRegex(InvalidManifestError, "Binary .* (at row 0|selected Langfuse observation)") as error:
                     read(**fields)
                 self.assertNotIn("private", str(error.exception))
 

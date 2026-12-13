@@ -66,7 +66,7 @@ def _metadata_maps(row: dict[str, Any], name: str) -> dict[str, Any]:
     if isinstance(row.get("metadata"), list):
         row = {**row, "metadata": metadata_fields(row["metadata"])}
     metadata = row.get("metadata")
-    if name == "langsmith" and (not isinstance(metadata, dict) or not metadata):
+    if name == "langsmith" and not isinstance(metadata, dict):
         extra = row.get("extra")
         if isinstance(extra, dict) and isinstance(extra.get("metadata"), (dict, list)):
             fallback = metadata_fields(extra["metadata"])
@@ -280,7 +280,11 @@ def run(
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
     summary = emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop, decoded_json=decoded_json)
     if kind in ("hf", "huggingface") and source.get("benchmark") and summary.skipped:
-        raise SourceUnavailableError("A benchmark row could not be imported. Check the pinned revision and connector.")
+        # Include the location and skip category, never an exception's raw value.
+        detail = ": ".join(summary.errors[0].split(": ", 2)[:2])
+        raise SourceUnavailableError(
+            f"A benchmark row could not be imported ({detail}). Check the pinned revision and connector."
+        )
     return summary
 
 

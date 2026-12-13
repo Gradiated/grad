@@ -786,7 +786,12 @@ class TrainerWorker:
             self.telemetry.set_phase("completing")
             self._settle_progress(state, quiet=True, hand_back=True)
             payload: dict[str, Any] = {"tokens_processed": state.max_tokens}
-            if reason == "compute_reclaimed" and state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
+            # A finished export interrupted during delivery needs a retry.
+            # Shutdown also sets a deadline during upload, so a deadline
+            # alone cannot distinguish this from an emergency checkpoint.
+            delivering = state.completing or state.phase in ("uploading", "completing")
+            if (reason == "compute_reclaimed" and state.kind == "train" and not delivering
+                    and state.stop_reason in ("budget", "insufficient_balance")):
                 # The server accepts a checkpoint without an exported artifact.
                 # Abandoning here would let another worker claim the run.
                 state.final_status = "stopped_budget"
@@ -1610,14 +1615,14 @@ class TrainerWorker:
             if before_export and state.emergency:
                 # The runner can skip a checkpoint already saved at this step.
                 raise _HandBack()
-            # In-loop evaluation must surface lease errors immediately, but
+            # In-loop evaluation and checkpoints surface lease errors, but
             # _report_step owns ordinary replies until it submits this metric.
             pending = state.progress
             finished = pending is not None and pending.done()
-            failed_eval_report = phase == "evaluating" and finished and (
+            failed_report = phase in ("evaluating", "checkpointing") and finished and (
                 pending.cancelled() or pending.exception() is not None
             )
-            if before_export or failed_eval_report or (phase == "checkpointing" and finished):
+            if before_export or failed_report:
                 self._settle_progress(state, before_export=before_export)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()

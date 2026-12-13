@@ -253,12 +253,28 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(batches[0][0][field], {"accuracy": 0.9})
 
         pq.write_table(pa.table({
-            "inputs": ["q"], "metadata": pa.array([[]], type=pa.map_(pa.string(), pa.string())),
-            "extra": [{"metadata": {"thread_id": "keep", "ls_model_name": "model"}}],
+            "inputs": ["q", "r"], "metadata": pa.array([[], None], type=pa.map_(pa.string(), pa.string())),
+            "extra": [{"metadata": {"thread_id": "keep", "ls_model_name": "model"}}] * 2,
         }), path)
         _, batches = self.run_import({"kind": "file", "path": str(path)}, connector="langsmith")
-        self.assertEqual(batches[0][0]["session_id"], "keep")
-        self.assertEqual(batches[0][0]["metadata"]["model"], "model")
+        empty, missing = batches[0]
+        self.assertNotIn("session_id", empty)
+        self.assertNotIn("model", empty["metadata"])
+        self.assertEqual(missing["session_id"], "keep")
+        self.assertEqual(missing["metadata"]["model"], "model")
+
+    def test_empty_langsmith_metadata_overrides_extra(self) -> None:
+        for model in ("unused", b"private"):
+            row = {"inputs": "q", "metadata": {}, "extra": {"metadata": {"thread_id": "unused", "model": model}}}
+            record, reason = import_runner.parse_row(row, "langsmith")
+            self.assertIsNone(reason)
+            self.assertNotIn("model", record["metadata"])
+            self.assertNotIn("session_id", record)
+
+    def test_otel_empty_binary_session_cannot_fall_back(self) -> None:
+        for value in ({"bytesValue": ""}, {"kvlistValue": {"values": [{"value": {"bytesValue": "AAE="}}]}}):
+            attrs = {"gen_ai.prompt.0.content": "q", "session.id": value, "gen_ai.conversation.id": "other"}
+            self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel"), (None, "binary_content"))
 
     def test_only_selected_model_labels_reject_binary_values(self) -> None:
         attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": "keep", "gen_ai.response.model": b"unused"}
@@ -317,6 +333,10 @@ class ImportRunnerTests(TempDirCase):
 
     def test_decimal_scores_and_metrics_remain_numeric(self) -> None:
         from decimal import Decimal
+        from grad_trainer.sources import _coerce_label
+
+        self.assertEqual(_coerce_label(Decimal("1.25")), 1.25)
+        self.assertIsNone(_coerce_label(Decimal("NaN")))
         from grad_trainer.parts import record_error
 
         row = {"prompt": "q", "metrics": {"rate": Decimal("0.95")}, "scores": {"ok": Decimal("1.0")}}
@@ -540,7 +560,7 @@ class ImportRunnerTests(TempDirCase):
                 self.assertNotIn("private", str(error.exception))
                 summary, _ = self.run_import({**source, "limit": 1})
                 self.assertEqual((summary.records, summary.skipped), (1, 0))
-                with self.assertRaisesRegex(SourceUnavailableError, "benchmark row"):
+                with self.assertRaisesRegex(SourceUnavailableError, r"benchmark row .*row \d+: skipped"):
                     self.run_import({**source, "limit": 1}, "otel")
 
     def test_hub_map_values_are_checked_before_conversion(self) -> None:

@@ -21,7 +21,7 @@ from . import benchmarks
 from .errors import SourceUnavailableError
 from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages, with_system_fallback
 from .models import is_offline
-from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, contains_type
+from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, contains_type, score_value
 
 def redact(text: str, *secrets: Any) -> str:
     """``text`` with every secret (and each ``:``-separated part of one) replaced by ``***``."""
@@ -96,11 +96,8 @@ def _get_nested(row: Any, col: str, *, repo: str = "") -> Any:
 
 
 def _coerce_label(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return 1.0 if value else 0.0
-    if isinstance(value, (int, float)):
-        f = float(value)
-        return f if math.isfinite(f) else None
+    if isinstance(value, (int, float, Decimal)):
+        return score_value(value)
     if isinstance(value, str):
         low = value.strip().lower()
         if low in _LABEL_BOOLS:
@@ -494,12 +491,12 @@ def needs_conversion(value: Any) -> bool:
     return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
 
 
-def json_safe(value: Any, *, preserve_binary: bool = False) -> Any:
+def json_safe(value: Any, *, preserve_binary: bool = False, marker: type[str] = str) -> Any:
     """Normalize Arrow values. Keep bytes until selected message content has been checked."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         if preserve_binary:
             return value
-        return f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>"
+        return marker(f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>")
     if isinstance(value, datetime) and value.utcoffset() is None:
         value = value.replace(tzinfo=timezone.utc)
     if isinstance(value, (date, time)):
@@ -507,9 +504,9 @@ def json_safe(value: Any, *, preserve_binary: bool = False) -> Any:
     if isinstance(value, (timedelta, Decimal)):
         return str(value)
     if isinstance(value, dict):
-        return {k: json_safe(v, preserve_binary=preserve_binary) for k, v in value.items()}
+        return {k: json_safe(v, preserve_binary=preserve_binary, marker=marker) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [json_safe(v, preserve_binary=preserve_binary) for v in value]
+        return [json_safe(v, preserve_binary=preserve_binary, marker=marker) for v in value]
     return value
 
 

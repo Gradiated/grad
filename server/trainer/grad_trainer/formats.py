@@ -373,11 +373,13 @@ def _otel_id(value: Any, width: int) -> str:
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}
-    session = _otlp_value(attrs.get("session.id")) or _otlp_value(attrs.get("gen_ai.conversation.id"))
-    if session:
+    for key in ("session.id", "gen_ai.conversation.id"):
+        session = _otlp_value(attrs.get(key))
         check_content(session)
-        record["session_id"] = str(session)
-    elif trace := row.get("trace_id") or row.get("traceId"):
+        if session:
+            record["session_id"] = str(session)
+            break
+    if "session_id" not in record and (trace := row.get("trace_id") or row.get("traceId")):
         record["session_id"] = _otel_id(trace, 16)
     span = row.get("span_id") or row.get("spanId")
     if span:
