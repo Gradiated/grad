@@ -198,6 +198,12 @@ storage:
 # checks that one is set. Unset: POST /v1/evals returns 501 inference_unavailable.
 # Keys come from the inference-api-key / judge-api-key secret keys (eval workers only).
 evals:
+  # Override api.image.tag for all eval containers (tag or tag with SHA-256/384/512 digest).
+  # Empty follows the API. Mirror both tags if api.image.repository changes.
+  workerImageTag: ""
+  # Required with workerImageTag. Set the exact chart version reviewed for this pin.
+  # Clear both values after draining or review compatibility before upgrading.
+  workerImageTagChartVersion: ""
   inferenceBaseUrl: ""
   # Judge endpoint for Judge rubric items; defaults to the inference endpoint.
   judgeBaseUrl: ""
