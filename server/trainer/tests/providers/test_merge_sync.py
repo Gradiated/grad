@@ -431,7 +431,7 @@ class MergeSyncTests(unittest.TestCase):
         assert not finished.has_more and not finished.errors
         assert len(dataset.records) == 5
 
-    def staged_observations(self, rows):
+    def staged_observations(self, rows, *, filters=None):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -448,7 +448,7 @@ class MergeSyncTests(unittest.TestCase):
         claim = {"key": key, "upload_id": "export", "files": [{"key": k, "upload_id": str(i)} for i, k in enumerate(paths)]}
 
         def sync(dataset, **limits):
-            provider = LangfuseManifestProvider(SourceSpec(), key, manifest, paths.__getitem__)
+            provider = LangfuseManifestProvider(SourceSpec(filters=filters or {}), key, manifest, paths.__getitem__)
             provider.page_size = 1
             return dataset.sync(self.path, provider, manifest=claim, **limits)
         return sync
@@ -496,6 +496,122 @@ class MergeSyncTests(unittest.TestCase):
         self.assertEqual(dataset.records[rid]["scores"], before["scores"])
         self.assertEqual(dataset.records[rid]["messages"][0]["content"], "edited")
         self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+
+    def test_capped_retry_preserves_pending_until_later_generation(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)
+        rid, = dataset.records
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "start_time": STARTED, "input": "edited",
+             "usage_details": {"input": b"private"}},
+            {"id": "other", "trace_id": "u", "type": "SPAN", "input": "other"},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
+             "model": "model", "usage_details": {"input": 42}},
+        ])
+        sync(dataset, max_pages=1, max_records=0)
+        pending = dataset.records[rid]["raw"]["pending_observations"]
+        sync(dataset, max_pages=1, max_records=3)
+        self.assertEqual(dataset.records[rid]["raw"].get("pending_observations"), pending)
+        self.assertNotIn(PROBE, dataset.records[rid]["metadata"])
+        self.assertFalse(sync(dataset).has_more)
+        self.assertEqual(dataset.records[rid]["messages"][0]["content"], "edited")
+        self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
+        self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+
+    def test_filtered_resolution_clears_pending_once_and_preserves_foreign_content(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), source_id="other")
+        rid, = dataset.records
+        before = deepcopy(dataset.records[rid])
+        generation = {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
+                      "model": "model", "usage_details": {"input": 42}}
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "start_time": STARTED, "input": "edited",
+             "usage_details": {"input": b"private"}},
+            generation,
+            {"id": "u", "trace_id": "u", "type": "SPAN", "input": "u", "usage_details": {"input": b"private"}},
+            {**generation, "usage_details": {"input": 43}},
+        ], filters={"model": "another"})
+        sync(dataset, max_pages=1)
+        self.assertEqual(sync(dataset, max_pages=1).filtered_rows, 1)
+        self.assertEqual(dataset.records[rid]["raw"], before["raw"])
+        self.assertEqual(dataset.records[rid]["messages"], before["messages"])
+        self.assertEqual(dataset.records[rid]["metadata"]["_grad_source_id"], "other")
+        sync(dataset, max_pages=1)
+        sync(dataset, max_pages=1)
+        self.assertEqual(dataset.checkpoint["manifest_batch"]["pending_count"], 1)
+        with self.assertRaisesRegex(InvalidManifestError, "usage"):
+            sync(dataset)
+
+    def test_invalid_replacement_clears_durable_pending_state(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]))
+        rid, = dataset.records
+        before = deepcopy(dataset.records[rid])
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "start_time": STARTED, "session_id": "x" * 161,
+             "usage_details": {"input": b"private"}},
+            {"id": "g", "type": "GENERATION", "model": "model", "parent_observation_id": "root-t",
+             "usage_details": {"input": 42}},
+        ])
+        self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+        result = sync(dataset, max_pages=1)
+        self.assertEqual(result.error_count, 1)
+        self.assertNotIn("pending_count", dataset.checkpoint["manifest_batch"])
+        self.assertEqual(dataset.records[rid]["raw"], before["raw"])
+        self.assertEqual(dataset.records[rid]["messages"], before["messages"])
+        self.assertFalse(sync(dataset).has_more)
+
+    def test_live_binary_selection_isolated_after_staged_sync(self):
+        dataset = Dataset()
+        self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "input": "original", "model": "text", "start_time": STARTED},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t", "model": b"private"},
+        ])(dataset)
+        rid, = dataset.records
+        before = deepcopy(dataset.records[rid])
+        live = Provider([{**trace("t"), "model": None, "type": "SPAN"}, trace("ok")])
+        result = dataset.sync(self.path, live)
+        self.assertEqual((result.error_count, result.new_rows), (1, 1))
+        self.assertNotIn("private", str(result.errors))
+        self.assertEqual(dataset.records[rid], before)
+        self.assertEqual(dataset.checkpoint["traces"], iso(NOW))
+
+    def test_binary_inline_scores_only_block_selected_root(self):
+        bad = {"quality": {"avg": b"private"}}
+        root = {"id": "root", "type": "SPAN", "input": "q", "scores": {"quality": {"avg": 0.75}}}
+        child = {"id": "child", "parent_observation_id": "root", "type": "SPAN", "scores": bad}
+        dataset = Dataset()
+        self.staged_observations([child, root])(dataset)
+        record, = dataset.records.values()
+        self.assertEqual(record["scores"], {"quality": 0.75})
+        self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+        with self.assertRaisesRegex(InvalidManifestError, "Binary content.*row 0"):
+            self.staged_observations([{**root, "scores": bad}])(Dataset())
+
+    def test_usage_totals_ignore_only_unselected_binary_counters(self):
+        for kind in ("GENERATION", None):
+            dataset = Dataset()
+            self.staged_observations([
+                {"id": "root", "type": "SPAN", "input": "q", "model": "main"},
+                {"id": "g", "type": "GENERATION", "parent_observation_id": "root", "model": "main",
+                 "usage_details": {"input": 4, "output": 2}},
+                {"id": "g2", "type": kind, "parent_observation_id": "root", "model": "other",
+                 "usage_details": {"input": b"private", "output": 3}},
+            ])(dataset)
+            record, = dataset.records.values()
+            self.assertEqual(record["metrics"]["trace_input_tokens"], 4)
+            self.assertEqual(record["metrics"]["trace_output_tokens"], 5)
+            self.assertEqual(record["metrics"]["input_tokens"], 4)
+
+    def test_binary_generation_label_does_not_match_literal_marker(self):
+        dataset = Dataset()
+        self.staged_observations([
+            {"id": "root", "type": "SPAN", "input": "keep", "model": "<6 bytes omitted>"},
+            {"id": "child", "type": "GENERATION", "parent_observation_id": "root", "model": b"unused"},
+        ])(dataset)
+        record, = dataset.records.values()
+        self.assertEqual(record["metadata"]["model"], "<6 bytes omitted>")
 
     def test_manifest_unresolved_binary_at_eof_keeps_checkpoint(self):
         sync = self.staged_observations([{"id": "root", "type": "SPAN", "input": "ok",

@@ -473,9 +473,10 @@ class MergeSync:
     ) -> Raw | None:
         raw = (old or {}).get("raw")
         old_objects = read_objects(raw)
-        pending = raw.get("pending_observations") if self.manifest_batch and isinstance(raw, dict) else None
-        if not isinstance(pending, dict) or pending.get("batch") != self.manifest_batch:
-            pending = None
+        saved_pending = raw.get("pending_observations") if isinstance(raw, dict) else None
+        pending = None
+        if self.manifest_batch and isinstance(saved_pending, dict) and saved_pending.get("batch") == self.manifest_batch:
+            pending = saved_pending
         if pending:
             objects = self.provider.merge_objects(read_objects(pending), objects)
         try:
@@ -505,12 +506,7 @@ class MergeSync:
                 self.pending_errors[content_hash(rid)] = str(error)
             self.result.deferred_rows += 1
             return record if record != old else None
-        if pending:
-            self.pending_count -= 1
-            self.pending_errors.pop(content_hash(rid), None)
-        if record is None:
-            return None
-        if old is not None:
+        if record is not None and old is not None:
             # Keep feedback written through Grad, hidden or not: a score name the provider
             # doesn't produce, and (outside a replay, which applies a mapper change) a value
             # the provider has overwritten unless the provider's own value changed since.
@@ -529,10 +525,33 @@ class MergeSync:
                     not replay and expected != theirs and record["expected_output"] == theirs
                 ):
                     record["expected_output"] = expected
+        if record is not None and saved_pending and self.manifest_batch is None:
+            # Cap retries and replays remap committed objects only. A later
+            # manifest page must still see the staged objects and bypass
+            # the revision probe, even if its generation is already known.
+            record["raw"]["pending_observations"] = saved_pending
+            record["metadata"].pop(PROBE, None)
         if record == old:
             return None
-        if error := record_error(record):
+        if record is not None and (error := record_error(record)):
             self.result.error(f"{self.provider.name} mapped an invalid dataset field: {error.partition(':')[0]}")
+            record = None
+        if pending:
+            # Retire the durable marker together with its checkpoint count.
+            # A filter miss or invalid replacement must leave the previous
+            # owner's mapping intact, but cannot leave a second decrement.
+            if self.pending_count <= 0:
+                raise BinaryObservationError("Inconsistent pending Langfuse observations")
+            self.pending_count -= 1
+            self.pending_errors.pop(content_hash(rid), None)
+            if record is None:
+                cleaned = dict(raw)
+                del cleaned["pending_observations"]
+                restored = {**old, "raw": cleaned}
+                if record_error(restored):
+                    raise BinaryObservationError("Cannot clear pending Langfuse observations")
+                return restored
+        if record is None:
             return None
         was_visible, is_visible = _visible(old) or rid in self.admitted, _visible(record)
         if is_visible and not was_visible:
@@ -618,6 +637,11 @@ class MergeSync:
         """``_candidate``, skipping a record whose provider data the mapper can't read."""
         try:
             return self._candidate(rid, objects, old, excluded)
+        except BinaryObservationError:
+            if isinstance(self.provider, LangfuseManifestProvider):
+                raise
+            self.result.error(f"Cannot map stored binary Langfuse fields for trace {content_hash(rid)[:12]}")
+            return None
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             self.result.error(f"{self.provider.name} record could not be mapped: {type(error).__name__}")
             return None

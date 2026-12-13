@@ -191,6 +191,21 @@ class ImportRunnerTests(TempDirCase):
         self.assertIsNone(error)
         self.assertEqual(record["messages"], [{"role": "user", "content": "keep"}])
 
+    def test_otel_kvlist_messages_and_invalid_integer_fallback(self) -> None:
+        pairs = [{"key": "message.role", "value": {"stringValue": "assistant"}},
+                 {"key": "message.content", "value": {"stringValue": "keep"}}]
+        messages = {"arrayValue": {"values": [{"kvlistValue": {"values": pairs}}]}}
+        fields = {"llm.output_messages": messages, "gen_ai.conversation.id": {"intValue": "invalid-id"}}
+        for attrs in (fields, list(fields.items()), [{"key": k, "value": v} for k, v in fields.items()]):
+            row = {"traceId": "fallback", "attributes": attrs}
+            record, error = import_runner.parse_row(row)
+            self.assertIsNone(error)
+            self.assertEqual(record["messages"], [{"role": "assistant", "content": "keep"}])
+            self.assertEqual(record["session_id"], "fallback")
+            pairs[1]["value"] = {"bytesValue": "YQ=="}
+            self.assertEqual(import_runner.parse_row(row), (None, "binary_content"))
+            pairs[1]["value"] = {"stringValue": "keep"}
+
     def test_otel_nested_binary_prompt_maps_are_not_text(self) -> None:
         binary = {"kvlistValue": {"values": [{"key": "data", "value": {"bytesValue": "YQ=="}}]}}
         prompt = "gen_ai.prompt.0.content"

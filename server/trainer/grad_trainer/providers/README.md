@@ -69,7 +69,9 @@ raw objects. The root supplies the conversation, with a single identifiable gene
 fallback when the root has no messages. Boolean and numeric scores map to `scores`, and
 corrections map to `expected_output`. Other score types remain available in raw. Usage and
 `cost_usd` on the record describe the generation attributable to the selected model.
-`trace_*` metrics sum the reported values across generations. When several generations
+`trace_*` metrics sum readable numeric counters across generations. A binary
+counter on an unselected generation contributes nothing to that counter's
+total. Its other numeric counters still count. When several generations
 make attribution ambiguous, the record carries trace totals and each raw generation
 holds its own costs.
 
@@ -94,12 +96,18 @@ For staged Parquet exports, encode mapped fields as JSON-compatible values.
 Grad keeps `image_url` and `input_audio` parts, so use the supported text
 representation for their payloads. Raw bytes in those parts, training text,
 tool arguments or model labels fail the batch with `invalid_source_manifest`.
-The mapper checks messages on the selected root and, only if needed,
+The mapper checks inline scores on the selected root. It checks messages
+on the selected root and, only if needed,
 the generation supplying fallback messages. A later observation may change
 which model or usage counters apply. If the batch ends before that can be
 determined, the worker stores the incomplete objects with size markers
 and keeps any previous mapping visible. The same manifest can continue
-without rereading completed files. A selected binary field still unresolved
+without rereading completed files. Cap retries keep the pending observations
+until that manifest resolves them. A filter miss or invalid replacement
+clears the pending state while preserving the previous mapping. If a later
+live API update selects a stored binary field, the worker reports a trace
+error, keeps the previous mapping and continues with the other traces.
+A selected binary field still unresolved
 at the end of the observation stream fails the sync, including on an empty
 final page. The checkpoint counts all unresolved traces and keeps up to
 100 error locations without their contents. If only traces outside that

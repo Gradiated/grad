@@ -13,7 +13,7 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..records import BinaryContentError, check_content, coerce_scores, contains_binary, score_value
+from ..records import BinaryContentError, check_content, contains_binary, score_value
 from ..sources import Row, file_rows, json_safe, metadata_fields
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
@@ -226,10 +226,6 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
                     check_content(_score_value(row))
                     if score_value(_score_value(row)) is not None:
                         check_content(row["name"])
-            elif table == "observations_v2":
-                # Only map_trace knows which root and generation supply
-                # the messages, names, model and usage.
-                coerce_scores(row.get("scores"))
         except BinaryContentError:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
         except RecursionError:

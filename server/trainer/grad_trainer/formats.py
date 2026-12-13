@@ -217,7 +217,12 @@ def _otlp_value(value: Any) -> Any:
         # Preserve binary leaves for the selected field's content check.
         # int() accepts numeric bytes and echoes malformed bytes in its error.
         raw = value["intValue"]
-        return raw if contains_binary(raw) else int(raw)
+        if contains_binary(raw):
+            return raw
+        try:
+            return int(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
     if value.get("arrayValue") is not None:
         return [_otlp_value(v) for v in (value["arrayValue"].get("values") or [])]
     if value.get("kvlistValue") is not None and _has_otlp_bytes(value):
@@ -250,6 +255,10 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
             for i, item in enumerate(val):
+                pairs = item.get("kvlistValue")
+                if isinstance(pairs, dict) and isinstance(pairs.get("values"), list):
+                    item = {p["key"]: p.get("value") for p in pairs["values"]
+                            if isinstance(p, dict) and isinstance(p.get("key"), str)}
                 out.update(_flatten(item, f"{name}.{i}."))
         else:
             out[name] = val
@@ -264,7 +273,7 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(attrs, list):
         if attrs and all(isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str) for a in attrs):
             return _flatten(dict(attrs))
-        return {str(a["key"]): a.get("value") for a in attrs if isinstance(a, dict) and "key" in a}
+        return _flatten({str(a["key"]): a.get("value") for a in attrs if isinstance(a, dict) and "key" in a})
     return {}
 
 

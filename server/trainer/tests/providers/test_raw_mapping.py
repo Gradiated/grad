@@ -332,7 +332,9 @@ class ManifestTests(unittest.TestCase):
             ("scores", {**correction, "string_value": b"private"}),
         ]:
             with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 0"):
-                _parquet_object(fields, table, "row 0")
+                row = _parquet_object(fields, table, "row 0")
+                if table == "observations_v2":
+                    provider.to_record(row)
 
     def test_arrow_binary_fields_are_checked_before_string_conversion(self):
         key = "exports/project/observations_v2/export.parquet"

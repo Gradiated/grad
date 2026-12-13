@@ -216,7 +216,14 @@ class LangfuseProvider(Provider):
         timestamp = iso_or_none(_field(raw, "startTime") or raw.get("timestamp"))
         if timestamp:
             record["timestamp"] = timestamp
-        scores = coerce_scores(raw.get("scores"))
+        inline = raw.get("scores")
+        if contains_type(inline, (OmittedBytes,)):
+            try:
+                scores = coerce_scores(_binary_placeholders(inline))
+            except BinaryContentError:
+                raise BinaryObservationError(f"Binary content in selected Langfuse scores{_location(inline)}") from None
+        else:
+            scores = coerce_scores(inline)
         if scores:
             record["scores"] = scores
         record["metadata"] = record_metadata(
@@ -285,16 +292,16 @@ def _is_root(obj: ProviderObject) -> bool:
 
 def _is_generation(raw: Raw) -> bool:
     kind = str(raw.get("type") or "").upper()
-    return kind == "GENERATION" or (not kind and bool(_field(raw, "model") and _usage(raw)))
+    return kind == "GENERATION" or (not kind and bool(_field(raw, "model") and _usage(raw, strict=False)))
 
 
-def _number(*values: Any) -> float | None:
+def _number(*values: Any, strict: bool = True) -> float | None:
     for value in values:
         if value is None or isinstance(value, bool):
             continue
-        # Only the selected observations contribute usage. Check markers
-        # before float() can discard them and fall through to a fallback.
         if contains_type(value, (OmittedBytes,)):
+            if not strict:
+                continue
             raise BinaryObservationError(f"Binary content in selected Langfuse usage{_location(value)}")
         check_content(value)
         try:
@@ -319,18 +326,23 @@ def _fields(value: Any) -> Raw:
     return {}
 
 
-def _usage(raw: Raw) -> dict[str, float]:
+def _usage(raw: Raw, *, strict: bool = True) -> dict[str, float]:
+    # Classification and trace totals can use any reported numeric fields.
+    # Only the selected generation must have readable mapped counters.
+    def number(primary: Any, fallback: Any) -> float | None:
+        return _number(primary, fallback, strict=strict)
+
     usage = _fields(_field(raw, "usageDetails"))
     cost = _fields(_field(raw, "costDetails"))
-    input_tokens = _number(raw.get("inputUsage"), usage.get("input"))
-    output_tokens = _number(raw.get("outputUsage"), usage.get("output"))
-    total_tokens = _number(raw.get("totalUsage"), usage.get("total"))
+    input_tokens = number(raw.get("inputUsage"), usage.get("input"))
+    output_tokens = number(raw.get("outputUsage"), usage.get("output"))
+    total_tokens = number(raw.get("totalUsage"), usage.get("total"))
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
-    total_cost = _number(_field(raw, "totalCost"), cost.get("total"))
+    total_cost = number(_field(raw, "totalCost"), cost.get("total"))
     if total_cost is None:
-        input_cost = _number(raw.get("inputCost"), cost.get("input"))
-        output_cost = _number(raw.get("outputCost"), cost.get("output"))
+        input_cost = number(raw.get("inputCost"), cost.get("input"))
+        output_cost = number(raw.get("outputCost"), cost.get("output"))
         if input_cost is not None and output_cost is not None:
             total_cost = input_cost + output_cost
     return {key: value for key, value in {
@@ -348,14 +360,20 @@ def _apply_metrics(record: Raw, root: ProviderObject, generations: list[Provider
 
     metrics: dict[str, float] = {}
     root_model = record["metadata"].get("model")
-    candidates = [obj for obj in generations if not root_model or _field(obj.payload, "model") == root_model]
+    # OmittedBytes subclasses str. A literal label with the same spelling
+    # is not evidence that the two models match.
+    candidates = []
+    for obj in generations:
+        model = _field(obj.payload, "model")
+        if not root_model or (model == root_model and not contains_type((model, root_model), (OmittedBytes,))):
+            candidates.append(obj)
     candidate = root if root in generations else candidates[0] if len(candidates) == 1 else None
     if candidate is not None:
         if model := _field(candidate.payload, "model"):
             record["metadata"]["model"] = model
         metrics.update(_usage(candidate.payload))
 
-    reported = [_usage(obj.payload) for obj in generations]
+    reported = [_usage(obj.payload, strict=False) for obj in generations]
     for key in ("input_tokens", "output_tokens", "total_tokens", "cost_usd"):
         values = [values[key] for values in reported if key in values]
         if values:
