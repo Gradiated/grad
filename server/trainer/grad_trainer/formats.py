@@ -397,9 +397,12 @@ def _otel_id(value: Any, width: int) -> str:
         # Only the latter is twice the wire width. Keep opaque IDs losslessly.
         raw = bytes(value)
         if len(raw) == 2 * width and re.fullmatch(rb"[0-9a-fA-F]+", raw):
-            return raw.decode("ascii")
+            return raw.decode("ascii").lower()
         return raw.hex()
     check_content(value)
+    # Match the wire encoding without changing case-sensitive custom IDs.
+    if isinstance(value, str) and len(value) == 2 * width and re.fullmatch(r"[0-9a-fA-F]+", value):
+        return value.lower()
     return str(value)
 
 

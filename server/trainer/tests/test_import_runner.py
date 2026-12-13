@@ -161,6 +161,24 @@ class ImportRunnerTests(TempDirCase):
         self.assertIsNone(error)
         self.assertEqual((record["session_id"], record["id"]), expected[0])
 
+    def test_otel_hex_ids_match_wire_bytes_across_encodings(self) -> None:
+        span = "aBcDeF0123456789"
+        trace = span * 2
+        attrs = {"gen_ai.prompt.0.content": "q"}
+        for encode in (bytes.fromhex, str.encode, str):
+            with self.subTest(encode=encode):
+                row = {"traceId": encode(trace), "spanId": encode(span), "attributes": attrs}
+                record, error = import_runner.parse_row(row)
+                self.assertIsNone(error)
+                self.assertEqual((record["session_id"], record["id"]), (trace.lower(), span.lower()))
+
+        row = {"traceId": "ABCD", "spanId": "Z" * 16, "attributes": attrs}
+        record, error = import_runner.parse_row(row)
+        self.assertIsNone(error)
+        self.assertEqual((record["session_id"], record["id"]), ("ABCD", "Z" * 16))
+        attrs["session.id"] = trace
+        self.assertEqual(import_runner.parse_row(row)[0]["session_id"], trace)
+
     def test_otel_binary_int_values_are_never_cast_to_prompt_text(self) -> None:
         for data in (b"123", b"private"):
             value = {"intValue": data}
