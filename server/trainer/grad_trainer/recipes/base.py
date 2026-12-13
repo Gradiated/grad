@@ -130,10 +130,8 @@ class RecipeRunner:
             # Report on the selected weights before export: a merged export consumes the adapter.
             # Never as "training" (a run resumed at its last step takes no step first): the
             # worker's hung-step watchdog times that phase.
-            if callbacks is not None and callbacks.on_phase is not None:
-                callbacks.on_phase("evaluating", loop.step)
-            if callbacks is not None and callbacks.before_export is not None:
-                callbacks.before_export()
+            if callbacks is not None:
+                callbacks.start_final_evaluation(loop.step)
             report = task.final_report()
             examples = collect_examples(task)
             artifact_dir = workdir / "artifact"

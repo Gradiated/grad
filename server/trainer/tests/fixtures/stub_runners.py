@@ -114,10 +114,7 @@ class StubRunner:
                     step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
                 )
         # RecipeRunner enters its final evaluation before exporting the selected weights.
-        if callbacks.on_phase:
-            callbacks.on_phase("evaluating", step)
-        if callbacks.before_export:
-            callbacks.before_export()
+        callbacks.start_final_evaluation(step)
         self.exports += 1
         out = Path(workdir) / "artifact"
         write_lora(out)

@@ -1692,22 +1692,27 @@ class TrainerWorker:
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
 
-        def before_export() -> None:
+        def on_loop_end() -> None:
             # A stopped loop can evaluate the reported step again before its
             # final checkpoint. Only the runner knows when that save is done.
+            state.final_checkpoint_done = True
+
+        def before_export() -> None:
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
             if state.emergency:
                 # The loop may have skipped a checkpoint already saved at this step.
                 raise _HandBack()
-            state.final_checkpoint_done = True
+            # Custom runners may invoke only the export gate.
+            on_loop_end()
             self._settle_progress(state, before_export=True)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
 
         config = dict(run.get("resolved_config") or {})
         callbacks = RunCallbacks(
-            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase, before_export=before_export
+            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase,
+            on_loop_end=on_loop_end, before_export=before_export,
         )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"

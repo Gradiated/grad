@@ -19,7 +19,7 @@ from ..records import SCORE_FILTER, SCORE_UPDATE, is_usable
 from ..segments import passes_score_filter, record_to_row
 from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
-from .langfuse import BinaryObservationError
+from .langfuse import BinaryMappingError, BinaryObservationError
 from .langfuse_manifest import LangfuseManifestProvider
 from .raw import ProviderObject, content_hash, raw_record, read_objects, revision_key
 from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY, SETTLE
@@ -751,7 +751,7 @@ class MergeSync:
                 if pending:
                     objects = self.provider.merge_objects(read_objects(pending), objects)
                 updated = self._candidate(rid, objects, cleaned, "sample")
-            except (BinaryObservationError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            except (BinaryMappingError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
                 updated = None
             if updated is not None:
                 return updated
@@ -768,7 +768,7 @@ class MergeSync:
             if excluded == "sample" and old:
                 return self._sampled_record(rid, objects, old, cap_retry)
             return self._candidate(rid, objects, old, excluded, cap_retry=cap_retry)
-        except BinaryObservationError:
+        except BinaryMappingError:
             if isinstance(self.provider, LangfuseManifestProvider):
                 raise
             self.result.error(f"Cannot map stored binary Langfuse fields for trace {content_hash(rid)[:12]}")

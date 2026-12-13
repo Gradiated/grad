@@ -38,7 +38,11 @@ FILE_ALIASES = {
 }
 
 
-class BinaryObservationError(InvalidManifestError):
+class BinaryMappingError(InvalidManifestError):
+    """A selected Langfuse field contains a binary placeholder."""
+
+
+class BinaryObservationError(BinaryMappingError):
     """A later observation in this export may change which field is selected."""
 
 
@@ -245,7 +249,7 @@ class LangfuseProvider(Provider):
             return None
         def validate(field: Any) -> None:
             if contains_type(field, (OmittedBytes,)):
-                raise InvalidManifestError(f"Binary content in Langfuse score{_location(field, 'scores')}")
+                raise BinaryMappingError(f"Binary content in Langfuse score{_location(field, 'scores')}")
 
         validate(_field(raw, "dataType"))
         data_type = _score_type(raw)
@@ -255,6 +259,8 @@ class LangfuseProvider(Provider):
             validate(value)
             return ScoreUpdate(trace_id, expected_output=value if value != "" else None, updated_at=updated)
         if data_type not in ("NUMERIC", "BOOLEAN") or not raw.get("name"):
+            return None
+        if isinstance(value, (dict, list, tuple)):
             return None
         validate(value)
         number = score_value(value)

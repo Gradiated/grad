@@ -1364,6 +1364,27 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(uploading.handed_back)
         self.assertIsNotNone(uploading.reclaim_deadline)
 
+    def test_aws_notice_during_final_evaluation_event_preserves_export_grace(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1, checkpoint_at=None, status="cancelled")
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        phase = worker._phase
+
+        def notice(state, name, step=None):
+            if name == "evaluating":
+                state.request_stop("insufficient_balance")
+                state.checkpoint_seconds = 80
+                worker._watch_aws_notice(poll_s=0, notice=lambda: 90)
+            return phase(state, name, step)
+
+        with mock.patch.object(worker, "_phase", side_effect=notice), mock.patch.object(worker, "_arm_deadline") as arm:
+            worker.run_once()
+        arm.assert_called_once()
+        self.assertAlmostEqual(arm.call_args.args[1], 85, delta=0.1)
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["status"], "stopped_budget")
+        self.assertIn("upload_id", complete)
+
     def test_aws_notice_during_final_progress_preserves_export_grace(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=1, checkpoint_at=None, status="cancelled")

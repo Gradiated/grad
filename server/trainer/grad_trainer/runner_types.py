@@ -40,6 +40,7 @@ class RunCallbacks:
     after the call. An exception it raises surfaces on the training thread.
     ``on_phase(phase, step)``: the loop entered ``training``, ``evaluating`` or
     ``checkpointing`` at ``step``.
+    ``on_loop_end()``: the last checkpoint has finished, before any final phase event.
     ``before_export()``: the loop has finished saving checkpoints and the
     runner is about to report on and export the selected weights.
     """
@@ -50,6 +51,17 @@ class RunCallbacks:
     )
     on_phase: Callable[[str, int], None] | None = None
     before_export: Callable[[], None] | None = None
+    on_loop_end: Callable[[], None] | None = None
+
+    def start_final_evaluation(self, step: int) -> None:
+        # A reclaim can arrive during the synchronous phase notification.
+        # Mark the final save complete first, then drain progress before export.
+        if self.on_loop_end:
+            self.on_loop_end()
+        if self.on_phase:
+            self.on_phase("evaluating", step)
+        if self.before_export:
+            self.before_export()
 
 
 @dataclass(frozen=True)

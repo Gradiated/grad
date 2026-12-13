@@ -470,6 +470,39 @@ class MergeSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidManifestError, "Binary content .*scores export"):
             sync(Dataset())
 
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([trace("t")], [score("t", 0.8)]))
+        before, = deepcopy(dataset.records).values()
+        result = sync(dataset, sample_rate=0.0)
+        self.assertEqual((result.sampled_out_rows, result.error_count, result.has_more), (1, 0, False))
+        hidden, = dataset.records.values()
+        self.assertFalse(passes_score_filter(record_to_row(hidden, 0)))
+        self.assertEqual(hidden["raw"], before["raw"])
+        self.assertEqual(hidden["scores"], before["scores"])
+
+    def test_live_sync_isolates_a_stored_binary_score(self):
+        dataset = Dataset()
+        self.staged_observations([
+            {"id": "other", "trace_id": "other", "type": "SPAN", "input": "hello"},
+        ], scores=[{"id": "s", "name": "quality", "data_type": "NUMERIC", "value": b"private"}])(dataset)
+        before = deepcopy(dataset.records)
+        result = dataset.sync(self.path, Provider([trace("t"), trace("ok")]))
+        self.assertEqual((result.error_count, result.new_rows), (1, 1))
+        self.assertNotIn("private", str(result.errors))
+        self.assertEqual({key: dataset.records[key] for key in before}, before)
+        self.assertEqual(dataset.checkpoint["traces"], iso(NOW))
+
+    def test_unusable_structured_numeric_scores_remain_raw(self):
+        for value in ({"image": b"private"}, [b"private"]):
+            with self.subTest(value=value):
+                dataset = Dataset()
+                self.staged_observations([{"id": "root", "type": "SPAN", "input": "hello"}], scores=[
+                    {"id": "s", "name": "quality", "data_type": "NUMERIC", "value": value},
+                ])(dataset)
+                record, = dataset.records.values()
+                self.assertNotIn("quality", record.get("scores", {}))
+                self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+
     def test_unused_end_times_stay_raw_in_parquet_manifests(self):
         root = {"id": "root", "type": "SPAN", "start_time": STARTED, "input": "hello"}
         for field in ("end_time", "endTime"):
