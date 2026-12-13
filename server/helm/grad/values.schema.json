@@ -326,7 +326,7 @@
       "properties": {
         "workerImageTag": {
           "type": "string",
-          "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[a-f0-9]{64})?)?$"
+          "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@(sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128}))?)?$"
         },
         "inferenceBaseUrl": {
           "type": "string"

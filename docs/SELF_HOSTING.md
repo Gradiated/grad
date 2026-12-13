@@ -53,11 +53,20 @@ Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror i
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
 eval container. To change only the API and migration image tag within the same
 chart version, first check that all eval workers support the new API and have
-the required security fixes. Set `evals.workerImageTag` to the exact suffix
-after the repository colon in the deployed `grad-eval-worker` container's
-`image` field. Copy a bare tag as is. Include `@sha256:<digest>` only if it
-is already present. The override applies to every eval pool. Eval containers
-still share the API repository and pull policy.
+the required security fixes. From the deployed `grad-eval-worker` container's
+`image` field, remove the exact `api.image.repository` prefix and the colon
+immediately following it. Copy the rest unchanged into `evals.workerImageTag`.
+For example, `registry:5000/grad-server:0.3.0` gives `0.3.0`. Keep a digest
+only if already present. The override accepts SHA-256, SHA-384 and SHA-512
+digests and applies to all eval pools. The repository and pull policy still
+come from the API settings.
+
+A mutable tag preserves only the image reference. A replacement pod can pull
+a different build if the tag moves. Use an immutable tag or a digest to lock
+the build. Reusing the values file or passing `--reuse-values` retains the
+override across upgrades. Helm release notes warn when the tags differ.
+Check both image references before every upgrade, including GitOps renders
+where release notes may be hidden.
 
 Compare each rendered worker Deployment's `spec.template` with the deployed
 template before changing `api.image.tag`. An unchanged template avoids a worker

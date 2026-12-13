@@ -1,4 +1,12 @@
 grad is installed.
+{{- if and .Values.evals.workerImageTag (ne .Values.evals.workerImageTag .Values.api.image.tag) }}
+
+WARNING: evals.workerImageTag differs from api.image.tag.
+Eval workers use {{ .Values.evals.workerImageTag }} while the API uses {{ .Values.api.image.tag }}.
+Reusing these values retains the override across upgrades. Check compatibility
+and security fixes before running evals. Drain affected pools before clearing
+evals.workerImageTag to follow the API again.
+{{- end }}
 
 API (in-cluster): http://{{ include "grad.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.api.service.port }}
 Workers:{{ range $name, $w := omit .Values.workers "auth" }}{{ if $w.enabled }} {{ $name }} (kinds: {{ join "," $w.kinds }}){{ end }}{{ end }}

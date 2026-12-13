@@ -536,6 +536,13 @@ jobs:
               echo "Changing only the API tag changed workers pinned to $pin"; exit 1
             }
           done
+          for template in api-deployment migrations-job; do
+            helm template grad "$chart" --set storage.s3Bucket=a --set secrets.databaseUrl="$db" \
+              --show-only "templates/$template.yaml" --set-string api.image.tag=next,evals.workerImageTag=prev > "$RUNNER_TEMP/$template.yaml"
+            grep -Fq 'image: "docker.io/gradiated/grad-server:next"' "$RUNNER_TEMP/$template.yaml" || {
+              echo "Expected $template to follow the API tag with a pinned eval image"; exit 1
+            }
+          done
           # A chart upgrade preserves the image pin but updates worker pod labels.
           upgraded="$RUNNER_TEMP/upgraded"
           cp -rL "$chart" "$upgraded"
@@ -547,6 +554,15 @@ jobs:
           grep -Fxq '        helm.sh/chart: "grad-99.0.0"' "$RUNNER_TEMP/upgraded.yaml" || {
             echo "Expected the upgraded chart version in worker pod labels"; exit 1
           }
+          for tag in "" next prev; do
+            helm install grad "$upgraded" --dry-run=client --hide-secret --set storage.s3Bucket=a,secrets.create=false,secrets.existingSecret=grad \
+              --set-string api.image.tag=next --set-string evals.workerImageTag="$tag" > "$RUNNER_TEMP/release.txt"
+            if grep -Fq 'WARNING: evals.workerImageTag differs from api.image.tag' "$RUNNER_TEMP/release.txt"; then
+              [[ $tag == prev ]] || { echo "Unexpected eval image warning for '$tag'"; exit 1; }
+            else
+              [[ $tag != prev ]] || { echo "Missing warning for a retained eval image override"; exit 1; }
+            fi
+          done
           refuses "an invalid eval digest" "${workers[@]}" --set-string evals.workerImageTag=prev@sha256:bad
           # As a dependency of an umbrella chart, which always passes `global`.
           umbrella="$RUNNER_TEMP/umbrella" && mkdir -p "$umbrella/charts" && cp -rL "$chart" "$umbrella/charts/grad"
