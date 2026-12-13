@@ -83,3 +83,29 @@ export const createAuthView = (connectionString: string): AuthView => {
     close: () => pool.end(),
   };
 };
+
+// Exercise the actual projections and grants before a new replica accepts
+// traffic. Non-null arguments make PostgreSQL execute both STRICT functions.
+export const assertCloudAuthReady = async (connectionString: string) => {
+  const view = createAuthView(connectionString);
+  let name = "public.grad_lookup_key_v1(bytea)";
+  try {
+    await view.find(Buffer.alloc(32));
+    name = "public.grad_lookup_member_v1(uuid, uuid)";
+    await view.member(
+      "00000000-0000-4000-8000-000000000001",
+      "00000000-0000-4000-8000-000000000002",
+    );
+  } catch (error) {
+    const code = error instanceof pg.DatabaseError ? error.code : undefined;
+    const reason =
+      code === "42883"
+        ? "function missing"
+        : code === "42501"
+          ? "permission denied, verify schema USAGE and function EXECUTE"
+          : "lookup failed";
+    throw new Error(`Cloud auth startup check failed for ${name}: ${reason}`);
+  } finally {
+    await view.close();
+  }
+};

@@ -39,7 +39,10 @@ Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Servic
 
 Before deploying this client, install `public.grad_lookup_key_v1(bytea)` and
 `public.grad_lookup_member_v1(uuid, uuid)` in the product database and verify
-both calls as `grad_auth_reader`. Grad never falls back to reading the views.
+both calls as `grad_auth_reader`. With Cloud auth enabled, every server starts
+by running both lookups with synthetic inputs. Missing functions, insufficient
+permissions or an unreachable product database stop the replica before it
+accepts traffic. Grad never falls back to reading the views.
 Keep the previous view grants until every replica has served both lookup
 types and the rollback window has closed. Retire those grants through
 reviewed database maintenance. Restore them before reverting to a client

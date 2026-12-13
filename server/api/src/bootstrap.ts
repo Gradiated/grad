@@ -8,7 +8,7 @@ import {
   trainerKeysOf,
 } from "./adapters.js";
 import { createCloudAuth } from "./cloud/auth.js";
-import { createAuthView } from "./cloud/auth-view.js";
+import { assertCloudAuthReady, createAuthView } from "./cloud/auth-view.js";
 import { createCloudBilling } from "./cloud/billing.js";
 import { createEvalModelResolver } from "./cloud/gateway.js";
 import {
@@ -85,6 +85,10 @@ export const waitForRedis = async (
 export const buildDependencies = async (
   env: ServerEnvironment,
 ): Promise<AppDependencies> => {
+  if (env.AUTH_MODE === "cloud") {
+    await assertCloudAuthReady(env.GRAD_CLOUD_AUTH_DATABASE_URL as string);
+  }
+
   const clock = createDbAnchoredClock();
   const ephemeral = createEphemeralRuntime({
     redisUrl: env.REDIS_URL,

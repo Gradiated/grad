@@ -239,7 +239,7 @@ const amountOf = (quantity: number, nanoPerMtok: number): number =>
 const createAuthSchema = async (databaseUrl: string) => {
   const schema = `fake_product_${randomBytes(8).toString("hex")}`;
   const url = new URL(databaseUrl);
-  url.searchParams.set("options", `-c search_path=${schema}`);
+  url.searchParams.set("application_name", schema);
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
   const drop = async () => {
     try {
