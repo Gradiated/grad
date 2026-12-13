@@ -181,6 +181,42 @@ class ProviderMappingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_parquet_raw_only_scores_keep_binary_size_markers(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for kind in ("CATEGORICAL", "TEXT"):
+            raw = {"trace_id": "t", "name": b"unused", "data_type": kind,
+                   "string_value": b"unused", "value": b"unused"}
+            row = _parquet_object(raw, "scores", "row 0")
+            self.assertIsNone(provider.to_score_update(row))
+            for key in ("name", "string_value", "value"):
+                self.assertEqual(row[key], "<6 bytes omitted>")
+        for key in ("value", "name"):
+            raw = {"trace_id": "t", "dataType": "BOOLEAN", "name": "quality", "value": True, key: b"bad"}
+            with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                _parquet_object(raw, "scores", "row 0")
+
+    def test_parquet_model_selection_matches_trace_mapping(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        root = {"id": "o", "trace_id": "t", "input": "hello", "project_id": "project"}
+        for field in ("provided_model_name", "model"):
+            for meta in ({"model": "keep"}, [("model", "keep")]):
+                raw = {**root, "type": "SPAN", "metadata": meta, field: b"unused"}
+                row = _parquet_object(raw, "observations_v2", "row 0")
+                self.assertEqual(row[field], "<6 bytes omitted>")
+                self.assertEqual(provider.map_trace([provider.trace_object(row)])["metadata"]["model"], "keep")
+            for generation in ({"type": "GENERATION"}, {"usage_details": {"input": 1}}):
+                raw = {**root, **generation, "metadata": {"model": b"unused"}, field: "selected"}
+                row = _parquet_object(raw, "observations_v2", "row 0")
+                self.assertEqual(provider.map_trace([provider.trace_object(row)])["metadata"]["model"], "selected")
+                for invalid in (b"bad", b""):
+                    raw = {**root, **generation, "metadata": {"model": "fallback"}, field: invalid}
+                    with self.assertRaisesRegex(InvalidManifestError, "Binary model"):
+                        _parquet_object(raw, "observations_v2", "row 0")
+
     def test_parquet_scores_validate_only_mapped_values(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

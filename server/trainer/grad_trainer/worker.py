@@ -1602,9 +1602,14 @@ class TrainerWorker:
             if before_export and state.emergency:
                 # The runner can skip a checkpoint already saved at this step.
                 raise _HandBack()
-            # Periodic saves and evaluations consume only completed replies.
+            # In-loop evaluation must surface lease errors immediately, but
+            # _report_step owns ordinary replies until it submits this metric.
             pending = state.progress
-            if before_export or (phase in ("checkpointing", "evaluating") and pending is not None and pending.done()):
+            finished = pending is not None and pending.done()
+            failed_eval_report = phase == "evaluating" and finished and (
+                pending.cancelled() or pending.exception() is not None
+            )
+            if before_export or failed_eval_report or (phase == "checkpointing" and finished):
                 self._settle_progress(state, before_export=before_export)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()

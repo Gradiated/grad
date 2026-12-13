@@ -152,6 +152,17 @@ class ImportRunnerTests(TempDirCase):
             self.assertIsNone(error)
             self.assertEqual(record["messages"][0]["content"], "123")
 
+    def test_otel_nested_binary_prompt_maps_are_not_text(self) -> None:
+        binary = {"kvlistValue": {"values": [{"key": "data", "value": {"bytesValue": "YQ=="}}]}}
+        prompt = "gen_ai.prompt.0.content"
+        for value in (binary, {"arrayValue": {"values": [binary]}}):
+            for attrs in ({prompt: value}, [(prompt, value)], [{"key": prompt, "value": value}]):
+                self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel"), (None, "binary_content"))
+            attrs = {prompt: "keep", "unused": value}
+            record, error = import_runner.parse_row({"attributes": attrs})
+            self.assertIsNone(error)
+            self.assertEqual(record["messages"][0]["content"], "keep")
+
     def test_otel_empty_decoded_model_falls_back_in_order(self) -> None:
         attrs = [
             {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "q"}},

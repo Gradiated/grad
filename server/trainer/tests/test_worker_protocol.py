@@ -609,6 +609,52 @@ class WorkerProtocolTests(unittest.TestCase):
                     self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", reason))
                     self.assertEqual(complete["tokens_processed"], 100)
 
+    def test_in_loop_evaluation_defers_stop_until_trained_step_is_reported(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=2, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+
+        def evaluate(*args, callbacks, **kwargs):
+            on_step = callbacks.on_step
+
+            def evaluated(metric):
+                pending = worker._current.progress = Future()
+                pending.set_result({"should_stop": True, "stop_reason": "budget"})
+                callbacks.on_phase("evaluating", metric["step"])
+                return on_step({**metric, "eval_metrics": {"score": 0.8}})
+
+            callbacks.on_step = evaluated
+            return run(*args, callbacks=callbacks, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=evaluate), mock.patch.object(
+            worker_module.Loggers, "log"
+        ) as log:
+            worker.run_once()
+
+        report, = srv.bodies("progress")
+        metric = report["metric"]
+        log.assert_called_once_with(metric)
+        self.assertEqual((metric["step"], metric["tokens"], metric["loss"]), (1, 100, 1.0))
+        self.assertEqual(metric["eval_metrics"], {"score": 0.8})
+        self.assertEqual(srv.bodies("complete")[0]["status"], "stopped_budget")
+
+    def test_in_loop_evaluation_still_propagates_lease_loss(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+
+        def evaluate(*args, callbacks, **kwargs):
+            pending = worker._current.progress = Future()
+            pending.set_exception(worker_module.LeaseLost())
+            callbacks.on_phase("evaluating", 1)
+            self.fail("evaluation started after lease loss")
+
+        with mock.patch.object(runner, "run", side_effect=evaluate):
+            self.assertEqual(worker.run_once()["status"], "lease_lost")
+        self.assertEqual(srv.bodies("progress"), [])
+        self.assertEqual(srv.bodies("complete"), [])
+
     def test_periodic_phases_consume_only_finished_reports(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=1, checkpoint_at=None)

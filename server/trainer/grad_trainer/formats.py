@@ -219,6 +219,10 @@ def _otlp_value(value: Any) -> Any:
         return raw if contains_binary(raw) else int(raw)
     if value.get("arrayValue") is not None:
         return [_otlp_value(v) for v in (value["arrayValue"].get("values") or [])]
+    if value.get("kvlistValue") is not None and _has_otlp_bytes(value):
+        # Keep binary maps opaque until the selected field is validated.
+        # Otherwise a nested base64 value can be stringified as prompt text.
+        return b""
     if value and value.keys() <= _ANY_VALUE_FIELDS and all(v is None for v in value.values()):
         return None
     return value

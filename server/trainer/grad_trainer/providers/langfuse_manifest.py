@@ -14,9 +14,9 @@ import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary
-from ..sources import Row, file_rows, json_safe, metadata_fields, model_label_error
+from ..sources import Row, file_rows, json_safe, metadata_fields
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _score_value
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _is_generation, _score_type, _score_value
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -186,11 +186,11 @@ _OBJECT_FIELDS = {
     "id", "uuid", "score_id", "traceId", "trace_id", "project_id", "timestamp",
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
-_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {"dataType"}) | {
+_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {"dataType", "model"}) | {
     "type", "version", "release", "tags", "environment", "name",
     "inputUsage", "outputUsage", "totalUsage", "inputCost", "outputCost",
 }
-_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type", "name"}
+_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
 
 def _parquet_object(row: Raw, table: str, at: str) -> Raw:
@@ -205,18 +205,29 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
             metadata = metadata_fields(row.get("metadata"))
         except ValueError:
             raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
-        model = _field(row, "model")
-        if table == "observations_v2" and (contains_binary(model) or model_label_error(_fields(metadata))):
-            raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
         mapped = _SCORE_FIELDS if table == "scores" else _OBSERVATION_FIELDS
         if any(contains_binary(_field(row, key)) for key in mapped):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
             # Use the same selection as the mapper before replacing raw bytes
             # with size markers. An unused comment or alternate value is safe.
+            safe = json_safe(row)
             if table == "scores":
-                check_content(_score_value(row))
+                kind = _score_type(row)
+                if kind == "CORRECTION":
+                    check_content(_score_value(row))
+                elif kind in ("NUMERIC", "BOOLEAN") and safe.get("name"):
+                    check_content(_score_value(row))
+                    check_content(row["name"])
             elif table == "observations_v2":
+                # to_record prefers metadata. A generation's own model wins
+                # in _apply_metrics. Even empty bytes become a nonempty marker.
+                use_metadata = _fields(safe.get("metadata")).get("model") and not (
+                    _is_generation(safe) and _field(safe, "model")
+                )
+                model = _fields(metadata).get("model") if use_metadata else _field(row, "model")
+                if contains_binary(model):
+                    raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
                 coerce_scores(row.get("scores"))
                 # The mapper drops unsupported image blocks but retains image_url,
                 # input_audio and structured tool calls. Validate what survives.
@@ -224,7 +235,7 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
                     if contains_binary(row.get(field)):
                         normalized = json_safe(row[field], preserve_binary=True)
                         check_content(coerce_messages(normalized, default_role=role))
-            row = json_safe(row)
+            row = safe
         except BinaryContentError:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
         except RecursionError:
