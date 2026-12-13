@@ -143,7 +143,7 @@ spec:
         # Evals, dataset.score() and router labelling: calls the inference and
         # judge endpoints and posts the outputs to the API (no GPU; eval jobs carry no integration credentials).
         - name: grad-eval-worker
-          image: "{{ $.Values.api.image.repository }}:{{ $.Values.api.image.tag }}"
+          image: "{{ $.Values.api.image.repository }}:{{ default $.Values.api.image.tag $.Values.evals.workerImageTag }}"
           imagePullPolicy: {{ $.Values.api.image.pullPolicy }}
           command: ["node", "dist/main.js", "worker", "--kinds", "eval"]
           env:

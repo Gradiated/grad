@@ -50,6 +50,51 @@ Public multi-arch container images are published on Docker Hub (no login require
 
 Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
+By default, the Helm chart uses `api.image.tag` for the API, migrations and every
+eval container. To change only the API and migration image tag within the same
+chart version, first check that all eval workers support the new API and have
+the required security fixes. From the deployed `grad-eval-worker` container's
+`image` field, remove the exact `api.image.repository` prefix and the colon
+immediately following it. Copy the rest unchanged into `evals.workerImageTag`.
+For example, `registry:5000/grad-server:0.3.0` gives `0.3.0`. Keep a digest
+only if already present. The override accepts SHA-256, SHA-384 and SHA-512
+digests and applies to all eval pools. The repository and pull policy still
+come from the API settings. Before changing `api.image.repository`, mirror
+both images there and verify that the workers can pull the pinned image.
+
+Set `evals.workerImageTagChartVersion` to the exact `version` from the
+reviewed chart's `Chart.yaml`. For example, for chart `0.3.0` and an eval
+image already deployed with the bare tag `0.3.0`, use
+
+```yaml
+evals:
+  workerImageTag: "0.3.0"
+  workerImageTagChartVersion: "0.3.0"
+```
+
+Keep the reviewed version literal in GitOps. With a nonempty tag, a missing
+or different chart version stops rendering, including with `--reuse-values`.
+Before a chart change, clear both values or review the new worker command,
+environment and API compatibility before explicitly renewing the pin.
+Matching the chart version alone cannot establish image compatibility.
+
+A mutable tag preserves only the image reference. A replacement pod can pull
+a different build if the tag moves. Use an immutable tag or a digest to lock
+the build. When the tags differ, Helm release notes warn and the API
+Deployment's `grad.gradiated.com/eval-image-override` annotation shows the
+configured eval image in GitOps renders. Check both images on each API change.
+
+Compare each rendered worker Deployment's `spec.template` with the deployed
+template before changing `api.image.tag`. An unchanged template avoids a worker
+rollout. **A chart upgrade still rolls workers** because the chart and app
+versions appear in pod labels. Default trainer tags can also change. Even
+adding a digest to the same tag changes the pod template.
+
+Drain all work in each affected pool, including training and imports sharing
+eval pods, before applying any template change. This includes switching a bare
+tag to a digest pin and clearing the override to follow the API again. Repeat
+the compatibility, template and drain checks on rollback.
+
 ## Web UI
 
 `grad-server` serves a built-in Web UI at `/` (`http://127.0.0.1:18787/` locally; disable with `UI_ENABLED=false` or Helm `ui.enabled=false`). Run `grad ui` to open its runs page, or `grad <resource> view` to open one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view RUN`, `grad datasets view NAME`, `grad artifacts view NAME@latest`, ...), in your browser with your profile's API key pre-filled in the URL fragment (one click to sign in; credentials stay in tab-scoped `sessionStorage` only, never cookies or `localStorage`). `--no-open` prints the URL without the key.

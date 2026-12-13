@@ -14,6 +14,10 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "grad.fullname" . }}-api
+  {{- if and .Values.evals.workerImageTag (ne .Values.evals.workerImageTag .Values.api.image.tag) }}
+  annotations:
+    grad.gradiated.com/eval-image-override: {{ printf "%s:%s" .Values.api.image.repository .Values.evals.workerImageTag | quote }}
+  {{- end }}
   labels:
     {{- include "grad.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
