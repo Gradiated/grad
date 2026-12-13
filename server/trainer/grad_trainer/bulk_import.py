@@ -6,9 +6,9 @@ at least ``GRAD_IMPORT_BULK_MIN_BYTES``, the worker instead reads the file in li
 chunks of ``GRAD_IMPORT_BULK_CHUNK_BYTES`` (64 MiB), and a pool of ``GRAD_IMPORT_PROCESSES`` processes turns each
 chunk into one part, with the same code as the per-row path (``import_runner.emit_rows`` into
 a ``PartWriter``). The parent uploads the parts in file order with contiguous seqs. At most
-``processes + 1`` chunks are in flight, so memory stays bounded: a chunk ends with the line
-that fills it, and a line is at most ``sources.max_record_bytes()`` (a longer one is dropped
-as it is read).
+``processes + 1`` chunks are in flight, so memory stays bounded: a chunk is at most 1/16 over
+its size (or one record, if that is larger), and a record is at most
+``sources.MAX_RECORD_BYTES`` (a longer one is dropped as it is read).
 
 A record without an id is named from the chunk's index (``<job>:<attempt>:<chunk>:<row>``),
 so its id doesn't depend on how the pool schedules chunks (a new attempt names it anew, as the
@@ -86,7 +86,8 @@ def eligible(source: dict[str, Any], connector: str | None) -> bool:
 class _Chunk:
     index: int
     first_line: int
-    lines: list[bytes | None]  # None: a record over the size limit (sources.bounded_lines)
+    lines: list[bytes | None]  # None: a record over max_record (sources.bounded_lines)
+    max_record: int
 
 
 @dataclass
@@ -99,17 +100,27 @@ class _Done:
 
 
 def _chunks(path: Path, chunk_bytes: int) -> Iterator[_Chunk]:
+    """Line-aligned chunks. A chunk ends with the line that takes it to ``chunk_bytes``, unless
+    that line would take it more than 1/16 past: then the line starts the next chunk. So a chunk
+    is at most ``chunk_bytes`` and 1/16 (or one record, if that is larger), and a file whose
+    lines are all within that 1/16 is cut where it always was. A dropped record ends its chunk,
+    so a run of them can't go on without a yield (where ``run`` checks for a stop)."""
+    limit = sources.MAX_RECORD_BYTES
+    slack = chunk_bytes // 16
     with sources._open(path) as fh:
         index, first, size, lines = 0, 1, 0, []
-        number = 0
-        for number, line in enumerate(sources.bounded_lines(fh, sources.max_record_bytes()), start=1):
+        for number, line in enumerate(sources.bounded_lines(fh, limit), start=1):
+            length = len(line) if line is not None else 0
+            if lines and size + length > chunk_bytes + slack:
+                yield _Chunk(index, first, lines, limit)
+                index, first, size, lines = index + 1, number, 0, []
             lines.append(line)
-            size += len(line) if line is not None else 0
-            if size >= chunk_bytes:
-                yield _Chunk(index, first, lines)
+            size += length
+            if size >= chunk_bytes or line is None:
+                yield _Chunk(index, first, lines, limit)
                 index, first, size, lines = index + 1, number + 1, 0, []
         if lines:
-            yield _Chunk(index, first, lines)
+            yield _Chunk(index, first, lines, limit)
 
 
 def _encode(chunk: _Chunk, connector: str | None, workdir: str, id_prefix: str) -> _Done:
@@ -125,7 +136,7 @@ def _encode(chunk: _Chunk, connector: str | None, workdir: str, id_prefix: str) 
         kept.append(replace(part, path=path))
 
     writer = PartWriter(out, keep, id_prefix=id_prefix, max_records=1 << 62, max_bytes=1 << 62, seq=chunk.index)
-    summary = import_runner.emit_rows(sources.jsonl_rows(chunk.lines, chunk.first_line), connector, emit_batch=writer.write)
+    summary = import_runner.emit_rows(sources.jsonl_rows(chunk.lines, chunk.first_line, limit=chunk.max_record), connector, emit_batch=writer.write)
     writer.close()
     return _Done(chunk.index, kept[0] if kept else None, summary, writer.dropped, writer.reasons)
 

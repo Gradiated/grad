@@ -200,33 +200,37 @@ def _open(path: Path) -> IO[bytes]:
     return open(path, "rb")
 
 
-def max_record_bytes() -> int:
-    """The largest JSONL record (one line) an import reads: ``GRAD_IMPORT_MAX_RECORD_BYTES``.
-
-    64 MiB: twice the API's 32 MiB push body, so any record a push accepts imports, and over
-    twice the base64 of the 20 MiB of media one training op takes. It is also a bulk chunk and
-    a Parquet row group."""
-    return int(os.environ.get("GRAD_IMPORT_MAX_RECORD_BYTES") or 64 * 1024 * 1024)
+#: The largest JSONL record (one line, its line ending aside) an import reads. 64 MiB: twice
+#: the API's 32 MiB push body, so any record a push accepts imports, and over twice the base64
+#: of the 20 MiB of media one training op takes. It is also the default bulk chunk size, so a
+#: record always fits a chunk. Fixed, not configurable: the API documents it.
+MAX_RECORD_BYTES = 64 * 1024 * 1024
 
 
 def bounded_lines(fh: IO[bytes], limit: int) -> Iterator[bytes | None]:
-    """The lines of ``fh``, with ``None`` in place of a line over ``limit`` bytes (its newline
-    aside). At most ``limit + 1`` bytes of one line are held: the rest of a longer line is read
-    and dropped 1 MiB at a time, so a file with no newline can't fill memory."""
+    """The lines of ``fh``, with ``None`` in place of a line of more than ``limit`` bytes, not
+    counting its ``\\n`` or ``\\r\\n``. At most ``limit + 2`` bytes of one line are held: the
+    rest of a longer line is read and dropped 1 MiB at a time, so a file with no newline can't
+    fill memory."""
+    if limit < 1:
+        raise ValueError("the record limit must be at least 1 byte")
     readline = fh.readline
     while True:
-        line = readline(limit + 1)
+        line = readline(limit + 2)
         if not line:
             return
-        if len(line) <= limit or line.endswith(b"\n"):
+        if len(line) <= limit:
             yield line
-            continue
-        del line
-        while True:
-            rest = readline(1024 * 1024)
-            if not rest or rest.endswith(b"\n"):
-                break
-        yield None
+        elif line.endswith(b"\n"):
+            # The whole line was read: it fits if only its line ending is past the limit.
+            yield line if len(line) - (2 if line.endswith(b"\r\n") else 1) <= limit else None
+        else:
+            del line
+            while True:
+                rest = readline(1024 * 1024)
+                if not rest or rest.endswith(b"\n"):
+                    break
+            yield None
 
 
 def _oversized(limit: int) -> str:
@@ -276,15 +280,16 @@ def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
             for index, row in enumerate(rows):
                 yield f"item {index}", row, None
             return
-        yield from jsonl_rows(bounded_lines(fh, max_record_bytes()))
+        limit = MAX_RECORD_BYTES
+        yield from jsonl_rows(bounded_lines(fh, limit), limit=limit)
 
 
-def jsonl_rows(lines: Iterable[bytes | None], start: int = 1) -> Iterator[Row]:
+def jsonl_rows(lines: Iterable[bytes | None], start: int = 1, *, limit: int | None = None) -> Iterator[Row]:
     """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal.
-    ``None`` is a line ``bounded_lines`` dropped for its size."""
+    ``None`` is a line ``bounded_lines`` dropped for being over ``limit``."""
     for number, line in enumerate(lines, start=start):
         if line is None:
-            yield f"line {number}", None, _oversized(max_record_bytes())
+            yield f"line {number}", None, _oversized(MAX_RECORD_BYTES if limit is None else limit)
             continue
         if not line.strip():
             continue

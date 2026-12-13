@@ -73,17 +73,17 @@ class ImportRunnerTests(TempDirCase):
 
     def test_an_oversized_record_is_dropped_without_being_held_in_memory(self) -> None:
         good = json.dumps({"prompt": "p", "completion": "c"}).encode() + b"\n"
-        mib = 1024 * 1024
+        mib, limit = 1024 * 1024, 256 * 1024
         for name, opener in (("big.jsonl", open), ("big.jsonl.gz", gzip.open)):
             path = self.tmpdir() / name
             with opener(path, "wb") as fh:
                 fh.write(good)
                 fh.write(b'{"prompt": "SECRET-CONTENT')
-                for _ in range(48):  # a 48 MiB line with no newline inside
+                for _ in range(16):  # a 16 MiB line with no newline inside
                     fh.write(b"x" * mib)
                 fh.write(b'"}\n')
                 fh.write(good)
-            with mock.patch.dict(os.environ, {"GRAD_IMPORT_MAX_RECORD_BYTES": str(mib)}):
+            with mock.patch.object(sources, "MAX_RECORD_BYTES", limit):
                 tracemalloc.start()
                 try:
                     summary, batches = self.run_import({"type": "file", "path": str(path)})
@@ -91,51 +91,44 @@ class ImportRunnerTests(TempDirCase):
                 finally:
                     tracemalloc.stop()
             self.assertEqual((summary.records, summary.skipped), (2, 1), name)
-            self.assertEqual(summary.errors, ["line 2: record is over the 1 MiB limit for one record (one JSONL line)"])
+            self.assertEqual(summary.errors, [f"line 2: record is over the {limit}-byte limit for one record (one JSONL line)"])
             self.assertEqual(len(batches[0]), 2)
-            self.assertLess(peak, 8 * mib, f"{name}: the 48 MiB line was never held whole")
+            self.assertLess(peak, 4 * mib, f"{name}: the 16 MiB line was never held whole")
 
-    def test_a_record_at_the_size_limit_imports_and_one_byte_more_does_not(self) -> None:
+    def test_the_record_limit_counts_the_record_not_its_line_ending(self) -> None:
         limit = 4096
-
         shell = len(json.dumps({"prompt": "", "completion": "c"}))
 
         def record(size: int) -> bytes:
             return json.dumps({"prompt": "p" * (size - shell), "completion": "c"}).encode()
 
         self.assertEqual(len(record(limit)), limit)
-        path = self.tmpdir() / "edge.jsonl"
-        # At the limit (LF and CRLF), one byte over, small, and at the limit with no final newline.
-        path.write_bytes(
-            record(limit) + b"\n" + record(limit - 1) + b"\r\n" + record(limit + 1) + b"\n" + record(64) + b"\n" + record(limit)
-        )
-        with mock.patch.dict(os.environ, {"GRAD_IMPORT_MAX_RECORD_BYTES": str(limit)}):
+        for ending in (b"\n", b"\r\n", b""):
+            for size, imported in ((limit - 1, True), (limit, True), (limit + 1, False), (limit + 2, False), (3 * limit, False)):
+                path = self.tmpdir() / "edge.jsonl"
+                # The record under test last (so it can end the file without a newline), after a small one.
+                path.write_bytes(record(64) + ending + (b"" if ending else b"\n") + record(size) + ending)
+                with mock.patch.object(sources, "MAX_RECORD_BYTES", limit):
+                    summary, batches = self.run_import({"type": "file", "path": str(path), "format": "jsonl"})
+                what = f"{size} bytes ending {ending!r}"
+                self.assertEqual([len(r["prompt"]) + shell for r in batches[0]], [64, size] if imported else [64], what)
+                self.assertEqual(
+                    summary.errors,
+                    [] if imported else ["line 2: record is over the 4096-byte limit for one record (one JSONL line)"],
+                    what,
+                )
+        # A record after a dropped one is read from its own start, whatever the line endings.
+        path.write_bytes(record(limit + 1) + b"\r\n" + record(limit) + b"\r\n" + record(limit + 2) + b"\n" + record(limit) + b"\n")
+        with mock.patch.object(sources, "MAX_RECORD_BYTES", limit):
             summary, batches = self.run_import({"type": "file", "path": str(path), "format": "jsonl"})
-        self.assertEqual((summary.records, summary.skipped), (4, 1))
-        self.assertEqual(summary.errors, ["line 3: record is over the 4096-byte limit for one record (one JSONL line)"])
-        self.assertEqual([len(r["prompt"]) + shell for r in batches[0]], [limit, limit - 1, 64, limit])
+        self.assertEqual([len(r["prompt"]) + shell for r in batches[0]], [limit, limit])
+        self.assertEqual([e.split(":")[0] for e in summary.errors], ["line 1", "line 3"])
 
-    def test_the_default_record_limit_takes_a_record_just_under_64_mib(self) -> None:
-        with mock.patch.dict(os.environ, {"GRAD_IMPORT_MAX_RECORD_BYTES": ""}):
-            limit = sources.max_record_bytes()
-            self.assertEqual(limit, 64 * 1024 * 1024)
-            path = self.tmpdir() / "large.jsonl"
-            head, tail = b'{"prompt": "', b'", "completion": "c"}'
-            with open(path, "wb") as fh:
-                for size in (limit, limit + 1):  # one at the limit, one a byte over
-                    fh.write(head)
-                    fh.write(b"p" * (size - len(head) - len(tail)))
-                    fh.write(tail + b"\n")
-            sizes: list[int] = []
-            summary = import_runner.run(
-                {"type": "file", "path": str(path)}, None,
-                emit_batch=lambda batch: sizes.extend(len(r["prompt"]) for r in batch), workdir=self.tmpdir(),
-            )
-        self.assertEqual(sizes, [limit - len(head) - len(tail)])
-        self.assertEqual(summary.errors, ["line 2: record is over the 64 MiB limit for one record (one JSONL line)"])
-
-    def test_bounded_lines_never_reads_more_than_the_limit_at_once(self) -> None:
+    def test_the_record_limit_is_64_mib_and_reads_are_bounded(self) -> None:
         import io
+
+        self.assertEqual(sources.MAX_RECORD_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(sources._oversized(sources.MAX_RECORD_BYTES), "record is over the 64 MiB limit for one record (one JSONL line)")
 
         class Counting(io.BytesIO):
             largest = 0
@@ -152,8 +145,13 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual(lines, [b"a\n", b"b" * 100 + b"\n", b"\n", None, None, b"last"])
         self.assertLessEqual(fh.largest, 1024 * 1024)
         # Line numbers carry on after a dropped line.
-        rows = list(sources.jsonl_rows([b"1\n", None, b"{bad\n"], start=7))
+        rows = list(sources.jsonl_rows([b"1\n", None, b"{bad\n"], start=7, limit=100))
         self.assertEqual([(where, error is None) for where, _, error in rows], [("line 7", True), ("line 8", False), ("line 9", False)])
+        self.assertEqual(rows[1][2], "record is over the 100-byte limit for one record (one JSONL line)")
+        # A limit that would read nothing, or everything, is refused rather than used.
+        for bad in (0, -1, -2):
+            with self.assertRaises(ValueError):
+                list(sources.bounded_lines(io.BytesIO(data), bad))
 
     def test_json_array_gzip_and_forced_connector(self) -> None:
         path = self.tmpdir() / "rows.json.gz"

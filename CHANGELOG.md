@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- **Imports drop a JSONL record over 64 MiB.** A line longer than that is skipped and listed in the import's `drop_reasons` with its line number, and the rest of the file still imports. Before, a file with one very long line (or no newlines at all) could run the import worker out of memory. Self-hosted servers can change the limit with `GRAD_IMPORT_MAX_RECORD_BYTES`.
+- **Imports drop a JSONL record over 64 MiB.** A line longer than that is skipped and listed in the import's `drop_reasons` with its line number, and the rest of the file still imports. Before, a JSONL file with one very long line (or no newlines at all) could run the import worker out of memory. JSON array and Parquet files are read as before.
 - **Helm.** Set `evals.workerImageTag` and `evals.workerImageTagChartVersion` to keep the eval image reference during a compatible API tag change. A different chart version requires a fresh review.
 - **Dataset queues.** Folds, filters and exports now have their own queue gauges and count toward import worker autoscaling and alerts.
 - **Optional Redis startup check.** Set `REDIS_REQUIRED_AT_STARTUP=true` to give Redis or Valkey a 75-second retry window before the API serves requests or starts maintenance. The Docker image allows 200 seconds for startup, as does Helm when the check is enabled.
