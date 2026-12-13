@@ -47,8 +47,10 @@ REGEX_SEARCH_TIMEOUT_SECONDS = 2.0
 REGEX_MAX_FAILED_SEARCHES = 5
 # A stopped search that used less than this share of the timeout as CPU was starved by the host.
 _REGEX_PATTERN_CPU_SHARE = 0.75
-_REGEX_STARVED_RETRY_FACTOR = 5.0
+_REGEX_RETRY_FACTOR = 5.0
 _REGEX_MAX_STRAY_EXITS = 3
+# While searches run in the worker because the helper is unusable, it is tried again this often.
+_REGEX_HELPER_RETRY_SECONDS = 30.0
 _REGEX_HELPER_START_SECONDS = 30.0
 _REGEX_HELPER_MEMORY_BYTES = 1 << 30
 _REGEX_HELPER_MEMORY_EXIT = 77
@@ -483,7 +485,8 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
 # one byte and the CPU seconds the helper has used so far.
 # The helper does not outlive its use: on Linux the kernel kills it when the thread that started
 # it exits (PR_SET_PDEATHSIG), which includes the worker dying, and everywhere a search that
-# outlives its CPU allowance gets SIGXCPU.
+# outlives its CPU allowance gets SIGXCPU. A soft limit is kept below a hard one the helper
+# inherited, because at the hard limit the kernel sends SIGKILL, which tells the worker nothing.
 _REGEX_HELPER = """
 import os, re, struct, sys, time
 cpu_seconds, memory_bytes = int(sys.argv[1]), int(sys.argv[2])
@@ -492,7 +495,7 @@ def limit(name, want):
         import resource
         kind = getattr(resource, name)
         hard = resource.getrlimit(kind)[1]
-        resource.setrlimit(kind, (want if hard == resource.RLIM_INFINITY else min(want, hard), hard))
+        resource.setrlimit(kind, (want if hard == resource.RLIM_INFINITY else min(want, hard - 1), hard))
     except (ImportError, AttributeError, ValueError, OSError):
         pass
 if sys.platform == "linux":
@@ -523,7 +526,7 @@ while True:
     reply(b"1" if found else b"0")
 """ % _REGEX_HELPER_MEMORY_EXIT
 
-_STARVED = object()
+_RETRY = object()
 
 
 class _BoundedRegex:
@@ -532,23 +535,25 @@ class _BoundedRegex:
     Python ``re`` has no timeout and holds the GIL, so a pattern that backtracks without end
     (``(a+)+$``) would hold the training worker and its GPU. The helper runs the same ``re``
     engine, so matches are unchanged. A search over the limit is stopped by killing the helper
-    and scored as no match. It counts against the pattern only when the pattern is to blame: the
-    helper used the time as CPU, or hit its CPU or memory limit. After
-    ``REGEX_MAX_FAILED_SEARCHES`` of those the run fails. A search the host starved of CPU is
-    tried once more with a longer limit and never counted.
+    and scored as no match. It counts against the pattern only when the pattern is to blame: one
+    try used most of its time as CPU, or hit its CPU or memory limit. After
+    ``REGEX_MAX_FAILED_SEARCHES`` of those the run fails. A search the host starved of CPU, or
+    whose helper ended for a reason the pattern does not explain, is tried once more with a
+    longer limit and never counted.
 
-    A run that works without the helper keeps working: when the helper cannot be started, or
-    keeps ending for reasons the pattern does not explain, searches run in this process, without
-    a limit, as they did before the helper existed."""
+    A run that works without the helper keeps working: while the helper cannot be started, or
+    keeps ending for such reasons, searches run in this process, without a limit, as they did
+    before the helper existed, and the helper is tried again every
+    ``_REGEX_HELPER_RETRY_SECONDS``."""
 
     def __init__(self, pattern: str, timeout: float = REGEX_SEARCH_TIMEOUT_SECONDS) -> None:
         self._pattern = pattern
         self._timeout = timeout
         self._proc: subprocess.Popen[bytes] | None = None
         self._helper_cpu = 0.0
-        self._starved_cpu = 0.0
         self._stray_exits = 0
         self._inline: re.Pattern[str] | None = None
+        self._retry_helper_at = 0.0
         self._lock = threading.Lock()
         self.failed_searches = 0
 
@@ -557,10 +562,9 @@ class _BoundedRegex:
 
     def search(self, text: str) -> bool:
         with self._lock:
-            self._starved_cpu = 0.0
             found = self._ask(text, self._timeout, retry=True)
-            if found is _STARVED:
-                found = self._ask(text, self._timeout * _REGEX_STARVED_RETRY_FACTOR, retry=False)
+            if found is _RETRY:
+                found = self._ask(text, self._timeout * _REGEX_RETRY_FACTOR, retry=False)
             return found is True
 
     def close(self) -> None:
@@ -569,22 +573,20 @@ class _BoundedRegex:
             self._stop()
 
     def _ask(self, text: str, timeout: float, *, retry: bool) -> object:
-        """True or False from one search, or ``_STARVED`` when it should be tried again."""
-        if self._proc is not None and self._proc.poll() is not None:
-            self._stop()  # it ended since the last search
-        if self._proc is None and self._inline is None:
-            self._start()
+        """True or False from one search, or ``_RETRY`` when it should be tried once more."""
+        self._ensure_helper()
         if self._inline is not None:
             return self._inline.search(text) is not None
         deadline = time.monotonic() + timeout
         reply, sent = self._exchange(text, deadline)
         if reply is not None and not sent:
             # The helper was gone before it had the whole output, so nothing was searched:
-            # a new helper gets it once, with the time already spent still counted.
+            # a new helper gets it, with the time already spent still counted.
             self._stop()
             restarting = time.monotonic()
-            self._start()
-            if self._inline is not None:
+            problem = self._start()
+            if problem is not None:
+                self._search_in_process(*problem)
                 return self._inline.search(text) is not None
             reply, _ = self._exchange(text, deadline + time.monotonic() - restarting)
         if isinstance(reply, bytes) and len(reply) == 9 and reply[:1] in (b"0", b"1"):
@@ -595,37 +597,35 @@ class _BoundedRegex:
         started_with = self._helper_cpu
         exit_code, cpu = self._stop()
         used = None if cpu is None else max(0.0, cpu - started_with)
-        if reply is None and used is not None:
-            used += self._starved_cpu  # what the first try of this output used counts too
-            if used >= _REGEX_PATTERN_CPU_SHARE * self._timeout:
-                return self._failed(text, f"used {used:.1f}s of CPU without finishing")
-            self._starved_cpu = used
+        then = "trying it once more" if retry else "scored as no match"
+        if reply is None and used is not None and used >= _REGEX_PATTERN_CPU_SHARE * timeout:
+            return self._failed(text, f"used {used:.1f}s of CPU without finishing")
         if reply is None:
             self._warn(
                 "GRPO validator_pattern search ran out of time without using it as CPU, so the host is short of CPU; "
-                + ("trying it once more" if retry else "scored as no match")
-                + ", not counted against the pattern",
+                f"{then}, not counted against the pattern",
                 text,
                 wall_seconds=timeout,
                 cpu_seconds=used,
             )
-            return _STARVED if retry else False
+            return _RETRY if retry else False
         if exit_code == -signal.SIGXCPU:
             return self._failed(text, "used more CPU than one search is allowed")
         if exit_code == _REGEX_HELPER_MEMORY_EXIT:
             return self._failed(text, "ran out of memory")
         self._stray_exits += 1
+        if self._stray_exits >= _REGEX_MAX_STRAY_EXITS:
+            self._search_in_process(f"it ended {self._stray_exits} times in a row, last with exit code {exit_code}", None)
+            return self._inline.search(text) is not None
         self._warn(
             "GRPO regex validator's helper process ended during a search for a reason the pattern does not explain; "
-            "scored as no match, not counted against the pattern",
+            f"{then}, not counted against the pattern",
             text,
             exit_code=exit_code,
             error=repr(reply) if isinstance(reply, BaseException) else None,
             stray_exits=self._stray_exits,
         )
-        if self._stray_exits >= _REGEX_MAX_STRAY_EXITS:
-            self._search_in_process(f"its helper process ended {self._stray_exits} times in a row", None)
-        return False
+        return _RETRY if retry else False
 
     def _warn(self, msg: str, text: str, **fields: Any) -> None:
         logs.log(
@@ -651,19 +651,40 @@ class _BoundedRegex:
             )
         return False
 
+    def _ensure_helper(self) -> None:
+        """Leaves a running helper, or searching in this process until the helper is next tried."""
+        if self._proc is not None and self._proc.poll() is not None:
+            self._stop()  # it ended since the last search
+        if self._proc is not None or (self._inline is not None and time.monotonic() < self._retry_helper_at):
+            return
+        problem = self._start()
+        if problem is not None:
+            self._search_in_process(*problem)
+        elif self._inline is not None:
+            self._inline = None
+            self._stray_exits = 0
+            logs.log(
+                "info",
+                "GRPO regex validator's helper process is running again: validator_pattern searches have a time limit again",
+                validator_pattern=self._pattern,
+            )
+
     def _search_in_process(self, reason: str, cause: BaseException | None) -> None:
-        """Gives up on the helper for the rest of this scorer's life, as loudly as a log line can."""
+        """Searches run in this process until the helper next starts; logged once per switch."""
+        self._retry_helper_at = time.monotonic() + _REGEX_HELPER_RETRY_SECONDS
+        if self._inline is not None:
+            return
         self._inline = re.compile(self._pattern)
         logs.log(
             "warn",
             f"GRPO regex validator cannot use its helper process ({reason}): validator_pattern searches "
-            "now run in the worker WITHOUT A TIME LIMIT for the rest of this run",
+            f"run in the worker WITHOUT A TIME LIMIT until it starts again (tried every {_REGEX_HELPER_RETRY_SECONDS:g}s)",
             validator_pattern=self._pattern,
             error=None if cause is None else repr(cause),
         )
 
-    def _start(self) -> None:
-        """Starts the helper, or switches to searching in this process when that fails."""
+    def _start(self) -> tuple[str, BaseException | None] | None:
+        """Starts the helper. Returns None, or why it could not be started and the error."""
         cpu_seconds = math.ceil(self._timeout) + 2
         try:
             # -P -s -S: only the standard library, and not the working directory. Not -I, which
@@ -680,15 +701,16 @@ class _BoundedRegex:
             os.set_blocking(self._proc.stdin.fileno(), False)
         except OSError as exc:
             self._stop()
-            return self._search_in_process("it could not be started", exc)
+            return "it could not be started", exc
         reply, _ = self._exchange(self._pattern, time.monotonic() + _REGEX_HELPER_START_SECONDS)
         if not (isinstance(reply, bytes) and len(reply) == 9 and reply[:1] == b"R"):
             exit_code, _ = self._stop()
-            return self._search_in_process(
+            return (
                 "it did not become ready: " + ("timed out" if reply is None else f"exit code {exit_code}"),
                 reply if isinstance(reply, BaseException) else None,
             )
         self._helper_cpu = struct.unpack(">d", reply[1:])[0]
+        return None
 
     def _exchange(self, text: str, deadline: float) -> tuple[bytes | BaseException | None, bool]:
         """Sends one frame and returns the helper's reply, under one deadline, and whether the

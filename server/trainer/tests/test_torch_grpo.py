@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import tempfile
 import time
 import tracemalloc
 import unittest
@@ -141,11 +142,11 @@ class ValidatorTests(unittest.TestCase):
 
     def test_regex_search_that_backtracks_without_end_is_stopped_and_counted(self) -> None:
         # Python re needs far longer than the age of the universe for this input. The search is
-        # stopped after 1 s. A machine that gave it less than 0.75 s of CPU by then lets it have
-        # that much, within a minute, before the pattern is blamed.
+        # stopped after 1 s. A machine that gave it less than 0.75 s of CPU by then gives it a
+        # minute to reach its 3 s CPU limit before the pattern is blamed.
         rx = validators._BoundedRegex(r"(a+)+$", timeout=1.0)
         self.addCleanup(rx.close)
-        self.enterContext(mock.patch.object(validators, "_REGEX_STARVED_RETRY_FACTOR", 60.0))
+        self.enterContext(mock.patch.object(validators, "_REGEX_RETRY_FACTOR", 60.0))
         logged = io.StringIO()
         with contextlib.redirect_stdout(logged):
             self.assertEqual(rx("a" * 64 + "!", None), 0.0)
@@ -175,7 +176,7 @@ class ValidatorTests(unittest.TestCase):
         logged = io.StringIO()
         with (
             mock.patch.object(validators, "_REGEX_HELPER", self._regex_helper_that("time.sleep(600)")),
-            mock.patch.object(validators, "_REGEX_STARVED_RETRY_FACTOR", 2.0),
+            mock.patch.object(validators, "_REGEX_RETRY_FACTOR", 2.0),
             mock.patch.object(rx, "_start", wraps=rx._start) as start,
             contextlib.redirect_stdout(logged),
         ):
@@ -215,29 +216,57 @@ class ValidatorTests(unittest.TestCase):
                     rx.search("trigger")
             self.assertIn(reason, str(self._logged(logged)[0]["msg"]))
 
-    def test_regex_helper_ending_for_other_reasons_is_not_counted_then_replaced_by_in_process_search(self) -> None:
-        rx = validators._BoundedRegex("a", timeout=60.0)
+    def test_regex_output_is_searched_again_when_the_helper_ended_for_another_reason(self) -> None:
+        # The helper is killed from outside once, while it has the output; the next one answers.
+        marker = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "killed-once")
+        once = f"os.path.exists({marker!r}) or (open({marker!r}, 'w').close(), os.kill(os.getpid(), 9))"
+        rx = validators._BoundedRegex("g", timeout=60.0)
+        self.addCleanup(rx.close)
+        logged = io.StringIO()
+        with (
+            mock.patch.object(validators, "_REGEX_HELPER", self._regex_helper_that(once)),
+            mock.patch.object(validators, "_REGEX_RETRY_FACTOR", 1.0),
+            mock.patch.object(rx, "_start", wraps=rx._start) as start,
+            contextlib.redirect_stdout(logged),
+        ):
+            self.assertTrue(rx.search("trigger"))  # the output does match: not scored 0
+        self.assertEqual((rx.failed_searches, rx._stray_exits, start.call_count), (0, 0, 2))
+        (line,) = self._logged(logged)
+        self.assertEqual((line["exit_code"], line["stray_exits"]), (-9, 1))
+        self.assertIn("trying it once more, not counted", str(line["msg"]))
+
+    def test_regex_helper_that_keeps_ending_is_replaced_by_in_process_search_for_a_while(self) -> None:
+        rx = validators._BoundedRegex("g", timeout=60.0)
         self.addCleanup(rx.close)
         logged = io.StringIO()
         with (
             mock.patch.object(validators, "_REGEX_HELPER", self._regex_helper_that("os._exit(3)")),
+            mock.patch.object(validators, "_REGEX_RETRY_FACTOR", 1.0),
             mock.patch.object(rx, "_start", wraps=rx._start) as start,
             contextlib.redirect_stdout(logged),
         ):
+            self.assertFalse(rx.search("trigger"))  # ended on both tries: 0, though "g" is in it
+            self.assertEqual((rx._stray_exits, start.call_count), (2, 2))
+            self.assertTrue(rx.search("gg"))  # a search that works starts the count of these again
             self.assertFalse(rx.search("trigger"))
-            self.assertFalse(rx.search("trigger"))
-            self.assertTrue(rx.search("a"))  # a search that works starts the count of these again
-            for _ in range(validators._REGEX_MAX_STRAY_EXITS):
-                self.assertIsNone(rx._inline)
-                self.assertFalse(rx.search("trigger"))
-            starts = start.call_count
+            self.assertIsNone(rx._inline)
+            self.assertTrue(rx.search("trigger"))  # third in a row: answered in this process
             self.assertIsNotNone(rx._inline)
-            self.assertFalse(rx.search("trigger"))  # searched in this process now: "a" is not in it
-            self.assertTrue(rx.search("a"))
+            starts = start.call_count
+            self.assertTrue(rx.search("trigger"))
+            self.assertFalse(rx.search("no"))
             self.assertEqual((rx.failed_searches, start.call_count, rx._proc), (0, starts, None))
+
+            rx._retry_helper_at = 0.0  # as if the wait before trying the helper again had passed
+            self.assertTrue(rx.search("gg"))
+            self.assertEqual((rx._inline, start.call_count), (None, starts + 1))
+            self.assertIsNotNone(rx._proc)
         lines = self._logged(logged)
         self.assertEqual((lines[0]["exit_code"], lines[0]["stray_exits"]), (3, 1))
-        self.assertIn("WITHOUT A TIME LIMIT", str(lines[-1]["msg"]))
+        switches = [str(line["msg"]) for line in lines if "TIME LIMIT" in str(line["msg"]) or "again:" in str(line["msg"])]
+        self.assertEqual(len(switches), 2, switches)
+        self.assertIn("WITHOUT A TIME LIMIT", switches[0])
+        self.assertIn("have a time limit again", switches[1])
 
     def test_regex_helper_that_was_gone_before_the_output_is_replaced_once(self) -> None:
         rx = validators._BoundedRegex("a", timeout=60.0)
@@ -251,26 +280,64 @@ class ValidatorTests(unittest.TestCase):
             self.assertTrue(rx.search("a"))
         self.assertEqual(rx.failed_searches, 0)
 
-    def test_regex_helper_that_cannot_start_falls_back_to_in_process_search(self) -> None:
+    def test_regex_helper_that_cannot_start_falls_back_to_in_process_search_until_it_can(self) -> None:
         for broken in (
             mock.patch.object(validators.subprocess, "Popen", side_effect=OSError(11, "Resource temporarily unavailable")),
             mock.patch.object(validators, "_REGEX_HELPER", "raise SystemExit(4)"),
         ):
-            rx = validators._BoundedRegex(r"####\s*(\d+)(?!\d)")
+            rx = validators._BoundedRegex(r"####\s*(\d+)(?!\d)", timeout=60.0)
+            self.addCleanup(rx.close)
             logged = io.StringIO()
-            with broken, mock.patch.object(rx, "_start", wraps=rx._start) as start, contextlib.redirect_stdout(logged):
-                self.assertEqual(rx("Work\n#### 72", None), 1.0)
+            with mock.patch.object(rx, "_start", wraps=rx._start) as start, contextlib.redirect_stdout(logged):
+                with broken:
+                    self.assertEqual(rx("Work\n#### 72", None), 1.0)
+                    self.assertEqual(rx("no match", None), 0.0)
+                    self.assertEqual(rx("x" * 16_379 + "#### 1", None), 0.0)
+                    self.assertEqual(start.call_count, 1)  # not tried again for every search
+                    rx._retry_helper_at = 0.0  # as if the wait had passed: tried again, still broken
+                    self.assertEqual(rx("#### 5", None), 1.0)
+                    self.assertEqual(start.call_count, 2)
+                    self.assertGreater(rx._retry_helper_at, time.monotonic() + 1.0)
+                    self.assertEqual((rx.failed_searches, rx._proc), (0, None))
+                self.assertEqual(rx("#### 5", None), 1.0)  # the cause is gone, but the wait has not passed
+                self.assertEqual((start.call_count, rx._proc), (2, None))
+                rx._retry_helper_at = 0.0
+                self.assertEqual(rx("#### 5", None), 1.0)  # the helper is back
                 self.assertEqual(rx("no match", None), 0.0)
-                self.assertEqual(rx("x" * 16_379 + "#### 1", None), 0.0)
-                self.assertEqual(start.call_count, 1)  # one try, then in-process for good
+                self.assertEqual((start.call_count, rx._inline), (3, None))
+                self.assertIsNotNone(rx._proc)
             lines = self._logged(logged)
-            self.assertEqual(len(lines), 1)
-            self.assertEqual(lines[0]["level"], "warn")
+            self.assertEqual([line["level"] for line in lines], ["warn", "info"])  # one line per switch
             self.assertIn("WITHOUT A TIME LIMIT", str(lines[0]["msg"]))
-            self.assertEqual((rx.failed_searches, rx._proc), (0, None))
-            self.assertEqual(rx("#### 5", None), 1.0)  # and it stays that way after the cause is gone
-            self.assertIsNone(rx._proc)
-            rx.close()
+            self.assertIn("have a time limit again", str(lines[1]["msg"]))
+
+    def test_regex_helper_under_a_hard_cpu_limit_is_still_ended_by_sigxcpu(self) -> None:
+        import resource
+        import signal
+        import struct
+        import subprocess
+        import sys
+
+        # A hard limit equal to the soft one would make the kernel send SIGKILL, which the scorer
+        # does not hold against the pattern. The helper keeps its soft limit one second below.
+        soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+        if hard != resource.RLIM_INFINITY and hard < 3:
+            self.skipTest("this process's own CPU limit is too low")
+        helper = subprocess.Popen(
+            [sys.executable, "-P", "-s", "-S", "-c", validators._REGEX_HELPER, "600", str(1 << 30)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CPU, (3, 3)),
+        )
+        self.addCleanup(helper.kill)
+        assert helper.stdin is not None and helper.stdout is not None
+        self.addCleanup(helper.stdout.close)
+        self.addCleanup(helper.stdin.close)
+        for text in (b"(a+)+$", b"a" * 64 + b"!"):
+            helper.stdin.write(struct.pack(">I", len(text)) + text)
+        self.assertEqual(helper.stdout.read(1), b"R")
+        self.assertEqual(helper.wait(timeout=600), -signal.SIGXCPU)
 
     def test_regex_helper_works_on_descriptors_above_1023(self) -> None:
         import resource
