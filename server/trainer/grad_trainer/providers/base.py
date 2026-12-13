@@ -33,6 +33,9 @@ from .http import HttpClient
 from .raw import ProviderObject, content_hash, merge_objects, raw_record, read_objects
 
 Raw = dict[str, Any]
+REVISION_FIELDS = (
+    "updatedAt", "updated_at", "modified_at", "createdAt", "created_at", "timestamp", "startTime", "start_time", "created",
+)
 RESCAN_WINDOW = timedelta(seconds=float(os.environ.get("GRAD_SOURCES_RESCAN_SECONDS") or 3600))
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
@@ -189,7 +192,7 @@ class Provider(ABC):
         return iso_or_none(raw.get("start_time") or raw.get("created") or raw.get("timestamp") or raw.get("created_at"))
 
     def object_revision(self, raw: Raw) -> str | None:
-        for key in ("updatedAt", "updated_at", "modified_at", "createdAt", "created_at", "timestamp", "startTime", "start_time", "created"):
+        for key in REVISION_FIELDS:
             if revision := iso_or_none(raw.get(key)):
                 return revision
         return None

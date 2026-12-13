@@ -103,6 +103,16 @@ class Spool:
             ) WITHOUT ROWID
         """)
         self.db.execute("CREATE INDEX grouped ON objects (id_hash, record_id, kind, id)")
+        self.db.execute("CREATE TABLE admissions (id TEXT PRIMARY KEY, data TEXT) WITHOUT ROWID")
+
+    def admit(self, record: Raw) -> None:
+        # A pinned lookup still sees the cap-hidden snapshot. Keep the newly
+        # admitted version on disk alongside the page spool until merge.
+        self.db.execute("INSERT INTO admissions VALUES (?, ?)", (record["id"], json.dumps(record, ensure_ascii=False)))
+
+    def admission(self, rid: str) -> Raw:
+        row = self.db.execute("SELECT data FROM admissions WHERE id = ?", (rid,)).fetchone()
+        return json.loads(row[0])
 
     def add(self, rid: str, obj: ProviderObject) -> int:
         data = json.dumps(
@@ -244,8 +254,6 @@ class MergeSync:
             self._replay()
             self._keep_capped()
             return self.result
-        # Admissions the cap held back, whether or not their objects come back, oldest first.
-        self.capped.extend(self._remap(self.result.checkpoint.pop(CAPPED, None) or [], retry=True))
         self.provider.set_deadline(self.deadline)
         repair = self.source.get("from") is not None
         full = self.source.get("full") is True
@@ -281,6 +289,8 @@ class MergeSync:
 
         spool = Spool(self.workdir / "provider-objects.sqlite")
         try:
+            # Retry oldest first even if the provider no longer returns these objects.
+            self.capped.extend(self._remap(self.result.checkpoint.pop(CAPPED, None) or [], retry=spool))
             progressed = dict(batch)
             for name in ("trace", "score"):
                 if not batch.get(f"{name}_done"):
@@ -294,7 +304,7 @@ class MergeSync:
                 self.pending_errors = dict(batch.get("pending_errors", {}))
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
-                self._merge(groups)
+                self._merge(groups, spool)
             # A full last page can be followed by an empty EOF page. No
             # later object will trigger _candidate for an unresolved trace.
             if self.pending_count:
@@ -502,10 +512,19 @@ class MergeSync:
         raw = (old or {}).get("raw")
         batches = _pending_batches(raw)
         pending = batches.pop(self.manifest_batch, None) if self.manifest_batch else None
-        if excluded == "sample" and old and old.get("metadata", {}).get(OWNER, self.scope) != self.scope:
-            # Sampling can change between pages. Never remap another source's
-            # record just to discard our deferred observations.
-            return self._retire_pending(rid, old, batches, None) if pending else None
+        if excluded == "sample" and old:
+            foreign = old.get("metadata", {}).get(OWNER, self.scope) != self.scope
+            if pending:
+                # Retire only this batch. The sample decision is independent
+                # of the uncommitted payload, which may still be incomplete.
+                cleaned = self._retire_pending(rid, old, batches, None)
+                if foreign:
+                    return cleaned
+                hidden = {"provider_pending": True, "provider_excluded": "sample", "provider_snapshot": True}
+                metadata = {**cleaned["metadata"], POLICY: self.policy, SCORE_FILTER: hidden}
+                return {**cleaned, "metadata": metadata}
+            if foreign:
+                return None
         old_objects = read_objects(raw)
         if self.manifest_batch and self.scope:
             # A new export replaces this source's abandoned batch only.
@@ -601,7 +620,7 @@ class MergeSync:
             self.emit_batch(records)
             self.result.records += len(records)
 
-    def _merge(self, groups: list[tuple[str, list[ProviderObject]]]) -> None:
+    def _merge(self, groups: list[tuple[str, list[ProviderObject]]], spool: Spool) -> None:
         ids = [rid for rid, _ in groups]
         if self.legacy:
             ids.extend(objects[0].trace_id for _, objects in groups if len(objects[0].trace_id) <= 2048)
@@ -640,7 +659,7 @@ class MergeSync:
                 # source owns the visible trace. Check their batch IDs in raw.
                 if rid in probe and (
                     (not shared and previous.get(POLICY) != self.policy)
-                    or (shared and self.pending_count and PROBE not in previous)
+                    or (self.pending_count and PROBE not in previous)
                 ):
                     changed.append((rid, objects, "sample"))
                 continue
@@ -650,8 +669,9 @@ class MergeSync:
             if policy_changed or shared or not _covered(probe.get(rid), objects):
                 changed.append((rid, objects, None))
         for batch in _batched(changed, LOOKUP_IDS):
-            ids = [rid for rid, _, _ in batch if rid in probe]
+            ids = [rid for rid, _, _ in batch if rid in probe and rid not in self.admitted]
             known = {r["id"]: r for r in self.lookup(ids, False, None)["records"]} if ids else {}
+            known.update((rid, spool.admission(rid)) for rid, _, _ in batch if rid in self.admitted)
             self._emit(
                 [
                     record
@@ -700,7 +720,7 @@ class MergeSync:
         self.result.has_more = True
         checkpoint["replay_batch"] = {**batch, "cursor": cursor}
 
-    def _remap(self, ids: list[str], retry: bool = False) -> list[str]:
+    def _remap(self, ids: list[str], *, retry: Spool | None = None) -> list[str]:
         """Maps this source's stored records again under the current mapper and policy. A
         capped retry stops at the byte budget or the cap and returns the IDs left."""
         size = 0
@@ -722,6 +742,7 @@ class MergeSync:
                 if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded):
                     changed.append(item)
                     if retry and _visible(item):
+                        retry.admit(item)
                         self.admitted.add(item["id"])
             self._emit(changed)
         return []

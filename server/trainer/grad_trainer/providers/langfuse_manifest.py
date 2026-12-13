@@ -15,7 +15,7 @@ import pyarrow as pa
 from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import BinaryContentError, check_content, contains_binary, score_value
 from ..sources import Row, file_rows, json_safe, metadata_fields
-from .base import Page, Raw, SourceSpec, iso, parse_time
+from .base import REVISION_FIELDS, Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
 from .raw import FIELDS_LIMITED, OmittedBytes, ProviderObject, content_hash
 
@@ -182,14 +182,35 @@ class LangfuseManifestProvider(LangfuseProvider):
 
 
 # Retain unused export columns in the raw payload with binary size markers.
-_OBJECT_FIELDS = {
-    "id", "uuid", "score_id", "traceId", "trace_id", "project_id", "timestamp",
-    "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
-}
-# Only identity, revision and observation selection need validation here.
-# An alias alone does not mean the mapper consumes a field (e.g. endTime).
-_OBSERVATION_FIELDS = _OBJECT_FIELDS | {"parentObservationId", "isRootObservation", "type"}
-_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
+def _selected_fields(row: Raw, table: str) -> Iterator[object]:
+    yield row.get("id") or row.get("uuid") or row.get("score_id")
+    yield row.get("project_id")
+    # Match Provider.object_revision, stopping at the first valid time.
+    for key in REVISION_FIELDS:
+        value = row.get(key)
+        yield value
+        if parse_time(value) is not None:
+            break
+    if table == "scores":
+        yield row.get("timestamp")
+        yield _field(row, "dataType")
+        subject = row.get("subject")
+        if isinstance(subject, dict):
+            kind = subject.get("kind")
+            yield kind
+            if kind == "trace":
+                yield subject.get("id")
+            elif kind == "observation":
+                yield subject.get("traceId")
+        else:
+            yield _field(row, "traceId")
+    else:
+        yield _field(row, "traceId")
+        yield _field(row, "startTime") or row.get("timestamp")
+        yield _field(row, "isRootObservation")
+        if _field(row, "isRootObservation") is None:
+            yield _field(row, "parentObservationId")
+        yield row.get("type")
 
 
 def _score_aggregate(value: object) -> object:
@@ -216,8 +237,7 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
             metadata_fields(row.get("metadata"))
         except ValueError:
             raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
-        mapped = _SCORE_FIELDS if table == "scores" else _OBSERVATION_FIELDS
-        if any(contains_binary(_field(row, key)) for key in mapped):
+        if any(contains_binary(value) for value in _selected_fields(row, table)):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
             # Use the same selection as the mapper before replacing raw bytes

@@ -311,6 +311,21 @@ class ManifestTests(unittest.TestCase):
                         row = _parquet_object(raw, "observations_v2", "row 0")
                         provider.map_trace([provider.trace_object(row)])
 
+    def test_parquet_score_uses_only_selected_subject_identity(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for kind, field in (("trace", "id"), ("observation", "traceId")):
+            subject = {"kind": kind, field: "t", "extra": b"unused"}
+            raw = {"name": "quality", "value": 0.75, "subject": subject}
+            row = _parquet_object(raw, "scores", "row 0")
+            self.assertEqual(provider.score_trace_id(row), "t")
+            self.assertEqual(provider.to_score_update(row).scores, {"quality": 0.75})
+            self.assertIn("<6 bytes omitted>", str(row))
+            for key in ("kind", field):
+                with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                    _parquet_object({**raw, "subject": {**subject, key: b"private"}}, "scores", "row 0")
+
     def test_parquet_scores_validate_only_mapped_values(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

@@ -465,6 +465,8 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
+    progress_submitted: threading.Event = field(default_factory=threading.Event)
+    progress_wait_exhausted: bool = False
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
     # On EC2 the last progress wait must also leave time to send /complete.
@@ -1009,8 +1011,6 @@ class TrainerWorker:
         point = {**metric}
         point.setdefault("timestamp", _now_iso())
         tokens = point.get("tokens")
-        if isinstance(tokens, (int, float)):
-            state.max_tokens = max(state.max_tokens, int(tokens))
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
         if state.progress is not None:
@@ -1023,6 +1023,7 @@ class TrainerWorker:
             trackers.log(point)
             return self._post(state, "progress", {"metric": point}, attempts=2)
 
+        state.progress_submitted.clear()
         state.progress = self._reports.submit(send)
         if state.reclaim_deadline is None and (
             state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s
@@ -1052,6 +1053,8 @@ class TrainerWorker:
             raise state.auth_error
         if not pending.done() and not (quiet or before_export):
             return  # Keep the emergency checkpoint independent of the progress POST.
+        if hand_back and state.progress_wait_exhausted and not pending.done():
+            return  # Export already spent the full wait. Consume only a ready reply.
         timeout = _HAND_BACK_SETTLE_S if hand_back or not pending.done() else None
         if hand_back and state.hand_back_send_by is not None:
             timeout = min(_HAND_BACK_SETTLE_S, max(0.0, state.hand_back_send_by - time.monotonic()))
@@ -1067,7 +1070,9 @@ class TrainerWorker:
             if not hand_back and timeout is not None and not report_timed_out:
                 # Cleanup can reach an expired grace before the timer claims
                 # the attempt. Leave that reply for the completion owner too.
-                retain_for_hand_back = timeout < _HAND_BACK_SETTLE_S or pending.done()
+                retain_for_hand_back = before_export or timeout < _HAND_BACK_SETTLE_S or pending.done()
+                if before_export and timeout >= _HAND_BACK_SETTLE_S:
+                    state.progress_wait_exhausted = True
             if before_export and timeout is not None and not report_timed_out:
                 if state.handed_back or state.lease_lost:
                     raise LeaseLost()
@@ -1334,6 +1339,9 @@ class TrainerWorker:
         if state.lease_lost or (state.handed_back and not force):
             raise LeaseLost()
         try:
+            if suffix == "progress":
+                # The report passed both tracker logging and the lease guard.
+                state.progress_submitted.set()
             return self.client.post_json(
                 f"/v1/trainer-jobs/{state.job_id}/{suffix}",
                 {**self._ref(state), **payload},
@@ -1499,6 +1507,11 @@ class TrainerWorker:
         trackers: Loggers,
     ) -> dict[str, Any]:
         def on_step(metric: dict[str, Any]) -> bool | str:
+            # The loop can save this step even when an ordinary stop skips
+            # its report and reclaim interrupts the previous reply.
+            tokens = metric.get("tokens")
+            if isinstance(tokens, (int, float)):
+                state.max_tokens = max(state.max_tokens, int(tokens))
             now = time.monotonic()
             if state.setup is not None:
                 self._report_setup(state, now)
@@ -1521,8 +1534,14 @@ class TrainerWorker:
                 raise LeaseLost()
             if state.reclaim_deadline is None:
                 return stop
-            # Compute is being reclaimed: save the billed step if there's time.
-            if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
+            # A queued report may still be inside a tracker. Wait briefly
+            # for dispatch, never for the HTTP reply, reserving time to save.
+            start_by = state.reclaim_deadline - (state.checkpoint_seconds or 0.0)
+            if not state.progress_submitted.wait(timeout=min(1.0, max(0.0, start_by - time.monotonic()))):
+                raise _HandBack()
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
+            if time.monotonic() <= start_by:
                 state.emergency = True
                 self._note(
                     state,

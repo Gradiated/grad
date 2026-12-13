@@ -475,6 +475,21 @@ class MergeSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
             self.staged_observations([{**root, "start_time": b"private"}])(Dataset())
 
+    def test_manifest_uses_first_valid_revision_and_selected_start(self):
+        root = {"id": "root", "type": "SPAN", "start_time": STARTED, "input": "hello"}
+        for field in ("created_at", "createdAt", "created", "modified_at", "timestamp"):
+            with self.subTest(field=field):
+                dataset = Dataset()
+                sync = self.staged_observations([{**root, "updated_at": iso(NOW), field: b"unused"}])
+                self.assertEqual(sync(dataset).new_rows, 1)
+                record, = dataset.records.values()
+                self.assertEqual(record["timestamp"], STARTED)
+                self.assertIn("<6 bytes omitted>", json.dumps(record["raw"]))
+        for fields in ({"updated_at": "bad", "created_at": b"private"},
+                       {"updated_at": iso(NOW), "start_time": None, "timestamp": b"private"}):
+            with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                self.staged_observations([{**root, **fields}])(Dataset())
+
     def test_nested_arrow_score_maps_survive_manifest_staging(self):
         import pyarrow as pa
 
@@ -548,6 +563,19 @@ class MergeSyncTests(unittest.TestCase):
         self.assertEqual(dataset.records[rid]["messages"][0]["content"], "edited")
         self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
 
+    def test_deferral_preserves_same_batch_cap_admission(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)
+        rid, = dataset.records
+        sync = self.split_manifest()
+        first = sync(dataset, max_pages=1, max_records=1)
+        self.assertEqual((first.new_rows, first.deferred_rows), (1, 1))
+        self.assertTrue(passes_score_filter(record_to_row(dataset.records[rid], 0)))
+        self.assertIn("pending_observations", dataset.records[rid]["raw"])
+        last = sync(dataset, max_records=0)
+        self.assertEqual((last.new_rows, last.updated_rows, last.capped_rows), (0, 1, 0))
+        self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
+
     def test_capped_retry_preserves_pending_until_later_generation(self):
         dataset = Dataset()
         dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)
@@ -601,6 +629,28 @@ class MergeSyncTests(unittest.TestCase):
             {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
              "model": "model", "usage_details": {"input": 42}},
         ])
+
+    def test_sampling_out_a_pending_manifest_hides_our_trace_without_remapping(self):
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                dataset = Dataset()
+                if existing:
+                    dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}], [score("t", 0.8)]))
+                sync = self.staged_observations([
+                    {"id": "root-t", "input": "edited", "type": "SPAN", "start_time": STARTED,
+                     "usage_details": {"input": b"bad"}},
+                    {"id": "child", "parent_observation_id": "root-t", "type": "SPAN"},
+                ])
+                self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+                result = sync(dataset, sample_rate=0.0)
+                self.assertFalse(result.has_more)
+                self.assertEqual(result.sampled_out_rows, 1)
+                record, = dataset.records.values()
+                self.assertNotIn("pending_observations", record["raw"])
+                self.assertFalse(passes_score_filter(record_to_row(record, 0)))
+                if existing:
+                    self.assertEqual(record["messages"][0]["content"], "Question")
+                    self.assertEqual(record["scores"]["review"], 0.8)
 
     def test_sampling_out_a_pending_manifest_preserves_the_other_source(self):
         dataset = Dataset()
