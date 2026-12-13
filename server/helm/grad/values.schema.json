@@ -324,6 +324,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "workerImageTag": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[a-f0-9]{64})?)?$"
+        },
         "inferenceBaseUrl": {
           "type": "string"
         },

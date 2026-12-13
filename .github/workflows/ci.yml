@@ -525,6 +525,13 @@ jobs:
           workers=(--set storage.s3Bucket=a --set secrets.databaseUrl="$db" --show-only templates/worker-deployments.yaml)
           helm template grad "$chart" "${workers[@]}" | grep -qF '{name: GRAD_RECLAIM_GRACE_SECONDS, value: "270"}' || { echo "the train pool must reclaim with its grace less 30 s"; exit 1; }
           [[ $(helm template grad "$chart" "${workers[@]}" --set workers.import.enabled=false --set workers.train.env.GRAD_RECLAIM_GRACE_SECONDS=25 | grep -c 'name: GRAD_RECLAIM_GRACE_SECONDS') == 1 ]] || { echo "env.GRAD_RECLAIM_GRACE_SECONDS must replace the chart's"; exit 1; }
+          # A staged API tag change must leave the entire worker manifest unchanged.
+          pin="prev@sha256:$(printf '%064d' 1)"
+          helm template grad "$chart" "${workers[@]}" --set-string api.image.tag="$pin" > "$RUNNER_TEMP/workers.yaml"
+          grep -Fq "image: \"docker.io/gradiated/grad-server:$pin\"" "$RUNNER_TEMP/workers.yaml"
+          helm template grad "$chart" "${workers[@]}" --set-string api.image.tag=next --set-string evals.workerImageTag="$pin" > "$RUNNER_TEMP/pinned.yaml"
+          diff -u "$RUNNER_TEMP/workers.yaml" "$RUNNER_TEMP/pinned.yaml"
+          refuses "an invalid eval digest" "${workers[@]}" --set-string evals.workerImageTag=prev@sha256:bad
           # As a dependency of an umbrella chart, which always passes `global`.
           umbrella="$RUNNER_TEMP/umbrella" && mkdir -p "$umbrella/charts" && cp -rL "$chart" "$umbrella/charts/grad"
           printf 'apiVersion: v2\nname: umbrella\nversion: 0.1.0\ndependencies: [{name: grad, version: "%s"}]\n' "$(sed -n 's/^version: //p' "$chart/Chart.yaml")" > "$umbrella/Chart.yaml"

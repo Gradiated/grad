@@ -50,6 +50,17 @@ Public multi-arch container images are published on Docker Hub (no login require
 
 Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
+By default, the Helm chart uses `api.image.tag` for the API, migrations and every
+eval container. To stage a compatible API upgrade, set `evals.workerImageTag` to
+the current eval tag or `tag@sha256:<digest>` while changing `api.image.tag`.
+Eval containers still use the API repository and pull policy. Compare rendered
+worker pod templates before upgrading. Other changes can still restart workers.
+
+Check that the pinned worker supports the new API and includes required security
+fixes. Drain every pool that runs `eval` before changing its effective image,
+including any trainer work in the same pods. Clear the override after draining
+to resume following the API. Apply the same compatibility and drain checks on rollback.
+
 ## Web UI
 
 `grad-server` serves a built-in Web UI at `/` (`http://127.0.0.1:18787/` locally; disable with `UI_ENABLED=false` or Helm `ui.enabled=false`). Run `grad ui` to open its runs page, or `grad <resource> view` to open one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view RUN`, `grad datasets view NAME`, `grad artifacts view NAME@latest`, ...), in your browser with your profile's API key pre-filled in the URL fragment (one click to sign in; credentials stay in tab-scoped `sessionStorage` only, never cookies or `localStorage`). `--no-open` prints the URL without the key.
