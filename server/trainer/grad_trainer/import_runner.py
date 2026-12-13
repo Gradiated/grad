@@ -35,6 +35,9 @@ from .runner_types import ImportSummary
 from .sources import file_rows, hf_rows
 
 DEFAULT_BATCH_SIZE = 500
+#: A batch of JSONL file rows is also emitted once the lines it was parsed from reach this (a
+#: bulk chunk's size), so a run of large records doesn't wait in memory for 500 of them.
+BATCH_BYTES = 64 * 1024 * 1024
 MAX_ERRORS = 100
 SUPPORTED_CONNECTORS = (*FORMATS, *PROVIDERS)
 
@@ -163,8 +166,16 @@ def run(
     if kind == "file":
         if not source.get("path"):
             raise SourceUnavailableError("File source needs a local 'path'.")
-        rows = file_rows(Path(source["path"]), str(source.get("format") or "auto"))
-    elif kind in ("hf", "huggingface"):
+        read = 0
+
+        def count(size: int) -> None:
+            nonlocal read
+            read += size
+
+        rows = file_rows(Path(source["path"]), str(source.get("format") or "auto"), count=count)
+        batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
+        return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, input_bytes=lambda: read)
+    if kind in ("hf", "huggingface"):
         rows = hf_rows(source)
     else:
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
@@ -179,10 +190,15 @@ def emit_rows(
     *,
     emit_batch: Callable[[list[dict[str, Any]]], None],
     batch_size: int = DEFAULT_BATCH_SIZE,
+    input_bytes: Callable[[], int] | None = None,
 ) -> ImportSummary:
-    """Parses file rows ``(location, row, error)`` into records, emitted in batches."""
+    """Parses file rows ``(location, row, error)`` into records, emitted in batches of
+    ``batch_size``, or sooner once the input read for a batch (``input_bytes``, a running
+    total) reaches ``BATCH_BYTES``. Batches only group the calls to ``emit_batch``: the
+    records, their order and the rows' locations don't depend on where a batch ends."""
     summary = ImportSummary(records=0, skipped=0, errors=[])
     batch: list[dict[str, Any]] = []
+    emitted_at = 0
 
     def fail(location: str, message: str) -> None:
         summary.skipped += 1
@@ -204,10 +220,11 @@ def emit_rows(
             fail(location, f"skipped ({reason})")
             continue
         batch.append(record)
-        if len(batch) >= batch_size:
+        if len(batch) >= batch_size or (input_bytes is not None and input_bytes() - emitted_at >= BATCH_BYTES):
             emit_batch(batch)
             summary.records += len(batch)
             batch = []
+            emitted_at = input_bytes() if input_bytes is not None else 0
     if batch:
         emit_batch(batch)
         summary.records += len(batch)

@@ -1175,7 +1175,7 @@ export interface ImportJob {
   droppedCount: number;
   /** Score names found on the imported records. */
   detectedScores: Array<string>;
-  /** Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries. */
+  /** Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries. A JSONL record (one line) over 256 MiB is dropped. */
   dropReasons: Array<string>;
   /** The dataset version this import produced; null until then. */
   datasetVersion: number | null;

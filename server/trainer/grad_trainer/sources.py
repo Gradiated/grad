@@ -11,7 +11,7 @@ import posixpath
 import re
 import threading
 from pathlib import Path
-from typing import IO, Any, Iterable, Iterator
+from typing import IO, Any, Callable, Iterable, Iterator
 from urllib.parse import urlparse
 
 from . import benchmarks
@@ -200,6 +200,51 @@ def _open(path: Path) -> IO[bytes]:
     return open(path, "rb")
 
 
+#: The largest JSONL record (one line, its line ending aside) an import reads. 256 MiB: the most
+#: a staged push takes uncompressed (MAX_STAGED_PUSH_UNCOMPRESSED_BYTES in
+#: server/api/src/contracts/datasets.ts), with no limit on one line, so any line a push accepts
+#: imports. It is there to stop a line of gigabytes, not to judge a large record. Fixed, not
+#: configurable: the API documents it.
+MAX_RECORD_BYTES = 256 * 1024 * 1024
+
+
+def bounded_lines(fh: IO[bytes], limit: int) -> Iterator[bytes | None]:
+    """The lines of ``fh``, with ``None`` in place of a line of more than ``limit`` bytes, not
+    counting its ``\\n`` or ``\\r\\n``. At most ``limit + 2`` bytes of one line are held: the
+    rest of a longer line is read and dropped 1 MiB at a time, so a file with no newline can't
+    fill memory. A longer line of nothing but whitespace is an empty line, as a short one is."""
+    if limit < 1:
+        raise ValueError("the record limit must be at least 1 byte")
+    readline = fh.readline
+    while True:
+        line = readline(limit + 2)
+        if not line:
+            return
+        if len(line) <= limit:
+            yield line
+            continue
+        blank = line.isspace()
+        if line.endswith(b"\n"):
+            # The whole line was read: it fits if only its line ending is past the limit.
+            fits = len(line) - (2 if line.endswith(b"\r\n") else 1) <= limit
+        else:
+            fits = False
+            del line
+            while True:
+                rest = readline(1024 * 1024)
+                if not rest:
+                    break
+                blank = blank and rest.isspace()
+                if rest.endswith(b"\n"):
+                    break
+        yield line if fits else b"\n" if blank else None
+
+
+def _oversized(limit: int) -> str:
+    size = f"{limit // (1024 * 1024)} MiB" if limit % (1024 * 1024) == 0 else f"{limit}-byte"
+    return f"record is over the {size} limit for one record (one JSONL line)"
+
+
 def _parquet_rows(path: Path) -> Iterator[Row]:
     try:
         import pyarrow.parquet as pq
@@ -216,8 +261,9 @@ def _parquet_rows(path: Path) -> Iterator[Row]:
             index += 1
 
 
-def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
-    """Rows of a JSONL, JSON-array or Parquet file; gzip is detected by content, not name."""
+def file_rows(path: Path, fmt: str = "auto", *, count: Callable[[int], None] | None = None) -> Iterator[Row]:
+    """Rows of a JSONL, JSON-array or Parquet file; gzip is detected by content, not name.
+    ``count`` is told the bytes of each JSONL line as it is read, before its row is yielded."""
     if not path.is_file():
         raise SourceUnavailableError(f"Import file {path} does not exist.")
     fmt = (fmt or "auto").lower()
@@ -242,12 +288,21 @@ def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
             for index, row in enumerate(rows):
                 yield f"item {index}", row, None
             return
-        yield from jsonl_rows(fh)
+        limit = MAX_RECORD_BYTES
+        yield from jsonl_rows(bounded_lines(fh, limit), limit=limit, count=count)
 
 
-def jsonl_rows(lines: Iterable[bytes], start: int = 1) -> Iterator[Row]:
-    """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal."""
+def jsonl_rows(
+    lines: Iterable[bytes | None], start: int = 1, *, limit: int | None = None, count: Callable[[int], None] | None = None,
+) -> Iterator[Row]:
+    """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal.
+    ``None`` is a line ``bounded_lines`` dropped for being over ``limit``."""
     for number, line in enumerate(lines, start=start):
+        if count is not None and line is not None:
+            count(len(line))
+        if line is None:
+            yield f"line {number}", None, _oversized(MAX_RECORD_BYTES if limit is None else limit)
+            continue
         if not line.strip():
             continue
         try:
