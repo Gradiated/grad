@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import time
+import tracemalloc
 import unittest
 
 import numpy as np
@@ -20,6 +22,7 @@ from grad_trainer.recipes.grpo import (
     resolve_grpo_settings,
 )
 from grad_trainer.runner_types import BaseArtifact, Budget, ResumeState
+from grad_trainer import validators
 from grad_trainer.validators import (
     build_validator,
     choice_matches,
@@ -103,6 +106,59 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaises(RecipeConfigError):
             build_validator("exact_match", "abc")
 
+    def test_adversarial_answers_score_in_linear_time(self) -> None:
+        started = time.monotonic()
+        # 112,000 characters of unclosed \\boxed{ groups took 52 s: each one rescanned the rest.
+        unclosed = "\\boxed{" * 16_000
+        self.assertFalse(math_equivalence_matches("1", unclosed))
+        self.assertFalse(math_equivalence_matches(unclosed, "1"))
+        self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
+        self.assertEqual(extract_math_answer("\\boxed" * 100_000), "\\boxed")
+        self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 50_000), "3")
+        # 2,000 asterisks after "Answer" took 20 s, and the time grew with the cube of the count.
+        self.assertFalse(choice_matches("Answer" + "*" * 50_000 + "!", "A"))
+        self.assertFalse(choice_matches("Answer" + " " * 50_000 + "!", "A"))
+        self.assertTrue(choice_matches("Answer" + "*" * 50_000 + " " * 50_000 + ":**" + " " * 50_000 + "**B", "B"))
+        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
+        self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
+        # A very loose ceiling: before the fix this took hours.
+        self.assertLess(time.monotonic() - started, 300.0)
+
+    def test_boxed_extraction_keeps_no_per_group_state(self) -> None:
+        closed = "".join(f"\\boxed{{{i % 10}}} " for i in range(200_000))  # 1.8 MB
+        unclosed = "\\boxed{" * 200_000 + "\\boxed{8} \\boxed ." * 2  # 1.4 MB
+        nested = "\\boxed{" * 200_000 + "9" + "}" * 200_000
+        for text, want in ((closed, "9"), (unclosed, "8"), (nested, "9")):
+            tracemalloc.start()
+            try:
+                got = validators._extract_last_boxed(text)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(got, want)
+            self.assertLess(peak, 256 * 1024, f"{peak} bytes for {len(text)} characters")
+
+    def test_boxed_extraction_picks_the_last_group_that_closes(self) -> None:
+        cases = {
+            r"\boxed{1} then \boxed{2}": "2",
+            r"\boxed{1} then \boxed{2": "1",
+            r"\boxed{ \boxed{3}": "3",
+            r"\boxed{a \boxed{b} c}": "b",
+            r"\boxed{\frac{1}{2}} \fbox {x}": "x",
+            r"\boxed{a\}b} tail}": r"a\}b",
+            r"\\boxed{5}": "5",
+            r"} } \boxed{6}": "6",
+            r"\boxed{7} \boxed .": "7",
+            r"\boxed{7} \boxed 8, and": "8",
+            r"\boxed 9 \boxed{": "9",
+            r"\boxed{4}\boxed": "4",
+            r"\boxedx{1}": None,
+            r"\boxed{": None,
+        }
+        for text, want in cases.items():
+            self.assertEqual(validators._extract_last_boxed(text), want, text)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))
@@ -120,6 +176,19 @@ class ValidatorTests(unittest.TestCase):
         self.assertFalse(choice_matches("Answer: A", "  "))
         _, ch_scorer = build_validator("choice")
         self.assertEqual(ch_scorer("(A)", "A"), 1.0)
+        for text, want in {
+            "Answer is **B**": "B",
+            "**Answer:** C": "C",
+            "ANSWER** :** (d)": "D",
+            "ANSWER** : **(d)": None,
+            "Answer * *G": "G",
+            "Answer * * G": None,
+            "answer：I": "I",
+            "Answer: I think B": None,
+            "Answer: * : B": None,
+            "Answer : : B": None,
+        }.items():
+            self.assertEqual(choice_matches(text, want or "B"), want is not None, text)
 
     def test_math_equivalence(self) -> None:
         self.assertEqual(extract_math_answer(r"So $\boxed{\frac{1}{2}}$."), r"\frac{1}{2}")

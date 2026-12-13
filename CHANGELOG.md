@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **GRPO `math` and `choice` validators score long or repetitive answers in linear time.** A reference of many unclosed `\boxed{` groups, an output with thousands of asterisks after `Answer`, or a very long expression no longer holds a training worker for seconds to minutes. Scores are unchanged.
 - **Imports drop a JSONL record over 256 MiB.** A line longer than that is skipped and listed in the import's `drop_reasons` with its line number, and the rest of the file still imports. Before, a JSONL file with one very long line (or no newlines at all) could run the import worker out of memory. A staged Langfuse export with a row over 256 MiB fails with the line number instead of importing. JSON array and Parquet files are read as before.
 - **Helm.** Set `evals.workerImageTag` and `evals.workerImageTagChartVersion` to keep the eval image reference during a compatible API tag change. A different chart version requires a fresh review.
 - **Dataset queues.** Folds, filters and exports now have their own queue gauges and count toward import worker autoscaling and alerts.

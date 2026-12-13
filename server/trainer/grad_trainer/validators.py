@@ -36,12 +36,15 @@ _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
 
 _NUMBER_RE = re.compile(r"(?<!\d)-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
+# The possessive *+ repeats match the same text as plain ones here, without cubic backtracking
+# over a long run of asterisks or spaces after "Answer".
 _CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:[Aa]nswer|ANSWER)(?:\s+is)?\**\s*[:：]?\**\s*(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"),
+    re.compile(r"(?:[Aa]nswer|ANSWER)(?:\s+is)?\**+\s*+[:：]?\**+\s*+(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"),
     re.compile(r"^\s*\(?([A-Pa-p])[).:\s]*$"),
     re.compile(r"^\s*\(?([A-P])[).:]"),
 )
 _BOXED_RE = re.compile(r"\\(?:boxed|fbox)\b")
+_BRACE_TOKEN_RE = re.compile(r"\\.|[{}]", re.DOTALL)
 _ANSWER_LINE_RE = re.compile(
     r"(?:the\s+final\s+answer\s+is|final\s+answer\s*[:=]|the\s+answer\s+is|answer\s*[:=])\s*([^\r\n]+)",
     re.IGNORECASE,
@@ -54,9 +57,9 @@ _SIZING_CMD_RE = re.compile(
 )
 _THOUSANDS_RE = re.compile(r"(?<![\d.])([1-9]\d{0,2}(?:,\d{3})+)(?!\d)")
 _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}")
-_MATH_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
-_LATEX_IDENT_RE = re.compile(r"^\\([A-Za-z]+)")
-_ALPHA_RUN_RE = re.compile(r"^[A-Za-z]+")
+_MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+_LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
+_ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
 
 def normalize_validator(name: str | None) -> str:
@@ -129,21 +132,61 @@ def _read_brace_group(text: str, start: int) -> tuple[str, int] | None:
 
 
 def _extract_last_boxed(text: str) -> str | None:
-    last: str | None = None
+    """The answer of the last ``\\boxed`` that has one, in one pass and constant memory.
+
+    Only the newest ``\\boxed{`` still open can become the answer: an older one can close only
+    after it, and then starts earlier. So one open group is tracked, with ``_read_brace_group``'s
+    rules, and the scan from an older group reads the same braces as a scan from a newer one."""
     n = len(text)
-    for match in _BOXED_RE.finditer(text):
-        pos = match.end()
-        while pos < n and text[pos].isspace():
-            pos += 1
-        if pos < n and text[pos] == "{":
-            group = _read_brace_group(text, pos)
-            if group is not None:
-                last = group[0]
-        elif pos < n:
-            token = text[pos:].split(None, 1)[0].rstrip(".,;")
-            if token:
-                last = token
-    return last
+    best: tuple[int, int | None] | None = None  # where the answer starts; its "}", or None for the bare form
+    boxed = _BOXED_RE.finditer(text)
+
+    def next_brace_start() -> int | None:
+        """The next ``\\boxed{`` brace; bare forms (``\\boxed 42``) on the way are judged here."""
+        nonlocal best
+        for match in boxed:
+            pos = match.end()
+            while pos < n and text[pos].isspace():
+                pos += 1
+            if pos < n and text[pos] == "{":
+                return pos
+            end = pos
+            while end < n and text[end] in ".,;":
+                end += 1
+            if end < n and not text[end].isspace() and (best is None or pos > best[0]):
+                best = (pos, None)
+        return None
+
+    upcoming = next_brace_start()
+    if upcoming is not None:
+        opened: int | None = None
+        depth = 0
+        for match in _BRACE_TOKEN_RE.finditer(text, upcoming):
+            token = match.group()
+            if token == "{":
+                depth += 1
+                while upcoming is not None and upcoming < match.start():
+                    upcoming = next_brace_start()
+                if upcoming == match.start():
+                    opened, depth = upcoming, 1
+                    upcoming = next_brace_start()
+            elif token == "}" and opened is not None:
+                depth -= 1
+                if depth == 0:
+                    if best is None or opened > best[0]:
+                        best = (opened, match.start())
+                    opened = None
+            if opened is None and upcoming is None:
+                break
+    if best is None:
+        return None
+    start, close = best
+    if close is not None:
+        return text[start + 1 : close]
+    end = start
+    while end < n and not text[end].isspace():
+        end += 1
+    return text[start:end].rstrip(".,;")
 
 
 def extract_math_answer(text: str) -> str:
@@ -220,20 +263,20 @@ def _tokenize_math(expr: str) -> list[tuple[str, Any]] | None:
             i += 1
             continue
         if ch.isdigit() or (ch == "." and i + 1 < n and expr[i + 1].isdigit()):
-            m = _MATH_NUM_RE.match(expr[i:])
+            m = _MATH_NUM_RE.match(expr, i)
             assert m is not None
             tokens.append(("num", float(m.group(0))))
             i += len(m.group(0))
             continue
         if ch == "\\":
-            m = _LATEX_IDENT_RE.match(expr[i:])
+            m = _LATEX_IDENT_RE.match(expr, i)
             if not m:
                 return None
             tokens.append(("ident", m.group(1)))
             i += len(m.group(0))
             continue
         if ch.isascii() and ch.isalpha():
-            m = _ALPHA_RUN_RE.match(expr[i:])
+            m = _ALPHA_RUN_RE.match(expr, i)
             assert m is not None
             word = m.group(0)
             tokens.append(("ident", word))
