@@ -47,6 +47,8 @@ class ImportRunnerTests(TempDirCase):
             {"type": "text", "text": b"private"},
             {"type": "tool_result", "content": [{"text": b"private"}]},
             {"type": "tool_use", "name": b"private"},
+            {"type": b"tool_use", "name": "lookup", "input": {}},
+            {"type": "tool_result", "content": [{"type": b"text", "text": "value"}]},
             {"type": "tool_use", "input": {"value": b"private"}},
             {"type": "image_url", "image_url": {"url": b"private"}},
             {"type": "input_audio", "input_audio": {"data": b"private"}},
@@ -78,6 +80,20 @@ class ImportRunnerTests(TempDirCase):
             summary, batches = self.run_import({"kind": "file", "path": str(path)}, "braintrust")
             self.assertEqual(summary.records, 1, summary.errors)
             self.assertEqual(json.loads(json.dumps(batches))[0][0]["metadata"]["detail"], str(value))
+
+    def test_arrow_values_outside_metadata_are_json_safe_without_masking_binary_content(self) -> None:
+        from datetime import datetime
+        from decimal import Decimal
+
+        timestamp = datetime(2026, 1, 2)
+        row = {"prompt": "keep", "state": {"at": timestamp}, "expected_output": {"price": Decimal("1.20")}}
+        record, reason = import_runner.parse_row(row)
+
+        self.assertIsNone(reason)
+        self.assertEqual(json.loads(json.dumps(record))["state"], {"at": str(timestamp)})
+        self.assertEqual(record["expected_output"], {"price": "1.20"})
+        self.assertEqual(import_runner.parse_row({**row, "state": {"raw": b"data"}}), (None, "binary_content"))
+        self.assertEqual(import_runner.parse_row({**row, "metadata": [timestamp]}), (None, "invalid_metadata"))
 
     def test_parquet_provider_metadata_and_unused_columns_are_not_training_content(self) -> None:
         import pyarrow as pa
@@ -173,6 +189,17 @@ class ImportRunnerTests(TempDirCase):
                 self.assertNotIn("private", json.dumps(batches))
                 if not options:
                     self.assertEqual(batches[0][0]["metadata"]["photo"], "<3 bytes omitted>")
+
+    def test_benchmark_mapping_checks_only_values_that_are_read(self) -> None:
+        from grad_trainer.records import BinaryContentError
+        from grad_trainer.sources import _BenchmarkRow
+
+        row = _BenchmarkRow({"question": "keep", "photo": b"private"})
+        self.assertIn("photo", row)
+        self.assertEqual(row.get("question"), "keep")
+        for read in (lambda: list(row.items()), lambda: list(row.values()), lambda: dict(row), lambda: {**row}, row.copy):
+            with self.assertRaises(BinaryContentError):
+                read()
 
     def test_binary_fields_are_checked_before_text_conversion(self) -> None:
         chat = [{"role": "user", "content": b"private"}]
@@ -698,7 +725,7 @@ class FileFormatDetectionTests(TempDirCase):
 
         self.assertEqual((summary.records, summary.skipped, len(records)), (2, 1, 2))
         self.assertIn("row 1:", summary.errors[0])
-        self.assertIn("binary metadata.model", summary.errors[0])
+        self.assertIn("binary model label", summary.errors[0])
         self.assertNotIn("private", summary.errors[0])
         self.assertNotIn("Map a", summary.errors[0])
         self.assertEqual([r["metadata"]["thumb"] for r in records], ["<3 bytes omitted>"] * 2)

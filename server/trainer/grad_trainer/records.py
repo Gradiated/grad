@@ -136,6 +136,7 @@ def _flatten_content(content: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict):
+                check_content(block.get("type"))
                 check_content(block.get("text"))
                 if isinstance(block.get("text"), str):
                     parts.append(block["text"])

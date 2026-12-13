@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from .errors import SourceUnavailableError
@@ -43,14 +44,14 @@ def _letter(index: int, count: int, name: str) -> str:
     return LETTERS[index]
 
 
-def gsm8k(row: dict[str, Any], index: int) -> dict[str, Any]:
+def gsm8k(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     answer = str(row["answer"]).rsplit("####", 1)[-1].strip().replace(",", "")
     if not answer:
         raise ValueError("Empty gsm8k answer")
     return _record(f"gsm8k:{index}", f"{str(row['question']).strip()}\n\n{GSM8K_INSTRUCTION}", answer, benchmark="gsm8k")
 
 
-def mmlu(row: dict[str, Any], index: int) -> dict[str, Any]:
+def mmlu(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     options = list(row["choices"])
     return _record(
         f"mmlu:{index}",
@@ -61,7 +62,7 @@ def mmlu(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def mmlu_pro(row: dict[str, Any], index: int) -> dict[str, Any]:
+def mmlu_pro(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     options = list(row["options"])
     answer = str(row["answer"]).strip().upper()
     if len(answer) != 1 or answer not in LETTERS[: len(options)]:
@@ -77,7 +78,7 @@ def mmlu_pro(row: dict[str, Any], index: int) -> dict[str, Any]:
 
 def _labeled_choice(
     name: str,
-    row: dict[str, Any],
+    row: Mapping[str, Any],
     index: int,
     *,
     question_key: str = "question",
@@ -105,15 +106,15 @@ def _labeled_choice(
     )
 
 
-def arc_challenge(row: dict[str, Any], index: int) -> dict[str, Any]:
+def arc_challenge(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return _labeled_choice("arc_challenge", row, index)
 
 
-def arc_easy(row: dict[str, Any], index: int) -> dict[str, Any]:
+def arc_easy(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return _labeled_choice("arc_easy", row, index)
 
 
-def hellaswag(row: dict[str, Any], index: int) -> dict[str, Any]:
+def hellaswag(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     ctx = str(row["ctx"]).strip()
     endings = list(row["endings"])
     label = int(str(row["label"]).strip())
@@ -126,7 +127,7 @@ def hellaswag(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def winogrande(row: dict[str, Any], index: int) -> dict[str, Any]:
+def winogrande(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     sentence = str(row["sentence"]).strip()
     ans = int(str(row["answer"]).strip())
     if ans not in (1, 2):
@@ -139,7 +140,7 @@ def winogrande(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def truthfulqa_mc1(row: dict[str, Any], index: int) -> dict[str, Any]:
+def truthfulqa_mc1(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     mc1 = row["mc1_targets"]
     choices = list(mc1["choices"])
     labels = [int(x) for x in mc1["labels"]]
@@ -159,7 +160,7 @@ def truthfulqa_mc1(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def boolq(row: dict[str, Any], index: int) -> dict[str, Any]:
+def boolq(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     ans = row["answer"]
     if not isinstance(ans, bool):
         raise TypeError(f"Expected bool answer in boolq, got {type(ans).__name__}")
@@ -172,15 +173,15 @@ def boolq(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def openbookqa(row: dict[str, Any], index: int) -> dict[str, Any]:
+def openbookqa(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return _labeled_choice("openbookqa", row, index, question_key="question_stem")
 
 
-def commonsense_qa(row: dict[str, Any], index: int) -> dict[str, Any]:
+def commonsense_qa(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return _labeled_choice("commonsense_qa", row, index, concept=row.get("question_concept"))
 
 
-def math500(row: dict[str, Any], index: int) -> dict[str, Any]:
+def math500(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     problem = str(row["problem"]).strip()
     answer = str(row["answer"]).strip()
     if not problem or not answer:
@@ -196,7 +197,7 @@ def math500(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-def ifeval(row: dict[str, Any], index: int) -> dict[str, Any]:
+def ifeval(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     prompt = str(row["prompt"]).strip()
     if not prompt:
         raise ValueError("Empty ifeval prompt")
@@ -219,7 +220,7 @@ def ifeval(row: dict[str, Any], index: int) -> dict[str, Any]:
     )
 
 
-TRANSFORMS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
+TRANSFORMS: dict[str, Callable[[Mapping[str, Any], int], dict[str, Any]]] = {
     "gsm8k": gsm8k,
     "mmlu": mmlu,
     "mmlu_pro": mmlu_pro,
@@ -236,7 +237,7 @@ TRANSFORMS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
 }
 
 
-def to_record(name: str, row: dict[str, Any], index: int) -> dict[str, Any]:
+def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
     transform = TRANSFORMS.get(name)
     if transform is None:
         raise SourceUnavailableError(f"Unknown benchmark '{name}' (known: {', '.join(sorted(TRANSFORMS))}).")

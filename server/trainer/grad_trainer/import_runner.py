@@ -128,21 +128,27 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
     if record is None:
         return None, f"{name}:no_messages"
     # Native Parquet uploads can carry binary labels even without a Hub mapping.
-    if not decoded_json:
+    if not decoded_json and needs_conversion(record):
         metadata = record.get("metadata")
         if model_label_error(metadata):
             return None, "binary_model_label"
         if metadata is not None and needs_conversion(metadata):
+            invalid = "binary_metadata" if contains_binary(metadata) else "invalid_metadata"
             if not isinstance(metadata, dict):
-                return None, "binary_metadata"
+                return None, invalid
             try:
                 record["metadata"] = json_safe(metadata)
             except RecursionError:
-                return None, "binary_metadata"
+                return None, invalid
             if contains_binary(record["metadata"]):
                 return None, "binary_metadata"
         if contains_binary(record):
             return None, "binary_content"
+        if needs_conversion(record):
+            try:
+                record = json_safe(record)
+            except RecursionError:
+                return None, "invalid_record"
 
     # A score update (metadata.score_update, an id, scores) overlays an earlier record.
     if not is_usable(record) and not (is_score_update(record) and record.get("id")):
@@ -295,9 +301,13 @@ def emit_rows(
             continue
         if record is None:
             if reason == "binary_model_label":
-                fail(location, "binary metadata.model. Store the model label as text or omit it.")
+                fail(location, "binary model label. Store the model label as text or omit it.")
             elif reason == "binary_metadata":
                 fail(location, "binary metadata. Use a shallow object with text keys.")
+            elif reason == "invalid_metadata":
+                fail(location, "invalid metadata. Use a shallow object with text keys.")
+            elif reason == "invalid_record":
+                fail(location, "record nested too deeply for JSON conversion.")
             elif reason == "binary_content":
                 fail(location, "binary content. Use JSON-compatible values outside metadata.")
             else:

@@ -333,6 +333,23 @@ class WorkerProtocolTests(unittest.TestCase):
         # The run stops at the next step: no final eval or export for another attempt's job.
         self.assertEqual(runner.exports, 0)
 
+    def test_lease_lost_during_progress_skips_final_export(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+
+        def lose_lease(state, trackers, metric):
+            state.lease_lost = True
+            state.request_stop("lease_lost")
+            return state.stop.is_set()
+
+        with mock.patch.object(worker, "_report_step", side_effect=lose_lease):
+            result = worker.run_once()
+
+        self.assertEqual(result["status"], "lease_lost")
+        self.assertEqual(srv.bodies("complete"), [])
+        self.assertEqual(runner.exports, 0)
+
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}
         thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()))

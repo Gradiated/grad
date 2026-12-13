@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import threading
+from collections.abc import Mapping
 from datetime import date, time, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -452,16 +453,28 @@ def metadata_fields(value: Any) -> Any:
     return value
 
 
-class _BenchmarkRow(dict):
+class _BenchmarkRow(Mapping[str, Any]):
     """Check only the columns read by the selected benchmark before it formats them."""
 
+    def __init__(self, row: dict[str, Any]) -> None:
+        self._row = row
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._row
+
+    def __len__(self) -> int:
+        return len(self._row)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._row)
+
     def __getitem__(self, key: str) -> Any:
-        value = super().__getitem__(key)
+        value = self._row[key]
         check_content(value)
         return value
 
-    def get(self, key: str, default: Any = None) -> Any:
-        return self[key] if key in self else default
+    def copy(self) -> dict[str, Any]:
+        return dict(self)
 
 
 _ARROW_SCALARS = (date, time, timedelta, Decimal)
@@ -597,7 +610,8 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             try:
                 record["metadata"] = json_safe(metadata) if needs_conversion(metadata) else metadata
             except RecursionError:
-                yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': binary metadata nested too deeply"
+                kind = "binary metadata" if contains_binary(metadata) else "metadata"
+                yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': {kind} nested too deeply"
                 continue
 
         record.setdefault("id", f"{repo}:{split}:{index}")

@@ -1393,12 +1393,15 @@ class TrainerWorker:
                 raise LeaseLost()
             reported = False
             if state.reclaim_deadline is None:
-                if state.stop.is_set():
-                    return True
-                stop = self._report_step(state, trackers, metric)
+                stop = state.stop.is_set()
+                if not stop:
+                    stop = self._report_step(state, trackers, metric)
+                    reported = True
+                # The heartbeat can lose the lease during the progress round trip.
+                if state.lease_lost or state.handed_back:
+                    raise LeaseLost()
                 if state.reclaim_deadline is None:  # (a notice may land during the report)
                     return stop
-                reported = True
             # Compute is being reclaimed: keep this step (billed), then save it if there's time.
             if not reported:
                 self._report_step(state, trackers, metric)
