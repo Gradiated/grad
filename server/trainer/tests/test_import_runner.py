@@ -575,6 +575,29 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(import_runner.parse_row({**row, **field}), (None, reason))
         self.assertEqual(raw["attachments"], [b"private"])
 
+    def test_langsmith_parquet_feedback_maps_preserve_averages_and_check_binary_fields(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "feedback.parquet"
+
+        def parse(key_type, value_type, pairs):
+            feedback = pa.array([pairs], type=pa.map_(key_type, value_type))
+            pq.write_table(pa.table({"inputs": ["q"], "feedback_stats": feedback}), path)
+            row, = pq.read_table(path).to_pylist()
+            return import_runner.parse_row(row, "langsmith")
+
+        aggregate = pa.struct([("avg", pa.float64()), ("comment", pa.binary())])
+        record, reason = parse(pa.string(), aggregate, [("helpful", {"avg": 0.75, "comment": b"ignored"})])
+        self.assertIsNone(reason)
+        self.assertEqual(record["scores"], {"helpful": 0.75})
+        record, reason = parse(pa.string(), pa.map_(pa.string(), pa.float64()), [("helpful", [("avg", 0.5)])])
+        self.assertIsNone(reason)
+        self.assertEqual(record["scores"], {"helpful": 0.5})
+        self.assertEqual(parse(pa.binary(), aggregate, [(b"name", {"avg": 1})]), (None, "binary_content"))
+        binary = pa.struct([("avg", pa.binary())])
+        self.assertEqual(parse(pa.string(), binary, [("score", {"avg": b"value"})]), (None, "binary_content"))
+
     def test_langsmith_feedback_checks_the_average_and_ignores_comments(self) -> None:
         row = {"inputs": "q", "feedback_stats": {"helpful": {"avg": 0.75, "comment": b"ignored"}}}
         record, reason = import_runner.parse_row(row, "langsmith")

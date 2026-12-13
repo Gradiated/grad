@@ -468,7 +468,11 @@ class _JobState:
     completing: bool = False
 
     def request_stop(self, reason: str) -> None:
-        if self.stop_reason is None:
+        # A heartbeat or pending progress reply can carry a spending stop
+        # after a reclaim notice. The deadline still governs the save.
+        if self.stop_reason is None or (
+            self.kind == "train" and self.stop_reason == "reclaimed" and reason in ("budget", "insufficient_balance")
+        ):
             self.stop_reason = reason
         self.stop.set()
 
@@ -688,7 +692,7 @@ class TrainerWorker:
         """The worker's compute is going away (SIGTERM, a termination notice): stop
         claiming and save the running job if a checkpoint fits ``grace_s`` (default
         GRAD_RECLAIM_GRACE_SECONDS); otherwise hand it back at once. Either way the
-        job is reported ``abandoned`` (``compute_reclaimed``) and requeues immediately."""
+        job requeues as ``abandoned`` unless a training spending stop prevents retry."""
         self._shutdown.set()
         state = self._current
         if state is None:
@@ -754,17 +758,24 @@ class TrainerWorker:
     def _hand_back(
         self, state: _JobState, reason: str = "compute_reclaimed", error: str | None = None
     ) -> dict[str, Any]:
-        """Ends the attempt as ``abandoned`` so the job requeues now: one round of retries
-        (``complete_attempts``) and a bounded wait for the step report in flight, so it never
-        holds up a worker whose compute is going away or that must exit."""
+        """Close the attempt with a bounded wait for the last progress reply.
+        Requeue interrupted work unless training must stay stopped for billing."""
         state.handed_back = True
-        state.final_status = "abandoned"
-        payload: dict[str, Any] = {"status": "abandoned", "reason": reason, "tokens_processed": state.max_tokens}
-        if error:
-            payload["error"] = logs.redact_secrets(error)[:4000]
         self.telemetry.set_phase("completing")
         try:
             self._settle_progress(state, quiet=True, timeout=_HAND_BACK_SETTLE_S)
+            payload: dict[str, Any] = {"tokens_processed": state.max_tokens}
+            if state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
+                # The server accepts a checkpoint without an exported artifact.
+                # Abandoning here would let another worker claim the run.
+                state.final_status = "stopped_budget"
+                payload["stop_reason"] = state.stop_reason
+            else:
+                state.final_status = "abandoned"
+                payload["reason"] = reason
+                if error:
+                    payload["error"] = logs.redact_secrets(error)[:4000]
+            payload["status"] = state.final_status
             return self._post(state, "complete", payload, attempts=self.complete_attempts, force=True)
         except LeaseLost:
             return {"job_id": state.job_id, "status": "lease_lost"}

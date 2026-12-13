@@ -566,9 +566,33 @@ class WorkerProtocolTests(unittest.TestCase):
 
                 self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
                 self.assertEqual(runner.exports, 0)
-                self.assertEqual(result["status"], "abandoned")
                 complete, = srv.bodies("complete")
-                self.assertEqual((complete["reason"], complete["tokens_processed"]), ("compute_reclaimed", 100))
+                self.assertEqual(complete["tokens_processed"], 100)
+                self.assertNotIn("upload_id", complete)
+                if reason == "cancelled":
+                    self.assertEqual(result["status"], "abandoned")
+                    self.assertEqual(complete["reason"], "compute_reclaimed")
+                else:
+                    self.assertEqual(result["status"], "stopped_budget")
+                    self.assertEqual(complete["stop_reason"], reason)
+                    self.assertNotIn("reason", complete)
+
+    def test_reclaim_honors_balance_reply_received_during_hand_back(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="j1", attempt=1, max_tokens=300)
+        state.request_stop("reclaimed")
+        state.progress = Future()
+        state.progress.set_result({"should_stop": True, "stop_reason": "insufficient_balance"})
+
+        worker._hand_back(state)
+
+        complete, = srv.bodies("complete")
+        self.assertEqual(state.final_status, "stopped_budget")
+        self.assertEqual(complete["status"], "stopped_budget")
+        self.assertEqual(complete["stop_reason"], "insufficient_balance")
+        self.assertEqual(complete["tokens_processed"], 300)
+        self.assertNotIn("reason", complete)
 
     def test_reclaim_during_cancel_does_not_checkpoint_an_unreported_step(self) -> None:
         srv = self.server(jobs=[train_job()])

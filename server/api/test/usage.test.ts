@@ -233,6 +233,41 @@ describe("usage ledger: incremental billing while a run trains", () => {
     await restarted.close();
   });
 
+  it("keeps a balance stop after an emergency checkpoint without an artifact", async () => {
+    cloud = await startTestCloud();
+    const clock = new ManualClock();
+    t = await makeTestApp({ clock, ...(await cloudBillingDeps(cloud, clock)) });
+    const worker = new FakeWorker(t);
+    const run = await createSftRun(t, { maxCostUsd: 50 });
+    const job = (await worker.claim())!;
+    await worker.progress(job, 1, 1000);
+    cloud.balances.set(WORKSPACE_A, -1);
+    clock.advanceSeconds(31);
+    expect((await worker.heartbeat(job)).body).toMatchObject({
+      should_stop: true,
+      stop_reason: "insufficient_balance",
+    });
+
+    await worker.checkpoint(job, 2, "emergency");
+    const stopped = await worker.complete(job, {
+      status: "stopped_budget",
+      stop_reason: "insufficient_balance",
+      tokens_processed: 1200,
+    });
+    expect(stopped.body).toMatchObject({
+      run: { status: "stopped_balance", tokens_processed: 1200 },
+      artifact: null,
+    });
+    expectTiled(await ledgerOf(run.id), { 1: 1200 });
+    expect(await worker.claim()).toBeNull();
+
+    cloud.balances.set(WORKSPACE_A, 100_000_000_000);
+    clock.advanceSeconds(31);
+    const resumed = await t.json(`/v1/runs/${run.id}/resume`, { body: {} });
+    expect(resumed.status).toBe(200);
+    expect((await worker.claim())?.resume?.step).toBe(2);
+  });
+
   it("stops a run whose workspace ran out of balance, and resumes it after a top-up", async () => {
     cloud = await startTestCloud();
     const clock = new ManualClock();

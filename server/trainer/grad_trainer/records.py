@@ -248,6 +248,10 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
 def coerce_scores(raw: Any) -> dict[str, float]:
     """``{name: number}``, ``[{name, value}]`` or aggregated ``{name: {avg}}`` → ``{name: float}``."""
     out: dict[str, float] = {}
+    # PyArrow represents maps as lists of tuples. Check names before
+    # converting them to strings and inspect only the aggregate we retain.
+    if isinstance(raw, list) and all(isinstance(pair, tuple) and len(pair) == 2 for pair in raw):
+        raw = dict(raw)
     if isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict) and item.get("name"):
@@ -261,6 +265,8 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         return out
     for k, v in raw.items():
         check_content(k)
+        if isinstance(v, list) and all(isinstance(pair, tuple) and len(pair) == 2 for pair in v):
+            v = dict(v)
         check_content(v.get("avg") if isinstance(v, dict) else v)
         if not isinstance(v, bool) and (num := score_value(v)) is not None:
             out[str(k)] = num
