@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- **GRPO validators can no longer stall a training worker:** a `regex` validator's `validator_pattern` now has 2 seconds per model output. A search that takes longer, or that crashes the search, scores 0, and the run fails after five of them with an error naming the pattern. Patterns match as before. The `math` and `choice` validators also score very long or repetitive answers in linear time, with unchanged results.
+- **GRPO `regex` validators are capped at 2 seconds of CPU per model output:** a `validator_pattern` search that uses more scores 0, and the run fails after five of them with an error naming the pattern. Patterns match as before, and a search slowed by a busy host is retried and not counted. The `math` and `choice` validators also score very long or repetitive answers in linear time, with unchanged results.
 - **Helm.** Set `evals.workerImageTag` and `evals.workerImageTagChartVersion` to keep the eval image reference during a compatible API tag change. A different chart version requires a fresh review.
 - **Dataset queues.** Folds, filters and exports now have their own queue gauges and count toward import worker autoscaling and alerts.
 - **Optional Redis startup check.** Set `REDIS_REQUIRED_AT_STARTUP=true` to give Redis or Valkey a 75-second retry window before the API serves requests or starts maintenance. The Docker image allows 200 seconds for startup, as does Helm when the check is enabled.

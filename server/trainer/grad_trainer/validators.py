@@ -11,6 +11,7 @@ import math
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -41,11 +42,16 @@ MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
 # A customer's validator_pattern runs in a helper process (see _BoundedRegex): one search may take
 # this long before it is stopped and scored as no match, and a run fails after this many searches
-# that were stopped or that ended the helper.
+# that the pattern itself made fail (it used the time as CPU, or ran out of CPU or memory).
 REGEX_SEARCH_TIMEOUT_SECONDS = 2.0
 REGEX_MAX_FAILED_SEARCHES = 5
+# A stopped search that used less than this share of the timeout as CPU was starved by the host.
+_REGEX_PATTERN_CPU_SHARE = 0.75
+_REGEX_STARVED_RETRY_FACTOR = 5.0
+_REGEX_MAX_STRAY_EXITS = 3
 _REGEX_HELPER_START_SECONDS = 30.0
 _REGEX_HELPER_MEMORY_BYTES = 1 << 30
+_REGEX_HELPER_MEMORY_EXIT = 77
 _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
@@ -146,54 +152,62 @@ def _read_brace_group(text: str, start: int) -> tuple[str, int] | None:
     return None
 
 
-def _last_closed_brace_group(text: str, starts: set[int]) -> tuple[int, int] | None:
-    """The last ``{`` in ``starts`` that closes and the index of its ``}``, found in one pass.
-
-    Every scan ``_read_brace_group`` would make from one of ``starts`` visits the same braces as
-    the scan from the first of them. Other braces are only counted, so memory grows with the
-    number of ``starts`` and not with the nesting of the text."""
-    best: tuple[int, int] | None = None
-    depth = 0
-    open_starts: list[tuple[int, int]] = []
-    for match in _BRACE_TOKEN_RE.finditer(text, min(starts)):
-        token = match.group()
-        if token == "{":
-            depth += 1
-            if match.start() in starts:
-                open_starts.append((match.start(), depth))
-        elif token == "}" and depth:
-            if open_starts and open_starts[-1][1] == depth:
-                start = open_starts.pop()[0]
-                if best is None or start > best[0]:
-                    best = (start, match.start())
-            depth -= 1
-    return best
-
-
 def _extract_last_boxed(text: str) -> str | None:
+    """The answer of the last ``\\boxed`` that has one, in one pass and constant memory.
+
+    Only the newest ``\\boxed{`` still open can become the answer: an older one can close only
+    after it, and then starts earlier. So one open group is tracked, with ``_read_brace_group``'s
+    rules, and the scan from an older group reads the same braces as a scan from a newer one."""
     n = len(text)
-    candidates: list[int] = []
-    for match in _BOXED_RE.finditer(text):
-        pos = match.end()
-        while pos < n and text[pos].isspace():
-            pos += 1
-        if pos < n:
-            candidates.append(pos)
-    braces = {pos for pos in candidates if text[pos] == "{"}
-    closed = _last_closed_brace_group(text, braces) if braces else None
-    # The last \boxed that yields an answer wins, so look from the end and stop at the first.
-    for pos in reversed(candidates):
-        if pos in braces:
-            if closed is not None and pos == closed[0]:
-                return text[pos + 1 : closed[1]]
-            continue
-        end = pos
-        while end < n and not text[end].isspace():
-            end += 1
-        token = text[pos:end].rstrip(".,;")
-        if token:
-            return token
-    return None
+    best: tuple[int, int | None] | None = None  # where the answer starts; its "}", or None for the bare form
+    boxed = _BOXED_RE.finditer(text)
+
+    def next_brace_start() -> int | None:
+        """The next ``\\boxed{`` brace; bare forms (``\\boxed 42``) on the way are judged here."""
+        nonlocal best
+        for match in boxed:
+            pos = match.end()
+            while pos < n and text[pos].isspace():
+                pos += 1
+            if pos < n and text[pos] == "{":
+                return pos
+            end = pos
+            while end < n and text[end] in ".,;":
+                end += 1
+            if end < n and not text[end].isspace() and (best is None or pos > best[0]):
+                best = (pos, None)
+        return None
+
+    upcoming = next_brace_start()
+    if upcoming is not None:
+        opened: int | None = None
+        depth = 0
+        for match in _BRACE_TOKEN_RE.finditer(text, upcoming):
+            token = match.group()
+            if token == "{":
+                depth += 1
+                while upcoming is not None and upcoming < match.start():
+                    upcoming = next_brace_start()
+                if upcoming == match.start():
+                    opened, depth = upcoming, 1
+                    upcoming = next_brace_start()
+            elif token == "}" and opened is not None:
+                depth -= 1
+                if depth == 0:
+                    if best is None or opened > best[0]:
+                        best = (opened, match.start())
+                    opened = None
+            if opened is None and upcoming is None:
+                break
+    if best is None:
+        return None
+    start, close = best
+    if close is not None:
+        return text[start + 1 : close]
+    end = start
+    while end < n and not text[end].isspace():
+        end += 1
+    return text[start:end].rstrip(".,;")
 
 
 def extract_math_answer(text: str) -> str:
@@ -465,11 +479,13 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
     return False
 
 
-# argv: the CPU seconds one search may use and the address-space limit in bytes.
-# The helper ends itself when the worker is gone: on Linux the kernel kills it (PR_SET_PDEATHSIG),
-# and everywhere a search that outlives its CPU allowance gets SIGXCPU.
+# argv: the CPU seconds one search may use and the address-space limit in bytes. Every reply is
+# one byte and the CPU seconds the helper has used so far.
+# The helper does not outlive its use: on Linux the kernel kills it when the thread that started
+# it exits (PR_SET_PDEATHSIG), which includes the worker dying, and everywhere a search that
+# outlives its CPU allowance gets SIGXCPU.
 _REGEX_HELPER = """
-import re, struct, sys, time
+import os, re, struct, sys, time
 cpu_seconds, memory_bytes = int(sys.argv[1]), int(sys.argv[2])
 def limit(name, want):
     try:
@@ -492,30 +508,47 @@ def frame():
     if len(head) < 4:
         sys.exit(0)
     return inp.read(struct.unpack(">I", head)[0]).decode("utf-8", "surrogatepass")
+def reply(kind):
+    out.write(kind + struct.pack(">d", time.process_time()))
+    out.flush()
 compiled = re.compile(frame())
-out.write(b"R")
-out.flush()
+reply(b"R")
 while True:
     text = frame()
     limit("RLIMIT_CPU", int(time.process_time()) + cpu_seconds)
-    out.write(b"1" if compiled.search(text) else b"0")
-    out.flush()
-"""
+    try:
+        found = compiled.search(text)
+    except MemoryError:
+        os._exit(%d)
+    reply(b"1" if found else b"0")
+""" % _REGEX_HELPER_MEMORY_EXIT
+
+_STARVED = object()
 
 
 class _BoundedRegex:
-    """Scores with a customer's pattern in a helper process, under a wall-clock limit.
+    """Scores with a customer's pattern in a helper process, under a time limit.
 
     Python ``re`` has no timeout and holds the GIL, so a pattern that backtracks without end
     (``(a+)+$``) would hold the training worker and its GPU. The helper runs the same ``re``
-    engine, so matches are unchanged. A search over the limit is stopped by killing the helper;
-    that search, or one that ends the helper some other way, is logged and scored as no match,
-    and after ``REGEX_MAX_FAILED_SEARCHES`` of them the run fails."""
+    engine, so matches are unchanged. A search over the limit is stopped by killing the helper
+    and scored as no match. It counts against the pattern only when the pattern is to blame: the
+    helper used the time as CPU, or hit its CPU or memory limit. After
+    ``REGEX_MAX_FAILED_SEARCHES`` of those the run fails. A search the host starved of CPU is
+    tried once more with a longer limit and never counted.
+
+    A run that works without the helper keeps working: when the helper cannot be started, or
+    keeps ending for reasons the pattern does not explain, searches run in this process, without
+    a limit, as they did before the helper existed."""
 
     def __init__(self, pattern: str, timeout: float = REGEX_SEARCH_TIMEOUT_SECONDS) -> None:
         self._pattern = pattern
         self._timeout = timeout
         self._proc: subprocess.Popen[bytes] | None = None
+        self._helper_cpu = 0.0
+        self._starved_cpu = 0.0
+        self._stray_exits = 0
+        self._inline: re.Pattern[str] | None = None
         self._lock = threading.Lock()
         self.failed_searches = 0
 
@@ -524,48 +557,119 @@ class _BoundedRegex:
 
     def search(self, text: str) -> bool:
         with self._lock:
-            while True:
-                reused = self._proc is not None
-                if not reused:
-                    self._start()
-                reply = self._exchange(text, time.monotonic() + self._timeout)
-                if reply in (b"0", b"1"):
-                    return reply == b"1"
-                self._stop()
-                if reply is None:
-                    return self._failed(text, f"took longer than {self._timeout:g}s", None)
-                if not reused:
-                    return self._failed(text, "ended the search process", reply)
-                # The helper had ended since the last search: this one gets a new helper.
+            self._starved_cpu = 0.0
+            found = self._ask(text, self._timeout, retry=True)
+            if found is _STARVED:
+                found = self._ask(text, self._timeout * _REGEX_STARVED_RETRY_FACTOR, retry=False)
+            return found is True
 
     def close(self) -> None:
         """Ends the helper process; a later search starts a new one."""
         with self._lock:
             self._stop()
 
-    def _failed(self, text: str, reason: str, cause: BaseException | bytes | None) -> bool:
-        self.failed_searches += 1
+    def _ask(self, text: str, timeout: float, *, retry: bool) -> object:
+        """True or False from one search, or ``_STARVED`` when it should be tried again."""
+        if self._proc is not None and self._proc.poll() is not None:
+            self._stop()  # it ended since the last search
+        if self._proc is None and self._inline is None:
+            self._start()
+        if self._inline is not None:
+            return self._inline.search(text) is not None
+        deadline = time.monotonic() + timeout
+        reply, sent = self._exchange(text, deadline)
+        if reply is not None and not sent:
+            # The helper was gone before it had the whole output, so nothing was searched:
+            # a new helper gets it once, with the time already spent still counted.
+            self._stop()
+            restarting = time.monotonic()
+            self._start()
+            if self._inline is not None:
+                return self._inline.search(text) is not None
+            reply, _ = self._exchange(text, deadline + time.monotonic() - restarting)
+        if isinstance(reply, bytes) and len(reply) == 9 and reply[:1] in (b"0", b"1"):
+            self._helper_cpu = struct.unpack(">d", reply[1:])[0]
+            self._stray_exits = 0
+            return reply[:1] == b"1"
+
+        started_with = self._helper_cpu
+        exit_code, cpu = self._stop()
+        used = None if cpu is None else max(0.0, cpu - started_with)
+        if reply is None and used is not None:
+            used += self._starved_cpu  # what the first try of this output used counts too
+            if used >= _REGEX_PATTERN_CPU_SHARE * self._timeout:
+                return self._failed(text, f"used {used:.1f}s of CPU without finishing")
+            self._starved_cpu = used
+        if reply is None:
+            self._warn(
+                "GRPO validator_pattern search ran out of time without using it as CPU, so the host is short of CPU; "
+                + ("trying it once more" if retry else "scored as no match")
+                + ", not counted against the pattern",
+                text,
+                wall_seconds=timeout,
+                cpu_seconds=used,
+            )
+            return _STARVED if retry else False
+        if exit_code == -signal.SIGXCPU:
+            return self._failed(text, "used more CPU than one search is allowed")
+        if exit_code == _REGEX_HELPER_MEMORY_EXIT:
+            return self._failed(text, "ran out of memory")
+        self._stray_exits += 1
+        self._warn(
+            "GRPO regex validator's helper process ended during a search for a reason the pattern does not explain; "
+            "scored as no match, not counted against the pattern",
+            text,
+            exit_code=exit_code,
+            error=repr(reply) if isinstance(reply, BaseException) else None,
+            stray_exits=self._stray_exits,
+        )
+        if self._stray_exits >= _REGEX_MAX_STRAY_EXITS:
+            self._search_in_process(f"its helper process ended {self._stray_exits} times in a row", None)
+        return False
+
+    def _warn(self, msg: str, text: str, **fields: Any) -> None:
         logs.log(
             "warn",
-            f"GRPO validator_pattern search {reason}; scored as no match",
+            msg,
             validator_pattern=self._pattern,
             timeout_seconds=self._timeout,
-            failed_searches=self.failed_searches,
             output_chars=len(text),
-            error=repr(cause) if isinstance(cause, BaseException) else None,
+            **fields,
+        )
+
+    def _failed(self, text: str, reason: str) -> bool:
+        self.failed_searches += 1
+        self._warn(
+            f"GRPO validator_pattern search {reason}; scored as no match",
+            text,
+            failed_searches=self.failed_searches,
         )
         if self.failed_searches >= REGEX_MAX_FAILED_SEARCHES:
             raise RecipeConfigError(
                 f"validator_pattern {self._pattern!r} could not be searched on {self.failed_searches} model outputs "
                 f"(the last search {reason}). Simplify it: nested repeats such as (a+)+ backtrack without end."
-            ) from (cause if isinstance(cause, BaseException) else None)
+            )
         return False
 
+    def _search_in_process(self, reason: str, cause: BaseException | None) -> None:
+        """Gives up on the helper for the rest of this scorer's life, as loudly as a log line can."""
+        self._inline = re.compile(self._pattern)
+        logs.log(
+            "warn",
+            f"GRPO regex validator cannot use its helper process ({reason}): validator_pattern searches "
+            "now run in the worker WITHOUT A TIME LIMIT for the rest of this run",
+            validator_pattern=self._pattern,
+            error=None if cause is None else repr(cause),
+        )
+
     def _start(self) -> None:
+        """Starts the helper, or switches to searching in this process when that fails."""
         cpu_seconds = math.ceil(self._timeout) + 2
         try:
+            # -P -s -S: only the standard library, and not the working directory. Not -I, which
+            # would also ignore a PYTHONHOME this install may need to start at all.
             self._proc = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", _REGEX_HELPER]
+                [sys.executable, "-P", "-s", "-S", "-c", _REGEX_HELPER]
                 + [str(cpu_seconds), str(_REGEX_HELPER_MEMORY_BYTES)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -576,20 +680,22 @@ class _BoundedRegex:
             os.set_blocking(self._proc.stdin.fileno(), False)
         except OSError as exc:
             self._stop()
-            raise RuntimeError(f"Could not start the GRPO regex validator's helper process: {exc}") from exc
-        reply = self._exchange(self._pattern, time.monotonic() + _REGEX_HELPER_START_SECONDS)
-        if reply != b"R":
-            self._stop()
-            raise RuntimeError(
-                "The GRPO regex validator's helper process did not become ready: "
-                + ("it timed out." if reply is None else f"it ended ({reply!r}).")
-            ) from (reply if isinstance(reply, BaseException) else None)
+            return self._search_in_process("it could not be started", exc)
+        reply, _ = self._exchange(self._pattern, time.monotonic() + _REGEX_HELPER_START_SECONDS)
+        if not (isinstance(reply, bytes) and len(reply) == 9 and reply[:1] == b"R"):
+            exit_code, _ = self._stop()
+            return self._search_in_process(
+                "it did not become ready: " + ("timed out" if reply is None else f"exit code {exit_code}"),
+                reply if isinstance(reply, BaseException) else None,
+            )
+        self._helper_cpu = struct.unpack(">d", reply[1:])[0]
 
-    def _exchange(self, text: str, deadline: float) -> bytes | BaseException | None:
-        """Sends one frame and returns the helper's one-byte reply, under one deadline.
+    def _exchange(self, text: str, deadline: float) -> tuple[bytes | BaseException | None, bool]:
+        """Sends one frame and returns the helper's reply, under one deadline, and whether the
+        whole frame was sent.
 
-        None when the deadline passed; ``b""`` or the error when the helper ended or could not be
-        reached. Nothing raised by the pipes or the wait leaves this method."""
+        The reply is None when the deadline passed, and ``b""`` or the error when the helper ended
+        or could not be reached. Nothing raised by the pipes or the wait leaves this method."""
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         data = text.encode("utf-8", "surrogatepass")
         pending = memoryview(struct.pack(">I", len(data)) + data)
@@ -597,21 +703,23 @@ class _BoundedRegex:
             write_fd, read_fd = self._proc.stdin.fileno(), self._proc.stdout.fileno()
             while pending:
                 if not _wait_for(write_fd, select.POLLOUT, deadline):
-                    return None
+                    return None, False
                 try:
                     pending = pending[os.write(write_fd, pending) :]
                 except BlockingIOError:
                     continue
             if not _wait_for(read_fd, select.POLLIN, deadline):
-                return None
-            return os.read(read_fd, 1)
+                return None, True
+            return os.read(read_fd, 9), True
         except Exception as exc:  # a closed pipe, or a wait this platform cannot do
-            return exc
+            return exc, not pending
 
-    def _stop(self) -> None:
+    def _stop(self) -> tuple[int | None, float | None]:
+        """Kills the helper. Returns its exit code (negative for a signal) and the CPU seconds it
+        used in its life, each None when not known."""
         proc, self._proc = self._proc, None
         if proc is None:
-            return
+            return None, None
         proc.kill()
         for stream in (proc.stdin, proc.stdout):
             try:
@@ -619,7 +727,15 @@ class _BoundedRegex:
                     stream.close()
             except OSError:
                 pass
-        proc.wait()
+        if proc.returncode is None:
+            try:
+                _, status, usage = os.wait4(proc.pid, 0)
+            except (AttributeError, OSError):  # no wait4, or something else collected it
+                proc.wait()
+            else:
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                return proc.returncode, usage.ru_utime + usage.ru_stime
+        return proc.returncode, None
 
     def __del__(self) -> None:
         try:
