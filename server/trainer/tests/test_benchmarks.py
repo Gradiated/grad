@@ -175,6 +175,10 @@ class TransformTests(unittest.TestCase):
             benchmarks.to_record("mmlu", {"question": "q"}, 3)
         with self.assertRaisesRegex(SourceUnavailableError, "missing field 'question'"):
             benchmarks.to_record("gsm8k", {"answer": "42"}, 0)
+        with self.assertRaisesRegex(SourceUnavailableError, "missing field 'choices' in 'mc1_targets'"):
+            benchmarks.to_record("truthfulqa_mc1", {"mc1_targets": {}}, 0)
+        with self.assertRaisesRegex(SourceUnavailableError, "missing field 'label' in 'choices'"):
+            benchmarks.to_record("arc_easy", {"choices": {}}, 0)
         with mock.patch.dict(benchmarks.TRANSFORMS, {"gsm8k": mock.Mock(side_effect=KeyError("private-key"))}):
             with self.assertRaisesRegex(SourceUnavailableError, "KeyError") as error:
                 benchmarks.to_record("gsm8k", {}, 0)

@@ -50,7 +50,7 @@ class ImportRunnerTests(TempDirCase):
         import pyarrow.parquet as pq
 
         path = self.tmpdir() / "scores.parquet"
-        scores = {"helpfulness": {"avg": 0.75, "comment": b"unused"}}
+        scores = {"helpfulness": {"avg": 0.75, "comment": b"unused"}, "debug": [b"unused"]}
         pq.write_table(pa.Table.from_pylist([{"prompt": "keep", "scores": scores}]), path)
         summary, batches = self.run_import({"kind": "file", "path": str(path)})
         self.assertEqual(summary.records, 1, summary.errors)
@@ -114,7 +114,7 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual(batches[0][0]["id"], span.hex())
         for field in ("spanId", "traceId"):
             self.assertEqual(import_runner.parse_row({
-                field: b"bad", "attributes": {"gen_ai.prompt.0.content": "q"},
+                field: [b"bad"], "attributes": {"gen_ai.prompt.0.content": "q"},
             }), (None, "binary_content"))
 
         row = {"attributes": [("gen_ai.prompt.0", {"content": "q"}),
@@ -139,6 +139,27 @@ class ImportRunnerTests(TempDirCase):
             attrs = {"gen_ai.prompt.0.content": "q", field: {"bytesValue": "YQ=="}}
             self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel", decoded_json=True),
                              (None, reason))
+
+    def test_otel_parquet_binary_ids_preserve_ascii_hex_and_opaque_bytes(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "binary-ids.parquet"
+        trace = b"0af7651916cd43dd8448eb211c80319c"
+        span = b"b7ad6b7169203331"
+        attrs = {"gen_ai.prompt.0.content": "q"}
+        pairs = [(trace, span), (b"\x00\xff", b"raw"), (b"a" * 16, b"b" * 8), (b"x" * 32, b"z" * 16)]
+        pq.write_table(pa.Table.from_pylist([
+            {"trace_id": t, "span_id": s, "attributes": attrs} for t, s in pairs
+        ]), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual((summary.records, summary.skipped), (4, 0), summary.errors)
+        expected = [(trace.decode(), span.decode()), *((t.hex(), s.hex()) for t, s in pairs[1:])]
+        self.assertEqual([(r["session_id"], r["id"]) for batch in batches for r in batch], expected)
+        row = {"traceId": memoryview(trace), "spanId": bytearray(span), "attributes": attrs}
+        record, error = import_runner.parse_row(row, "otel")
+        self.assertIsNone(error)
+        self.assertEqual((record["session_id"], record["id"]), expected[0])
 
     def test_otel_binary_int_values_are_never_cast_to_prompt_text(self) -> None:
         for data in (b"123", b"private"):

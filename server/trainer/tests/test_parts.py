@@ -126,6 +126,14 @@ class PartWriterTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in segments.read_records(io.BytesIO(self.parts[0][1]))], ["ok"])
         self.assertEqual((w.dropped, w.reasons), (1, ["invalid record: a number is NaN or infinite"]))
 
+    def test_cyclic_metadata_is_not_reported_as_a_nonfinite_number(self) -> None:
+        writer = self.writer()
+        metadata = {}
+        metadata["cycle"] = metadata
+        writer.write([{"messages": MSG, "metadata": metadata}])
+        writer.close()
+        self.assertEqual(writer.reasons, ["invalid record: not JSON serializable"])
+
     def test_the_schema_is_the_apis(self) -> None:
         self.assertIsNone(record_error({"id": "x", "messages": MSG, "scores": {"q": 1}, "metadata": {"a": [1]}}))
         self.assertIn("scores", record_error({"scores": {"q": "high"}}) or "")

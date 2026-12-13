@@ -13,6 +13,7 @@ Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, 
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -364,8 +365,13 @@ def _otel_model(attrs: dict[str, Any]) -> Any:
 
 
 def _otel_id(value: Any, width: int) -> str:
-    if isinstance(value, (bytes, bytearray, memoryview)) and len(value) == width:
-        return value.hex()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # Arrow binary may hold the wire ID or its ASCII hex representation.
+        # Only the latter is twice the wire width. Keep opaque IDs losslessly.
+        raw = bytes(value)
+        if len(raw) == 2 * width and re.fullmatch(rb"[0-9a-fA-F]+", raw):
+            return raw.decode("ascii")
+        return raw.hex()
     check_content(value)
     return str(value)
 

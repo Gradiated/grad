@@ -717,7 +717,7 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(worker.run_once()["status"], "lease_lost")
         self.assertEqual(srv.bodies("complete"), [])
 
-    def test_tracker_sees_preemption_while_hand_back_waits_for_progress(self) -> None:
+    def test_tracker_sees_spending_stop_after_hand_back_waits_for_progress(self) -> None:
         for expired in (False, True):
             with self.subTest(expired=expired):
                 srv = self.server(jobs=[train_job()])
@@ -747,6 +747,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
                     def drain(timeout):
                         draining.set()
+                        pending.set_result({"should_stop": True, "stop_reason": "insufficient_balance"})
                         return wait(timeout=timeout)
 
                     state.hand_back_done.wait = drain
@@ -759,18 +760,15 @@ class WorkerProtocolTests(unittest.TestCase):
                         raise worker_module.LeaseLost()
                     raise AssertionError("hand-back did not start")
 
-                def finish(status):
-                    pending.set_result({"should_stop": True, "stop_reason": "insufficient_balance"})
-
                 with mock.patch.object(pending, "result", side_effect=delayed), mock.patch.object(
                     worker, "_post", side_effect=observe
                 ), mock.patch.object(worker, "_train", side_effect=interrupt), mock.patch.object(
-                    worker_module.Loggers, "finish", side_effect=finish
+                    worker_module.Loggers, "finish"
                 ) as tracker:
                     self.assertEqual(worker.run_once()["status"], "handed_back")
                     self.assertTrue(completed.is_set())
 
-                tracker.assert_called_once_with("abandoned")
+                tracker.assert_called_once_with("stopped_budget")
                 complete, = srv.bodies("complete")
                 self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
 

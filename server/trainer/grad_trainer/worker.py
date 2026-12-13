@@ -444,6 +444,7 @@ class _JobState:
     auth_error: WorkerAuthError | None = None
     max_tokens: int = 0
     final_status: str = "failed"
+    hand_back_trackers: Loggers | None = None
     # Lifecycle: the phase last reported (and when), log line numbering, step/checkpoint timing.
     phase: str | None = None
     phase_at: float | None = None
@@ -476,7 +477,7 @@ class _JobState:
     completing: bool = False
 
     def mark_hand_back(self) -> None:
-        # Training can reach trackers.finish as soon as it sees handed_back.
+        # Default to preemption until the final progress reply settles.
         self.final_status = "abandoned"
         self.handed_back = True
 
@@ -1241,6 +1242,11 @@ class TrainerWorker:
                 self._current = None
             if not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
                 state.wait_for_hand_back()
+            # A late progress reply can turn a preemption into a spending
+            # stop. Report the same outcome to trackers and telemetry.
+            if state.hand_back_trackers is not None:
+                trackers, state.hand_back_trackers = state.hand_back_trackers, None
+                trackers.finish(state.final_status)
             self.telemetry.observe_job(kind, state.final_status)
             self.telemetry.set_phase("idle")
             self.client.traceparent = None
@@ -1474,7 +1480,10 @@ class TrainerWorker:
             return self._hand_back(state)
         finally:
             self._settle_progress(state, quiet=True)  # its trackers.log goes before finish
-            trackers.finish(state.final_status)
+            if state.handed_back:
+                state.hand_back_trackers = trackers
+            else:
+                trackers.finish(state.final_status)
 
     def _train(
         self,

@@ -271,12 +271,13 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         check_content(k)
         if isinstance(v, list) and all(isinstance(pair, tuple) and len(pair) == 2 for pair in v):
             v = dict(v)
-        check_content(v.get("avg") if isinstance(v, dict) else v)
+        if isinstance(v, dict):
+            v = v.get("avg")
+        if isinstance(v, (list, tuple, dict)):
+            continue  # Non-scalar debug data is never a score.
+        check_content(v)
         if not isinstance(v, bool) and (num := score_value(v)) is not None:
             out[str(k)] = num
-        elif isinstance(v, dict) and not isinstance(v.get("avg"), bool):
-            if (num := score_value(v.get("avg"))) is not None:
-                out[str(k)] = num
     return out
 
 

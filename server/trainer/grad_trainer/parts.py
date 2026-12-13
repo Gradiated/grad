@@ -144,7 +144,7 @@ class PartWriter:
             if len(self.reasons) < MAX_REASONS:
                 if isinstance(exc, RecursionError):
                     reason = "nested too deeply for JSON"
-                elif isinstance(exc, ValueError):
+                elif isinstance(exc, ValueError) and str(exc).startswith("Out of range float values"):
                     reason = "a number is NaN or infinite"
                 else:
                     reason = "not JSON serializable"

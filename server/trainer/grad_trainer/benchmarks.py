@@ -256,6 +256,10 @@ def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
         detail = type(exc).__name__
         if isinstance(exc, KeyError) and exc.args and type(exc.args[0]) is str and exc.args[0] in _BENCHMARK_FIELDS:
             detail = f"missing field '{exc.args[0]}'"
+            if name == "truthfulqa_mc1" and exc.args[0] in ("choices", "labels"):
+                detail += " in 'mc1_targets'"
+            elif name in ("arc_challenge", "arc_easy", "openbookqa", "commonsense_qa") and exc.args[0] in ("label", "text"):
+                detail += " in 'choices'"
         raise SourceUnavailableError(
             f"Benchmark '{name}' has an invalid benchmark row at index {index} ({detail}). "
             "Check the expected columns and values against the pinned revision."
