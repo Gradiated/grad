@@ -215,13 +215,17 @@ def _parquet_rows(path: Path) -> Iterator[Row]:
     except Exception as exc:
         raise SourceUnavailableError(f"{path.name} is not a valid Parquet file: {exc}") from exc
     index = 0
-    metadata = table.schema_arrow.field("metadata") if "metadata" in table.schema_arrow.names else None
-    metadata_map = metadata is not None and pa.types.is_map(metadata.type)
+    maps = [
+        field.name for field in table.schema_arrow
+        if field.name in ("metadata", "scores", "metrics") and pa.types.is_map(field.type)
+        and (pa.types.is_string(field.type.key_type) or pa.types.is_large_string(field.type.key_type))
+    ]
     for batch in table.iter_batches(batch_size=1024):
         for row in batch.to_pylist():
             # An empty Arrow map and an ordinary empty list both decode as [].
-            if metadata_map and row.get("metadata") == []:
-                row["metadata"] = {}
+            for name in maps:
+                if row.get(name) is not None and (name != "metadata" or row[name] == []):
+                    row[name] = dict(row[name])
             yield f"row {index}", row, None
             index += 1
 
@@ -564,6 +568,9 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
                 record = benchmarks.to_record(str(benchmark), _BenchmarkRow(row), index)
             except BinaryContentError:
                 yield f"row {index}", None, "binary content in benchmark input"
+                continue
+            except benchmarks.InvalidBenchmarkRow:
+                yield f"row {index}", None, "invalid benchmark row"
                 continue
             yield f"row {index}", record, None
             continue

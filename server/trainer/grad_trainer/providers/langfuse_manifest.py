@@ -16,7 +16,7 @@ from ..errors import InvalidManifestError, SourceUnavailableError
 from ..records import contains_binary
 from ..sources import Row, file_rows, json_safe, metadata_fields, model_label_error
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import LangfuseProvider, _fields
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -178,16 +178,29 @@ class LangfuseManifestProvider(LangfuseProvider):
         return None
 
 
+# Retain unused export columns in the raw payload with binary size markers.
+_OBJECT_FIELDS = {
+    "id", "uuid", "score_id", "traceId", "trace_id", "project_id", "timestamp",
+    "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
+}
+_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {"dataType"}) | {
+    "input", "output", "scores", "type", "version", "release", "tags", "environment", "name",
+    "inputUsage", "outputUsage", "totalUsage", "inputCost", "outputCost",
+}
+_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type", "name", "value", "string_value"}
+
+
 def _parquet_object(row: Raw, table: str, at: str) -> Raw:
     if contains_binary(row):
         try:
             metadata = metadata_fields(row.get("metadata"))
         except ValueError:
             raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
-        labels = (row.get("model"), row.get("provided_model_name"))
-        if contains_binary(labels) or model_label_error(_fields(metadata)):
+        model = _field(row, "model")
+        if table == "observations_v2" and (contains_binary(model) or model_label_error(_fields(metadata))):
             raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
-        if contains_binary({k: v for k, v in row.items() if k != "metadata"}):
+        mapped = _SCORE_FIELDS if table == "scores" else _OBSERVATION_FIELDS
+        if any(contains_binary(_field(row, key)) for key in mapped):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
             row = json_safe(row)

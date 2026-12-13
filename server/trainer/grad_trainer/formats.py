@@ -201,7 +201,9 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        if isinstance(val, dict):
+        if name in ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name"):
+            out[name] = _otlp_value(val)
+        elif isinstance(val, dict):
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
             for i, item in enumerate(val):
@@ -285,15 +287,25 @@ def otel_model(attrs: dict[str, Any]) -> Any:
     return attrs.get("gen_ai.request.model") or attrs.get("gen_ai.response.model") or attrs.get("llm.model_name")
 
 
+def _otel_id(value: Any, width: int) -> str:
+    if isinstance(value, (bytes, bytearray, memoryview)) and len(value) == width:
+        return value.hex()
+    check_content(value)
+    return str(value)
+
+
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}
-    session = attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId")
+    session = attrs.get("session.id") or attrs.get("gen_ai.conversation.id")
     if session:
+        check_content(session)
         record["session_id"] = str(session)
+    elif trace := row.get("trace_id") or row.get("traceId"):
+        record["session_id"] = _otel_id(trace, 16)
     span = row.get("span_id") or row.get("spanId")
     if span:
-        record["id"] = str(span)
+        record["id"] = _otel_id(span, 8)
     model = otel_model(attrs)
     record["metadata"] = record_metadata("otel", model=str(model) if model else None)
     return record

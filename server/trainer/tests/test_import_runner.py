@@ -15,6 +15,51 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_arrow_span_ids_are_hex_and_model_validation_precedes_flattening(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "spans.parquet"
+        trace = bytes(range(16))
+        span = bytes(range(8))
+        attrs = pa.array([[("gen_ai.prompt.0.content", "q")]], type=pa.map_(pa.string(), pa.string()))
+        pq.write_table(pa.table({
+            "trace_id": pa.array([trace], type=pa.binary(16)),
+            "span_id": pa.array([span], type=pa.binary(8)),
+            "attributes": attrs,
+        }), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(summary.records, 1, summary.errors)
+        self.assertEqual(batches[0][0]["session_id"], trace.hex())
+        self.assertEqual(batches[0][0]["id"], span.hex())
+        for field in ("spanId", "traceId"):
+            self.assertEqual(import_runner.parse_row({
+                field: b"bad", "attributes": {"gen_ai.prompt.0.content": "q"},
+            }), (None, "binary_content"))
+
+        row = {"attributes": [("gen_ai.prompt.0", {"content": "q"}),
+                              ("gen_ai.request.model", {"data": b"private"})]}
+        self.assertEqual(import_runner.parse_row(row), (None, "binary_model_label"))
+
+    def test_parquet_numeric_maps_and_langsmith_metadata_fallback(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "data.parquet"
+        values = pa.array([[("accuracy", 0.9)]], type=pa.map_(pa.string(), pa.float64()))
+        pq.write_table(pa.table({"prompt": ["q"], "scores": values, "metrics": values}), path)
+        _, batches = self.run_import({"kind": "file", "path": str(path)})
+        for field in ("scores", "metrics"):
+            self.assertEqual(batches[0][0][field], {"accuracy": 0.9})
+
+        pq.write_table(pa.table({
+            "inputs": ["q"], "metadata": pa.array([[]], type=pa.map_(pa.string(), pa.string())),
+            "extra": [{"metadata": {"thread_id": "keep", "ls_model_name": "model"}}],
+        }), path)
+        _, batches = self.run_import({"kind": "file", "path": str(path)}, connector="langsmith")
+        self.assertEqual(batches[0][0]["session_id"], "keep")
+        self.assertEqual(batches[0][0]["metadata"]["model"], "model")
+
     def test_only_selected_model_labels_reject_binary_values(self) -> None:
         attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": "keep", "gen_ai.response.model": b"unused"}
         for connector, row in [
@@ -230,6 +275,8 @@ class ImportRunnerTests(TempDirCase):
 
     def test_hub_map_values_and_benchmark_content_are_checked_before_conversion(self) -> None:
         for options, rows, error in [
+            ({"benchmark": "mmlu"}, [{"question": "bad", "choices": ["a", "b"], "answer": 3},
+                                    {"question": "q", "choices": ["a", "b"], "answer": 1}], "invalid benchmark row"),
             ({}, [{"prompt": "q", "metadata": [("model", b"private")]},
                   {"prompt": "q", "metadata": [("photo", b"abc")]}], "binary model label"),
             ({"benchmark": "mmlu"}, [{"question": b"private", "choices": ["a", "b"], "answer": 1},

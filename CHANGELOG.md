@@ -8,7 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - **Training workers.** Skip final export when the worker loses its lease during a progress report.
-- **Hugging Face and Parquet imports.** Grad skips rows with binary model labels or training content. Other metadata bytes become size markers. Langfuse export syncs reject invalid binary records before advancing the cursor.
+- **Hugging Face and Parquet imports.** Grad skips binary training content and model labels, preserves OpenTelemetry trace and span IDs as hex, and replaces unrelated media bytes with size markers. Langfuse export syncs still reject invalid mapped fields.
 - **Helm.** Set `evals.workerImageTag` and `evals.workerImageTagChartVersion` to keep the eval image reference during a compatible API tag change. A different chart version requires a fresh review.
 - **Dataset queues.** Folds, filters and exports now have their own queue gauges and count toward import worker autoscaling and alerts.
 - **Optional Redis startup check.** Set `REDIS_REQUIRED_AT_STARTUP=true` to give Redis or Valkey a 75-second retry window before the API serves requests or starts maintenance. The Docker image allows 200 seconds for startup, as does Helm when the check is enabled.

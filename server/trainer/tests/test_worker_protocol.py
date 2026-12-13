@@ -416,9 +416,72 @@ class WorkerProtocolTests(unittest.TestCase):
 
         self.assertEqual(waited_for_checkpoint, [True])
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [last_step])
+        self.assertEqual(srv.bodies("checkpoints")[0]["metadata"]["attempt_tokens"], last_step * 100)
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
         self.assertEqual(result["status"], "abandoned")
         self.assertEqual(runner.exports, 0)
+
+    def test_reclaim_interrupts_a_progress_wait_already_in_flight(self) -> None:
+        worker = self.worker(self.server(jobs=[]), StubRunner())
+        pending = Future()
+        state = worker_module._JobState(job_id="job", attempt=1, progress=pending)
+        wait = threading.Event.wait
+
+        def reclaim(event, timeout=None):
+            if event is state.progress_waiter:
+                state.reclaim_deadline = time.monotonic() + 30
+                state.request_stop("reclaimed")
+                self.assertTrue(event.is_set())
+            return wait(event, timeout)
+
+        with mock.patch.object(threading.Event, "wait", reclaim):
+            worker._settle_progress(state)
+        self.assertIs(state.progress, pending)
+        pending.set_result({})
+        worker._settle_progress(state)
+        self.assertIsNone(state.progress)
+
+    def test_reclaim_before_evaluation_and_after_last_step_bounds_progress_wait(self) -> None:
+        for before_eval in (True, False):
+            with self.subTest(before_eval=before_eval):
+                srv = self.server(jobs=[train_job()])
+                runner = StubRunner(steps=2, checkpoint_at=None)
+                worker = self.worker(srv, runner, heartbeat_interval_s=60)
+                run = runner.run
+                waits = []
+
+                def delayed(timeout=None):
+                    waits.append(timeout)
+                    raise TimeoutError
+
+                def reclaim(*args, callbacks, **kwargs):
+                    phase = callbacks.on_phase
+
+                    def enter(name, step):
+                        if name == "evaluating":
+                            if not before_eval:
+                                return
+                            worker.request_shutdown(grace_s=30)
+                        phase(name, step)
+
+                    callbacks.on_phase = enter
+                    result = run(*args, callbacks=callbacks, **kwargs)
+                    if not before_eval:
+                        worker.request_shutdown(grace_s=30)
+                    return result
+
+                pending = Future()
+                pending.result = delayed
+                submit = worker._reports.submit
+                with mock.patch.object(runner, "run", side_effect=reclaim), mock.patch.object(
+                    worker._reports, "submit", side_effect=lambda fn: submit(fn) if worker._current.step == 1 else pending
+                ):
+                    result = worker.run_once()
+
+                self.assertEqual(waits, [worker_module._HAND_BACK_SETTLE_S])
+                self.assertEqual(result["status"], "abandoned")
+                self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
+                self.assertEqual(srv.bodies("uploads"), [])
 
     def test_final_background_progress_conflict_prevents_export(self) -> None:
         srv = self.server(jobs=[train_job()])

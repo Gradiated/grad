@@ -205,12 +205,18 @@ class ManifestTests(unittest.TestCase):
                 {"metadata": pa.array([[("model", b"private")]], type=pa.map_(pa.string(), pa.binary()))},
                 {"metadata": pa.array([[(b"foo", "a"), (b"bar", "b")]], type=pa.map_(pa.binary(), pa.string()))},
                 {"input": [b"private"]},
+                {"session_id": [b"private"]},
+                {"scores": [{"accuracy": b"private"}]},
             ]:
                 with self.assertRaisesRegex(InvalidManifestError, "Binary .* at row 0") as error:
                     read(**fields)
                 self.assertNotIn("private", str(error.exception))
 
             self.assertEqual(read(metadata=[{"photo": b"abc"}])["metadata"], {"photo": "<3 bytes omitted>"})
+            row = read(input=["question"], output=["answer"], attachment=[b"private"])
+            self.assertEqual(row["attachment"], "<7 bytes omitted>")
+            self.assertEqual(row["output"], "answer")
+            self.assertEqual(read(model=["keep"], provided_model_name=[b"unused"])["model"], "keep")
             duplicate = pa.array([[("tag", b"a"), ("tag", b"bc")]], type=pa.map_(pa.string(), pa.binary()))
             self.assertEqual(dict(read(metadata=duplicate)["metadata"]), {"tag": "<2 bytes omitted>"})
 

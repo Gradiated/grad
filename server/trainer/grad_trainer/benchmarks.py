@@ -237,6 +237,10 @@ TRANSFORMS: dict[str, Callable[[Mapping[str, Any], int], dict[str, Any]]] = {
 }
 
 
+class InvalidBenchmarkRow(SourceUnavailableError):
+    """The selected transform could not read this row."""
+
+
 def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
     transform = TRANSFORMS.get(name)
     if transform is None:
@@ -244,7 +248,7 @@ def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
     try:
         return transform(row, index)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise SourceUnavailableError(
+        raise InvalidBenchmarkRow(
             f"Benchmark '{name}' row {index} doesn't have the expected columns ({exc!r}); "
             "the pinned revision may have changed upstream."
         ) from exc

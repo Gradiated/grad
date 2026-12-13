@@ -64,10 +64,13 @@ def _metadata_maps(row: dict[str, Any], name: str) -> dict[str, Any]:
         return row
     if isinstance(row.get("metadata"), list):
         row = {**row, "metadata": metadata_fields(row["metadata"])}
-    if name == "langsmith" and not isinstance(row.get("metadata"), dict):
+    metadata = row.get("metadata")
+    if name == "langsmith" and (not isinstance(metadata, dict) or not metadata):
         extra = row.get("extra")
-        if isinstance(extra, dict) and isinstance(extra.get("metadata"), list):
-            return {**row, "extra": {**extra, "metadata": metadata_fields(extra["metadata"])}}
+        if isinstance(extra, dict) and isinstance(extra.get("metadata"), (dict, list)):
+            fallback = metadata_fields(extra["metadata"])
+            if isinstance(fallback, dict):
+                return {**row, "metadata": fallback}
     return row
 
 
@@ -77,10 +80,7 @@ def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
         attrs = otel_attributes(row)
         if contains_binary(otel_model(attrs)):
             return "binary_model_label"
-        values = [
-            attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId"),
-            row.get("span_id") or row.get("spanId"),
-        ]
+        return None  # parse_otel handles binary OTLP identifiers before text conversion.
     elif name in FORMATS:
         values = [row.get(k) for k in ("id", "session_id", "group_id", "scores")]
     elif name == "langfuse":
@@ -151,7 +151,7 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
                 record = json_safe(record)
             except RecursionError:
                 return None, "invalid_record"
-            # Converting keys to strings could overwrite an existing text key.
+            # json_safe converts values only. Non-JSON keys remain invalid.
             if needs_conversion(record):
                 return None, "invalid_record"
 
