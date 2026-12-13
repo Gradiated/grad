@@ -13,11 +13,11 @@ const STATES = [
   "awaiting_scores",
 ] as const;
 
-/** Worker `kinds` (claim vocabulary) -> metric kinds: imports include syncs. */
-const METRIC_KINDS: Record<string, readonly MetricJobKind[]> = {
+/** Metric series served by each worker kind, including implicit claims. */
+const POOL_KINDS: Record<string, readonly MetricJobKind[]> = {
   // The GPU pools serve trainers too: a queued trainer scales them up.
   train: ["train", "trainer"],
-  import: ["import", "sync"],
+  import: ["import", "sync", "dataset"],
   eval: ["eval"],
   trainer: ["trainer"],
   dataset: ["dataset"],
@@ -73,12 +73,12 @@ export const createTelemetrySampler = (
         );
       }
     }
-    // Jobs a workspace's running cap holds back don't need a worker: take
-    // them out of the open count KEDA scales on (an import's from imports
-    // first, then syncs).
+    // Caps apply to stored job kinds independently, even within a pool.
+    // Only imports split a single cap across two metric labels.
     for (const row of snap.queue) {
       let rest = row.over_limit;
-      for (const kind of METRIC_KINDS[row.kind] ?? []) {
+      const labels = row.kind === "import" ? ["import", "sync"] : [row.kind];
+      for (const kind of labels) {
         const take = Math.min(rest, open.get(kind) ?? 0);
         open.set(kind, (open.get(kind) ?? 0) - take);
         rest -= take;
@@ -169,7 +169,7 @@ export const createTelemetrySampler = (
     },
 
     queueDepth: (kinds) => {
-      const wanted = new Set(kinds.flatMap((k) => METRIC_KINDS[k] ?? []));
+      const wanted = new Set<string>(kinds.flatMap((k) => POOL_KINDS[k] ?? []));
       const depth: QueueDepth = {
         open: 0,
         queued: 0,
@@ -178,7 +178,7 @@ export const createTelemetrySampler = (
         sampled_at: sampledAt,
       };
       for (const row of last?.jobs ?? []) {
-        if (!wanted.has(row.kind as MetricJobKind)) continue;
+        if (!wanted.has(row.kind)) continue;
         depth.open += row.open;
         if (row.state === "queued") depth.queued += row.count;
         if (row.state === "waiting_for_compute") {
@@ -187,7 +187,7 @@ export const createTelemetrySampler = (
         if (row.state === "running") depth.running += row.count;
       }
       const held = (last?.queue ?? [])
-        .filter((r) => kinds.includes(r.kind))
+        .filter((r) => wanted.has(r.kind))
         .reduce((sum, r) => sum + r.over_limit, 0);
       depth.open = Math.max(0, depth.open - held);
 

@@ -431,9 +431,12 @@ describe("Prometheus metrics", () => {
     ).toMatchObject({ open: 0 });
   });
 
-  it("reports queued and leased dataset work separately from imports", async () => {
+  it("includes dataset jobs once in import pool depth and keeps separate gauges", async () => {
     await t.close();
-    t = await makeTestApp({ foldWorker: false });
+    t = await makeTestApp({
+      foldWorker: false,
+      settings: { queue: { maxRunning: { dataset: 1 } } },
+    });
     await t.services.maintenance.tick();
     expect(await scrape(t)).toContainEqual({
       name: "grad_jobs_open",
@@ -452,13 +455,17 @@ describe("Prometheus metrics", () => {
       "jsonl",
     );
 
-    const check = async (queued: number, running: number) => {
+    const check = async (queued: number, running: number, held = 0) => {
       await t.services.maintenance.tick();
       const samples = await scrape(t);
       const kind = "dataset";
       expect(value(samples, "grad_jobs_open", { kind })).toBe(1);
       expect(value(samples, "grad_jobs_open", { kind: "import" })).toBe(0);
       expect(value(samples, "grad_workers_online", { kind })).toBe(running);
+      expect(value(samples, "grad_jobs_over_workspace_limit", { kind })).toBe(
+        held,
+      );
+
       for (const [status, count] of Object.entries({ queued, running })) {
         expect(samples).toContainEqual({
           name: "grad_jobs",
@@ -466,15 +473,36 @@ describe("Prometheus metrics", () => {
           value: count,
         });
       }
+
+      for (const kinds of [
+        "dataset",
+        "import",
+        "import,eval",
+        "import,dataset",
+      ]) {
+        const res = await t.json(`/metrics/queue?kinds=${kinds}`, {
+          token: null,
+        });
+        expect(res.body, kinds).toMatchObject({ open: 1, queued, running });
+      }
+
       expect(
-        (await t.json("/metrics/queue?kinds=dataset", { token: null })).body,
-      ).toMatchObject({ open: 1, queued, running });
+        (await t.json("/metrics/queue?kinds=eval", { token: null })).body,
+      ).toMatchObject({ open: 0, queued: 0, running: 0 });
     };
 
     await check(1, 0);
+
     const claimed = await new FakeWorker(t).claim({ kinds: ["dataset"] });
     expect(claimed?.id).toBe(job.id);
     await check(0, 1);
+
+    await t.services.datasetJobs.createExport(
+      WORKSPACE_A,
+      { dataset_id: dataset.id, version: 0 },
+      "jsonl",
+    );
+    await check(1, 1, 1);
   });
 
   it("counts a lost lease as a requeue", async () => {

@@ -29,6 +29,27 @@ tests:
       - eval_time: 20m
         alertname: GradMaintenanceStalled
 
+  # Dataset work needs an import worker. A dataset lease counts as activity.
+  - interval: 1m
+    input_series:
+      - series: 'grad_jobs{namespace="t", service="g-grad-api", pod="a", kind="dataset", status="queued"}'
+        values: '1x45'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="import"}'
+        values: '0x45'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="dataset"}'
+        values: '0x20 1x24'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GradNoWorkersForQueuedJobs
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: import}
+            exp_annotations:
+              summary: import jobs are queued and no import worker has been online for 15 minutes.
+              description: The import worker pool is scaled to zero or can't start or authenticate (image, GPU quota, worker token; see grad_worker_auth_total).
+              runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradnoworkersforqueuedjobs
+      - eval_time: 40m
+        alertname: GradNoWorkersForQueuedJobs
+
   # A train worker online: quiet.
   - interval: 1m
     input_series:

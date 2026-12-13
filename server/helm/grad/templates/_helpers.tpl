@@ -167,14 +167,20 @@ capabilities:
 {{- end -}}
 {{- end -}}
 
+{{/* Import workers also claim dataset jobs. Syncs are imports with a separate queue label. */}}
+{{- define "grad.poolMetricKinds" -}}
+{{- $kinds := . -}}
+{{- if has "import" . -}}
+{{- $kinds = concat $kinds (list "sync" "dataset") -}}
+{{- end -}}
+{{- join "|" $kinds -}}
+{{- end -}}
+
 {{/* KEDA prometheus trigger: open (claimable or leased) jobs of a pool's kinds,
-     (list ctx kinds). Imports include source syncs (metric kind `sync`). Every
-     API replica reports the same numbers, hence max over pods. */}}
+     (list ctx kinds). Every replica reports the same numbers, hence max over pods. */}}
 {{- define "grad.openJobsPromQL" -}}
 {{- $ctx := index . 0 -}}
-{{- $kinds := list -}}
-{{- range (index . 1) }}{{ $kinds = append $kinds . }}{{ if eq . "import" }}{{ $kinds = append $kinds "sync" }}{{ end }}{{ end -}}
-max(sum by (pod) (grad_jobs_open{ {{- include "grad.metricsSelector" $ctx }}, kind=~"{{ join "|" $kinds }}"})) or vector(0)
+max(sum by (pod) (grad_jobs_open{ {{- include "grad.metricsSelector" $ctx }}, kind=~"{{ include "grad.poolMetricKinds" (index . 1) }}"})) or vector(0)
 {{- end -}}
 
 {{/* PromQL label matchers for this release's grad-server series (as a ServiceMonitor scrapes them). */}}

@@ -50,8 +50,8 @@ spec:
         {{- range $kind := list "train" "import" "eval" }}
         - alert: GradNoWorkersForQueuedJobs
           expr: |
-            max(sum by (pod, instance) (grad_jobs{ {{- $sel }}, kind=~"{{ ternary "import|sync" $kind (eq $kind "import") }}", status=~"queued|waiting_for_compute"})) > 0
-              unless max(grad_workers_online{ {{- $sel }}, kind="{{ $kind }}"}) > 0
+            max(sum by (pod, instance) (grad_jobs{ {{- $sel }}, kind=~"{{ include "grad.poolMetricKinds" (list $kind) }}", status=~"queued|waiting_for_compute"})) > 0
+              unless max(grad_workers_online{ {{- $sel }}, kind=~"{{ ternary "import|dataset" $kind (eq $kind "import") }}"}) > 0
           for: 15m
           labels: {severity: warning, kind: {{ $kind }}}
           annotations:

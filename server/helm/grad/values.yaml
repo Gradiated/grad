@@ -268,10 +268,9 @@ models:
   #  hostPath: {path: /var/cache/grad-models, type: Directory}
   #  persistentVolumeClaim: {claimName: grad-models}  # ReadWriteMany across nodes
 
-# Workers pull jobs from the API and claim only their `kinds`. GPU `train`
-# (and `trainer`) workers never receive integration credentials; imports and source syncs (which carry
-# provider keys and HF tokens) run on the CPU `import` workers, which also run
-# `eval` jobs in a grad-server container beside the trainer.
+# CPU import workers claim imports, source syncs and dataset jobs (folds,
+# filters and exports). The default pool runs evals in a grad-server sidecar.
+# GPU train and trainer workers never receive integration credentials.
 workerDefaults:
   image:
     repository: docker.io/gradiated/grad-trainer

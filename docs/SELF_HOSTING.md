@@ -273,7 +273,7 @@ Configure `keda.trigger` as either:
 - **`prometheus` (default):** scales each worker pool on `grad_jobs_open` (queued + running) from `keda.prometheus.serverAddress`.
 - **`metrics-api`:** polls `grad-server`'s `/metrics/queue?kinds=...` directly — no Prometheus or DB credentials required.
 
-Jobs waiting behind their own workspace concurrency cap (`grad_jobs_over_workspace_limit`) never trigger scale-up.
+Both triggers count dataset folds, filters and exports for pools with the `import` kind, alongside imports and source syncs. Upgrade the API and chart together for this behavior. The API reports dataset work separately under `kind="dataset"`. Use `/metrics/queue?kinds=dataset` for dataset work alone or `?kinds=import` for the whole import queue. Jobs waiting behind their own workspace concurrency cap (`grad_jobs_over_workspace_limit`) never trigger scale-up.
 
 ### Tracing and structured logs
 
