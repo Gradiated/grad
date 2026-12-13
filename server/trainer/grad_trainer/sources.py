@@ -11,7 +11,7 @@ import posixpath
 import re
 import threading
 from collections.abc import Mapping
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any, Iterable, Iterator
@@ -497,16 +497,22 @@ def needs_conversion(value: Any) -> bool:
     return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
 
 
-def json_safe(value: Any) -> Any:
-    """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
+def json_safe(value: Any, *, preserve_binary: bool = False) -> Any:
+    """Normalize Arrow values. Keep bytes until selected message content has been checked."""
     if isinstance(value, (bytes, bytearray, memoryview)):
+        if preserve_binary:
+            return value
         return f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>"
-    if isinstance(value, _ARROW_SCALARS):
+    if isinstance(value, datetime) and value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, (timedelta, Decimal)):
         return str(value)
     if isinstance(value, dict):
-        return {k: json_safe(v) for k, v in value.items()}
+        return {k: json_safe(v, preserve_binary=preserve_binary) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [json_safe(v) for v in value]
+        return [json_safe(v, preserve_binary=preserve_binary) for v in value]
     return value
 
 
@@ -559,7 +565,6 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         raise SourceUnavailableError(f"Can't load Hugging Face dataset '{repo}' split '{split}': {detail}") from exc
 
     benchmark = source.get("benchmark")
-    benchmark_failed = False
     checked = False
     for index, row in enumerate(ds):
         if limit is not None and index >= int(limit):
@@ -568,14 +573,10 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             try:
                 record = benchmarks.to_record(str(benchmark), _BenchmarkRow(row), index)
             except BinaryContentError:
-                benchmark_failed = True
-                yield f"row {index}", None, "binary content in benchmark input"
-                continue
-            except benchmarks.InvalidBenchmarkRow as exc:
-                benchmark_failed = True
-                yield f"row {index}", None, str(exc)
-                continue
-            checked = True
+                raise SourceUnavailableError(
+                    f"Binary content in benchmark '{benchmark}' at row {index}. "
+                    "Check the expected columns and values against the pinned revision."
+                ) from None
             yield f"row {index}", record, None
             continue
         if not checked:
@@ -636,9 +637,3 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
 
         record.setdefault("id", f"{repo}:{split}:{index}")
         yield f"row {index}", record, None
-
-    if benchmark_failed and not checked:
-        raise SourceUnavailableError(
-            f"No rows matched benchmark '{benchmark}' in '{repo}' split '{split}'. "
-            "Check the expected columns and values. The pinned revision may have changed upstream."
-        )

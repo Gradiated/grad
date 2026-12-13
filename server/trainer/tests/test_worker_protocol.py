@@ -1218,6 +1218,33 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(complete["status"], "failed")
             self.assertEqual(complete.get("error_code"), code)
 
+    def test_import_reclaim_has_one_owner_and_preserves_the_reason(self) -> None:
+        from grad_trainer import import_runner
+
+        job = import_job({"kind": "hf", "repo": "org/fixture"})
+        for handed_back in (False, True):
+            srv = self.server(jobs=[])
+            worker = self.worker(srv, importer=import_runner)
+            state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+            directory = Path(self.tmp.name) / str(handed_back)
+            directory.mkdir()
+
+            def rows():
+                state.handed_back = handed_back
+                state.request_stop("reclaimed")
+                yield "row 0", None, "skipped"
+
+            with mock.patch.object(import_runner, "hf_rows", return_value=rows()):
+                if handed_back:
+                    with self.assertRaises(worker_module.LeaseLost):
+                        worker._run_import(job, state, directory)
+                    self.assertEqual(srv.bodies("complete"), [])
+                    worker._hand_back(state)
+                else:
+                    worker._run_import(job, state, directory)
+            self.assertEqual(len(srv.bodies("complete")), 1)
+            self.assertEqual(srv.bodies("complete")[0]["reason"], "compute_reclaimed")
+
     def test_lost_lease_stops_an_import_even_if_every_row_is_skipped(self) -> None:
         from grad_trainer import import_runner
 
@@ -1241,6 +1268,20 @@ class WorkerProtocolTests(unittest.TestCase):
 
         self.assertEqual(extra_rows, [])
         self.assertEqual(srv.bodies("complete"), [])
+        self.assertEqual(srv.bodies("parts"), [])
+
+    def test_invalid_benchmark_record_cannot_publish_a_partial_dataset(self) -> None:
+        from grad_trainer import import_runner
+
+        source = {"kind": "hf", "repo": "org/fixture", "benchmark": "mmlu"}
+        srv = self.server(jobs=[import_job(source)])
+        worker = self.worker(srv, importer=import_runner)
+        rows = [("row 0", {"prompt": "keep"}, None), ("row 1", {"prompt": "bad", "metadata": [1]}, None)]
+        with mock.patch.object(import_runner, "hf_rows", return_value=rows):
+            worker.run_once()
+        complete, = srv.bodies("complete")
+        self.assertEqual(complete["status"], "failed")
+        self.assertIn("benchmark row failed dataset validation", complete["error"])
         self.assertEqual(srv.bodies("parts"), [])
 
     def test_import_hf_source_passes_through_and_chunks(self) -> None:

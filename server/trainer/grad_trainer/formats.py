@@ -186,6 +186,9 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+_ANY_VALUE_FIELDS = {"stringValue", "boolValue", "doubleValue", "intValue", "arrayValue", "bytesValue", "kvlistValue"}
+
+
 def _otlp_value(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
@@ -195,7 +198,9 @@ def _otlp_value(value: Any) -> Any:
     if value.get("intValue") is not None:
         return int(value["intValue"])
     if value.get("arrayValue") is not None:
-        return [_otlp_value(v) for v in value["arrayValue"].get("values", [])]
+        return [_otlp_value(v) for v in (value["arrayValue"].get("values") or [])]
+    if value and value.keys() <= _ANY_VALUE_FIELDS and all(v is None for v in value.values()):
+        return None
     return value
 
 
@@ -208,7 +213,10 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
         name = f"{prefix}{key}"
         if name in _MODEL_KEYS:
             out[name] = val
-        elif isinstance(val, dict):
+            continue
+        if isinstance(val, dict) and val.keys() <= _ANY_VALUE_FIELDS:
+            val = _otlp_value(val)
+        if isinstance(val, dict):
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
             for i, item in enumerate(val):

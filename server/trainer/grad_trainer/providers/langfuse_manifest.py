@@ -214,7 +214,8 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
                 # too, since it passes through structured tool calls.
                 for field, role in (("input", "user"), ("output", "assistant")):
                     if contains_binary(row.get(field)):
-                        check_content(coerce_messages(row[field], default_role=role))
+                        normalized = json_safe(row[field], preserve_binary=True)
+                        check_content(coerce_messages(normalized, default_role=role))
             row = json_safe(row)
         except BinaryContentError:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
@@ -223,7 +224,7 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
         if contains_binary(row):
             raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}")
     # Arrow exports can contain timestamps and fixed-precision decimals.
-    return json.loads(json.dumps(row, default=str))
+    return json.loads(json.dumps(json_safe(row), default=str))
 
 
 def _decoded(path: Path, fmt: str, table: str) -> Iterator[Row]:

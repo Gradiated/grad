@@ -8,7 +8,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - **Training workers.** Check the lease before final export and preserve time for emergency checkpoints.
-- **Benchmark imports.** Report incompatible columns when every row fails to match the benchmark.
+- **Benchmark imports.** Fail the import if any selected benchmark row is invalid.
+- **Parquet and Hugging Face timestamps.** Preserve UTC offsets and treat timestamps without a timezone as UTC.
 - **Hugging Face and Parquet imports.** Grad skips binary training content and model labels, preserves OpenTelemetry trace and span IDs as hex, and replaces unrelated media bytes with size markers. Langfuse export syncs still reject invalid mapped fields.
 - **Helm.** Set `evals.workerImageTag` and `evals.workerImageTagChartVersion` to keep the eval image reference during a compatible API tag change. A different chart version requires a fresh review.
 - **Dataset queues.** Folds, filters and exports now have their own queue gauges and count toward import worker autoscaling and alerts.

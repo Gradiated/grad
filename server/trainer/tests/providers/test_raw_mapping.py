@@ -233,6 +233,13 @@ class ManifestTests(unittest.TestCase):
             duplicate = pa.array([[("tag", b"a"), ("tag", b"bc")]], type=pa.map_(pa.string(), pa.binary()))
             self.assertEqual(dict(read(metadata=duplicate)["metadata"]), {"tag": "<2 bytes omitted>"})
 
+    def test_unused_attachment_does_not_break_a_decimal_message(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        nested = {"message": {"amount": Decimal("1.20")}, "attachment": b"unused"}
+        raw = _parquet_object({"input": nested}, "observations_v2", "row 1")
+        self.assertEqual(raw["input"], {"message": {"amount": "1.20"}, "attachment": "<6 bytes omitted>"})
+
     def test_arrow_maps_and_decimal_usage_in_parquet_exports(self):
         prefix = "exports/project"
         key = f"{prefix}/observations_v2/export.parquet"

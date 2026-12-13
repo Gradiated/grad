@@ -967,9 +967,11 @@ class TrainerWorker:
         if isinstance(tokens, (int, float)):
             state.max_tokens = max(state.max_tokens, int(tokens))
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
-        # During reclaim the single reporting thread can queue the last step behind
-        # the previous one. Hand-back waits a bounded time and carries max_tokens.
         self._settle_progress(state)
+        if state.progress is not None:
+            # A stop interrupted the wait. Keep the outstanding lease reply for
+            # final settlement. Hand-back still carries this step's max_tokens.
+            return True
 
         def send() -> dict[str, Any]:
             trackers.log(point)
@@ -1832,6 +1834,8 @@ class TrainerWorker:
             if state.stop.is_set():
                 raise _StopImport()
             parts.write(records)
+            if source.get("benchmark") and parts.dropped:
+                raise SourceUnavailableError("A benchmark row failed dataset validation. Check the pinned revision.")
 
         def source_page(cursor: str | None) -> dict[str, Any]:
             if state.stop.is_set():
@@ -1906,8 +1910,10 @@ class TrainerWorker:
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
         except _StopImport:
-            if state.lease_lost:
+            if state.lease_lost or state.handed_back:
                 raise LeaseLost() from None
+            if state.stop_reason == "reclaimed":
+                return self._hand_back(state)
             return self._complete(state, {"status": "abandoned"})
         except Exception as exc:
             if isinstance(exc, ServerError) and exc.code == "source_dataset_version_changed":

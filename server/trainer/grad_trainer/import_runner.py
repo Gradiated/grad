@@ -14,8 +14,8 @@
   function for providers that read through grad-server (``gradiated``).
 
 For files and HF, ``connector`` forces one parser (``None`` auto-detects per row). Bad rows
-are skipped and reported in ``errors`` (capped). An unreadable source or a nonempty
-benchmark with no matching rows raises ``SourceUnavailableError``.
+are skipped and reported in ``errors`` (capped). An unreadable source or an invalid
+row in a pinned benchmark raises ``SourceUnavailableError``.
 """
 
 from __future__ import annotations
@@ -270,7 +270,10 @@ def run(
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
-    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop, decoded_json=decoded_json)
+    summary = emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop, decoded_json=decoded_json)
+    if kind in ("hf", "huggingface") and source.get("benchmark") and summary.skipped:
+        raise SourceUnavailableError("A benchmark row could not be imported. Check the pinned revision and connector.")
+    return summary
 
 
 def emit_rows(

@@ -56,6 +56,31 @@ class ImportRunnerTests(TempDirCase):
         attrs[2]["value"] = {"intValue": b"123"}
         self.assertEqual(import_runner.parse_row({"attributes": attrs}), (None, "binary_model_label"))
 
+    def test_parquet_any_value_maps_keep_messages_session_and_fallback_model(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "any-values.parquet"
+        dtype = pa.struct([("stringValue", pa.string()), ("intValue", pa.int64())])
+        values = [("gen_ai.prompt.0.content", {"stringValue": "question"}),
+                  ("session.id", {"stringValue": "conversation"}),
+                  ("gen_ai.request.model", {"stringValue": None, "intValue": None}),
+                  ("gen_ai.response.model", {"stringValue": "answer-model"})]
+        attrs = pa.array([values], type=pa.map_(pa.string(), dtype))
+        pq.write_table(pa.table({"attributes": attrs}), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(summary.records, 1, summary.errors)
+        record = batches[0][0]
+        self.assertEqual(record["messages"][0]["content"], "question")
+        self.assertEqual(record["session_id"], "conversation")
+        self.assertEqual(record["metadata"]["model"], "answer-model")
+
+        values.append(("unused", {"arrayValue": {"values": None}}))
+        for attributes in (dict(values), [{"key": k, "value": v} for k, v in values]):
+            decoded, error = import_runner.parse_row({"attributes": attributes})
+            self.assertIsNone(error)
+            self.assertEqual(decoded, record)
+
     def test_langfuse_files_validate_only_selected_ids(self) -> None:
         row = {"input": "question", "id": b"unused", "traceId": "trace", "trace_id": b"unused",
                "sessionId": "session", "session_id": b"unused"}
@@ -216,7 +241,30 @@ class ImportRunnerTests(TempDirCase):
             pq.write_table(pa.table({"input": ["hello"], "metadata": meta}), path)
             summary, batches = self.run_import({"kind": "file", "path": str(path)}, "braintrust")
             self.assertEqual(summary.records, 1, summary.errors)
-            self.assertEqual(json.loads(json.dumps(batches))[0][0]["metadata"]["detail"], str(value))
+            expected = "2026-01-02T00:00:00+00:00" if isinstance(value, datetime) else "1.20"
+            self.assertEqual(json.loads(json.dumps(batches))[0][0]["metadata"]["detail"], expected)
+
+    def test_timestamp_offsets_on_parquet_and_hub_rows(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "timestamps.parquet"
+        stamp = datetime(2026, 1, 2, 12, 0, 0, 123456)
+        pq.write_table(pa.table({"prompt": ["q"], "timestamp": [stamp]}), path)
+        _, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(batches[0][0]["timestamp"], "2026-01-02T12:00:00.123456+00:00")
+
+        aware = stamp.replace(tzinfo=timezone(timedelta(hours=-4)))
+        rows = [{"prompt": "q", "timestamp": aware, "metadata": {"day": stamp.date(), "time": stamp.time()}}]
+        fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+            os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+        ):
+            _, batches = self.run_import({"kind": "hf", "repo": "org/data"})
+        self.assertEqual(batches[0][0]["timestamp"], "2026-01-02T12:00:00.123456-04:00")
+        self.assertEqual(batches[0][0]["metadata"], {"day": "2026-01-02", "time": "12:00:00.123456"})
 
     def test_arrow_values_outside_metadata_are_json_safe_without_masking_binary_content(self) -> None:
         from datetime import datetime
@@ -227,7 +275,7 @@ class ImportRunnerTests(TempDirCase):
         record, reason = import_runner.parse_row(row)
 
         self.assertIsNone(reason)
-        self.assertEqual(json.loads(json.dumps(record))["state"], {"at": str(timestamp)})
+        self.assertEqual(json.loads(json.dumps(record))["state"], {"at": "2026-01-02T00:00:00+00:00"})
         self.assertEqual(record["expected_output"], {"price": "1.20"})
         self.assertEqual(import_runner.parse_row({**row, "state": {"raw": b"data"}}), (None, "binary_content"))
         self.assertEqual(import_runner.parse_row({**row, "metadata": [timestamp]}), (None, "invalid_metadata"))
@@ -324,25 +372,35 @@ class ImportRunnerTests(TempDirCase):
                 self.run_import({"kind": "hf", "repo": "org/data", "benchmark": "mmlu", "limit": 1})
             self.assertNotIn("private", str(error.exception))
 
-    def test_hub_map_values_and_benchmark_content_are_checked_before_conversion(self) -> None:
-        for options, rows, error in [
-            ({"benchmark": "mmlu"}, [{"question": "bad", "choices": ["a", "b"], "answer": 3},
-                                    {"question": "q", "choices": ["a", "b"], "answer": 1}], "invalid benchmark row"),
-            ({}, [{"prompt": "q", "metadata": [("model", b"private")]},
-                  {"prompt": "q", "metadata": [("photo", b"abc")]}], "binary model label"),
-            ({"benchmark": "mmlu"}, [{"question": b"private", "choices": ["a", "b"], "answer": 1},
-                                    {"question": "q", "choices": ["a", "b"], "answer": 1}], "binary content"),
-        ]:
+    def test_a_bad_benchmark_row_fails_even_after_a_valid_batch(self) -> None:
+        valid = {"question": "q", "choices": ["a", "b"], "answer": 1}
+        source = {"kind": "hf", "repo": "org/data", "benchmark": "mmlu", "batch_size": 1}
+        for bad in ({**valid, "answer": 3}, {**valid, "question": b"private"}):
+            rows = [valid, bad, valid]
             fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
-            with self.subTest(options=options), mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
                 os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
             ):
-                summary, batches = self.run_import({"kind": "hf", "repo": "org/data", **options})
-                self.assertEqual((summary.records, summary.skipped), (1, 1))
-                self.assertIn(error, summary.errors[0])
-                self.assertNotIn("private", json.dumps(batches))
-                if not options:
-                    self.assertEqual(batches[0][0]["metadata"]["photo"], "<3 bytes omitted>")
+                with self.assertRaisesRegex(SourceUnavailableError, "pinned revision") as error:
+                    self.run_import(source)
+                self.assertNotIn("private", str(error.exception))
+                summary, _ = self.run_import({**source, "limit": 1})
+                self.assertEqual((summary.records, summary.skipped), (1, 0))
+                with self.assertRaisesRegex(SourceUnavailableError, "benchmark row"):
+                    self.run_import({**source, "limit": 1}, "otel")
+
+    def test_hub_map_values_are_checked_before_conversion(self) -> None:
+        rows = [{"prompt": "q", "metadata": [("model", b"private")]},
+                {"prompt": "q", "metadata": [("photo", b"abc")]}]
+        fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+            os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+        ):
+            summary, batches = self.run_import({"kind": "hf", "repo": "org/data"})
+        self.assertEqual((summary.records, summary.skipped), (1, 1))
+        self.assertIn("binary model label", summary.errors[0])
+        self.assertNotIn("private", json.dumps(batches))
+        self.assertEqual(batches[0][0]["metadata"]["photo"], "<3 bytes omitted>")
 
     def test_benchmark_mapping_checks_only_values_that_are_read(self) -> None:
         from grad_trainer.records import BinaryContentError
