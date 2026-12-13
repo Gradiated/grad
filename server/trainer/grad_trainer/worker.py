@@ -998,7 +998,9 @@ class TrainerWorker:
             # bounds that lease check, and loss of ownership stops it immediately.
             if state.lease_lost or state.handed_back or state.auth_error:
                 break
-            if state.stop.is_set() and not before_export:
+            # Ordinary stops must drain trackers.log before trackers.finish.
+            # A reclaim can still interrupt this wait on the next iteration.
+            if state.stop.is_set() and not (before_export or quiet):
                 break
             wait((pending,), timeout=0.1)
         if not quiet and (state.lease_lost or state.handed_back):

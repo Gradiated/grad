@@ -90,6 +90,16 @@ record cap. A different manifest replaces an unfinished one, and the sync report
 abandoned manifest. Langfuse blob exports do not contain correction scores, so continue
 API reconciliation when you use corrections.
 
+For staged Parquet exports, encode mapped fields as JSON-compatible values.
+Grad keeps `image_url` and `input_audio` parts, so use the supported text
+representation for their payloads. Raw bytes in those parts, training text,
+tool arguments or model labels fail the batch with `invalid_source_manifest`.
+The error identifies the table and row without including its contents.
+The failed batch leaves the last committed checkpoint intact. Correct the
+export and stage a new completed manifest under a new key covering the
+unfinished window. Unused binary attachments become size markers in the
+raw object. Unsupported image blocks are ignored when extracting text.
+
 ## Adding an adapter
 
 1. Add the provider to `PROVIDERS` and declare its common and provider-specific filter

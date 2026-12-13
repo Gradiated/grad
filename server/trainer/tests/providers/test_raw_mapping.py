@@ -233,6 +233,33 @@ class ManifestTests(unittest.TestCase):
             duplicate = pa.array([[("tag", b"a"), ("tag", b"bc")]], type=pa.map_(pa.string(), pa.binary()))
             self.assertEqual(dict(read(metadata=duplicate)["metadata"]), {"tag": "<2 bytes omitted>"})
 
+    def test_replaying_a_failed_manifest_page_cannot_skip_retained_binary_media(self):
+        key = "exports/project/observations_v2/export.parquet"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "export.parquet"
+            pq.write_table(pa.table({
+                "id": ["first", "second"],
+                "input": [{"role": "user", "content": [{"type": "text", "text": "ok"}]},
+                          {"role": "user", "content": [{"type": "image_url", "image_url": b"private"}]}],
+            }), path)
+            manifest = {
+                "version": 1, "projectId": "project",
+                "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW + timedelta(hours=1))},
+                "files": [{"key": key, "table": "observations_v2", "format": "parquet", "rowCount": 2,
+                           "sizeBytes": path.stat().st_size}],
+            }
+            provider = LangfuseManifestProvider(
+                SourceSpec(), "exports/project/manifests/export.json", manifest, {key: path}.__getitem__,
+            )
+            provider.page_size = 1
+            first = provider.fetch_traces(None, None)
+            self.assertEqual([item["id"] for item in first.items], ["first"])
+            self.assertIsNotNone(first.cursor)
+            self.assertIsNone(first.resume)
+            for attempt in range(2):
+                with self.subTest(attempt=attempt), self.assertRaisesRegex(InvalidManifestError, "at row 1"):
+                    provider.fetch_traces(None, first.cursor)
+
     def test_unused_attachment_does_not_break_a_decimal_message(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

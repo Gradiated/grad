@@ -20,6 +20,8 @@ from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
+Position = tuple[int, int]  # file index, rows consumed
+RowStream = Iterator[tuple[Position, Raw]]
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,7 @@ class LangfuseManifestProvider(LangfuseProvider):
             raise InvalidManifestError("Langfuse manifest names a file more than once")
         self.open_file = open_file
         self.check_stop = check_stop
-        self._streams: dict[str, tuple[int, Iterator[Raw]]] = {}
+        self._streams: dict[str, tuple[Position, RowStream]] = {}
 
     def fetch_traces(self, since: str | None, cursor: str | None) -> Page:
         return self._page("observations_v2", since, cursor)
@@ -102,7 +104,9 @@ class LangfuseManifestProvider(LangfuseProvider):
             raise InvalidManifestError("Langfuse manifest cursor does not match this export")
         # The file and the rows read in it; a cursor of the earlier table-wide form restarts.
         position = (prior["file"], prior["row"]) if prior and "file" in prior else (0, 0)
-        cached = self._streams.get(table)
+        # A generator that raises is exhausted. Cache it again only after a
+        # successful page, or a retry could mistake the failure for EOF.
+        cached = self._streams.pop(table, None)
         feed = cached[1] if cached and cached[0] == position else self._rows(table, position)
         items = []
         size = 0
@@ -113,14 +117,13 @@ class LangfuseManifestProvider(LangfuseProvider):
                 break
         else:
             if len(items) < self.page_size:
-                self._streams.pop(table, None)
                 resume = since if checkpoint and checkpoint.get("until", "") > self.window[1] else self._encode((0, 0))
                 return Page(items, resume=resume)
 
         self._streams[table] = (position, feed)
         return Page(items, self._encode(position))
 
-    def _rows(self, table: str, start: tuple[int, int]) -> Iterator[tuple[tuple[int, int], Raw]]:
+    def _rows(self, table: str, start: Position) -> RowStream:
         """The table's rows from ``start`` (file index, rows read in it), each with the
         position after it. A file's last row points past the file only once its end was
         read, so files before ``start`` are complete and not opened again."""
@@ -155,7 +158,7 @@ class LangfuseManifestProvider(LangfuseProvider):
             if held is not None:
                 yield (index + 1, 0), held
 
-    def _encode(self, position: tuple[int, int]) -> str:
+    def _encode(self, position: Position) -> str:
         file, row = position
         return json.dumps(
             {"key": self.key, "digest": self.digest, "file": file, "row": row, "until": self.window[1]}, separators=(",", ":")
@@ -210,8 +213,8 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
             if table == "observations_v2":
-                # The mapper drops unsupported image blocks. Check its output
-                # too, since it passes through structured tool calls.
+                # The mapper drops unsupported image blocks but retains image_url,
+                # input_audio and structured tool calls. Validate what survives.
                 for field, role in (("input", "user"), ("output", "assistant")):
                     if contains_binary(row.get(field)):
                         normalized = json_safe(row[field], preserve_binary=True)

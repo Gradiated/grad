@@ -440,6 +440,49 @@ class WorkerProtocolTests(unittest.TestCase):
         worker._settle_progress(state)
         self.assertIsNone(state.progress)
 
+    def test_ordinary_stops_finish_trackers_after_the_last_log(self) -> None:
+        for reason in ("cancelled", "budget"):
+            with self.subTest(reason=reason):
+                worker = self.worker(self.server(jobs=[train_job()]))
+                pending = Future()
+                events = []
+
+                def stop(job, run, state, *args):
+                    state.progress = pending
+                    state.request_stop(reason)
+                    return {"status": "cancelled"}
+
+                def finish_log(futures, timeout):
+                    self.assertEqual(futures, (pending,))
+                    events.append("log")
+                    pending.set_result({})
+
+                with mock.patch.object(worker, "_train", side_effect=stop), mock.patch.object(
+                    worker_module, "wait", side_effect=finish_log
+                ), mock.patch.object(worker_module, "_HAND_BACK_SETTLE_S", 0), mock.patch.object(
+                    worker_module.Loggers, "finish", side_effect=lambda status: events.append("finish")
+                ):
+                    worker.run_once()
+                self.assertEqual(events, ["log", "finish"])
+
+    def test_reclaim_interrupts_a_quiet_tracker_wait(self) -> None:
+        worker = self.worker(self.server(jobs=[]))
+        pending = Future()
+        state = worker_module._JobState(job_id="job", attempt=1, progress=pending)
+        state.request_stop("cancelled")
+
+        def reclaim(futures, timeout):
+            state.reclaim_deadline = time.monotonic()
+
+        with mock.patch.object(worker_module, "wait", side_effect=reclaim) as waiting, mock.patch.object(
+            worker_module, "_HAND_BACK_SETTLE_S", 0
+        ):
+            worker._settle_progress(state, quiet=True)
+        waiting.assert_called_once()
+        self.assertIsNone(state.progress)
+        self.assertFalse(pending.done())
+        pending.cancel()
+
     def test_reclaim_before_evaluation_and_after_last_step_bounds_progress_wait(self) -> None:
         for before_eval in (True, False):
             with self.subTest(before_eval=before_eval):
