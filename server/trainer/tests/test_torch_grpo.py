@@ -6,8 +6,10 @@ import contextlib
 import io
 import json
 import math
+import os
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -128,28 +130,102 @@ class ValidatorTests(unittest.TestCase):
     def test_regex_search_that_backtracks_without_end_is_stopped(self) -> None:
         # Python re needs far longer than the age of the universe for this input.
         rx = validators._BoundedRegex(r"(a+)+$", timeout=0.2)
+        self.addCleanup(rx.close)
         logged = io.StringIO()
         started = time.monotonic()
         with contextlib.redirect_stdout(logged):
-            self.assertFalse(rx.search("a" * 64 + "!"))
+            self.assertEqual(rx("a" * 64 + "!", None), 0.0)
         self.assertLess(time.monotonic() - started, 20.0)
         line = json.loads(logged.getvalue())
-        self.assertEqual((line["level"], line["validator_pattern"], line["timeouts"]), ("warn", r"(a+)+$", 1))
+        self.assertEqual((line["level"], line["validator_pattern"], line["failed_searches"]), ("warn", r"(a+)+$", 1))
+        self.assertIn("took longer than 0.2s", line["msg"])
 
         self.assertTrue(rx.search("aaa"))  # a new helper serves the next search
         assert rx._proc is not None
-        rx._proc.kill()  # a helper that dies between searches is replaced, not an error
+        rx._proc.kill()  # a helper that ended between searches is replaced, not counted
         rx._proc.wait()
         self.assertTrue(rx.search("aaa"))
-        self.assertEqual(rx.timeouts, 1)
+        self.assertEqual(rx.failed_searches, 1)
 
         with contextlib.redirect_stdout(io.StringIO()):
-            for _ in range(validators.REGEX_MAX_TIMEOUTS - 2):
+            for _ in range(validators.REGEX_MAX_FAILED_SEARCHES - 2):
                 self.assertFalse(rx.search("a" * 64 + "!"))
-            with self.assertRaisesRegex(RecipeConfigError, "took longer than"):
+            with self.assertRaisesRegex(RecipeConfigError, r"\(a\+\)\+\$.*took longer than"):
                 rx.search("a" * 64 + "!")
-        rx._stop()
+
+    def test_regex_search_that_ends_the_helper_scores_zero_and_counts(self) -> None:
+        # The helper answers "die" by exiting, as it would when killed for memory or CPU.
+        dying = validators._REGEX_HELPER.replace(
+            "    text = frame()\n", "    text = frame()\n    if text == 'die':\n        sys.exit(3)\n"
+        )
+        self.assertNotEqual(dying, validators._REGEX_HELPER)
+        rx = validators._BoundedRegex("a", timeout=20.0)
+        self.addCleanup(rx.close)
+        logged = io.StringIO()
+        with mock.patch.object(validators, "_REGEX_HELPER", dying), contextlib.redirect_stdout(logged):
+            self.assertTrue(rx.search("a"))
+            for count in range(1, validators.REGEX_MAX_FAILED_SEARCHES):
+                self.assertFalse(rx.search("die"))  # also dies on the fresh helper: scored 0
+                self.assertEqual(rx.failed_searches, count)
+                self.assertTrue(rx.search("a"))
+            with self.assertRaisesRegex(RecipeConfigError, "validator_pattern 'a' could not be searched on 5"):
+                rx.search("die")
+        self.assertIn("ended the search process", json.loads(logged.getvalue().splitlines()[0])["msg"])
+
+    def test_regex_helper_that_cannot_start_is_a_distinct_error(self) -> None:
+        rx = validators._BoundedRegex("a")
+        with mock.patch.object(validators.sys, "executable", "/nonexistent/python"):
+            with self.assertRaisesRegex(RuntimeError, "Could not start") as raised:
+                rx.search("a")
+        self.assertIsInstance(raised.exception.__cause__, OSError)
+        self.assertEqual(rx.failed_searches, 0)
+        with mock.patch.object(validators, "_REGEX_HELPER", "raise SystemExit(4)"):
+            with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+                rx.search("a")
+        self.assertTrue(rx.search("a"))
+        rx.close()
+
+    def test_regex_helper_works_on_descriptors_above_1023(self) -> None:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1100:
+            self.skipTest("the open-file hard limit is below 1100")
+        if soft != resource.RLIM_INFINITY and soft < 1100:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1100, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = [os.open(os.devnull, os.O_RDONLY)]
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        while held[-1] < 1030:
+            held.append(os.dup(held[0]))
+        rx = validators._BoundedRegex(r"####\s*\d+")
+        self.addCleanup(rx.close)
+        self.assertTrue(rx.search("#### 72"))
+        assert rx._proc is not None and rx._proc.stdin is not None and rx._proc.stdout is not None
+        self.assertGreaterEqual(min(rx._proc.stdin.fileno(), rx._proc.stdout.fileno()), 1024)
+        self.assertFalse(rx.search("x" * 16_384))
+
+    def test_closing_the_task_ends_the_regex_helper(self) -> None:
+        _, rx = build_validator("regex", "a")
+        assert isinstance(rx, validators._BoundedRegex)
+        self.assertEqual(rx("a", None), 1.0)
+        helper = rx._proc
+        assert helper is not None
+        task = GRPOTask.__new__(GRPOTask)
+        task.score_fn = rx
+        task.engine = mock.Mock()
+        task.close()
         self.assertIsNone(rx._proc)
+        self.assertIsNotNone(helper.returncode)
+        task.engine.close.assert_called_once_with()
+        self.assertEqual(rx("a", None), 1.0)  # a later search starts a new helper
+        rx.close()
+        rx.close()
+        self.assertIsNone(rx._proc)
+
+        _, exact = build_validator("exact_match")
+        task.score_fn = exact  # scorers without a helper have nothing to close
+        task.close()
 
     def test_adversarial_answers_score_in_linear_time(self) -> None:
         started = time.monotonic()
@@ -165,6 +241,8 @@ class ValidatorTests(unittest.TestCase):
         self.assertFalse(choice_matches("Answer" + " " * 50_000 + "!", "A"))
         self.assertTrue(choice_matches("Answer" + "*" * 50_000 + " " * 50_000 + ":**" + " " * 50_000 + "**B", "B"))
         self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
+        self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
         self.assertLess(time.monotonic() - started, 30.0)
 
     def test_boxed_extraction_picks_the_last_group_that_closes(self) -> None:
