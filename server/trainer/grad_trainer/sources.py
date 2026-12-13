@@ -200,18 +200,19 @@ def _open(path: Path) -> IO[bytes]:
     return open(path, "rb")
 
 
-#: The largest JSONL record (one line, its line ending aside) an import reads. 64 MiB: twice
-#: the API's 32 MiB push body, so any record a push accepts imports, and over twice the base64
-#: of the 20 MiB of media one training op takes. It is also the default bulk chunk size, so a
-#: record always fits a chunk. Fixed, not configurable: the API documents it.
-MAX_RECORD_BYTES = 64 * 1024 * 1024
+#: The largest JSONL record (one line, its line ending aside) an import reads. 256 MiB: the most
+#: a staged push takes uncompressed (MAX_STAGED_PUSH_UNCOMPRESSED_BYTES in
+#: server/api/src/contracts/datasets.ts), with no limit on one line, so any line a push accepts
+#: imports. It is there to stop a line of gigabytes, not to judge a large record. Fixed, not
+#: configurable: the API documents it.
+MAX_RECORD_BYTES = 256 * 1024 * 1024
 
 
 def bounded_lines(fh: IO[bytes], limit: int) -> Iterator[bytes | None]:
     """The lines of ``fh``, with ``None`` in place of a line of more than ``limit`` bytes, not
     counting its ``\\n`` or ``\\r\\n``. At most ``limit + 2`` bytes of one line are held: the
     rest of a longer line is read and dropped 1 MiB at a time, so a file with no newline can't
-    fill memory."""
+    fill memory. A longer line of nothing but whitespace is an empty line, as a short one is."""
     if limit < 1:
         raise ValueError("the record limit must be at least 1 byte")
     readline = fh.readline
@@ -221,16 +222,22 @@ def bounded_lines(fh: IO[bytes], limit: int) -> Iterator[bytes | None]:
             return
         if len(line) <= limit:
             yield line
-        elif line.endswith(b"\n"):
+            continue
+        blank = line.isspace()
+        if line.endswith(b"\n"):
             # The whole line was read: it fits if only its line ending is past the limit.
-            yield line if len(line) - (2 if line.endswith(b"\r\n") else 1) <= limit else None
+            fits = len(line) - (2 if line.endswith(b"\r\n") else 1) <= limit
         else:
+            fits = False
             del line
             while True:
                 rest = readline(1024 * 1024)
-                if not rest or rest.endswith(b"\n"):
+                if not rest:
                     break
-            yield None
+                blank = blank and rest.isspace()
+                if rest.endswith(b"\n"):
+                    break
+        yield line if fits else b"\n" if blank else None
 
 
 def _oversized(limit: int) -> str:

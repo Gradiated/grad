@@ -124,11 +124,11 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual([len(r["prompt"]) + shell for r in batches[0]], [limit, limit])
         self.assertEqual([e.split(":")[0] for e in summary.errors], ["line 1", "line 3"])
 
-    def test_the_record_limit_is_64_mib_and_reads_are_bounded(self) -> None:
+    def test_the_record_limit_is_256_mib_and_reads_are_bounded(self) -> None:
         import io
 
-        self.assertEqual(sources.MAX_RECORD_BYTES, 64 * 1024 * 1024)
-        self.assertEqual(sources._oversized(sources.MAX_RECORD_BYTES), "record is over the 64 MiB limit for one record (one JSONL line)")
+        self.assertEqual(sources.MAX_RECORD_BYTES, 256 * 1024 * 1024, "the most a staged push takes uncompressed")
+        self.assertEqual(sources._oversized(sources.MAX_RECORD_BYTES), "record is over the 256 MiB limit for one record (one JSONL line)")
 
         class Counting(io.BytesIO):
             largest = 0
@@ -148,6 +148,10 @@ class ImportRunnerTests(TempDirCase):
         rows = list(sources.jsonl_rows([b"1\n", None, b"{bad\n"], start=7, limit=100))
         self.assertEqual([(where, error is None) for where, _, error in rows], [("line 7", True), ("line 8", False), ("line 9", False)])
         self.assertEqual(rows[1][2], "record is over the 100-byte limit for one record (one JSONL line)")
+        # A long line of nothing but whitespace is an empty line, not a dropped record.
+        blank = b"1\n" + b" " * 300 + b"\n" + b"\t" * 2_000_000 + b"\r\n" + b" " * 300 + b"x\n" + b" " * 101
+        self.assertEqual(list(sources.bounded_lines(io.BytesIO(blank), 100)), [b"1\n", b"\n", b"\n", None, b"\n"])
+        self.assertEqual([where for where, _, _ in sources.jsonl_rows(sources.bounded_lines(io.BytesIO(blank), 100), limit=100)], ["line 1", "line 4"])
         # A limit that would read nothing, or everything, is refused rather than used.
         for bad in (0, -1, -2):
             with self.assertRaises(ValueError):

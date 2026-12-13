@@ -7,8 +7,9 @@ chunks of ``GRAD_IMPORT_BULK_CHUNK_BYTES`` (64 MiB), and a pool of ``GRAD_IMPORT
 chunk into one part, with the same code as the per-row path (``import_runner.emit_rows`` into
 a ``PartWriter``). The parent uploads the parts in file order with contiguous seqs. At most
 ``processes + 1`` chunks are in flight, so memory stays bounded: a chunk is at most 1/16 over
-its size (or one record, if that is larger), and a record is at most
-``sources.MAX_RECORD_BYTES`` (a longer one is dropped as it is read).
+its size, or one record if that is larger, and a record is at most
+``sources.MAX_RECORD_BYTES`` (256 MiB; a longer one is dropped as it is read). The pool is
+sized for chunks of the configured size, not for a chunk that is one larger record.
 
 A record without an id is named from the chunk's index (``<job>:<attempt>:<chunk>:<row>``),
 so its id doesn't depend on how the pool schedules chunks (a new attempt names it anew, as the
