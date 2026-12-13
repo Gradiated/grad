@@ -33,7 +33,9 @@ from .providers.posthog import PostHogProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import BinaryContentError, contains_binary, is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import file_reader, hf_rows, json_safe, metadata_fields, model_label_error, needs_conversion
+from .sources import (
+    BINARY_MODEL_LABEL_ERROR, file_reader, hf_rows, json_safe, metadata_fields, model_label_error, needs_conversion,
+)
 from .sources import file_rows as file_rows
 
 DEFAULT_BATCH_SIZE = 500
@@ -134,6 +136,7 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
             return None, "binary_model_label"
         if metadata is not None and needs_conversion(metadata):
             invalid = "binary_metadata" if contains_binary(metadata) else "invalid_metadata"
+            # DatasetRecord requires an object, even when the scalar values are convertible.
             if not isinstance(metadata, dict):
                 return None, invalid
             try:
@@ -148,6 +151,9 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
             try:
                 record = json_safe(record)
             except RecursionError:
+                return None, "invalid_record"
+            # Converting keys to strings could overwrite an existing text key.
+            if needs_conversion(record):
                 return None, "invalid_record"
 
     # A score update (metadata.score_update, an id, scores) overlays an earlier record.
@@ -301,13 +307,13 @@ def emit_rows(
             continue
         if record is None:
             if reason == "binary_model_label":
-                fail(location, "binary model label. Store the model label as text or omit it.")
+                fail(location, BINARY_MODEL_LABEL_ERROR)
             elif reason == "binary_metadata":
                 fail(location, "binary metadata. Use a shallow object with text keys.")
             elif reason == "invalid_metadata":
                 fail(location, "invalid metadata. Use a shallow object with text keys.")
             elif reason == "invalid_record":
-                fail(location, "record nested too deeply for JSON conversion.")
+                fail(location, "invalid record. Use text keys and reduce nesting for JSON conversion.")
             elif reason == "binary_content":
                 fail(location, "binary content. Use JSON-compatible values outside metadata.")
             else:

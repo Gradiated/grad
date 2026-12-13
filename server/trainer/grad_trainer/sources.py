@@ -436,10 +436,13 @@ def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revisi
     return _without_media_decoding(datasets, ds)
 
 
+BINARY_MODEL_LABEL_ERROR = "binary model label. Store the model label as text or omit it."
+
+
 def model_label_error(metadata: Any) -> str | None:
     # A size marker in a router identity would merge unrelated labels.
     if isinstance(metadata, dict) and contains_binary(metadata.get("model")):
-        return "binary metadata.model. Map a text model label or omit the binary column."
+        return BINARY_MODEL_LABEL_ERROR
     return None
 
 

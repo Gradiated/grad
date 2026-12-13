@@ -17,6 +17,29 @@ MSG = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
 
 
 class PartWriterTests(unittest.TestCase):
+    def test_arrow_timestamp_keeps_the_last_millisecond_of_year_9999(self) -> None:
+        from datetime import datetime
+        from grad_trainer.import_runner import parse_row
+
+        record, reason = parse_row({"messages": MSG, "timestamp": datetime.max})
+        self.assertIsNone(reason)
+        writer = self.writer()
+        writer.write([record])
+        writer.close()
+
+        part, _ = self.parts[0]
+        self.assertEqual(part.max_ts, "9999-12-31T23:59:59.999Z")
+
+    def test_non_json_keys_do_not_abort_the_following_records(self) -> None:
+        from datetime import date
+
+        writer = self.writer()
+        writer.write([{"messages": MSG, "state": {date(2026, 1, 1): "x"}}, {"messages": MSG}])
+        writer.close()
+
+        self.assertEqual(writer.dropped, 1)
+        self.assertEqual(self.parts[0][0].count, 1)
+
     def test_timestamps_and_a_reset_only_part(self) -> None:
         w = self.writer()
         w.write([{"id": "a", "messages": MSG, "timestamp": "2025-01-02T03:04:05Z"}, {"id": "b", "messages": MSG, "timestamp": "2024-06-01"}])

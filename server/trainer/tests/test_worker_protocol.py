@@ -350,6 +350,63 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("complete"), [])
         self.assertEqual(runner.exports, 0)
 
+    def test_lease_lost_after_reclaim_prevents_emergency_checkpoint(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+
+        def reclaim(state, now):
+            worker.request_shutdown(grace_s=60)
+
+        def lose_lease(state, trackers, metric):
+            self.assertEqual(state.stop_reason, "reclaimed")
+            state.lease_lost = True
+            state.request_stop("lease_lost")
+            return True
+
+        with mock.patch.object(worker, "_report_setup", side_effect=reclaim), mock.patch.object(
+            worker, "_report_step", side_effect=lose_lease
+        ):
+            result = worker.run_once()
+
+        self.assertEqual(result["status"], "lease_lost")
+        self.assertFalse(any(e.get("phase") == "checkpointing" for e in srv.bodies("events")))
+        self.assertEqual(srv.bodies("uploads"), [])
+        self.assertEqual(srv.bodies("complete"), [])
+        self.assertEqual(runner.exports, 0)
+
+    def test_final_background_progress_conflict_prevents_export(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=2, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        post = worker.client.post_json
+        settle = worker._settle_progress
+        waiting = threading.Event()
+
+        def delayed_conflict(path, body, **kwargs):
+            if path.endswith("/progress") and body["metric"]["step"] == 2:
+                # The last reply cannot arrive until the worker waits for it.
+                if not waiting.wait(5):
+                    raise TimeoutError("final report was never joined")
+                raise ServerError(409, "lease_lost", "lease lost", path)
+            return post(path, body, **kwargs)
+
+        def settle_progress(state, **kwargs):
+            if state.step == 2 and state.progress is not None:
+                waiting.set()
+            return settle(state, **kwargs)
+
+        with mock.patch.object(worker.client, "post_json", side_effect=delayed_conflict), mock.patch.object(
+            worker, "_settle_progress", side_effect=settle_progress
+        ):
+            result = worker.run_once()
+
+        self.assertTrue(waiting.is_set())
+        self.assertEqual(result["status"], "lease_lost")
+        self.assertEqual(runner.exports, 0)
+        self.assertEqual(srv.bodies("uploads"), [])
+        self.assertEqual(srv.bodies("complete"), [])
+
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}
         thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()))

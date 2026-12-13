@@ -274,7 +274,7 @@ class HubScopeTests(TempDirCase):
 
                 self.assertEqual(location, "row 0")
                 self.assertIsNone(record)
-                self.assertIn("binary metadata.model", error)
+                self.assertIn("binary model label", error)
                 self.assertIn("'org/labels' split 'train'", error)
                 self.assertNotIn("private-label", error)
 
@@ -306,7 +306,7 @@ class HubScopeTests(TempDirCase):
 
                 self.assertEqual(location, "row 0")
                 self.assertIsNone(record)
-                self.assertIn("binary metadata.model", error)
+                self.assertIn("binary model label", error)
 
     def test_binary_answer_skips_one_row_without_rewriting_training_content(self) -> None:
         import pyarrow as pa
@@ -350,7 +350,7 @@ class HubScopeTests(TempDirCase):
         self.assertEqual((summary.records, summary.skipped), (2, 1))
         self.assertEqual(len(summary.errors), 1)
         self.assertIn("row 1:", summary.errors[0])
-        self.assertIn("binary metadata.model", summary.errors[0])
+        self.assertIn("binary model label", summary.errors[0])
         self.assertNotIn("hidden", summary.errors[0])
         self.assertEqual([batch[0]["id"] for batch in batches], ["org/mixed:train:0", "org/mixed:train:2"])
         self.assertEqual([batch[0]["metadata"]["thumb"] for batch in batches], ["<4 bytes omitted>"] * 2)

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
@@ -90,7 +90,11 @@ class Part:
 def _iso(micros: int | None) -> str | None:
     if micros is None:
         return None
-    return datetime.fromtimestamp(micros / 1e6, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    try:
+        stamp = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+    except OverflowError:  # A UTC offset can move the date outside years 1..9999.
+        return None
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 @dataclass
@@ -135,10 +139,11 @@ class PartWriter:
             record = {**record, "id": f"rec_{digest[:16]}"}
         try:
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-        except ValueError:  # NaN or infinity: readers parse standard JSON only
+        except (ValueError, TypeError, RecursionError) as exc:
             self.dropped += 1
             if len(self.reasons) < MAX_REASONS:
-                self.reasons.append("invalid record: a number is NaN or infinite")
+                reason = "a number is NaN or infinite" if isinstance(exc, ValueError) else "not JSON serializable"
+                self.reasons.append(f"invalid record: {reason}")
             return
         self._sha.update(line.encode())
         self._bytes += len(line)

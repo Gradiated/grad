@@ -1391,20 +1391,16 @@ class TrainerWorker:
             state.step = int(metric.get("step") or state.step)
             if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
                 raise LeaseLost()
-            reported = False
+            stop = state.stop.is_set()
+            if not stop or state.reclaim_deadline is not None:
+                stop = self._report_step(state, trackers, metric)
+            if stop or state.reclaim_deadline is not None:
+                self._settle_progress(state)
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
             if state.reclaim_deadline is None:
-                stop = state.stop.is_set()
-                if not stop:
-                    stop = self._report_step(state, trackers, metric)
-                    reported = True
-                # The heartbeat can lose the lease during the progress round trip.
-                if state.lease_lost or state.handed_back:
-                    raise LeaseLost()
-                if state.reclaim_deadline is None:  # (a notice may land during the report)
-                    return stop
-            # Compute is being reclaimed: keep this step (billed), then save it if there's time.
-            if not reported:
-                self._report_step(state, trackers, metric)
+                return stop
+            # Compute is being reclaimed: save the billed step if there's time.
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
                 state.emergency = True
                 self._note(
@@ -1438,7 +1434,7 @@ class TrainerWorker:
         ) -> None:
             # The training loop calls this from its checkpoint thread, one checkpoint at a
             # time and in order, while training continues.
-            if state.stop_reason == "lease_lost" or state.handed_back:
+            if state.lease_lost or state.handed_back:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
@@ -1500,8 +1496,14 @@ class TrainerWorker:
 
         def on_phase(phase: str, step: int) -> None:
             state.step = step
+            # A short last step has no next step to collect its progress reply.
+            if phase in ("checkpointing", "evaluating"):
+                self._settle_progress(state)
+                if state.lease_lost or state.handed_back:
+                    raise LeaseLost()
             self._phase(state, phase, step)
-
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
 
         config = dict(run.get("resolved_config") or {})
         callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
@@ -1559,7 +1561,8 @@ class TrainerWorker:
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
             )
 
-        if state.lease_lost:
+        self._settle_progress(state)
+        if state.lease_lost or state.handed_back:
             raise LeaseLost()
         tokens = max(int(output.tokens_processed or 0), state.max_tokens)
         status = str(output.status)

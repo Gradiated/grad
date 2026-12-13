@@ -89,6 +89,7 @@ class StubRunner:
         status = self.status
         if callbacks.on_phase:
             callbacks.on_phase("training", start - 1)
+        step = start - 1
         for step in range(start, start + self.steps):
             time.sleep(self.step_sleep)
             tokens += 100
@@ -112,6 +113,9 @@ class StubRunner:
                 callbacks.on_checkpoint(
                     step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
                 )
+        # RecipeRunner enters its final evaluation before exporting the selected weights.
+        if callbacks.on_phase:
+            callbacks.on_phase("evaluating", step)
         self.exports += 1
         out = Path(workdir) / "artifact"
         write_lora(out)

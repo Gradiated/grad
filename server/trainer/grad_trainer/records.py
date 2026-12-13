@@ -154,7 +154,10 @@ def _anthropic_tool_calls(content: Any) -> list[dict[str, Any]]:
         return []
     calls = []
     for b in content:
-        if not isinstance(b, dict) or b.get("type") != "tool_use":
+        if not isinstance(b, dict):
+            continue
+        check_content(b.get("type"))
+        if b.get("type") != "tool_use":
             continue
         check_content([b.get("id"), b.get("name"), b.get("input")])
         calls.append({

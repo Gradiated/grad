@@ -94,6 +94,10 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual(record["expected_output"], {"price": "1.20"})
         self.assertEqual(import_runner.parse_row({**row, "state": {"raw": b"data"}}), (None, "binary_content"))
         self.assertEqual(import_runner.parse_row({**row, "metadata": [timestamp]}), (None, "invalid_metadata"))
+        for key in (timestamp, Decimal("1.20")):
+            with self.subTest(key=key):
+                keyed = {**row, "state": {key: 1, str(key): 2}}
+                self.assertEqual(import_runner.parse_row(keyed), (None, "invalid_record"))
 
     def test_parquet_provider_metadata_and_unused_columns_are_not_training_content(self) -> None:
         import pyarrow as pa
@@ -175,7 +179,7 @@ class ImportRunnerTests(TempDirCase):
     def test_hub_map_values_and_benchmark_content_are_checked_before_conversion(self) -> None:
         for options, rows, error in [
             ({}, [{"prompt": "q", "metadata": [("model", b"private")]},
-                  {"prompt": "q", "metadata": [("photo", b"abc")]}], "binary metadata.model"),
+                  {"prompt": "q", "metadata": [("photo", b"abc")]}], "binary model label"),
             ({"benchmark": "mmlu"}, [{"question": b"private", "choices": ["a", "b"], "answer": 1},
                                     {"question": "q", "choices": ["a", "b"], "answer": 1}], "binary content"),
         ]:
