@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -460,7 +460,6 @@ class _JobState:
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
-    progress_waiter: threading.Event | None = None
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
     emergency: bool = False
@@ -472,8 +471,6 @@ class _JobState:
         if self.stop_reason is None:
             self.stop_reason = reason
         self.stop.set()
-        if reason == "reclaimed" and (waiter := self.progress_waiter) is not None:
-            waiter.set()
 
 
 _MAX_SETUP_NOTICES = 10
@@ -985,25 +982,25 @@ class TrainerWorker:
             self._settle_progress(state)
         return state.stop.is_set()
 
-    def _settle_progress(self, state: _JobState, *, quiet: bool = False, timeout: float | None = None) -> None:
+    def _settle_progress(
+        self, state: _JobState, *, quiet: bool = False, timeout: float | None = None, before_export: bool = False
+    ) -> None:
         """Waits for the step report in flight (at most ``timeout`` seconds) and applies its
         answer. ``quiet``: only wait (the job is ending; its /complete gets the final word)."""
         pending = state.progress
         if pending is None:
             return
-        if not quiet and timeout is None and not pending.done():
-            # A notice can arrive during an ordinary wait, before on_step has
-            # requested an emergency save. Leave the report for bounded hand-back.
-            waiter = threading.Event()
-            state.progress_waiter = waiter
-            try:
-                pending.add_done_callback(lambda _: waiter.set())
-                if state.reclaim_deadline is None:
-                    waiter.wait()
-                if not pending.done():
-                    return
-            finally:
-                state.progress_waiter = None
+        # A signal handler must never try to acquire the progress waiter's lock.
+        while timeout is None and not pending.done() and not state.stop.is_set() and state.reclaim_deadline is None:
+            wait((pending,), timeout=0.1)
+        if not quiet and (state.lease_lost or state.handed_back):
+            raise LeaseLost()
+        if not quiet and state.auth_error:
+            raise state.auth_error
+        if not pending.done() and timeout is None:
+            if not (quiet or before_export):
+                return  # Keep the emergency checkpoint independent of the progress POST.
+            timeout = _HAND_BACK_SETTLE_S
         if state.reclaim_deadline is not None:
             remaining = max(0.0, state.reclaim_deadline - time.monotonic())
             timeout = min(_HAND_BACK_SETTLE_S if timeout is None else timeout, remaining)
@@ -1011,6 +1008,10 @@ class TrainerWorker:
         try:
             resp = pending.result(timeout=timeout)
         except FutureTimeout:
+            if before_export and state.reclaim_deadline is not None:
+                if state.handed_back or state.lease_lost:
+                    raise LeaseLost()
+                raise _HandBack()
             if timeout is None:
                 _log("progress report timed out", "warn")
             else:
@@ -1418,14 +1419,13 @@ class TrainerWorker:
             state.step = int(metric.get("step") or state.step)
             if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
                 raise LeaseLost()
-            stop = state.stop.is_set()
-            if not stop or state.reclaim_deadline is not None:
-                stop = self._report_step(state, trackers, metric)
-            if stop and state.reclaim_deadline is None:
+            if state.stop.is_set() and state.stop_reason != "reclaimed":
                 self._settle_progress(state)
+                return True
+            stop = self._report_step(state, trackers, metric)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
-            if state.reclaim_deadline is None:
+            if state.reclaim_deadline is None or state.stop_reason != "reclaimed":
                 return stop
             # Compute is being reclaimed: save the billed step if there's time.
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
@@ -1479,9 +1479,6 @@ class TrainerWorker:
                     state, "checkpoint", bundle, info.sha256, info.size_bytes
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
-                if state.emergency and step == state.step:
-                    # The last progress POST can still be queued at preemption.
-                    metadata = {**metadata, "attempt_tokens": state.max_tokens}
                 self._post(
                     state,
                     "checkpoints",
@@ -1525,10 +1522,13 @@ class TrainerWorker:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
+            # In-loop evaluation precedes on_step. Final evaluation revisits the
+            # reported step and must settle its lease before exporting weights.
+            before_export = phase == "evaluating" and step == state.step
             state.step = step
             # Apply completed lease replies before periodic and final saves.
             if phase in ("checkpointing", "evaluating"):
-                self._settle_progress(state)
+                self._settle_progress(state, before_export=before_export)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()
             self._phase(state, phase, step)
@@ -1591,13 +1591,11 @@ class TrainerWorker:
                 {"status": "failed", "error": failure[:4000], "tokens_processed": state.max_tokens},
             )
 
-        self._settle_progress(state)
+        tokens = max(int(output.tokens_processed or 0), state.max_tokens)
+        state.max_tokens = tokens
+        self._settle_progress(state, before_export=True)
         if state.lease_lost or state.handed_back:
             raise LeaseLost()
-        tokens = max(int(output.tokens_processed or 0), state.max_tokens)
-        if state.reclaim_deadline is not None and state.progress is not None:
-            state.max_tokens = tokens
-            return self._hand_back(state)
         status = str(output.status)
         if status == "cancelled" and state.stop_reason == "reclaimed":
             status = "abandoned"

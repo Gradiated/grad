@@ -218,7 +218,7 @@ def _parquet_rows(path: Path) -> Iterator[Row]:
     maps = [
         field.name for field in table.schema_arrow
         if field.name in ("metadata", "scores", "metrics") and pa.types.is_map(field.type)
-        and (pa.types.is_string(field.type.key_type) or pa.types.is_large_string(field.type.key_type))
+        and (field.name == "metadata" or pa.types.is_string(field.type.key_type) or pa.types.is_large_string(field.type.key_type))
     ]
     for batch in table.iter_batches(batch_size=1024):
         for row in batch.to_pylist():
@@ -559,19 +559,23 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         raise SourceUnavailableError(f"Can't load Hugging Face dataset '{repo}' split '{split}': {detail}") from exc
 
     benchmark = source.get("benchmark")
+    benchmark_failed = False
     checked = False
     for index, row in enumerate(ds):
         if limit is not None and index >= int(limit):
-            return
+            break
         if benchmark:
             try:
                 record = benchmarks.to_record(str(benchmark), _BenchmarkRow(row), index)
             except BinaryContentError:
+                benchmark_failed = True
                 yield f"row {index}", None, "binary content in benchmark input"
                 continue
-            except benchmarks.InvalidBenchmarkRow:
-                yield f"row {index}", None, "invalid benchmark row"
+            except benchmarks.InvalidBenchmarkRow as exc:
+                benchmark_failed = True
+                yield f"row {index}", None, str(exc)
                 continue
+            checked = True
             yield f"row {index}", record, None
             continue
         if not checked:
@@ -632,3 +636,9 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
 
         record.setdefault("id", f"{repo}:{split}:{index}")
         yield f"row {index}", record, None
+
+    if benchmark_failed and not checked:
+        raise SourceUnavailableError(
+            f"No rows matched benchmark '{benchmark}' in '{repo}' split '{split}'. "
+            "Check the expected columns and values. The pinned revision may have changed upstream."
+        )

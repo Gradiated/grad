@@ -247,8 +247,8 @@ def to_record(name: str, row: Mapping[str, Any], index: int) -> dict[str, Any]:
         raise SourceUnavailableError(f"Unknown benchmark '{name}' (known: {', '.join(sorted(TRANSFORMS))}).")
     try:
         return transform(row, index)
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (KeyError, IndexError, TypeError, ValueError):
         raise InvalidBenchmarkRow(
-            f"Benchmark '{name}' row {index} doesn't have the expected columns ({exc!r}); "
-            "the pinned revision may have changed upstream."
-        ) from exc
+            f"Benchmark '{name}' has an invalid benchmark row at index {index}. "
+            "Check the expected columns and values against the pinned revision."
+        ) from None

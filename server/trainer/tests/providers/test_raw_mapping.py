@@ -217,6 +217,9 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(row["attachment"], "<7 bytes omitted>")
             self.assertEqual(row["output"], "answer")
             self.assertEqual(read(model=["keep"], provided_model_name=[b"unused"])["model"], "keep")
+            shadowed = read(sessionId=["keep"], session_id=[b"unused"])
+            self.assertEqual(shadowed["sessionId"], "keep")
+            self.assertNotIn("session_id", shadowed)
             duplicate = pa.array([[("tag", b"a"), ("tag", b"bc")]], type=pa.map_(pa.string(), pa.binary()))
             self.assertEqual(dict(read(metadata=duplicate)["metadata"]), {"tag": "<2 bytes omitted>"})
 

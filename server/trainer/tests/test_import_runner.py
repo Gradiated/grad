@@ -41,6 +41,17 @@ class ImportRunnerTests(TempDirCase):
                               ("gen_ai.request.model", {"data": b"private"})]}
         self.assertEqual(import_runner.parse_row(row), (None, "binary_model_label"))
 
+    def test_otel_model_precedence_before_decoding(self) -> None:
+        for value in ({"intValue": b"123"}, {"intValue": b"private"}, {"intValue": None}):
+            fields = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": "keep", "gen_ai.response.model": value}
+            for attrs in (fields, list(fields.items()), [{"key": k, "value": v} for k, v in fields.items()]):
+                record, error = import_runner.parse_row({"attributes": attrs})
+                self.assertIsNone(error)
+                self.assertEqual(record["metadata"]["model"], "keep")
+            if value["intValue"] is not None:
+                del fields["gen_ai.request.model"]
+                self.assertEqual(import_runner.parse_row({"attributes": fields}), (None, "binary_model_label"))
+
     def test_parquet_numeric_maps_and_langsmith_metadata_fallback(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -92,6 +103,11 @@ class ImportRunnerTests(TempDirCase):
         _, batches = self.run_import({"kind": "file", "path": str(path)})
         self.assertEqual([r["metadata"] for r in batches[0]], [{}, {"model": "keep"}])
         self.assertEqual(import_runner.parse_row({"prompt": "keep", "metadata": []})[0]["metadata"], [])
+
+        empty = pa.array([[]], type=pa.map_(pa.int64(), pa.string()))
+        pq.write_table(pa.table({"prompt": ["a"], "metadata": empty}), path)
+        _, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(batches[0][0]["metadata"], {})
 
         attrs = pa.array([[("gen_ai.prompt.0.content", "q"), ("gen_ai.request.model", "keep")]], type=strings)
         pq.write_table(pa.table({"attributes": attrs}), path)
@@ -272,6 +288,17 @@ class ImportRunnerTests(TempDirCase):
             ([(b"key", "x"), (b"two", "y")], "binary_metadata"),
         ]:
             self.assertEqual(import_runner.parse_row({"prompt": "q", "metadata": metadata}), (None, reason))
+
+    def test_incompatible_benchmark_fails_without_exposing_values(self) -> None:
+        for row in ({"renamed": "private"}, {"question": "q", "choices": ["a"], "answer": "private"},
+                    {"question": b"private", "choices": ["a"], "answer": 0}):
+            rows = [row, {"question": "q", "choices": ["a"], "answer": 0}]
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+            with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ), self.assertRaisesRegex(SourceUnavailableError, "expected columns.*pinned revision") as error:
+                self.run_import({"kind": "hf", "repo": "org/data", "benchmark": "mmlu", "limit": 1})
+            self.assertNotIn("private", str(error.exception))
 
     def test_hub_map_values_and_benchmark_content_are_checked_before_conversion(self) -> None:
         for options, rows, error in [

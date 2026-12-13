@@ -192,6 +192,12 @@ _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type", "name", "v
 
 def _parquet_object(row: Raw, table: str, at: str) -> Raw:
     if contains_binary(row):
+        # A later merge folds aliases onto canonical fields. Discard shadowed
+        # binary aliases before they can replace the selected value with a marker.
+        row = {**row}
+        for field, alias in FILE_ALIASES.items():
+            if field in row and contains_binary(row.get(alias)):
+                del row[alias]
         try:
             metadata = metadata_fields(row.get("metadata"))
         except ValueError:

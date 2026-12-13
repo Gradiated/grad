@@ -416,7 +416,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
         self.assertEqual(waited_for_checkpoint, [True])
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [last_step])
-        self.assertEqual(srv.bodies("checkpoints")[0]["metadata"]["attempt_tokens"], last_step * 100)
+        self.assertNotIn("attempt_tokens", srv.bodies("checkpoints")[0]["metadata"])
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
         self.assertEqual(result["status"], "abandoned")
         self.assertEqual(runner.exports, 0)
@@ -425,16 +425,15 @@ class WorkerProtocolTests(unittest.TestCase):
         worker = self.worker(self.server(jobs=[]), StubRunner())
         pending = Future()
         state = worker_module._JobState(job_id="job", attempt=1, progress=pending)
-        wait = threading.Event.wait
 
-        def reclaim(event, timeout=None):
-            if event is state.progress_waiter:
-                state.reclaim_deadline = time.monotonic() + 30
-                state.request_stop("reclaimed")
-                self.assertTrue(event.is_set())
-            return wait(event, timeout)
+        def reclaim(futures, timeout):
+            self.assertEqual(futures, (pending,))
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 0.1)
+            state.reclaim_deadline = time.monotonic() + 30
+            state.request_stop("reclaimed")
 
-        with mock.patch.object(threading.Event, "wait", reclaim):
+        with mock.patch.object(worker_module, "wait", reclaim):
             worker._settle_progress(state)
         self.assertIs(state.progress, pending)
         pending.set_result({})
@@ -479,9 +478,56 @@ class WorkerProtocolTests(unittest.TestCase):
                     result = worker.run_once()
 
                 self.assertEqual(waits, [worker_module._HAND_BACK_SETTLE_S])
+                self.assertEqual(runner.exports, 0 if before_eval else 1)
                 self.assertEqual(result["status"], "abandoned")
                 self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
                 self.assertEqual(srv.bodies("uploads"), [])
+
+    def test_reclaim_allows_completed_output_after_bounded_progress_reply(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=2, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+        pending = Future()
+
+        def finish(*args, callbacks, **kwargs):
+            output = run(*args, callbacks=callbacks, **kwargs)
+            worker._current.progress = pending
+            worker.request_shutdown(grace_s=30)
+            return output
+
+        with mock.patch.object(runner, "run", side_effect=finish), mock.patch.object(
+            pending, "result", return_value={}
+        ) as reply:
+            result = worker.run_once()
+
+        reply.assert_called_once_with(timeout=worker_module._HAND_BACK_SETTLE_S)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(srv.bodies("uploads")), 1)
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
+
+    def test_reclaim_during_cancel_does_not_checkpoint_an_unreported_step(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=2, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        settle = worker._settle_progress
+
+        def cancel(state, now):
+            state.request_stop("cancelled")
+
+        def interrupt(state, **kwargs):
+            if state.stop_reason == "cancelled" and state.reclaim_deadline is None:
+                worker.request_shutdown(grace_s=30)
+            return settle(state, **kwargs)
+
+        with mock.patch.object(worker, "_report_setup", side_effect=cancel), mock.patch.object(
+            worker, "_settle_progress", side_effect=interrupt
+        ):
+            result = worker.run_once()
+
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(srv.bodies("progress"), [])
+        self.assertEqual(srv.bodies("checkpoints"), [])
 
     def test_final_background_progress_conflict_prevents_export(self) -> None:
         srv = self.server(jobs=[train_job()])

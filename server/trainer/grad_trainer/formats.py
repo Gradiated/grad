@@ -188,21 +188,24 @@ def _otlp_value(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
     for key in ("stringValue", "boolValue", "doubleValue"):
-        if key in value:
+        if value.get(key) is not None:
             return value[key]
-    if "intValue" in value:
+    if value.get("intValue") is not None:
         return int(value["intValue"])
-    if "arrayValue" in value:
+    if value.get("arrayValue") is not None:
         return [_otlp_value(v) for v in value["arrayValue"].get("values", [])]
     return value
+
+
+_MODEL_KEYS = ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        if name in ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name"):
-            out[name] = _otlp_value(val)
+        if name in _MODEL_KEYS:
+            out[name] = val
         elif isinstance(val, dict):
             out.update(_flatten(val, f"{name}."))
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
@@ -221,7 +224,10 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(attrs, list):
         if attrs and all(isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str) for a in attrs):
             return _flatten(dict(attrs))
-        return {str(a["key"]): _otlp_value(a.get("value")) for a in attrs if isinstance(a, dict) and "key" in a}
+        return {
+            str(a["key"]): a.get("value") if a["key"] in _MODEL_KEYS else _otlp_value(a.get("value"))
+            for a in attrs if isinstance(a, dict) and "key" in a
+        }
     return {}
 
 
@@ -306,7 +312,7 @@ def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     span = row.get("span_id") or row.get("spanId")
     if span:
         record["id"] = _otel_id(span, 8)
-    model = otel_model(attrs)
+    model = _otlp_value(otel_model(attrs))
     record["metadata"] = record_metadata("otel", model=str(model) if model else None)
     return record
 

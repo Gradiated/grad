@@ -13,9 +13,9 @@
   ``watermark`` and the number of new ``traces`` (what the source's caps count); ``source_page`` is the worker's job-scoped page
   function for providers that read through grad-server (``gradiated``).
 
-For files and HF, ``connector`` forces one parser (``None`` auto-detects per row). Bad rows are
-skipped and reported in ``errors`` (capped), never fatal; an unreadable source raises a
-``SourceUnavailableError`` subclass.
+For files and HF, ``connector`` forces one parser (``None`` auto-detects per row). Bad rows
+are skipped and reported in ``errors`` (capped). An unreadable source or a nonempty
+benchmark with no matching rows raises ``SourceUnavailableError``.
 """
 
 from __future__ import annotations

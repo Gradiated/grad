@@ -177,7 +177,7 @@ def _has_media_parts(content: Any) -> bool:
 
 def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     content = item.get("content")
-    for field in ("role", "tool_call_id", "name", "reasoning", "reasoning_content"):
+    for field in ("role", "tool_call_id"):
         check_content(item.get(field))
     calls = item.get("tool_calls") or _anthropic_tool_calls(content)
     is_tool_result = isinstance(content, list) and any(
