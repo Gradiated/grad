@@ -240,8 +240,8 @@ def _otlp_value(value: Any) -> Any:
 
 
 _MODEL_KEYS = ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")
-_MESSAGE_VALUE = re.compile(
-    r"gen_ai\.(?:input|output)\.messages|gen_ai\.(?:prompt|completion)\.\d+\.(?:role|content)"
+_INDEXED_MESSAGE_VALUE = re.compile(
+    r"gen_ai\.(?:prompt|completion)\.\d+\.(?:role|content)"
     r"|llm\.(?:input|output)_messages\.\d+\.message\.(?:role|content)"
 )
 
@@ -250,9 +250,10 @@ def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = F
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        # Empty groups in nested dictionaries have no attributes. In an
-        # explicit OTLP key/value list the key exists even for an empty AnyValue.
-        if isinstance(val, dict) and not val and not explicit_keys and not _MESSAGE_VALUE.fullmatch(name):
+        # Empty groups have no attributes. Preserve explicit AnyValues and
+        # indexed fields so a gap cannot hide the rest of a message sequence.
+        indexed = _INDEXED_MESSAGE_VALUE.fullmatch(name)
+        if isinstance(val, dict) and not val and not explicit_keys and not indexed:
             continue
         if name in ("llm.input_messages", "llm.output_messages") and isinstance(val, dict):
             # Expand the OpenInference message array without decoding its leaves.
@@ -262,7 +263,7 @@ def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = F
         # Keep AnyValue leaves intact until a message, session or model is
         # selected. Detection needs only keys, even for malformed vendor data.
         if name in _MODEL_KEYS or (isinstance(val, dict) and (
-            val.keys() <= _ANY_VALUE_FIELDS or _MESSAGE_VALUE.fullmatch(name)
+            val.keys() <= _ANY_VALUE_FIELDS or indexed or name in ("gen_ai.input.messages", "gen_ai.output.messages")
         )):
             out[name] = val
             continue

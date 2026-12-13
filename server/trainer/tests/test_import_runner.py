@@ -257,7 +257,13 @@ class ImportRunnerTests(TempDirCase):
 
     def test_empty_attribute_groups_do_not_override_native_messages(self) -> None:
         messages = [{"role": "user", "content": "keep"}]
-        for attrs in ({"llm": {"extra": {}}}, {"gen_ai": {"request": {"model": {}}}}, {"llm.extra": {}}):
+        for attrs in (
+            {"llm": {"extra": {}}},
+            {"gen_ai": {"request": {"model": {}}}},
+            {"llm.extra": {}},
+            {"gen_ai": {"input": {"messages": {}}}},
+            {"gen_ai.output.messages": {}},
+        ):
             with self.subTest(attrs=attrs):
                 row = {"attributes": attrs, "messages": messages}
                 self.assertEqual(import_runner.detect_source(row), "grad_trajectories")
