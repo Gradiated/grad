@@ -343,6 +343,25 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(SourceAPIChangedError, "row count differs"):
                 provider().fetch_traces(None, first.cursor)
 
+    def test_an_oversized_row_fails_a_staged_export_and_says_why(self):
+        from unittest import mock
+
+        from grad_trainer import sources
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "a.jsonl"
+            rows = [{"id": f"a{i}", "trace_id": f"a{i}", "project_id": "project", "start_time": iso(NOW), "input": "x" * (i * 4000)} for i in range(2)]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            key = "exports/project/observations_v2/a.jsonl"
+            files = [{"key": key, "table": "observations_v2", "format": "jsonl-raw", "rowCount": 2, "sizeBytes": path.stat().st_size}]
+            manifest = {"version": 1, "projectId": "project", "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW)}, "files": files}
+            provider = LangfuseManifestProvider(SourceSpec(), "exports/project/manifests/m.json", manifest, {key: path}.__getitem__)
+            # Not skipped: the manifest's row counts and the cursor count every row.
+            with mock.patch.object(sources, "MAX_RECORD_BYTES", 2048), self.assertRaisesRegex(
+                SourceAPIChangedError, r"export object at line 2: record is over the 2048-byte limit"
+            ):
+                provider.fetch_traces(None, None)
+
     def test_non_finite_numbers_in_provider_objects_become_null(self):
         from grad_trainer.providers.raw import ProviderObject
 

@@ -132,7 +132,8 @@ class LangfuseManifestProvider(LangfuseProvider):
             held: Raw | None = None
             for at, row, error in _decoded(path, entry.format, table):
                 if error or not isinstance(row, dict):
-                    raise InvalidManifestError(f"Invalid Langfuse {table} export object at {at}")
+                    # Never skipped: the manifest's row counts and the cursor count every row.
+                    raise InvalidManifestError(f"Invalid Langfuse {table} export object at {at}" + (f": {error}" if error else ""))
                 if row.get("project_id", self.project_id) != self.project_id:
                     raise InvalidManifestError("Langfuse export contains a row from a different project")
                 count += 1
