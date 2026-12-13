@@ -2162,9 +2162,9 @@ export interface WorkspaceRepository {
 /** Aggregates behind the queue and worker gauges (one maintenance tick's read). */
 export interface TelemetrySnapshot {
   jobs: Array<{
-    /** train, import, sync (an import a source started) or eval. */
+    /** A job kind, with source-initiated imports reported as sync. */
     kind: string;
-    /** queued, blocked, waiting_for_compute, running, awaiting_scores, or a leased terminal status. */
+    /** queued, blocked, waiting_for_compute, running, awaiting_outputs, awaiting_scores, or a leased terminal status. */
     state: string;
     /** Only with `byWorkspace`. */
     workspace_id: string | null;
@@ -2182,7 +2182,7 @@ export interface TelemetrySnapshot {
     flush_lag_seconds: number | null;
   }>;
   phases: Array<{ kind: string; phase: string; count: number }>;
-  /** Per job kind (train, import, eval): fair-share queue state. */
+  /** Fair-share queue state per stored job kind. Source syncs share the import cap. */
   queue: Array<{
     kind: string;
     /** Queued jobs beyond what their workspace's running cap lets start. */

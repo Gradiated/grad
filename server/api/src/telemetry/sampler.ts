@@ -3,13 +3,7 @@ import { JOB_KINDS } from "../contracts.js";
 import type { QueueCaps, Store, TelemetrySnapshot } from "../store/types.js";
 import { metrics, type MetricJobKind } from "./metrics.js";
 
-const KINDS: readonly MetricJobKind[] = [
-  "train",
-  "import",
-  "sync",
-  "eval",
-  "trainer",
-];
+const KINDS: readonly MetricJobKind[] = [...JOB_KINDS, "sync"];
 const STATES = [
   "queued",
   "blocked",
@@ -19,13 +13,14 @@ const STATES = [
   "awaiting_scores",
 ] as const;
 
-/** Worker `kinds` (claim vocabulary) -> metric kinds: imports include syncs. */
-const METRIC_KINDS: Record<string, readonly MetricJobKind[]> = {
+/** Metric series served by each worker kind, including implicit claims. */
+const POOL_KINDS: Record<string, readonly MetricJobKind[]> = {
   // The GPU pools serve trainers too: a queued trainer scales them up.
   train: ["train", "trainer"],
-  import: ["import", "sync"],
+  import: ["import", "sync", "dataset"],
   eval: ["eval"],
   trainer: ["trainer"],
+  dataset: ["dataset"],
 };
 
 interface QueueDepth {
@@ -60,7 +55,10 @@ export const createTelemetrySampler = (
     cache?: ReadThroughCache<TelemetrySnapshot> | undefined;
   } = {},
 ): TelemetrySampler => {
-  let last: TelemetrySnapshot | null = null;
+  let last: {
+    jobs: TelemetrySnapshot["jobs"];
+    open: Map<string, number>;
+  } | null = null;
   let sampledAt: string | null = null;
 
   const apply = (snap: TelemetrySnapshot) => {
@@ -78,12 +76,12 @@ export const createTelemetrySampler = (
         );
       }
     }
-    // Jobs a workspace's running cap holds back don't need a worker: take
-    // them out of the open count KEDA scales on (an import's from imports
-    // first, then syncs).
+    // Caps apply to stored job kinds independently, even within a pool.
+    // Only imports split a single cap across two metric labels.
     for (const row of snap.queue) {
       let rest = row.over_limit;
-      for (const kind of METRIC_KINDS[row.kind] ?? []) {
+      const labels = row.kind === "import" ? ["import", "sync"] : [row.kind];
+      for (const kind of labels) {
         const take = Math.min(rest, open.get(kind) ?? 0);
         open.set(kind, (open.get(kind) ?? 0) - take);
         rest -= take;
@@ -145,6 +143,8 @@ export const createTelemetrySampler = (
     for (const row of snap.phases) {
       metrics.workerPhase.set({ kind: row.kind, phase: row.phase }, row.count);
     }
+
+    return { jobs: snap.jobs, open };
   };
 
   // Zeros until the first read, so every series exists from boot.
@@ -168,13 +168,12 @@ export const createTelemetrySampler = (
       const snap =
         (options.cache ? await options.cache.get(cacheKey, load) : null) ??
         (await load());
-      apply(snap);
-      last = snap;
+      last = apply(snap);
       sampledAt = now.toISOString();
     },
 
     queueDepth: (kinds) => {
-      const wanted = new Set(kinds.flatMap((k) => METRIC_KINDS[k] ?? []));
+      const wanted = new Set<string>(kinds.flatMap((k) => POOL_KINDS[k] ?? []));
       const depth: QueueDepth = {
         open: 0,
         queued: 0,
@@ -183,18 +182,17 @@ export const createTelemetrySampler = (
         sampled_at: sampledAt,
       };
       for (const row of last?.jobs ?? []) {
-        if (!wanted.has(row.kind as MetricJobKind)) continue;
-        depth.open += row.open;
+        if (!wanted.has(row.kind)) continue;
         if (row.state === "queued") depth.queued += row.count;
         if (row.state === "waiting_for_compute") {
           depth.waiting_for_compute += row.count;
         }
         if (row.state === "running") depth.running += row.count;
       }
-      const held = (last?.queue ?? [])
-        .filter((r) => kinds.includes(r.kind))
-        .reduce((sum, r) => sum + r.over_limit, 0);
-      depth.open = Math.max(0, depth.open - held);
+
+      // Reuse the per-kind deductions published to grad_jobs_open. Cap counts
+      // can be newer than job counts and must never consume another kind's work.
+      for (const kind of wanted) depth.open += last?.open.get(kind) ?? 0;
 
       return depth;
     },

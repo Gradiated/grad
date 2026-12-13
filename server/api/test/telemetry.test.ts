@@ -8,12 +8,13 @@ import {
 } from "../src/storage/types.js";
 import { failureCode } from "../src/store/postgres/jobs.js";
 import { describeMetrics, LABELS, metrics } from "../src/telemetry/metrics.js";
+import { createTelemetrySampler } from "../src/telemetry/sampler.js";
 import { instrumentObjectStore } from "../src/telemetry/storage.js";
 import {
   currentTraceparent,
   tracingEnabled,
 } from "../src/telemetry/tracing.js";
-import { makeTestApp, type TestApp } from "./fixtures/app.js";
+import { makeTestApp, WORKSPACE_A, type TestApp } from "./fixtures/app.js";
 import { createSftRun, FakeWorker } from "./fixtures/worker.js";
 
 interface Sample {
@@ -429,6 +430,115 @@ describe("Prometheus metrics", () => {
     expect(
       (await t.json("/metrics/queue?kinds=import", { token: null })).body,
     ).toMatchObject({ open: 0 });
+  });
+
+  it("never subtracts a later dataset cap sample from an import lease", async () => {
+    const sampler = createTelemetrySampler({
+      telemetry: {
+        activeWorkerIds: async () => [],
+        snapshot: async () => ({
+          jobs: [
+            {
+              kind: "import",
+              state: "running",
+              workspace_id: null,
+              count: 1,
+              open: 1,
+              oldest_queued_seconds: null,
+            },
+          ],
+          queue: [
+            { kind: "dataset", over_limit: 3, fair_share_wait_seconds: null },
+          ],
+          workers: [],
+          phases: [],
+          sources: [],
+          unfit: 0,
+        }),
+      },
+    });
+
+    await sampler.refresh(new Date());
+
+    expect(sampler.queueDepth(["import"])).toMatchObject({
+      open: 1,
+      running: 1,
+    });
+    expect(sampler.queueDepth(["dataset"]).open).toBe(0);
+  });
+
+  it("includes dataset jobs once in import pool depth and keeps separate gauges", async () => {
+    await t.close();
+    t = await makeTestApp({
+      foldWorker: false,
+      settings: { queue: { maxRunning: { dataset: 1 } } },
+    });
+    await t.services.maintenance.tick();
+    expect(await scrape(t)).toContainEqual({
+      name: "grad_jobs_open",
+      labels: { kind: "dataset" },
+      value: 0,
+    });
+
+    const dataset = await t.deps.store.datasets.getOrCreate({
+      workspaceId: WORKSPACE_A,
+      name: "export",
+      metadata: {},
+    });
+    const job = await t.services.datasetJobs.createExport(
+      WORKSPACE_A,
+      { dataset_id: dataset.id, version: 0 },
+      "jsonl",
+    );
+
+    const check = async (queued: number, running: number, held = 0) => {
+      await t.services.maintenance.tick();
+      const samples = await scrape(t);
+      const kind = "dataset";
+      expect(value(samples, "grad_jobs_open", { kind })).toBe(1);
+      expect(value(samples, "grad_jobs_open", { kind: "import" })).toBe(0);
+      expect(value(samples, "grad_workers_online", { kind })).toBe(running);
+      expect(value(samples, "grad_jobs_over_workspace_limit", { kind })).toBe(
+        held,
+      );
+
+      for (const [status, count] of Object.entries({ queued, running })) {
+        expect(samples).toContainEqual({
+          name: "grad_jobs",
+          labels: { kind, status },
+          value: count,
+        });
+      }
+
+      for (const kinds of [
+        "dataset",
+        "import",
+        "import,eval",
+        "import,dataset",
+      ]) {
+        const res = await t.json(`/metrics/queue?kinds=${kinds}`, {
+          token: null,
+        });
+        expect(res.body, kinds).toMatchObject({ open: 1, queued, running });
+      }
+
+      expect(
+        (await t.json("/metrics/queue?kinds=eval", { token: null })).body,
+      ).toMatchObject({ open: 0, queued: 0, running: 0 });
+    };
+
+    await check(1, 0);
+
+    const claimed = await new FakeWorker(t).claim({ kinds: ["dataset"] });
+    expect(claimed?.id).toBe(job.id);
+    await check(0, 1);
+
+    await t.services.datasetJobs.createExport(
+      WORKSPACE_A,
+      { dataset_id: dataset.id, version: 0 },
+      "jsonl",
+    );
+    await check(1, 1, 1);
   });
 
   it("counts a lost lease as a requeue", async () => {
