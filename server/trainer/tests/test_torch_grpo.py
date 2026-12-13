@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 import tracemalloc
@@ -237,20 +238,39 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(line["exit_code"], -9)
         self.assertIn("searching the output once more", str(line["msg"]))
 
-    def test_regex_rule_4_output_that_ends_two_helpers_scores_zero_then_rule_5(self) -> None:
+    def test_regex_rule_4_output_that_ends_two_helpers_scores_zero_and_never_goes_in_process(self) -> None:
         rx = validators._BoundedRegex("g", wall_seconds=3600.0)
         start, logged = self._watched(rx, self._regex_helper_that("os._exit(3)"))
-        self.assertFalse(rx.search("trigger"))  # not searched in this process, though "g" is in it
-        self.assertEqual((rx.failed_searches, start.call_count, rx._proc), (0, 2, None))
-        self.assertIsNotNone(rx._inline)
-        self.assertTrue(rx.search("trigger"))  # later outputs are, with no helper started again
-        self.assertFalse(rx.search("no"))
-        self.assertEqual(start.call_count, 2)
+        self.assertFalse(rx.search("trigger"))  # 0, though "g" is in it
+        self.assertEqual((rx.failed_searches, rx.killed_outputs, start.call_count, rx._inline), (0, 1, 2, None))
+        self.assertTrue(rx.search("gg"))  # later outputs still get a helper, and its limit
+        self.assertEqual((start.call_count, rx._inline), (3, None))
+        self.assertIsNotNone(rx._proc)
         lines = self._logged(logged)
-        self.assertEqual([line.get("exit_code") for line in lines], [3, 3, None])
-        self.assertIn("WITHOUT A TIME LIMIT", str(lines[2]["msg"]))
+        self.assertEqual([line.get("exit_code") for line in lines], [3, 3])
+        self.assertIn("scored as no match", str(lines[1]["msg"]))
 
-    def test_regex_rule_5_helper_that_cannot_be_used_means_in_process_search_for_good(self) -> None:
+        for count in range(2, validators.REGEX_MAX_KILLED_OUTPUTS):
+            self.assertFalse(rx.search("trigger"))
+            self.assertEqual(rx.killed_outputs, count)
+        with self.assertRaisesRegex(RuntimeError, r"keeps being killed.*5 model outputs.*'g'.*exit status 3") as raised:
+            rx.search("trigger")
+        self.assertNotIsInstance(raised.exception, RecipeConfigError)
+        self.assertEqual((rx.failed_searches, rx._inline), (0, None))
+
+    def test_regex_helper_gets_no_secrets_and_leaves_no_core_file(self) -> None:
+        probe = "reply(b'1' if 'GRAD_WORKER_TOKEN' in os.environ or 'PATH' not in os.environ else b'0'); continue"
+        rx = validators._BoundedRegex("g", wall_seconds=3600.0)
+        self.enterContext(mock.patch.dict(os.environ, {"GRAD_WORKER_TOKEN": "gradwt_not_for_the_helper", "PATH": os.environ.get("PATH", "/usr/bin")}))
+        self._watched(rx, self._regex_helper_that(probe))
+        self.assertFalse(rx.search("trigger"))  # the token is not in its environment; PATH is
+        rx.close()
+        if sys.platform == "linux":
+            limits = "ctypes.CDLL(None).prctl(3) == 0 and resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)"
+            self.enterContext(mock.patch.object(validators, "_REGEX_HELPER", self._regex_helper_that(f"reply(b'1' if {limits} else b'0'); continue")))
+            self.assertTrue(rx.search("trigger"))  # not dumpable, and no core file allowed
+
+    def test_regex_rule_5_helper_that_cannot_be_started_means_in_process_search_for_good(self) -> None:
         for broken, reason in (
             (mock.patch.object(validators.subprocess, "Popen", side_effect=OSError(11, "Resource temporarily unavailable")), "could not be started"),
             (mock.patch.object(validators, "_REGEX_HELPER", "raise SystemExit(4)"), "ended before it was ready"),

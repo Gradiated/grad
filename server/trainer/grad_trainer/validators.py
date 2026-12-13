@@ -44,10 +44,13 @@ _MAX_SCORED_CHARS = 16_384
 REGEX_SEARCH_CPU_SECONDS = 2
 REGEX_OUTPUT_WALL_SECONDS = 12.0
 REGEX_MAX_FAILED_SEARCHES = 5
+REGEX_MAX_KILLED_OUTPUTS = 5
 _REGEX_HELPER_READY_SECONDS = 5.0
 _REGEX_HELPER_MEMORY_BYTES = 1 << 30
 _REGEX_HELPER_MEMORY_EXIT = 77
 _REGEX_HELPER_RESTART_EXIT = 78
+# All the helper gets of the worker's environment: what an interpreter may need to start.
+_REGEX_HELPER_ENV = ("PATH", "PYTHONHOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SYSTEMROOT")
 _ABS_TOL = 1e-9
 _REL_TOL = 1e-6
 _MAX_MATH_DEPTH = 48
@@ -481,14 +484,21 @@ def math_equivalence_matches(output: str, reference: str | None) -> bool:
 # that uses more ends it with SIGXCPU. When a hard limit it inherited leaves no room for that, it
 # exits to be started again instead of searching: a new helper has used no CPU yet.
 # On Linux the kernel also kills it when the thread that started it exits (PR_SET_PDEATHSIG),
-# which includes the worker dying, and it has an address-space limit.
+# which includes the worker dying, and it has an address-space limit. It holds customer text and
+# is ended by signals that dump core by default, so it leaves no core file.
 _REGEX_HELPER = """
 import math, os, re, resource, struct, sys, time
 cpu_seconds, memory_bytes, memory_exit, restart_exit = (int(arg) for arg in sys.argv[1:5])
+try:
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+except (ValueError, OSError):
+    pass
 if sys.platform == "linux":
     try:
         import ctypes
-        ctypes.CDLL(None).prctl(1, 9)
+        libc = ctypes.CDLL(None)
+        libc.prctl(1, 9)
+        libc.prctl(4, 0)
     except Exception:
         pass
     try:
@@ -540,10 +550,14 @@ class _BoundedRegex:
     3. One output has ``wall_seconds`` in all. When they pass before the CPU limit is hit, the
        host is short of CPU: the output scores 0, with a warning, uncounted and not tried again.
     4. When the helper ends during a search for any other reason, a new one gets the output once.
-       If that one ends too, the output scores 0 and rule 5 applies to later outputs.
-    5. When the helper cannot be used (it cannot be started or made ready, or rules 2 or 4 gave
-       up), searches run in this process for the rest of this scorer's life, without a limit, as
-       they did before the helper existed. One warning says so."""
+       If that one ends too, the output scores 0, and later outputs still get a helper. The run
+       fails, as a worker error, on the ``REGEX_MAX_KILLED_OUTPUTS``-th such output: the host's
+       memory limit may be killing the helper, or the pattern may be.
+    5. When the helper cannot be started (it cannot be spawned or made ready, or rule 2 gave
+       up), which no pattern can cause, searches run in this process for the rest of this
+       scorer's life, without a limit, as they did before the helper existed. One warning says so.
+
+    The helper gets none of the worker's environment beyond what an interpreter needs to start."""
 
     def __init__(
         self, pattern: str, cpu_seconds: int = REGEX_SEARCH_CPU_SECONDS, wall_seconds: float = REGEX_OUTPUT_WALL_SECONDS
@@ -555,6 +569,7 @@ class _BoundedRegex:
         self._inline: re.Pattern[str] | None = None
         self._lock = threading.Lock()
         self.failed_searches = 0
+        self.killed_outputs = 0
 
     def __call__(self, output: str, _reference: str | None = None) -> float:
         return 1.0 if self.search(output[:_MAX_SCORED_CHARS]) else 0.0
@@ -604,7 +619,13 @@ class _BoundedRegex:
                     error=repr(reply) if isinstance(reply, BaseException) else None,
                 )
                 if ended:
-                    self._search_in_process(f"it ended twice on one output, last with exit code {exit_code}")
+                    self.killed_outputs += 1
+                    if self.killed_outputs >= REGEX_MAX_KILLED_OUTPUTS:
+                        raise RuntimeError(
+                            f"The GRPO regex validator's helper process keeps being killed during searches: it ended "
+                            f"twice on each of {self.killed_outputs} model outputs (validator_pattern {self._pattern!r}, "
+                            f"last exit status {exit_code}). The host's memory limit may be the cause, or the pattern."
+                        )
                     return False
                 ended = True
 
@@ -649,6 +670,7 @@ class _BoundedRegex:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
+                env={name: os.environ[name] for name in _REGEX_HELPER_ENV if name in os.environ},
             )
             assert self._proc.stdin is not None
             os.set_blocking(self._proc.stdin.fileno(), False)
