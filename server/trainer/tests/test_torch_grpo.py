@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
+import time
 import unittest
 
 import numpy as np
@@ -20,6 +23,7 @@ from grad_trainer.recipes.grpo import (
     resolve_grpo_settings,
 )
 from grad_trainer.runner_types import BaseArtifact, Budget, ResumeState
+from grad_trainer import validators
 from grad_trainer.validators import (
     build_validator,
     choice_matches,
@@ -103,6 +107,86 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaises(RecipeConfigError):
             build_validator("exact_match", "abc")
 
+    def test_regex_keeps_python_re_semantics(self) -> None:
+        cases = [
+            (r"^(\w+) \1$", "same same", "same other"),  # backreference
+            (r"(?<=#### )\d+(?!\d|\.)", "#### 72", "#### 7.5"),  # lookaround
+            (r"(?i)^answer:\s*[a-d]$", "ANSWER: c", "answer: e"),
+            (r"(?m)^total: \d+$", "work\ntotal: 9\nend", "work total: 9 end"),
+            (r"caf\u00e9|\bna\u00efve\b", "un caf\u00e9", "cafe"),
+            (r"\{\s*\"ok\"\s*:\s*true\s*\}", '{ "ok": true }', '{"ok": false}'),
+        ]
+        for pattern, hit, miss in cases:
+            _, rx = build_validator("regex", pattern)
+            self.assertEqual((rx(hit, None), rx(miss, None)), (1.0, 0.0), pattern)
+        # Only the first 16,384 characters are searched, as before.
+        _, rx = build_validator("regex", "needle")
+        self.assertEqual(rx("x" * 16_378 + "needle", None), 1.0)
+        self.assertEqual(rx("x" * 16_379 + "needle", None), 0.0)
+        self.assertEqual(rx("", None), 0.0)
+
+    def test_regex_search_that_backtracks_without_end_is_stopped(self) -> None:
+        # Python re needs far longer than the age of the universe for this input.
+        rx = validators._BoundedRegex(r"(a+)+$", timeout=0.2)
+        logged = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(logged):
+            self.assertFalse(rx.search("a" * 64 + "!"))
+        self.assertLess(time.monotonic() - started, 20.0)
+        line = json.loads(logged.getvalue())
+        self.assertEqual((line["level"], line["validator_pattern"], line["timeouts"]), ("warn", r"(a+)+$", 1))
+
+        self.assertTrue(rx.search("aaa"))  # a new helper serves the next search
+        assert rx._proc is not None
+        rx._proc.kill()  # a helper that dies between searches is replaced, not an error
+        rx._proc.wait()
+        self.assertTrue(rx.search("aaa"))
+        self.assertEqual(rx.timeouts, 1)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(validators.REGEX_MAX_TIMEOUTS - 2):
+                self.assertFalse(rx.search("a" * 64 + "!"))
+            with self.assertRaisesRegex(RecipeConfigError, "took longer than"):
+                rx.search("a" * 64 + "!")
+        rx._stop()
+        self.assertIsNone(rx._proc)
+
+    def test_adversarial_answers_score_in_linear_time(self) -> None:
+        started = time.monotonic()
+        # 112,000 characters of unclosed \\boxed{ groups took 52 s: each one rescanned the rest.
+        unclosed = "\\boxed{" * 16_000
+        self.assertFalse(math_equivalence_matches("1", unclosed))
+        self.assertFalse(math_equivalence_matches(unclosed, "1"))
+        self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
+        self.assertEqual(extract_math_answer("\\boxed" * 100_000), "\\boxed")
+        self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 50_000), "3")
+        # 2,000 asterisks after "Answer" took 20 s, and the time grew with the cube of the count.
+        self.assertFalse(choice_matches("Answer" + "*" * 50_000 + "!", "A"))
+        self.assertFalse(choice_matches("Answer" + " " * 50_000 + "!", "A"))
+        self.assertTrue(choice_matches("Answer" + "*" * 50_000 + " " * 50_000 + ":**" + " " * 50_000 + "**B", "B"))
+        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        self.assertLess(time.monotonic() - started, 30.0)
+
+    def test_boxed_extraction_picks_the_last_group_that_closes(self) -> None:
+        cases = {
+            r"\boxed{1} then \boxed{2}": "2",
+            r"\boxed{1} then \boxed{2": "1",
+            r"\boxed{ \boxed{3}": "3",
+            r"\boxed{a \boxed{b} c}": "b",
+            r"\boxed{\frac{1}{2}} \fbox {x}": "x",
+            r"\boxed{a\}b} tail}": r"a\}b",
+            r"\\boxed{5}": "5",
+            r"} } \boxed{6}": "6",
+            r"\boxed{7} \boxed .": "7",
+            r"\boxed{7} \boxed 8, and": "8",
+            r"\boxed 9 \boxed{": "9",
+            r"\boxed{4}\boxed": "4",
+            r"\boxedx{1}": None,
+            r"\boxed{": None,
+        }
+        for text, want in cases.items():
+            self.assertEqual(validators._extract_last_boxed(text), want, text)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))
@@ -120,6 +204,19 @@ class ValidatorTests(unittest.TestCase):
         self.assertFalse(choice_matches("Answer: A", "  "))
         _, ch_scorer = build_validator("choice")
         self.assertEqual(ch_scorer("(A)", "A"), 1.0)
+        for text, want in {
+            "Answer is **B**": "B",
+            "**Answer:** C": "C",
+            "ANSWER** :** (d)": "D",
+            "ANSWER** : **(d)": None,
+            "Answer * *G": "G",
+            "Answer * * G": None,
+            "answer：I": "I",
+            "Answer: I think B": None,
+            "Answer: * : B": None,
+            "Answer : : B": None,
+        }.items():
+            self.assertEqual(choice_matches(text, want or "B"), want is not None, text)
 
     def test_math_equivalence(self) -> None:
         self.assertEqual(extract_math_answer(r"So $\boxed{\frac{1}{2}}$."), r"\frac{1}{2}")
