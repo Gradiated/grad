@@ -89,7 +89,7 @@ def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
         if not isinstance(row.get("metadata"), dict) and isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
             meta = extra["metadata"]
         thread = row.get("thread_id") or meta.get("thread_id") or meta.get("session_id") or meta.get("conversation_id")
-        values = [row.get("id"), thread, row.get("feedback_stats")]
+        values = [row.get("id"), thread]  # coerce_scores checks the selected feedback fields.
     elif name == "posthog":
         props = PostHogProvider._props(row)
         values = [
@@ -144,6 +144,13 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
                 return None, invalid
             if contains_binary(record["metadata"]):
                 return None, "binary_metadata"
+        # Native include_raw exports can have attachments unrelated to
+        # training. Never replace bytes in the selected messages or labels.
+        if isinstance(record.get("raw"), dict) and needs_conversion(record["raw"]):
+            try:
+                record["raw"] = json_safe(record["raw"])
+            except RecursionError:
+                return None, "invalid_record"
         if contains_binary(record):
             return None, "binary_content"
         if needs_conversion(record):
@@ -317,7 +324,7 @@ def emit_rows(
             elif reason == "invalid_record":
                 fail(location, "invalid record. Use text keys and reduce nesting for JSON conversion.")
             elif reason == "binary_content":
-                fail(location, "binary content. Use JSON-compatible values outside metadata.")
+                fail(location, "binary content. Use JSON-compatible values outside metadata and raw provider payloads.")
             else:
                 fail(location, f"skipped ({reason})")
             continue

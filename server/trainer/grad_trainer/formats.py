@@ -195,6 +195,11 @@ def _otlp_value(value: Any) -> Any:
     for key in ("stringValue", "boolValue", "doubleValue"):
         if value.get(key) is not None:
             return value[key]
+    if value.get("bytesValue") is not None:
+        # OTLP JSON carries base64 text here. Keep it binary for the selected
+        # field checks, without interpreting the encoded payload as a prompt.
+        data = value["bytesValue"]
+        return data.encode() if isinstance(data, str) else data
     if value.get("intValue") is not None:
         return int(value["intValue"])
     if value.get("arrayValue") is not None:
@@ -308,7 +313,10 @@ def _otel_model(attrs: dict[str, Any]) -> Any:
         value = attrs.get(key)
         if contains_binary(value):
             raise BinaryModelLabelError
-        if model := _otlp_value(value):
+        model = _otlp_value(value)
+        if contains_binary(model):
+            raise BinaryModelLabelError
+        if model:
             return model
     return None
 

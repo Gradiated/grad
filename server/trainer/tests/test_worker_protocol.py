@@ -549,6 +549,27 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(len(srv.bodies("uploads")), 1)
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 200)
 
+    def test_reclaim_before_step_callback_saves_even_after_an_ordinary_stop(self) -> None:
+        for reason in ("cancelled", "budget", "insufficient_balance"):
+            with self.subTest(reason=reason):
+                srv = self.server(jobs=[train_job()])
+                runner = StubRunner(steps=2, checkpoint_at=None)
+                worker = self.worker(srv, runner, heartbeat_interval_s=60)
+
+                def stop_then_reclaim(state, now):
+                    state.request_stop(reason)
+                    worker.request_shutdown(grace_s=30)
+                    self.assertEqual(state.stop_reason, reason)
+
+                with mock.patch.object(worker, "_report_setup", side_effect=stop_then_reclaim):
+                    result = worker.run_once()
+
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
+                self.assertEqual(runner.exports, 0)
+                self.assertEqual(result["status"], "abandoned")
+                complete, = srv.bodies("complete")
+                self.assertEqual((complete["reason"], complete["tokens_processed"]), ("compute_reclaimed", 100))
+
     def test_reclaim_during_cancel_does_not_checkpoint_an_unreported_step(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=2, checkpoint_at=None)

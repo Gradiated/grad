@@ -177,7 +177,7 @@ def _has_media_parts(content: Any) -> bool:
 
 def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     content = item.get("content")
-    for field in ("role", "tool_call_id"):
+    for field in ("role", "tool_call_id", "name", "reasoning_content", "reasoning"):
         check_content(item.get(field))
     calls = item.get("tool_calls") or _anthropic_tool_calls(content)
     is_tool_result = isinstance(content, list) and any(
@@ -252,12 +252,16 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         for item in raw:
             if isinstance(item, dict) and item.get("name"):
                 val = item.get("value")
+                check_content(item["name"])
+                check_content(val)
                 if not isinstance(val, bool) and (num := score_value(val)) is not None:
                     out[str(item["name"])] = num
         return out
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
+        check_content(k)
+        check_content(v.get("avg") if isinstance(v, dict) else v)
         if not isinstance(v, bool) and (num := score_value(v)) is not None:
             out[str(k)] = num
         elif isinstance(v, dict) and not isinstance(v.get("avg"), bool):

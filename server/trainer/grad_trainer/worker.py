@@ -1429,13 +1429,17 @@ class TrainerWorker:
             state.step = int(metric.get("step") or state.step)
             if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
                 raise LeaseLost()
-            if state.stop.is_set() and state.stop_reason != "reclaimed":
+            # A reclaim can follow a budget stop or cancellation. The first
+            # reason stays set, but the deadline governs checkpoint urgency.
+            if state.stop.is_set() and state.reclaim_deadline is None:
+                # This step won't be reported. A notice during settlement
+                # must not turn it into an unaccounted emergency checkpoint.
                 self._settle_progress(state)
                 return True
             stop = self._report_step(state, trackers, metric)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
-            if state.reclaim_deadline is None or state.stop_reason != "reclaimed":
+            if state.reclaim_deadline is None:
                 return stop
             # Compute is being reclaimed: save the billed step if there's time.
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:

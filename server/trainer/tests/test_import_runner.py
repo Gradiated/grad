@@ -41,6 +41,25 @@ class ImportRunnerTests(TempDirCase):
                               ("gen_ai.request.model", {"data": b"private"})]}
         self.assertEqual(import_runner.parse_row(row), (None, "binary_model_label"))
 
+    def test_arrow_bytes_value_stays_at_the_selected_attribute(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "bytes.parquet"
+        value = pa.struct([("stringValue", pa.string()), ("bytesValue", pa.binary())])
+        attrs = pa.array([[
+            ("gen_ai.prompt.0.role", {"stringValue": "user"}),
+            ("gen_ai.prompt.0.content", {"bytesValue": b"private"}),
+        ]], type=pa.map_(pa.string(), value))
+        pq.write_table(pa.table({"attributes": attrs}), path)
+        row, = pq.read_table(path).to_pylist()
+        self.assertEqual(import_runner.parse_row(row, "otel"), (None, "binary_content"))
+        for field, reason in [("gen_ai.prompt.0.content", "binary_content"),
+                              ("gen_ai.request.model", "binary_model_label")]:
+            attrs = {"gen_ai.prompt.0.content": "q", field: {"bytesValue": "YQ=="}}
+            self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel", decoded_json=True),
+                             (None, reason))
+
     def test_otel_empty_decoded_model_falls_back_in_order(self) -> None:
         attrs = [
             {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "q"}},
@@ -538,6 +557,32 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual(summary.errors[0], "line 2: invalid JSON (Expecting property name enclosed in double quotes)")
         self.assertIn("line 5: skipped (not_an_object)", summary.errors)
         self.assertEqual(batches[0][1]["metadata"]["source"], "posthog")
+
+    def test_raw_attachments_get_size_markers_without_masking_training_content(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "export.parquet"
+        raw = {"attachments": [b"private"], "label": "keep"}
+        row = {"messages": [{"role": "user", "content": "q"}], "raw": raw}
+        pq.write_table(pa.Table.from_pylist([row]), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual((summary.records, summary.skipped), (1, 0), summary.errors)
+        self.assertEqual(batches[0][0]["raw"], {"attachments": ["<7 bytes omitted>"], "label": "keep"})
+        self.assertEqual(batches[0][0]["messages"], row["messages"])
+        for field, reason in [({"prompt": b"bad"}, "binary_content"),
+                              ({"metadata": {"model": b"bad"}}, "binary_model_label")]:
+            self.assertEqual(import_runner.parse_row({**row, **field}), (None, reason))
+        self.assertEqual(raw["attachments"], [b"private"])
+
+    def test_langsmith_feedback_checks_the_average_and_ignores_comments(self) -> None:
+        row = {"inputs": "q", "feedback_stats": {"helpful": {"avg": 0.75, "comment": b"ignored"}}}
+        record, reason = import_runner.parse_row(row, "langsmith")
+        self.assertIsNone(reason)
+        self.assertEqual(record["scores"], {"helpful": 0.75})
+        for feedback in [{b"name": {"avg": 1}}, {"score": {"avg": b"value"}}]:
+            self.assertEqual(import_runner.parse_row({**row, "feedback_stats": feedback}, "langsmith"),
+                             (None, "binary_content"))
 
     def test_an_export_with_raw_provider_payloads_imports_them_again(self) -> None:
         from grad_trainer import segments

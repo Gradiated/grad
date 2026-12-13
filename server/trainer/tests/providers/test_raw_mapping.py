@@ -205,6 +205,8 @@ class ManifestTests(unittest.TestCase):
                 {"metadata": pa.array([[("model", b"private")]], type=pa.map_(pa.string(), pa.binary()))},
                 {"metadata": pa.array([[(b"foo", "a"), (b"bar", "b")]], type=pa.map_(pa.binary(), pa.string()))},
                 {"input": [b"private"]},
+                {"output": [{"role": "assistant", "content": "answer", "reasoning_content": b"private"}]},
+                {"output": [{"role": "assistant", "content": "answer", "reasoning": b"private"}]},
                 {"input": [{"role": "user", "content": [{"type": "text", "text": b"private"}]}]},
                 {"output": [{"role": "assistant", "content": [{"type": "image_url", "image_url": b"private"}]}]},
                 {"input": [{"role": "assistant", "tool_calls": [{"function": {"arguments": b"private"}}]}]},
