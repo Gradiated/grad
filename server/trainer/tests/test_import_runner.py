@@ -157,6 +157,54 @@ class ImportRunnerTests(TempDirCase):
             with self.assertRaises(ValueError):
                 list(sources.bounded_lines(io.BytesIO(data), bad))
 
+    def test_large_records_are_emitted_by_bytes_and_the_parts_do_not_change(self) -> None:
+        from grad_trainer import parts, segments
+
+        def imported(path, batch_bytes: int):
+            # The worker's wiring: batches go to a PartWriter, which cuts the parts.
+            got: list[tuple[int, str, list[dict]]] = []
+            workdir = self.tmpdir()
+            writer = parts.PartWriter(
+                workdir, lambda p: got.append((p.seq, p.sha256, segments.read_records(p.path))), id_prefix="job:1", max_bytes=20_000
+            )
+            sizes: list[int] = []
+
+            def emit(batch: list[dict]) -> None:
+                sizes.append(len(batch))
+                writer.write(batch)
+
+            with mock.patch.object(import_runner, "BATCH_BYTES", batch_bytes):
+                summary = import_runner.run({"type": "file", "path": str(path)}, None, emit_batch=emit, workdir=workdir)
+            writer.close()
+            return summary, sizes, got
+
+        small = [json.dumps({"prompt": f"p{i}", "completion": "c"}) for i in range(1200)]  # no ids: generated
+        large = [json.dumps({"id": f"big{i}", "prompt": "x" * 3000, "completion": "c"}) for i in range(40)]
+        lines = small[:700] + ["{bad"] + large[:25] + [""] + small[700:] + large[25:]
+        path = self.tmpdir() / "mixed.jsonl"
+        path.write_text("\n".join(lines) + "\n")
+
+        by_count, count_sizes, count_parts = imported(path, 1 << 60)  # as before: 500 records a batch
+        self.assertEqual(count_sizes, [500, 500, 240])
+        by_bytes, byte_sizes, byte_parts = imported(path, 10_000)
+        # The 3 KB records go out four at a time, without waiting for 500.
+        self.assertIn(4, byte_sizes)
+        self.assertGreater(len(byte_sizes), 12)
+        self.assertLessEqual(max(byte_sizes), 500)
+        # Same records, order, generated ids, part boundaries and hashes, and the same errors.
+        self.assertGreater(len(count_parts), 3)
+        self.assertEqual(byte_parts, count_parts)
+        self.assertEqual((by_bytes.records, by_bytes.skipped, by_bytes.errors), (by_count.records, by_count.skipped, by_count.errors))
+        self.assertEqual(by_bytes.errors, ["line 701: invalid JSON (Expecting property name enclosed in double quotes)"])
+
+        # A file of ordinary records never reaches the real threshold: batches of 500, as before.
+        self.assertEqual(import_runner.BATCH_BYTES, 64 * 1024 * 1024)
+        normal = self.tmpdir() / "normal.jsonl"
+        normal.write_text("\n".join(small) + "\n")
+        sizes: list[int] = []
+        import_runner.run({"type": "file", "path": str(normal)}, None, emit_batch=lambda b: sizes.append(len(b)), workdir=self.tmpdir())
+        self.assertEqual(sizes, [500, 500, 200])
+
     def test_json_array_gzip_and_forced_connector(self) -> None:
         path = self.tmpdir() / "rows.json.gz"
         rows = [{"input": "q", "output": "a", "sessionId": "s"}] * 2

@@ -168,6 +168,53 @@ class BulkImportTest(unittest.TestCase):
         self.assertLessEqual(max(sum(map(len, c.lines)) for c in cut), size + slack)
         self.assertEqual(b"".join(line for c in cut for line in c.lines), mixed.read_bytes())
 
+    def test_a_chunk_that_is_one_large_record_is_encoded_alone(self) -> None:
+        size = 4096
+        small = [json.dumps({"id": f"s{i}", "prompt": "p" * 150}) for i in range(120)]
+        large = [json.dumps({"id": f"l{i}", "prompt": "p" * (3 * size)}) for i in range(3)]
+        path = self._write(small[:60] + large[:2] + small[60:] + large[2:])
+        in_flight: list[int] = []
+        seen: list[tuple[int, int]] = []  # (the chunk's bytes, chunks in flight when it was submitted)
+
+        class Lazy:
+            """A future that runs its call when asked for the result, like a busy pool."""
+
+            def __init__(self, fn: Any, args: Any) -> None:
+                self.fn, self.args = fn, args
+                in_flight.append(1)
+
+            def result(self) -> Any:
+                in_flight.pop()
+                return self.fn(*self.args)
+
+            def cancel(self) -> None:
+                pass
+
+        class Pool:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def __enter__(self) -> "Pool":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                pass
+
+            def submit(self, fn: Any, chunk: bulk_import._Chunk, *args: Any) -> Lazy:
+                seen.append((chunk.size, len(in_flight)))
+                return Lazy(fn, (chunk, *args))
+
+        _, _, want = self._per_row(path)
+        with mock.patch.object(bulk_import, "ProcessPoolExecutor", Pool):
+            _, got, _ = self._bulk(path, "lone", workers=3, chunk_size=size)
+        self.assertEqual(got, want, "the same records in file order")
+        limit = size + size // 16
+        self.assertEqual([flying for bytes_, flying in seen if bytes_ > limit], [0, 0, 0], "nothing else in flight")
+        self.assertEqual(len([1 for bytes_, _ in seen if bytes_ > limit]), 3)
+        after = [seen[i + 1][1] for i, (bytes_, _) in enumerate(seen[:-1]) if bytes_ > limit]
+        self.assertEqual(after, [0] * len(after), "and it is done before the next chunk is submitted")
+        self.assertGreaterEqual(max(flying for bytes_, flying in seen if bytes_ <= limit), 2, "ordinary chunks still overlap")
+
     def test_a_dropped_record_ends_its_chunk(self) -> None:
         # A run of oversized records yields after each one: run() checks for a stop there.
         path = self._write(['{"id": "a"}', "x" * 500, "y" * 500, "z" * 500, '{"id": "b"}'])

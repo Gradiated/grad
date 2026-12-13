@@ -388,7 +388,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
 | `GRAD_IMPORT_PART_RECORDS` / `GRAD_IMPORT_PART_BYTES` | `1000000` / 128 MiB | An import's part size (per-row path). |
 | `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
-| `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part): at most this and 1/16, or one record of up to 256 MiB if that is larger. A pool process peaks at about 12× this for trace-shaped records; the pool is not sized for a chunk that is one larger record. |
+| `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part): at most this and 1/16, or one record of up to 256 MiB if that is larger. A pool process peaks at about 12× this for trace-shaped records; a chunk that is one larger record is encoded with no other chunk in flight. |
 | `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
 | `GRAD_DUCKDB_MEMORY_LIMIT`, `GRAD_DUCKDB_THREADS` | 40% of the container's memory (at most 4 GB), its CPU quota | Worker-side DuckDB limits (folds, filters, exports, the trainer's merge). Measured at 800 MB and 2 threads (the Helm import pool's 2 Gi / 2 CPUs): a 2M-row fold peaks at 1.3 GB RSS, and reading a 1M-row base plus a 200k delta runs at 27.6k rows/s. |
 | `GRAD_DUCKDB_SORT_CHUNK_ROWS` | `250000` | The most rows one ordered write or read sorts at a time. |
@@ -418,7 +418,10 @@ payload whole. Only a match rate under about one per row group would let it skip
   line is skipped to its newline in 1 MiB reads and reported as a dropped row, so a JSONL file
   with no newlines can't fill the worker's memory. A bulk chunk closes before a line that
   would take it more than 1/16 past its size, and after a dropped line, so a chunk is at most
-  its size and 1/16, or one record if that is larger. A staged Langfuse export fails on a row
+  its size and 1/16, or one record if that is larger; such a one-record chunk is encoded
+  alone. The per-row path emits a batch after 500 records or 64 MiB of lines, whichever
+  comes first, so large records don't wait in memory for 500 of them; the parts it writes
+  don't depend on where a batch ends. A staged Langfuse export fails on a row
   over the limit instead of skipping it, because its manifest counts every row. The limit
   covers JSONL only: a JSON array (a file that starts with `[`, or `format: json`) is still
   parsed whole, and Parquet is read in batches of 1,024 rows, with no limit on the size of a

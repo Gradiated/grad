@@ -9,7 +9,8 @@ a ``PartWriter``). The parent uploads the parts in file order with contiguous se
 ``processes + 1`` chunks are in flight, so memory stays bounded: a chunk is at most 1/16 over
 its size, or one record if that is larger, and a record is at most
 ``sources.MAX_RECORD_BYTES`` (256 MiB; a longer one is dropped as it is read). The pool is
-sized for chunks of the configured size, not for a chunk that is one larger record.
+sized for chunks of the configured size, so a chunk that is one larger record is encoded
+alone, after the chunks before it and before the next is read.
 
 A record without an id is named from the chunk's index (``<job>:<attempt>:<chunk>:<row>``),
 so its id doesn't depend on how the pool schedules chunks (a new attempt names it anew, as the
@@ -89,6 +90,7 @@ class _Chunk:
     first_line: int
     lines: list[bytes | None]  # None: a record over max_record (sources.bounded_lines)
     max_record: int
+    size: int = 0  # bytes of its lines
 
 
 @dataclass
@@ -113,15 +115,15 @@ def _chunks(path: Path, chunk_bytes: int) -> Iterator[_Chunk]:
         for number, line in enumerate(sources.bounded_lines(fh, limit), start=1):
             length = len(line) if line is not None else 0
             if lines and size + length > chunk_bytes + slack:
-                yield _Chunk(index, first, lines, limit)
+                yield _Chunk(index, first, lines, limit, size)
                 index, first, size, lines = index + 1, number, 0, []
             lines.append(line)
             size += length
             if size >= chunk_bytes or line is None:
-                yield _Chunk(index, first, lines, limit)
+                yield _Chunk(index, first, lines, limit, size)
                 index, first, size, lines = index + 1, number + 1, 0, []
         if lines:
-            yield _Chunk(index, first, lines, limit)
+            yield _Chunk(index, first, lines, limit, size)
 
 
 def _encode(chunk: _Chunk, connector: str | None, workdir: str, id_prefix: str) -> _Done:
@@ -167,7 +169,9 @@ def run(
     dropped, reasons, seq = 0, [], 0
     workdir.mkdir(parents=True, exist_ok=True)
     pending: list[Future[_Done]] = []
-    chunks = _chunks(path, chunk_size or chunk_bytes())
+    chunk_size = chunk_size or chunk_bytes()
+    largest = chunk_size + chunk_size // 16
+    chunks = _chunks(path, chunk_size)
 
     def take(done: _Done) -> None:
         nonlocal dropped, seq
@@ -191,7 +195,16 @@ def run(
         try:
             for chunk in chunks:
                 check_stop()
+                # A chunk past the chunk size and its slack is one large record (up to
+                # sources.MAX_RECORD_BYTES): the pool isn't sized for several, so it is
+                # encoded with nothing else in flight.
+                alone = chunk.size > largest
+                while alone and pending:
+                    take(pending.pop(0).result())
+                    check_stop()
                 pending.append(pool.submit(_encode, chunk, connector, str(workdir), id_prefix))
+                while alone and pending:
+                    take(pending.pop(0).result())
                 while len(pending) > workers:
                     take(pending.pop(0).result())
                     check_stop()

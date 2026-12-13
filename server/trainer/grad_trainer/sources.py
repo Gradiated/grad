@@ -11,7 +11,7 @@ import posixpath
 import re
 import threading
 from pathlib import Path
-from typing import IO, Any, Iterable, Iterator
+from typing import IO, Any, Callable, Iterable, Iterator
 from urllib.parse import urlparse
 
 from . import benchmarks
@@ -261,8 +261,9 @@ def _parquet_rows(path: Path) -> Iterator[Row]:
             index += 1
 
 
-def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
-    """Rows of a JSONL, JSON-array or Parquet file; gzip is detected by content, not name."""
+def file_rows(path: Path, fmt: str = "auto", *, count: Callable[[int], None] | None = None) -> Iterator[Row]:
+    """Rows of a JSONL, JSON-array or Parquet file; gzip is detected by content, not name.
+    ``count`` is told the bytes of each JSONL line as it is read, before its row is yielded."""
     if not path.is_file():
         raise SourceUnavailableError(f"Import file {path} does not exist.")
     fmt = (fmt or "auto").lower()
@@ -288,13 +289,17 @@ def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
                 yield f"item {index}", row, None
             return
         limit = MAX_RECORD_BYTES
-        yield from jsonl_rows(bounded_lines(fh, limit), limit=limit)
+        yield from jsonl_rows(bounded_lines(fh, limit), limit=limit, count=count)
 
 
-def jsonl_rows(lines: Iterable[bytes | None], start: int = 1, *, limit: int | None = None) -> Iterator[Row]:
+def jsonl_rows(
+    lines: Iterable[bytes | None], start: int = 1, *, limit: int | None = None, count: Callable[[int], None] | None = None,
+) -> Iterator[Row]:
     """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal.
     ``None`` is a line ``bounded_lines`` dropped for being over ``limit``."""
     for number, line in enumerate(lines, start=start):
+        if count is not None and line is not None:
+            count(len(line))
         if line is None:
             yield f"line {number}", None, _oversized(MAX_RECORD_BYTES if limit is None else limit)
             continue
