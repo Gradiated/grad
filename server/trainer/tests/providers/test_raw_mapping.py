@@ -355,6 +355,18 @@ class ManifestTests(unittest.TestCase):
         literal = provider.to_record(root(metadata=[["<3 bytes omitted>", "literal"]]))
         self.assertEqual(literal["metadata"]["<3 bytes omitted>"], "literal")
 
+    def test_parquet_revision_checks_fallback_alias_before_removal(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        for key, alias in (("updatedAt", "updated_at"), ("createdAt", "created_at"), ("startTime", "start_time")):
+            data = {"id": "ob", "trace_id": "t", alias: b"binary"}
+            for missing in (None, "invalid"):
+                with self.subTest(alias=alias, missing=missing), self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+                    _parquet_object({**data, key: missing}, "observations_v2", "row 2")
+            row = _parquet_object({**data, key: iso(NOW)}, "observations_v2", "row 2")
+            self.assertNotIn(alias, row)
+            self.assertEqual(LangfuseProvider().object_revision(row), iso(NOW))
+
     def test_parquet_score_timestamp_only_when_selected_for_revision(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 

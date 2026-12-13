@@ -246,10 +246,14 @@ _MESSAGE_VALUE = re.compile(
 )
 
 
-def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
+        # Empty groups in nested dictionaries have no attributes. In an
+        # explicit OTLP key/value list the key exists even for an empty AnyValue.
+        if isinstance(val, dict) and not val and not explicit_keys:
+            continue
         if name in ("llm.input_messages", "llm.output_messages") and isinstance(val, dict):
             # Expand the OpenInference message array without decoding its leaves.
             array = val.get("arrayValue")
@@ -283,8 +287,9 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
         return _flatten(attrs)
     if isinstance(attrs, list):
         if attrs and all(isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str) for a in attrs):
-            return _flatten(dict(attrs))
-        return _flatten({str(a["key"]): a.get("value") for a in attrs if isinstance(a, dict) and "key" in a})
+            return _flatten(dict(attrs), explicit_keys=True)
+        pairs = {str(a["key"]): a.get("value") for a in attrs if isinstance(a, dict) and "key" in a}
+        return _flatten(pairs, explicit_keys=True)
     return {}
 
 
@@ -381,7 +386,7 @@ def _otel_model(attrs: dict[str, Any]) -> Any:
         model = _otlp_value(value)
         if contains_binary(model):
             raise BinaryModelLabelError
-        if model:
+        if model and isinstance(model, (str, int, float, Decimal)) and not isinstance(model, bool):
             return model
     return None
 

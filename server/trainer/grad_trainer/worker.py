@@ -855,7 +855,9 @@ class TrainerWorker:
     def _report(self, state: _JobState, payload: dict[str, Any], *, attempts: int = 2) -> None:
         """Best effort: a lifecycle event never fails the job. Trainers have no run events
         (their ops are their history)."""
-        if state.kind == "trainer":
+        # Training logs and phases are best effort. A new event request
+        # during reclaim could consume the time reserved for saving the model.
+        if state.kind == "trainer" or (state.kind == "train" and state.reclaim_deadline is not None):
             return
         try:
             self._post(state, "events", payload, attempts=attempts)
@@ -1574,12 +1576,7 @@ class TrainerWorker:
                 raise LeaseLost()
             if time.monotonic() <= start_by:
                 state.emergency = True
-                self._note(
-                    state,
-                    "log",
-                    f"The worker is shutting down: saving a checkpoint at step {state.step} "
-                    "before handing the run back",
-                )
+                _log(f"saving a checkpoint at step {state.step} before hand-back", step=state.step)
                 return "checkpoint"
             raise _HandBack()
 

@@ -487,6 +487,7 @@ class WorkerProtocolTests(unittest.TestCase):
         sent = threading.Event()
         saved = threading.Event()
         waited_for_checkpoint = []
+        events_before_save = []
 
         def reclaim(state, trackers, metric):
             if metric["step"] == last_step:
@@ -498,6 +499,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
         def delayed_progress(request, **kwargs):
             path = request.full_url
+            if path.endswith("/events") and sent.is_set() and not saved.is_set():
+                events_before_save.append(json.loads(request.data)["type"])
             if path.endswith("/progress") and json.loads(request.data)["metric"]["step"] == delayed_step:
                 sent.set()
                 waited_for_checkpoint.append(saved.wait(5))
@@ -512,6 +515,7 @@ class WorkerProtocolTests(unittest.TestCase):
             result = worker.run_once()
 
         self.assertEqual(waited_for_checkpoint, [True])
+        self.assertEqual(events_before_save, [])
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [last_step])
         self.assertNotIn("attempt_tokens", srv.bodies("checkpoints")[0]["metadata"])
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
@@ -1271,7 +1275,7 @@ class WorkerProtocolTests(unittest.TestCase):
     def test_reclaimed_compute_saves_the_current_step_and_hands_the_run_back(self) -> None:
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv, StubRunner(steps=200, checkpoint_at=None, step_sleep=0.03))
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as local_log:
             thread, out = self._run_until_progress(worker, srv, 3)
             worker.request_shutdown()
             worker.request_shutdown()  # a second notice changes nothing
@@ -1286,10 +1290,10 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(out["result"]["status"], "abandoned")
         events = srv.bodies("events")
         phases = [e["phase"] for e in events if e["type"] == "phase"]
-        self.assertEqual(phases, ["loading_model", "training", "checkpointing"])
+        self.assertEqual(phases, ["loading_model", "training"])
         logs = [e["message"] for e in events if e["type"] == "log"]
         self.assertTrue(logs[0].startswith("Ready to train in "), logs)
-        self.assertIn(f"saving a checkpoint at step {progress[-1]}", logs[1])
+        self.assertIn(f"saving a checkpoint at step {progress[-1]}", local_log.getvalue())
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
 

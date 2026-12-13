@@ -222,6 +222,14 @@ class ImportRunnerTests(TempDirCase):
         row = {"attributes": [{"key": "gen_ai.x", "value": {}}]}
         self.assertEqual(import_runner.parse_row(row), (None, "otel:no_messages"))
 
+    def test_empty_attribute_groups_do_not_override_native_messages(self) -> None:
+        messages = [{"role": "user", "content": "keep"}]
+        for attrs in ({"llm": {"extra": {}}}, {"gen_ai": {"request": {"model": {}}}}, {"llm.extra": {}}):
+            with self.subTest(attrs=attrs):
+                row = {"attributes": attrs, "messages": messages}
+                self.assertEqual(import_runner.detect_source(row), "grad_trajectories")
+                self.assertEqual(import_runner.parse_row(row)[0]["messages"], messages)
+
     def test_otel_indexed_structured_content_is_decoded_json(self) -> None:
         values = [{"boolValue": False}, {"intValue": "3"}, {"stringValue": "text"}]
         content = {"kvlistValue": {"values": [{"key": "a", "value": {"arrayValue": {"values": values}}}]}}
@@ -252,6 +260,11 @@ class ImportRunnerTests(TempDirCase):
         record, error = import_runner.parse_row({"attributes": attrs})
         self.assertIsNone(error)
         self.assertEqual(record["metadata"]["model"], "response")
+        for structured in ({"arrayValue": {"values": [{"stringValue": "bad"}]}},
+                           {"kvlistValue": {"values": [{"key": "k", "value": {"stringValue": "bad"}}]}}):
+            attrs[1]["value"] = structured
+            self.assertEqual(import_runner.parse_row({"attributes": attrs})[0]["metadata"]["model"], "response")
+        attrs[1]["value"] = {"stringValue": ""}
         attrs[2]["value"] = {"stringValue": ""}
         self.assertEqual(import_runner.parse_row({"attributes": attrs})[0]["metadata"]["model"], "fallback")
         attrs[2]["value"] = {"intValue": b"123"}
@@ -688,6 +701,21 @@ class ImportRunnerTests(TempDirCase):
         self.assertEqual(import_runner.parse_row(rows[0], "openai_chat"), (None, "binary_content"))
         self.assertEqual(import_runner.parse_row({"input": "p", "model": b"private"}, "langfuse"), (None, "binary_model_label"))
         self.assertEqual(import_runner.parse_row({"input": b"private"}, "langfuse"), (None, "binary_content"))
+
+    def test_hub_ignores_unused_structured_input_only_with_text_prompt(self) -> None:
+        attachment = {"image": b"unused"}
+        rows = [{"p": "keep", "ctx": attachment}, {"p": "append", "ctx": "text"},
+                {"p": None, "ctx": attachment}]
+        fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+            os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+        ):
+            summary, batches = self.run_import({
+                "kind": "hf", "repo": "org/data", "columns": {"prompt": "p", "input": "ctx"},
+            })
+        self.assertEqual((summary.records, summary.skipped), (2, 1))
+        self.assertEqual([row["prompt"] for row in batches[0]], ["keep", "append\n\ntext"])
+        self.assertIn("row 2: binary content", summary.errors[0])
 
     def test_hub_conversions_never_stringify_binary_content(self) -> None:
         for columns, bad, good in [

@@ -296,7 +296,8 @@ class MergeSync:
         spool = Spool(self.workdir / "provider-objects.sqlite")
         try:
             # Retry oldest first even if the provider no longer returns these objects.
-            self.capped.extend(self._remap(self.result.checkpoint.pop(CAPPED, None) or [], retry=spool))
+            retry_ids = list(dict.fromkeys(self.result.checkpoint.pop(CAPPED, None) or []))
+            self.capped.extend(self._remap(retry_ids, retry=spool))
             progressed = dict(batch)
             for name in ("trace", "score"):
                 if not batch.get(f"{name}_done"):

@@ -138,8 +138,12 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
         record["negatives"] = [negs] if isinstance(negs, str) else [str(x) for x in negs] if isinstance(negs, list) else negs
     if "input" in raw and raw["input"] is not None:
         inp = raw["input"]
-        check_content(inp)
-        if "prompt" in record and isinstance(record["prompt"], str):
+        has_prompt = isinstance(record.get("prompt"), str)
+        # A text prompt consumes only scalar context. Structured input
+        # (including image attachments) is used only without that prompt.
+        if not has_prompt or not isinstance(inp, (dict, list, tuple)):
+            check_content(inp)
+        if has_prompt:
             if isinstance(inp, str) and inp.strip():
                 record["prompt"] = f"{record['prompt']}\n\n{inp}"
         elif isinstance(inp, dict) and "messages" in inp:

@@ -45,7 +45,7 @@ class BinaryObservationError(InvalidManifestError):
 def _location(value: Any) -> str:
     if isinstance(value, OmittedBytes) and value.position is not None:
         file, row = value.position
-        return f" in observations_v2 export at row {row} (file {file + 1})"
+        return f" in observations_v2 export at row {row} (manifest file {file + 1})"
     if isinstance(value, (dict, list)):
         for item in value.values() if isinstance(value, dict) else value:
             if location := _location(item):

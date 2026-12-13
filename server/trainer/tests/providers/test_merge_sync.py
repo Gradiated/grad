@@ -616,6 +616,14 @@ class MergeSyncTests(unittest.TestCase):
         self.assertNotIn("manifest_batch", dataset.checkpoint)
         self.assertFalse(any("pending_observations" in rec["raw"] for rec in dataset.records.values()))
 
+    def test_duplicate_capped_ids_only_admit_once(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([trace("t")]), max_records=0)
+        dataset.checkpoint["capped_ids"] *= 2
+        result = dataset.sync(self.path, Provider(), max_records=2)
+        self.assertEqual(result.new_rows, 1)
+        self.assertNotIn("capped_ids", dataset.checkpoint)
+
     def test_sampled_out_cap_retry_merges_newer_manifest_objects(self):
         dataset = Dataset()
         dataset.sync(self.path, Provider([trace("t")]), max_records=0)

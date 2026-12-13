@@ -219,12 +219,6 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
     if table == "observations_v2" and isinstance(scores := row.get("scores"), dict):
         row = {**row, "scores": {key: _score_aggregate(value) for key, value in scores.items()}}
     if contains_binary(row):
-        # A later merge folds aliases onto canonical fields. Discard shadowed
-        # binary aliases before they can replace the selected value with a marker.
-        row = {**row}
-        for field, alias in FILE_ALIASES.items():
-            if field in row and contains_binary(row.get(alias)):
-                del row[alias]
         # Unsupported subjects never enter the spool. Check the actual
         # identity before a size marker could turn bytes into a valid ID.
         skipped_score = False
@@ -236,6 +230,12 @@ def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
             skipped_score = identifier(target) is None
         if not skipped_score and any(contains_binary(value) for value in _selected_fields(row, table)):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
+        # Revision lookup tries both spellings independently. Only after
+        # validation can we drop shadowed binary aliases before merging.
+        row = {**row}
+        for field, alias in FILE_ALIASES.items():
+            if field in row and contains_binary(row.get(alias)):
+                del row[alias]
         try:
             # Use the same selection as the mapper before replacing raw bytes
             # with size markers. An unused comment or alternate value is safe.
