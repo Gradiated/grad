@@ -472,6 +472,7 @@ class _JobState:
     progress: Future[dict[str, Any]] | None = None
     progress_submitted: Future[bool] = field(default_factory=Future)
     progress_wait_exhausted: bool = False
+    exporting: bool = False  # final report drained, no further steps
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
     # On EC2 the last progress wait must also leave time to send /complete.
@@ -743,6 +744,12 @@ class TrainerWorker:
                 self._remaining_step(state, now) + (state.checkpoint_seconds or 0.0)
                 <= grace
             )
+            if state.exporting:
+                # The last checkpoint already finished. Give the export the
+                # remaining grace without budgeting for another step or save.
+                state.reclaim_deadline = now + grace
+                self._arm_deadline(state, grace)
+                return
             if fits:
                 _log(f"job {state.job_id}: compute reclaimed; checkpointing after the current step (grace {grace:.0f}s)", "warn", phase=state.phase, grace_s=round(grace))
                 state.reclaim_deadline = now + grace
@@ -855,9 +862,7 @@ class TrainerWorker:
     def _report(self, state: _JobState, payload: dict[str, Any], *, attempts: int = 2) -> None:
         """Best effort: a lifecycle event never fails the job. Trainers have no run events
         (their ops are their history)."""
-        # Training logs and phases are best effort. A new event request
-        # during reclaim could consume the time reserved for saving the model.
-        if state.kind == "trainer" or (state.kind == "train" and state.reclaim_deadline is not None):
+        if state.kind == "trainer":
             return
         try:
             self._post(state, "events", payload, attempts=attempts)
@@ -894,6 +899,8 @@ class TrainerWorker:
             _log(f"phase {phase}", phase=phase, step=state.step if step is None else step)
         if phase == "checkpointing":
             state.checkpoint_started = time.monotonic()
+            if state.emergency:
+                return  # Do not delay the emergency save with an event POST.
         self._report(state, {"type": "phase", "phase": phase, "step": state.step if step is None else step})
 
     def _next_setup_notice_wait(self, state: _JobState, now: float) -> float | None:
@@ -1007,7 +1014,8 @@ class TrainerWorker:
         self.telemetry.observe_setup({**setup, "total": total})
         summary = setup_summary(total, setup)
         _log(summary, **{f"{k}_s": round(v, 2) for k, v in setup.items()}, total_s=round(total, 2))
-        self._note(state, "log", summary)
+        if state.reclaim_deadline is None:
+            self._note(state, "log", summary)
 
     def _report_step(self, state: _JobState, trackers: Loggers, metric: dict[str, Any]) -> bool:
         """Reports a step: the trackers, then the /progress POST (a round trip to grad-server,
@@ -1142,7 +1150,8 @@ class TrainerWorker:
                     state = self._current
                     if state is not None and state.kind == "train":
                         state.hand_back_send_by = send_by
-                        grace = max(0.0, send_by - time.monotonic() - _HAND_BACK_SETTLE_S)
+                        reserve = 0.0 if state.exporting else _HAND_BACK_SETTLE_S
+                        grace = max(0.0, send_by - time.monotonic() - reserve)
                     self.request_shutdown(grace_s=grace)
                 return
 
@@ -1576,7 +1585,7 @@ class TrainerWorker:
                 raise LeaseLost()
             if time.monotonic() <= start_by:
                 state.emergency = True
-                _log(f"saving a checkpoint at step {state.step} before hand-back", step=state.step)
+                _log(f"job {state.job_id}: saving a checkpoint at step {state.step} before hand-back", step=state.step)
                 return "checkpoint"
             raise _HandBack()
 
@@ -1692,6 +1701,7 @@ class TrainerWorker:
             self._settle_progress(state, before_export=True)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
+            state.exporting = True
 
         config = dict(run.get("resolved_config") or {})
         callbacks = RunCallbacks(
@@ -1706,6 +1716,7 @@ class TrainerWorker:
             shutil.rmtree(work, ignore_errors=True)
             work.mkdir()
             retry_tokens: int | None = None
+            state.exporting = False
             try:
                 output = runner.run(
                     config, records, budget=budget, callbacks=callbacks, resume=resume, workdir=work, base=base

@@ -241,8 +241,8 @@ def _otlp_value(value: Any) -> Any:
 
 _MODEL_KEYS = ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")
 _MESSAGE_VALUE = re.compile(
-    r"gen_ai\.(?:input|output)\.messages|gen_ai\.(?:prompt|completion)\.\d+\.content"
-    r"|llm\.(?:input|output)_messages\.\d+\.message\.content"
+    r"gen_ai\.(?:input|output)\.messages|gen_ai\.(?:prompt|completion)\.\d+\.(?:role|content)"
+    r"|llm\.(?:input|output)_messages\.\d+\.message\.(?:role|content)"
 )
 
 
@@ -252,7 +252,7 @@ def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = F
         name = f"{prefix}{key}"
         # Empty groups in nested dictionaries have no attributes. In an
         # explicit OTLP key/value list the key exists even for an empty AnyValue.
-        if isinstance(val, dict) and not val and not explicit_keys:
+        if isinstance(val, dict) and not val and not explicit_keys and not _MESSAGE_VALUE.fullmatch(name):
             continue
         if name in ("llm.input_messages", "llm.output_messages") and isinstance(val, dict):
             # Expand the OpenInference message array without decoding its leaves.
@@ -271,10 +271,11 @@ def _flatten(value: dict[str, Any], prefix: str = "", *, explicit_keys: bool = F
         elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
             for i, item in enumerate(val):
                 pairs = item.get("kvlistValue")
-                if isinstance(pairs, dict) and isinstance(pairs.get("values"), list):
+                explicit = isinstance(pairs, dict) and isinstance(pairs.get("values"), list)
+                if explicit:
                     item = {p["key"]: p.get("value") for p in pairs["values"]
                             if isinstance(p, dict) and isinstance(p.get("key"), str)}
-                out.update(_flatten(item, f"{name}.{i}."))
+                out.update(_flatten(item, f"{name}.{i}.", explicit_keys=explicit))
         else:
             out[name] = val
     return out

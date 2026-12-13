@@ -1363,6 +1363,46 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(uploading.handed_back)
         self.assertIsNotNone(uploading.reclaim_deadline)
 
+    def test_aws_notice_after_progress_drain_preserves_final_export(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=1, checkpoint_at=None, status="cancelled")
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+
+        def finish(*args, callbacks, **kwargs):
+            drain = callbacks.before_export
+
+            def notice():
+                worker._current.request_stop("insufficient_balance")
+                drain()
+                worker._current.checkpoint_seconds = 80
+                worker._watch_aws_notice(poll_s=0, notice=lambda: 90)
+
+            callbacks.before_export = notice
+            return run(*args, callbacks=callbacks, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=finish), mock.patch.object(worker, "_arm_deadline") as arm:
+            worker.run_once()
+        arm.assert_called_once()
+        self.assertAlmostEqual(arm.call_args.args[1], 85, delta=0.1)
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
+        self.assertIn("upload_id", complete)
+        phases = [e["phase"] for e in srv.bodies("events") if e["type"] == "phase"]
+        self.assertEqual(phases[-2:], ["uploading", "completing"])
+
+    def test_reclaim_keeps_checkpoint_failure_warnings(self) -> None:
+        worker = self.worker(self.server(jobs=[]))
+        state = worker_module._JobState(job_id="j1", attempt=1, reclaim_deadline=time.monotonic() + 30,
+                                        emergency=True, phase="training")
+        with mock.patch.object(worker, "_post") as post:
+            worker._phase(state, "checkpointing", 1)
+            post.assert_not_called()
+            worker._note(state, "warning", "checkpoint failed")
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[1], "events")
+        self.assertEqual(post.call_args.args[2]["message"], "checkpoint failed")
+
     def test_aws_notice_reserves_completion_even_with_stalled_progress(self) -> None:
         srv = self.server(jobs=[])
         for notice, grace, delay, wait_s in [

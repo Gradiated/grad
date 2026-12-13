@@ -236,6 +236,21 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(import_runner.parse_row(row), (None, "binary_content"))
             pairs[1]["value"] = {"stringValue": "keep"}
 
+    def test_empty_otel_message_fields_do_not_hide_later_messages(self) -> None:
+        text = {"stringValue": "keep"}
+        pairs = [{"kvlistValue": {"values": [{"key": "message.content", "value": v}]}} for v in ({}, text)]
+        for attrs in (
+            {"gen_ai.prompt.0.content": {}, "gen_ai.prompt.1.content": text},
+            {"gen_ai.prompt.0.role": {}, "gen_ai.prompt.1.content": text},
+            {"llm.input_messages": [{"message": {"content": {}}}, {"message": {"content": text}}]},
+            {"llm.input_messages": {"arrayValue": {"values": pairs}}},
+        ):
+            with self.subTest(attrs=attrs):
+                record, error = import_runner.parse_row({"attributes": attrs})
+                self.assertIsNone(error)
+                self.assertEqual(len(record["messages"]), 2)
+                self.assertEqual(record["messages"][1], {"role": "user", "content": "keep"})
+
     def test_otel_empty_any_value_preserves_detection(self) -> None:
         row = {"attributes": [{"key": "gen_ai.x", "value": {}}]}
         self.assertEqual(import_runner.parse_row(row), (None, "otel:no_messages"))
