@@ -1014,9 +1014,10 @@ class TrainerWorker:
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
         self._settle_progress(state)
         if state.progress is not None:
-            # Reclaim interrupted the wait. Keep the outstanding lease reply for
-            # final settlement. Hand-back still carries this step's max_tokens.
-            return True
+            # Reclaim interrupted the previous POST. We cannot advance the
+            # checkpoint past the last submitted step if /complete is lost.
+            # Hand-back settles that POST and carries this step's max_tokens.
+            raise _HandBack()
 
         def send() -> dict[str, Any]:
             trackers.log(point)
@@ -1615,15 +1616,9 @@ class TrainerWorker:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
-            # In-loop evaluation precedes on_step. Final evaluation revisits the
-            # reported step and must settle its lease before exporting weights.
-            before_export = phase == "evaluating" and step == state.step
             state.step = step
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
-            if before_export and state.emergency:
-                # The runner can skip a checkpoint already saved at this step.
-                raise _HandBack()
             # In-loop evaluation and checkpoints surface lease errors, but
             # _report_step owns ordinary replies until it submits this metric.
             pending = state.progress
@@ -1631,16 +1626,30 @@ class TrainerWorker:
             failed_report = phase in ("evaluating", "checkpointing") and finished and (
                 pending.cancelled() or pending.exception() is not None
             )
-            if before_export or failed_report:
-                self._settle_progress(state, before_export=before_export)
+            if failed_report:
+                self._settle_progress(state)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()
             self._phase(state, phase, step)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
 
+        def before_export() -> None:
+            # A stopped loop can evaluate the reported step again before its
+            # final checkpoint. Only the runner knows when that save is done.
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
+            if state.emergency:
+                # The loop may have skipped a checkpoint already saved at this step.
+                raise _HandBack()
+            self._settle_progress(state, before_export=True)
+            if state.lease_lost or state.handed_back:
+                raise LeaseLost()
+
         config = dict(run.get("resolved_config") or {})
-        callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
+        callbacks = RunCallbacks(
+            on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase, before_export=before_export
+        )
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"
         self.telemetry.set_phase("loading_model")

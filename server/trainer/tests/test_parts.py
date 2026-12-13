@@ -42,6 +42,15 @@ class PartWriterTests(unittest.TestCase):
         part, _ = self.parts[0]
         self.assertEqual(part.max_ts, "9999-12-31T23:59:59.999Z")
 
+    def test_unsupported_value_reports_only_its_type(self) -> None:
+        from decimal import Decimal
+
+        writer = self.writer()
+        writer.write([{"messages": MSG, "metadata": {"cost": Decimal("12.34")}}, {"messages": MSG}])
+        writer.close()
+        self.assertEqual(writer.reasons, ["invalid record: Decimal is not JSON serializable"])
+        self.assertEqual(self.parts[0][0].count, 1)
+
     def test_non_json_keys_do_not_abort_the_following_records(self) -> None:
         from datetime import date
 

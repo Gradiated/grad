@@ -376,9 +376,8 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(runner.exports, 0)
 
     def test_reclaim_saves_checkpoint_while_progress_is_in_flight(self) -> None:
-        # A first step normally waits, a short step overlaps, and the previous
-        # short step may still be reporting when the reclaim notice arrives.
-        for last_step, delayed_step in [(1, 1), (2, 2), (3, 2)]:
+        # A first step normally waits and a short step overlaps.
+        for last_step, delayed_step in [(1, 1), (2, 2)]:
             with self.subTest(last_step=last_step, delayed_step=delayed_step):
                 self._reclaim_during_progress(last_step, delayed_step)
 
@@ -418,6 +417,31 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [last_step])
         self.assertNotIn("attempt_tokens", srv.bodies("checkpoints")[0]["metadata"])
         self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
+        self.assertEqual(result["status"], "abandoned")
+        self.assertEqual(runner.exports, 0)
+
+    def test_reclaim_does_not_checkpoint_a_step_blocked_by_an_earlier_report(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=3, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        pending = Future()
+        first = Future()
+        first.set_result({})
+
+        def interrupt(futures, timeout):
+            self.assertEqual(futures, (pending,))
+            self.assertEqual(worker._current.step, 3)
+            worker.request_shutdown(grace_s=30)
+
+        with mock.patch.object(worker._reports, "submit", side_effect=[first, pending]) as submitted, mock.patch.object(
+            worker_module, "wait", side_effect=interrupt
+        ), mock.patch.object(pending, "result", return_value={}) as reply:
+            result = worker.run_once()
+
+        self.assertEqual(submitted.call_count, 2)
+        reply.assert_called_once_with(timeout=worker_module._HAND_BACK_SETTLE_S)
+        self.assertEqual(srv.bodies("checkpoints"), [])
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], 300)
         self.assertEqual(result["status"], "abandoned")
         self.assertEqual(runner.exports, 0)
 
@@ -507,6 +531,8 @@ class WorkerProtocolTests(unittest.TestCase):
                         phase(name, step)
 
                     callbacks.on_phase = enter
+                    if not before_eval:
+                        callbacks.before_export = None
                     result = run(*args, callbacks=callbacks, **kwargs)
                     if not before_eval:
                         worker.request_shutdown(grace_s=30)
@@ -597,6 +623,8 @@ class WorkerProtocolTests(unittest.TestCase):
 
                         callbacks.on_step = reclaim
                         callbacks.on_checkpoint = lambda *args: None  # already saved
+                        if not final_phase:
+                            callbacks.before_export = None
                         callbacks.on_phase = lambda name, n: phase(name, n) if final_phase or name != "evaluating" else None
                         return run(*args, callbacks=callbacks, **kwargs)
 
@@ -608,6 +636,36 @@ class WorkerProtocolTests(unittest.TestCase):
                     complete, = srv.bodies("complete")
                     self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", reason))
                     self.assertEqual(complete["tokens_processed"], 100)
+
+    def test_post_stop_evaluation_can_save_before_the_export_lease_check(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=2, checkpoint_at="on_stop")
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        run = runner.run
+        pending = Future()
+
+        def stop(*args, callbacks, **kwargs):
+            step = callbacks.on_step
+
+            def evaluate_after_stop(metric):
+                step(metric)
+                state = worker._current
+                state.request_stop("budget")
+                state.progress = pending
+                worker.request_shutdown(grace_s=30)
+                callbacks.on_phase("evaluating", metric["step"])
+                return True
+
+            callbacks.on_step = evaluate_after_stop
+            return run(*args, callbacks=callbacks, **kwargs)
+
+        with mock.patch.object(runner, "run", side_effect=stop), mock.patch.object(
+            pending, "result", side_effect=TimeoutError
+        ):
+            result = worker.run_once()
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [1])
+        self.assertEqual(result["status"], "stopped_budget")
+        self.assertEqual(runner.exports, 0)
 
     def test_in_loop_evaluation_defers_stop_until_trained_step_is_reported(self) -> None:
         srv = self.server(jobs=[train_job()])

@@ -19,6 +19,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -146,6 +147,11 @@ class PartWriter:
                     reason = "nested too deeply for JSON"
                 elif isinstance(exc, ValueError) and str(exc).startswith("Out of range float values"):
                     reason = "a number is NaN or infinite"
+                elif isinstance(exc, TypeError) and (match := re.fullmatch(
+                    r"Object of type (\w{1,64}) is not JSON serializable", str(exc)
+                )):
+                    # Only surface the encoder's type name, never a record value.
+                    reason = f"{match[1]} is not JSON serializable"
                 else:
                     reason = "not JSON serializable"
                 self.reasons.append(f"invalid record: {reason}")

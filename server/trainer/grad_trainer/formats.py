@@ -225,10 +225,15 @@ def _otlp_value(value: Any) -> Any:
             return None
     if value.get("arrayValue") is not None:
         return [_otlp_value(v) for v in (value["arrayValue"].get("values") or [])]
-    if value.get("kvlistValue") is not None and _has_otlp_bytes(value):
-        # Keep binary maps opaque until the selected field is validated.
-        # Otherwise a nested base64 value can be stringified as prompt text.
-        return b""
+    if isinstance(pairs := value.get("kvlistValue"), dict):
+        # Check before collapsing duplicate keys or decoding nested values.
+        if _has_otlp_bytes(value) or contains_binary(pairs):
+            return b""
+        return {
+            pair["key"]: _otlp_value(pair.get("value"))
+            for pair in (pairs.get("values") or [])
+            if isinstance(pair, dict) and isinstance(pair.get("key"), str)
+        }
     if value and value.keys() <= _ANY_VALUE_FIELDS and all(v is None for v in value.values()):
         return None
     return value
@@ -248,7 +253,7 @@ def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
                 val = array["values"]
         # Keep AnyValue leaves intact until a message, session or model is
         # selected. Detection needs only keys, even for malformed vendor data.
-        if name in _MODEL_KEYS or (isinstance(val, dict) and val and val.keys() <= _ANY_VALUE_FIELDS):
+        if name in _MODEL_KEYS or (isinstance(val, dict) and val.keys() <= _ANY_VALUE_FIELDS):
             out[name] = val
             continue
         if isinstance(val, dict):
@@ -285,6 +290,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content
         content = _otlp_value(attrs.get(f"{prefix}.{idx}.{content_key}"))
         check_content(role)
         check_content(content)
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content, ensure_ascii=False, separators=(",", ":"), default=str)
         messages.append(
             {
                 "role": default_role if role is None else str(role),

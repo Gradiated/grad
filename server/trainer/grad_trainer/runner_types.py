@@ -40,6 +40,8 @@ class RunCallbacks:
     after the call. An exception it raises surfaces on the training thread.
     ``on_phase(phase, step)``: the loop entered ``training``, ``evaluating`` or
     ``checkpointing`` at ``step``.
+    ``before_export()``: the loop has finished saving checkpoints and the
+    runner is about to report on and export the selected weights.
     """
 
     on_step: Callable[[dict[str, Any]], bool | str] | None = None
@@ -47,6 +49,7 @@ class RunCallbacks:
         None
     )
     on_phase: Callable[[str, int], None] | None = None
+    before_export: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)

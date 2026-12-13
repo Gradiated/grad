@@ -206,6 +206,19 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(import_runner.parse_row(row), (None, "binary_content"))
             pairs[1]["value"] = {"stringValue": "keep"}
 
+    def test_otel_empty_any_value_preserves_detection(self) -> None:
+        row = {"attributes": [{"key": "gen_ai.x", "value": {}}]}
+        self.assertEqual(import_runner.parse_row(row), (None, "otel:no_messages"))
+
+    def test_otel_indexed_structured_content_is_decoded_json(self) -> None:
+        values = [{"boolValue": False}, {"intValue": "3"}, {"stringValue": "text"}]
+        content = {"kvlistValue": {"values": [{"key": "a", "value": {"arrayValue": {"values": values}}}]}}
+        key = "llm.output_messages.0.message.content"
+        for attrs in ({key: content}, [(key, content)], [{"key": key, "value": content}]):
+            record, error = import_runner.parse_row({"attributes": attrs})
+            self.assertIsNone(error)
+            self.assertEqual(json.loads(record["messages"][0]["content"]), {"a": [False, 3, "text"]})
+
     def test_otel_nested_binary_prompt_maps_are_not_text(self) -> None:
         binary = {"kvlistValue": {"values": [{"key": "data", "value": {"bytesValue": "YQ=="}}]}}
         prompt = "gen_ai.prompt.0.content"

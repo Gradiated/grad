@@ -132,6 +132,8 @@ class RecipeRunner:
             # worker's hung-step watchdog times that phase.
             if callbacks is not None and callbacks.on_phase is not None:
                 callbacks.on_phase("evaluating", loop.step)
+            if callbacks is not None and callbacks.before_export is not None:
+                callbacks.before_export()
             report = task.final_report()
             examples = collect_examples(task)
             artifact_dir = workdir / "artifact"

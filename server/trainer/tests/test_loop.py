@@ -356,6 +356,19 @@ class ReferenceBackendTests(TempDirCase):
         self.assertEqual(second.manifest["tokens_total"], full.manifest["tokens_total"])
         self.assertEqual(second.eval_report, {**full.eval_report})
 
+    def test_export_gate_runs_after_the_stopped_loops_last_checkpoint(self) -> None:
+        rec = Recorder(self.tmpdir(), stop_after=1)
+        work = self.tmpdir()
+        callbacks = rec.callbacks()
+        callbacks.before_export = mock.Mock(side_effect=RuntimeError("stop before export"))
+        with mock.patch.object(rec, "callbacks", return_value=callbacks), self.assertRaisesRegex(
+            RuntimeError, "stop before export"
+        ):
+            run_recipe("sft", CONFIG, RECORDS, work, recorder=rec)
+        callbacks.before_export.assert_called_once_with()
+        self.assertEqual([step for step, *_ in rec.checkpoints], [1])
+        self.assertFalse((work / "artifact").exists())
+
     def test_the_final_report_and_export_never_run_as_training(self) -> None:
         # The worker's hung-step watchdog times the training phase. A run resumed at its last
         # step (its upload failed) ran its final eval and export as "training", with no step to
