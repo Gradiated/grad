@@ -13,9 +13,9 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..sources import Row, file_rows
+from ..sources import Row, contains_binary, file_rows, json_safe, model_label_error
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import LangfuseProvider
+from .langfuse import LangfuseProvider, _fields
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -148,8 +148,7 @@ class LangfuseManifestProvider(LangfuseProvider):
                     continue
                 if held is not None:
                     yield (index, count - 1), held
-                # Arrow exports can contain timestamps and fixed-precision decimals.
-                held = json.loads(json.dumps(row, default=str)) if entry.format == "parquet" else row
+                held = _parquet_object(row, table, at) if entry.format == "parquet" else row
             if entry.row_count is not None and count != entry.row_count:
                 raise InvalidManifestError(f"Langfuse {table} export row count differs from the completed manifest")
             if held is not None:
@@ -176,6 +175,23 @@ class LangfuseManifestProvider(LangfuseProvider):
         if type(value.get("offset")) is int and value["offset"] >= 0:
             return {k: v for k, v in value.items() if k not in ("file", "row")}  # the earlier form
         return None
+
+
+def _parquet_object(row: Raw, table: str, at: str) -> Raw:
+    if contains_binary(row):
+        labels = (row.get("model"), row.get("provided_model_name"))
+        if contains_binary(labels) or model_label_error(_fields(row.get("metadata"))):
+            raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
+        if contains_binary({k: v for k, v in row.items() if k != "metadata"}):
+            raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
+        try:
+            row = json_safe(row)
+        except RecursionError:
+            raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}") from None
+        if contains_binary(row):
+            raise InvalidManifestError(f"Unsupported Langfuse {table} metadata at {at}")
+    # Arrow exports can contain timestamps and fixed-precision decimals.
+    return json.loads(json.dumps(row, default=str))
 
 
 def _decoded(path: Path, fmt: str, table: str) -> Iterator[Row]:

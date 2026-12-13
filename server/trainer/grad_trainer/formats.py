@@ -94,13 +94,17 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
     return out
 
 
+def has_native_content(row: dict[str, Any]) -> bool:
+    return row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS)
+
+
 def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
     """Recognize standard public dataset layouts (ShareGPT/OpenHermes, Alpaca, QA/Math).
 
     Returns ``(normalized_fields, consumed_columns)`` or ``None`` when the row already carries
     native grad content fields or does not match a standard layout.
     """
-    if row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS):
+    if has_native_content(row):
         return None
     if is_sharegpt_conversations(row.get("conversations")):
         msgs = normalize_sharegpt_messages(row["conversations"])

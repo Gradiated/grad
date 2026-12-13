@@ -15,6 +15,47 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_binary_fields_are_checked_before_text_conversion(self) -> None:
+        chat = [{"role": "user", "content": b"private"}]
+        rows = [
+            {"messages": chat},
+            {"conversations": [{"from": "human", "value": bytearray(b"private")}]},
+            {"prompt": "bad score", "scores": [{"name": b"private", "value": 1}]},
+            *[{"prompt": "bad id", field: memoryview(b"private")} for field in ("id", "session_id", "group_id")],
+            {"attributes": {"gen_ai.prompt.0.content": b"private"}},
+            {"attributes": {"gen_ai.prompt.0.content": "p", "gen_ai.request.model": b"private"}},
+            {"prompt": "keep", "photo": b"unselected"},
+        ]
+
+        records, skipped = import_runner.normalize_traces_with_stats(rows)
+
+        self.assertEqual(skipped, {"binary_content": 7, "binary_model_label": 1})
+        self.assertEqual(records, [{"prompt": "keep"}])
+        self.assertEqual(import_runner.parse_row(rows[0], "openai_chat"), (None, "binary_content"))
+        self.assertEqual(import_runner.parse_row({"input": "p", "model": b"private"}, "langfuse"), (None, "binary_model_label"))
+        self.assertEqual(import_runner.parse_row({"input": b"private"}, "langfuse"), (None, "binary_content"))
+
+    def test_hub_conversions_never_stringify_binary_content(self) -> None:
+        for columns, bad, good in [
+            ({"messages": "turns", "system": "sys"},
+             {"turns": [{"role": "user", "content": b"private"}], "sys": "system"},
+             {"turns": [{"role": "user", "content": "keep"}], "sys": "system"}),
+            ({"query": "q", "positive": "p", "negatives": "n"},
+             {"q": "q", "p": "p", "n": [b"private"]}, {"q": "q", "p": "p", "n": [1]}),
+            ({}, {"conversations": [{"from": "human", "value": b"private"}]},
+             {"conversations": [{"from": "human", "value": "keep"}]}),
+        ]:
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter([bad, {**good, "photo": b"unused"}]))
+            with self.subTest(columns=columns), mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import({"kind": "hf", "repo": "org/data", "columns": columns})
+
+                self.assertEqual((summary.records, summary.skipped), (1, 1))
+                self.assertIn("row 0: binary content", summary.errors[0])
+                self.assertNotIn("private", summary.errors[0])
+                self.assertNotIn("unused", json.dumps(batches))
+
     def test_bad_binary_metadata_skips_one_row_and_keeps_context(self) -> None:
         nested = b"private"
         for _ in range(sys.getrecursionlimit() + 10):
@@ -461,6 +502,21 @@ class FileFormatDetectionTests(TempDirCase):
         summary, records = self.run_import(path)
         self.assertEqual(summary.records, 2)
         self.assertEqual(records[0]["messages"][0]["role"], "user")
+
+    def test_parquet_chat_bytes_are_never_training_text(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "chat.parquet"
+        rows = [{"messages": [{"role": "user", "content": b"private"}]}, {"messages": None, "prompt": "keep"}]
+        pq.write_table(pa.table({key: [row.get(key) for row in rows] for key in ("messages", "prompt")}), path)
+
+        summary, records = self.run_import(path)
+
+        self.assertEqual((summary.records, summary.skipped), (1, 1))
+        self.assertEqual(records, [{"prompt": "keep"}])
+        self.assertIn("row 0: binary content", summary.errors[0])
+        self.assertNotIn("private", summary.errors[0])
 
     def test_parquet_skips_only_the_row_with_a_binary_model(self) -> None:
         try:

@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from fixtures.provider_server import FakeProviderServer
 from fixtures.providers import LangfuseFixture, PostHogFixture
 from fixtures.providers.base import NOW, iso
-from grad_trainer.errors import SourceAPIChangedError
+from grad_trainer.errors import InvalidManifestError, SourceAPIChangedError
 from grad_trainer.import_runner import run
 from grad_trainer.providers.base import SourceSpec, parse_time
 from grad_trainer.providers.braintrust import BraintrustProvider
@@ -181,6 +181,36 @@ class ProviderMappingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_arrow_binary_fields_are_checked_before_string_conversion(self):
+        key = "exports/project/observations_v2/export.parquet"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "export.parquet"
+
+            def read(**fields):
+                pq.write_table(pa.table({"id": ["ob-root"], **fields}), path)
+                manifest = {
+                    "version": 1, "projectId": "project",
+                    "window": {"minTimestamp": iso(NOW), "maxTimestamp": iso(NOW + timedelta(hours=1))},
+                    "files": [{"key": key, "table": "observations_v2", "format": "parquet", "rowCount": 1,
+                               "sizeBytes": path.stat().st_size}],
+                }
+                provider = LangfuseManifestProvider(
+                    SourceSpec(), "exports/project/manifests/export.json", manifest, {key: path}.__getitem__,
+                )
+                return provider.fetch_traces(None, None).items[0]
+
+            for fields in [
+                {"provided_model_name": [b"private"]},
+                {"metadata": [{"model": b"private"}]},
+                {"metadata": pa.array([[("model", b"private")]], type=pa.map_(pa.string(), pa.binary()))},
+                {"input": [b"private"]},
+            ]:
+                with self.assertRaisesRegex(InvalidManifestError, "Binary .* at row 0") as error:
+                    read(**fields)
+                self.assertNotIn("private", str(error.exception))
+
+            self.assertEqual(read(metadata=[{"photo": b"abc"}])["metadata"], {"photo": "<3 bytes omitted>"})
+
     def test_arrow_maps_and_decimal_usage_in_parquet_exports(self):
         prefix = "exports/project"
         key = f"{prefix}/observations_v2/export.parquet"
@@ -429,8 +459,6 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(LangfuseProvider().map_objects([merged])["metrics"]["cost_usd"], 0.002)
 
     def test_an_unreadable_parquet_export_is_an_invalid_manifest(self):
-        from grad_trainer.errors import InvalidManifestError
-
         with TemporaryDirectory() as directory:
             path = Path(directory) / "a.parquet"
             path.write_bytes(b"PAR1" + b"\0" * 64 + b"PAR1")

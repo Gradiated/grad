@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
-from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
+from .formats import detect_standard_layout, has_native_content, is_sharegpt_conversations, normalize_sharegpt_messages
 from .models import is_offline
 from .records import NATIVE_FIELDS, coerce_messages
 
@@ -110,8 +110,7 @@ def _coerce_label(value: Any) -> float | None:
     return None
 
 
-def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) -> dict[str, Any]:
-    raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
+def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
     record: dict[str, Any] = {}
     for field in (
         "id",
@@ -175,7 +174,7 @@ def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) 
             if "completion" in record:
                 msgs.extend(coerce_messages(record.pop("completion"), default_role="assistant"))
             record["messages"] = msgs
-    if "label" in raw and raw["label"] is not None and "scores" not in columns:
+    if "label" in raw and raw["label"] is not None and "scores" not in raw:
         num = _coerce_label(raw["label"])
         if num is not None:
             record["scores"] = {"label": num}
@@ -457,6 +456,11 @@ def model_label_error(metadata: Any) -> str | None:
     return None
 
 
+def binary_conversations(row: dict[str, Any]) -> bool:
+    turns = row.get("conversations")
+    return not has_native_content(row) and is_sharegpt_conversations(turns) and contains_binary(turns)
+
+
 def json_safe(value: Any) -> Any:
     """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -522,6 +526,9 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         if limit is not None and index >= int(limit):
             return
         if benchmark:
+            if contains_binary(row):
+                yield f"row {index}", None, "binary content in benchmark input"
+                continue
             yield f"row {index}", benchmarks.to_record(str(benchmark), row, index), None
             continue
         if not checked:
@@ -530,9 +537,19 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
                 _get_nested(row, col, repo=repo)
             checked = True
         if columns:
-            record = _map_hf_columns(row, columns, repo=repo)
+            raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
+            # Negatives and system-prefixed turns become strings during mapping.
+            if contains_binary([raw.get("negatives"), raw.get("system")]) or (
+                raw.get("system") and contains_binary([raw.get(k) for k in ("messages", "prompt", "completion", "input", "output")])
+            ):
+                yield f"row {index}", None, "binary content in mapped Hugging Face columns"
+                continue
+            record = _map_hf_columns(raw)
             mapped_roots = {c.split(".", 1)[0] for c in columns.values()}
         else:
+            if binary_conversations(row):
+                yield f"row {index}", None, "binary content in Hugging Face conversations"
+                continue
             detected = detect_standard_layout(row)
             if detected is not None:
                 record, consumed = detected

@@ -26,13 +26,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import InvalidManifestError, SourceUnavailableError
-from .formats import FORMATS, is_otel, is_standard_layout
+from .formats import FORMATS, is_otel, is_standard_layout, otel_attributes
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import contains_binary, file_reader, hf_rows, json_safe, model_label_error
+from .sources import binary_conversations, contains_binary, file_reader, hf_rows, json_safe, model_label_error
 from .sources import file_rows as file_rows
 
 DEFAULT_BATCH_SIZE = 500
@@ -52,6 +52,30 @@ def detect_source(row: dict[str, Any]) -> str:
     return "grad_trajectories"
 
 
+def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
+    if name == "otel":
+        attrs = otel_attributes(row)
+        if contains_binary([attrs.get(k) for k in ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")]):
+            return "binary_model_label"
+        prefixes = ("gen_ai.prompt.", "gen_ai.completion.", "llm.input_messages.", "llm.output_messages.")
+        values = [v for k, v in attrs.items() if k.startswith(prefixes)]
+        values.extend(attrs.get(k) for k in (
+            "gen_ai.input.messages", "gen_ai.output.messages", "session.id", "gen_ai.conversation.id",
+        ))
+        values.extend(row.get(k) for k in ("trace_id", "traceId", "span_id", "spanId"))
+    elif name in FORMATS:
+        if binary_conversations(row):
+            return "binary_content"
+        values = [row.get(k) for k in ("messages", "id", "session_id", "group_id", "scores")]
+    elif name == "langfuse":
+        if contains_binary([row.get("model"), row.get("provided_model_name")]):
+            return "binary_model_label"
+        values = [row.get(k) for k in ("id", "traceId", "trace_id", "sessionId", "session_id", "input", "output", "scores")]
+    else:
+        values = [v for k, v in row.items() if k != "metadata"]
+    return "binary_content" if contains_binary(values) else None
+
+
 def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     """Parse one row. Returns (record, None) or (None, skip reason)."""
     if source != "auto" and source not in SUPPORTED_CONNECTORS:
@@ -59,6 +83,8 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
     if not isinstance(row, dict):
         return None, "not_an_object"
     name = detect_source(row) if source == "auto" else source
+    if not decoded_json and (reason := _binary_input_error(row, name)):
+        return None, reason
     record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
     if record is None:
         return None, f"{name}:no_messages"
