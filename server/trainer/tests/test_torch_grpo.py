@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import time
+import tracemalloc
 import unittest
 
 import numpy as np
@@ -20,6 +22,7 @@ from grad_trainer.recipes.grpo import (
     resolve_grpo_settings,
 )
 from grad_trainer.runner_types import BaseArtifact, Budget, ResumeState
+from grad_trainer import validators
 from grad_trainer.validators import (
     build_validator,
     choice_matches,
@@ -103,6 +106,68 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaises(RecipeConfigError):
             build_validator("exact_match", "abc")
 
+    def test_adversarial_answers_score_in_linear_time(self) -> None:
+        # Each input took the old code 20 to 30 s on a fast machine and takes the new code well
+        # under 0.2 s, so a 5 s ceiling fails a regression in about half a minute, not hours.
+        unclosed = "\\boxed{" * 12_000
+        letters = "a" * 5_000_000
+        cases = {
+            "unclosed boxed groups rescanned": lambda: math_equivalence_matches("1", unclosed),
+            "choice asterisks backtracked": lambda: choice_matches("Answer" + "*" * 2_200 + "!", "A"),
+            "choice spaces backtracked": lambda: choice_matches("Answer" + " " * 40_000 + "!", "A"),
+            "bare boxed tail copied": lambda: extract_math_answer("\\boxed" * 110_000) != "\\boxed",
+            "tokenizer tail copied": lambda: len(validators._tokenize_math("1 " * 150_000 + letters) or ()) != 150_001,
+        }
+        for name, run in cases.items():
+            started = time.monotonic()
+            self.assertFalse(run(), name)
+            self.assertLess(time.monotonic() - started, 5.0, name)
+
+        self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
+        self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 20_000), "3")
+        self.assertTrue(choice_matches("Answer" + "*" * 1_000 + " " * 1_000 + ":**" + " " * 1_000 + "**B", "B"))
+        self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
+        self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
+        self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
+        derivation = "\\boxed{1} " + "\\frac{a_{1}}{b^{2}} + \\{x\\} " * 10_000 + "\\boxed{2}"
+        self.assertEqual(extract_math_answer(derivation), "2")
+
+    def test_boxed_extraction_keeps_no_per_group_state(self) -> None:
+        # Sized so the old code, which rescanned for every unclosed group, would take about a
+        # minute here and not hours.
+        closed = "".join(f"\\boxed{{{i % 10}}} " for i in range(200_000))  # 1.8 MB
+        unclosed = "\\boxed{" * 5_000 + "\\boxed{8} \\boxed ." * 2
+        nested = "\\boxed{" * 5_000 + "9" + "}" * 5_000
+        for text, want in ((closed, "9"), (unclosed, "8"), (nested, "9")):
+            tracemalloc.start()
+            try:
+                got = validators._extract_last_boxed(text)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(got, want)
+            self.assertLess(peak, 64 * 1024, f"{peak} bytes for {len(text)} characters")
+
+    def test_boxed_extraction_picks_the_last_group_that_closes(self) -> None:
+        cases = {
+            r"\boxed{1} then \boxed{2}": "2",
+            r"\boxed{1} then \boxed{2": "1",
+            r"\boxed{ \boxed{3}": "3",
+            r"\boxed{a \boxed{b} c}": "b",
+            r"\boxed{\frac{1}{2}} \fbox {x}": "x",
+            r"\boxed{a\}b} tail}": r"a\}b",
+            r"\\boxed{5}": "5",
+            r"} } \boxed{6}": "6",
+            r"\boxed{7} \boxed .": "7",
+            r"\boxed{7} \boxed 8, and": "8",
+            r"\boxed 9 \boxed{": "9",
+            r"\boxed{4}\boxed": "4",
+            r"\boxedx{1}": None,
+            r"\boxed{": None,
+        }
+        for text, want in cases.items():
+            self.assertEqual(validators._extract_last_boxed(text), want, text)
+
     def test_final_number_and_choice(self) -> None:
         self.assertTrue(final_number_matches("Work\n#### 1,234.5", "1234.5"))
         self.assertTrue(final_number_matches("Total is -7", "#### -7"))
@@ -120,6 +185,19 @@ class ValidatorTests(unittest.TestCase):
         self.assertFalse(choice_matches("Answer: A", "  "))
         _, ch_scorer = build_validator("choice")
         self.assertEqual(ch_scorer("(A)", "A"), 1.0)
+        for text, want in {
+            "Answer is **B**": "B",
+            "**Answer:** C": "C",
+            "ANSWER** :** (d)": "D",
+            "ANSWER** : **(d)": None,
+            "Answer * *G": "G",
+            "Answer * * G": None,
+            "answer：I": "I",
+            "Answer: I think B": None,
+            "Answer: * : B": None,
+            "Answer : : B": None,
+        }.items():
+            self.assertEqual(choice_matches(text, want or "B"), want is not None, text)
 
     def test_math_equivalence(self) -> None:
         self.assertEqual(extract_math_answer(r"So $\boxed{\frac{1}{2}}$."), r"\frac{1}{2}")
