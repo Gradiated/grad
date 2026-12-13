@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import types
 import unittest
 from typing import Any
@@ -245,6 +246,14 @@ class HubScopeTests(TempDirCase):
         rows = hf_rows({"repo": "org/embedded", "keep_extra_metadata": True})
         self.assertEqual(rows[0]["metadata"]["picture"], {"bytes": "<4 bytes omitted>", "path": None})
         json.dumps(rows[0])
+        # The same holds for every other way a column reaches a record.
+        mapped = hf_rows({"repo": "org/embedded", "columns": {"prompt": "prompt", "completion": "picture.bytes"}})
+        self.assertEqual(mapped[0]["completion"], "<4 bytes omitted>")
+        with mock.patch.object(sources.benchmarks, "to_record", lambda name, row, index: {"input": row}):
+            benchmark = hf_rows({"repo": "org/embedded", "benchmark": "any"})
+        self.assertEqual(benchmark[0]["input"]["picture"], {"bytes": "<4 bytes omitted>", "path": None})
+        json.dumps([mapped, benchmark])
+        self.assertEqual(sources._json_safe(memoryview(b"12345678").cast("I")), "<8 bytes omitted>")
 
     # --- a card can't take the import outside the repository -------------------------------
 
@@ -289,6 +298,71 @@ class HubScopeTests(TempDirCase):
         self.assert_refused("org/second", config="bad")
         self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/second", "config": "good"})], ["ok"])
         self.assertEqual(self.touched_outside(), [])
+
+    def test_a_file_name_with_a_colon_is_refused(self) -> None:
+        # `datasets` takes 'word:rest' for a URL and looks it up on the worker's disk, not in the repo.
+        workdir = self.outside / "cwd"
+        workdir.mkdir()
+        (workdir / "train:2024.csv").write_text("prompt,completion\nworker file,leaked\n")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir)
+        self.hub(
+            "org/colon",
+            {"README.md": self.card([{"config_name": "default", "data_files": "train:2024.csv"}]), "train:2024.csv": "prompt\nok\n"},
+        )
+        self.assert_refused("org/colon")
+        # Outside an import nothing is checked, which shows where `datasets` itself would have looked.
+        self.assertEqual(datasets.data_files.resolve_pattern("train:2024.csv", base_path=f"hf://datasets/org/colon@{SHA}"), [str(workdir / "train:2024.csv")])
+
+    def test_a_pattern_resolved_on_another_thread_during_an_import_is_refused(self) -> None:
+        self.hub("org/plain", {"train.jsonl": '{"prompt": "p0", "completion": "c0"}\n'})
+        origin_metadata = datasets.data_files._get_origin_metadata
+        outcomes: list[Any] = []
+
+        def resolve_elsewhere(pattern: str, base_path: str) -> None:
+            try:
+                outcomes.append(datasets.data_files.resolve_pattern(pattern, base_path=base_path))
+            except Exception as exc:  # noqa: BLE001 - the outcome is what the test reads
+                outcomes.append(exc)
+
+        def while_building(*args: Any, **kwargs: Any) -> Any:
+            # A thread started mid-import has no context of its own, like a `datasets` pool worker.
+            for target in (str(self.secret), "memory://internal/secret.csv", "http://internal-host.example/rows.csv"):
+                thread = threading.Thread(target=resolve_elsewhere, args=(target, ""))
+                thread.start()
+                thread.join()
+            return origin_metadata(*args, **kwargs)
+
+        with mock.patch.object(datasets.data_files, "_get_origin_metadata", while_building):
+            self.assert_refused("org/plain")
+        self.assertGreaterEqual(len(outcomes), 3)
+        for outcome in outcomes:
+            self.assertIsInstance(outcome, SourceUnavailableError)
+        # Once no dataset is being built, the same repo loads and other callers are untouched.
+        self.assertEqual([row["prompt"] for row in hf_rows({"repo": "org/plain"})], ["p0"])
+        self.assertEqual(datasets.data_files.resolve_pattern(str(self.secret), base_path=""), [str(self.secret)])
+
+    def test_a_cached_copy_is_not_used_and_does_not_hide_the_reason(self) -> None:
+        cache = self.outside / "datasets-cache"
+        for repo in ("org/absent", "org/cached"):
+            cached = cache / repo.replace("/", "___") / "default" / "0.0.0" / "abc"
+            cached.mkdir(parents=True)
+            (cached / "dataset_info.json").write_text('{"config_name": "default"}')
+        with self.assertRaisesRegex(SourceUnavailableError, "couldn't be read from the Hugging Face Hub") as raised:
+            hf_rows({"repo": "org/absent"})
+        self.assertNotIn("'cache' loader", str(raised.exception))
+        self.hub("org/cached", {"README.md": self.card([{"config_name": "default", "data_files": str(self.secret)}])})
+        with self.assertRaisesRegex(SourceUnavailableError, "its dataset card points at data outside the repository"):
+            hf_rows({"repo": "org/cached"})
+        self.assertFalse([path for _, path in self.touched if "secret" in path])
+
+    def test_a_script_repo_is_refused_by_datasets_and_its_parquet_export_is_not_used(self) -> None:
+        # datasets 5.x never loads a script repo through its auto-converted Parquet export.
+        self.hub("org/legacy", {"legacy.py": "raise SystemExit\n", "train.csv": "prompt\nok\n"})
+        with mock.patch.object(datasets.utils._dataset_viewer, "get_exported_parquet_files") as export:
+            with self.assertRaisesRegex(SourceUnavailableError, "Dataset scripts are no longer supported"):
+                hf_rows({"repo": "org/legacy"})
+        export.assert_not_called()
 
     def test_a_loader_name_is_not_a_repo(self) -> None:
         # 'text' and 'csv' name loaders that would read the worker's working directory.
@@ -389,12 +463,15 @@ class HubScopeContractTests(unittest.TestCase):
             return iter([{"prompt": "p"}])
 
         fake = fake_hf_datasets(load_dataset, resolve_pattern=resolve_pattern)
-        self.load(fake)
+        # A refusal fails the import even when the caller inside `datasets` swallows it.
+        with self.assertRaisesRegex(SourceUnavailableError, "outside the repository"):
+            self.load(fake)
         self.assertEqual(outcomes, {(pattern, base_path): allowed for pattern, base_path, allowed in cases})
         self.assertEqual(looked_up, [pattern for pattern, _, allowed in cases if allowed])
         # Outside an import the wrapper passes everything through, and it is installed once.
         wrapper = fake.data_files.resolve_pattern
         self.assertEqual(wrapper("/etc/passwd", base_path=""), ["//etc/passwd"])
+        fake.load_dataset = lambda *a, **k: iter([{"prompt": "p"}])
         self.load(fake)
         self.assertIs(fake.data_files.resolve_pattern, wrapper)
 
