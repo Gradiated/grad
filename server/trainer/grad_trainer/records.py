@@ -19,6 +19,7 @@ import bisect
 import json
 import math
 import shutil
+from decimal import Decimal
 from itertools import accumulate
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence, overload
@@ -116,10 +117,10 @@ def score_value(value: Any) -> float | None:
     """A numeric score: finite numbers and booleans (true = 1.0); anything else is not a score."""
     if isinstance(value, bool):
         return float(value)
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float, Decimal)):
         try:
             f = float(value)
-        except OverflowError:
+        except (OverflowError, ValueError):
             return None
         return f if math.isfinite(f) else None
     return None
@@ -251,16 +252,16 @@ def coerce_scores(raw: Any) -> dict[str, float]:
         for item in raw:
             if isinstance(item, dict) and item.get("name"):
                 val = item.get("value")
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and (num := score_value(val)) is not None:
+                if not isinstance(val, bool) and (num := score_value(val)) is not None:
                     out[str(item["name"])] = num
         return out
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and (num := score_value(v)) is not None:
+        if not isinstance(v, bool) and (num := score_value(v)) is not None:
             out[str(k)] = num
-        elif isinstance(v, dict) and isinstance(v.get("avg"), (int, float)) and not isinstance(v.get("avg"), bool):
-            if (num := score_value(v["avg"])) is not None:
+        elif isinstance(v, dict) and not isinstance(v.get("avg"), bool):
+            if (num := score_value(v.get("avg"))) is not None:
                 out[str(k)] = num
     return out
 

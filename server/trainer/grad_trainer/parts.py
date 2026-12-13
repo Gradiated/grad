@@ -142,7 +142,12 @@ class PartWriter:
         except (ValueError, TypeError, RecursionError) as exc:
             self.dropped += 1
             if len(self.reasons) < MAX_REASONS:
-                reason = "a number is NaN or infinite" if isinstance(exc, ValueError) else "not JSON serializable"
+                if isinstance(exc, RecursionError):
+                    reason = "nested too deeply for JSON"
+                elif isinstance(exc, ValueError):
+                    reason = "a number is NaN or infinite"
+                else:
+                    reason = "not JSON serializable"
                 self.reasons.append(f"invalid record: {reason}")
             return
         self._sha.update(line.encode())

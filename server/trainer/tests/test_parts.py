@@ -17,6 +17,18 @@ MSG = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
 
 
 class PartWriterTests(unittest.TestCase):
+    def test_deep_json_reports_nesting_and_continues(self) -> None:
+        from unittest import mock
+
+        writer = self.writer()
+        with mock.patch("grad_trainer.parts.json.dumps", side_effect=RecursionError):
+            writer.write([{"messages": MSG}])
+        writer.write([{"messages": MSG}])
+        writer.close()
+
+        self.assertEqual(writer.reasons, ["invalid record: nested too deeply for JSON"])
+        self.assertEqual(self.parts[0][0].count, 1)
+
     def test_arrow_timestamp_keeps_the_last_millisecond_of_year_9999(self) -> None:
         from datetime import datetime
         from grad_trainer.import_runner import parse_row

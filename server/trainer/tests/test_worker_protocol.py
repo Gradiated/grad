@@ -375,6 +375,51 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(srv.bodies("complete"), [])
         self.assertEqual(runner.exports, 0)
 
+    def test_reclaim_saves_checkpoint_while_progress_is_in_flight(self) -> None:
+        # A first step normally waits, a short step overlaps, and the previous
+        # short step may still be reporting when the reclaim notice arrives.
+        for last_step, delayed_step in [(1, 1), (2, 2), (3, 2)]:
+            with self.subTest(last_step=last_step, delayed_step=delayed_step):
+                self._reclaim_during_progress(last_step, delayed_step)
+
+    def _reclaim_during_progress(self, last_step: int, delayed_step: int) -> None:
+        srv = self.server(jobs=[train_job()])
+        runner = StubRunner(steps=last_step, checkpoint_at=None)
+        worker = self.worker(srv, runner, heartbeat_interval_s=60)
+        report = worker._report_step
+        post = worker.client.post_json
+        sent = threading.Event()
+        saved = threading.Event()
+        waited_for_checkpoint = []
+
+        def reclaim(state, trackers, metric):
+            if metric["step"] == last_step:
+                worker.request_shutdown(grace_s=30)
+            stop = report(state, trackers, metric)
+            if metric["step"] == delayed_step:
+                self.assertTrue(sent.wait(5))
+            return stop
+
+        def delayed_progress(path, body, **kwargs):
+            if path.endswith("/progress") and body["metric"]["step"] == delayed_step:
+                sent.set()
+                waited_for_checkpoint.append(saved.wait(5))
+            response = post(path, body, **kwargs)
+            if path.endswith("/checkpoints"):
+                saved.set()
+            return response
+
+        with mock.patch.object(worker, "_report_step", side_effect=reclaim), mock.patch.object(
+            worker.client, "post_json", side_effect=delayed_progress
+        ):
+            result = worker.run_once()
+
+        self.assertEqual(waited_for_checkpoint, [True])
+        self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [last_step])
+        self.assertEqual(srv.bodies("complete")[0]["tokens_processed"], last_step * 100)
+        self.assertEqual(result["status"], "abandoned")
+        self.assertEqual(runner.exports, 0)
+
     def test_final_background_progress_conflict_prevents_export(self) -> None:
         srv = self.server(jobs=[train_job()])
         runner = StubRunner(steps=2, checkpoint_at=None)

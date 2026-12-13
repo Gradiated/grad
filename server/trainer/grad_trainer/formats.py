@@ -13,6 +13,7 @@ Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, 
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any, Callable
 
 from .records import NATIVE_FIELDS, check_content, coerce_messages, coerce_scores, message, record_metadata
@@ -175,6 +176,11 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
         record["scores"] = coerce_scores(record["scores"])
         if not record["scores"]:
             del record["scores"]
+    metrics = record.get("metrics")
+    if isinstance(metrics, dict) and any(isinstance(v, Decimal) for v in metrics.values()):
+        record["metrics"] = {
+            k: float(v) if isinstance(v, Decimal) and v.is_finite() else v for k, v in metrics.items()
+        }
     return record
 
 
@@ -211,6 +217,8 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     if isinstance(attrs, dict):
         return _flatten(attrs)
     if isinstance(attrs, list):
+        if attrs and all(isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str) for a in attrs):
+            return _flatten(dict(attrs))
         return {str(a["key"]): _otlp_value(a.get("value")) for a in attrs if isinstance(a, dict) and "key" in a}
     return {}
 
@@ -242,10 +250,16 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         for msg in value:
             if isinstance(msg, dict) and isinstance(msg.get("parts"), list):
                 check_content(msg.get("role"))
-                parts = [p.get("content", "") for p in msg["parts"] if isinstance(p, dict) and p.get("type") == "text"]
-                for part in parts:
-                    check_content(part)
-                text = "".join(map(str, parts))
+                parts = []
+                for part in msg["parts"]:
+                    if not isinstance(part, dict):
+                        check_content(part)
+                        continue
+                    check_content(part.get("type"))
+                    if part.get("type") == "text":
+                        check_content(part.get("content"))
+                        parts.append(str(part.get("content", "")))
+                text = "".join(parts)
                 out.append({"role": str(msg.get("role", default_role)), "content": text})
             elif isinstance(msg, dict):
                 out.append(message(msg, default_role))
@@ -267,6 +281,10 @@ def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
     return messages
 
 
+def otel_model(attrs: dict[str, Any]) -> Any:
+    return attrs.get("gen_ai.request.model") or attrs.get("gen_ai.response.model") or attrs.get("llm.model_name")
+
+
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}
@@ -276,7 +294,7 @@ def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     span = row.get("span_id") or row.get("spanId")
     if span:
         record["id"] = str(span)
-    model = attrs.get("gen_ai.request.model") or attrs.get("gen_ai.response.model") or attrs.get("llm.model_name")
+    model = otel_model(attrs)
     record["metadata"] = record_metadata("otel", model=str(model) if model else None)
     return record
 

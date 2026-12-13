@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .errors import InvalidManifestError, SourceUnavailableError
-from .formats import FORMATS, is_otel, is_standard_layout, otel_attributes
+from .formats import FORMATS, is_otel, is_standard_layout, otel_attributes, otel_model
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.posthog import PostHogProvider
@@ -75,7 +75,7 @@ def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
     meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     if name == "otel":
         attrs = otel_attributes(row)
-        if contains_binary([attrs.get(k) for k in ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")]):
+        if contains_binary(otel_model(attrs)):
             return "binary_model_label"
         values = [
             attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId"),
@@ -84,8 +84,7 @@ def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
     elif name in FORMATS:
         values = [row.get(k) for k in ("id", "session_id", "group_id", "scores")]
     elif name == "langfuse":
-        if contains_binary([row.get("model"), row.get("provided_model_name")]):
-            return "binary_model_label"
+        # Langfuse preserves the selected model's type. Check it after provider mapping.
         values = [row.get(k) for k in ("id", "traceId", "trace_id", "sessionId", "session_id", "scores")]
     elif name == "langsmith":
         extra = row.get("extra")

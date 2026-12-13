@@ -15,6 +15,58 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_only_selected_model_labels_reject_binary_values(self) -> None:
+        attrs = {"gen_ai.prompt.0.content": "q", "gen_ai.request.model": "keep", "gen_ai.response.model": b"unused"}
+        for connector, row in [
+            ("otel", {"attributes": attrs}),
+            ("langfuse", {"input": "q", "metadata": {"model": "keep"}, "provided_model_name": b"unused"}),
+        ]:
+            with self.subTest(connector=connector):
+                record, reason = import_runner.parse_row(row, connector)
+                self.assertIsNone(reason)
+                self.assertEqual(record["metadata"]["model"], "keep")
+
+    def test_otel_parts_check_binary_type_before_filtering(self) -> None:
+        parts = [{"type": b"text", "content": "answer"}]
+        attrs = {"gen_ai.input.messages": [{"content": "q"}], "gen_ai.output.messages": [{"parts": parts}]}
+        self.assertEqual(import_runner.parse_row({"attributes": attrs}), (None, "binary_content"))
+
+        parts[:] = [{"type": "image", "content": b"unused"}, {"type": "text", "content": "a"}]
+        record, reason = import_runner.parse_row({"attributes": attrs})
+        self.assertIsNone(reason)
+        self.assertEqual(record["messages"][-1]["content"], "a")
+
+    def test_parquet_preserves_empty_maps_and_detects_otel_attributes(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "data.parquet"
+        strings = pa.map_(pa.string(), pa.string())
+        metadata = pa.array([[], [("model", "keep")]], type=strings)
+        pq.write_table(pa.table({"prompt": ["a", "b"], "metadata": metadata}), path)
+        _, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual([r["metadata"] for r in batches[0]], [{}, {"model": "keep"}])
+        self.assertEqual(import_runner.parse_row({"prompt": "keep", "metadata": []})[0]["metadata"], [])
+
+        attrs = pa.array([[("gen_ai.prompt.0.content", "q"), ("gen_ai.request.model", "keep")]], type=strings)
+        pq.write_table(pa.table({"attributes": attrs}), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(summary.records, 1, summary.errors)
+        self.assertEqual(batches[0][0]["metadata"]["model"], "keep")
+        binary = {"attributes": [("gen_ai.request.model", b"private"), ("gen_ai.prompt.0.content", "q")]}
+        self.assertEqual(import_runner.parse_row(binary), (None, "binary_model_label"))
+
+    def test_decimal_scores_and_metrics_remain_numeric(self) -> None:
+        from decimal import Decimal
+        from grad_trainer.parts import record_error
+
+        row = {"prompt": "q", "metrics": {"rate": Decimal("0.95")}, "scores": {"ok": Decimal("1.0")}}
+        record, reason = import_runner.parse_row(row)
+        self.assertIsNone(reason)
+        self.assertEqual(record["metrics"], {"rate": 0.95})
+        self.assertEqual(record["scores"], {"ok": 1})
+        self.assertIsNone(record_error(record))
+
     def test_parquet_and_hub_keep_text_next_to_ignored_images_and_preserve_pair_lists(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq

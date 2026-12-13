@@ -967,14 +967,19 @@ class TrainerWorker:
         if isinstance(tokens, (int, float)):
             state.max_tokens = max(state.max_tokens, int(tokens))
         self.telemetry.observe_step(tokens if isinstance(tokens, (int, float)) else None)
-        self._settle_progress(state)
+        # During reclaim the single reporting thread can queue the last step behind
+        # the previous one. Hand-back waits a bounded time and carries max_tokens.
+        if state.reclaim_deadline is None or (state.progress is not None and state.progress.done()):
+            self._settle_progress(state)
 
         def send() -> dict[str, Any]:
             trackers.log(point)
             return self._post(state, "progress", {"metric": point}, attempts=2)
 
         state.progress = self._reports.submit(send)
-        if state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s:
+        if state.reclaim_deadline is None and (
+            state.step_seconds is None or state.step_seconds >= self.background_report_max_step_s
+        ):
             self._settle_progress(state)
         return state.stop.is_set()
 
@@ -1394,7 +1399,7 @@ class TrainerWorker:
             stop = state.stop.is_set()
             if not stop or state.reclaim_deadline is not None:
                 stop = self._report_step(state, trackers, metric)
-            if stop or state.reclaim_deadline is not None:
+            if stop and state.reclaim_deadline is None:
                 self._settle_progress(state)
             if state.lease_lost or state.handed_back:
                 raise LeaseLost()
@@ -1496,8 +1501,9 @@ class TrainerWorker:
 
         def on_phase(phase: str, step: int) -> None:
             state.step = step
-            # A short last step has no next step to collect its progress reply.
-            if phase in ("checkpointing", "evaluating"):
+            # Periodic and final saves share this boundary. Check ownership before
+            # both, but never spend an emergency checkpoint's grace waiting on progress.
+            if phase in ("checkpointing", "evaluating") and not state.emergency:
                 self._settle_progress(state)
                 if state.lease_lost or state.handed_back:
                     raise LeaseLost()
