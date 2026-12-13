@@ -13,7 +13,7 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary, score_value
+from ..records import BinaryContentError, check_content, coerce_scores, contains_binary, score_value
 from ..sources import Row, file_rows, json_safe, metadata_fields
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _score_type, _score_value
@@ -152,7 +152,7 @@ class LangfuseManifestProvider(LangfuseProvider):
                     continue
                 if held is not None:
                     yield (index, count - 1), held
-                held = _parquet_object(row, table, at) if entry.format == "parquet" else row
+                held = _parquet_object(row, table, at, index) if entry.format == "parquet" else row
             if entry.row_count is not None and count != entry.row_count:
                 raise InvalidManifestError(f"Langfuse {table} export row count differs from the completed manifest")
             if held is not None:
@@ -194,7 +194,7 @@ _OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {
 _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
 
-def _parquet_object(row: Raw, table: str, at: str) -> Raw:
+def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
     if contains_binary(row):
         # A later merge folds aliases onto canonical fields. Discard shadowed
         # binary aliases before they can replace the selected value with a marker.
@@ -212,7 +212,12 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
         try:
             # Use the same selection as the mapper before replacing raw bytes
             # with size markers. An unused comment or alternate value is safe.
-            safe = json_safe(row, marker=OmittedBytes)
+            def omitted(text: str) -> OmittedBytes:
+                marker = OmittedBytes(text)
+                marker.position = (file_index, int(at.removeprefix("row ")))
+                return marker
+
+            safe = json_safe(row, marker=omitted)
             if table == "scores":
                 kind = _score_type(row)
                 if kind == "CORRECTION":
@@ -222,15 +227,9 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
                     if score_value(_score_value(row)) is not None:
                         check_content(row["name"])
             elif table == "observations_v2":
-                # Defer names, models and counters until map_trace has
-                # selected a root and generations across files and pages.
+                # Only map_trace knows which root and generation supply
+                # the messages, names, model and usage.
                 coerce_scores(row.get("scores"))
-                # The mapper drops unsupported image blocks but retains image_url,
-                # input_audio and structured tool calls. Validate what survives.
-                for field, role in (("input", "user"), ("output", "assistant")):
-                    if contains_binary(row.get(field)):
-                        normalized = json_safe(row[field], preserve_binary=True)
-                        check_content(coerce_messages(normalized, default_role=role))
         except BinaryContentError:
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}") from None
         except RecursionError:

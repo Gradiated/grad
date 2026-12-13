@@ -9,13 +9,13 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import mock
 
-from grad_trainer.errors import SourceAPIChangedError
+from grad_trainer.errors import InvalidManifestError, SourceAPIChangedError
 from grad_trainer.providers.base import Page, SourceSpec, iso
 from grad_trainer.providers.filters import sampled
 from grad_trainer.providers.langfuse import LangfuseProvider
 from grad_trainer.providers.langfuse_manifest import LangfuseManifestProvider
 from grad_trainer.providers.merge_sync import MergeSync, PROBE
-from grad_trainer.segments import record_to_row, passes_score_filter
+from grad_trainer.segments import record_to_row, passes_score_filter, row_to_record
 
 NOW = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
 STARTED = iso(NOW - timedelta(seconds=30))
@@ -430,6 +430,116 @@ class MergeSyncTests(unittest.TestCase):
         finished = dataset.sync(self.path, ExpiringProvider(traces), max_pages=3, **interval)
         assert not finished.has_more and not finished.errors
         assert len(dataset.records) == 5
+
+    def staged_observations(self, rows):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        files, paths = [], {}
+        for i, row in enumerate(rows):
+            key = f"exports/production/observations_v2/{i}.parquet"
+            path = paths[key] = self.path / f"{i}.parquet"
+            pq.write_table(pa.Table.from_pylist([{"trace_id": "t", **row}]), path)
+            files.append({"key": key, "table": "observations_v2", "format": "parquet",
+                          "rowCount": 1, "sizeBytes": path.stat().st_size})
+        manifest = {"version": 1, "projectId": "production", "files": files,
+                    "window": {"minTimestamp": STARTED, "maxTimestamp": iso(NOW)}}
+        key = "exports/production/manifests/export.json"
+        claim = {"key": key, "upload_id": "export", "files": [{"key": k, "upload_id": str(i)} for i, k in enumerate(paths)]}
+
+        def sync(dataset, **limits):
+            provider = LangfuseManifestProvider(SourceSpec(), key, manifest, paths.__getitem__)
+            provider.page_size = 1
+            return dataset.sync(self.path, provider, manifest=claim, **limits)
+        return sync
+
+    def test_manifest_validation_across_batches(self):
+        sync = self.staged_observations([
+            {"id": "root", "type": "SPAN", "input": "hello", "usage_details": {"input": b"private"}},
+            {"id": "other", "trace_id": "other", "type": "SPAN", "input": "another"},
+            {"id": "gen", "type": "GENERATION", "parent_observation_id": "root",
+             "output": b"unused", "usage_details": {"input": 21}},
+        ])
+        complete = Dataset()
+        sync(complete)
+        for limit in ({"max_pages": 1}, {"max_bytes": 1}):
+            with self.subTest(limit=limit):
+                dataset = Dataset()
+                first = sync(dataset, **limit)
+                self.assertEqual((first.has_more, first.new_rows, first.deferred_rows), (True, 0, 1))
+                self.assertNotIn("private", json.dumps(dataset.records))
+                self.assertNotIn("private", json.dumps(first.checkpoint))
+                self.assertTrue(sync(dataset, **limit).has_more)
+                dataset.records = {rid: row_to_record(record_to_row(row, 0)) for rid, row in dataset.records.items()}
+                self.assertEqual(sync(dataset, **limit).new_rows, 1)
+                self.assertFalse(sync(dataset, **limit).has_more)
+                self.assertEqual(dataset.records, complete.records)
+                self.assertIn("<6 bytes omitted>", json.dumps(dataset.records))
+                self.assertNotIn("manifest_batch", dataset.checkpoint)
+
+    def test_manifest_pending_preserves_visible_content_and_feedback(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}], [score("t", 0.8)]))
+        rid, = dataset.records
+        before = dataset.records[rid]
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "start_time": STARTED,
+             "input": "edited", "usage_details": {"input": b"private"}},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t", "usage_details": {"input": 42}},
+        ])
+        self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+        current = dataset.records[rid]
+        self.assertTrue(passes_score_filter(record_to_row(current, 0)))
+        self.assertEqual(current["messages"], before["messages"])
+        self.assertEqual(current["scores"], before["scores"])
+        self.assertEqual(sync(dataset).updated_rows, 1)
+        self.assertEqual(dataset.records[rid]["scores"], before["scores"])
+        self.assertEqual(dataset.records[rid]["messages"][0]["content"], "edited")
+        self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+
+    def test_manifest_unresolved_binary_at_eof_keeps_checkpoint(self):
+        sync = self.staged_observations([{"id": "root", "type": "SPAN", "input": "ok",
+                                         "usage_details": {"input": b"private"}}])
+        dataset = Dataset()
+        self.assertTrue(sync(dataset, max_pages=1).has_more)
+        before = deepcopy(dataset.checkpoint)
+        for _ in range(2):
+            with self.assertRaisesRegex(InvalidManifestError, "usage.*observations_v2.*row 0"):
+                sync(dataset, max_pages=1)
+            self.assertEqual(dataset.checkpoint, before)
+
+    def test_manifest_pending_count_outlives_error_sample(self):
+        sync = self.staged_observations([
+            {"id": "r", "type": "SPAN", "input": "a", "usage_details": {"input": b"private"}},
+            {"id": "s", "trace_id": "u", "type": "SPAN", "input": "b", "usage_details": {"input": b"private"}},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "r", "usage_details": {"input": 1}},
+        ])
+        dataset = Dataset()
+        with mock.patch("grad_trainer.providers.merge_sync.MAX_ERRORS", 1):
+            sync(dataset, max_pages=1)
+            sync(dataset, max_pages=1)
+            batch = dataset.checkpoint["manifest_batch"]
+            self.assertEqual((batch["pending_count"], len(batch["pending_errors"])), (2, 1))
+            sync(dataset, max_pages=1)
+            self.assertEqual(dataset.checkpoint["manifest_batch"]["pending_count"], 1)
+            with self.assertRaisesRegex(InvalidManifestError, "Unresolved binary fields"):
+                sync(dataset, max_pages=1)
+
+    def test_manifest_binary_fallback_only_when_selected(self):
+        for has_input in (True, False):
+            sync = self.staged_observations([
+                {"id": "root", "type": "SPAN", "input": "hello" if has_input else None},
+                {"id": "gen", "type": "GENERATION", "parent_observation_id": "root", "output": b"private"},
+            ])
+            dataset = Dataset()
+            if has_input:
+                self.assertEqual(sync(dataset).new_rows, 1)
+                record, = dataset.records.values()
+                self.assertEqual(record["messages"], [{"role": "user", "content": "hello"}])
+                self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+            else:
+                with self.assertRaisesRegex(InvalidManifestError, "observations_v2.*row 0"):
+                    sync(dataset)
 
     def test_a_different_manifest_replaces_an_unfinished_one(self) -> None:
         def export(name: str, count: int) -> tuple[LangfuseManifestProvider, dict[str, Any]]:

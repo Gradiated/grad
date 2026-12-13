@@ -94,7 +94,16 @@ For staged Parquet exports, encode mapped fields as JSON-compatible values.
 Grad keeps `image_url` and `input_audio` parts, so use the supported text
 representation for their payloads. Raw bytes in those parts, training text,
 tool arguments or model labels fail the batch with `invalid_source_manifest`.
-The error identifies the table and row without including its contents.
+The mapper checks messages on the selected root and, only if needed,
+the generation supplying fallback messages. A later observation may change
+which model or usage counters apply. If the batch ends before that can be
+determined, the worker stores the incomplete objects with size markers
+and keeps any previous mapping visible. The same manifest can continue
+without rereading completed files. A selected binary field still unresolved
+at the end of the observation stream fails the sync, including on an empty
+final page. The checkpoint counts all unresolved traces and keeps up to
+100 error locations without their contents. If only traces outside that
+sample remain, the error identifies the table without a row number.
 The failed batch leaves the last committed checkpoint intact. Correct the
 export and stage a new completed manifest under a new key covering the
 unfinished window. Unused binary attachments become size markers in the

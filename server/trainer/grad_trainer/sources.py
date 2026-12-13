@@ -10,7 +10,7 @@ import os
 import posixpath
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -491,7 +491,7 @@ def needs_conversion(value: Any) -> bool:
     return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
 
 
-def json_safe(value: Any, *, preserve_binary: bool = False, marker: type[str] = str) -> Any:
+def json_safe(value: Any, *, preserve_binary: bool = False, marker: Callable[[str], str] = str) -> Any:
     """Normalize Arrow values. Keep bytes until selected message content has been checked."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         if preserve_binary:

@@ -415,7 +415,8 @@ class ManifestTests(unittest.TestCase):
             self.assertIsNone(first.resume)
             for attempt in range(2):
                 with self.subTest(attempt=attempt), self.assertRaisesRegex(InvalidManifestError, "at row 1"):
-                    provider.fetch_traces(None, first.cursor)
+                    page = provider.fetch_traces(None, first.cursor)
+                    provider.map_trace([provider.trace_object(row) for row in page.items])
 
     def test_unused_attachment_does_not_break_a_decimal_message(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object

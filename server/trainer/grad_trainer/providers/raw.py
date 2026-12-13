@@ -18,6 +18,8 @@ FIELDS_LIMITED = "fields_limited_by_export"
 class OmittedBytes(str):
     """A size marker, distinct from a literal string with the same spelling."""
 
+    position: tuple[int, int] | None = None
+
 
 def _binary_paths(value: Any) -> Iterable[list[str | int]]:
     if isinstance(value, OmittedBytes):
@@ -33,11 +35,16 @@ def _restore_payload(obj: dict[str, Any]) -> dict[str, Any]:
     payload = obj["payload"]
     if obj.get("binary_paths"):
         payload = deepcopy(payload)
-        for path in obj["binary_paths"]:
+        positions = obj.get("binary_positions", {})
+        for i, path in enumerate(obj["binary_paths"]):
             parent = payload
             for key in path[:-1]:
                 parent = parent[key]
-            parent[path[-1]] = OmittedBytes(parent[path[-1]])
+            marker = OmittedBytes(parent[path[-1]])
+            position = positions.get(str(i))
+            if isinstance(position, list) and len(position) == 2 and all(type(n) is int and n >= 0 for n in position):
+                marker.position = tuple(position)
+            parent[path[-1]] = marker
     return payload
 
 
@@ -121,6 +128,15 @@ class ProviderObject:
         }
         if self.provider == "langfuse" and (paths := list(_binary_paths(self.payload))):
             obj["binary_paths"] = paths
+            positions = {}
+            for i, path in enumerate(paths):
+                marker = self.payload
+                for key in path:
+                    marker = marker[key]
+                if marker.position is not None:
+                    positions[str(i)] = list(marker.position)
+            if positions:
+                obj["binary_positions"] = positions
         return obj
 
 

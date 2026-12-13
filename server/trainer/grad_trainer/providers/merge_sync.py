@@ -19,6 +19,7 @@ from ..records import SCORE_FILTER, SCORE_UPDATE, is_usable
 from ..segments import passes_score_filter, record_to_row
 from .base import Page, Provider, Raw, iso, parse_time
 from .filters import sampled
+from .langfuse import BinaryObservationError
 from .langfuse_manifest import LangfuseManifestProvider
 from .raw import ProviderObject, content_hash, raw_record, read_objects, revision_key
 from .sync import MAX_EMPTY_PAGES, MAX_ERRORS, MAX_SYNC_SECONDS, RESCAN_EVERY, SETTLE
@@ -207,6 +208,10 @@ class MergeSync:
         # A changed policy rereads and remaps this source's stored records it meets again.
         self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
         self.stalled = False
+        self.manifest_batch: str | None = None
+        self.pending_count = 0
+        self.pending_errors: dict[str, str] = {}
+        self.more_observations = False
         self.capped: list[str] = []
         # Records the capped retry admitted: a later page of this sync updates them, uncharged.
         self.admitted: set[str] = set()
@@ -272,9 +277,24 @@ class MergeSync:
                     progressed.update(self._fetch(spool, batch, name, until))
             for message in getattr(self.provider, "notes", ()):
                 self.result.note(message)
+            if isinstance(self.provider, LangfuseManifestProvider):
+                self.manifest_batch = content_hash([self.scope, targets, batch["started"]])
+                self.more_observations = not progressed.get("trace_done")
+                self.pending_count = batch.get("pending_count", 0)
+                self.pending_errors = dict(batch.get("pending_errors", {}))
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
                 self._merge(groups)
+            # A full last page can be followed by an empty EOF page. No
+            # later object will trigger _candidate for an unresolved trace.
+            if self.pending_count:
+                if not self.more_observations:
+                    message = next(iter(self.pending_errors.values()), None)
+                    raise BinaryObservationError(message or "Unresolved binary fields in Langfuse observations_v2 export")
+                progressed.update(pending_count=self.pending_count, pending_errors=self.pending_errors)
+            else:
+                progressed.pop("pending_count", None)
+                progressed.pop("pending_errors", None)
         finally:
             spool.close()
 
@@ -451,8 +471,43 @@ class MergeSync:
     def _candidate(
         self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
     ) -> Raw | None:
-        old_objects = read_objects((old or {}).get("raw"))
-        record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
+        raw = (old or {}).get("raw")
+        old_objects = read_objects(raw)
+        pending = raw.get("pending_observations") if self.manifest_batch and isinstance(raw, dict) else None
+        if not isinstance(pending, dict) or pending.get("batch") != self.manifest_batch:
+            pending = None
+        if pending:
+            objects = self.provider.merge_objects(read_objects(pending), objects)
+        try:
+            record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
+        except BinaryObservationError as error:
+            if not self.more_observations or (raw is not None and not isinstance(raw, dict)):
+                raise
+            # Keep incomplete objects out of the committed mapping. Existing
+            # visible content and feedback stay usable until a later page
+            # supplies the missing generation or superseding root.
+            saved = {**raw_record(objects), "batch": self.manifest_batch}
+            prior = old or {
+                "id": rid, "source": self.provider.name,
+                "metadata": {OWNER: self.scope, PROJECT: objects[0].project,
+                             SCORE_FILTER: {"provider_pending": True, "provider_snapshot": True}},
+            }
+            metadata = dict(prior.get("metadata") or {})
+            # Even an already-known generation can complete a pending trace.
+            metadata.pop(PROBE, None)
+            record = {**prior, "metadata": metadata, "raw": {**(raw or {}), "pending_observations": saved}}
+            if record_error(record):
+                raise
+            if not pending:
+                self.pending_count += 1
+            # Bound the checkpoint independently of the number of split traces.
+            if len(self.pending_errors) < MAX_ERRORS or content_hash(rid) in self.pending_errors:
+                self.pending_errors[content_hash(rid)] = str(error)
+            self.result.deferred_rows += 1
+            return record if record != old else None
+        if pending:
+            self.pending_count -= 1
+            self.pending_errors.pop(content_hash(rid), None)
         if record is None:
             return None
         if old is not None:

@@ -21,7 +21,7 @@ from functools import cached_property
 from typing import Any
 
 from ..errors import InvalidManifestError, SourceAuthError, SourceUnavailableError, SourceUnreachableError
-from ..records import check_content, coerce_messages, coerce_scores, contains_type, maybe_json, record_metadata, score_value
+from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_type, maybe_json, record_metadata, score_value
 from .base import Page, Provider, Raw, ScoreUpdate, identifier, iso_or_none
 from .raw import OmittedBytes, ProviderObject
 
@@ -36,6 +36,45 @@ FILE_ALIASES = {
     "model": "provided_model_name", "usageDetails": "usage_details", "costDetails": "cost_details",
     "totalCost": "total_cost", "dataType": "data_type", "createdAt": "created_at", "updatedAt": "updated_at",
 }
+
+
+class BinaryObservationError(InvalidManifestError):
+    """A later observation in this export may change which field is selected."""
+
+
+def _location(value: Any) -> str:
+    if isinstance(value, OmittedBytes) and value.position is not None:
+        file, row = value.position
+        return f" in observations_v2 export at row {row} (file {file + 1})"
+    if isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            if location := _location(item):
+                return location
+    return ""
+
+
+def _binary_placeholders(value: Any) -> Any:
+    # Reuse the message mapper's binary checks without storing the bytes.
+    if isinstance(value, OmittedBytes):
+        return b"?"
+    if isinstance(value, dict):
+        return {k: _binary_placeholders(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_binary_placeholders(v) for v in value]
+    return value
+
+
+def _messages(raw: Raw) -> list[Raw]:
+    messages = []
+    for field, role in (("input", "user"), ("output", "assistant")):
+        value = raw.get(field)
+        if contains_type(value, (OmittedBytes,)):
+            try:
+                check_content(coerce_messages(_binary_placeholders(value), default_role=role))
+            except BinaryContentError:
+                raise BinaryObservationError(f"Binary {field} in selected Langfuse observation{_location(value)}") from None
+        messages.extend(coerce_messages(_io(value), default_role=role))
+    return messages
 
 
 class LangfuseProvider(Provider):
@@ -151,10 +190,11 @@ class LangfuseProvider(Provider):
         # A non-root span may never contribute a label. Even the root's
         # label can be superseded by the selected generation.
         for key in ("model", "name"):
-            if contains_type(record["metadata"].get(key), (OmittedBytes,)):
-                raise InvalidManifestError(f"Binary {key} in selected Langfuse observation")
+            value = record["metadata"].get(key)
+            if contains_type(value, (OmittedBytes,)):
+                raise BinaryObservationError(f"Binary {key} in selected Langfuse observation{_location(value)}")
         if candidate is not None and candidate is not root and not record["messages"]:
-            record["messages"] = self.to_record(candidate.payload)["messages"]
+            record["messages"] = _messages(candidate.payload)
         return record
 
     def map_scores(self, record: Raw, objects: list[ProviderObject]) -> None:
@@ -165,8 +205,7 @@ class LangfuseProvider(Provider):
 
     def to_record(self, raw: Raw) -> Raw:
         """A v2 root observation, or a v1 trace object from an export file."""
-        messages = coerce_messages(_io(raw.get("input")), default_role="user")
-        messages += coerce_messages(_io(raw.get("output")), default_role="assistant")
+        messages = _messages(raw)
         meta = _fields(raw.get("metadata"))
         record: Raw = {"messages": messages}
         trace_id = self.trace_id(raw)
@@ -256,7 +295,7 @@ def _number(*values: Any) -> float | None:
         # Only the selected observations contribute usage. Check markers
         # before float() can discard them and fall through to a fallback.
         if contains_type(value, (OmittedBytes,)):
-            raise InvalidManifestError("Binary content in selected Langfuse usage")
+            raise BinaryObservationError(f"Binary content in selected Langfuse usage{_location(value)}")
         check_content(value)
         try:
             number = float(value)
