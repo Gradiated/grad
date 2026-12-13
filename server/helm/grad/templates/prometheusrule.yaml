@@ -47,17 +47,19 @@ spec:
             runbook_url: {{ $runbook }}#gradrunsetupslow
             summary: Runs take {{ "{{" }} $value | humanizeDuration {{ "}}" }} (p90) from claim to their first training step.
             description: A claimed GPU sits idle while the worker downloads and loads the base model and the dataset. Each run's log event "Ready to train in ..." names the slow step; cold model caches are the usual cause.
-        {{- range $kind := list "train" "import" "eval" }}
+        {{- /* Leases identify the job kind, not all capabilities of a worker. */}}
+        {{- range $kind := list "train" "trainer" "import" "dataset" "eval" }}
+        {{- $pool := get (dict "dataset" "import" "trainer" "train") $kind | default $kind }}
         - alert: GradNoWorkersForQueuedJobs
           expr: |
-            max(sum by (pod, instance) (grad_jobs{ {{- $sel }}, kind=~"{{ include "grad.poolMetricKinds" (list $kind) }}", status=~"queued|waiting_for_compute"})) > 0
-              unless max(grad_workers_online{ {{- $sel }}, kind=~"{{ ternary "import|dataset" $kind (eq $kind "import") }}"}) > 0
+            max(sum by (pod, instance) (grad_jobs{ {{- $sel }}, kind=~"{{ ternary "import|sync" $kind (eq $kind "import") }}", status=~"queued|waiting_for_compute"})) > 0
+              unless max(grad_workers_online{ {{- $sel }}, kind="{{ $kind }}"}) > 0
           for: 15m
           labels: {severity: warning, kind: {{ $kind }}}
           annotations:
             runbook_url: {{ $runbook }}#gradnoworkersforqueuedjobs
-            summary: {{ $kind }} jobs are queued and no {{ $kind }} worker has been online for 15 minutes.
-            description: The {{ $kind }} worker pool is scaled to zero or can't start or authenticate (image, GPU quota, worker token; see grad_worker_auth_total).
+            summary: {{ ternary "import or source sync" $kind (eq $kind "import") }} jobs have queued without an active {{ $kind }} lease for 15 minutes.
+            description: Check the {{ $pool }} worker pool for capacity and startup or authentication failures (see grad_worker_auth_total).
         {{- end }}
         - alert: GradJobFailureRateHigh
           # The ratio first: `and` keeps the left side's value, which the summary shows.

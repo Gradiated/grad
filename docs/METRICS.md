@@ -35,8 +35,8 @@ grad-server serves these at `/metrics` in the Prometheus text format, plus the d
 | `grad_job_fair_share_wait_seconds` | gauge | `kind` | Longest wait of a job next in its workspace's fair share (the oldest claimable job of a workspace below its running cap), by kind (0 when none). |
 | `grad_job_oldest_queued_age_seconds` | gauge | `kind` | Age of the oldest claimable queued job by kind (0 when none). |
 | `grad_job_requeues_total` | counter | `kind`, `reason` | Attempts that ended without a result, by reason (lease_lost, compute_reclaimed, worker_error, oom). |
-| `grad_jobs` | gauge | `kind`, `status` | Open jobs by kind and status: queued (claimable), blocked (waiting on another job), waiting_for_compute, running, awaiting_scores. |
-| `grad_jobs_open` | gauge | `kind` | Claimable queued plus leased jobs by kind: what KEDA scales workers on. |
+| `grad_jobs` | gauge | `kind`, `status` | Open jobs by kind (including dataset and sync) and status (queued, blocked, waiting_for_compute, running, awaiting_outputs, awaiting_scores). |
+| `grad_jobs_open` | gauge | `kind` | Claimable queued plus leased jobs by kind. KEDA counts import, sync and dataset work for import workers. |
 | `grad_jobs_over_workspace_limit` | gauge | `kind` | Queued jobs that wait because their workspace is at its running cap (GRAD_MAX_RUNNING_PER_WORKSPACE_*), by kind; not counted in grad_jobs_open. |
 | `grad_jobs_unfit` | gauge |  | Queued train jobs that need more GPU memory (min_gpu_memory_gb) than any online train worker has. |
 | `grad_maintenance_last_tick_timestamp_seconds` | gauge |  | Unix time the maintenance loop last finished a tick (lease expiry, requeues, gauges, usage). |

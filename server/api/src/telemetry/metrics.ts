@@ -141,12 +141,12 @@ export const metrics = {
   // Queue (gauges refreshed from the database every maintenance tick)
   jobs: gauge(
     "grad_jobs",
-    "Open jobs by kind and status: queued (claimable), blocked (waiting on another job), waiting_for_compute, running, awaiting_scores.",
+    "Open jobs by kind (including dataset and sync) and status (queued, blocked, waiting_for_compute, running, awaiting_outputs, awaiting_scores).",
     ["kind", "status"],
   ),
   jobsOpen: gauge(
     "grad_jobs_open",
-    "Claimable queued plus leased jobs by kind: what KEDA scales workers on.",
+    "Claimable queued plus leased jobs by kind. KEDA counts import, sync and dataset work for import workers.",
     ["kind"],
   ),
   oldestQueuedAge: gauge(

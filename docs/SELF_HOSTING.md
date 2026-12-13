@@ -275,6 +275,8 @@ Configure `keda.trigger` as either:
 
 Both triggers count dataset folds, filters and exports for pools with the `import` kind, alongside imports and source syncs. Upgrade the API and chart together for this behavior. The API reports dataset work separately under `kind="dataset"`. Use `/metrics/queue?kinds=dataset` for dataset work alone or `?kinds=import` for the whole import queue. Jobs waiting behind their own workspace concurrency cap (`grad_jobs_over_workspace_limit`) never trigger scale-up.
 
+Use one autoscaler for the import pool. A separate dataset scaler would count the same dataset backlog again. For interactive GPU trainers, keep the default `[train, trainer]` kinds. A worker configured with only `train` cannot claim trainer jobs. The Prometheus trigger uses the listed GPU kinds, while the metrics API includes trainers in the aggregate train depth.
+
 ### Tracing and structured logs
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export end-to-end traces across HTTP requests, Postgres, S3, and worker jobs (`traceparent` propagated automatically). All components log single-line JSON to stdout carrying `request_id`, `trace_id`, `job_id`, `run_id`, `worker_id`, and `workspace_id`, with API keys, tokens, and presigned URLs automatically redacted.
@@ -293,7 +295,7 @@ Oldest claimable job waited > 30 min. Verify worker pods (`kubectl -n grad get p
 Runs spend > 10 min (p90) before step 1. Check `grad_trainer_setup_duration_seconds{step}` or the run's `"Ready to train in ..."` event. Usually caused by cold model downloads on ephemeral `emptyDir` caches — configure a persistent node-local `models.cache` or regional `models.mirror`.
 
 #### GradNoWorkersForQueuedJobs
-Jobs are queued with zero online workers of that kind for 15 min. Check `kubectl -n grad describe pod` (image pull, GPU quota, PriorityClass) and `grad_worker_auth_total{result!="ok"}` (ServiceAccount mapping or static worker key mismatch).
+Jobs have queued for 15 minutes without a lease of that kind. Source syncs use import leases. Dataset folds, filters and exports have their own alert even when the import pool handles them. Interactive trainers also have their own alert. A shared pool can be busy on another kind, so check capacity alongside `kubectl -n grad describe pod` (image pull, GPU quota, PriorityClass) and `grad_worker_auth_total{result!="ok"}` (ServiceAccount mapping or static worker key mismatch).
 
 #### GradJobFailureRateHigh
 More than 25% of jobs failed over 30 min (≥ 3 failures). Break down `grad_job_failures_total` by `error_code`: `attempts_exhausted` (check worker logs by `job_id`, often OOM), `preemptions_exhausted` (tune `GRAD_RECLAIM_GRACE_SECONDS` or checkpoint cadence), `invalid_artifact`, `source_unavailable`, or `job_error`.

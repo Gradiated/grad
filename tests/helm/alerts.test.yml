@@ -23,20 +23,20 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, kind: train}
             exp_annotations:
-              summary: train jobs are queued and no train worker has been online for 15 minutes.
-              description: The train worker pool is scaled to zero or can't start or authenticate (image, GPU quota, worker token; see grad_worker_auth_total).
+              summary: train jobs have queued without an active train lease for 15 minutes.
+              description: Check the train worker pool for capacity and startup or authentication failures (see grad_worker_auth_total).
               runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradnoworkersforqueuedjobs
       - eval_time: 20m
         alertname: GradMaintenanceStalled
 
-  # Dataset work needs an import worker. A dataset lease counts as activity.
+  # A dataset lease cannot clear the import alert, even for a sync-only backlog.
   - interval: 1m
     input_series:
-      - series: 'grad_jobs{namespace="t", service="g-grad-api", pod="a", kind="dataset", status="queued"}'
+      - series: 'grad_jobs{namespace="t", service="g-grad-api", pod="a", kind="sync", status="queued"}'
+        values: '1x45'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="dataset"}'
         values: '1x45'
       - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="import"}'
-        values: '0x45'
-      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="dataset"}'
         values: '0x20 1x24'
     alert_rule_test:
       - eval_time: 20m
@@ -44,11 +44,49 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, kind: import}
             exp_annotations:
-              summary: import jobs are queued and no import worker has been online for 15 minutes.
-              description: The import worker pool is scaled to zero or can't start or authenticate (image, GPU quota, worker token; see grad_worker_auth_total).
+              summary: import or source sync jobs have queued without an active import lease for 15 minutes.
+              description: Check the import worker pool for capacity and startup or authentication failures (see grad_worker_auth_total).
               runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradnoworkersforqueuedjobs
       - eval_time: 40m
         alertname: GradNoWorkersForQueuedJobs
+
+  # A dataset lease clears the dataset alert. Import activity alone cannot.
+  - interval: 1m
+    input_series:
+      - series: 'grad_jobs{namespace="t", service="g-grad-api", pod="a", kind="dataset", status="queued"}'
+        values: '1x45'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="import"}'
+        values: '1x45'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="dataset"}'
+        values: '0x20 1x24'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GradNoWorkersForQueuedJobs
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: dataset}
+            exp_annotations:
+              summary: dataset jobs have queued without an active dataset lease for 15 minutes.
+              description: Check the import worker pool for capacity and startup or authentication failures (see grad_worker_auth_total).
+              runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradnoworkersforqueuedjobs
+      - eval_time: 40m
+        alertname: GradNoWorkersForQueuedJobs
+
+  # A train lease cannot hide an interactive trainer backlog.
+  - interval: 1m
+    input_series:
+      - series: 'grad_jobs{namespace="t", service="g-grad-api", pod="a", kind="trainer", status="queued"}'
+        values: '1x20'
+      - series: 'grad_workers_online{namespace="t", service="g-grad-api", pod="a", kind="train"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GradNoWorkersForQueuedJobs
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: trainer}
+            exp_annotations:
+              summary: trainer jobs have queued without an active trainer lease for 15 minutes.
+              description: Check the train worker pool for capacity and startup or authentication failures (see grad_worker_auth_total).
+              runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradnoworkersforqueuedjobs
 
   # A train worker online: quiet.
   - interval: 1m

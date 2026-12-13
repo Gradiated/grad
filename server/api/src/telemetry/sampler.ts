@@ -55,7 +55,10 @@ export const createTelemetrySampler = (
     cache?: ReadThroughCache<TelemetrySnapshot> | undefined;
   } = {},
 ): TelemetrySampler => {
-  let last: TelemetrySnapshot | null = null;
+  let last: {
+    jobs: TelemetrySnapshot["jobs"];
+    open: Map<string, number>;
+  } | null = null;
   let sampledAt: string | null = null;
 
   const apply = (snap: TelemetrySnapshot) => {
@@ -140,6 +143,8 @@ export const createTelemetrySampler = (
     for (const row of snap.phases) {
       metrics.workerPhase.set({ kind: row.kind, phase: row.phase }, row.count);
     }
+
+    return { jobs: snap.jobs, open };
   };
 
   // Zeros until the first read, so every series exists from boot.
@@ -163,8 +168,7 @@ export const createTelemetrySampler = (
       const snap =
         (options.cache ? await options.cache.get(cacheKey, load) : null) ??
         (await load());
-      apply(snap);
-      last = snap;
+      last = apply(snap);
       sampledAt = now.toISOString();
     },
 
@@ -179,17 +183,16 @@ export const createTelemetrySampler = (
       };
       for (const row of last?.jobs ?? []) {
         if (!wanted.has(row.kind)) continue;
-        depth.open += row.open;
         if (row.state === "queued") depth.queued += row.count;
         if (row.state === "waiting_for_compute") {
           depth.waiting_for_compute += row.count;
         }
         if (row.state === "running") depth.running += row.count;
       }
-      const held = (last?.queue ?? [])
-        .filter((r) => wanted.has(r.kind))
-        .reduce((sum, r) => sum + r.over_limit, 0);
-      depth.open = Math.max(0, depth.open - held);
+
+      // Reuse the per-kind deductions published to grad_jobs_open. Cap counts
+      // can be newer than job counts and must never consume another kind's work.
+      for (const kind of wanted) depth.open += last?.open.get(kind) ?? 0;
 
       return depth;
     },

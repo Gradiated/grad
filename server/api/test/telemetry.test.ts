@@ -8,6 +8,7 @@ import {
 } from "../src/storage/types.js";
 import { failureCode } from "../src/store/postgres/jobs.js";
 import { describeMetrics, LABELS, metrics } from "../src/telemetry/metrics.js";
+import { createTelemetrySampler } from "../src/telemetry/sampler.js";
 import { instrumentObjectStore } from "../src/telemetry/storage.js";
 import {
   currentTraceparent,
@@ -429,6 +430,41 @@ describe("Prometheus metrics", () => {
     expect(
       (await t.json("/metrics/queue?kinds=import", { token: null })).body,
     ).toMatchObject({ open: 0 });
+  });
+
+  it("never subtracts a later dataset cap sample from an import lease", async () => {
+    const sampler = createTelemetrySampler({
+      telemetry: {
+        activeWorkerIds: async () => [],
+        snapshot: async () => ({
+          jobs: [
+            {
+              kind: "import",
+              state: "running",
+              workspace_id: null,
+              count: 1,
+              open: 1,
+              oldest_queued_seconds: null,
+            },
+          ],
+          queue: [
+            { kind: "dataset", over_limit: 3, fair_share_wait_seconds: null },
+          ],
+          workers: [],
+          phases: [],
+          sources: [],
+          unfit: 0,
+        }),
+      },
+    });
+
+    await sampler.refresh(new Date());
+
+    expect(sampler.queueDepth(["import"])).toMatchObject({
+      open: 1,
+      running: 1,
+    });
+    expect(sampler.queueDepth(["dataset"]).open).toBe(0);
   });
 
   it("includes dataset jobs once in import pool depth and keeps separate gauges", async () => {
