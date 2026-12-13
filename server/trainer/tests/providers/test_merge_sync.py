@@ -435,10 +435,11 @@ class MergeSyncTests(unittest.TestCase):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
+        directory = Path(self.enterContext(TemporaryDirectory(dir=self.path)))
         files, paths = [], {}
         for i, row in enumerate(rows):
             key = f"exports/production/observations_v2/{i}.parquet"
-            path = paths[key] = self.path / f"{i}.parquet"
+            path = paths[key] = directory / f"{i}.parquet"
             pq.write_table(pa.Table.from_pylist([{"trace_id": "t", **row}]), path)
             files.append({"key": key, "table": "observations_v2", "format": "parquet",
                           "rowCount": 1, "sizeBytes": path.stat().st_size})
@@ -588,6 +589,81 @@ class MergeSyncTests(unittest.TestCase):
         self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
         with self.assertRaisesRegex(InvalidManifestError, "Binary content.*row 0"):
             self.staged_observations([{**root, "scores": bad}])(Dataset())
+
+    def test_overlapping_manifests_resolve_only_their_own_pending_observations(self):
+        dataset = Dataset()
+
+        def export(name):
+            return self.staged_observations([
+                {"id": "root-" + name, "type": "SPAN", "input": name, "usage_details": {"input": b"private"}},
+                {"id": "gen-" + name, "type": "GENERATION", "parent_observation_id": "root-" + name,
+                 "usage_details": {"input": 42}},
+            ])
+
+        first, second = export("a"), export("b")
+        self.assertEqual(first(dataset, source_id="a", max_pages=1).deferred_rows, 1)
+        checkpoint = deepcopy(dataset.checkpoint)
+        dataset.checkpoint = {}
+        self.assertEqual(second(dataset, source_id="b", max_pages=1).deferred_rows, 1)
+        self.assertEqual(second(dataset, source_id="b").new_rows, 1)
+        rid, = dataset.records
+        record = dataset.records[rid] = row_to_record(record_to_row(dataset.records[rid], 0))
+        self.assertEqual(record["messages"][0]["content"], "b")
+        self.assertNotIn(PROBE, record["metadata"])
+        self.assertNotIn("private", json.dumps(record))
+        dataset.checkpoint = checkpoint
+        self.assertFalse(first(dataset, source_id="a").has_more)
+        record = dataset.records[rid]
+        self.assertEqual(record["messages"][0]["content"], "a")
+        self.assertEqual({o["id"] for o in record["raw"]["objects"]}, {"root-a", "root-b", "gen-a", "gen-b"})
+        self.assertNotIn("pending_observations", record["raw"])
+        self.assertIn(PROBE, record["metadata"])
+
+    def test_live_and_manifest_updates_preserve_earlier_single_batch_snapshots(self):
+        for live in (False, True):
+            with self.subTest(live=live):
+                dataset = Dataset()
+                sync = self.staged_observations([
+                    {"id": "a", "type": "SPAN", "input": "first", "usage_details": {"input": b"private"}},
+                    {"id": "g", "type": "GENERATION", "parent_observation_id": "a", "usage_details": {"input": 42}},
+                ])
+                sync(dataset, max_pages=1)
+                checkpoint = dataset.checkpoint
+                dataset.checkpoint = {}
+                rid, = dataset.records
+                raw = dataset.records[rid]["raw"]
+                (batch, saved), = raw["pending_observations"].items()
+                raw["pending_observations"] = {**saved, "batch": batch}
+                del raw["pending_observations"]["source_id"]
+                other = {"id": "b", "type": "SPAN", "input": "second"}
+                if live:
+                    provider = Provider([{**other, "traceId": "t", "projectId": "production"}])
+                    dataset.sync(self.path, provider, source_id="other")
+                else:
+                    self.staged_observations([other])(dataset, source_id="other")
+                self.assertEqual(dataset.records[rid]["messages"][0]["content"], "second")
+                dataset.checkpoint = checkpoint
+                self.assertFalse(sync(dataset).has_more)
+                self.assertEqual(dataset.records[rid]["messages"][0]["content"], "first")
+                self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
+                self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+
+    def test_only_selected_root_supplies_trace_metadata(self):
+        fields = {"release": "r", "version": "v", "environment": "prod", "tags": ["tag"],
+                  "user_id": "u", "session_id": "s"}
+        root = {"id": "root", "type": "SPAN", "input": "keep", **fields}
+        binary = {key: [b"private"] if key == "tags" else b"private" for key in fields}
+        child = {"id": "child", "parent_observation_id": "root", "type": "SPAN", **binary}
+        dataset = Dataset()
+        self.staged_observations([child, root])(dataset)
+        record, = dataset.records.values()
+        self.assertEqual(record["session_id"], "s")
+        for key in fields.keys() - {"session_id"}:
+            self.assertEqual(record["metadata"][key], fields[key])
+        self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+        for key, value in binary.items():
+            with self.subTest(key=key), self.assertRaisesRegex(InvalidManifestError, "Binary .*row 0"):
+                self.staged_observations([{**root, key: value}])(Dataset())
 
     def test_usage_totals_ignore_only_unselected_binary_counters(self):
         for kind in ("GENERATION", None):

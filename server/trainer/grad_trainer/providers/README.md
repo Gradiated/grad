@@ -96,15 +96,17 @@ For staged Parquet exports, encode mapped fields as JSON-compatible values.
 Grad keeps `image_url` and `input_audio` parts, so use the supported text
 representation for their payloads. Raw bytes in those parts, training text,
 tool arguments or model labels fail the batch with `invalid_source_manifest`.
-The mapper checks inline scores on the selected root. It checks messages
+The mapper checks inline scores, release, version, environment, tags,
+user and session on the selected root. It checks messages
 on the selected root and, only if needed,
 the generation supplying fallback messages. A later observation may change
 which model or usage counters apply. If the batch ends before that can be
 determined, the worker stores the incomplete objects with size markers
 and keeps any previous mapping visible. The same manifest can continue
-without rereading completed files. Cap retries keep the pending observations
-until that manifest resolves them. A filter miss or invalid replacement
-clears the pending state while preserving the previous mapping. If a later
+without rereading completed files. Each manifest batch keeps its own
+pending observations across cap retries and updates by other sources.
+A filter miss or invalid replacement clears only the resolving batch's
+pending state while preserving the previous mapping. If a later
 live API update selects a stored binary field, the worker reports a trace
 error, keeps the previous mapping and continues with the other traces.
 A selected binary field still unresolved

@@ -187,10 +187,8 @@ _OBJECT_FIELDS = {
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
 _OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {
-    "dataType", "model", "usageDetails", "costDetails", "totalCost", "traceName",
-}) | {
-    "type", "version", "release", "tags", "environment",
-}
+    "dataType", "model", "usageDetails", "costDetails", "totalCost", "traceName", "userId", "sessionId",
+}) | {"type"}
 _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
 

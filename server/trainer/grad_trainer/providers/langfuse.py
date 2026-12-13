@@ -205,6 +205,10 @@ class LangfuseProvider(Provider):
 
     def to_record(self, raw: Raw) -> Raw:
         """A v2 root observation, or a v1 trace object from an export file."""
+        for field in ("version", "release", "environment", "tags", "userId", "sessionId"):
+            value = _field(raw, field)
+            if contains_type(value, (OmittedBytes,)):
+                raise BinaryObservationError(f"Binary {field} in selected Langfuse observation{_location(value)}")
         messages = _messages(raw)
         meta = _fields(raw.get("metadata"))
         record: Raw = {"messages": messages}

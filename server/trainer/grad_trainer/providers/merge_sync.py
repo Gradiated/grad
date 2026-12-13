@@ -155,6 +155,16 @@ def _visible(record: Raw | None) -> bool:
     return passes_score_filter(record_to_row(record, 0))
 
 
+def _pending_batches(raw: Any) -> dict[str, Raw]:
+    """Copy the batch index without mutating the committed snapshot."""
+    saved = raw.get("pending_observations") if isinstance(raw, dict) else None
+    if not isinstance(saved, dict):
+        return {}
+    if isinstance(saved.get("batch"), str):  # Earlier single-batch snapshots.
+        return {saved["batch"]: saved}
+    return dict(saved)
+
+
 def _covered(existing: Raw | None, incoming: list[ProviderObject]) -> bool:
     revisions = (existing or {}).get("metadata", {}).get(PROBE)
     if not isinstance(revisions, list):
@@ -473,21 +483,22 @@ class MergeSync:
     ) -> Raw | None:
         raw = (old or {}).get("raw")
         old_objects = read_objects(raw)
-        saved_pending = raw.get("pending_observations") if isinstance(raw, dict) else None
-        pending = None
-        if self.manifest_batch and isinstance(saved_pending, dict) and saved_pending.get("batch") == self.manifest_batch:
-            pending = saved_pending
+        batches = _pending_batches(raw)
+        pending = batches.pop(self.manifest_batch, None) if self.manifest_batch else None
+        if self.manifest_batch and self.scope:
+            # A new export replaces this source's abandoned batch only.
+            batches = {key: value for key, value in batches.items() if value.get("source_id") != self.scope}
         if pending:
             objects = self.provider.merge_objects(read_objects(pending), objects)
         try:
             record = self._map(rid, self.provider.merge_objects(old_objects, objects), old, excluded)
         except BinaryObservationError as error:
-            if not self.more_observations or (raw is not None and not isinstance(raw, dict)):
+            if not self.manifest_batch or not self.more_observations or (raw is not None and not isinstance(raw, dict)):
                 raise
             # Keep incomplete objects out of the committed mapping. Existing
             # visible content and feedback stay usable until a later page
             # supplies the missing generation or superseding root.
-            saved = {**raw_record(objects), "batch": self.manifest_batch}
+            batches[self.manifest_batch] = {**raw_record(objects), "source_id": self.scope}
             prior = old or {
                 "id": rid, "source": self.provider.name,
                 "metadata": {OWNER: self.scope, PROJECT: objects[0].project,
@@ -496,7 +507,7 @@ class MergeSync:
             metadata = dict(prior.get("metadata") or {})
             # Even an already-known generation can complete a pending trace.
             metadata.pop(PROBE, None)
-            record = {**prior, "metadata": metadata, "raw": {**(raw or {}), "pending_observations": saved}}
+            record = {**prior, "metadata": metadata, "raw": {**(raw or {}), "pending_observations": batches}}
             if record_error(record):
                 raise
             if not pending:
@@ -525,11 +536,10 @@ class MergeSync:
                     not replay and expected != theirs and record["expected_output"] == theirs
                 ):
                     record["expected_output"] = expected
-        if record is not None and saved_pending and self.manifest_batch is None:
-            # Cap retries and replays remap committed objects only. A later
-            # manifest page must still see the staged objects and bypass
-            # the revision probe, even if its generation is already known.
-            record["raw"]["pending_observations"] = saved_pending
+        if record is not None and batches:
+            # Other manifests, live syncs and cap retries can update the
+            # committed objects while a batch still needs its own generation.
+            record["raw"]["pending_observations"] = batches
             record["metadata"].pop(PROBE, None)
         if record == old:
             return None
@@ -546,7 +556,10 @@ class MergeSync:
             self.pending_errors.pop(content_hash(rid), None)
             if record is None:
                 cleaned = dict(raw)
-                del cleaned["pending_observations"]
+                if batches:
+                    cleaned["pending_observations"] = batches
+                else:
+                    del cleaned["pending_observations"]
                 restored = {**old, "raw": cleaned}
                 if record_error(restored):
                     raise BinaryObservationError("Cannot clear pending Langfuse observations")
