@@ -196,10 +196,12 @@ def _selected_fields(row: Raw, table: str) -> Iterator[object]:
         # select their timestamp. The mapper checks observation root times.
         yield _field(row, "dataType")
     else:
-        yield _field(row, "traceId")
-        yield _field(row, "isRootObservation")
-        if _field(row, "isRootObservation") is None:
-            yield _field(row, "parentObservationId")
+        trace_id = _field(row, "traceId")
+        yield trace_id
+        if trace_id:  # _is_root accepts a fallback trace without consulting either flag.
+            yield _field(row, "isRootObservation")
+            if _field(row, "isRootObservation") is None:
+                yield _field(row, "parentObservationId")
         yield row.get("type")
 
 

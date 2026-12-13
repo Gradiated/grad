@@ -231,6 +231,7 @@ class MergeSync:
         self.manifest_batch: str | None = None
         self.pending_count = 0
         self.pending_errors: dict[str, str] = {}
+        self.retired_pending: set[str] = set()
         self.more_observations = False
         self.capped: list[str] = []
         # Records the capped retry admitted: a later page of this sync updates them, uncharged.
@@ -307,23 +308,37 @@ class MergeSync:
             for groups in _batched(spool.groups(), PROBE_IDS):
                 self._ensure_time()
                 self._merge(groups, spool)
+            # Only retries with no fresh objects still need their stored snapshot.
+            for ids in _batched(sorted(self.sampled_out_retries), LOOKUP_IDS):
+                self._ensure_time()
+                self._emit([item for rid in ids
+                            if (item := self._sampled_record(rid, [], spool.admission(rid), cap_retry=True))])
             # A full last page can be followed by an empty EOF page. No
             # later object will trigger _candidate for an unresolved trace.
+            if self.pending_count and not self.more_observations:
+                # Older checkpoints predate the sampling high-water mark.
+                if self.sample_rate < batch.get("pending_rate", 1.0):
+                    self._reconcile_sampling(progressed)
+                else:
+                    progressed.pop("sampling_cursor", None)
             if self.pending_count:
-                if not self.more_observations:
+                if not self.more_observations and not progressed.get("sampling_cursor"):
                     message = next(iter(self.pending_errors.values()), None)
                     raise BinaryObservationError(message or "Unresolved binary fields in Langfuse observations_v2 export")
                 progressed.update(pending_count=self.pending_count, pending_errors=self.pending_errors)
+                prior_rate = batch.get("pending_rate", 1.0) if batch.get("pending_count") else 0
+                progressed["pending_rate"] = max(self.sample_rate, prior_rate)
             else:
                 progressed.pop("pending_count", None)
                 progressed.pop("pending_errors", None)
+                progressed.pop("pending_rate", None)
         finally:
             spool.close()
 
         # A capped record is stored hidden with its feedback and retried by ID, so both
         # streams move on; raising the cap or a new UTC day drains the backlog.
         self._keep_capped()
-        done = bool(progressed.get("trace_done") and progressed.get("score_done"))
+        done = bool(progressed.get("trace_done") and progressed.get("score_done") and not self.pending_count)
         # Records held back by the cap are more to come: the API waits for the cap, not a continuation.
         self.result.has_more = (not done and not self.stalled) or bool(self.capped)
         checkpoint = self.result.checkpoint
@@ -344,6 +359,47 @@ class MergeSync:
                     if batch.get("reconciled_from") is not None or not batch["trace_since"]:
                         checkpoint["rescanned"] = batch.get("started", batch["until"])
         return self.result
+
+    def _reconcile_sampling(self, batch: Raw) -> None:
+        # A lower sample rate can exclude pending traces absent from the last
+        # page. Rediscover their IDs from the staged export, without putting
+        # an unbounded ID list in the checkpoint or scanning other sources.
+        cursor = batch.pop("sampling_cursor", None)
+        if batch.pop("sampling_rate", None) != self.sample_rate:
+            cursor = None
+        size = 0
+        for _ in range(self.max_pages):
+            self._ensure_time()
+            page = self.provider.fetch_traces(None, cursor)
+            ids: set[str] = set()
+            for row in page.items:
+                size += len(json.dumps(row, ensure_ascii=False).encode())
+                trace_id = self.provider.trace_id(row)
+                if not trace_id:
+                    continue
+                rid = self.provider.record_id(trace_id, project=self.provider.object_project(row))
+                if not self._sampled(rid, trace_id):
+                    ids.add(rid)
+                    if self.legacy and len(trace_id) <= 2048:
+                        ids.add(trace_id)
+            for group in _batched(sorted(ids - self.retired_pending), LOOKUP_IDS):
+                self._ensure_time()
+                changed = []
+                for old in self.lookup(group, False, None)["records"]:
+                    if self.manifest_batch in _pending_batches(old.get("raw")):
+                        item = self._sampled_record(old["id"], [], old, cap_retry=True)
+                        if item is not None:
+                            self.result.sampled_out_rows += 1
+                            changed.append(item)
+                self._emit(changed)
+                if not self.pending_count:
+                    return
+            if not page.cursor:
+                return
+            cursor = page.cursor
+            if size >= self.max_bytes:
+                break
+        batch.update(sampling_cursor=cursor, sampling_rate=self.sample_rate)
 
     def _start_batch(self, explicit: bool, targets: Raw) -> Raw:
         if targets.get("mode") == "manifest":
@@ -505,6 +561,7 @@ class MergeSync:
             if record_error(record):
                 raise BinaryObservationError("Cannot clear pending Langfuse observations")
         self.pending_count -= 1
+        self.retired_pending.add(rid)
         self.pending_errors.pop(content_hash(rid), None)
         return record
 
@@ -643,7 +700,9 @@ class MergeSync:
             ):
                 rid = original
             if rid in self.sampled_out_retries:
-                continue  # The lookup still sees the pre-retry snapshot.
+                self.sampled_out_retries.remove(rid)
+                changed.append((rid, objects, "sample"))
+                continue
             previous = probe.get(rid, {}).get("metadata", {})
             shared = previous.get(OWNER, self.scope) != self.scope
             policy_changed = previous.get(OWNER) == self.scope and previous.get(POLICY) != self.policy
@@ -762,12 +821,16 @@ class MergeSync:
                 excluded = None
                 if not self._sampled(record["id"], str(record["raw"].get("trace_id"))):
                     self.result.sampled_out_rows += 1
+                    if retry:
+                        # A fresh page can still complete pending observations.
+                        # Delay hiding this record until its objects are merged.
+                        retry.admit(record)
+                        self.sampled_out_retries.add(record["id"])
+                        continue
                     excluded = "sample"
                 if item := self._guarded(record["id"], read_objects(record["raw"]), record, excluded,
                                          cap_retry=retry is not None):
                     changed.append(item)
-                    if retry and excluded == "sample":
-                        self.sampled_out_retries.add(item["id"])
                     if retry and _visible(item):
                         retry.admit(item)
                         self.admitted.add(item["id"])

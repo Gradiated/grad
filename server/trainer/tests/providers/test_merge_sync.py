@@ -576,6 +576,78 @@ class MergeSyncTests(unittest.TestCase):
         self.assertEqual((last.new_rows, last.updated_rows, last.capped_rows), (0, 1, 0))
         self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
 
+    def test_sampling_change_retires_unvisited_pending_at_manifest_eof(self):
+        for owner in ("source", "other"):
+            with self.subTest(owner=owner):
+                dataset = Dataset()
+                dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), source_id=owner)
+                rid, = dataset.records
+                sync = self.staged_observations([
+                    {"id": "root-t", "type": "SPAN", "input": "edited", "start_time": STARTED,
+                     "usage_details": {"input": b"private"}},
+                    {"id": "other", "trace_id": "u", "type": "SPAN", "input": "other"},
+                ])
+                self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+                self.assertFalse(sync(dataset, sample_rate=0.0).has_more)
+                self.assertNotIn("manifest_batch", dataset.checkpoint)
+                record = dataset.records[rid]
+                self.assertNotIn("pending_observations", record["raw"])
+                self.assertEqual(record["messages"][0]["content"], "Question")
+                self.assertEqual(passes_score_filter(record_to_row(record, 0)), owner == "other")
+
+    def test_pending_sampling_scan_resumes_and_handles_pre_rate_checkpoints(self):
+        dataset = Dataset()
+        sync = self.staged_observations([
+            {"id": "a", "trace_id": "a", "input": "valid"},
+            {"id": "b", "trace_id": "b", "input": "ok", "usage_details": {"input": b"private"}},
+            {"id": "c", "trace_id": "c", "input": "ok", "usage_details": {"input": b"private"}},
+        ])
+        for _ in range(3):
+            self.assertTrue(sync(dataset, max_pages=1).has_more)
+        batch = dataset.checkpoint["manifest_batch"]
+        self.assertEqual(batch["pending_count"], 2)
+        del batch["pending_rate"]
+        for remaining in (2, 1):
+            self.assertTrue(sync(dataset, max_pages=1, sample_rate=0.0).has_more)
+            batch = dataset.checkpoint["manifest_batch"]
+            self.assertTrue(batch["sampling_cursor"])
+            self.assertEqual(batch["pending_count"], remaining)
+        self.assertFalse(sync(dataset, max_pages=1, sample_rate=0.0).has_more)
+        self.assertNotIn("manifest_batch", dataset.checkpoint)
+        self.assertFalse(any("pending_observations" in rec["raw"] for rec in dataset.records.values()))
+
+    def test_sampled_out_cap_retry_merges_newer_manifest_objects(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([trace("t")]), max_records=0)
+        rid, = dataset.records
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "GENERATION", "input": "newer", "updated_at": iso(NOW)},
+        ])
+        result = sync(dataset, max_records=2, sample_rate=0.0)
+        self.assertEqual((result.sampled_out_rows, result.new_rows, result.has_more), (1, 0, False))
+        self.assertFalse(passes_score_filter(record_to_row(dataset.records[rid], 0)))
+        self.assertNotIn("capped_ids", dataset.checkpoint)
+        dataset.sync(self.path, Provider(), replay=True)
+        self.assertEqual(dataset.records[rid]["messages"][0]["content"], "newer")
+
+    def test_sampled_out_cap_retry_can_complete_a_pending_root(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), max_records=0)
+        rid, = dataset.records
+        sync = self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "input": "edited", "start_time": STARTED,
+             "usage_details": {"input": b"unused"}},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
+             "model": "model", "usage_details": {"input": 42}},
+        ])
+        self.assertEqual(sync(dataset, max_pages=1, max_records=0).deferred_rows, 1)
+        self.assertFalse(sync(dataset, max_records=2, sample_rate=0.0).has_more)
+        row = dataset.records[rid]
+        self.assertFalse(passes_score_filter(record_to_row(row, 0)))
+        self.assertEqual(row["messages"][0]["content"], "edited")
+        self.assertEqual(row["metrics"]["input_tokens"], 42)
+        self.assertNotIn("pending_observations", row["raw"])
+
     def test_sampled_out_cap_retry_retires_pending_without_a_later_observation(self):
         for revisit in (False, True):
             with self.subTest(revisit=revisit):

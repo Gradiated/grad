@@ -382,6 +382,19 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
                 _parquet_object({"subject": subject}, "scores", "row 2")
 
+    def test_fallback_trace_ignores_observation_root_flags(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for field in ("parent_observation_id", "is_root_observation"):
+            payload = {"id": "trace", "project_id": "project", "input": "fallback", field: b"unused"}
+            row = _parquet_object(payload, "observations_v2", "row 0")
+            record = provider.map_objects([provider.trace_object(row)])
+            self.assertEqual(record["messages"][0]["content"], "fallback")
+            self.assertIn("<6 bytes omitted>", json.dumps(record["raw"]))
+            with self.assertRaises(InvalidManifestError):
+                _parquet_object({**payload, "trace_id": "trace"}, "observations_v2", "row 1")
+
     def test_parquet_observation_root_supersedes_trace_before_time_selection(self):
         from grad_trainer.providers.langfuse_manifest import _parquet_object
 
