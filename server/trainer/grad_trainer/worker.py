@@ -78,6 +78,9 @@ UNANSWERED_GIVE_UP_S = 30 * 60.0
 #: A hand-back waits at most this long for the step report in flight: the hand-back carries the
 #: attempt's tokens itself, and a hung tracker call must not keep a reclaimed or hung worker up.
 _HAND_BACK_SETTLE_S = 10.0
+# During graceful shutdown allow the background owner to settle progress
+# and give /complete another five seconds before leaving recovery to the lease.
+_HAND_BACK_EXIT_WAIT_S = _HAND_BACK_SETTLE_S + 5.0
 
 
 def _log(message: str, level: str = "info", **fields: Any) -> None:
@@ -465,6 +468,7 @@ class _JobState:
     emergency: bool = False
     handed_back: bool = False
     hand_back_started: bool = False
+    hand_back_done: threading.Event = field(default_factory=threading.Event)
     # A /complete is being sent: the reclaim deadline no longer hands it back.
     completing: bool = False
 
@@ -700,10 +704,10 @@ class TrainerWorker:
         GRAD_RECLAIM_GRACE_SECONDS); otherwise hand it back at once. Either way the
         job requeues as ``abandoned`` unless a training spending stop prevents retry."""
         self._shutdown.set()
-        state = self._current
-        if state is None:
-            return
         with self._lock:
+            state = self._current
+            if state is None:
+                return
             if state.reclaim_deadline is not None or state.handed_back or state.completing:
                 return
             grace = self.reclaim_grace_s if grace_s is None else grace_s
@@ -771,8 +775,8 @@ class TrainerWorker:
                 return {"job_id": state.job_id, "status": "handed_back"}
             state.hand_back_started = True
             state.mark_hand_back()
-        self.telemetry.set_phase("completing")
         try:
+            self.telemetry.set_phase("completing")
             self._settle_progress(state, quiet=True, hand_back=True)
             payload: dict[str, Any] = {"tokens_processed": state.max_tokens}
             if state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
@@ -792,6 +796,8 @@ class TrainerWorker:
         except Exception:  # the lease expiry requeues it anyway
             _log_traceback(f"hand-back of job {state.job_id} failed; its lease expiry requeues it", "warn")
             return {"job_id": state.job_id, "status": "handed_back"}
+        finally:
+            state.hand_back_done.set()
 
     def _stalled(self, state: _JobState) -> float | None:
         """Seconds since training last moved, when that is far past its pace (a hung step: a
@@ -1037,8 +1043,11 @@ class TrainerWorker:
         except FutureTimeout as exc:
             # A TimeoutError raised by the report itself is a completed attempt.
             report_timed_out = pending.done() and not pending.cancelled() and pending.exception() is exc
-            if before_export and timeout is not None and not report_timed_out:
+            if not hand_back and timeout is not None and not report_timed_out:
+                # Cleanup can reach an expired grace before the timer claims
+                # the attempt. Leave that reply for the completion owner too.
                 retain_for_hand_back = timeout < _HAND_BACK_SETTLE_S or pending.done()
+            if before_export and timeout is not None and not report_timed_out:
                 if state.handed_back or state.lease_lost:
                     raise LeaseLost()
                 raise _HandBack()
@@ -1059,7 +1068,7 @@ class TrainerWorker:
                 state.request_stop(str(resp.get("stop_reason") or "cancelled"))
         finally:
             # Keep the future visible to the deadline thread until the reply
-            # has been applied. A shorter export wait can expire before it arrives.
+            # has been applied or the hand-back wait has expired.
             if not retain_for_hand_back and state.progress is pending:
                 state.progress = None
 
@@ -1200,10 +1209,16 @@ class TrainerWorker:
                 setup_progress.join(timeout=2)
             heartbeat.done.set()
             heartbeat.join(timeout=5)
+            # Retire the attempt under the same lock as shutdown and the timer.
+            # Wait outside it so a daemon that claimed the attempt can finish.
+            with self._lock:
+                self._current = None
+            if state.handed_back and not isinstance(sys.exc_info()[1], (KeyboardInterrupt, SystemExit)):
+                if not state.hand_back_done.wait(timeout=_HAND_BACK_EXIT_WAIT_S):
+                    _log(f"job {state.job_id}: hand-back still pending at shutdown", "warn")
             self.telemetry.observe_job(kind, state.final_status)
             self.telemetry.set_phase("idle")
             self.client.traceparent = None
-            self._current = None
             shutil.rmtree(job_dir, ignore_errors=True)
             job_lock.close()
             # The runner, its model and outputs are out of scope now: give the GPU back.

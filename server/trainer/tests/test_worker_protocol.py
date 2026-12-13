@@ -638,6 +638,7 @@ class WorkerProtocolTests(unittest.TestCase):
                 pending = Future()
                 waiting = threading.Event()
                 completed = threading.Event()
+                draining = threading.Event()
                 result = pending.result
                 post = worker._post
 
@@ -646,6 +647,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     return result(timeout=timeout)
 
                 def observe(state, suffix, *args, **kwargs):
+                    if suffix == "complete" and not draining.wait(3):
+                        raise AssertionError("worker did not wait for completion")
                     response = post(state, suffix, *args, **kwargs)
                     if suffix == "complete":
                         completed.set()
@@ -653,6 +656,13 @@ class WorkerProtocolTests(unittest.TestCase):
 
                 def interrupt(job, run, state, *args):
                     state.progress = pending
+                    wait = state.hand_back_done.wait
+
+                    def drain(timeout):
+                        draining.set()
+                        return wait(timeout=timeout)
+
+                    state.hand_back_done.wait = drain
                     if expired:
                         state.reclaim_deadline = time.monotonic()
                         worker._arm_deadline(state, 0)
@@ -671,11 +681,45 @@ class WorkerProtocolTests(unittest.TestCase):
                     worker_module.Loggers, "finish", side_effect=finish
                 ) as tracker:
                     self.assertEqual(worker.run_once()["status"], "handed_back")
-                    self.assertTrue(completed.wait(3))
+                    self.assertTrue(completed.is_set())
 
                 tracker.assert_called_once_with("abandoned")
                 complete, = srv.bodies("complete")
                 self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
+
+    def test_shutdown_bounds_the_wait_for_a_stuck_hand_back(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(srv, heartbeat_interval_s=60)
+        sending = threading.Event()
+        release = threading.Event()
+        post = worker._post
+        states = []
+
+        def block(state, suffix, *args, **kwargs):
+            if suffix == "complete":
+                sending.set()
+                if not release.wait(5):
+                    raise AssertionError("shutdown waited past the bound")
+            return post(state, suffix, *args, **kwargs)
+
+        def interrupt(job, run, state, *args):
+            states.append(state)
+            worker.request_shutdown(grace_s=0)
+            if not sending.wait(3):
+                raise AssertionError("hand-back did not start")
+            return worker._hand_back(state)  # a competing caller must not send again
+
+        with mock.patch.object(worker_module, "_HAND_BACK_EXIT_WAIT_S", 0), mock.patch.object(
+            worker, "_post", side_effect=block
+        ), mock.patch.object(worker, "_train", side_effect=interrupt):
+            try:
+                self.assertEqual(worker.run_once()["status"], "handed_back")
+                self.assertTrue(sending.is_set())
+                self.assertFalse(states[0].hand_back_done.is_set())
+            finally:
+                release.set()
+            self.assertTrue(states[0].hand_back_done.wait(3))
+        self.assertEqual(len(srv.bodies("complete")), 1)
 
     def test_short_export_wait_preserves_reply_for_hand_back(self) -> None:
         srv = self.server(jobs=[])
@@ -688,6 +732,19 @@ class WorkerProtocolTests(unittest.TestCase):
         worker._hand_back(state)
         complete, = srv.bodies("complete")
         self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "budget"))
+
+    def test_tracker_cleanup_before_deadline_thread_preserves_spending_reply(self) -> None:
+        srv = self.server(jobs=[])
+        worker = self.worker(srv)
+        pending = Future()
+        state = worker_module._JobState(job_id="j1", attempt=1, progress=pending, reclaim_deadline=time.monotonic())
+        state.request_stop("reclaimed")
+        worker._settle_progress(state, quiet=True)
+        pending.set_result({"should_stop": True, "stop_reason": "insufficient_balance"})
+        worker._hand_back(state)
+        complete, = srv.bodies("complete")
+        self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
+        self.assertTrue(state.hand_back_done.is_set())
 
     def test_expired_checkpoint_deadline_still_settles_spending_stop(self) -> None:
         srv = self.server(jobs=[train_job()])
