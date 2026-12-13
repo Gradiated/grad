@@ -469,7 +469,12 @@ class GRPOTask(TorchTask):
         tc.export_peft_adapter(self.model, directory, self.resolved, state_dict=params)
 
     def close(self) -> None:
-        self.engine.close()
+        try:
+            close_scorer = getattr(self.score_fn, "close", None)
+            if close_scorer is not None:
+                close_scorer()
+        finally:
+            self.engine.close()
 
     def manifest(self) -> dict[str, Any]:
         return {
