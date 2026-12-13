@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from .records import (
     NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary, message, record_metadata,
+    score_value,
 )
 
 _SHAREGPT_ROLES: dict[str, str] = {
@@ -186,9 +187,14 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
             del record["scores"]
     metrics = record.get("metrics")
     if isinstance(metrics, dict) and any(isinstance(v, Decimal) for v in metrics.values()):
-        record["metrics"] = {
-            k: float(v) if isinstance(v, Decimal) and v.is_finite() else v for k, v in metrics.items()
-        }
+        converted = {}
+        for key, value in metrics.items():
+            if isinstance(value, Decimal):
+                value = score_value(value)
+                if value is None:
+                    continue
+            converted[key] = value
+        record["metrics"] = converted
     return record
 
 
@@ -259,12 +265,14 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content
     messages = []
     idx = 0
     while f"{prefix}.{idx}.{content_key}" in attrs or f"{prefix}.{idx}.{role_key}" in attrs:
-        check_content(attrs.get(f"{prefix}.{idx}.{role_key}"))
-        check_content(attrs.get(f"{prefix}.{idx}.{content_key}"))
+        role = attrs.get(f"{prefix}.{idx}.{role_key}")
+        content = attrs.get(f"{prefix}.{idx}.{content_key}")
+        check_content(role)
+        check_content(content)
         messages.append(
             {
-                "role": str(attrs.get(f"{prefix}.{idx}.{role_key}", default_role)),
-                "content": str(attrs.get(f"{prefix}.{idx}.{content_key}", "")),
+                "role": default_role if role is None else str(role),
+                "content": "" if content is None else str(content),
             }
         )
         idx += 1

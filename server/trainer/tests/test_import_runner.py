@@ -277,6 +277,15 @@ class ImportRunnerTests(TempDirCase):
         binary = {"attributes": [("gen_ai.request.model", b"private"), ("gen_ai.prompt.0.content", "q")]}
         self.assertEqual(import_runner.parse_row(binary), (None, "binary_model_label"))
 
+    def test_otel_null_message_fields_use_defaults(self) -> None:
+        missing = {"stringValue": None, "intValue": None}
+        attrs = [("gen_ai.prompt.0.role", missing), ("gen_ai.prompt.0.content", {"stringValue": "question"}),
+                 ("gen_ai.completion.0.role", {"stringValue": "assistant"}), ("gen_ai.completion.0.content", missing)]
+        record, reason = import_runner.parse_row({"attributes": attrs})
+        self.assertIsNone(reason)
+        self.assertEqual(record["messages"], [{"role": "user", "content": "question"},
+                                               {"role": "assistant", "content": ""}])
+
     def test_decimal_scores_and_metrics_remain_numeric(self) -> None:
         from decimal import Decimal
         from grad_trainer.parts import record_error
@@ -285,6 +294,11 @@ class ImportRunnerTests(TempDirCase):
         record, reason = import_runner.parse_row(row)
         self.assertIsNone(reason)
         self.assertEqual(record["metrics"], {"rate": 0.95})
+        for invalid in ("NaN", "Infinity", "-Infinity", "1e400"):
+            row["metrics"]["invalid"] = Decimal(invalid)
+            kept, error = import_runner.parse_row(row)
+            self.assertIsNone(error)
+            self.assertEqual(kept["metrics"], {"rate": 0.95})
         self.assertEqual(record["scores"], {"ok": 1})
         self.assertIsNone(record_error(record))
 

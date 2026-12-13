@@ -107,7 +107,10 @@ class LogsTests(unittest.TestCase):
         st = worker._JobState(job_id="j1", kind="train", attempt=1)
         w._note(st, "warning", err_msg)
         w._hand_back(st, error=err_msg)
-        w._complete(st, {"status": "failed", "error": err_msg})
+        with self.assertRaises(worker.LeaseLost):
+            w._complete(st, {"status": "failed", "error": err_msg})
+        retry = worker._JobState(job_id="j1", kind="train", attempt=2)
+        w._complete(retry, {"status": "failed", "error": err_msg})
         self.assertEqual([s for s, _ in posted], ["events", "complete", "complete"])
         for _, body in posted:
             text = str(body.get("message") or body.get("error") or "")

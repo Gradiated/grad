@@ -782,7 +782,7 @@ class TrainerWorker:
             self.telemetry.set_phase("completing")
             self._settle_progress(state, quiet=True, hand_back=True)
             payload: dict[str, Any] = {"tokens_processed": state.max_tokens}
-            if state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
+            if reason == "compute_reclaimed" and state.kind == "train" and state.stop_reason in ("budget", "insufficient_balance"):
                 # The server accepts a checkpoint without an exported artifact.
                 # Abandoning here would let another worker claim the run.
                 state.final_status = "stopped_budget"
@@ -1980,7 +1980,14 @@ class TrainerWorker:
                     source_page=source_page,
                     **options,
                 )
-                check_stop()
+                # The runner finished. Flush its last part on an ordinary late
+                # stop. The server arbitrates cancellation at completion.
+                if state.lease_lost or state.handed_back:
+                    raise LeaseLost()
+                if state.auth_error:
+                    raise state.auth_error
+                if state.stop_reason == "reclaimed":
+                    raise _StopImport()
                 parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise

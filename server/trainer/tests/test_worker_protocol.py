@@ -746,6 +746,31 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual((complete["status"], complete["stop_reason"]), ("stopped_budget", "insufficient_balance"))
         self.assertTrue(state.hand_back_done.is_set())
 
+    def test_worker_errors_remain_errors_after_a_spending_stop(self) -> None:
+        srv = self.server(jobs=[train_job(), train_job()])
+        worker = self.worker(srv)
+
+        def crash(job, state, job_dir):
+            state.request_stop("insufficient_balance")
+            state.max_tokens = 500
+            raise OSError("bundle failed")
+
+        def unanswered(job, state, job_dir):
+            state.request_stop("budget")
+            state.max_tokens = 600
+            raise worker_module._Unanswered("completion timed out")
+
+        for fail in (crash, unanswered):
+            with mock.patch.object(worker, "_run_train", side_effect=fail), contextlib.redirect_stdout(io.StringIO()):
+                worker.run_once()
+        first, second = srv.bodies("complete")
+        for body, tokens in ((first, 500), (second, 600)):
+            self.assertEqual(body["status"], "abandoned")
+            self.assertEqual(body["reason"], "worker_error")
+            self.assertNotIn("stop_reason", body)
+            self.assertEqual(body["tokens_processed"], tokens)
+        self.assertEqual(second["error"], "completion timed out")
+
     def test_expired_checkpoint_deadline_still_settles_spending_stop(self) -> None:
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv)
@@ -1545,6 +1570,39 @@ class WorkerProtocolTests(unittest.TestCase):
             complete = srv.bodies("complete")[0]
             self.assertEqual(complete["status"], "failed")
             self.assertEqual(complete.get("error_code"), code)
+
+    def test_finished_import_flushes_after_a_late_stop_only_with_its_lease(self) -> None:
+        job = import_job({"kind": "hf", "repo": "org/fixture"})
+        for reason in ("cancelled", "shutdown", "lease_lost", "handed_back"):
+            with self.subTest(reason=reason):
+                srv = self.server(jobs=[])
+                importer = StubImporter(batches=1, batch_size=2)
+                worker = self.worker(srv, importer=importer)
+                state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+                directory = Path(self.tmp.name) / reason
+                directory.mkdir()
+                run = importer.run
+
+                def finish(*args, **kwargs):
+                    summary = run(*args, **kwargs)
+                    state.lease_lost = reason == "lease_lost"
+                    state.handed_back = reason == "handed_back"
+                    state.request_stop(reason)
+                    return summary
+
+                state_lost = reason in ("lease_lost", "handed_back")
+                with mock.patch.object(importer, "run", side_effect=finish):
+                    if state_lost:
+                        with self.assertRaises(worker_module.LeaseLost):
+                            worker._run_import(job, state, directory)
+                    else:
+                        worker._run_import(job, state, directory)
+                if state_lost:
+                    self.assertEqual(srv.bodies("uploads"), [])
+                    self.assertEqual(srv.bodies("complete"), [])
+                else:
+                    self.assertEqual([p["count"] for p in srv.bodies("parts")], [2])
+                    self.assertEqual([p["status"] for p in srv.bodies("complete")], ["completed"])
 
     def test_import_reclaim_has_one_owner_and_preserves_the_reason(self) -> None:
         from grad_trainer import import_runner
