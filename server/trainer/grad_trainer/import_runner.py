@@ -32,7 +32,7 @@ from .providers.langfuse_manifest import LangfuseManifestProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import file_rows, hf_rows, model_label_error
+from .sources import _json_safe, contains_binary, file_rows, hf_rows, model_label_error
 
 DEFAULT_BATCH_SIZE = 500
 MAX_ERRORS = 100
@@ -62,8 +62,14 @@ def parse_row(row: Any, source: str = "auto") -> tuple[dict[str, Any] | None, st
     if record is None:
         return None, f"{name}:no_messages"
     # Native Parquet uploads can carry binary labels even without a Hub mapping.
-    if error := model_label_error(record.get("metadata")):
-        return None, error
+    if contains_binary(record):
+        metadata = record.get("metadata")
+        if model_label_error(metadata):
+            return None, "binary_model_label"
+        if isinstance(metadata, dict):
+            record["metadata"] = _json_safe(metadata)
+        if contains_binary(record):
+            return None, "binary_content"
 
     # A score update (metadata.score_update, an id, scores) overlays an earlier record.
     if not is_usable(record) and not (is_score_update(record) and record.get("id")):
@@ -158,6 +164,7 @@ def run(
     source_page: Callable[[str | None], dict[str, Any]] | None = None,
     source_records: Lookup | None = None,
     manifest_download: Callable[[str, Path], None] | None = None,
+    check_stop: Callable[[], None] | None = None,
 ) -> ImportSummary:
     if connector is not None and connector not in SUPPORTED_CONNECTORS:
         raise SourceUnavailableError(f"Unknown connector '{connector}'. Supported: {', '.join(SUPPORTED_CONNECTORS)}.")
@@ -174,7 +181,7 @@ def run(
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 
     batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
-    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size)
+    return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, check_stop=check_stop)
 
 
 def emit_rows(
@@ -183,6 +190,7 @@ def emit_rows(
     *,
     emit_batch: Callable[[list[dict[str, Any]]], None],
     batch_size: int = DEFAULT_BATCH_SIZE,
+    check_stop: Callable[[], None] | None = None,
 ) -> ImportSummary:
     """Parses file rows ``(location, row, error)`` into records, emitted in batches."""
     summary = ImportSummary(records=0, skipped=0, errors=[])
@@ -196,6 +204,8 @@ def emit_rows(
             summary.errors.append("further errors omitted")
 
     for location, row, error in rows:
+        if check_stop is not None:
+            check_stop()
         if error is not None:
             fail(location, error)
             continue
@@ -205,7 +215,12 @@ def emit_rows(
             fail(location, f"{type(exc).__name__}: {exc}")
             continue
         if record is None:
-            fail(location, f"skipped ({reason})")
+            if reason == "binary_model_label":
+                fail(location, "binary metadata.model. Store the model label as text or omit it.")
+            elif reason == "binary_content":
+                fail(location, "binary content. Use JSON-compatible values outside metadata.")
+            else:
+                fail(location, f"skipped ({reason})")
             continue
         batch.append(record)
         if len(batch) >= batch_size:

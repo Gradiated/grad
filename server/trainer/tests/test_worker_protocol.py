@@ -959,6 +959,31 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(complete["status"], "failed")
             self.assertEqual(complete.get("error_code"), code)
 
+    def test_lost_lease_stops_an_import_even_if_every_row_is_skipped(self) -> None:
+        from grad_trainer import import_runner
+
+        job = import_job({"kind": "hf", "repo": "org/fixture"})
+        srv = self.server(jobs=[])
+        worker = self.worker(srv, importer=import_runner)
+        state = worker_module._JobState(job_id="imp_1", attempt=1, kind="import")
+        extra_rows = []
+
+        def skipped():
+            yield "row 0", None, "binary metadata.model"
+            state.lease_lost = True
+            state.stop.set()
+            yield "row 1", None, "binary metadata.model"
+            extra_rows.append("row 2")
+            yield "row 2", None, "binary metadata.model"
+
+        with mock.patch.object(import_runner, "hf_rows", return_value=skipped()):
+            with self.assertRaises(worker_module.LeaseLost):
+                worker._run_import(job, state, Path(self.tmp.name))
+
+        self.assertEqual(extra_rows, [])
+        self.assertEqual(srv.bodies("complete"), [])
+        self.assertEqual(srv.bodies("parts"), [])
+
     def test_import_hf_source_passes_through_and_chunks(self) -> None:
         hf = {
             "kind": "hf",

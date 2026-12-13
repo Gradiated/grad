@@ -15,6 +15,19 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_binary_skip_codes_and_deep_json_model(self) -> None:
+        nested = json.loads("[" * 550 + '"label"' + "]" * 550)
+        rows = [
+            {"prompt": "keep", "metadata": {"model": nested}},
+            {"prompt": "bad label", "metadata": {"model": [b"private"]}},
+            {"prompt": "bad answer", "expected_output": {"data": b"private"}},
+        ]
+
+        records, skipped = import_runner.normalize_traces_with_stats(rows)
+
+        self.assertEqual(skipped, {"binary_model_label": 1, "binary_content": 1})
+        self.assertEqual(json.dumps(records), json.dumps(rows[:1]))
+
     def run_import(self, source, connector=None):
         batches: list[list[dict]] = []
         summary = import_runner.run(source, connector, emit_batch=batches.append, workdir=self.tmpdir())
@@ -414,7 +427,7 @@ class FileFormatDetectionTests(TempDirCase):
             self.skipTest("pyarrow not installed")
 
         path = self.tmpdir() / "import-input"
-        rows = [{**self.RECORD, "metadata": {"model": value}} for value in (None, b"private", None)]
+        rows = [{**self.RECORD, "metadata": {"model": value, "thumb": b"abc"}} for value in (None, b"private", None)]
         pq.write_table(pa.Table.from_pylist(rows), path)
 
         summary, records = self.run_import(path)
@@ -423,6 +436,9 @@ class FileFormatDetectionTests(TempDirCase):
         self.assertIn("row 1:", summary.errors[0])
         self.assertIn("binary metadata.model", summary.errors[0])
         self.assertNotIn("private", summary.errors[0])
+        self.assertNotIn("Map a", summary.errors[0])
+        self.assertEqual([r["metadata"]["thumb"] for r in records], ["<3 bytes omitted>"] * 2)
+        json.dumps(records)
 
     def test_explicit_json_format_requires_an_array(self) -> None:
         path = self.tmpdir() / "import-input"

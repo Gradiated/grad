@@ -308,6 +308,26 @@ class HubScopeTests(TempDirCase):
                 self.assertIsNone(record)
                 self.assertIn("binary metadata.model", error)
 
+    def test_binary_answer_skips_one_row_without_rewriting_training_content(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({"prompt": ["p0", "p1"], "expected_output": [b"private", None]})
+        path = self.root / "answers.parquet"
+        pq.write_table(table, path)
+        self.hub("org/answers", {"train.parquet": path.read_bytes()})
+
+        batches = []
+        summary = import_runner.run(
+            {"kind": "hf", "repo": "org/answers"}, None, emit_batch=batches.append, workdir=self.root,
+        )
+
+        self.assertEqual((summary.records, summary.skipped), (1, 1))
+        self.assertEqual(batches[0][0]["prompt"], "p1")
+        self.assertIn("row 0: binary content", summary.errors[0])
+        self.assertNotIn("private", summary.errors[0])
+        json.dumps(batches)
+
     def test_bad_model_after_a_batch_skips_one_row_and_keeps_native_media_safe(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq

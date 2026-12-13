@@ -1843,13 +1843,13 @@ class TrainerWorker:
                 summary = bulk.summary
                 parts.dropped, parts.reasons = bulk.dropped, bulk.reasons
             else:
-                options: dict[str, Any] = (
-                    {"source_records": source_records}
-                    if runner is connector_import_runner and source.get("dataset_version") is not None
-                    else {}
-                )
-                if runner is connector_import_runner and source.get("manifest") is not None:
-                    options["manifest_download"] = self.client.download_planned
+                options: dict[str, Any] = {}
+                if runner is connector_import_runner:
+                    options["check_stop"] = check_stop
+                    if source.get("dataset_version") is not None:
+                        options["source_records"] = source_records
+                    if source.get("manifest") is not None:
+                        options["manifest_download"] = self.client.download_planned
                 summary = runner.run(
                     source,
                     forced,
@@ -1858,6 +1858,7 @@ class TrainerWorker:
                     source_page=source_page,
                     **options,
                 )
+                check_stop()
                 parts.close()
         except (LeaseLost, WorkerAuthError, _HandBack, _Unanswered):
             raise
