@@ -136,7 +136,8 @@ def _extract_last_boxed(text: str) -> str | None:
 
     Only the newest ``\\boxed{`` still open can become the answer: an older one can close only
     after it, and then starts earlier. So one open group is tracked, with ``_read_brace_group``'s
-    rules, and the scan from an older group reads the same braces as a scan from a newer one."""
+    rules, and the scan from an older group reads the same braces as a scan from a newer one.
+    Text outside any group is not scanned for braces."""
     n = len(text)
     best: tuple[int, int | None] | None = None  # where the answer starts; its "}", or None for the bare form
     boxed = _BOXED_RE.finditer(text)
@@ -158,10 +159,11 @@ def _extract_last_boxed(text: str) -> str | None:
         return None
 
     upcoming = next_brace_start()
-    if upcoming is not None:
-        opened: int | None = None
-        depth = 0
-        for match in _BRACE_TOKEN_RE.finditer(text, upcoming):
+    while upcoming is not None:
+        # Each scan starts at a \boxed{ and stops where it closes; the text up to the next one is skipped.
+        opened, depth = upcoming, 0
+        upcoming = next_brace_start()
+        for match in _BRACE_TOKEN_RE.finditer(text, opened):
             token = match.group()
             if token == "{":
                 depth += 1
@@ -170,14 +172,14 @@ def _extract_last_boxed(text: str) -> str | None:
                 if upcoming == match.start():
                     opened, depth = upcoming, 1
                     upcoming = next_brace_start()
-            elif token == "}" and opened is not None:
+            elif token == "}":
                 depth -= 1
                 if depth == 0:
                     if best is None or opened > best[0]:
                         best = (opened, match.start())
-                    opened = None
-            if opened is None and upcoming is None:
-                break
+                    break
+        else:
+            break  # the newest group never closes, and every later \boxed was read on the way
     if best is None:
         return None
     start, close = best

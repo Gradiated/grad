@@ -107,28 +107,37 @@ class ValidatorTests(unittest.TestCase):
             build_validator("exact_match", "abc")
 
     def test_adversarial_answers_score_in_linear_time(self) -> None:
-        started = time.monotonic()
-        # 112,000 characters of unclosed \\boxed{ groups took 52 s: each one rescanned the rest.
-        unclosed = "\\boxed{" * 16_000
-        self.assertFalse(math_equivalence_matches("1", unclosed))
-        self.assertFalse(math_equivalence_matches(unclosed, "1"))
+        # Each input took the old code 20 to 30 s on a fast machine and takes the new code well
+        # under 0.2 s, so a 5 s ceiling fails a regression in about half a minute, not hours.
+        unclosed = "\\boxed{" * 12_000
+        letters = "a" * 5_000_000
+        cases = {
+            "unclosed boxed groups rescanned": lambda: math_equivalence_matches("1", unclosed),
+            "choice asterisks backtracked": lambda: choice_matches("Answer" + "*" * 2_200 + "!", "A"),
+            "choice spaces backtracked": lambda: choice_matches("Answer" + " " * 40_000 + "!", "A"),
+            "bare boxed tail copied": lambda: extract_math_answer("\\boxed" * 110_000) != "\\boxed",
+            "tokenizer tail copied": lambda: len(validators._tokenize_math("1 " * 150_000 + letters) or ()) != 150_001,
+        }
+        for name, run in cases.items():
+            started = time.monotonic()
+            self.assertFalse(run(), name)
+            self.assertLess(time.monotonic() - started, 5.0, name)
+
         self.assertTrue(math_equivalence_matches(unclosed + "\\boxed{7}", "7"))
-        self.assertEqual(extract_math_answer("\\boxed" * 100_000), "\\boxed")
-        self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 50_000), "3")
-        # 2,000 asterisks after "Answer" took 20 s, and the time grew with the cube of the count.
-        self.assertFalse(choice_matches("Answer" + "*" * 50_000 + "!", "A"))
-        self.assertFalse(choice_matches("Answer" + " " * 50_000 + "!", "A"))
-        self.assertTrue(choice_matches("Answer" + "*" * 50_000 + " " * 50_000 + ":**" + " " * 50_000 + "**B", "B"))
+        self.assertEqual(extract_math_answer("\\boxed{3} " + "\\boxed ... " * 20_000), "3")
+        self.assertTrue(choice_matches("Answer" + "*" * 1_000 + " " * 1_000 + ":**" + " " * 1_000 + "**B", "B"))
         self.assertTrue(math_equivalence_matches("\\boxed{" + "1+" * 100_000 + "1}", "100001"))
         self.assertEqual(extract_math_answer("\\boxed{2} " + "{" * 500_000), "2")
         self.assertEqual(extract_math_answer("\\boxed{" + "{" * 100_000 + "}" * 100_000 + "} \\boxed{"), "{" * 100_000 + "}" * 100_000)
-        # A very loose ceiling: before the fix this took hours.
-        self.assertLess(time.monotonic() - started, 300.0)
+        derivation = "\\boxed{1} " + "\\frac{a_{1}}{b^{2}} + \\{x\\} " * 10_000 + "\\boxed{2}"
+        self.assertEqual(extract_math_answer(derivation), "2")
 
     def test_boxed_extraction_keeps_no_per_group_state(self) -> None:
+        # Sized so the old code, which rescanned for every unclosed group, would take about a
+        # minute here and not hours.
         closed = "".join(f"\\boxed{{{i % 10}}} " for i in range(200_000))  # 1.8 MB
-        unclosed = "\\boxed{" * 200_000 + "\\boxed{8} \\boxed ." * 2  # 1.4 MB
-        nested = "\\boxed{" * 200_000 + "9" + "}" * 200_000
+        unclosed = "\\boxed{" * 5_000 + "\\boxed{8} \\boxed ." * 2
+        nested = "\\boxed{" * 5_000 + "9" + "}" * 5_000
         for text, want in ((closed, "9"), (unclosed, "8"), (nested, "9")):
             tracemalloc.start()
             try:
@@ -137,7 +146,7 @@ class ValidatorTests(unittest.TestCase):
             finally:
                 tracemalloc.stop()
             self.assertEqual(got, want)
-            self.assertLess(peak, 256 * 1024, f"{peak} bytes for {len(text)} characters")
+            self.assertLess(peak, 64 * 1024, f"{peak} bytes for {len(text)} characters")
 
     def test_boxed_extraction_picks_the_last_group_that_closes(self) -> None:
         cases = {
