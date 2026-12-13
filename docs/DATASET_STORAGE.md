@@ -387,6 +387,7 @@ payload whole. Only a match rate under about one per row group would let it skip
 | `GRAD_DATASET_MAJOR_FOLD_RATIO` / `GRAD_DATASET_MAJOR_FOLD_ROWS` | `0.1` / `20000000` | A major fold runs when the delta's rows pass the smaller of this fraction of the base and this count. |
 | `GRAD_TRAIN_MAX_DATASET_GB` | `200` | The largest stored version a run may train on. |
 | `GRAD_IMPORT_PART_RECORDS` / `GRAD_IMPORT_PART_BYTES` | `1000000` / 128 MiB | An import's part size (per-row path). |
+| `GRAD_IMPORT_MAX_RECORD_BYTES` | 64 MiB | The largest JSONL record (one line) an import reads. A longer line is dropped with its line number, without being read into memory. |
 | `GRAD_IMPORT_BULK_MIN_BYTES` | 256 MiB | The smallest JSONL upload the bulk path takes. |
 | `GRAD_IMPORT_BULK_CHUNK_BYTES` | 64 MiB | A bulk chunk (one part). A pool process peaks at about 12× this. |
 | `GRAD_IMPORT_PROCESSES` | the container's CPU quota − 1, at most 8, within half its free memory (cgroup limits, not the host's) | Bulk import processes per job; 1 means the per-row path. |
@@ -412,6 +413,11 @@ payload whole. Only a match rate under about one per row group would let it skip
   at least `GRAD_IMPORT_BULK_MIN_BYTES` is read in line-aligned chunks. A pool of
   `GRAD_IMPORT_PROCESSES` spawned processes turns each chunk into one part, running the per-row
   path's code. Parts upload in file order, and at most `processes + 1` chunks are in flight.
+- **Record size** (`grad_trainer/sources.py`): both paths read a JSONL file a line at a time
+  and hold at most `GRAD_IMPORT_MAX_RECORD_BYTES` (64 MiB) of one line. A longer line is
+  skipped to its newline in 1 MiB reads and reported as a dropped row, so a file with no
+  newlines can't fill the worker's memory. A JSON array or Parquet file is not read by line:
+  an array is parsed whole, and Parquet a row group at a time.
 
 ## Migration
 

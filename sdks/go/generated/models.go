@@ -2244,7 +2244,7 @@ type ImportJob struct {
 	DroppedCount int `json:"dropped_count"`
 	// DetectedScores Score names found on the imported records.
 	DetectedScores []string `json:"detected_scores"`
-	// DropReasons Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries.
+	// DropReasons Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries. A JSONL record (one line) over 64 MiB is dropped.
 	DropReasons []string `json:"drop_reasons"`
 	// DatasetVersion The dataset version this import produced; null until then.
 	DatasetVersion *int `json:"dataset_version"`

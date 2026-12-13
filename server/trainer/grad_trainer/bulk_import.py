@@ -6,7 +6,9 @@ at least ``GRAD_IMPORT_BULK_MIN_BYTES``, the worker instead reads the file in li
 chunks of ``GRAD_IMPORT_BULK_CHUNK_BYTES`` (64 MiB), and a pool of ``GRAD_IMPORT_PROCESSES`` processes turns each
 chunk into one part, with the same code as the per-row path (``import_runner.emit_rows`` into
 a ``PartWriter``). The parent uploads the parts in file order with contiguous seqs. At most
-``processes + 1`` chunks are in flight, so memory stays bounded.
+``processes + 1`` chunks are in flight, so memory stays bounded: a chunk ends with the line
+that fills it, and a line is at most ``sources.max_record_bytes()`` (a longer one is dropped
+as it is read).
 
 A record without an id is named from the chunk's index (``<job>:<attempt>:<chunk>:<row>``),
 so its id doesn't depend on how the pool schedules chunks (a new attempt names it anew, as the
@@ -84,7 +86,7 @@ def eligible(source: dict[str, Any], connector: str | None) -> bool:
 class _Chunk:
     index: int
     first_line: int
-    lines: list[bytes]
+    lines: list[bytes | None]  # None: a record over the size limit (sources.bounded_lines)
 
 
 @dataclass
@@ -100,9 +102,9 @@ def _chunks(path: Path, chunk_bytes: int) -> Iterator[_Chunk]:
     with sources._open(path) as fh:
         index, first, size, lines = 0, 1, 0, []
         number = 0
-        for number, line in enumerate(fh, start=1):
+        for number, line in enumerate(sources.bounded_lines(fh, sources.max_record_bytes()), start=1):
             lines.append(line)
-            size += len(line)
+            size += len(line) if line is not None else 0
             if size >= chunk_bytes:
                 yield _Chunk(index, first, lines)
                 index, first, size, lines = index + 1, number + 1, 0, []

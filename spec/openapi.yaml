@@ -1640,7 +1640,8 @@ components:
           type: array
           items:
             type: string
-          description: "Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries."
+          description: "Why rows were dropped, one line per row (`line 12: invalid JSON`), capped at 100 entries. A JSONL record
+            (one line) over 64 MiB is dropped."
         dataset_version:
           type:
             - integer

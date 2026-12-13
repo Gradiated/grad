@@ -8,12 +8,13 @@ import json
 import os
 import random
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from grad_trainer import bulk_import, dataset_sql, import_runner, limits, parts, segments
+from grad_trainer import bulk_import, dataset_sql, import_runner, limits, parts, segments, sources
 from tests.test_segments import _random_records
 
 
@@ -88,6 +89,62 @@ class BulkImportTest(unittest.TestCase):
         _, zipped, _ = self._bulk(self._write(lines, "in.jsonl.gz", gz=True), "c", workers=2, chunk_size=4096)
         self.assertEqual(first, again)
         self.assertEqual(first, zipped)
+
+    def test_an_oversized_record_is_dropped_without_being_held_in_memory(self) -> None:
+        mib = 1024 * 1024
+        rng = random.Random(3)
+        before, after = _lines(rng), _lines(rng)
+        path = self.dir / "big.jsonl"
+        with open(path, "wb") as fh:
+            fh.write(("\n".join(before) + "\n").encode())
+            fh.write(b'{"id": "huge", "prompt": "')
+            for _ in range(48):  # a 48 MiB line with no newline inside
+                fh.write(b"x" * mib)
+            fh.write(b'"}\n')
+            fh.write(("\n".join(after) + "\n").encode())
+        huge = len(before) + 1
+        reason = f"line {huge}: record is over the 1 MiB limit for one record (one JSONL line)"
+        with mock.patch.dict(os.environ, {"GRAD_IMPORT_MAX_RECORD_BYTES": str(mib)}):
+            # The reader: every chunk stays near the chunk size, and the long line is a None.
+            tracemalloc.start()
+            try:
+                dropped = [c.first_line + c.lines.index(None) for c in bulk_import._chunks(path, 4096) if None in c.lines]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(dropped, [huge])
+            self.assertLess(peak, 8 * mib, "the 48 MiB line was never held whole")
+            # End to end, through the pool: the same rows and line numbers as the per-row path.
+            summary, _, want = self._per_row(path)
+            result, got, _ = self._bulk(path, "bulk", workers=2, chunk_size=4096)
+        self.assertIn(reason, result.summary.errors)
+        self.assertEqual(sorted(result.summary.errors), sorted(summary.errors))
+        self.assertEqual((result.summary.records, result.summary.skipped), (summary.records, summary.skipped))
+        self.assertEqual([r["id"] for r in got if not r["id"].startswith("rec_")], [r["id"] for r in want if not r["id"].startswith("rec_")])
+        self.assertNotIn("huge", {r["id"] for r in got})
+
+    def test_a_record_at_the_size_limit_imports_and_chunks_are_unchanged(self) -> None:
+        limit = 2000
+        shell = len(json.dumps({"id": "r0", "prompt": "", "completion": "c"}))
+        pad = lambda i, size: json.dumps({"id": f"r{i}", "prompt": "p" * (size - shell), "completion": "c"})  # noqa: E731
+        lines = [pad(0, limit), pad(1, limit + 1), pad(2, 300), pad(3, limit), pad(4, limit + 500), pad(5, 10)]
+        self.assertEqual([len(line) for line in lines[:2]], [limit, limit + 1])
+        path = self._write(lines)
+        with mock.patch.dict(os.environ, {"GRAD_IMPORT_MAX_RECORD_BYTES": str(limit)}):
+            result, got, _ = self._bulk(path, "edge", workers=2, chunk_size=1024)
+            self.assertEqual(sources.max_record_bytes(), limit)
+        self.assertEqual([r["id"] for r in got], ["r0", "r2", "r3", "r5"])
+        self.assertEqual(result.summary.skipped, 2)
+        self.assertEqual([e.split(":")[0] for e in result.summary.errors], ["line 2", "line 5"])
+        # A file with no long record is cut into the same chunks as before the limit existed.
+        normal = self._write(_lines(random.Random(11)), "normal.jsonl")
+        old: list[list[bytes]] = [[]]
+        with open(normal, "rb") as fh:
+            for line in fh:
+                old[-1].append(line)
+                if sum(map(len, old[-1])) >= 2048:
+                    old.append([])
+        self.assertEqual([c.lines for c in bulk_import._chunks(normal, 2048)], [c for c in old if c])
 
     def test_a_stop_aborts_between_chunks(self) -> None:
         path = self._write(_lines(random.Random(2)))

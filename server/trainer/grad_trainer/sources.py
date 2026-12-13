@@ -200,6 +200,40 @@ def _open(path: Path) -> IO[bytes]:
     return open(path, "rb")
 
 
+def max_record_bytes() -> int:
+    """The largest JSONL record (one line) an import reads: ``GRAD_IMPORT_MAX_RECORD_BYTES``.
+
+    64 MiB: twice the API's 32 MiB push body, so any record a push accepts imports, and over
+    twice the base64 of the 20 MiB of media one training op takes. It is also a bulk chunk and
+    a Parquet row group."""
+    return int(os.environ.get("GRAD_IMPORT_MAX_RECORD_BYTES") or 64 * 1024 * 1024)
+
+
+def bounded_lines(fh: IO[bytes], limit: int) -> Iterator[bytes | None]:
+    """The lines of ``fh``, with ``None`` in place of a line over ``limit`` bytes (its newline
+    aside). At most ``limit + 1`` bytes of one line are held: the rest of a longer line is read
+    and dropped 1 MiB at a time, so a file with no newline can't fill memory."""
+    readline = fh.readline
+    while True:
+        line = readline(limit + 1)
+        if not line:
+            return
+        if len(line) <= limit or line.endswith(b"\n"):
+            yield line
+            continue
+        del line
+        while True:
+            rest = readline(1024 * 1024)
+            if not rest or rest.endswith(b"\n"):
+                break
+        yield None
+
+
+def _oversized(limit: int) -> str:
+    size = f"{limit // (1024 * 1024)} MiB" if limit % (1024 * 1024) == 0 else f"{limit}-byte"
+    return f"record is over the {size} limit for one record (one JSONL line)"
+
+
 def _parquet_rows(path: Path) -> Iterator[Row]:
     try:
         import pyarrow.parquet as pq
@@ -242,12 +276,16 @@ def file_rows(path: Path, fmt: str = "auto") -> Iterator[Row]:
             for index, row in enumerate(rows):
                 yield f"item {index}", row, None
             return
-        yield from jsonl_rows(fh)
+        yield from jsonl_rows(bounded_lines(fh, max_record_bytes()))
 
 
-def jsonl_rows(lines: Iterable[bytes], start: int = 1) -> Iterator[Row]:
-    """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal."""
+def jsonl_rows(lines: Iterable[bytes | None], start: int = 1) -> Iterator[Row]:
+    """Rows of JSONL lines numbered from ``start``; a bad line is an error row, never fatal.
+    ``None`` is a line ``bounded_lines`` dropped for its size."""
     for number, line in enumerate(lines, start=start):
+        if line is None:
+            yield f"line {number}", None, _oversized(max_record_bytes())
+            continue
         if not line.strip():
             continue
         try:
