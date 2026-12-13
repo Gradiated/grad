@@ -478,13 +478,35 @@ class MergeSync:
         metadata[SCORE_FILTER] = {**(rule or {}), "provider_snapshot": True}
         return {**record, "metadata": metadata}
 
+    def _retire_pending(self, rid: str, old: Raw, batches: dict[str, Raw], record: Raw | None) -> Raw:
+        # Retire the durable marker together with its checkpoint count. If
+        # the replacement is excluded or invalid, preserve the prior mapping.
+        if self.pending_count <= 0:
+            raise BinaryObservationError("Inconsistent pending Langfuse observations")
+        if record is None:
+            cleaned = dict(old["raw"])
+            if batches:
+                cleaned["pending_observations"] = batches
+            else:
+                del cleaned["pending_observations"]
+            record = {**old, "raw": cleaned}
+            if record_error(record):
+                raise BinaryObservationError("Cannot clear pending Langfuse observations")
+        self.pending_count -= 1
+        self.pending_errors.pop(content_hash(rid), None)
+        return record
+
     def _candidate(
         self, rid: str, objects: list[ProviderObject], old: Raw | None, excluded: str | None = None
     ) -> Raw | None:
         raw = (old or {}).get("raw")
-        old_objects = read_objects(raw)
         batches = _pending_batches(raw)
         pending = batches.pop(self.manifest_batch, None) if self.manifest_batch else None
+        if excluded == "sample" and old and old.get("metadata", {}).get(OWNER, self.scope) != self.scope:
+            # Sampling can change between pages. Never remap another source's
+            # record just to discard our deferred observations.
+            return self._retire_pending(rid, old, batches, None) if pending else None
+        old_objects = read_objects(raw)
         if self.manifest_batch and self.scope:
             # A new export replaces this source's abandoned batch only.
             batches = {key: value for key, value in batches.items() if value.get("source_id") != self.scope}
@@ -547,23 +569,10 @@ class MergeSync:
             self.result.error(f"{self.provider.name} mapped an invalid dataset field: {error.partition(':')[0]}")
             record = None
         if pending:
-            # Retire the durable marker together with its checkpoint count.
-            # A filter miss or invalid replacement must leave the previous
-            # owner's mapping intact, but cannot leave a second decrement.
-            if self.pending_count <= 0:
-                raise BinaryObservationError("Inconsistent pending Langfuse observations")
-            self.pending_count -= 1
-            self.pending_errors.pop(content_hash(rid), None)
+            assert old is not None
+            replacement = self._retire_pending(rid, old, batches, record)
             if record is None:
-                cleaned = dict(raw)
-                if batches:
-                    cleaned["pending_observations"] = batches
-                else:
-                    del cleaned["pending_observations"]
-                restored = {**old, "raw": cleaned}
-                if record_error(restored):
-                    raise BinaryObservationError("Cannot clear pending Langfuse observations")
-                return restored
+                return replacement
         if record is None:
             return None
         was_visible, is_visible = _visible(old) or rid in self.admitted, _visible(record)
@@ -608,7 +617,7 @@ class MergeSync:
             )
             for record in self.lookup(unknown, False, None)["records"] if unknown else ():
                 probe[record["id"]] = {**probe[record["id"]], "source": record.get("source")}
-        changed: list[tuple[str, list[ProviderObject]]] = []
+        changed: list[tuple[str, list[ProviderObject], str | None]] = []
         for rid, objects in groups:
             # Keep preexisting IDs when importing the old single-provider trace format.
             original = objects[0].trace_id
@@ -622,17 +631,22 @@ class MergeSync:
             ):
                 rid = original
             previous = probe.get(rid, {}).get("metadata", {})
+            shared = previous.get(OWNER, self.scope) != self.scope
             policy_changed = previous.get(OWNER) == self.scope and previous.get(POLICY) != self.policy
             if not self._sampled(rid, original):
                 self.result.sampled_out_rows += 1
                 # Under its current policy, a stored record of this source is hidden already.
-                if rid in probe and previous.get(OWNER, self.scope) == self.scope and previous.get(POLICY) != self.policy:
+                # Pending records omit the revision probe, even when another
+                # source owns the visible trace. Check their batch IDs in raw.
+                if rid in probe and (
+                    (not shared and previous.get(POLICY) != self.policy)
+                    or (shared and self.pending_count and PROBE not in previous)
+                ):
                     changed.append((rid, objects, "sample"))
                 continue
             if rid in self.admitted and _covered(probe.get(rid), objects):
                 continue  # the retry this run admitted it with these objects
             # Another source's record may be hidden under its rules; ours apply then.
-            shared = previous.get(OWNER, self.scope) != self.scope
             if policy_changed or shared or not _covered(probe.get(rid), objects):
                 changed.append((rid, objects, None))
         for batch in _batched(changed, LOOKUP_IDS):

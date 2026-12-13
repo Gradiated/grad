@@ -431,7 +431,7 @@ class MergeSyncTests(unittest.TestCase):
         assert not finished.has_more and not finished.errors
         assert len(dataset.records) == 5
 
-    def staged_observations(self, rows, *, filters=None):
+    def staged_observations(self, rows, *, filters=None, scores_type=None):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -440,7 +440,12 @@ class MergeSyncTests(unittest.TestCase):
         for i, row in enumerate(rows):
             key = f"exports/production/observations_v2/{i}.parquet"
             path = paths[key] = directory / f"{i}.parquet"
-            pq.write_table(pa.Table.from_pylist([{"trace_id": "t", **row}]), path)
+            data = {"trace_id": "t", **row}
+            scores = data.pop("scores", None) if scores_type is not None else None
+            table = pa.Table.from_pylist([data])
+            if scores_type is not None:
+                table = table.append_column("scores", pa.array([scores], type=scores_type))
+            pq.write_table(table, path)
             files.append({"key": key, "table": "observations_v2", "format": "parquet",
                           "rowCount": 1, "sizeBytes": path.stat().st_size})
         manifest = {"version": 1, "projectId": "production", "files": files,
@@ -453,6 +458,51 @@ class MergeSyncTests(unittest.TestCase):
             provider.page_size = 1
             return dataset.sync(self.path, provider, manifest=claim, **limits)
         return sync
+
+    def test_unused_end_times_stay_raw_in_parquet_manifests(self):
+        root = {"id": "root", "type": "SPAN", "start_time": STARTED, "input": "hello"}
+        for field in ("end_time", "endTime"):
+            with self.subTest(field=field):
+                dataset = Dataset()
+                sync = self.staged_observations([{**root, field: b"private"}])
+                self.assertEqual(sync(dataset).new_rows, 1)
+                record, = dataset.records.values()
+                self.assertEqual(record["messages"][0]["content"], "hello")
+                self.assertEqual(record["timestamp"], STARTED)
+                self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+                self.assertNotIn("private", json.dumps(record))
+                self.assertEqual(sync(dataset).records, 0)
+        with self.assertRaisesRegex(InvalidManifestError, "Binary content"):
+            self.staged_observations([{**root, "start_time": b"private"}])(Dataset())
+
+    def test_nested_arrow_score_maps_survive_manifest_staging(self):
+        import pyarrow as pa
+
+        root = {"id": "root", "type": "SPAN", "input": "q"}
+        for outer in ("map", "struct"):
+            for value, dtype in ((0.75, pa.float64()), (b"private", pa.binary())):
+                with self.subTest(outer=outer, dtype=dtype):
+                    inner = pa.map_(pa.string(), dtype)
+                    scores_type = pa.map_(pa.string(), inner) if outer == "map" else pa.struct([("quality", inner)])
+                    scores = {"quality": [("avg", value)]}
+                    sync = self.staged_observations([{**root, "scores": scores}], scores_type=scores_type)
+                    dataset = Dataset()
+                    if isinstance(value, bytes):
+                        with self.assertRaisesRegex(InvalidManifestError, "Binary content.*scores"):
+                            sync(dataset)
+                        child = {"id": "child", "parent_observation_id": "root", "scores": scores}
+                        self.staged_observations([child, root], scores_type=scores_type)(dataset)
+                        record, = dataset.records.values()
+                        self.assertNotIn("quality", record.get("scores", {}))
+                        self.assertIn("<7 bytes omitted>", json.dumps(record["raw"]))
+                    else:
+                        self.assertEqual(sync(dataset).new_rows, 1)
+                        record, = dataset.records.values()
+                        self.assertEqual(record["scores"], {"quality": value})
+        dataset = Dataset()
+        self.staged_observations([{**root, "scores": {"quality": [["avg", "0.75"]]}}])(dataset)
+        record, = dataset.records.values()
+        self.assertNotIn("quality", record.get("scores", {}))
 
     def test_manifest_validation_across_batches(self):
         sync = self.staged_observations([
@@ -543,6 +593,50 @@ class MergeSyncTests(unittest.TestCase):
         self.assertEqual(dataset.checkpoint["manifest_batch"]["pending_count"], 1)
         with self.assertRaisesRegex(InvalidManifestError, "usage"):
             sync(dataset)
+
+    def split_manifest(self):
+        return self.staged_observations([
+            {"id": "root-t", "type": "SPAN", "start_time": STARTED, "input": "edited",
+             "usage_details": {"input": b"private"}},
+            {"id": "g", "type": "GENERATION", "parent_observation_id": "root-t",
+             "model": "model", "usage_details": {"input": 42}},
+        ])
+
+    def test_sampling_out_a_pending_manifest_preserves_the_other_source(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}], [score("t", 0.8)]), source_id="other")
+        rid, = dataset.records
+        before = deepcopy(dataset.records[rid])
+        sync = self.split_manifest()
+        self.assertEqual(sync(dataset, max_pages=1).deferred_rows, 1)
+        self.assertEqual(dataset.checkpoint["manifest_batch"]["pending_count"], 1)
+        result = sync(dataset, sample_rate=0.0)
+        self.assertFalse(result.has_more)
+        self.assertEqual(result.sampled_out_rows, 1)
+        self.assertNotIn("manifest_batch", dataset.checkpoint)
+        self.assertEqual(dataset.records[rid]["raw"], before["raw"])
+        self.assertEqual(dataset.records[rid]["messages"], before["messages"])
+        self.assertEqual(dataset.records[rid]["scores"], before["scores"])
+        self.assertEqual(dataset.records[rid]["metadata"]["_grad_source_id"], "other")
+        self.assertEqual(sync(dataset, sample_rate=0.0).records, 0)
+
+    def test_sampling_change_retires_only_the_current_batch(self):
+        dataset = Dataset()
+        dataset.sync(self.path, Provider([{**trace("t"), "type": "SPAN"}]), source_id="owner")
+        rid, = dataset.records
+        sync = self.split_manifest()
+        sync(dataset, source_id="a", max_pages=1)
+        checkpoint = deepcopy(dataset.checkpoint)
+        first = deepcopy(dataset.records[rid])
+        dataset.checkpoint = {}
+        sync(dataset, source_id="b", max_pages=1)
+        self.assertEqual(len(dataset.records[rid]["raw"]["pending_observations"]), 2)
+        self.assertFalse(sync(dataset, source_id="b", sample_rate=0.0).has_more)
+        self.assertEqual(dataset.records[rid], first)
+        dataset.checkpoint = checkpoint
+        self.assertFalse(sync(dataset, source_id="a").has_more)
+        self.assertNotIn("pending_observations", dataset.records[rid]["raw"])
+        self.assertEqual(dataset.records[rid]["metrics"]["input_tokens"], 42)
 
     def test_invalid_replacement_clears_durable_pending_state(self):
         dataset = Dataset()

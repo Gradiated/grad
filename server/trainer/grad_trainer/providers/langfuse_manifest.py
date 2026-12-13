@@ -186,13 +186,25 @@ _OBJECT_FIELDS = {
     "id", "uuid", "score_id", "traceId", "trace_id", "project_id", "timestamp",
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
-_OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {
-    "dataType", "model", "usageDetails", "costDetails", "totalCost", "traceName", "userId", "sessionId",
-}) | {"type"}
+# Only identity, revision and observation selection need validation here.
+# An alias alone does not mean the mapper consumes a field (e.g. endTime).
+_OBSERVATION_FIELDS = _OBJECT_FIELDS | {"parentObservationId", "isRootObservation", "type"}
 _SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type"}
 
 
+def _score_aggregate(value: object) -> object:
+    # Preserve Arrow map keys before JSON staging turns tuple pairs into
+    # ordinary lists. The trace mapper selects and validates the root's avg.
+    if isinstance(value, list) and value and all(
+        isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str) for pair in value
+    ):
+        return dict(value)
+    return value
+
+
 def _parquet_object(row: Raw, table: str, at: str, file_index: int = 0) -> Raw:
+    if table == "observations_v2" and isinstance(scores := row.get("scores"), dict):
+        row = {**row, "scores": {key: _score_aggregate(value) for key, value in scores.items()}}
     if contains_binary(row):
         # A later merge folds aliases onto canonical fields. Discard shadowed
         # binary aliases before they can replace the selected value with a marker.
