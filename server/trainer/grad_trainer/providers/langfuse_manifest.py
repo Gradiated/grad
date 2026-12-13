@@ -13,7 +13,8 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..sources import Row, contains_binary, file_rows, json_safe, model_label_error
+from ..records import contains_binary
+from ..sources import Row, file_rows, json_safe, metadata_fields, model_label_error
 from .base import Page, Raw, SourceSpec, iso, parse_time
 from .langfuse import LangfuseProvider, _fields
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
@@ -179,8 +180,12 @@ class LangfuseManifestProvider(LangfuseProvider):
 
 def _parquet_object(row: Raw, table: str, at: str) -> Raw:
     if contains_binary(row):
+        try:
+            metadata = metadata_fields(row.get("metadata"))
+        except ValueError:
+            raise InvalidManifestError(f"Binary metadata key in Langfuse {table} export at {at}") from None
         labels = (row.get("model"), row.get("provided_model_name"))
-        if contains_binary(labels) or model_label_error(_fields(row.get("metadata"))):
+        if contains_binary(labels) or model_label_error(_fields(metadata)):
             raise InvalidManifestError(f"Binary model label in Langfuse {table} export at {at}")
         if contains_binary({k: v for k, v in row.items() if k != "metadata"}):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")

@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, message, record_metadata
+from .records import NATIVE_FIELDS, check_content, coerce_messages, coerce_scores, message, record_metadata
 
 _SHAREGPT_ROLES: dict[str, str] = {
     "human": "user",
@@ -88,6 +88,7 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
         if "role" in item:
             out.append(message(item, "user"))
         elif "from" in item or "value" in item:
+            check_content(item.get("from"))
             raw_role = str(item.get("from", "user")).strip().lower()
             role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
             out.append(message({**item, "role": role, "content": item.get("value", "")}, role))
@@ -110,6 +111,7 @@ def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str
         msgs = normalize_sharegpt_messages(row["conversations"])
         consumed = {"conversations"}
         sys_val = row.get("system")
+        check_content(sys_val)
         if isinstance(sys_val, str) and sys_val.strip():
             if not msgs or msgs[0].get("role") != "system":
                 msgs = [{"role": "system", "content": sys_val}, *msgs]
@@ -118,11 +120,13 @@ def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str
     if isinstance(row.get("instruction"), str) and isinstance(row.get("output"), str):
         instr = row["instruction"]
         inp = row.get("input")
+        check_content(inp)
         prompt = f"{instr}\n\n{inp}" if isinstance(inp, str) and inp.strip() else instr
         consumed = {"instruction", "output"}
         if "input" in row:
             consumed.add("input")
         sys_val = row.get("system")
+        check_content(sys_val)
         if isinstance(sys_val, str) and sys_val.strip():
             consumed.add("system")
             return (
@@ -215,6 +219,8 @@ def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content
     messages = []
     idx = 0
     while f"{prefix}.{idx}.{content_key}" in attrs or f"{prefix}.{idx}.{role_key}" in attrs:
+        check_content(attrs.get(f"{prefix}.{idx}.{role_key}"))
+        check_content(attrs.get(f"{prefix}.{idx}.{content_key}"))
         messages.append(
             {
                 "role": str(attrs.get(f"{prefix}.{idx}.{role_key}", default_role)),
@@ -235,7 +241,11 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         out = []
         for msg in value:
             if isinstance(msg, dict) and isinstance(msg.get("parts"), list):
-                text = "".join(str(p.get("content", "")) for p in msg["parts"] if isinstance(p, dict) and p.get("type") == "text")
+                check_content(msg.get("role"))
+                parts = [p.get("content", "") for p in msg["parts"] if isinstance(p, dict) and p.get("type") == "text"]
+                for part in parts:
+                    check_content(part)
+                text = "".join(map(str, parts))
                 out.append({"role": str(msg.get("role", default_role)), "content": text})
             elif isinstance(msg, dict):
                 out.append(message(msg, default_role))

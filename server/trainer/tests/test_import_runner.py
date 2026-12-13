@@ -15,6 +15,101 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_parquet_provider_metadata_and_unused_columns_are_not_training_content(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        for connector, row in [
+            ("langsmith", {"inputs": "q", "outputs": "a", "extra": {"metadata": {"thumb": b"abc"}}}),
+            ("posthog", {"properties": {"$ai_input": "q", "thumb": b"abc"}}),
+            ("braintrust", {"input": "q", "metadata": {"thumb": b"abc"}}),
+            ("gradiated", {"request": {"messages": [{"role": "user", "content": "q"}]}, "metadata": {"thumb": b"abc"}}),
+        ]:
+            with self.subTest(connector=connector):
+                path = self.tmpdir() / "provider.parquet"
+                pq.write_table(pa.Table.from_pylist([{**row, "photo": b"ignored"}]), path)
+                summary, batches = self.run_import({"kind": "file", "path": str(path)}, connector)
+                self.assertEqual((summary.records, summary.skipped), (1, 0), summary.errors)
+                self.assertEqual(batches[0][0]["metadata"]["thumb"], "<3 bytes omitted>")
+                self.assertEqual(batches[0][0]["messages"][0]["content"], "q")
+                json.dumps(batches)
+
+    def test_provider_labels_and_selected_binary_fields_keep_their_skip_codes(self) -> None:
+        for connector, row in [
+            ("langsmith", {"inputs": "q", "extra": {"metadata": {"ls_model_name": b"private"}}}),
+            ("posthog", {"properties": {"$ai_input": "q", "$ai_model": b"private"}}),
+            ("gradiated", {"request": {"messages": ["q"]}, "model": b"private"}),
+            ("braintrust", {"input": "q", "metadata": {"model": b"private"}}),
+        ]:
+            with self.subTest(connector=connector):
+                self.assertEqual(import_runner.parse_row(row, connector), (None, "binary_model_label"))
+        for connector, row in [
+            ("langsmith", {"inputs": "q", "extra": {"metadata": {"thread_id": b"private"}}}),
+            ("posthog", {"properties": {"$ai_input": b"private"}}),
+            ("gradiated", {"request": {"messages": ["q"]}, "trace_id": b"private"}),
+            ("braintrust", {"input": "q", "root_span_id": b"private"}),
+        ]:
+            with self.subTest(connector=connector):
+                self.assertEqual(import_runner.parse_row(row, connector), (None, "binary_content"))
+
+    def test_only_selected_message_fields_can_reject_text_turns(self) -> None:
+        turns = [{"from": "human", "value": "q", "metadata": {"photo": b"ignored"}}]
+        for row in [
+            {"attributes": {"gen_ai.prompt.0.content": "q", "gen_ai.prompt.0.attachment": b"ignored"}},
+            {"conversations": turns},
+            {"messages": turns},
+        ]:
+            record, error = import_runner.parse_row(row)
+            self.assertIsNone(error)
+            self.assertEqual(record["messages"], [{"role": "user", "content": "q"}])
+
+        for source, row in [
+            ({}, {"conversations": turns}),
+            ({"columns": {"system": "sys", "prompt": "p", "completion": "c", "output": "fallback"}},
+             {"sys": "s", "p": "q", "c": "a", "fallback": b"ignored"}),
+            ({"benchmark": "mmlu"}, {"question": "q", "choices": ["a", "b"], "answer": 0, "photo": b"ignored"}),
+        ]:
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter([row]))
+            with self.subTest(source=source), mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import({"kind": "hf", "repo": "org/data", **source})
+                self.assertEqual((summary.records, summary.skipped), (1, 0), summary.errors)
+                self.assertNotIn("ignored", json.dumps(batches))
+
+    def test_map_metadata_preserves_values_and_rejects_binary_keys(self) -> None:
+        for connector, row in [
+            ("auto", {"prompt": "q", "metadata": [("thumb", b"abc")]}),
+            ("langsmith", {"inputs": "q", "extra": {"metadata": [("thumb", b"abc")]}}),
+            ("posthog", {"properties": [("$ai_input", "q"), ("thumb", b"abc")]}),
+        ]:
+            record, reason = import_runner.parse_row(row, connector)
+            self.assertIsNone(reason)
+            self.assertEqual(record["metadata"]["thumb"], "<3 bytes omitted>")
+        for metadata, reason in [
+            ([("model", b"private")], "binary_model_label"),
+            ([(b"key", "x"), (b"two", "y")], "binary_metadata"),
+        ]:
+            self.assertEqual(import_runner.parse_row({"prompt": "q", "metadata": metadata}), (None, reason))
+
+    def test_hub_map_values_and_benchmark_content_are_checked_before_conversion(self) -> None:
+        for options, rows, error in [
+            ({}, [{"prompt": "q", "metadata": [("model", b"private")]},
+                  {"prompt": "q", "metadata": [("photo", b"abc")]}], "binary metadata.model"),
+            ({"benchmark": "mmlu"}, [{"question": b"private", "choices": ["a", "b"], "answer": 1},
+                                    {"question": "q", "choices": ["a", "b"], "answer": 1}], "binary content"),
+        ]:
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+            with self.subTest(options=options), mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import({"kind": "hf", "repo": "org/data", **options})
+                self.assertEqual((summary.records, summary.skipped), (1, 1))
+                self.assertIn(error, summary.errors[0])
+                self.assertNotIn("private", json.dumps(batches))
+                if not options:
+                    self.assertEqual(batches[0][0]["metadata"]["photo"], "<3 bytes omitted>")
+
     def test_binary_fields_are_checked_before_text_conversion(self) -> None:
         chat = [{"role": "user", "content": b"private"}]
         rows = [
@@ -37,6 +132,10 @@ class ImportRunnerTests(TempDirCase):
 
     def test_hub_conversions_never_stringify_binary_content(self) -> None:
         for columns, bad, good in [
+            ({"prompt": "instr", "input": "ctx"},
+             {"instr": "q", "ctx": b"private"}, {"instr": "q", "ctx": "text"}),
+            ({}, {"instruction": "q", "input": b"private", "output": "a"},
+             {"instruction": "q", "input": "text", "output": "a"}),
             ({"messages": "turns", "system": "sys"},
              {"turns": [{"role": "user", "content": b"private"}], "sys": "system"},
              {"turns": [{"role": "user", "content": "keep"}], "sys": "system"}),

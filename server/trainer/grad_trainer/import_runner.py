@@ -29,10 +29,11 @@ from .errors import InvalidManifestError, SourceUnavailableError
 from .formats import FORMATS, is_otel, is_standard_layout, otel_attributes
 from .providers import PROVIDERS, SyncEngine, build_provider
 from .providers.langfuse_manifest import LangfuseManifestProvider
+from .providers.posthog import PostHogProvider
 from .providers.merge_sync import Lookup, MergeSync
-from .records import is_score_update, is_usable
+from .records import BinaryContentError, contains_binary, is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import binary_conversations, contains_binary, file_reader, hf_rows, json_safe, model_label_error
+from .sources import file_reader, hf_rows, json_safe, metadata_fields, model_label_error
 from .sources import file_rows as file_rows
 
 DEFAULT_BATCH_SIZE = 500
@@ -52,27 +53,57 @@ def detect_source(row: dict[str, Any]) -> str:
     return "grad_trajectories"
 
 
+def _metadata_maps(row: dict[str, Any], name: str) -> dict[str, Any]:
+    if name == "posthog":
+        if isinstance(row.get("properties"), list):
+            return {**row, "properties": metadata_fields(row["properties"])}
+        return row
+    if name == "otel":
+        return row
+    if isinstance(row.get("metadata"), list):
+        row = {**row, "metadata": metadata_fields(row["metadata"])}
+    if name == "langsmith" and not isinstance(row.get("metadata"), dict):
+        extra = row.get("extra")
+        if isinstance(extra, dict) and isinstance(extra.get("metadata"), list):
+            return {**row, "extra": {**extra, "metadata": metadata_fields(extra["metadata"])}}
+    return row
+
+
 def _binary_input_error(row: dict[str, Any], name: str) -> str | None:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     if name == "otel":
         attrs = otel_attributes(row)
         if contains_binary([attrs.get(k) for k in ("gen_ai.request.model", "gen_ai.response.model", "llm.model_name")]):
             return "binary_model_label"
-        prefixes = ("gen_ai.prompt.", "gen_ai.completion.", "llm.input_messages.", "llm.output_messages.")
-        values = [v for k, v in attrs.items() if k.startswith(prefixes)]
-        values.extend(attrs.get(k) for k in (
-            "gen_ai.input.messages", "gen_ai.output.messages", "session.id", "gen_ai.conversation.id",
-        ))
-        values.extend(row.get(k) for k in ("trace_id", "traceId", "span_id", "spanId"))
+        values = [
+            attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId"),
+            row.get("span_id") or row.get("spanId"),
+        ]
     elif name in FORMATS:
-        if binary_conversations(row):
-            return "binary_content"
-        values = [row.get(k) for k in ("messages", "id", "session_id", "group_id", "scores")]
+        values = [row.get(k) for k in ("id", "session_id", "group_id", "scores")]
     elif name == "langfuse":
         if contains_binary([row.get("model"), row.get("provided_model_name")]):
             return "binary_model_label"
-        values = [row.get(k) for k in ("id", "traceId", "trace_id", "sessionId", "session_id", "input", "output", "scores")]
+        values = [row.get(k) for k in ("id", "traceId", "trace_id", "sessionId", "session_id", "scores")]
+    elif name == "langsmith":
+        extra = row.get("extra")
+        if not isinstance(row.get("metadata"), dict) and isinstance(extra, dict) and isinstance(extra.get("metadata"), dict):
+            meta = extra["metadata"]
+        thread = row.get("thread_id") or meta.get("thread_id") or meta.get("session_id") or meta.get("conversation_id")
+        values = [row.get("id"), thread, row.get("feedback_stats")]
+    elif name == "posthog":
+        props = PostHogProvider._props(row)
+        values = [
+            row.get("trace_id") or props.get("$ai_trace_id") or row.get("uuid") or row.get("id"),
+            row.get("session_id") or props.get("$ai_session_id"),
+        ]
+    elif name == "braintrust":
+        session = meta.get("session_id") or meta.get("thread_id") or row.get("root_span_id")
+        values = [row.get("id"), session, row.get("scores")]
+    elif name == "gradiated":
+        values = [row.get("trace_id") or row.get("id"), row.get("session_id"), row.get("scores")]
     else:
-        values = [v for k, v in row.items() if k != "metadata"]
+        return None
     return "binary_content" if contains_binary(values) else None
 
 
@@ -82,10 +113,18 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
         raise ValueError(f"Unknown trace connector '{source}'. Supported: {', '.join(SUPPORTED_CONNECTORS)}.")
     if not isinstance(row, dict):
         return None, "not_an_object"
-    name = detect_source(row) if source == "auto" else source
-    if not decoded_json and (reason := _binary_input_error(row, name)):
-        return None, reason
-    record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
+    try:
+        name = detect_source(row) if source == "auto" else source
+        if not decoded_json:
+            try:
+                row = _metadata_maps(row, name)
+            except ValueError:
+                return None, "binary_metadata"
+            if reason := _binary_input_error(row, name):
+                return None, reason
+        record = FORMATS[name](row) if name in FORMATS else PROVIDERS[name]().to_record(row)
+    except BinaryContentError:
+        return None, "binary_content"
     if record is None:
         return None, f"{name}:no_messages"
     # Native Parquet uploads can carry binary labels even without a Hub mapping.

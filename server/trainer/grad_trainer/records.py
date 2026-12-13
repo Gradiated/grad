@@ -47,6 +47,33 @@ CONTENT_FIELDS = (
 )  # fmt: skip
 
 
+def contains_binary(value: Any) -> bool:
+    pending = [value]
+    visited: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            return True
+        if not isinstance(item, (dict, list, tuple)) or id(item) in visited:
+            continue
+        visited.add(id(item))
+        if isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        else:
+            pending.extend(item)
+    return False
+
+
+class BinaryContentError(Exception):
+    """A selected field would lose its binary type during conversion to text."""
+
+
+def check_content(value: Any) -> None:
+    if value is not None and not isinstance(value, str) and contains_binary(value):
+        raise BinaryContentError
+
+
 def is_usable(record: dict[str, Any]) -> bool:
     return bool(record.get("messages")) or any(
         record.get(f) is not None for f in CONTENT_FIELDS if f != "messages"
@@ -135,6 +162,9 @@ def _has_media_parts(content: Any) -> bool:
 
 def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     content = item.get("content")
+    check_content(content)
+    for field in ("role", "tool_call_id", "name", "reasoning", "reasoning_content"):
+        check_content(item.get(field))
     calls = item.get("tool_calls") or _anthropic_tool_calls(content)
     is_tool_result = isinstance(content, list) and any(
         isinstance(b, dict) and b.get("type") == "tool_result" for b in content
@@ -182,6 +212,7 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
             return coerce_messages(value["message"], default_role, depth + 1)
         if isinstance(value.get("content"), (str, list)):
             return [message({"role": default_role, **value}, default_role)]
+        check_content(value)
         return [{"role": default_role, "content": json.dumps(value, sort_keys=True)}]
     if isinstance(value, list):
         out: list[dict[str, Any]] = []
@@ -192,7 +223,10 @@ def coerce_messages(value: Any, default_role: str = "user", depth: int = 0) -> l
                 out.extend(coerce_messages(item["message"], default_role, depth + 1))
             elif isinstance(item, str):
                 out.append({"role": default_role, "content": item})
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                raise BinaryContentError
         return out
+    check_content(value)
     return [{"role": default_role, "content": str(value)}]
 
 

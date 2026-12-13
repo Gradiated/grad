@@ -203,6 +203,7 @@ class ManifestTests(unittest.TestCase):
                 {"provided_model_name": [b"private"]},
                 {"metadata": [{"model": b"private"}]},
                 {"metadata": pa.array([[("model", b"private")]], type=pa.map_(pa.string(), pa.binary()))},
+                {"metadata": pa.array([[(b"foo", "a"), (b"bar", "b")]], type=pa.map_(pa.binary(), pa.string()))},
                 {"input": [b"private"]},
             ]:
                 with self.assertRaisesRegex(InvalidManifestError, "Binary .* at row 0") as error:

@@ -16,9 +16,9 @@ from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
-from .formats import detect_standard_layout, has_native_content, is_sharegpt_conversations, normalize_sharegpt_messages
+from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
 from .models import is_offline
-from .records import NATIVE_FIELDS, coerce_messages
+from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary
 
 def redact(text: str, *secrets: Any) -> str:
     """``text`` with every secret (and each ``:``-separated part of one) replaced by ``***``."""
@@ -137,6 +137,7 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
         record["negatives"] = [negs] if isinstance(negs, str) else [str(x) for x in negs] if isinstance(negs, list) else negs
     if "input" in raw and raw["input"] is not None:
         inp = raw["input"]
+        check_content(inp)
         if "prompt" in record and isinstance(record["prompt"], str):
             if isinstance(inp, str) and inp.strip():
                 record["prompt"] = f"{record['prompt']}\n\n{inp}"
@@ -431,24 +432,6 @@ def _open_hf_stream(datasets: Any, repo: str, config: Any, *, split: Any, revisi
     return _without_media_decoding(datasets, ds)
 
 
-def contains_binary(value: Any) -> bool:
-    pending = [value]
-    visited: set[int] = set()
-    while pending:
-        item = pending.pop()
-        if isinstance(item, (bytes, bytearray, memoryview)):
-            return True
-        if not isinstance(item, (dict, list, tuple)) or id(item) in visited:
-            continue
-        visited.add(id(item))
-        if isinstance(item, dict):
-            pending.extend(item)
-            pending.extend(item.values())
-        else:
-            pending.extend(item)
-    return False
-
-
 def model_label_error(metadata: Any) -> str | None:
     # A size marker in a router identity would merge unrelated labels.
     if isinstance(metadata, dict) and contains_binary(metadata.get("model")):
@@ -456,9 +439,26 @@ def model_label_error(metadata: Any) -> str | None:
     return None
 
 
-def binary_conversations(row: dict[str, Any]) -> bool:
-    turns = row.get("conversations")
-    return not has_native_content(row) and is_sharegpt_conversations(turns) and contains_binary(turns)
+def metadata_fields(value: Any) -> Any:
+    # Arrow returns maps as lists of key/value tuples. Never stringify a binary key.
+    if isinstance(value, list) and value and all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in value):
+        if all(isinstance(key, str) for key, _ in value) and len({key for key, _ in value}) == len(value):
+            return dict(value)
+        if contains_binary(value):
+            raise ValueError("invalid metadata map")
+    return value
+
+
+class _BenchmarkRow(dict):
+    """Check only the columns read by the selected benchmark before it formats them."""
+
+    def __getitem__(self, key: str) -> Any:
+        value = super().__getitem__(key)
+        check_content(value)
+        return value
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self[key] if key in self else default
 
 
 def json_safe(value: Any) -> Any:
@@ -526,10 +526,12 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
         if limit is not None and index >= int(limit):
             return
         if benchmark:
-            if contains_binary(row):
+            try:
+                record = benchmarks.to_record(str(benchmark), _BenchmarkRow(row), index)
+            except BinaryContentError:
                 yield f"row {index}", None, "binary content in benchmark input"
                 continue
-            yield f"row {index}", benchmarks.to_record(str(benchmark), row, index), None
+            yield f"row {index}", record, None
             continue
         if not checked:
             expected_cols = (*columns.values(), *meta_columns.values())
@@ -538,19 +540,20 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             checked = True
         if columns:
             raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
-            # Negatives and system-prefixed turns become strings during mapping.
-            if contains_binary([raw.get("negatives"), raw.get("system")]) or (
-                raw.get("system") and contains_binary([raw.get(k) for k in ("messages", "prompt", "completion", "input", "output")])
-            ):
+            try:
+                check_content(raw.get("negatives"))
+                check_content(raw.get("system"))
+                record = _map_hf_columns(raw)
+            except BinaryContentError:
                 yield f"row {index}", None, "binary content in mapped Hugging Face columns"
                 continue
-            record = _map_hf_columns(raw)
             mapped_roots = {c.split(".", 1)[0] for c in columns.values()}
         else:
-            if binary_conversations(row):
-                yield f"row {index}", None, "binary content in Hugging Face conversations"
+            try:
+                detected = detect_standard_layout(row)
+            except BinaryContentError:
+                yield f"row {index}", None, "binary content in Hugging Face input"
                 continue
-            detected = detect_standard_layout(row)
             if detected is not None:
                 record, consumed = detected
                 for k in _AUX_HF_FIELDS:
@@ -560,7 +563,11 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
             else:
                 record = {k: v for k, v in row.items() if k in NATIVE_FIELDS}
                 mapped_roots = set(NATIVE_FIELDS)
-        metadata = record.get("metadata")
+        try:
+            metadata = metadata_fields(record.get("metadata"))
+        except ValueError:
+            yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': binary metadata map keys"
+            continue
         if meta_columns or keep_extra_metadata:
             metadata = dict(metadata) if isinstance(metadata, dict) else {}
             if keep_extra_metadata:
