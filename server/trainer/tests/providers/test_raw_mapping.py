@@ -211,6 +211,8 @@ class ManifestTests(unittest.TestCase):
                 self.assertNotIn("private", str(error.exception))
 
             self.assertEqual(read(metadata=[{"photo": b"abc"}])["metadata"], {"photo": "<3 bytes omitted>"})
+            duplicate = pa.array([[("tag", b"a"), ("tag", b"bc")]], type=pa.map_(pa.string(), pa.binary()))
+            self.assertEqual(dict(read(metadata=duplicate)["metadata"]), {"tag": "<2 bytes omitted>"})
 
     def test_arrow_maps_and_decimal_usage_in_parquet_exports(self):
         prefix = "exports/project"

@@ -249,6 +249,8 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
                 out.append({"role": str(msg.get("role", default_role)), "content": text})
             elif isinstance(msg, dict):
                 out.append(message(msg, default_role))
+            else:
+                check_content(msg)
         return out
     return coerce_messages(value, default_role)
 

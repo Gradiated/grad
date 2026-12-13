@@ -10,6 +10,8 @@ import os
 import posixpath
 import re
 import threading
+from datetime import date, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any, Iterable, Iterator
 from urllib.parse import urlparse
@@ -18,7 +20,7 @@ from . import benchmarks
 from .errors import SourceUnavailableError
 from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
 from .models import is_offline
-from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary
+from .records import NATIVE_FIELDS, BinaryContentError, check_content, coerce_messages, contains_binary, contains_type
 
 def redact(text: str, *secrets: Any) -> str:
     """``text`` with every secret (and each ``:``-separated part of one) replaced by ``***``."""
@@ -176,6 +178,7 @@ def _map_hf_columns(raw: dict[str, Any]) -> dict[str, Any]:
                 msgs.extend(coerce_messages(record.pop("completion"), default_role="assistant"))
             record["messages"] = msgs
     if "label" in raw and raw["label"] is not None and "scores" not in raw:
+        check_content(raw["label"])
         num = _coerce_label(raw["label"])
         if num is not None:
             record["scores"] = {"label": num}
@@ -441,11 +444,11 @@ def model_label_error(metadata: Any) -> str | None:
 
 def metadata_fields(value: Any) -> Any:
     # Arrow returns maps as lists of key/value tuples. Never stringify a binary key.
-    if isinstance(value, list) and value and all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in value):
-        if all(isinstance(key, str) for key, _ in value) and len({key for key, _ in value}) == len(value):
-            return dict(value)
-        if contains_binary(value):
+    if isinstance(value, list) and value and all(isinstance(pair, tuple) and len(pair) == 2 for pair in value):
+        if any(contains_binary(key) for key, _ in value):
             raise ValueError("invalid metadata map")
+        if all(isinstance(key, str) for key, _ in value):
+            return dict(value)
     return value
 
 
@@ -461,10 +464,19 @@ class _BenchmarkRow(dict):
         return self[key] if key in self else default
 
 
+_ARROW_SCALARS = (date, time, timedelta, Decimal)
+
+
+def needs_conversion(value: Any) -> bool:
+    return contains_type(value, (bytes, bytearray, memoryview, *_ARROW_SCALARS))
+
+
 def json_safe(value: Any) -> Any:
     """Undecoded media keeps its raw bytes, which a JSON record can't hold: note their size instead."""
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{value.nbytes if isinstance(value, memoryview) else len(value)} bytes omitted>"
+    if isinstance(value, _ARROW_SCALARS):
+        return str(value)
     if isinstance(value, dict):
         return {k: json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -583,7 +595,7 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
 
         if isinstance(metadata, dict) and metadata:
             try:
-                record["metadata"] = json_safe(metadata) if contains_binary(metadata) else metadata
+                record["metadata"] = json_safe(metadata) if needs_conversion(metadata) else metadata
             except RecursionError:
                 yield f"row {index}", None, f"Hugging Face dataset '{repo}' split '{split}': binary metadata nested too deeply"
                 continue

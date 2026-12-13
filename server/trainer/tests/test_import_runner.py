@@ -15,6 +15,70 @@ from grad_trainer.errors import SourceUnavailableError
 
 
 class ImportRunnerTests(TempDirCase):
+    def test_parquet_and_hub_keep_text_next_to_ignored_images_and_preserve_pair_lists(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        blocks = [{"type": "image", "image": {"bytes": b"private"}}, {"type": "text", "text": "Describe"}]
+        pairs = [["en", "fr"], ["de", "es"]]
+        rows = [{"messages": [{"role": "user", "content": blocks}]}, {"prompt": "keep", "metadata": pairs}]
+        path = self.tmpdir() / "data.parquet"
+        pq.write_table(pa.Table.from_pylist([dict(prompt=None, metadata=None, **rows[0]), rows[1]]), path)
+
+        for source in [{"kind": "file", "path": str(path)}, {"kind": "hf", "repo": "org/data"}]:
+            fake = fake_hf_datasets(lambda *args, **kwargs: iter(rows))
+            with self.subTest(source=source), mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(
+                os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""},
+            ):
+                summary, batches = self.run_import(source)
+                self.assertEqual((summary.records, summary.skipped), (2, 0), summary.errors)
+                self.assertEqual(batches[0][0]["messages"], [{"role": "user", "content": "Describe"}])
+                self.assertEqual(batches[0][1]["metadata"], pairs)
+                self.assertNotIn("private", json.dumps(batches))
+
+    def test_pair_lists_are_not_arrow_maps(self) -> None:
+        pairs = [["en", "fr"], ["de", "es"], ["en", "nl"]]
+        row = {"prompt": "keep", "metadata": pairs}
+        self.assertEqual(import_runner.parse_row(row), (row, None))
+
+    def test_preserved_message_parts_must_be_text_or_json(self) -> None:
+        for block in [
+            b"private",
+            {"type": "text", "text": b"private"},
+            {"type": "tool_result", "content": [{"text": b"private"}]},
+            {"type": "tool_use", "name": b"private"},
+            {"type": "tool_use", "input": {"value": b"private"}},
+            {"type": "image_url", "image_url": {"url": b"private"}},
+            {"type": "input_audio", "input_audio": {"data": b"private"}},
+        ]:
+            row = {"messages": [{"role": "user", "content": ["keep", block]}]}
+            with self.subTest(block=type(block)):
+                self.assertEqual(import_runner.parse_row(row), (None, "binary_content"))
+
+        attrs = {"gen_ai.input.messages": [{"role": "user", "content": "q"}], "gen_ai.output.messages": [b"private"]}
+        self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel"), (None, "binary_content"))
+
+    def test_provider_arrow_maps_are_detected_and_json_serializable(self) -> None:
+        from datetime import datetime
+        from decimal import Decimal
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        path = self.tmpdir() / "rows.parquet"
+        props = pa.array([[("$ai_input", "hello")]], type=pa.map_(pa.string(), pa.string()))
+        pq.write_table(pa.table({"properties": props}), path)
+        summary, batches = self.run_import({"kind": "file", "path": str(path)})
+        self.assertEqual(summary.records, 1, summary.errors)
+        self.assertEqual(batches[0][0]["metadata"]["source"], "posthog")
+
+        for value, dtype in [(Decimal("1.20"), pa.decimal128(8, 2)), (datetime(2026, 1, 2), pa.timestamp("us"))]:
+            meta = pa.array([[("detail", value)]], type=pa.map_(pa.string(), dtype))
+            pq.write_table(pa.table({"input": ["hello"], "metadata": meta}), path)
+            summary, batches = self.run_import({"kind": "file", "path": str(path)}, "braintrust")
+            self.assertEqual(summary.records, 1, summary.errors)
+            self.assertEqual(json.loads(json.dumps(batches))[0][0]["metadata"]["detail"], str(value))
+
     def test_parquet_provider_metadata_and_unused_columns_are_not_training_content(self) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -132,6 +196,8 @@ class ImportRunnerTests(TempDirCase):
 
     def test_hub_conversions_never_stringify_binary_content(self) -> None:
         for columns, bad, good in [
+            ({"prompt": "instr", "label": "target"},
+             {"instr": "q", "target": b"private"}, {"instr": "q", "target": 1}),
             ({"prompt": "instr", "input": "ctx"},
              {"instr": "q", "ctx": b"private"}, {"instr": "q", "ctx": "text"}),
             ({}, {"instruction": "q", "input": b"private", "output": "a"},

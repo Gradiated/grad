@@ -47,12 +47,12 @@ CONTENT_FIELDS = (
 )  # fmt: skip
 
 
-def contains_binary(value: Any) -> bool:
+def contains_type(value: Any, types: tuple[type, ...]) -> bool:
     pending = [value]
     visited: set[int] = set()
     while pending:
         item = pending.pop()
-        if isinstance(item, (bytes, bytearray, memoryview)):
+        if isinstance(item, types):
             return True
         if not isinstance(item, (dict, list, tuple)) or id(item) in visited:
             continue
@@ -63,6 +63,10 @@ def contains_binary(value: Any) -> bool:
         else:
             pending.extend(item)
     return False
+
+
+def contains_binary(value: Any) -> bool:
+    return contains_type(value, (bytes, bytearray, memoryview))
 
 
 class BinaryContentError(Exception):
@@ -132,26 +136,32 @@ def _flatten_content(content: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict):
+                check_content(block.get("text"))
                 if isinstance(block.get("text"), str):
                     parts.append(block["text"])
                 elif block.get("type") == "tool_result":
                     parts.append(_flatten_content(block.get("content")))
+            else:
+                check_content(block)
         return "\n".join(parts)
+    check_content(content)
     return str(content)
 
 
 def _anthropic_tool_calls(content: Any) -> list[dict[str, Any]]:
     if not isinstance(content, list):
         return []
-    return [
-        {
+    calls = []
+    for b in content:
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
+            continue
+        check_content([b.get("id"), b.get("name"), b.get("input")])
+        calls.append({
             "id": str(b.get("id", "")),
             "type": "function",
             "function": {"name": str(b.get("name", "")), "arguments": b.get("input", {})},
-        }
-        for b in content
-        if isinstance(b, dict) and b.get("type") == "tool_use"
-    ]
+        })
+    return calls
 
 
 def _has_media_parts(content: Any) -> bool:
@@ -162,7 +172,6 @@ def _has_media_parts(content: Any) -> bool:
 
 def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
     content = item.get("content")
-    check_content(content)
     for field in ("role", "tool_call_id", "name", "reasoning", "reasoning_content"):
         check_content(item.get(field))
     calls = item.get("tool_calls") or _anthropic_tool_calls(content)
@@ -175,6 +184,7 @@ def message(item: dict[str, Any], default_role: str) -> dict[str, Any]:
         "role": "tool" if is_tool_result else ("system" if role == "developer" else role),
     }
     if _has_media_parts(content):
+        check_content(content)
         msg["content"] = content
     elif content is None and calls:
         if "content" in item:

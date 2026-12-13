@@ -292,6 +292,8 @@ class PostHogProvider(Provider):
     @classmethod
     def detect(cls, row: Raw) -> bool:
         props = row.get("properties")
+        if isinstance(props, list) and any(isinstance(p, tuple) and len(p) == 2 and p[0] == "$ai_input" for p in props):
+            return True
         return "$ai_input" in row or row.get("event") == "$ai_generation" or (isinstance(props, dict) and "$ai_input" in props)
 
     @staticmethod

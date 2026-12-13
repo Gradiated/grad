@@ -33,7 +33,7 @@ from .providers.posthog import PostHogProvider
 from .providers.merge_sync import Lookup, MergeSync
 from .records import BinaryContentError, contains_binary, is_score_update, is_usable
 from .runner_types import ImportSummary
-from .sources import file_reader, hf_rows, json_safe, metadata_fields, model_label_error
+from .sources import file_reader, hf_rows, json_safe, metadata_fields, model_label_error, needs_conversion
 from .sources import file_rows as file_rows
 
 DEFAULT_BATCH_SIZE = 500
@@ -128,11 +128,11 @@ def parse_row(row: Any, source: str = "auto", *, decoded_json: bool = False) -> 
     if record is None:
         return None, f"{name}:no_messages"
     # Native Parquet uploads can carry binary labels even without a Hub mapping.
-    if not decoded_json and contains_binary(record):
+    if not decoded_json:
         metadata = record.get("metadata")
         if model_label_error(metadata):
             return None, "binary_model_label"
-        if contains_binary(metadata):
+        if metadata is not None and needs_conversion(metadata):
             if not isinstance(metadata, dict):
                 return None, "binary_metadata"
             try:
