@@ -13,10 +13,10 @@ from typing import Callable, Iterator
 import pyarrow as pa
 
 from ..errors import InvalidManifestError, SourceUnavailableError
-from ..records import BinaryContentError, check_content, coerce_messages, contains_binary
+from ..records import BinaryContentError, check_content, coerce_messages, coerce_scores, contains_binary
 from ..sources import Row, file_rows, json_safe, metadata_fields, model_label_error
 from .base import Page, Raw, SourceSpec, iso, parse_time
-from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields
+from .langfuse import FILE_ALIASES, LangfuseProvider, _field, _fields, _score_value
 from .raw import FIELDS_LIMITED, ProviderObject, content_hash
 
 MAX_PAGE_BYTES = 8 * 1024 * 1024
@@ -187,10 +187,10 @@ _OBJECT_FIELDS = {
     "createdAt", "created_at", "updatedAt", "updated_at", "modified_at", "created", "startTime", "start_time",
 }
 _OBSERVATION_FIELDS = _OBJECT_FIELDS | (set(FILE_ALIASES) - {"dataType"}) | {
-    "scores", "type", "version", "release", "tags", "environment", "name",
+    "type", "version", "release", "tags", "environment", "name",
     "inputUsage", "outputUsage", "totalUsage", "inputCost", "outputCost",
 }
-_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type", "name", "value", "string_value"}
+_SCORE_FIELDS = _OBJECT_FIELDS | {"subject", "dataType", "data_type", "name"}
 
 
 def _parquet_object(row: Raw, table: str, at: str) -> Raw:
@@ -212,7 +212,12 @@ def _parquet_object(row: Raw, table: str, at: str) -> Raw:
         if any(contains_binary(_field(row, key)) for key in mapped):
             raise InvalidManifestError(f"Binary content in Langfuse {table} export at {at}")
         try:
-            if table == "observations_v2":
+            # Use the same selection as the mapper before replacing raw bytes
+            # with size markers. An unused comment or alternate value is safe.
+            if table == "scores":
+                check_content(_score_value(row))
+            elif table == "observations_v2":
+                coerce_scores(row.get("scores"))
                 # The mapper drops unsupported image blocks but retains image_url,
                 # input_audio and structured tool calls. Validate what survives.
                 for field, role in (("input", "user"), ("output", "assistant")):

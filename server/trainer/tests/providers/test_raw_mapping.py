@@ -181,6 +181,29 @@ class ProviderMappingTests(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_parquet_scores_validate_only_mapped_values(self):
+        from grad_trainer.providers.langfuse_manifest import _parquet_object
+
+        provider = LangfuseProvider()
+        for scores in ({"quality": {"avg": 0.75, "comment": b"unused"}},
+                       [{"name": "quality", "value": 0.75, "comment": b"unused"}]):
+            row = _parquet_object({"scores": scores}, "observations_v2", "row 0")
+            self.assertEqual(provider.to_record(row)["scores"], {"quality": 0.75})
+            self.assertIn("<6 bytes omitted>", str(row))
+        numeric = {"trace_id": "t", "name": "quality", "data_type": "NUMERIC", "value": 0.75}
+        row = _parquet_object({**numeric, "string_value": b"unused"}, "scores", "row 0")
+        self.assertEqual(provider.to_score_update(row).scores, {"quality": 0.75})
+        correction = {**numeric, "data_type": "CORRECTION", "string_value": "answer", "value": b"unused"}
+        row = _parquet_object(correction, "scores", "row 0")
+        self.assertEqual(provider.to_score_update(row).expected_output, "answer")
+        for table, fields in [
+            ("observations_v2", {"scores": {"quality": {"avg": b"private"}}}),
+            ("scores", {**numeric, "value": b"private"}),
+            ("scores", {**correction, "string_value": b"private"}),
+        ]:
+            with self.assertRaisesRegex(InvalidManifestError, "Binary content .* at row 0"):
+                _parquet_object(fields, table, "row 0")
+
     def test_arrow_binary_fields_are_checked_before_string_conversion(self):
         key = "exports/project/observations_v2/export.parquet"
         with TemporaryDirectory() as directory:

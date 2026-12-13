@@ -207,7 +207,10 @@ def _otlp_value(value: Any) -> Any:
         data = value["bytesValue"]
         return data.encode() if isinstance(data, str) else data
     if value.get("intValue") is not None:
-        return int(value["intValue"])
+        # Preserve binary leaves for the selected field's content check.
+        # int() accepts numeric bytes and echoes malformed bytes in its error.
+        raw = value["intValue"]
+        return raw if contains_binary(raw) else int(raw)
     if value.get("arrayValue") is not None:
         return [_otlp_value(v) for v in (value["arrayValue"].get("values") or [])]
     if value and value.keys() <= _ANY_VALUE_FIELDS and all(v is None for v in value.values()):

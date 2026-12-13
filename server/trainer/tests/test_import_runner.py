@@ -140,6 +140,18 @@ class ImportRunnerTests(TempDirCase):
             self.assertEqual(import_runner.parse_row({"attributes": attrs}, "otel", decoded_json=True),
                              (None, reason))
 
+    def test_otel_binary_int_values_are_never_cast_to_prompt_text(self) -> None:
+        for data in (b"123", b"private"):
+            value = {"intValue": data}
+            for attrs in ([("gen_ai.prompt.0.content", value)],
+                          [{"key": "gen_ai.prompt.0.content", "value": value}]):
+                with self.subTest(data=data, attrs=attrs):
+                    self.assertEqual(import_runner.parse_row({"attributes": attrs}), (None, "binary_content"))
+            attrs = [("gen_ai.prompt.0.content", {"intValue": "123"}), ("unrelated", value)]
+            record, error = import_runner.parse_row({"attributes": attrs})
+            self.assertIsNone(error)
+            self.assertEqual(record["messages"][0]["content"], "123")
+
     def test_otel_empty_decoded_model_falls_back_in_order(self) -> None:
         attrs = [
             {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "q"}},

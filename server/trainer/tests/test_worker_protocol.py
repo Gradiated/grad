@@ -998,6 +998,29 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(uploading.handed_back)
         self.assertIsNotNone(uploading.reclaim_deadline)
 
+    def test_aws_notice_reserves_completion_even_with_stalled_progress(self) -> None:
+        srv = self.server(jobs=[])
+        for notice, grace, delay, wait_s in [
+            (90, 75, 0, 10), (90, 75, 4, 6), (9, 0, 0, 4), (3, 0, 0, 0),
+        ]:
+            with self.subTest(notice=notice, delay=delay):
+                worker = self.worker(srv)
+                pending = Future()
+                state = worker_module._JobState(job_id="j1", attempt=1, phase="training", progress=pending)
+                worker._current = state
+                with mock.patch.object(worker_module.time, "monotonic", return_value=100.0) as clock, mock.patch.object(
+                    worker, "_arm_deadline"
+                ) as arm, mock.patch.object(pending, "result", side_effect=TimeoutError) as reply, mock.patch.object(
+                    worker, "_post"
+                ) as post:
+                    worker._watch_aws_notice(poll_s=0, notice=lambda: notice)
+                    arm.assert_called_once_with(state, grace)
+                    clock.return_value += grace + delay
+                    worker._hand_back(state)
+                    reply.assert_called_once_with(timeout=wait_s)
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.args[1], "complete")
+
     def test_aws_termination_notice_is_treated_like_sigterm_with_its_grace(self) -> None:
         srv = self.server(jobs=[])
         worker = self.worker(srv, termination_notice="aws")

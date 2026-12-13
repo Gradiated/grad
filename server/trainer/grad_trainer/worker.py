@@ -80,7 +80,8 @@ UNANSWERED_GIVE_UP_S = 30 * 60.0
 _HAND_BACK_SETTLE_S = 10.0
 # During graceful shutdown allow the background owner to settle progress
 # and give /complete another five seconds before leaving recovery to the lease.
-_HAND_BACK_EXIT_WAIT_S = _HAND_BACK_SETTLE_S + 5.0
+_HAND_BACK_DELIVERY_S = 5.0
+_HAND_BACK_EXIT_WAIT_S = _HAND_BACK_SETTLE_S + _HAND_BACK_DELIVERY_S
 
 
 def _log(message: str, level: str = "info", **fields: Any) -> None:
@@ -465,6 +466,8 @@ class _JobState:
     progress: Future[dict[str, Any]] | None = None
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
     reclaim_deadline: float | None = None
+    # On EC2 the last progress wait must also leave time to send /complete.
+    hand_back_send_by: float | None = None
     emergency: bool = False
     handed_back: bool = False
     hand_back_started: bool = False
@@ -1034,6 +1037,8 @@ class TrainerWorker:
         if not pending.done() and not (quiet or before_export):
             return  # Keep the emergency checkpoint independent of the progress POST.
         timeout = _HAND_BACK_SETTLE_S if hand_back or not pending.done() else None
+        if hand_back and state.hand_back_send_by is not None:
+            timeout = min(_HAND_BACK_SETTLE_S, max(0.0, state.hand_back_send_by - time.monotonic()))
         if not hand_back and state.reclaim_deadline is not None:
             remaining = max(0.0, state.reclaim_deadline - time.monotonic())
             timeout = min(_HAND_BACK_SETTLE_S, remaining)
@@ -1081,14 +1086,21 @@ class TrainerWorker:
         self, poll_s: float = 5.0, notice: Callable[[], float | None] | None = None
     ) -> None:
         """GRAD_TERMINATION_NOTICE=aws: poll EC2 metadata for a termination notice
-        (about two minutes ahead) and treat it like SIGTERM with that much grace (less 5 s),
-        longer or shorter than GRAD_RECLAIM_GRACE_SECONDS: the instance goes then."""
+        (about two minutes ahead). Reserve delivery time and, for training,
+        the final progress wait before giving the remaining time to a save."""
         check = notice or aws_termination_notice
         while not self._shutdown.wait(poll_s):
             seconds = check()
             if seconds is not None:
                 _log(f"termination notice: the instance goes away in {seconds:.0f}s", "warn", seconds=round(seconds))
-                self.request_shutdown(grace_s=max(1.0, seconds - 5.0))
+                grace = max(0.0, seconds - _HAND_BACK_DELIVERY_S)
+                send_by = time.monotonic() + grace
+                with self._lock:
+                    state = self._current
+                    if state is not None and state.kind == "train":
+                        state.hand_back_send_by = send_by
+                        grace = max(0.0, send_by - time.monotonic() - _HAND_BACK_SETTLE_S)
+                    self.request_shutdown(grace_s=grace)
                 return
 
     def _gpu_info(self) -> dict[str, Any] | None:
