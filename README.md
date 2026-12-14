@@ -1,12 +1,13 @@
-<p align="center">
-  <a href="https://gradiated.com/docs/training/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/grad-wordmark-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/grad-wordmark.svg">
-      <img alt="GRAD Beta" src="docs/assets/grad-wordmark.svg" width="290">
-    </picture>
-  </a>
-</p>
+<div align="center">
+<pre>
+  ▄█████████  █████████▄     ▄██████    █████████▄    BETA
+▄███████████  ██████████▄  ▄████████    ███████████▄      
+████     ▄▄▄  ████   ▀███  ████    ████ ████    ████      
+████   ▄████  █████████▄   ████████████ ████    ████      
+████▄▄█████▀  ████▀▀█████  ████▀▀▀▀████ ████▄▄▄▄███▀      
+    █████▀    ████   ▀███  ████    ████ █████████▀        
+</pre>
+</div>
 
 <h3 align="center">Turn production traces into small models that do one job well.</h3>
 
