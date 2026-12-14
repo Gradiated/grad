@@ -100,7 +100,7 @@ the compatibility, template and drain checks on rollback.
 `grad-server` serves a built-in Web UI at `/` (`http://127.0.0.1:18787/` locally; disable with `UI_ENABLED=false` or Helm `ui.enabled=false`). Run `grad ui` to open its runs page, or `grad <resource> view` to open one run, trainer, dataset, eval, artifact or checkpoint (`grad runs view RUN`, `grad datasets view NAME`, `grad artifacts view NAME@latest`, ...), in your browser with your profile's API key pre-filled in the URL fragment (one click to sign in; credentials stay in tab-scoped `sessionStorage` only, never cookies or `localStorage`). `--no-open` prints the URL without the key.
 
 - **Runs & Compare:** filter runs by status or search, watch live loss/LR/throughput/budget curves, promote or update checkpoints, view resolved YAML, cancel/resume runs, and compare 2–10 runs side by side (`/runs/compare?ids=...`).
-- **Playground (`/playground`):** chat interactively against checkpoints, `peft_lora` artifacts, or catalog models side by side — with image/audio uploads on multimodal models, collapsible `<think>` blocks, and per-token logprob/top-5 inspection.
+- **Playground (`/playground`):** chat interactively against checkpoints, `peft_lora` artifacts, or catalog models side by side - with image/audio uploads on multimodal models, collapsible `<think>` blocks, and per-token logprob/top-5 inspection.
 - **Trainers:** inspect `train` and `sample` sessions, pending ops, cost reservations, checkpoints, RL diagnostics (`entropy`, `clip_fraction`), and close or abort sessions.
 - **Artifacts, Datasets, Evals, Usage, Health:** browse immutable artifacts with direct presigned downloads, preview dataset versions and trigger source syncs, inspect eval confidence intervals and failures, review UTC usage breakdowns, and monitor worker pool health.
 
@@ -167,7 +167,7 @@ the compatibility, template and drain checks on rollback.
 
 ### Queue fairness
 
-- **Per-workspace fairness:** among workspaces below their running cap, the workspace with the fewest active jobs of that kind claims next — preventing one noisy workspace from starving others.
+- **Per-workspace fairness:** among workspaces below their running cap, the workspace with the fewest active jobs of that kind claims next - preventing one noisy workspace from starving others.
 - **GPU tier matching:** GPU workers report VRAM (`nvidia-smi` or `GRAD_WORKER_GPU`) and claim runs matching `min_gpu_memory_gb`, prioritizing jobs that no smaller online GPU can fit.
 - **Visibility:** queued runs report `queue_position` and `queue_message` across the CLI, TUI, SDKs, and Web UI; runs exceeding all online GPU sizes increment `grad_jobs_unfit`.
 
@@ -316,7 +316,7 @@ Check `grad_redis_probe_last_success_timestamp_seconds` **per scrape target**. A
 
 Configure `keda.trigger` as either:
 - **`prometheus` (default):** scales each worker pool on `grad_jobs_open` (queued + running) from `keda.prometheus.serverAddress`.
-- **`metrics-api`:** polls `grad-server`'s `/metrics/queue?kinds=...` directly — no Prometheus or DB credentials required.
+- **`metrics-api`:** polls `grad-server`'s `/metrics/queue?kinds=...` directly - no Prometheus or DB credentials required.
 
 Both triggers count dataset folds, filters and exports for pools with the `import` kind, alongside imports and source syncs. Upgrade the API and chart together for this behavior. The API reports dataset work separately under `kind="dataset"`. Use `/metrics/queue?kinds=dataset` for dataset work alone or `?kinds=import` for the whole import queue. Jobs waiting behind their own workspace concurrency cap (`grad_jobs_over_workspace_limit`) never trigger scale-up.
 
@@ -337,7 +337,7 @@ More than 5% of API requests return 5xx over 5 min (501s excluded). Inspect erro
 Oldest claimable job waited > 30 min. Verify worker pods (`kubectl -n grad get pods -l app.kubernetes.io/component=worker`), KEDA (`kubectl -n grad get scaledobject`), and `grad_jobs_unfit` (runs requiring more VRAM than any online GPU).
 
 #### GradRunSetupSlow
-Runs spend > 10 min (p90) before step 1. Check `grad_trainer_setup_duration_seconds{step}` or the run's `"Ready to train in ..."` event. Usually caused by cold model downloads on ephemeral `emptyDir` caches — configure a persistent node-local `models.cache` or regional `models.mirror`.
+Runs spend > 10 min (p90) before step 1. Check `grad_trainer_setup_duration_seconds{step}` or the run's `"Ready to train in ..."` event. Usually caused by cold model downloads on ephemeral `emptyDir` caches - configure a persistent node-local `models.cache` or regional `models.mirror`.
 
 #### GradNoWorkersForQueuedJobs
 Jobs have queued for 15 minutes without a lease of that kind. Source syncs use import leases. Dataset folds, filters and exports have their own alert even when the import pool handles them. Interactive trainers also have their own alert. A shared pool can be busy on another kind, so check capacity alongside `kubectl -n grad describe pod` (image pull, GPU quota, PriorityClass) and `grad_worker_auth_total{result!="ok"}` (ServiceAccount mapping or static worker key mismatch).

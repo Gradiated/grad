@@ -1,10 +1,10 @@
 # Environments, RL Loops, and Agent Evals
 
-An **environment** runs your multi-turn task, tools, and verifiers **locally on your own machine or in your CI** (`Environment` classes / `mode="env"`, where only model turns and finished eval outputs cross the wire) — including containerized Harbor and sandbox benchmarks backed by local Docker (`DockerProvider`) and shared via the versioned environments registry ([Harbor environments & registry](#harbor-environments--registry)).
+An **environment** runs your multi-turn task, tools, and verifiers **locally on your own machine or in your CI** (`Environment` classes / `mode="env"`, where only model turns and finished eval outputs cross the wire) - including containerized Harbor and sandbox benchmarks backed by local Docker (`DockerProvider`) and shared via the versioned environments registry ([Harbor environments & registry](#harbor-environments--registry)).
 
 - **RL training loops:** roll out against a live [`Trainer`](TRAINER_API.md) or frozen `trainer.snapshot()`, compute group advantages, and update with `losses.PPO` (recommended default for async/stale rollouts), `losses.StableReinforce`, `losses.ImportanceSampling`, `losses.CISPO`, or `losses.DRO`.
 - **Agent evals (`mode="env"`):** roll out one or more policies against the same environment, post trajectories to `grad-server`, score any server-side `Judge` items, and gate pull requests in CI with 95% confidence intervals and exit codes.
-- **5-minute local BYO evals & GEPA prompt optimization:** keep your existing agent harness and local secrets on your machine with `RolloutProxy` / `createRolloutProxy` / `grad proxy`, proxy-optional `start_rollout`, `run_byo_eval`, and `optimize_prompt` — see [docs/BYO_EVALS.md](BYO_EVALS.md).
+- **5-minute local BYO evals & GEPA prompt optimization:** keep your existing agent harness and local secrets on your machine with `RolloutProxy` / `createRolloutProxy` / `grad proxy`, proxy-optional `start_rollout`, `run_byo_eval`, and `optimize_prompt` - see [docs/BYO_EVALS.md](BYO_EVALS.md).
 
 The `Environment` classes, rollout runner, advantage estimators, and `grad eval --env` runner are **Python-only** because your tool and environment code executes in-process. TypeScript, Go, and Rust provide full wire parity for RL losses, snapshots, `continue` prompts, `ops/wait`, and env-eval endpoints (see [TRAINER_API.md](TRAINER_API.md)).
 
@@ -169,7 +169,7 @@ See [`examples/README.md`](../examples/README.md) for runnable RL recipes (`rl_m
 
 ## Agent evals and CI regression gates
 
-Agent evals use the same `grad` eval system as single-turn evals — same datasets, server-side `Judge` workers, 95% bootstrap CIs, pass@k, paired deltas, and Web UI:
+Agent evals use the same `grad` eval system as single-turn evals - same datasets, server-side `Judge` workers, 95% bootstrap CIs, pass@k, paired deltas, and Web UI:
 
 ```python
 import os
@@ -283,7 +283,7 @@ Also registers `@modelapi(name="grad")` when `inspect-ai` is installed.
 
 ### `verifiers` v1 (`grad-sdk[verifiers]`)
 
-Wrap any `verifiers.v1` environment (`Env`, `SingleTurnEnv`, `MultiTurnEnv`, `ToolEnv`, sync or async) as a native `grad.Environment` — including automatic `GroupScorer` mapping for `score_group` rubrics:
+Wrap any `verifiers.v1` environment (`Env`, `SingleTurnEnv`, `MultiTurnEnv`, `ToolEnv`, sync or async) as a native `grad.Environment` - including automatic `GroupScorer` mapping for `score_group` rubrics:
 
 ```python
 import verifiers.v1 as vf
@@ -420,7 +420,7 @@ workdir = "/workspace"
 
 - **`DockerProvider`**: local single-container and multi-container Docker Compose `SandboxProvider` (default provider for `HarborEnvironment`, `SandboxEnvironment`, and `client.environments.load(...)`).
 - **`HarborEnvironment.from_source(path, provider=...)`**: loads a Harbor task or suite directory (with automatic anti-cheating holdback: `tests/` and `solution/` are never mounted during agent rollouts and are uploaded only during `evaluate()`) for RL rollouts (`rollout_groups`) or local evals (`client.evals.create(env=...)`).
-- **`SandboxEnvironment(spec=..., provider=...)`**: wraps any `SandboxSpec` (image, Dockerfile, or Compose) with built-in coding tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep` — with relative paths resolved against `workdir` and `node_modules`/`.git` excluded by default).
+- **`SandboxEnvironment(spec=..., provider=...)`**: wraps any `SandboxSpec` (image, Dockerfile, or Compose) with built-in coding tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep` - with relative paths resolved against `workdir` and `node_modules`/`.git` excluded by default).
 - **`HarnessEnvironment`**: runs external CLI coding harnesses inside an isolated local Docker sandbox with `expose_proxy()` pointing at a live `SnapshotProxy` (works across `python3`, `node`, and `perl` base images and with `network="none"` via an exec bridge).
 
 See [`examples/harbor_local_eval.py`](../examples/harbor_local_eval.py) for a complete runnable script.

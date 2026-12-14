@@ -39,7 +39,7 @@ You can run it locally (`grad local up`), self-host on Kubernetes, or use [Gradi
 
 ## Quickstart
 
-This quickstart trains a small model with `grad`. Prefer to run locally? See [local development](#local-development) — or [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
+This quickstart trains a small model with `grad`. Prefer to run locally? See [local development](#local-development) - or [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
 
 ### 1. Install the CLI
 

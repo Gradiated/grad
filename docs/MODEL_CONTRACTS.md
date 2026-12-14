@@ -6,7 +6,7 @@ Every model deployed on Gradiated Cloud is a **model** with **versions**. Each v
 |---|---|---|---|---|
 | `decision` | `decision_bundle` | `client.decision(name, schema=Triage)` | `decide(x)` | your own schema type: a Pydantic model, a Zod or Standard Schema object, a Go struct with `json`/`jsonschema` tags, a serde + schemars Rust type |
 | `router` | `router_bundle` | `client.router(name, candidates=...)` | [`select(request)`](ROUTER_PROVIDER_INPUTS.md) | optional candidates: model IDs or a native enum; fails open by default |
-| `chat` | `peft_lora` and other LLM fine-tunes | the OpenAI or Anthropic SDK (`base_url` + `org/name`) | `chat.completions.create` | — |
+| `chat` | `peft_lora` and other LLM fine-tunes | the OpenAI or Anthropic SDK (`base_url` + `org/name`) | `chat.completions.create` | - |
 
 Planned shapes follow the same rules ([Adding a model shape](#adding-a-model-shape)): `classifier` (`client.classifier(name, Labels).classify(x)`), `embedding` (`client.embedder(name).embed(texts)`) and `reward` (`client.reward_model(name).score(prompt, response)`).
 

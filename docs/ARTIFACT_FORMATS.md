@@ -3,7 +3,7 @@
 Every `grad` training run, trainer export, upload, or Hugging Face import produces an immutable `.grad.tar.gz` bundle containing trained weights, serving configuration, and a verified manifest. This specification covers the bundle envelope (`grad.artifact/1`), all seven weight formats, standalone Python reference loaders, and validation rules for external uploads.
 
 - **JSON Schemas:** [`spec/artifacts/manifest.schema.json`](../spec/artifacts/manifest.schema.json) validates `manifest.json`; `<format>.schema.json` validates each format's config file.
-- **Standalone reference loaders:** the Python blocks below use only `torch`, `transformers`, `peft`, and `safetensors` — zero `grad` runtime dependencies.
+- **Standalone reference loaders:** the Python blocks below use only `torch`, `transformers`, `peft`, and `safetensors` - zero `grad` runtime dependencies.
 
 | Format | Produced by | Config file | Requires base model |
 | --- | --- | --- | --- |

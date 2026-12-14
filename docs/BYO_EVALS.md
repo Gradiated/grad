@@ -2,9 +2,9 @@
 
 Keep your existing agent, harness, and local secrets on your own machine. `grad` gives you a zero-dependency local loopback proxy (`RolloutProxy` / `createRolloutProxy` / `grad proxy`) and proxy-optional rollout sessions (`start_rollout` / `startRollout`) so you can:
 
-1. **Run local BYO evals in < 5 minutes** — compare frontier models (BYOK at 0% markup or personal-subscription CLIs like Claude Code / Codex CLI) side-by-side against Gradiated base or fine-tuned models, with crisp terminal tables and standard `grad.trajectory/1` JSONL logs.
-2. **Optimize prompts automatically (GEPA / Reflective Prompt Optimization)** — iterate on system prompts over the exact same `{ reward, scores, feedback }` contract via `prompt_overrides` injection, with **zero changes to your agent code**.
-3. **Graduate eval trajectories directly into training** — convert captured trajectories into SFT, DPO, or GRPO datasets (`to_sft_records`, `to_dpo_pairs`, `to_grpo_groups`) or route against a live `grad.Snapshot` for exact token IDs and `sampling_logprobs`.
+1. **Run local BYO evals in < 5 minutes** - compare frontier models (BYOK at 0% markup or personal-subscription CLIs like Claude Code / Codex CLI) side-by-side against Gradiated base or fine-tuned models, with crisp terminal tables and standard `grad.trajectory/1` JSONL logs.
+2. **Optimize prompts automatically (GEPA / Reflective Prompt Optimization)** - iterate on system prompts over the exact same `{ reward, scores, feedback }` contract via `prompt_overrides` injection, with **zero changes to your agent code**.
+3. **Graduate eval trajectories directly into training** - convert captured trajectories into SFT, DPO, or GRPO datasets (`to_sft_records`, `to_dpo_pairs`, `to_grpo_groups`) or route against a live `grad.Snapshot` for exact token IDs and `sampling_logprobs`.
 
 ---
 
@@ -85,7 +85,7 @@ You can also normalize LangSmith feedback objects with `fromLangSmithFeedback({ 
 
 ## 2. Python BYO Eval (`RolloutProxy` + `run_byo_eval`)
 
-`RolloutProxy` speaks OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`) — both at root and path-scoped per rollout (`/s/<session_id>/v1/...`) — supporting non-streaming JSON, live SSE streaming, BYOK pass-through, Gradiated inference, custom `routes`, and live `grad.Snapshot` delegation in one loopback server.
+`RolloutProxy` speaks OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`) - both at root and path-scoped per rollout (`/s/<session_id>/v1/...`) - supporting non-streaming JSON, live SSE streaming, BYOK pass-through, Gradiated inference, custom `routes`, and live `grad.Snapshot` delegation in one loopback server.
 
 ```python
 import os
@@ -201,7 +201,7 @@ client.datasets.push("agent-sft", sft_records)
 client.datasets.push("agent-dpo", dpo_pairs)
 ```
 
-For exact on-policy RL (`losses.PPO`, `losses.StableReinforce`), pass a live `snapshot=trainer.snapshot()` into `RolloutProxy(snapshot=snap)` — matching requests delegate to `SnapshotProxy`, preserving exact `TokenSegment` token IDs and `sampling_logprobs` on every recorded trajectory.
+For exact on-policy RL (`losses.PPO`, `losses.StableReinforce`), pass a live `snapshot=trainer.snapshot()` into `RolloutProxy(snapshot=snap)` - matching requests delegate to `SnapshotProxy`, preserving exact `TokenSegment` token IDs and `sampling_logprobs` on every recorded trajectory.
 
 ---
 

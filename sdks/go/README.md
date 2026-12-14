@@ -2,7 +2,7 @@
 
 Go SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream lifecycle events, evaluate models, download or upload verified artifacts, and drive interactive GPU trainers.
 
-- **Standard library only** — zero external dependencies.
+- **Standard library only** - zero external dependencies.
 - **Go 1.24+** (`iter.Seq2` for paginated lists and event streams).
 
 ```bash

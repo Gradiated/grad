@@ -1,7 +1,7 @@
 """Direct Preference Optimization (DPO) on the interactive Trainer API.
 
 Computes exact per-token DPO gradients using ``trainer.forward(..., weights="initial")`` and
-``losses.Linear()`` — zero PyTorch required on the client machine (and works identically with
+``losses.Linear()`` - zero PyTorch required on the client machine (and works identically with
 ``losses.CustomLoss`` when ``grad-sdk[torch]`` is installed).
 
 DPO objective for one pair ``(y_w, y_l)``:
