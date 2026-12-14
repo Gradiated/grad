@@ -83,7 +83,7 @@ python3 -m venv .venv-trainer
 (cd server/trainer && PYTHONPATH=. ../../.venv-trainer/bin/python -m unittest discover -s tests)
 ```
 
-Once `.venv-trainer` is set up, you can set `GRAD_TRAINER_PYTHON=.venv-trainer/bin/python` to run the torch-backed live tests in the SDKs and CLI too.
+Once `.venv-trainer` is set up, export an absolute path from the repo root (`export GRAD_TRAINER_PYTHON="$PWD/.venv-trainer/bin/python"`) to run the torch-backed live tests in the SDKs and CLI too.
 
 ### SDKs and CLI
 
@@ -136,7 +136,7 @@ These run in CI:
 ```bash
 scripts/bump-version --check
 node scripts/bundle-cli-docs.mjs --check
-gitleaks git --staged --redact
+gitleaks git --no-banner --redact --verbose   # or --staged for a quick pre-commit check
 ```
 
 A couple of extra local checks (not run in CI) that are handy if you edit docs or cookbook scripts:
@@ -167,7 +167,7 @@ A few other generated files to watch out for:
 
 ## Ground rules
 
-- Keep self-hosting simple. Self-hosted `grad` should only need PostgreSQL and S3-compatible storage (with optional Valkey/Redis for multi-replica setups). Cloud-only features stay behind the auth, billing, deploy, and traces adapters and should never become a hard dependency.
+- Keep self-hosting simple. A single-replica self-hosted `grad` setup should only need PostgreSQL and S3-compatible storage (multi-replica API deployments also need Valkey or Redis via `REDIS_URL`). Cloud-only features stay behind the auth, billing, deploy, and traces adapters and should never become a hard dependency.
 - Never commit credentials, API keys, or customer data, including in test fixtures.
 
 ## Pull requests
@@ -183,7 +183,7 @@ If you're contributing from a fork, CI workflows wait for a maintainer to approv
 
 *(Maintainers)*
 
-Every package in this repo (server, trainer, Helm chart, all four SDKs, and the CLI) ships on the same version. To cut a release, say `0.4.0`:
+The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. To cut a release, say `0.4.0`:
 
 1. Bump the version everywhere and roll `## Unreleased` into the new section in `CHANGELOG.md`:
 
@@ -193,10 +193,11 @@ Every package in this repo (server, trainer, Helm chart, all four SDKs, and the 
 
    Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
-2. Pull `main`, tag the merge commit, and push the tag:
+2. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
 
    ```bash
-   git tag -a v0.4.0 -m v0.4.0 && git push origin v0.4.0
+   git fetch origin main
+   git tag -a v0.4.0 <release-commit-sha> -m v0.4.0 && git push origin v0.4.0
    ```
 
 3. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) right away with no manual approval step, so only push a tag you mean to ship. It checks that the commit is on `main` and all version fields match, builds the Python distributions and CLI binaries, and publishes:
