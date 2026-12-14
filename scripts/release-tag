@@ -69,7 +69,10 @@ elif [ -n "$existing" ]; then
 elif [ "$mode" != "push" ]; then
   echo "$tag does not exist yet"
 else
-  git push "$remote" "$GITHUB_SHA:refs/tags/$tag"
+  # Annotated, like the tags maintainers used to push by hand (`git describe` skips others).
+  git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+    tag --force --annotate "$tag" "$GITHUB_SHA" --message "$tag"
+  git push "$remote" "refs/tags/$tag:refs/tags/$tag"
   # push resolves its destination loosely too (an existing refs/tags/refs/tags/<tag> would take
   # it), so don't report a tag that isn't there. A few tries, in case the read lags the push.
   for attempt in 1 2 3 4 5; do

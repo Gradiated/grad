@@ -22,10 +22,11 @@ on:
 permissions: {}
 
 concurrency:
-  # Per ref and version: GitHub keeps one waiting run per group, so a run started on another
-  # branch (which fails its first check) or for another version must not take the place of a
-  # release that is waiting its turn.
-  group: release-${{ github.ref }}-${{ inputs.version }}
+  # One release at a time, so an older one can't finish after a newer one and move `latest` or
+  # the Homebrew formula back. Per ref, so a run started on another branch (which fails its
+  # first check) can't take the place of a release from main that is waiting its turn. GitHub
+  # keeps one waiting run per group: starting a third release replaces the one waiting.
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

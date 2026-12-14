@@ -43,11 +43,27 @@ test("release.yml only runs by hand, never from a tag or a push", () => {
   );
 });
 
+test("jobs get no permissions from the workflow level, only their own", () => {
+  for (const name of ["release.yml", "images.yml"]) {
+    assert.match(read(name), /^permissions: \{\}$/m, name);
+  }
+});
+
 test("every release.yml job that can publish runs in the release environment", () => {
   for (const [name, job] of jobsOf(read("release.yml"))) {
     if (!PRIVILEGED.test(job)) continue;
 
-    if (/^ {4}uses: \.\/\.github\/workflows\/images\.yml$/m.test(job)) continue; // checked below
+    // The call to images.yml can't name an environment; its jobs are checked below. It may
+    // only pass on what those jobs need.
+    if (/^ {4}uses: \.\/\.github\/workflows\/images\.yml$/m.test(job)) {
+      assert.deepEqual(
+        [...job.matchAll(/^ {4}([a-z-]+):/gm)].map((m) => m[1]),
+        ["name", "needs", "permissions", "uses", "with", "secrets"],
+        `release.yml job ${name}`,
+      );
+      assert.match(job, /^ {4}permissions:\n {6}contents: read\n {6}packages: write\n {4}uses:/m, `release.yml job ${name}`);
+      continue;
+    }
 
     assert.match(job, /^ {4}environment:\n {6}name: release$/m, `release.yml job ${name}`);
   }
