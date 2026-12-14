@@ -177,7 +177,7 @@ A few other generated files to watch out for:
 - If your change is something users will notice, add a short bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
 - Any new or updated GitHub Action in `.github/workflows/` needs to be pinned to a full commit SHA with a version comment (like `uses: actions/checkout@<sha> # v7.0.1`). Running `pinact run` with [pinact](https://github.com/suzuki-shunsuke/pinact) does this for you.
 
-`main` requires a pull request and an approving review before merging. If you're contributing from a fork, CI workflows wait for a maintainer to approve them before running, so don't worry if checks look paused at first. We'll kick them off as soon as we see the PR.
+If you're contributing from a fork, CI workflows wait for a maintainer to approve them before running, so don't worry if checks look paused at first. We'll kick them off as soon as we see the PR.
 
 ## Releasing
 
@@ -211,9 +211,3 @@ Every package in this repo (server, trainer, Helm chart, all four SDKs, and the 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
 
 The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag.
-
-### Release and repository notes
-
-- `main` blocks force pushes and deletion, and requires PRs with at least one approving review and resolved review threads.
-- The `release` GitHub environment only accepts `v*` tags and holds `HOMEBREW_TAP_DEPLOY_KEY`. PyPI, npm, and crates.io publish via OIDC Trusted Publishing; Docker Hub uses the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repo secrets.
-- `grad-server`, `grad-trainer`, and `charts/grad` on GHCR are still private for now, so public docs point to Docker Hub until org package settings allow public GHCR packages.
