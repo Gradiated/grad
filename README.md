@@ -307,7 +307,9 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 
 ## Contributing
 
-Pull requests are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, codegen, and test commands.
+If you're a fan, the number one way you contribute is to give us feedback! What was good, what was bad, what was missing, and what was broken. See community section below.
+
+Else PRs (and issues) are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, codegen, and test commands.
 
 Release history is in [CHANGELOG.md](CHANGELOG.md).
 
