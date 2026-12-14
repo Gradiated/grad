@@ -32,6 +32,8 @@ export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profi
 target/debug/grad doctor
 ```
 
+Pass `-d` to run in the background without `mprocs`. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
+
 ## Repo layout
 
 - `server/api/`: TypeScript control plane (`grad-server`)
