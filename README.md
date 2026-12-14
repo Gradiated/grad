@@ -89,6 +89,12 @@ grad train \
   --max-cost-usd 1 --wait
 ```
 
+<p align="center">
+  <a href="docs/assets/demo.gif"><img alt="grad train live view: loss curve dropping during an SFT run. Click to watch the full demo GIF" src="docs/assets/train-loss.png" width="75%"></a>
+  <br>
+  <sub><a href="docs/assets/demo.gif">▶ Watch the full demo</a></sub>
+</p>
+
 ### 6. Deploy or download your model
 
 Deploy the model:
