@@ -1,13 +1,8 @@
-<div align="center">
-<pre>
-  ▄█████████  █████████▄     ▄██████    █████████▄    BETA
-▄███████████  ██████████▄  ▄████████    ███████████▄      
-████     ▄▄▄  ████   ▀███  ████    ████ ████    ████      
-████   ▄████  █████████▄   ████████████ ████    ████      
-████▄▄█████▀  ████▀▀█████  ████▀▀▀▀████ ████▄▄▄▄███▀      
-    █████▀    ████   ▀███  ████    ████ █████████▀        
-</pre>
-</div>
+<p align="center">
+  <a href="https://gradiated.com/docs/training/">
+    <img alt="GRAD Beta" src="docs/assets/grad-logo-readme.svg" width="320">
+  </a>
+</p>
 
 <h3 align="center">Turn production traces into small models that do one job well.</h3>
 
