@@ -678,6 +678,14 @@ DeploymentIdentity = TypedDict(
 
 DeploymentMode: TypeAlias = "Literal['cloud', 'self-hosted']"
 
+DeploymentPlaygroundCredential = TypedDict(
+    "DeploymentPlaygroundCredential",
+    {
+        "secret": "str",
+        "expires_at": "str",
+    },
+)
+
 DroLoss = TypedDict(
     "DroLoss",
     {
@@ -3298,6 +3306,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeployedModel": frozenset({"id", "name", "production_version_id"}),
     "DeployedModelVersion": frozenset({"id", "name"}),
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
+    "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
@@ -3531,6 +3540,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_dataset_export": ("POST", "/v1/datasets/{name}/exports"),
     "create_dataset_import": ("POST", "/v1/datasets/{name}/imports"),
     "create_dataset_source": ("POST", "/v1/datasets/{name}/sources"),
+    "create_deployment_playground_credential": ("POST", "/v1/deployments/playground-credential"),
     "create_environment": ("POST", "/v1/environments"),
     "create_eval": ("POST", "/v1/evals"),
     "create_integration": ("POST", "/v1/integrations"),
@@ -3705,6 +3715,10 @@ class GeneratedApiClient:
     def create_dataset_source(self, name: str, body: CreateSourceRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Source:
         """Connect an observability provider to a dataset."""
         return cast("Source", self._t.request("POST", f"/v1/datasets/{quote_path_param(name, 'name')}/sources", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def create_deployment_playground_credential(self, *, idempotency_key: str | None = None, timeout: float | None = None) -> DeploymentPlaygroundCredential:
+        """Create a one-hour inference key for the CLI deploy playground."""
+        return cast("DeploymentPlaygroundCredential", self._t.request("POST", "/v1/deployments/playground-credential", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_environment(self, body: CreateEnvironmentRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Environment:
         """Register a versioned Harbor or sandbox environment bundle."""

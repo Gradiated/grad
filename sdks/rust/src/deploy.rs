@@ -74,6 +74,23 @@ pub struct ServedModel {
     pub production_version_id: Option<String>,
 }
 
+/// A one-hour hidden inference key (`grad_…`) minted for the CLI deploy playground.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaygroundCredential {
+    pub secret: String,
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for PlaygroundCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaygroundCredential")
+            .field("secret", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// A publish's version, and whether this call created it (`false`: the artifact was already
 /// published, and its version is returned, its serving check run again).
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +224,20 @@ impl Deployments<'_> {
                 message: e.to_string(),
             })?;
         Ok(Published { version, created })
+    }
+
+    /// `POST /v1/deployments/playground-credential`: mint a one-hour hidden `grad_` inference
+    /// key for the signed-in `grad login` user so the interactive deploy playground can chat
+    /// with the deployed model immediately.
+    #[doc(hidden)]
+    pub async fn playground_credential(&self) -> Result<PlaygroundCredential> {
+        self.c
+            .t()
+            .json(Req::new(
+                Method::POST,
+                "/v1/deployments/playground-credential",
+            ))
+            .await
     }
 
     /// `PUT /api/v1/workspaces/{workspace}/tasks/{model}/production`: make `version` (its name

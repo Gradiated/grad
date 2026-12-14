@@ -332,6 +332,19 @@ components:
       required:
         - version_id
       additionalProperties: false
+    DeploymentPlaygroundCredential:
+      type: object
+      properties:
+        secret:
+          type: string
+          description: A one-hour hidden inference API key (`grad_…`).
+        expires_at:
+          type: string
+          description: ISO-8601 expiry timestamp of the key.
+      required:
+        - secret
+        - expires_at
+      additionalProperties: {}
     CreatedApiKey:
       type: object
       properties:
@@ -12002,6 +12015,72 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/DeployedModel"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/deployments/playground-credential:
+    post:
+      operationId: createDeploymentPlaygroundCredential
+      summary: Create a one-hour inference key for the CLI deploy playground
+      description: "Gradiated Cloud with a `grad login` session: mints or rotates the signed-in member's hidden one-hour
+        playground inference key (`grad_…`) so `grad deploy` can chat with the deployed model immediately. API keys call
+        inference directly (403 `api_key_deploys_direct` here); a self-hosted server answers 404 `deploy_unavailable`."
+      tags:
+        - Deployments
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: A one-hour hidden inference key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentPlaygroundCredential"
         "400":
           description: Malformed request.
           content:

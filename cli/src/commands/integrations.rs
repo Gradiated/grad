@@ -314,15 +314,20 @@ fn prompt(p: &Provider, keep: bool) -> CliResult<Creds> {
     Ok(creds)
 }
 
-/// Credentials from the chosen source, or None when none was chosen and there is no terminal.
-fn read_credentials(p: &Provider, args: &CredentialArgs, keep: bool) -> CliResult<Option<Creds>> {
+/// Credentials from the chosen source, or None when none was chosen and interactive prompting is off.
+fn read_credentials(
+    p: &Provider,
+    args: &CredentialArgs,
+    keep: bool,
+    non_interactive: bool,
+) -> CliResult<Option<Creds>> {
     if args.from_env {
         return from_env(p, !keep).map(Some);
     }
     if args.credentials_stdin {
         return parse_stdin(&read_stdin()?, p).map(Some);
     }
-    if std::io::stdin().is_terminal() {
+    if !non_interactive && std::io::stdin().is_terminal() {
         return prompt(p, keep).map(Some);
     }
     // Without a terminal, a provider whose credentials are all optional needs none.
@@ -435,7 +440,8 @@ pub async fn integrations(ctx: &Ctx, action: IntegrationsCmd) -> CliResult {
                     .unwrap_or_default();
                 return Err(CliError::usage(format!("{} needs --host{}", p.name, env)));
             }
-            let creds = read_credentials(p, &credentials, false)?.ok_or_else(|| {
+            let creds = read_credentials(p, &credentials, false, ctx.global.is_non_interactive())?
+                .ok_or_else(|| {
                 CliError::usage(format!(
                     "no credentials: run in a terminal to be prompted, or pass --from-env ({}) or --credentials-stdin",
                     p.fields.iter().map(|f| f.env).collect::<Vec<_>>().join(", ")
@@ -593,7 +599,7 @@ pub async fn integrations(ctx: &Ctx, action: IntegrationsCmd) -> CliResult {
                 if let Some(text) = stdin.as_deref() {
                     parse_stdin(text, p)?
                 } else {
-                    read_credentials(p, &credentials, true)?.ok_or_else(|| {
+                    read_credentials(p, &credentials, true, ctx.global.is_non_interactive())?.ok_or_else(|| {
                     CliError::usage(
                         "nothing to change: pass --host, --from-env or --credentials-stdin (or run in a terminal to be prompted)",
                     )

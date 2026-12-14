@@ -78,6 +78,10 @@ fn read_key(args: &LoginArgs, ctx: &Ctx, base_url: &str) -> CliResult<String> {
         stdin.lock().read_line(&mut line)?;
         return Ok(line.trim().to_string());
     }
+    if ctx.global.non_interactive {
+        return Err(CliError::usage("API key required in non-interactive mode")
+            .hint("Pass --api-key KEY, set GRADIATED_API_KEY, or pipe it with --api-key-stdin."));
+    }
     eprintln!("Logging in to {}", base_url);
     if base_url == DEFAULT_BASE_URL {
         eprintln!("Create an API key in the Gradiated console (Settings -> API keys).");
@@ -115,6 +119,14 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
 
     if ctx.global.api_key.is_some() || args.api_key_stdin {
         return login_api_key(ctx, args, path, name, existing, base_url).await;
+    }
+
+    if ctx.global.non_interactive {
+        return Err(
+            CliError::usage("interactive login is disabled in non-interactive mode").hint(
+                "Pass --api-key KEY, set GRADIATED_API_KEY, or pipe a key with --api-key-stdin.",
+            ),
+        );
     }
 
     match oauth::discover(&base_url).await {

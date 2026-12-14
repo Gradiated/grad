@@ -297,6 +297,18 @@ func (c *Client) CreateDatasetSource(ctx context.Context, name string, body *Cre
 	return &out, nil
 }
 
+// CreateDeploymentPlaygroundCredential calls POST /v1/deployments/playground-credential.
+//
+// Create a one-hour inference key for the CLI deploy playground.
+func (c *Client) CreateDeploymentPlaygroundCredential(ctx context.Context, opts ...RequestOption) (*DeploymentPlaygroundCredential, error) {
+	spec := RequestSpec{Method: "POST", Path: "/v1/deployments/playground-credential", Idempotent: true}
+	var out DeploymentPlaygroundCredential
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateEnvironment calls POST /v1/environments.
 //
 // Register a versioned Harbor or sandbox environment bundle.

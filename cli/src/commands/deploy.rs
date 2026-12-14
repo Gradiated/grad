@@ -16,7 +16,9 @@ use crate::output::{
     is_model_name_taken, CliError, CliResult, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNAVAILABLE,
     EXIT_USAGE,
 };
+use crate::tui;
 use crate::tui::inline::{highlight_curl, kv_lines, sanitize_inline_text, Paint, Spinner};
+use crate::tui::playground::PlaygroundConfig;
 
 mod examples;
 mod smoke;
@@ -183,6 +185,9 @@ fn retry_deploy_command(
     if a.timeout != 900 {
         parts.push("--timeout".to_string());
         parts.push(a.timeout.to_string());
+    }
+    if a.no_playground {
+        parts.push("--no-playground".to_string());
     }
     parts.join(" ")
 }
@@ -492,6 +497,46 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     };
     let endpoint = examples::endpoint_url(c.base_url(), &artifact);
     let (curl, python) = examples::call_snippets(c.base_url(), call_as, &artifact);
+
+    if should_open_playground(
+        &a,
+        &artifact,
+        status,
+        tui::enabled(out.json, ctx.global.is_non_interactive()),
+    ) {
+        let (auth_token, auth_is_api_key) = if via_login {
+            match deployments().playground_credential().await {
+                Ok(pg) if !pg.secret.trim().is_empty() => (Some(pg.secret), true),
+                _ => (ctx.login_token()?, false),
+            }
+        } else {
+            match c
+                .resolved_config()
+                .api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+            {
+                Some(key) => (Some(key), true),
+                None => (None, false),
+            }
+        };
+        let pg_cfg = PlaygroundConfig {
+            served: served.clone(),
+            call_as: call_as.to_string(),
+            version: version.name.clone(),
+            status: status.to_string(),
+            artifact_id: artifact.id.clone(),
+            format: artifact.format.to_string(),
+            base_model: artifact.base_model.clone(),
+            endpoint: endpoint.clone(),
+            auth_token,
+            auth_is_api_key,
+            curl: curl.clone(),
+            python: python.clone(),
+        };
+        tui::playground::run(pg_cfg).await?;
+    }
+
     let paint = Paint::for_out(out, ctx.global.plain);
     for line in format_deploy_lines(
         &DeploySummary {
@@ -525,6 +570,25 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         result["smoke"] = smoke;
     }
     out.done(&result)
+}
+
+fn is_chat_artifact(artifact: &Artifact) -> bool {
+    !matches!(
+        artifact.format,
+        ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle
+    )
+}
+
+fn should_open_playground(
+    args: &DeployArgs,
+    artifact: &Artifact,
+    status: &str,
+    tui_enabled: bool,
+) -> bool {
+    tui_enabled
+        && !args.no_playground
+        && is_chat_artifact(artifact)
+        && matches!(status, "production" | "available")
 }
 
 struct DeploySummary<'a> {
@@ -742,6 +806,7 @@ mod tests {
             smoke_state: None,
             no_wait: false,
             timeout: 900,
+            no_playground: false,
         };
         let artifact: Artifact = serde_json::from_value(json!({
             "id": "yoda@2026-12-10-1",
@@ -770,6 +835,7 @@ mod tests {
             profile: Some("staging".into()),
             json: false,
             plain: false,
+            non_interactive: false,
         };
         let mut safe_args = args("yoda@2026-12-10-1");
         safe_args.version = Some("v1".into());
@@ -850,5 +916,49 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("vLLM or SGLang"), "{hint}");
+    }
+
+    #[test]
+    fn playground_opens_only_for_interactive_ready_chat_deploys() {
+        let make_artifact = |format: &str| -> Artifact {
+            serde_json::from_value(json!({
+                "id": "yoda@2026-12-14-1",
+                "name": "yoda",
+                "version": "2026-12-14-1",
+                "base_model": "qwen/qwen3.5-0.8b",
+                "recipe_kind": "sft",
+                "format": format
+            }))
+            .unwrap()
+        };
+        let mut args = DeployArgs {
+            reference: "yoda@latest".into(),
+            model: None,
+            version: None,
+            no_promote: false,
+            promote: false,
+            smoke_state: None,
+            no_wait: false,
+            timeout: 900,
+            no_playground: false,
+        };
+        let lora = make_artifact("peft_lora");
+        let decision = make_artifact("decision_bundle");
+        let router = make_artifact("router_bundle");
+
+        assert!(should_open_playground(&args, &lora, "production", true));
+        assert!(should_open_playground(&args, &lora, "available", true));
+        assert!(!should_open_playground(&args, &lora, "pending", true));
+        assert!(!should_open_playground(&args, &lora, "production", false));
+        assert!(!should_open_playground(
+            &args,
+            &decision,
+            "production",
+            true
+        ));
+        assert!(!should_open_playground(&args, &router, "production", true));
+
+        args.no_playground = true;
+        assert!(!should_open_playground(&args, &lora, "production", true));
     }
 }

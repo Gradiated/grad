@@ -40,6 +40,7 @@ import type {
   DeployedModel,
   DeployedModelVersion,
   DeploymentIdentity,
+  DeploymentPlaygroundCredential,
   Environment,
   EvalOutput,
   EvalRun,
@@ -140,6 +141,7 @@ export const CODEC: CodecTable = {
   "DecisionReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["questions", "questions", { m: "DecisionQuestionReport" }]] },
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
+  "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0]] },
@@ -786,6 +788,16 @@ export class ApiClient {
   async createDatasetSource(name: string, body: CreateSourceRequest, options?: RequestOptions): Promise<Source> {
     const data = await this.transport.json({ method: "POST", path: `/v1/datasets/${encodePathParam(name, "name")}/sources`, json: convertKeys(CODEC, "CreateSourceRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "Source", data, "decode") as Source;
+  }
+
+  /**
+   * Create a one-hour inference key for the CLI deploy playground
+   *
+   * `POST /v1/deployments/playground-credential`
+   */
+  async createDeploymentPlaygroundCredential(options?: RequestOptions): Promise<DeploymentPlaygroundCredential> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/deployments/playground-credential`, idempotent: true }, options);
+    return convertKeys(CODEC, "DeploymentPlaygroundCredential", data, "decode") as DeploymentPlaygroundCredential;
   }
 
   /**

@@ -440,7 +440,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let req = build_request(&a.spec)?;
     let c = ctx.client().await?;
     let out = &ctx.out;
-    let will_use_tui = a.wait && !a.progress_jsonl && tui::enabled(out.json, ctx.global.plain);
+    let will_use_tui =
+        a.wait && !a.progress_jsonl && tui::enabled(out.json, ctx.global.is_non_interactive());
     if a.wait && !out.json && !a.progress_jsonl && !will_use_tui {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
@@ -730,7 +731,7 @@ async fn follow_run(
         } else {
             Err(SdkError::RunFailed(Box::new(run.clone())))
         }
-    } else if !progress_jsonl && tui::enabled(ctx.out.json, ctx.global.plain) {
+    } else if !progress_jsonl && tui::enabled(ctx.out.json, ctx.global.is_non_interactive()) {
         match tui::follow(c, run, timeout).await? {
             tui::Outcome::Finished(r, initial_eval_loss) if r.status == RunStatus::Completed => {
                 Ok((r, initial_eval_loss))
