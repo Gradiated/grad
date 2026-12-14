@@ -1050,6 +1050,30 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(result["status"], "abandoned")
         self.assertIn("truncated or corrupt", srv.bodies("complete")[0]["error"])
 
+    def test_cpu_warning_emitted_only_for_non_test_models_without_gpu(self) -> None:
+        msg = "Running on CPU since no GPU available, training will be slow."
+
+        real_job = train_job()
+        real_job["run"]["resolved_config"]["model"] = "qwen/qwen3.5-0.8b"
+        srv = self.server(jobs=[real_job])
+        self.worker(srv, StubRunner(checkpoint_at=None), gpu=False).run_once()
+        warnings = [e["message"] for e in srv.bodies("events") if e.get("type") == "warning"]
+        self.assertIn(msg, warnings)
+
+        tiny_job = train_job()
+        tiny_job["run"]["resolved_config"]["model"] = "test/tiny-qwen3"
+        srv_tiny = self.server(jobs=[tiny_job])
+        self.worker(srv_tiny, StubRunner(checkpoint_at=None), gpu=False).run_once()
+        warnings_tiny = [e["message"] for e in srv_tiny.bodies("events") if e.get("type") == "warning"]
+        self.assertNotIn(msg, warnings_tiny)
+
+        gpu_job = train_job()
+        gpu_job["run"]["resolved_config"]["model"] = "qwen/qwen3.5-0.8b"
+        srv_gpu = self.server(jobs=[gpu_job])
+        self.worker(srv_gpu, StubRunner(checkpoint_at=None), gpu={"name": "H100", "memory_gb": 80}).run_once()
+        warnings_gpu = [e["message"] for e in srv_gpu.bodies("events") if e.get("type") == "warning"]
+        self.assertNotIn(msg, warnings_gpu)
+
     def test_a_full_disk_hands_the_attempt_back(self) -> None:
         # The worker's disk, not the run: another worker may have room.
         import errno

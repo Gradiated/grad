@@ -664,3 +664,25 @@ func TestALoginTokenPassedAsAnAPIKeyIsRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultProfileFromConfigFile(t *testing.T) {
+	f := newFake(t, map[string]route{"GET /v1/base-models": jsonBody(200, wire(t, "models.json"))})
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw, _ := json.Marshal(map[string]any{
+		"default_profile": "local",
+		"profiles": map[string]any{
+			"local": map[string]string{"base_url": f.srv.URL, "api_key": "grad_local_go"},
+		},
+	})
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := grad.NewClient(grad.WithConfigFile(cfgPath), grad.WithEnv(func(string) string { return "" }))
+	if _, err := c.Models.List(context.Background()); err != nil {
+		t.Fatalf("Models.List failed: %v", err)
+	}
+	if got := f.last("GET", "/v1/base-models").Header.Get("Authorization"); got != "Bearer grad_local_go" {
+		t.Fatalf("Authorization = %q, want Bearer grad_local_go", got)
+	}
+}

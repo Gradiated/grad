@@ -209,6 +209,9 @@ async fn login_api_key(
     profile.clear_oauth();
     profile.api_key = Some(key.clone());
     file.profiles.insert(name.clone(), profile);
+    if name == DEFAULT_PROFILE {
+        file.default_profile = None;
+    }
     file.save(&path)?;
     tighten_config_dir(&path);
     let out = &ctx.out;
@@ -323,6 +326,9 @@ async fn login_oauth(
         serde_json::Value::String(crate::oauth::random_base64url(16)),
     );
     file.profiles.insert(name.clone(), profile);
+    if name == DEFAULT_PROFILE {
+        file.default_profile = None;
+    }
     file.save(&path)?;
     tighten_config_dir(&path);
 
@@ -373,7 +379,22 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
             )
         })??;
     let mut file = ConfigFile::load(&path)?;
-    let name = profile_name(ctx);
+    let name = ctx
+        .global
+        .profile
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(config::ENV_PROFILE)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            file.default_profile
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
     let mut revoked = false;
     let mut was_oauth = false;
 
@@ -422,6 +443,9 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         Some(p) if p.has_credentials() => {
             p.api_key = None;
             p.clear_oauth();
+            if file.default_profile.as_deref() == Some(name.as_str()) {
+                file.default_profile = None;
+            }
             true
         }
         _ => false,
@@ -658,7 +682,7 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
     }
 }
 
-/// Save a profile (used by `grad local up`).
+/// Save a profile (used by `grad local reset`).
 pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathBuf> {
     let path = config_path()?;
     let _lock = ConfigFile::lock(&path)?;
@@ -668,6 +692,38 @@ pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathB
     file.save(&path)?;
     tighten_config_dir(&path);
     Ok(path)
+}
+
+/// Set `default_profile` to `name` when no default profile is configured yet
+/// and no `GRADIATED_API_KEY` / `GRAD_API_KEY` / `GRADIATED_BASE_URL` env vars
+/// are active in this shell. Returns `(is_default, made_default)`.
+pub fn set_default_profile_if_unset(name: &str) -> CliResult<(bool, bool)> {
+    let path = config_path()?;
+    let _lock = ConfigFile::lock(&path)?;
+    let mut file = ConfigFile::load(&path)?;
+    let mut made_default = false;
+    let has_env_auth = [
+        config::ENV_API_KEY,
+        config::ENV_API_KEY_ALT,
+        config::ENV_BASE_URL,
+    ]
+    .iter()
+    .any(|v| std::env::var(v).ok().is_some_and(|s| !s.trim().is_empty()));
+    let has_explicit_default = file
+        .default_profile
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let has_default_profile = file.profiles.get(DEFAULT_PROFILE).is_some_and(|p| {
+        p.has_credentials() || p.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    });
+    if !has_env_auth && !has_explicit_default && !has_default_profile {
+        file.default_profile = Some(name.to_string());
+        made_default = true;
+        file.save(&path)?;
+        tighten_config_dir(&path);
+    }
+    let is_default = file.default_profile.as_deref() == Some(name);
+    Ok((is_default, made_default))
 }
 
 #[cfg(all(test, unix))]
@@ -701,6 +757,55 @@ mod tests {
         tighten_config_dir(&cfg);
         let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_profile_set_when_missing_and_preserved_when_present() {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("grad-default-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Fresh config: setting local sets default_profile = "local".
+        let mut file = ConfigFile::load(&cfg_path).unwrap();
+        file.profiles.insert(
+            "local".into(),
+            Profile {
+                base_url: Some("http://127.0.0.1:18787".into()),
+                api_key: Some("grad_local_1".into()),
+                ..Default::default()
+            },
+        );
+        let has_default = file.profiles.get(DEFAULT_PROFILE).is_some_and(|p| {
+            p.has_credentials() || p.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        });
+        assert!(!has_default);
+        file.default_profile = Some("local".into());
+        file.save(&cfg_path).unwrap();
+
+        let reloaded = ConfigFile::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.default_profile.as_deref(), Some("local"));
+
+        // Existing default profile: should be detected as present.
+        let mut with_cloud = reloaded;
+        with_cloud.default_profile = None;
+        with_cloud.profiles.insert(
+            DEFAULT_PROFILE.into(),
+            Profile {
+                base_url: Some("https://api.gradiated.com".into()),
+                api_key: Some("grad_cloud_1".into()),
+                ..Default::default()
+            },
+        );
+        assert!(with_cloud
+            .profiles
+            .get(DEFAULT_PROFILE)
+            .is_some_and(|p| p.has_credentials()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

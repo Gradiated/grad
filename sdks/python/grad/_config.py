@@ -101,34 +101,36 @@ def _opt_str(mapping: Mapping[str, Any], key: str) -> str | None:
     return stripped or None
 
 
-def _load_profile(path: Path, profile: str, *, required: bool) -> dict[str, Any]:
+def _load_profile(path: Path, profile: str | None, *, required: bool) -> tuple[str, dict[str, Any]]:
+    fallback = profile or DEFAULT_PROFILE
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         if required:
-            raise GradConfigError(f"Profile '{profile}' was requested but {path} does not exist; run `grad login`.") from None
-        return {}
+            raise GradConfigError(f"Profile '{fallback}' was requested but {path} does not exist; run `grad login`.") from None
+        return fallback, {}
     except OSError as exc:
         raise GradConfigError(f"Cannot read grad config file {path}: {exc}") from None
     if not text.strip():
         if required:
-            raise GradConfigError(f"Profile '{profile}' is not in {path} (profiles: none).")
-        return {}
+            raise GradConfigError(f"Profile '{fallback}' is not in {path} (profiles: none).")
+        return fallback, {}
     try:
         data = json.loads(text)
     except ValueError as exc:
         raise GradConfigError(f"Malformed grad config file {path}: {exc}. Fix it or run `grad login` again.") from None
     profiles = data.get("profiles") if isinstance(data, dict) else None
     if not isinstance(profiles, dict):
-        raise GradConfigError(f'Malformed grad config file {path}: expected {{"profiles": {{"{profile}": {{...}}}}}}.')
-    entry = profiles.get(profile)
+        raise GradConfigError(f'Malformed grad config file {path}: expected {{"profiles": {{"{fallback}": {{...}}}}}}.')
+    resolved_name = profile or _opt_str(data, "default_profile") or DEFAULT_PROFILE
+    entry = profiles.get(resolved_name)
     if entry is None:
         if required:
             known = ", ".join(sorted(str(k) for k in profiles)) or "none"
-            raise GradConfigError(f"Profile '{profile}' is not in {path} (profiles: {known}).")
-        return {}
+            raise GradConfigError(f"Profile '{resolved_name}' is not in {path} (profiles: {known}).")
+        return resolved_name, {}
     if not isinstance(entry, dict):
-        raise GradConfigError(f"Malformed profile '{profile}' in {path}: expected an object.")
+        raise GradConfigError(f"Malformed profile '{resolved_name}' in {path}: expected an object.")
     if entry.get("api_key") and os.name == "posix":
         try:
             mode = stat.S_IMODE(path.stat().st_mode)
@@ -140,7 +142,7 @@ def _load_profile(path: Path, profile: str, *, required: bool) -> dict[str, Any]
                 UserWarning,
                 stacklevel=3,
             )
-    return entry
+    return resolved_name, entry
 
 
 def missing_key_message(base_url: str) -> str:
@@ -190,14 +192,13 @@ def resolve_config(
     sources: dict[str, str] = {}
 
     explicit = profile or env.get(ENV_PROFILE) or None
-    name = explicit or DEFAULT_PROFILE
     path = Path(config_path) if config_path is not None else default_config_path(env)
     env_key_primary = env.get(ENV_API_KEY)
     env_key_alt = env.get(ENV_API_KEY_ALT)
     env_key = env_key_primary or env_key_alt or None
     env_key_name = ENV_API_KEY if env_key_primary else ENV_API_KEY_ALT
     covered = (base_url is not None or bool(env.get(ENV_BASE_URL))) and (api_key is not None or bool(env_key))
-    entry = {} if covered and explicit is None else _load_profile(path, name, required=explicit is not None)
+    name, entry = (DEFAULT_PROFILE, {}) if covered and explicit is None else _load_profile(path, explicit, required=explicit is not None)
     file_url = _opt_str(entry, "base_url")
     file_key = _opt_str(entry, "api_key")
     file_src = f"config:{path}#{name}"

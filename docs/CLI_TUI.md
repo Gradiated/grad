@@ -86,10 +86,10 @@ q detach  c cancel  l logs  ? help
 
 Interactive [trainers](TRAINER_API.md) are driven op by op from an SDK, so the CLI provides snapshot inspection and lifecycle controls:
 
-- `grad runs list --kind interactive [--search TEXT] [--limit N]` — list trainers newest first.
-- `grad runs get TRAINER [--ops N]` — print status, budget, latest checkpoint, and the newest `N` ops (default 20, max 200; `--json` outputs `{trainer, ops}`).
-- `grad runs stop TRAINER [--abort]` — drain pending ops, save the final checkpoint, and release the GPU (`--abort` fails queued ops immediately).
-- `grad runs view TRAINER` — open the live trainer page in the web UI ([Opening pages in the web UI](#opening-pages-in-the-web-ui)).
+- `grad runs list --kind interactive [--search TEXT] [--limit N]` - list trainers newest first.
+- `grad runs get TRAINER [--ops N]` - print status, budget, latest checkpoint, and the newest `N` ops (default 20, max 200; `--json` outputs `{trainer, ops}`).
+- `grad runs stop TRAINER [--abort]` - drain pending ops, save the final checkpoint, and release the GPU (`--abort` fails queued ops immediately).
+- `grad runs view TRAINER` - open the live trainer page in the web UI ([Opening pages in the web UI](#opening-pages-in-the-web-ui)).
 
 ```text
 $ grad runs get grpo-math --ops 6

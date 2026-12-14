@@ -1,6 +1,6 @@
 # Architecture
 
-`grad` is a self-hostable training and evaluation platform built around one OpenAPI 3.1 contract (`spec/openapi.yaml`), stateless API replicas, and pull-based workers. Self-hosted and Gradiated Cloud run the exact same codebase — Cloud attaches auth, billing, and gateway adapters without forking.
+`grad` is a self-hostable training and evaluation platform built around one OpenAPI 3.1 contract (`spec/openapi.yaml`), stateless API replicas, and pull-based workers. Self-hosted and Gradiated Cloud run the exact same codebase - Cloud attaches auth, billing, and gateway adapters without forking.
 
 ## System overview
 
@@ -25,7 +25,7 @@ flowchart TB
 ### Control plane (`grad-server`)
 - **Stateless API replicas:** handle datasets, trace sources, secrets, runs, checkpoints, immutable artifacts, interactive trainers, evals, API keys, usage reporting, and the built-in Web UI. Any replica can serve any request or resume any SSE stream via `Last-Event-ID`.
 - **Strict request validation:** all public request bodies reject unknown keys (`422 unknown_field` with typo suggestions) and return `application/problem+json` errors with a `request_id`.
-- **Direct-to-storage data plane:** dataset uploads, checkpoints, and artifact downloads stream directly to/from object storage via checksum-bound presigned URLs — large payloads never buffer through API memory.
+- **Direct-to-storage data plane:** dataset uploads, checkpoints, and artifact downloads stream directly to/from object storage via checksum-bound presigned URLs - large payloads never buffer through API memory.
 
 ### Storage and state
 - **PostgreSQL 17** is the single source of truth for metadata, the job queue, run event streams, trainer op ordering, and the usage ledger. No ClickHouse, Temporal, or separate broker is required.
@@ -33,7 +33,7 @@ flowchart TB
 - **Optional Valkey / Redis (`REDIS_URL`)** fans out token-by-token SSE deltas (`GET /v1/trainers/{id}/ops/{op_id}/stream`) across multiple API replicas via Redis Streams. Without `REDIS_URL`, a single replica uses an in-memory stream bus.
 
 ### Workers and fair scheduling
-Workers never connect to Postgres or hold S3 credentials — they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.
+Workers never connect to Postgres or hold S3 credentials - they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.
 
 - **GPU trainer workers (`grad-trainer`):** execute managed recipes (`sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, `reward`) and interactive [Trainer sessions](TRAINER_API.md) (LoRA training + colocated vLLM/HF sampling).
 - **CPU import workers (`grad-trainer` with `import` kind):** ingest local files, Hugging Face datasets/benchmarks, external artifact uploads/imports, and scheduled observability source syncs (Langfuse, LangSmith, Braintrust, PostHog). Isolating imports on a separate pool keeps integration credentials off GPU pods.
@@ -42,7 +42,7 @@ Workers never connect to Postgres or hold S3 credentials — they poll `grad-ser
 
 ### Clients, environments, and serving boundary
 - **SDKs and CLI:** thin idiomatic clients (Python, TypeScript, Go, Rust, and the `grad` binary) built over code-generated OpenAPI transports.
-- **Client-side environments:** multi-turn tool agents, MCP servers, context compaction, `SnapshotProxy`, and agent evals (`mode="env"`) execute in your own process or CI — untrusted tool code never runs on `grad` workers ([ENVIRONMENTS.md](ENVIRONMENTS.md)).
+- **Client-side environments:** multi-turn tool agents, MCP servers, context compaction, `SnapshotProxy`, and agent evals (`mode="env"`) execute in your own process or CI - untrusted tool code never runs on `grad` workers ([ENVIRONMENTS.md](ENVIRONMENTS.md)).
 - **Serving boundary:** `grad` produces immutable, SHA-256-verified bundles under `artifacts/`. Self-hosted deployments download and serve them on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md); Gradiated Cloud reads the same prefix to serve published model versions.
 
 ## Failure modes and recovery

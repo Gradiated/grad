@@ -119,6 +119,9 @@ impl std::fmt::Debug for Profile {
 /// The parsed config file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ConfigFile {
+    /// Profile used when no `--profile` / `GRADIATED_PROFILE` is set (defaults to `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
     #[serde(flatten)]
@@ -574,9 +577,6 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
         }
     };
     let explicit_profile = non_empty(inputs.profile.clone()).or_else(|| env(ENV_PROFILE));
-    let profile_name = explicit_profile
-        .clone()
-        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
     let config_path = if inputs.ignore_file {
         None
     } else {
@@ -586,6 +586,10 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
         Some(p) => ConfigFile::load(p)?,
         None => ConfigFile::default(),
     };
+    let profile_name = explicit_profile
+        .clone()
+        .or_else(|| non_empty(file.default_profile.clone()))
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
     let profile = file.profiles.get(&profile_name).cloned();
     if explicit_profile.is_some() && profile.is_none() {
         let path = config_path
@@ -710,5 +714,38 @@ mod tests {
             missing_key_message("https://x"),
             "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
         );
+    }
+
+    #[test]
+    fn default_profile_is_used_when_no_explicit_profile() {
+        let dir = std::env::temp_dir().join(format!("grad-cfg-default-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = ConfigFile {
+            default_profile: Some("local".into()),
+            ..Default::default()
+        };
+        cfg.profiles.insert(
+            "local".into(),
+            Profile {
+                base_url: Some("http://127.0.0.1:18787".into()),
+                api_key: Some("grad_local_abc".into()),
+                ..Default::default()
+            },
+        );
+        cfg.save(&path).unwrap();
+
+        let resolved = resolve(&ConfigInputs {
+            config_path: Some(path.clone()),
+            ignore_env: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(resolved.profile, "local");
+        assert_eq!(resolved.base_url, "http://127.0.0.1:18787");
+        assert_eq!(resolved.api_key.as_deref(), Some("grad_local_abc"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

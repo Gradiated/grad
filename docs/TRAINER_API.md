@@ -2,7 +2,7 @@
 
 A **trainer** is an interactive LoRA session on a GPU worker that your code drives op by op: compute gradients with built-in or custom losses, step the optimizer, sample completions (synchronously or streaming), freeze snapshots for concurrent RL rollouts, save resumable state, and export immutable PEFT artifacts.
 
-Trainers run on the same `grad-server` queue, GPU workers, checkpoint registry, and artifact store as managed recipes — with full self-hosted parity (PostgreSQL + S3, plus optional Valkey/Redis for multi-replica token streaming).
+Trainers run on the same `grad-server` queue, GPU workers, checkpoint registry, and artifact store as managed recipes - with full self-hosted parity (PostgreSQL + S3, plus optional Valkey/Redis for multi-replica token streaming).
 
 ## Quickstart
 
@@ -66,10 +66,10 @@ Train-lane ops carry a client-assigned monotonic `seq` starting at `trainer.next
 | `forward` | `data`, `weights` (`current \| base \| initial \| snapshot:<seq>`), `temperature=1` | `{logprobs: Tensor[], loss?, loss_sum?, weight_sum?, metrics}` |
 | `optim_step` | `lr` (float or `"auto"`), `objective?` (`sft \| rl \| dpo`), `beta1=0.9`, `beta2=0.95`, `eps=1e-8`, `weight_decay=0`, `grad_clip_norm=1.0` | `{step, grad_norm, skipped, lr}`. `lr="auto"` resolves from `model.calibrated_lrs[objective]` (fails `422 uncalibrated_model` if uncalibrated). |
 | `sample` | `prompts` (`tokens`, `messages`, or `continue`), `num_samples=1`, `max_tokens`, `temperature=1`, `top_p=1`, `top_k?`, `top_logprobs?` (`0..20`), `prompt_logprobs?`, `stop?`, `seed?`, `stream?`, `weights?` | `{results: [{prompt_tokens, prompt_logprobs?, reset, samples: [{tokens, logprobs, top_logprobs?, text, finish_reason, message, parsed}]}]}` |
-| `snapshot` | *(none)* | `{snapshot: {seq, step}}` — freezes the adapter for concurrent sample-lane rollouts and `forward(weights="snapshot:<seq>")`. |
+| `snapshot` | *(none)* | `{snapshot: {seq, step}}` - freezes the adapter for concurrent sample-lane rollouts and `forward(weights="snapshot:<seq>")`. |
 | `save_state` | `name?`, `ttl_s?`, `metadata?` | `{checkpoint: {id, step, expires_at, metadata}}` |
-| `export` | `name?` | `{artifact}` — publishes an immutable `peft_lora` artifact. |
-| `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated, media?}]}` — exact tokenization and loss mask used by the worker. |
+| `export` | `name?` | `{artifact}` - publishes an immutable `peft_lora` artifact. |
+| `render` | `data: MessagesDatum[]` | `{data: [{tokens, weights, truncated, media?}]}` - exact tokenization and loss mask used by the worker. |
 
 ### Polling and token streaming
 
@@ -83,7 +83,7 @@ For RL rollouts and concurrent multi-turn generation, take an immutable **snapsh
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /v1/trainers/{id}/snapshot` | Enqueue a snapshot op (`lane: "train"`). Usable immediately as `pending` — sample calls wait until the snapshot lands. |
+| `POST /v1/trainers/{id}/snapshot` | Enqueue a snapshot op (`lane: "train"`). Usable immediately as `pending` - sample calls wait until the snapshot lands. |
 | `GET /v1/trainers/{id}/snapshots` | List snapshots (`pending`, `live`, `released`). |
 | `POST /v1/trainers/{id}/snapshots/{seq}/sample` | Submit a sample-lane op (`seq: null`) with `request_key` (idempotent) and `deadline_s` (default 900, max 3600). |
 | `DELETE /v1/trainers/{id}/snapshots/{seq}` | Release a snapshot immediately (fails queued samples on it with `snapshot_released`). |
@@ -116,7 +116,7 @@ To avoid resending media bytes on every turn of a multi-turn session, upload onc
 
 For multi-turn rollouts, pass `{continue: {tokens, messages, tools?, thinking?, preserve_thinking?}}` where `tokens` is the trajectory so far (ending on the model's end-of-turn token) and `messages` appends the new `tool`/`user` turns:
 
-- When the rendered template extends `tokens` byte-for-byte, the worker appends only the new turn tokens — preserving exact sampled token boundaries without re-tokenization.
+- When the rendered template extends `tokens` byte-for-byte, the worker appends only the new turn tokens - preserving exact sampled token boundaries without re-tokenization.
 - When the chat template rewrites history (for example, stripping prior `<think>` blocks unless `preserve_thinking: true` is set, or Gemma 4 reordering tool content), the worker renders fresh and returns `reset: true`, signaling your loop to start a new training segment.
 - Each sample returns a template-parsed `message` (`content`, `reasoning_content`, OpenAI-style `tool_calls`) and `parsed: bool`. Malformed tool calls return `parsed: false` with raw text in `content` so you can feed them to your environment and train on the mistake.
 
@@ -175,7 +175,7 @@ Every loss is an additive weighted sum over tokens: `loss = scale · Σ w · ter
 
 ### PyTorch `CustomLoss` (Python `grad-sdk[torch]`)
 
-Subclass `losses.CustomLoss` and compute any scalar PyTorch loss from per-token log-probs locally. The SDK runs `forward`, computes gradients via local autograd, and sends `forward_backward(loss=linear)` with exact per-token `coefficients` — no user code ever executes on GPU workers.
+Subclass `losses.CustomLoss` and compute any scalar PyTorch loss from per-token log-probs locally. The SDK runs `forward`, computes gradients via local autograd, and sends `forward_backward(loss=linear)` with exact per-token `coefficients` - no user code ever executes on GPU workers.
 
 ## Weight selectors and adapter hot-swap
 
@@ -187,11 +187,11 @@ Subclass `losses.CustomLoss` and compute any scalar PyTorch loss from per-token 
 `grad.distillation` builds per-token KL-shaped RL batches from student rollouts:
 
 - **Teacher scorers:** `TrainerTeacher(trainer, weights=...)` (zero extra GPU memory when sharing the student trainer), `SnapshotTeacher(snapshot)`, or `OpenAITeacher(base_url, model)` (same-tokenizer vLLM/SGLang `/v1/completions` with `echo=True, logprobs=1`).
-- **KL modes:** `reverse_kl` (default OPD), `forward_kl`, and `jsd` — with optional `clip_kl`, backward `discount`, `reward_weight` blending, and `teacher_messages_fn` / `teacher_tokens_fn` for privileged teacher context.
+- **KL modes:** `reverse_kl` (default OPD), `forward_kl`, and `jsd` - with optional `clip_kl`, backward `discount`, `reward_weight` blending, and `teacher_messages_fn` / `teacher_tokens_fn` for privileged teacher context.
 - **Drivers:**
-  - `OnPolicyDistiller` — student rolls out, teacher scores completion tokens.
-  - `PromptDistiller` — bakes a long `system_prompt` into the LoRA by scoring bare student rollouts under the full system prompt.
-  - `SelfDistiller` — SDFT: student rolls out on bare prompts while the teacher conditions on `hint_fn(prompt)` (solutions, rubrics, or demos).
+  - `OnPolicyDistiller` - student rolls out, teacher scores completion tokens.
+  - `PromptDistiller` - bakes a long `system_prompt` into the LoRA by scoring bare student rollouts under the full system prompt.
+  - `SelfDistiller` - SDFT: student rolls out on bare prompts while the teacher conditions on `hint_fn(prompt)` (solutions, rubrics, or demos).
 
 See [`examples/on_policy_distillation.py`](../examples/on_policy_distillation.py) and [`examples/README.md`](../examples/README.md).
 

@@ -10,7 +10,7 @@ All contributions are licensed under the [MIT License](LICENSE).
 
 You'll need Docker (the server tests and live SDK suites spin up throwaway Postgres and SeaweedFS containers) and the toolchains pinned in [`mise.toml`](mise.toml): Node, pnpm, Python, Go, Rust, Helm, and gitleaks.
 
-With [mise](https://mise.jdx.dev):
+With [mise](https://mise.jdx.dev) (make sure `mise` is activated in your shell, or prefix commands with `mise exec --`):
 
 ```bash
 git clone https://github.com/Gradiated/grad && cd grad
@@ -18,18 +18,21 @@ mise install
 pnpm -C server/api install --frozen-lockfile
 ```
 
-If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`):
+If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:
 
 ```bash
-scripts/install-jsonschema.sh
+mise exec -- scripts/install-jsonschema.sh
 ```
 
 To run the full local stack from your checkout instead of published images, build the CLI (`cargo build --bin grad`) and run:
 
 ```bash
 target/debug/grad local up --build
+export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
 target/debug/grad doctor
 ```
+
+Pass `-d` to run in the background without `mprocs`. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
 
 ## Repo layout
 

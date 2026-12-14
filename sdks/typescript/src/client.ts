@@ -104,7 +104,7 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   const envKey = readEnv("GRADIATED_API_KEY") ?? readEnv("GRAD_API_KEY");
   const covered = (options.baseURL ?? envURL) !== undefined && (options.apiKey ?? envKey) !== undefined;
   const path = options.configPath ?? defaultConfigPath();
-  const profile = covered && explicit === undefined ? undefined : await loadProfile(path, name);
+  const profile = covered && explicit === undefined ? undefined : await loadProfile(path, explicit);
   if (explicit !== undefined && profile === undefined) {
     throw new GradUsageError(
       `Profile '${name}' not found in ${path ?? "the grad config file"}; create it with \`grad login --profile ${name}\`.`,

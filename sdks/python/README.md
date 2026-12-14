@@ -123,7 +123,7 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
 
 ### Custom losses (`grad-sdk[torch]`)
 
-Subclass `losses.CustomLoss` to compute any differentiable PyTorch loss over per-token log-probs locally — no user code runs on GPU workers:
+Subclass `losses.CustomLoss` to compute any differentiable PyTorch loss over per-token log-probs locally - no user code runs on GPU workers:
 
 ```python
 import grad

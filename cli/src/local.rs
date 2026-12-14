@@ -24,7 +24,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::cli::{ComposeArgs, LocalCmd};
-use crate::commands::auth::save_profile;
+use crate::commands::auth::{save_profile, set_default_profile_if_unset};
 use crate::commands::{on_interrupt, Ctx};
 use crate::output::{CliError, CliResult, EXIT_AUTH, EXIT_USAGE};
 
@@ -1007,6 +1007,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     ));
                 }
             }
+            let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
             }
@@ -1020,11 +1021,22 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     profile
                 ));
             }
+            if made_default {
+                out.line(format!(
+                    "  Set '{}' as the default profile (run `grad login` anytime to switch to Cloud)",
+                    profile
+                ));
+            }
             let ui_url = format!("{}/", base_url);
             let playground_url = format!("{}/playground", base_url);
             out.line(format!(
-                "  Web UI: {}  (grad --profile {} ui opens it with the key filled in)",
-                ui_url, profile
+                "  Web UI: {}  ({} opens it with the key filled in)",
+                ui_url,
+                if is_default {
+                    "grad ui".to_string()
+                } else {
+                    format!("grad --profile {} ui", profile)
+                }
             ));
             out.line(format!("  Playground: {}", playground_url));
             out.line(format!("  API:        {}/v1", base_url));
@@ -1037,12 +1049,13 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                  Grafana are panes in `grad local up` (in a terminal, with mprocs).",
             );
             out.line("  Next:");
-            out.line(format!("    grad --profile {} models list", profile));
-            out.line(format!(
-                "    export GRADIATED_PROFILE={}   # use the local stack by default in this shell",
-                profile
-            ));
-            out.line("    grad doctor && python3 examples/rl_math.py --dry-run");
+            if !is_default {
+                out.line(format!(
+                    "    export GRADIATED_PROFILE={}   # use the local stack by default in this shell",
+                    profile
+                ));
+            }
+            out.line("    grad doctor && grad models list");
             out.line("    grad local down             # stop it (add --volumes to delete data)");
             out.done(&json!({
                 "base_url": base_url,

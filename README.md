@@ -40,7 +40,7 @@ You can run it locally (`grad local up`), self-host on Kubernetes, or use [Gradi
 
 ## Quickstart
 
-This quickstart trains a small model with `grad`. Prefer to run locally? Start a local stack with `grad local up` instead of `grad login` - see [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
+This quickstart trains a small model with `grad`. Prefer to run locally? See [local development](#local-development) - or [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
 
 ### 1. Install the CLI
 
@@ -272,13 +272,15 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 ### Local development
 
 ```bash
-grad local up      # start the stack in mprocs (one pane per service)
-grad local up -d   # start core services in the background (for CI, scripts or agents)
+grad local up                    # start the stack in mprocs (one pane per service)
+grad local up -d                 # start core services in the background (for CI, scripts or agents)
+export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
+grad doctor                      # verify the local stack and auth
 ```
 
-Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services.
+Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 
-Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) so you can run the full loop without a GPU on a test model, and runs a Web UI and Playground (`grad ui`).
+Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a Web UI and Playground (`grad ui`). To run the [quickstart](#quickstart) locally without a GPU, run `grad local up` instead of `grad login`, pass `--model test/tiny-qwen3` to `grad train`, and download the adapter with `grad artifacts download` (larger models also run on CPU when no GPU is available, but will be slow).
 
 ## SDKs and CLI
 

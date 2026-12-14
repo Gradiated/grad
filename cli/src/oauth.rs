@@ -1523,6 +1523,7 @@ async fn ensure_fresh_token_for(
         .or_else(|| env_non_empty(config::ENV_PROFILE));
     let profile_name = explicit_profile
         .clone()
+        .or_else(|| non_empty(file.default_profile.as_deref()).map(str::to_string))
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
     let Some(profile) = file.profiles.get(&profile_name).cloned() else {

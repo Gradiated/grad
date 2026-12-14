@@ -1,6 +1,6 @@
 # Cloud Mode
 
-Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. Everything described here is inactive unless `AUTH_MODE=cloud`, `BILLING_MODE=cloud`, or a `GRAD_CLOUD_*` variable is set — self-hosted deployments never read these settings.
+Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. Everything described here is inactive unless `AUTH_MODE=cloud`, `BILLING_MODE=cloud`, or a `GRAD_CLOUD_*` variable is set - self-hosted deployments never read these settings.
 
 ## Settings
 
@@ -203,7 +203,7 @@ Rolling back to a release before migration 0026 can't read integration credentia
 
 With `GRAD_SECRETS_KMS_KEY_ID`, each integration's credentials are envelope-encrypted (AES-256-GCM) under a unique KMS data key (`GenerateDataKey` with encryption context `{grad_workspace, grad_secret}`).
 
-- **Key rotation:** KMS automatic rotation works transparently. To migrate to a different KMS key, update `GRAD_SECRETS_KMS_KEY_ID` — background maintenance re-wraps data keys with `ReEncrypt` without re-encrypting ciphertext.
+- **Key rotation:** KMS automatic rotation works transparently. To migrate to a different KMS key, update `GRAD_SECRETS_KMS_KEY_ID` - background maintenance re-wraps data keys with `ReEncrypt` without re-encrypting ciphertext.
 - **Migrating from `GRAD_SECRETS_KEY`:** keep the local key in `GRAD_SECRETS_KEYS_OLD` while setting `GRAD_SECRETS_KMS_KEY_ID`. Existing secrets stay readable and re-seal onto KMS automatically; remove `GRAD_SECRETS_KEYS_OLD` once no rows reference a local key ID.
 - **Required IAM permissions:** `kms:GenerateDataKey`, `kms:Decrypt`, and `kms:ReEncrypt*`.
 

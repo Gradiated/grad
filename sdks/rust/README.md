@@ -82,7 +82,7 @@ Deleting an integration in use is `Error::Conflict` with `err.used_by()`; leavin
 
 ## Interactive trainers
 
-Drive a LoRA on a GPU op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). `client.trainers().create`, `resume`, and `session` return a `TrainerSession`. Each async op method submits the op in strict `seq` order and returns an `OpFuture` once queued — pipeline the next op before awaiting `.result().await`:
+Drive a LoRA on a GPU op by op ([docs/TRAINER_API.md](../../docs/TRAINER_API.md)). `client.trainers().create`, `resume`, and `session` return a `TrainerSession`. Each async op method submits the op in strict `seq` order and returns an `OpFuture` once queued - pipeline the next op before awaiting `.result().await`:
 
 ```rust,no_run
 use grad::{AdamW, ChatMessage, Datum, Loss, Prompt, SampleOptions, TrainerOptions};
