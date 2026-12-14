@@ -59,25 +59,22 @@ Use `grad login --device` over SSH or in containers.
 ### 3. Import a dataset
 
 ```bash
-grad datasets import hf dvgodoy/yoda_sentences \
-  --split train \
-  --column prompt=sentence \
-  --column completion=translation_extra
+grad datasets import hf gradiated/yoda --split train
 ```
 
-Let's pull in some Yoda sentences to train on. Much to learn, your model has. You can pull your own data in from integrations like Langfuse, Braintrust or PostHog.
+Let's pull in some Yoda conversations to train on. Much to learn, your model has. You can pull your own data in from integrations like Langfuse, Braintrust or PostHog.
 
 ### 4. See what training will cost
 
 ```bash
 grad train --plan \
-  --dataset yoda_sentences --name yoda --recipe sft \
+  --dataset yoda --name yoda --recipe sft \
   --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 2 --thinking off
 ```
 
 This training run will use the SFT recipe, we'll train a 0.8B parameter Qwen 3.5 model to talk like Yoda.
 
-The `--plan` flag gives you the configuration for the run (learning rate, training data size, estimated cost etc.). This run would cost $0.01, but it's covered from your free credits.
+The `--plan` flag gives you the configuration for the run (learning rate, training data size, estimated cost etc.). This run would cost about $0.02, covered from your free credits.
 
 ### 5. Train your model
 
@@ -85,7 +82,7 @@ Run the training job in your terminal, and watch the loss go down:
 
 ```bash
 grad train \
-  --dataset yoda_sentences --name yoda --recipe sft \
+  --dataset yoda --name yoda --recipe sft \
   --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 2 --thinking off \
   --max-cost-usd 1 --wait
 ```
@@ -126,10 +123,8 @@ from grad.recipes import SFTRecipe
 client = Grad(api_key=os.environ["GRADIATED_API_KEY"])
 
 dataset = client.datasets.from_hf(
-    "dvgodoy/yoda_sentences",
+    "gradiated/yoda",
     split="train",
-    prompt="sentence",
-    completion="translation_extra",
 )
 
 recipe = SFTRecipe(model="qwen/qwen3.5-0.8b", batch_size=8, epochs=2, thinking="off")
@@ -146,10 +141,8 @@ import { Grad, recipes } from "@gradiated/grad";
 
 const grad = new Grad({ apiKey: process.env.GRADIATED_API_KEY });
 
-const dataset = await grad.datasets.fromHf("dvgodoy/yoda_sentences", {
+const dataset = await grad.datasets.fromHf("gradiated/yoda", {
   split: "train",
-  prompt: "sentence",
-  completion: "translation_extra",
 });
 
 const params = {
@@ -170,10 +163,8 @@ await run.download("./yoda", { extract: true });
 ```go
 client := grad.NewClient(grad.WithAPIKey(os.Getenv("GRADIATED_API_KEY")))
 
-dataset, _ := client.Datasets.FromHF(ctx, "dvgodoy/yoda_sentences", grad.HFOptions{
-	Split:      "train",
-	Prompt:     "sentence",
-	Completion: "translation_extra",
+dataset, _ := client.Datasets.FromHF(ctx, "gradiated/yoda", grad.HFOptions{
+	Split: "train",
 })
 
 params := grad.RunParams{
@@ -198,7 +189,7 @@ use grad::{Client, CreateOptions, DownloadOptions, PlanRunRequest, RecipeKind, R
 let client = Client::builder().api_key(std::env::var("GRADIATED_API_KEY")?).build()?;
 
 let recipe = RecipeSpec::new(RecipeKind::Sft).model("qwen/qwen3.5-0.8b");
-let req = PlanRunRequest::new("yoda_sentences", "yoda", recipe).max_cost_usd(0.05);
+let req = PlanRunRequest::new("yoda", "yoda", recipe).max_cost_usd(0.05);
 println!("~${:.2}", client.runs().plan(&req).await?.estimated_cost_usd);
 
 let run = client.runs().create(&req, &CreateOptions::default()).await?;
