@@ -286,7 +286,7 @@ export const metrics = {
   }),
   cloudAuthLookups: counter(
     "grad_cloud_auth_lookups_total",
-    "Cloud: API-key lookups in the auth view, by result (found, not_found, inactive, error, stale: the view unreachable and the last answer reused).",
+    "Cloud API-key lookups by result (found, not_found, inactive, error or stale when the lookup fails and the last answer is reused).",
     ["result"],
   ),
   workerAuth: counter(

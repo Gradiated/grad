@@ -6,8 +6,8 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 
 | Setting | Needed for | What it does |
 | --- | --- | --- |
-| `AUTH_MODE=cloud` | auth | Validates API keys via the Cloud auth view and `grada_` access tokens via JWKS and the membership view. Disables `/v1/keys`. |
-| `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Read-only Postgres URL for the product database (`SELECT` on `auth_principals_v1` and `auth_members_v1` only). Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
+| `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. Disables `/v1/keys`. |
+| `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Postgres URL for the product database. The `grad_auth_reader` role needs schema usage and `EXECUTE` on the two lookup functions below. Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
 | `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
@@ -37,22 +37,33 @@ Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Servic
 
 ## Authentication
 
+Before deploying this client, install `public.grad_lookup_key_v1(bytea)` and
+`public.grad_lookup_member_v1(uuid, uuid)` in the product database and verify
+both calls as `grad_auth_reader`. With Cloud auth enabled, every server starts
+by running both lookups with synthetic inputs. Missing functions, insufficient
+permissions or an unreachable product database stop the replica before it
+accepts traffic. Grad never falls back to reading the views.
+Keep the previous view grants until every replica has served both lookup
+types and the rollback window has closed. Retire those grants through
+reviewed database maintenance. Restore them before reverting to a client
+that still reads the views.
+
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
-2. **`grada_` access tokens** verified locally against `GRAD_CLOUD_JWKS_URL`, then the member's role read from `auth_members_v1`.
+2. **`grada_` access tokens** verified locally against `GRAD_CLOUD_JWKS_URL`, then the member's role read with `public.grad_lookup_member_v1`.
 3. **Bare JWTs from `GRAD_CLOUD_JWT_ISSUER`**: today's training JWTs, by their own claims (`ws`, `role`), while `GRAD_CLOUD_LEGACY_USER_JWTS` is on (the cut-over); otherwise `401`. Never a worker lookup.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
-5. **`grad_` API keys** looked up against `auth_principals_v1`, unchanged.
+5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
 
 `Authorization: Bearer` wins over `x-api-key` (read only on the trainer endpoint routes).
 
-### API keys (`auth_principals_v1`)
+### API keys (`public.grad_lookup_key_v1`)
 
 ```sql
 SELECT api_key_id::text, org_id::text, org_slug, workspace_id::text,
        user_id::text, actor, role, status, scopes, expires_at
-  FROM auth_principals_v1 WHERE key_hash = $1   -- sha256(token), bytea
+  FROM public.grad_lookup_key_v1($1::bytea)   -- sha256(token), bytea
 ```
 
 - Missing or expired rows return `401`; non-`active` status returns `403 workspace_suspended`.
@@ -64,12 +75,12 @@ The product API issues them ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiate
 
 - `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
 - A user token has a UUID `sub`, UUID `ws` and `org`, the `training` scope and no `act`. Service tokens (`sub = service:<name>`) and delegated tokens (`act`) are refused on the public API.
-- The token carries no role. Each request reads the user's membership of `ws` from the product's read-only view, cached at most 15 s per replica, so a removed member loses access, and a demoted admin loses admin rights, within 15 s. A view outage answers `503 auth_unavailable` (no stale membership is served).
+- The token carries no role. Each request reads the user's membership of `ws` through the product's membership function, cached at most 15 s per replica, so a removed member loses access, and a demoted admin loses admin rights, within 15 s. A lookup outage answers `503 auth_unavailable` (no stale membership is served).
 
 ```sql
 SELECT user_id::text, workspace_id::text, organization_id::text,
        organization_slug, workspace_name, role, status
-  FROM auth_members_v1 WHERE user_id = $1::uuid AND workspace_id = $2::uuid
+  FROM public.grad_lookup_member_v1($1::uuid, $2::uuid)  -- user, workspace
 ```
 
 No row is `401`; `status` other than `active` (membership or organization inactive, workspace archived) is `403 workspace_suspended`; an `organization_id` other than the token's `org` is `401`.

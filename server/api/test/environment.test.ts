@@ -1,3 +1,4 @@
+import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 
 import { hashApiKey } from "../src/adapters.js";
@@ -7,6 +8,7 @@ import {
   parseEvalWorkerEnvironment,
   parseServerEnvironment,
 } from "../src/environment.js";
+import { startFakeCloudApi } from "./fixtures/fake-cloud-api.js";
 import { postgresUrl } from "./fixtures/postgres.js";
 import { s3Target } from "./fixtures/s3.js";
 
@@ -338,8 +340,44 @@ describe("parseServerEnvironment", () => {
 });
 
 describe("buildDependencies", () => {
+  it("stops Cloud startup when either product lookup is unavailable", async () => {
+    const product = await startFakeCloudApi({ databaseUrl: postgresUrl() });
+    const url = product.authDatabaseUrl as string;
+    const schema = new URL(url).searchParams.get("application_name");
+    const db = new pg.Pool({ connectionString: postgresUrl() });
+    const env = parseServerEnvironment({
+      ...DB,
+      AUTH_MODE: "cloud",
+      GRAD_CLOUD_AUTH_DATABASE_URL: url,
+      GRAD_CLOUD_JWKS_URL: "http://127.0.0.1:9/jwks.json",
+      GRAD_CLOUD_JWT_ISSUER: "https://api.example.com",
+    });
+    try {
+      expect(schema).toMatch(/^fake_product_[a-f0-9]{16}$/);
+      // A test role may own the schema or be a superuser. Raise PostgreSQL's
+      // permission error inside a STRICT function to check it actually runs.
+      await db.query(`
+        CREATE OR REPLACE FUNCTION ${schema}.grad_lookup_member_v1(uuid, uuid)
+        RETURNS SETOF ${schema}.members LANGUAGE plpgsql STRICT AS $$
+        BEGIN
+          RAISE insufficient_privilege USING MESSAGE = 'private database context';
+        END $$`);
+      await expect(buildDependencies(env)).rejects.toThrow(
+        "Cloud auth startup check failed for public.grad_lookup_member_v1(uuid, uuid): permission denied, verify schema USAGE and function EXECUTE",
+      );
+      await db.query(`DROP FUNCTION ${schema}.grad_lookup_key_v1(bytea)`);
+      await expect(buildDependencies(env)).rejects.toThrow(
+        "Cloud auth startup check failed for public.grad_lookup_key_v1(bytea): function missing",
+      );
+    } finally {
+      await db.end();
+      await product.close();
+    }
+  });
+
   it("wires local adapters, the trainer key and the eval endpoint flag", async () => {
     const s3 = s3Target();
+    const product = await startFakeCloudApi({ databaseUrl: postgresUrl() });
     const storage = {
       S3_BUCKET: s3.bucket,
       S3_ENDPOINT: s3.endpoint,
@@ -414,7 +452,7 @@ describe("buildDependencies", () => {
           DATABASE_URL: postgresUrl(),
           AUTH_MODE: "cloud",
           BILLING_MODE: "cloud",
-          GRAD_CLOUD_AUTH_DATABASE_URL: "postgres://127.0.0.1:9/product",
+          GRAD_CLOUD_AUTH_DATABASE_URL: product.authDatabaseUrl as string,
           GRAD_CLOUD_JWKS_URL: "http://127.0.0.1:9/jwks.json",
           GRAD_CLOUD_JWT_ISSUER: "https://api.example.com",
           GRAD_CLOUD_BILLING_URL: "http://127.0.0.1:9/billing",
@@ -445,7 +483,7 @@ describe("buildDependencies", () => {
       const cloudEnv = {
         DATABASE_URL: postgresUrl(),
         AUTH_MODE: "cloud",
-        GRAD_CLOUD_AUTH_DATABASE_URL: "postgres://127.0.0.1:9/product",
+        GRAD_CLOUD_AUTH_DATABASE_URL: product.authDatabaseUrl as string,
         GRAD_CLOUD_JWKS_URL: "http://127.0.0.1:9/jwks.json",
         GRAD_CLOUD_JWT_ISSUER: "https://api.example.com",
         CLOUD_INTERNAL_API_URL: "http://127.0.0.1:9",
@@ -500,6 +538,7 @@ describe("buildDependencies", () => {
       await noApi.store.close();
     } finally {
       process.env = saved;
+      await product.close();
     }
   });
 });

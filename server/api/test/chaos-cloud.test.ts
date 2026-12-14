@@ -333,7 +333,7 @@ describe("chaos: no capacity for an eval's model (503 capacity_unavailable)", ()
   });
 });
 
-describe("chaos: the product database (auth view) and the JWKS down", () => {
+describe("chaos: the product database (auth lookups) and the JWKS down", () => {
   let cloud: FakeCloudApi;
   let clock: ManualClock;
   let real: AuthView;

@@ -105,7 +105,7 @@ export const EnvironmentSchema = z.object({
    */
   GRAD_CLOUD_TRACES_ENABLED: booleanFlag("false"),
   ...EndpointShape,
-  /** AUTH_MODE=cloud: read-only connection to the product database's auth_principals_v1 view. */
+  /** AUTH_MODE=cloud: connection to the product database's auth lookup functions. */
   GRAD_CLOUD_AUTH_DATABASE_URL: optionalString,
   /** AUTH_MODE=cloud: the product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. */
   GRAD_CLOUD_JWKS_URL: optionalString,

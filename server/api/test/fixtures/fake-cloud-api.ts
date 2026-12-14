@@ -12,14 +12,14 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import pg from "pg";
+import "./fake-cloud-pg.js";
 
 /**
  * Test double for Gradiated Cloud, the product side of every contract in
  * docs/CLOUD_MODE.md, as real servers so grad's Cloud adapters run unmodified:
  *
- * - the auth view: `auth_principals_v1` in a throwaway Postgres schema
- *   (`authDatabaseUrl`), filled with `addKey`;
- * - the membership view `auth_members_v1` (filled with `addMember`);
+ * - key and member lookup functions in a throwaway Postgres schema
+ *   (`authDatabaseUrl`), filled with `addKey` and `addMember`;
  * - the product API's JWKS (ES256) and its tokens: `grada_` access tokens
  *   for users and services (docs/AUTH_TOKENS.md §4) and today's bare
  *   service JWTs (`aud` training) for grad's internal listener;
@@ -105,11 +105,11 @@ export interface FakeCloudApi {
   gatewayToken: string;
   /** GRAD_CLOUD_AUTH_DATABASE_URL (null without `databaseUrl`). */
   authDatabaseUrl: string | null;
-  /** Adds (or replaces) an API key in the auth view. */
+  /** Adds (or replaces) an API key in the test database. */
   addKey(token: string, key: FakeKey): Promise<void>;
-  /** Removes it from the view (revoked, member removed, org suspended...). */
+  /** Removes it from the test database (revoked, member removed, org suspended...). */
   removeKey(token: string): Promise<void>;
-  /** Adds (or replaces) a membership in `auth_members_v1`; returns the user id. */
+  /** Adds (or replaces) a membership in the test database; returns the user id. */
   addMember(member: FakeMember): Promise<string>;
   /** Removes the user from the workspace. */
   removeMember(userId: string, workspaceId: string): Promise<void>;
@@ -200,7 +200,7 @@ export interface FakeCloudApi {
 
 export interface FakeCloudOptions {
   serviceToken?: string;
-  /** A Postgres URL: the auth view lives in a throwaway schema there. */
+  /** Test Postgres URL with permission to create a schema. */
   databaseUrl?: string;
   /** Where gateway chat completions are forwarded (fake-openai); unset: echo. */
   gatewayUpstream?: string;
@@ -236,45 +236,50 @@ const b64url = (value: unknown): string =>
 const amountOf = (quantity: number, nanoPerMtok: number): number =>
   Number((BigInt(quantity) * BigInt(nanoPerMtok) + 500_000n) / 1_000_000n);
 
-const withSearchPath = (url: string, schema: string): string => {
-  const parsed = new URL(url);
-  parsed.searchParams.set("options", `-c search_path=${schema}`);
-
-  return parsed.toString();
-};
-
 const createAuthSchema = async (databaseUrl: string) => {
-  const schema = `fake_product_${randomBytes(5).toString("hex")}`;
+  const schema = `fake_product_${randomBytes(8).toString("hex")}`;
+  const url = new URL(databaseUrl);
+  url.searchParams.set("application_name", schema);
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
-  await pool.query(`CREATE SCHEMA ${schema}`);
-  await pool.query(
-    `CREATE TABLE ${schema}.api_keys (
-       digest bytea PRIMARY KEY, id uuid NOT NULL, org_id uuid NOT NULL,
-       org_slug text NOT NULL, workspace_id text NOT NULL, user_id uuid NOT NULL,
-       role text NOT NULL, status text NOT NULL, scopes text[], expires_at timestamptz)`,
-  );
-  await pool.query(
-    `CREATE TABLE ${schema}.members (
-       user_id uuid NOT NULL, workspace_id uuid NOT NULL, organization_id uuid NOT NULL,
-       organization_slug text NOT NULL, workspace_name text, role text NOT NULL,
-       status text NOT NULL, PRIMARY KEY (user_id, workspace_id))`,
-  );
-  await pool.query(
-    `CREATE VIEW ${schema}.auth_members_v1 WITH (security_barrier) AS
-       SELECT user_id, workspace_id, organization_id, organization_slug,
-              workspace_name, role, status
-         FROM ${schema}.members`,
-  );
-  // The product's view: only usable principals (here: every row).
-  await pool.query(
-    `CREATE VIEW ${schema}.auth_principals_v1 WITH (security_barrier) AS
-       SELECT digest AS key_hash, id AS api_key_id, org_id, org_slug, workspace_id,
-              user_id, 'key:' || id AS actor, role, status, scopes, expires_at
-         FROM ${schema}.api_keys`,
-  );
+  const drop = async () => {
+    try {
+      await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    } finally {
+      await pool.end();
+    }
+  };
+
+  try {
+    await pool.query(`
+      CREATE SCHEMA ${schema};
+      CREATE TABLE ${schema}.api_keys (
+        digest bytea PRIMARY KEY, id uuid NOT NULL, org_id uuid NOT NULL,
+        org_slug text NOT NULL, workspace_id uuid NOT NULL, user_id uuid NOT NULL,
+        role text NOT NULL, status text NOT NULL, scopes text[], expires_at timestamptz);
+      CREATE TABLE ${schema}.members (
+        user_id uuid NOT NULL, workspace_id uuid NOT NULL, organization_id uuid NOT NULL,
+        organization_slug text NOT NULL, workspace_name text, role text NOT NULL,
+        status text NOT NULL, PRIMARY KEY (user_id, workspace_id));
+      CREATE FUNCTION ${schema}.grad_lookup_member_v1(uuid, uuid)
+      RETURNS SETOF ${schema}.members LANGUAGE sql STABLE STRICT AS $$
+        SELECT * FROM ${schema}.members WHERE user_id = $1 AND workspace_id = $2
+      $$;
+      CREATE FUNCTION ${schema}.grad_lookup_key_v1(bytea)
+      RETURNS TABLE(api_key_id uuid, workspace_id uuid, org_id uuid, org_slug text,
+                    user_id uuid, actor text, role text, status text, scopes text[], expires_at timestamptz)
+      LANGUAGE sql STABLE STRICT AS $$
+        SELECT k.id, k.workspace_id, k.org_id, k.org_slug, k.user_id,
+               'key:' || k.id, k.role, k.status, k.scopes, k.expires_at
+          FROM ${schema}.api_keys AS k WHERE k.digest = $1
+      $$;
+    `);
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
 
   return {
-    url: withSearchPath(databaseUrl, schema),
+    url: url.toString(),
     add: async (token: string, key: FakeKey) => {
       await pool.query(
         `INSERT INTO ${schema}.api_keys VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9)
@@ -326,10 +331,7 @@ const createAuthSchema = async (databaseUrl: string) => {
         createHash("sha256").update(token).digest(),
       ]);
     },
-    drop: async () => {
-      await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-      await pool.end();
-    },
+    drop,
   };
 };
 

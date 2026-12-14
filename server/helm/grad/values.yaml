@@ -27,7 +27,7 @@ secrets:
   #   inference-api-key     key for evals.inferenceBaseUrl
   #   judge-api-key         key for evals.judgeBaseUrl
   #   cloud-service-token   Cloud: grad's bearer for the product's internal listener (billing, prices, eval versions, traces)
-  #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth view
+  #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth lookup functions
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
   #   redis-url             optional Redis/Valkey URL for ephemeral state, caches, pub/sub, and trainer SSE (`REDIS_URL`)
