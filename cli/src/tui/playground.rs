@@ -11,7 +11,11 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -418,7 +422,10 @@ impl Model {
         stopped: bool,
         now: Instant,
     ) {
-        let Some(active) = self.active.take().filter(|a| a.id == id) else {
+        if self.active.as_ref().is_none_or(|a| a.id != id) {
+            return;
+        }
+        let Some(active) = self.active.take() else {
             return;
         };
         let total_ms = now.saturating_duration_since(active.started_at).as_millis() as u64;
@@ -528,20 +535,36 @@ impl Model {
     }
 
     /// Build OpenAI Chat Completions `messages` payload for the current conversation
-    /// (excluding notices and the placeholder streaming assistant message).
+    /// with strictly alternating user/assistant roles: any prior user turn whose reply
+    /// failed or was stopped before producing text is skipped so chat templates never
+    /// receive consecutive user messages.
     pub fn api_messages(&self) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(sys) = &self.system_prompt {
             out.push(json!({"role": "system", "content": sys}));
         }
+        let mut pending_user: Option<&str> = None;
         for msg in &self.messages {
             match msg.role {
-                Role::User => out.push(json!({"role": "user", "content": msg.content})),
+                Role::User => {
+                    pending_user = Some(&msg.content);
+                }
                 Role::Assistant if !msg.streaming && !msg.content.is_empty() => {
-                    out.push(json!({"role": "assistant", "content": msg.content}))
+                    if let Some(user_text) = pending_user.take() {
+                        out.push(json!({"role": "user", "content": user_text}));
+                        out.push(json!({"role": "assistant", "content": msg.content}));
+                    }
+                }
+                Role::Assistant if msg.streaming => {
+                    if let Some(user_text) = pending_user.take() {
+                        out.push(json!({"role": "user", "content": user_text}));
+                    }
                 }
                 _ => {}
             }
+        }
+        if let Some(user_text) = pending_user {
+            out.push(json!({"role": "user", "content": user_text}));
         }
         out
     }
@@ -1542,7 +1565,7 @@ fn draw_composer(f: &mut Frame, area: Rect, m: &Model) {
     } else {
         Line::from(vec![
             Span::styled(" Message ", bold()),
-            Span::styled("─ Enter send · Shift+Enter newline · /help ", dim()),
+            Span::styled("─ Enter send · Ctrl-J newline · /help ", dim()),
         ])
     };
 
@@ -1992,45 +2015,73 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         .to_ascii_lowercase();
 
     if content_type.contains("text/event-stream") {
-        let mut buf = String::new();
+        // Buffer raw bytes until newline boundaries so multi-byte UTF-8 characters split
+        // across TCP chunks never corrupt into U+FFFD replacement characters.
+        let mut buf: Vec<u8> = Vec::new();
         let mut prompt_tokens = None;
         let mut completion_tokens = None;
         let mut saw_done = false;
 
+        let handle_line = |line_bytes: &[u8],
+                           prompt_tokens: &mut Option<u64>,
+                           completion_tokens: &mut Option<u64>,
+                           saw_done: &mut bool| {
+            let line = String::from_utf8_lossy(line_bytes);
+            let line = line.trim_end_matches('\r');
+            if let Some(data) = line.strip_prefix("data:") {
+                if let Some(chunk) = parse_sse_data(data) {
+                    if let Some(p) = chunk.prompt_tokens {
+                        *prompt_tokens = Some(p);
+                    }
+                    if let Some(c) = chunk.completion_tokens {
+                        *completion_tokens = Some(c);
+                    }
+                    if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
+                        let _ = tx.send(StreamEvent::Delta {
+                            id: gen_id,
+                            content: chunk.content,
+                            reasoning: chunk.reasoning,
+                        });
+                    }
+                    if chunk.done {
+                        *saw_done = true;
+                    }
+                }
+            }
+        };
+
         loop {
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = buf.find('\n') {
-                        let line = buf[..pos].trim_end_matches('\r').to_string();
-                        buf.drain(..=pos);
-                        if let Some(data) = line.strip_prefix("data:") {
-                            if let Some(chunk) = parse_sse_data(data) {
-                                if let Some(p) = chunk.prompt_tokens {
-                                    prompt_tokens = Some(p);
-                                }
-                                if let Some(c) = chunk.completion_tokens {
-                                    completion_tokens = Some(c);
-                                }
-                                if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
-                                    let _ = tx.send(StreamEvent::Delta {
-                                        id: gen_id,
-                                        content: chunk.content,
-                                        reasoning: chunk.reasoning,
-                                    });
-                                }
-                                if chunk.done {
-                                    saw_done = true;
-                                    break;
-                                }
-                            }
+                    buf.extend_from_slice(&bytes);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                        let line_bytes = &line_bytes[..line_bytes.len().saturating_sub(1)];
+                        handle_line(
+                            line_bytes,
+                            &mut prompt_tokens,
+                            &mut completion_tokens,
+                            &mut saw_done,
+                        );
+                        if saw_done {
+                            break;
                         }
                     }
                     if saw_done {
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    if !buf.is_empty() && !saw_done {
+                        handle_line(
+                            &buf,
+                            &mut prompt_tokens,
+                            &mut completion_tokens,
+                            &mut saw_done,
+                        );
+                    }
+                    break;
+                }
                 Err(err) => {
                     let _ = tx.send(StreamEvent::Failed {
                         id: gen_id,
@@ -2145,16 +2196,32 @@ fn copy_to_clipboard(text: &str) -> bool {
 
 // ---------------------------------------------------------------- driver
 
+struct BracketedPasteGuard;
+
+impl BracketedPasteGuard {
+    fn enter() -> Self {
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        Self
+    }
+}
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    }
+}
+
 /// Launch the interactive deploy playground on the alternate screen.
 /// Returns cleanly once the user presses `Esc` / `Ctrl-C` / `/exit`, restoring the terminal.
 pub async fn run(cfg: PlaygroundConfig) -> CliResult<()> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
+        .read_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| CliError::general("http_client_error", e.to_string()))?;
 
     let mut term = Term::enter()?;
+    let _paste_guard = BracketedPasteGuard::enter();
     let mut model = Model::new(cfg);
 
     let (ev_tx, mut ev_rx) = unbounded_channel::<Event>();
@@ -2274,11 +2341,15 @@ pub async fn run(cfg: PlaygroundConfig) -> CliResult<()> {
                         model.append_delta(id, &content, &reasoning, Instant::now());
                     }
                     StreamEvent::Done { id, prompt_tokens, completion_tokens } => {
-                        active_task = None;
+                        if model.active.as_ref().is_some_and(|a| a.id == id) {
+                            active_task = None;
+                        }
                         model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
                     }
                     StreamEvent::Failed { id, error } => {
-                        active_task = None;
+                        if model.active.as_ref().is_some_and(|a| a.id == id) {
+                            active_task = None;
+                        }
                         model.fail_turn(id, error);
                     }
                     StreamEvent::StreamingUnsupported => {
@@ -2551,5 +2622,30 @@ mod tests {
         m.input.set("/clear".into());
         assert_eq!(m.handle_key(key(KeyCode::Enter)), Action::None);
         assert!(m.messages.is_empty());
+    }
+
+    #[test]
+    fn stale_done_does_not_clear_active_turn_and_failed_turns_preserve_role_alternation() {
+        let mut m = Model::new(sample_config());
+        let t0 = Instant::now();
+
+        // Turn 1 fails before any output arrives.
+        let id1 = m.start_turn("first attempt".into(), t0);
+        m.fail_turn(id1, "HTTP 503".into());
+
+        // Turn 2 starts: stale Done(id1) must NOT clear Turn 2's active stream,
+        // and api_messages must only send [user("second attempt")] (no duplicate user roles).
+        let id2 = m.start_turn("second attempt".into(), t0);
+        m.finish_turn(id1, None, None, false, t0);
+        assert!(
+            m.is_streaming(),
+            "stale finish_turn must not clear active turn"
+        );
+        assert_eq!(m.active.as_ref().unwrap().id, id2);
+
+        let msgs = m.api_messages();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "second attempt");
     }
 }

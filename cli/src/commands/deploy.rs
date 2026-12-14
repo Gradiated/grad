@@ -502,12 +502,12 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         &a,
         &artifact,
         status,
-        tui::enabled(out.json, ctx.global.is_non_interactive()),
+        tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
         let (auth_token, auth_is_api_key) = if via_login {
             match deployments().playground_credential().await {
                 Ok(pg) if !pg.secret.trim().is_empty() => (Some(pg.secret), true),
-                _ => (ctx.login_token()?, false),
+                _ => (ctx.login_token().ok().flatten(), false),
             }
         } else {
             match c
@@ -534,7 +534,12 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             curl: curl.clone(),
             python: python.clone(),
         };
-        tui::playground::run(pg_cfg).await?;
+        if let Err(err) = tui::playground::run(pg_cfg).await {
+            out.warn(format!(
+                "interactive playground closed early: {}",
+                err.message
+            ));
+        }
     }
 
     let paint = Paint::for_out(out, ctx.global.plain);
@@ -570,6 +575,16 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         result["smoke"] = smoke;
     }
     out.done(&result)
+}
+
+fn is_ci_env() -> bool {
+    std::env::var("CI").ok().is_some_and(|v| {
+        !v.is_empty()
+            && !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "f" | "no" | "n" | "off"
+            )
+    })
 }
 
 fn is_chat_artifact(artifact: &Artifact) -> bool {
