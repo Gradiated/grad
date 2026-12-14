@@ -1,10 +1,9 @@
 <p align="center">
-  <a href="https://gradiated.com/docs/training/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/grad-wordmark-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/grad-wordmark.svg">
-      <img alt="GRAD Beta" src="docs/assets/grad-wordmark.svg" width="290">
-    </picture>
+  <a href="https://gradiated.com/docs/training/#gh-light-mode-only">
+    <img alt="GRAD Beta" src="docs/assets/grad-wordmark.svg" width="290">
+  </a>
+  <a href="https://gradiated.com/docs/training/#gh-dark-mode-only">
+    <img alt="GRAD Beta" src="docs/assets/grad-wordmark-dark.svg" width="290">
   </a>
 </p>
 
