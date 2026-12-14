@@ -24,8 +24,7 @@
   <a href="#quickstart"><b>Quickstart</b></a> ·
   <a href="#recipes"><b>Recipes</b></a> ·
   <a href="#interactive-trainers-and-rl"><b>Trainers &amp; RL</b></a> ·
-  <a href="#self-hosting"><b>Self-hosting</b></a> ·
-  <a href="https://gradiated.com/docs/reference/training-api/"><b>API</b></a>
+  <a href="#self-hosting"><b>Self-hosting</b></a>
 </p>
 
 <p align="center">
@@ -304,7 +303,6 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 | [Trainer API](https://gradiated.com/docs/training/trainer-api/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
 | [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
 | [Paper library](https://gradiated.com/papers/) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
-| [Training API reference](https://gradiated.com/docs/reference/training-api/) | HTTP endpoints, request schemas, and response formats |
 | [CLI reference](https://gradiated.com/docs/reference/cli/) | Commands for datasets, runs, trainers, integrations, and artifacts |
 
 ## Contributing

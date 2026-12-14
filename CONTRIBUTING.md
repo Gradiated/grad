@@ -1,16 +1,16 @@
 # Contributing to grad
 
-Thanks for helping. Bug reports, fixes, docs and new recipes are all welcome. For anything
-bigger than a small fix, open an issue first so we can agree on the shape before you write
-the code.
+Thanks for checking out the repo. Bug reports, fixes, docs improvements, and new cookbook examples are all welcome.
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+If you're thinking about a bigger change, [open an issue](https://github.com/Gradiated/grad/issues) first so we can talk through the idea before you spend time building it.
 
-## Setup
+All contributions are licensed under the [MIT License](LICENSE).
 
-You need Docker (the server tests and the live SDK suites start a throwaway Postgres
-and a SeaweedFS S3 container) and the toolchains pinned in [`mise.toml`](mise.toml): Node, pnpm, Python, Go,
-Rust and Helm. With [mise](https://mise.jdx.dev):
+## Getting set up
+
+You'll need Docker (the server tests and live SDK suites spin up throwaway Postgres and SeaweedFS containers) and the toolchains pinned in [`mise.toml`](mise.toml): Node, pnpm, Python, Go, Rust, Helm, and gitleaks.
+
+With [mise](https://mise.jdx.dev):
 
 ```bash
 git clone https://github.com/Gradiated/grad && cd grad
@@ -18,26 +18,76 @@ mise install
 pnpm -C server/api install --frozen-lockfile
 ```
 
-## Running the tests
-
-Run the checks for the parts you touched. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))
-runs all of them on every pull request.
+If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`):
 
 ```bash
-# grad-server (TypeScript)
-pnpm -C server/api format:check
-pnpm -C server/api check                 # typecheck + tests
+scripts/install-jsonschema.sh
+```
 
-# grad-trainer (Python, CPU torch)
+To run the full local stack from your checkout instead of published images, build the CLI (`cargo build --bin grad`) and run:
+
+```bash
+target/debug/grad local up --build
+target/debug/grad doctor
+```
+
+## Repo layout
+
+- `server/api/`: TypeScript control plane (`grad-server`)
+- `server/ui/`: React web console
+- `server/trainer/`: Python training worker and recipes (`grad-trainer`)
+- `server/helm/grad/`: Kubernetes Helm chart
+- `sdks/`: Python, TypeScript, Go, and Rust SDKs
+- `cli/`: Rust `grad` CLI
+- `auth/`: Internal token verification libraries (`auth/typescript` and `auth/rust`)
+- `spec/openapi.yaml`: Generated OpenAPI 3.1 contract
+- `examples/`: Cookbook scripts (`--dry-run` works offline)
+
+## Running tests
+
+You don't have to run everything locally; just test the parts you changed. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the full matrix on pull requests.
+
+The SDK and CLI live tests boot a real stack via [`tests/harness/stack.ts`](tests/harness/stack.ts), which needs Docker, `server/api` dependencies, and `scripts/install-jsonschema.sh`. Set `GRAD_SKIP_LIVE=1` when you just want a fast unit-test loop without Docker.
+
+### Server API
+
+```bash
+pnpm -C server/api format:check
+pnpm -C server/api check
+pnpm -C server/api build
+pnpm -C server/api openapi:check
+```
+
+### Web UI
+
+```bash
+pnpm -C server/ui install --frozen-lockfile
+pnpm -C server/ui check
+pnpm -C server/ui exec vite build
+pnpm -C server/ui build-storybook
+```
+
+To run the Playwright browser tests as well:
+
+```bash
+pnpm -C server/ui exec playwright install --with-deps --only-shell chromium
+pnpm -C server/ui e2e
+```
+
+### Trainer (Python, CPU torch)
+
+```bash
 python3 -m venv .venv-trainer
 .venv-trainer/bin/pip install --require-hashes --no-deps -r server/trainer/requirements-cpu.lock
 .venv-trainer/bin/pip install -r server/trainer/requirements-dev.txt
 (cd server/trainer && PYTHONPATH=. ../../.venv-trainer/bin/python -m unittest discover -s tests)
+```
 
-# Web UI
-pnpm -C server/ui install --frozen-lockfile
-pnpm -C server/ui check
+Once `.venv-trainer` is set up, export an absolute path from the repo root (`export GRAD_TRAINER_PYTHON="$PWD/.venv-trainer/bin/python"`) to run the torch-backed live tests in the SDKs and CLI too.
 
+### SDKs and CLI
+
+```bash
 # Python SDK
 pip install -e "sdks/python[dev]"
 python3 -m unittest discover -s sdks/python/tests
@@ -46,158 +96,119 @@ python3 -m unittest discover -s sdks/python/tests
 # TypeScript SDK
 pnpm -C sdks/typescript install --frozen-lockfile
 pnpm -C sdks/typescript check
-pnpm -C sdks/typescript test:live        # boots tests/harness/stack.ts (needs Docker and server/api node_modules)
+pnpm -C sdks/typescript test:live
 
 # Go SDK
 (cd sdks/go && gofmt -l . && go vet ./... && go test ./...)
 
-# Rust SDK and CLI
-cargo fmt --check --package grad-cli
+# Rust SDK, CLI, and gradiated-auth
+cargo fmt --check --package grad-cli --package gradiated-auth
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-
-# Helm chart
-helm lint server/helm/grad --strict --set storage.s3Bucket=lint --set secrets.databaseUrl=postgres://grad:x@postgres:5432/grad
-
-# Version consistency, docs snippets, cookbook dry-runs & secret scan
-scripts/bump-version --check
-python3 scripts/check-docs-snippets.py --docs README.md --compile
-for f in examples/*.py; do python3 "$f" --dry-run; done
-gitleaks git --staged --redact
 ```
 
-The SDK and CLI live suites boot a real stack from [`tests/harness/stack.ts`](tests/harness/stack.ts).
-To run the whole thing by hand from your checkout, use `grad local up --build` followed by `grad doctor`.
+### Internal auth libraries
 
-## Changing the API
-
-[`spec/openapi.yaml`](spec/openapi.yaml) is the wire contract, and it is generated, never
-edited by hand. The routes in `server/api` are the source; the four SDK transports are
-generated from the spec:
+If you touch `auth/`:
 
 ```bash
-pnpm -C server/api openapi:generate      # server/api -> spec/openapi.yaml
-node scripts/generate-sdks.mjs           # spec -> Python, TypeScript, Go and Rust transports
+pnpm -C auth/typescript install --frozen-lockfile
+pnpm -C auth/typescript vectors:check
+pnpm -C auth/typescript check
+pnpm -C auth/typescript dist:check
+cargo test --locked -p gradiated-auth --all-features
 ```
 
-Commit the regenerated files with your change. CI fails if either is out of date
-(`pnpm -C server/api openapi:check` and `node scripts/generate-sdks.mjs --check`). A new
-endpoint usually also needs a hand-written method in each SDK and the CLI, plus a wire fixture
-in `tests/fixtures/wire/`, so the four SDKs stay at parity.
+`auth/typescript/dist/` is committed for git-dependency consumers, so run `pnpm -C auth/typescript build` if you change `auth/typescript/src/`.
 
-`scripts/codegen/agent-tools.mjs` selects which public operations appear in the shared
-CLI and MCP training catalog. The same codegen check covers the catalog.
-Use `node scripts/generate-sdks.mjs --agent-tools` to export its JSON for the
-hosted MCP in `Gradiated/gradiated`.
+### Helm chart
 
-Two rules hold everywhere:
-
-- Self-hosted `grad` needs only PostgreSQL and S3-compatible storage. Cloud-only features
-  go through the narrow auth, billing and traces adapters, never as a hard dependency.
-- Never commit credentials, API keys or customer data, including in test fixtures.
-
-## Bundled CLI documentation
-
-Run `node scripts/bundle-cli-docs.mjs` after changing an article under `docs/`.
-To refresh the public website articles, build and prerender the website in the
-`Gradiated/gradiated` checkout, then pass its Markdown output directory:
-
-```sh
-node scripts/bundle-cli-docs.mjs --website /path/to/gradiated/product/website/dist/docs
+```bash
+helm lint server/helm/grad --strict --set storage.s3Bucket=lint --set secrets.databaseUrl=postgres://grad:x@postgres:5432/grad
 ```
 
-Commit the generated JSON under `cli/docs/` with the source update. Cargo packs
-it into the CLI, including builds from a published crate.
+If you edit Prometheus alert rules, run `tests/helm/alerts.sh`.
+
+### Repo-wide checks
+
+These run in CI:
+
+```bash
+scripts/bump-version --check
+node scripts/bundle-cli-docs.mjs --check
+gitleaks git --no-banner --redact --verbose   # or --staged for a quick pre-commit check
+```
+
+A couple of extra local checks (not run in CI) that are handy if you edit docs or cookbook scripts:
+
+```bash
+python3 scripts/check-docs-snippets.py --docs README.md --compile   # needs sdks/typescript installed
+for f in examples/*.py; do python3 "$f" --dry-run; done             # needs grad-sdk installed
+```
+
+## Changing the API and generated files
+
+[`spec/openapi.yaml`](spec/openapi.yaml) is generated from the routes in `server/api`, and the four SDK transport clients are generated from that spec. Don't edit the generated files by hand. After changing API routes or schemas, regenerate them and commit the diff:
+
+```bash
+pnpm -C server/api openapi:generate
+node scripts/generate-sdks.mjs
+```
+
+CI checks both with `pnpm -C server/api openapi:check` and `node scripts/generate-sdks.mjs --check` (and runs `node --test scripts/generate-sdks.test.mjs`).
+
+If you add a new endpoint, you'll usually also want a hand-written method in each SDK and the CLI, plus a wire fixture in `tests/fixtures/wire/` so all four SDKs stay in sync.
+
+A few other generated files to watch out for:
+
+- `scripts/codegen/agent-tools.mjs` picks which public operations go into the shared CLI and MCP catalog (`sdks/rust/src/agent-tools.json`), covered by the same `generate-sdks.mjs` check. Maintainers can export the JSON for the hosted MCP with `node scripts/generate-sdks.mjs --agent-tools`.
+- If you add or change Prometheus metrics in `server/api/src/telemetry/metrics.ts`, run `pnpm -C server/api metrics:docs` to update `docs/METRICS.md`.
+- If you edit anything under `docs/`, run `node scripts/bundle-cli-docs.mjs` and commit the updated JSON in `cli/docs/`. Maintainers refreshing website articles can pass `--website /path/to/gradiated/product/website/dist/docs`.
+
+## Ground rules
+
+- Keep self-hosting simple. A single-replica self-hosted `grad` setup should only need PostgreSQL and S3-compatible storage (multi-replica API deployments also need Valkey or Redis via `REDIS_URL`). Cloud-only features stay behind the auth, billing, deploy, and traces adapters and should never become a hard dependency.
+- Never commit credentials, API keys, or customer data, including in test fixtures.
 
 ## Pull requests
 
-- Keep each pull request to one change, and add or update tests with it.
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org):
-  `fix(sdk-go): ...`, `feat(api): ...`, `docs(readme): ...`. Scopes in use include `api`,
-  `trainer`, `codegen`, `cli`, `sdk-python`, `sdk-ts`, `sdk-go` and `sdk-rust`.
-- Add a line under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) for anything a user would
-  notice.
-- Pin any new GitHub Action to a full commit SHA with a version comment
-  (`uses: actions/checkout@<sha> # v7.0.1`). [pinact](https://github.com/suzuki-shunsuke/pinact)
-  does this for you: `pinact run`.
+- Keep each PR focused on one change, with tests for what you added or fixed.
+- We generally use [Conventional Commits](https://www.conventionalcommits.org) (`fix(sdk-go): ...`, `feat(api): ...`, `docs: ...`). Common scopes are `api`, `trainer`, `ui`, `codegen`, `cli`, `helm`, `sdk-python`, `sdk-ts`, `sdk-go`, and `sdk-rust`.
+- If your change is something users will notice, add a short bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+- Any new or updated GitHub Action in `.github/workflows/` needs to be pinned to a full commit SHA with a version comment (like `uses: actions/checkout@<sha> # v7.0.1`). Running `pinact run` with [pinact](https://github.com/suzuki-shunsuke/pinact) does this for you.
+
+If you're contributing from a fork, CI workflows wait for a maintainer to approve them before running, so don't worry if checks look paused at first. We'll kick them off as soon as we see the PR.
 
 ## Releasing
 
-Every package (server, trainer, Helm chart, the four SDKs and the CLI) ships with the same
-version. To release `0.3.0`:
+*(Maintainers)*
 
-1. Set the version everywhere and turn `## Unreleased` into the `0.3.0` section:
+The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. To cut a release, say `0.4.0`:
 
-   ```bash
-   scripts/bump-version 0.3.0
-   ```
-
-   Edit the new CHANGELOG section if it needs it, then commit it to `main` as
-   `chore: release v0.3.0`.
-
-2. Tag that commit on `main` and push the tag:
+1. Bump the version everywhere and roll `## Unreleased` into the new section in `CHANGELOG.md`:
 
    ```bash
-   git tag -a v0.3.0 -m v0.3.0 && git push origin v0.3.0
+   scripts/bump-version 0.4.0
    ```
 
-3. [`release.yml`](.github/workflows/release.yml) checks that the tagged commit is on `main`
-   and that the tag matches every version field, builds the Python sdist and wheel and the CLI
-   binaries, then publishes, with no approval step (pushing the tag is the decision to release):
+   Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
-   - `grad-sdk` to PyPI and `@gradiated/grad` to npm (with provenance),
-   - `grad-sdk`, then `grad-cli`, to crates.io,
-   - the Go module, by pushing the tag `sdks/go/v0.3.0` (Go modules in a subdirectory are
-     versioned by tags with that prefix, so users run `go get github.com/Gradiated/grad/sdks/go@v0.3.0`),
-   - `docker.io/gradiated/grad-server` and `docker.io/gradiated/grad-trainer` (`0.3.0` for CPU,
-     `0.3.0-gpu` for CUDA), also pushed to `ghcr.io/gradiated/`, with SBOM and provenance
-     attestations, through
-     [`images.yml`](.github/workflows/images.yml), the workflow that also publishes `main` and
-     `sha-<7>` on every push to `main`,
-   - the Helm chart to `oci://ghcr.io/gradiated/charts/grad`.
+2. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
 
-   Once the images and the chart are out, it creates the GitHub Release with the CHANGELOG
-   notes, the CLI archives, the Python distributions, the chart and `sha256sums.txt`, then
-   updates `Formula/grad.rb` in [Gradiated/homebrew-tap](https://github.com/Gradiated/homebrew-tap)
-   with the archives' SHA-256 (`scripts/homebrew-formula`, pushed with the
-   `HOMEBREW_TAP_DEPLOY_KEY` deploy key).
+   ```bash
+   git fetch origin main
+   git tag -a v0.4.0 <release-commit-sha> -m v0.4.0 && git push origin v0.4.0
+   ```
 
-A version with a suffix, like `0.3.0-rc.1`, is a prerelease: the images don't move `latest`
-and the GitHub Release is marked as a prerelease. On npm, 0.x pre-releases still get the
-`latest` dist-tag, so `npm i @gradiated/grad` installs the newest alpha; from 1.0 on a
-pre-release gets `next`.
+3. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) right away with no manual approval step, so only push a tag you mean to ship. It checks that the commit is on `main` and all version fields match, builds the Python distributions and CLI binaries, and publishes:
 
-The registry jobs (PyPI, npm, crates.io, Go) don't wait for each other, and the GitHub Release
-and Homebrew don't wait for them: a registry that rejects the upload fails the run but holds
-nothing else back. Fix the cause and re-run the failed jobs; jobs that already succeeded don't
-run again. Registries never accept the same version twice, so a broken release is fixed
-with a new patch version, not by moving the tag.
+   - `grad-sdk` to PyPI and `@gradiated/grad` to npm (Trusted Publishing)
+   - `grad-sdk`, then `grad-cli`, to crates.io (Trusted Publishing)
+   - the Go module by tagging `sdks/go/v0.4.0`
+   - `docker.io/gradiated/grad-server` and `docker.io/gradiated/grad-trainer` (`0.4.0` for CPU, `0.4.0-gpu` for CUDA), mirrored to `ghcr.io/gradiated/`, with SBOM and provenance attestations via [`.github/workflows/images.yml`](.github/workflows/images.yml) (pushes to `main` also publish `main` / `sha-<7>` and sync Docker Hub overviews from `deploy/dockerhub/`)
+   - the Helm chart to `oci://ghcr.io/gradiated/charts/grad`
+   - the GitHub Release (with changelog notes, CLI archives, Python packages, Helm chart, and `sha256sums.txt`) and `Formula/grad.rb` in [Gradiated/homebrew-tap](https://github.com/Gradiated/homebrew-tap)
 
-### Repository settings
+A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
 
-These are configured on GitHub, not in this repository:
-
-- Only `v*` tags may deploy to the `release` environment. It has no required reviewers, so a
-  pushed tag publishes at once; only push one for a commit you mean to ship.
-- `main` blocks force pushes and deletion. It doesn't require pull request reviews or status
-  checks yet: commits land on `main` directly, and CI runs after each push.
-
-### One-time setup
-
-- PyPI: a trusted publisher for `grad-sdk` (repository `Gradiated/grad`, workflow
-  `release.yml`, environment `release`). PyPI allows this before the project exists.
-- npm and crates.io only allow a trusted publisher on a package that already exists. For the
-  first release, add `NPM_TOKEN` and `CARGO_REGISTRY_TOKEN` as secrets of the `release`
-  environment. Afterwards, configure trusted publishing for `@gradiated/grad`, `grad-sdk` and
-  `grad-cli` with the same workflow and environment, then delete both secrets. The crates.io
-  job tries Trusted Publishing first and falls back to `CARGO_REGISTRY_TOKEN`, which needs the
-  `publish-update` scope for every release after the first.
-- Docker Hub: the `gradiated` organization's public repositories `grad-server` and
-  `grad-trainer`, and the repository secrets `DOCKERHUB_USERNAME` (`gradiated`, the
-  organization name, for an organization access token) and `DOCKERHUB_TOKEN` (an organization
-  access token with Image Pull and Push). Pushes to `main` also sync each repository's overview
-  from [`deploy/dockerhub/`](deploy/dockerhub); that step only warns if the token can't edit
-  repositories.
-- GHCR: after the first push, make `grad-server`, `grad-trainer` and `charts/grad` public and
-  connect them to this repository. They are private for now (the organization doesn't allow
-  public packages yet), so the docs name only Docker Hub; don't advertise GHCR until they are.
+The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag.
