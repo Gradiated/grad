@@ -1,3 +1,3 @@
 """Single source of the ``grad-sdk`` version (read by pyproject.toml and the User-Agent)."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"

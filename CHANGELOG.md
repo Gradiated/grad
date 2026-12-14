@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.4.2] - 2026-12-14
+
+- **Interactive `grad deploy` playground:** deploying a chat-capable model in an interactive terminal now opens a live streaming chat playground (with TTFT/tok/s telemetry, starter prompts, slash commands, and a quick-use inspector); press `Esc` to exit and print copyable `curl` and Python snippets. Works out of the box with `grad login` sessions via `POST /v1/deployments/playground-credential`. [#164](https://github.com/Gradiated/grad/pull/164)
+- **Global `--non-interactive` flag:** pass `--non-interactive` (or set `GRAD_NON_INTERACTIVE=1`) on any command — or `--no-playground` on `grad deploy` — to disable interactive TUIs, playgrounds, and prompts for scripts and agents. [#164](https://github.com/Gradiated/grad/pull/164)
+
 ## [0.4.1] - 2026-12-14
 
 - **Smoother local quickstart:** `grad local up` now sets `local` as the default CLI/SDK profile when no default profile exists yet (cleared automatically when you later run `grad login`), the trainer emits a warning event (`Running on CPU since no GPU available, training will be slow.`) when training non-test models on CPU, and the quickstart/local setup docs guide CPU users to `test/tiny-qwen3` and `export GRADIATED_PROFILE=local`.
