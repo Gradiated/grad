@@ -22,7 +22,15 @@ const jobsOf = (text) => {
 };
 
 // What a job could publish with: any write permission (an OIDC token included) or a secret.
-const PRIVILEGED = /^\s+[a-z-]+: write\s*$|permissions: write-all|\bsecrets\.[A-Z]|secrets: inherit/m;
+const PRIVILEGED = /^\s+[a-z-]+: write\s*(#.*)?$|permissions: write-all|\bsecrets\.[A-Z]|secrets: inherit/m;
+
+test("the guard sees every way a job can be given something to publish with", () => {
+  for (const line of ["      id-token: write", "      packages: write # push", "    permissions: write-all", "    secrets: inherit", "          password: ${{ secrets.DOCKERHUB_TOKEN }}"]) {
+    assert.match(`  job:\n${line}\n`, PRIVILEGED, line);
+  }
+
+  assert.doesNotMatch("  job:\n    permissions:\n      contents: read\n      GH_TOKEN: ${{ github.token }}\n", PRIVILEGED);
+});
 
 test("release.yml only runs by hand, never from a tag or a push", () => {
   const text = read("release.yml");
@@ -104,11 +112,16 @@ test("scripts/release-tag creates a tag once and refuses to move it", (t) => {
     spawnSync(path.join(root, "scripts/release-tag"), args, {
       cwd: work,
       encoding: "utf8",
-      env: { PATH: process.env.PATH, GITHUB_SHA: sha, GITHUB_REPOSITORY: "example/example", RELEASE_TAG_REMOTE: remote },
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_SHA: sha,
+        GITHUB_REPOSITORY: "example/example",
+        RELEASE_TAG_REMOTE: remote,
+        RELEASE_TAG_RETRY_SECONDS: "0",
+      },
     });
   const remoteTag = (tag) => git(remote, "rev-parse", `refs/tags/${tag}^{commit}`);
 
-  assert.equal(releaseTag(first, "--check", "v1.0.0").status, 0);
   assert.equal(releaseTag(first, "--check-unused", "v1.0.0").status, 0);
   assert.equal(git(remote, "tag", "--list"), "", "the checks create nothing");
 
@@ -122,13 +135,11 @@ test("scripts/release-tag creates a tag once and refuses to move it", (t) => {
   assert.equal(remoteTag("v1.0.0"), first);
 
   assert.equal(releaseTag(first, "v1.0.0").status, 0, "re-running on the same commit is a no-op");
-  assert.equal(releaseTag(first, "--check", "v1.0.0").status, 0);
   assert.equal(releaseTag(first, "--check-unused", "v1.0.0").status, 1, "a new run of a released version");
 
   const moved = releaseTag(second, "v1.0.0");
   assert.equal(moved.status, 1);
   assert.match(moved.stdout, /already points at/);
-  assert.equal(releaseTag(second, "--check", "v1.0.0").status, 1);
   assert.equal(remoteTag("v1.0.0"), first);
 
   // A tag a maintainer pushed by hand is annotated; its commit is what counts.

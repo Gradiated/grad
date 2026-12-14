@@ -2,7 +2,6 @@
 # Create a release tag at the commit being released. Run by .github/workflows/release.yml.
 #
 #     scripts/release-tag v0.4.0                  push the tag at $GITHUB_SHA
-#     scripts/release-tag --check v0.4.0          only fail if it already points at another commit
 #     scripts/release-tag --check-unused v0.4.0   only fail if it exists at all
 #
 # Safe to re-run: a tag already at $GITHUB_SHA is left alone, a tag anywhere else is an error
@@ -15,12 +14,12 @@ set -euo pipefail
 
 mode=push
 case "${1:-}" in
-  --check | --check-unused)
+  --check-unused)
     mode="${1#--}"
     shift
     ;;
 esac
-tag="${1:?usage: scripts/release-tag [--check | --check-unused] <tag>}"
+tag="${1:?usage: scripts/release-tag [--check-unused] <tag>}"
 : "${GITHUB_SHA:?}" "${GITHUB_REPOSITORY:?}"
 
 if [ -n "${RELEASE_TAG_REMOTE:-}" ]; then
@@ -72,10 +71,14 @@ elif [ "$mode" != "push" ]; then
 else
   git push "$remote" "$GITHUB_SHA:refs/tags/$tag"
   # push resolves its destination loosely too (an existing refs/tags/refs/tags/<tag> would take
-  # it), so don't report a tag that isn't there.
-  if [ "$(tag_commit)" != "$GITHUB_SHA" ]; then
-    echo "::error::The push did not leave $tag at $GITHUB_SHA."
-    exit 1
-  fi
-  echo "Pushed $tag at $GITHUB_SHA"
+  # it), so don't report a tag that isn't there. A few tries, in case the read lags the push.
+  for attempt in 1 2 3 4 5; do
+    if [ "$(tag_commit)" = "$GITHUB_SHA" ]; then
+      echo "Pushed $tag at $GITHUB_SHA"
+      exit 0
+    fi
+    if [ "$attempt" != 5 ]; then sleep "${RELEASE_TAG_RETRY_SECONDS:-3}"; fi
+  done
+  echo "::error::The push did not leave $tag at $GITHUB_SHA."
+  exit 1
 fi

@@ -22,9 +22,10 @@ on:
 permissions: {}
 
 concurrency:
-  # Per ref, so a run started on another branch (which fails its first check) can't take the
-  # place of a release from main that is waiting its turn.
-  group: release-${{ github.ref }}
+  # Per ref and version: GitHub keeps one waiting run per group, so a run started on another
+  # branch (which fails its first check) or for another version must not take the place of a
+  # release that is waiting its turn.
+  group: release-${{ github.ref }}-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
@@ -79,17 +80,16 @@ jobs:
           name: release-notes
           path: release-notes.md
 
-      # Fail now, not after the builds and half the registries: a first attempt needs both tags
-      # unused, so starting an already released version again can't re-push its images. Re-running
-      # the failed jobs of a release only needs them not to be on another commit.
+      # Fail now, not after the builds and half the registries: both tags must be unused, so
+      # starting an already released version again can't re-push its images. To finish a release
+      # that failed part-way, re-run its failed jobs; that doesn't run this job again.
       - name: The version's tags are free
         env:
           VERSION: ${{ steps.version.outputs.version }}
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ github.run_attempt == 1 && '--check-unused' || '--check' }}
         run: |
-          scripts/release-tag "$MODE" "v$VERSION"
-          scripts/release-tag "$MODE" "sdks/go/v$VERSION"
+          scripts/release-tag --check-unused "v$VERSION"
+          scripts/release-tag --check-unused "sdks/go/v$VERSION"
 
   python-build:
     name: Build the Python SDK
