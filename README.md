@@ -220,11 +220,11 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 | [`RouterRecipe`](https://gradiated.com/docs/training/recipes/router/) | Picks the cheapest model that meets your quality bar | Prompts + scores, or a `Judge` |
 | [`DecisionModelRecipe`](https://gradiated.com/docs/training/recipes/decision-model/) | Calibrated answers to structured SystemOne questions (`grad deploy` ready) | State + questions + `expected_output` |
 | [`SFTRecipe`](https://gradiated.com/docs/training/recipes/sft/) | Supervised LoRA fine-tune | Chat messages or `prompt` + `completion` |
-| [`DPORecipe`](https://gradiated.com/docs/training/recipes/dpo/) | Preference-aligned LoRA | `prompt` + `chosen` + `rejected` |
-| [`GRPORecipe`](https://gradiated.com/docs/training/recipes/rl-agents/) | Verifiable RL with deterministic validators | Prompts + `expected_output` |
-| [`CartridgeRecipe`](https://gradiated.com/docs/training/recipes/cartridges/) | PrefixKV cartridge replacing a long system prompt | Static `Context` + prompts |
-| [`EmbeddingRecipe`](https://gradiated.com/docs/training/recipes/embeddings/) | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
-| [`DistillRecipe`](https://gradiated.com/docs/training/recipes/distillation/) | Small LoRA student trained from a larger teacher | Prompts + `teacher` model |
+| `DPORecipe` *(coming soon)* | Preference-aligned LoRA | `prompt` + `chosen` + `rejected` |
+| `GRPORecipe` *(coming soon)* | Verifiable RL with deterministic validators | Prompts + `expected_output` |
+| `CartridgeRecipe` *(coming soon)* | PrefixKV cartridge replacing a long system prompt | Static `Context` + prompts |
+| `EmbeddingRecipe` *(coming soon)* | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
+| `DistillRecipe` *(coming soon)* | Small LoRA student trained from a larger teacher | Prompts + `teacher` model |
 
 ## Interactive trainers and RL
 
