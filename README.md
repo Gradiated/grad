@@ -1,10 +1,6 @@
 <p align="center">
   <a href="https://gradiated.com/docs/training/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/grad-wordmark-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="docs/assets/grad-wordmark.svg">
-      <img alt="GRAD Beta" src="docs/assets/grad-wordmark.svg" width="290">
-    </picture>
+    <img alt="GRAD Beta" src="docs/assets/grad-logo-readme.svg" width="320">
   </a>
 </p>
 
