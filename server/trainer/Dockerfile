@@ -16,7 +16,7 @@ COPY requirements-cpu.lock ./
 RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements-cpu.lock
 COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
-# --no-build-isolation: build with the setuptools pinned in the lock file above, not whatever
+# --no-build-isolation: build with the setuptools pinned in requirements-cpu.lock, not whatever
 # PyPI serves at build time.
 RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 USER 10001:10001
@@ -57,8 +57,8 @@ COPY requirements-vllm.lock ./
 RUN /opt/vllm-venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r requirements-vllm.lock
 COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
-# --no-build-isolation: build with the setuptools pinned in the lock file above, not whatever
-# PyPI serves at build time.
+# --no-build-isolation: build with the setuptools pinned in requirements-gpu.lock (/opt/venv),
+# not whatever PyPI serves at build time.
 RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 USER 10001:10001
 # Dataset jobs read Parquet in place over presigned URLs (DuckDB httpfs, pinned to the

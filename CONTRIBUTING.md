@@ -212,7 +212,7 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
 
-The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag. The workflow refuses a version whose tag is already on another commit; if a run failed before it published anything and the fix had to land on `main`, an admin can delete the `v0.4.0` (and `sdks/go/v0.4.0`) tag and run it again.
+The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag. A new run refuses a version that already has a `v0.4.0` or `sdks/go/v0.4.0` tag, so finish a release that failed part-way by re-running its failed jobs, not by starting it again. If a run failed before it published anything and the fix had to land on `main`, an admin can delete those tags and start it again.
 
 Don't push `v*` or `sdks/go/v*` tags by hand. Tags trigger nothing, and the workflow creates both.
 

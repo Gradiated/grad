@@ -21,8 +21,8 @@ const jobsOf = (text) => {
   return starts.map((match, i) => [match[1], body.slice(match.index, starts[i + 1]?.index)]);
 };
 
-// What a job needs the publishing identity for: an OIDC token, a write token, or a secret.
-const PRIVILEGED = /id-token: write|packages: write|contents: write|\bsecrets\.[A-Z]|secrets: inherit/;
+// What a job could publish with: any write permission (an OIDC token included) or a secret.
+const PRIVILEGED = /^\s+[a-z-]+: write\s*$|permissions: write-all|\bsecrets\.[A-Z]|secrets: inherit/m;
 
 test("release.yml only runs by hand, never from a tag or a push", () => {
   const text = read("release.yml");
@@ -109,13 +109,21 @@ test("scripts/release-tag creates a tag once and refuses to move it", (t) => {
   const remoteTag = (tag) => git(remote, "rev-parse", `refs/tags/${tag}^{commit}`);
 
   assert.equal(releaseTag(first, "--check", "v1.0.0").status, 0);
-  assert.equal(git(remote, "tag", "--list"), "", "--check creates nothing");
+  assert.equal(releaseTag(first, "--check-unused", "v1.0.0").status, 0);
+  assert.equal(git(remote, "tag", "--list"), "", "the checks create nothing");
+
+  // ls-remote returns this ref for the pattern refs/tags/v1.0.0 too, and push would write to it.
+  git(work, "push", "--quiet", remote, `${first}:refs/tags/refs/tags/v1.0.0`);
+  assert.equal(releaseTag(first, "--check-unused", "v1.0.0").status, 0, "a lookalike is not the tag");
+  assert.equal(releaseTag(first, "v1.0.0").status, 1, "a push that lands elsewhere is not a success");
+  git(remote, "update-ref", "-d", "refs/tags/refs/tags/v1.0.0");
 
   assert.equal(releaseTag(first, "v1.0.0").status, 0);
   assert.equal(remoteTag("v1.0.0"), first);
 
   assert.equal(releaseTag(first, "v1.0.0").status, 0, "re-running on the same commit is a no-op");
   assert.equal(releaseTag(first, "--check", "v1.0.0").status, 0);
+  assert.equal(releaseTag(first, "--check-unused", "v1.0.0").status, 1, "a new run of a released version");
 
   const moved = releaseTag(second, "v1.0.0");
   assert.equal(moved.status, 1);
