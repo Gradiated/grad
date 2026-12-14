@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img alt="grad quickstart demo: import a dataset, train with live loss curve, and deploy" src="docs/assets/demo.gif" width="75%">
+  <img alt="grad quickstart demo: train with live loss curve and deploy" src="docs/assets/demo.gif" width="90%">
 </p>
 
 `grad` is an open-source post-training stack for building task-specific models.
