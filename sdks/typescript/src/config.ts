@@ -33,7 +33,7 @@ export const defaultConfigPath = (): string | undefined => {
  */
 export const loadProfile = async (
   path: string | undefined,
-  profile: string,
+  profile?: string,
 ): Promise<ProfileConfig | undefined> => {
   if (!path || !isNode()) return undefined;
   const fs = await import("node:fs/promises");
@@ -51,11 +51,13 @@ export const loadProfile = async (
   } catch {
     throw new GradUsageError(`${path} is not valid JSON; fix it or run \`grad login\` again.`, "config_invalid");
   }
-  const profiles = (parsed as { profiles?: Record<string, unknown> } | null)?.profiles;
-  const entry = profiles?.[profile];
+  const doc = parsed as { default_profile?: unknown; profiles?: Record<string, unknown> } | null;
+  const resolvedProfile = profile ?? optStr(doc?.default_profile) ?? "default";
+  const profiles = doc?.profiles;
+  const entry = profiles?.[resolvedProfile];
   if (entry === undefined) return undefined;
   if (typeof entry !== "object" || entry === null) {
-    throw new GradUsageError(`Profile '${profile}' in ${path} must be an object.`, "config_invalid");
+    throw new GradUsageError(`Profile '${resolvedProfile}' in ${path} must be an object.`, "config_invalid");
   }
   const record = entry as Record<string, unknown>;
   const baseURL = optStr(record.base_url);

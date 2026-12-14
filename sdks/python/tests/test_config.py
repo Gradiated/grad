@@ -257,6 +257,20 @@ class ConfigTests(unittest.TestCase):
             os.environ.clear()
             os.environ.update(old)
 
+    def test_default_profile_from_config_file(self) -> None:
+        self.write(
+            {
+                "default_profile": "local",
+                "profiles": {
+                    "local": {"base_url": "http://127.0.0.1:18787", "api_key": "grad_local_key"},
+                },
+            }
+        )
+        resolved = resolve_config(env=self.env)
+        self.assertEqual(resolved.base_url, "http://127.0.0.1:18787")
+        self.assertEqual(resolved.api_key, "grad_local_key")
+        self.assertTrue(resolved.sources["api_key"].endswith("#local"))
+
 
 if __name__ == "__main__":
     unittest.main()

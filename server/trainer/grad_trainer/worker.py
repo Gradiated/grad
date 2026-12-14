@@ -1501,6 +1501,11 @@ class TrainerWorker:
 
 
         config = dict(run.get("resolved_config") or {})
+        model_id = str(config.get("model") or "").strip()
+        if model_id and not model_id.startswith("test/") and self._gpu_info() is None:
+            cpu_warning = "Running on CPU since no GPU available, training will be slow."
+            _log(cpu_warning, "warn", model=model_id)
+            self._note(state, "warning", cpu_warning)
         callbacks = RunCallbacks(on_step=on_step, on_checkpoint=on_checkpoint, on_phase=on_phase)
         budget = Budget(job.get("max_cost_usd"), float(job.get("price_per_million_tokens") or 0.0))
         work = job_dir / "work"

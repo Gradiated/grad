@@ -23,10 +23,10 @@ In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew i
 
 Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, only the core services start, in the background.
 
-On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), runs migrations, and waits for `/health/ready`:
+On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
 
 ```bash
-export GRADIATED_PROFILE=local
+export GRADIATED_PROFILE=local   # only needed if you already have another default profile
 grad doctor
 grad models list
 ```

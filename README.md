@@ -39,7 +39,7 @@ You can run it locally (`grad local up`), self-host on Kubernetes, or use [Gradi
 
 ## Quickstart
 
-This quickstart trains a small model with `grad`. Prefer to run locally? Start a local stack with `grad local up` instead of `grad login` - see [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
+This quickstart trains a small model with `grad`. Prefer to run locally? Start a local stack with `grad local up` instead of `grad login`, and swap `--model qwen/qwen3.5-0.8b` for `--model test/tiny-qwen3` to run the full loop in seconds on CPU. See [self-hosting](#self-hosting) for setting up in your Kubernetes cluster.
 
 ### 1. Install the CLI
 
@@ -47,13 +47,24 @@ This quickstart trains a small model with `grad`. Prefer to run locally? Start a
 brew install gradiated/tap/grad
 ```
 
-### 2. Sign in
+On Linux without Homebrew, download the archive from [GitHub Releases](https://github.com/Gradiated/grad/releases) or install with Cargo (see [SDKs and CLI](#sdks-and-cli)).
+
+### 2. Sign in (or start a local stack)
 
 ```bash
 grad login
 ```
 
 Use `grad login --device` over SSH or in containers.
+
+To run locally instead of Gradiated Cloud:
+
+```bash
+grad local up -d
+export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
+```
+
+`grad local up` sets `local` as your default profile if none exists yet (omit `-d` for the interactive `mprocs` view).
 
 ### 3. Import a dataset
 
@@ -74,7 +85,7 @@ grad train --plan \
   --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 3 --thinking off
 ```
 
-This training run will use the SFT recipe, we'll train a 0.8B parameter Qwen 3.5 model to talk like Yoda.
+This training run will use the SFT recipe, we'll train a 0.8B parameter Qwen 3.5 model to talk like Yoda. Running locally without a GPU? Use `--model test/tiny-qwen3` here and in step 5 so training finishes in seconds on CPU (larger models also run on CPU when no GPU is available, but will be slow).
 
 The `--plan` flag gives you the configuration for the run (learning rate, training data size, estimated cost etc.). This run would cost $0.01, but it's covered from your free credits.
 
@@ -97,13 +108,13 @@ grad train \
 
 ### 6. Deploy or download your model
 
-Deploy the model:
+Deploy the model (Gradiated Cloud):
 
 ```bash
 grad deploy yoda@latest
 ```
 
-or download the LoRA adapter weights to serve on your own GPUs using vLLM or SGLang:
+or download the LoRA adapter weights to inspect or serve on your own GPUs using vLLM or SGLang:
 
 ```bash
 grad artifacts download yoda@latest --output ./yoda
@@ -271,13 +282,15 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 ### Local development
 
 ```bash
-grad local up      # start the stack in mprocs (one pane per service)
-grad local up -d   # start core services in the background (for CI, scripts or agents)
+grad local up                    # start the stack in mprocs (one pane per service)
+grad local up -d                 # start core services in the background (for CI, scripts or agents)
+export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
+grad doctor                      # verify the local stack and auth
 ```
 
-Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services.
+Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 
-Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) so you can run the full loop without a GPU on a test model, and runs a Web UI and Playground (`grad ui`).
+Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) so you can run the full quickstart loop in seconds without a GPU (`--model test/tiny-qwen3`), and runs a Web UI and Playground (`grad ui`).
 
 ## SDKs and CLI
 

@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Smoother local quickstart:** `grad local up` now sets `local` as the default CLI/SDK profile when no default profile exists yet (cleared automatically when you later run `grad login`), the trainer emits a warning event (`Running on CPU since no GPU available, training will be slow.`) when training non-test models on CPU, and the quickstart/local setup docs guide CPU users to `test/tiny-qwen3` and `export GRADIATED_PROFILE=local`.
+
 ## [0.4.0] - 2026-12-14
 
 Hugging Face imports are held to the dataset's own repository, a JSONL record over 256 MiB is dropped instead of read whole, and GRPO validators score in linear time. Also: no fixed 32,768-token context cap, and operator options for Redis startup, eval images and worker DNS. Upgrade the workers with the server: those three changes are in the trainer image, and the context change is in both. Cloud mode needs two product database functions before it starts (see Breaking changes). No new database migrations since `0.3.0`.

@@ -159,7 +159,8 @@ func WithClock(now func() time.Time) Option { return func(s *settings) { s.now =
 func WithEnv(getenv func(string) string) Option { return func(s *settings) { s.getenv = getenv } }
 
 type configFile struct {
-	Profiles map[string]configProfile `json:"profiles"`
+	DefaultProfile string                   `json:"default_profile"`
+	Profiles       map[string]configProfile `json:"profiles"`
 }
 
 // configProfile is the part of a config profile the SDK reads: an API key and its server.
@@ -215,19 +216,19 @@ func DefaultConfigPath(getenv func(string) string) string {
 	return filepath.Join(home, ".config", "gradiated", "config.json")
 }
 
-func readProfile(path, profile string, explicit bool) (configProfile, error) {
+func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {
 	if path == "" {
 		return configProfile{}, nil
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && !explicit {
+		if errors.Is(err, os.ErrNotExist) && !explicitFile && !explicitProfile {
 			return configProfile{}, nil
 		}
 		return configProfile{}, fmt.Errorf("reading config file %s: %w", path, err)
 	}
 	if strings.TrimSpace(string(raw)) == "" {
-		if explicit {
+		if explicitProfile {
 			return configProfile{}, fmt.Errorf("profile %q not found in %s", profile, path)
 		}
 		return configProfile{}, nil
@@ -236,10 +237,17 @@ func readProfile(path, profile string, explicit bool) (configProfile, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return configProfile{}, fmt.Errorf("parsing config file %s: %w", path, err)
 	}
-	p, ok := cfg.Profiles[profile]
+	target := profile
+	if !explicitProfile && target == "" {
+		target = strings.TrimSpace(cfg.DefaultProfile)
+		if target == "" {
+			target = "default"
+		}
+	}
+	p, ok := cfg.Profiles[target]
 	if !ok {
-		if profile != "default" || explicit {
-			return configProfile{}, fmt.Errorf("profile %q not found in %s", profile, path)
+		if explicitProfile {
+			return configProfile{}, fmt.Errorf("profile %q not found in %s", target, path)
 		}
 		return configProfile{}, nil
 	}
@@ -284,9 +292,6 @@ func NewClient(opts ...Option) *Client {
 		profile = s.getenv(EnvProfile)
 		explicitProfile = profile != ""
 	}
-	if profile == "" {
-		profile = "default"
-	}
 	path := s.configFile
 	explicitFile := path != ""
 	if path == "" {
@@ -302,7 +307,7 @@ func NewClient(opts ...Option) *Client {
 	var fileProf configProfile
 	if !covered || explicitFile || explicitProfile {
 		var err error
-		fileProf, err = readProfile(path, profile, explicitFile || explicitProfile)
+		fileProf, err = readProfile(path, profile, explicitFile, explicitProfile)
 		if err != nil {
 			c.configErr = &GradError{Code: "invalid_config", Message: "grad: " + err.Error(), Cause: err}
 		}
