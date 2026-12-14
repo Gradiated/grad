@@ -5123,7 +5123,11 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
         "{}",
         r.stdout
     );
-    assert!(r.stdout.contains("grad --profile local models list"));
+    assert!(
+        r.stdout.contains("grad doctor && grad models list"),
+        "{}",
+        r.stdout
+    );
     assert!(
         r.stdout
             .contains(&format!("Web UI: http://127.0.0.1:{}/", port)),
