@@ -72,7 +72,7 @@ Let's pull in some Yoda sentences to train on. Much to learn, your model has. Yo
 ```bash
 grad train --plan \
   --dataset yoda_sentences --name yoda --recipe sft \
-  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 3 --thinking off
+  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 2 --thinking off
 ```
 
 This training run will use the SFT recipe, we'll train a 0.8B parameter Qwen 3.5 model to talk like Yoda.
@@ -86,7 +86,7 @@ Run the training job in your terminal, and watch the loss go down:
 ```bash
 grad train \
   --dataset yoda_sentences --name yoda --recipe sft \
-  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 3 --thinking off \
+  --model qwen/qwen3.5-0.8b --batch-size 8 --epochs 2 --thinking off \
   --max-cost-usd 1 --wait
 ```
 
@@ -132,7 +132,7 @@ dataset = client.datasets.from_hf(
     completion="translation_extra",
 )
 
-recipe = SFTRecipe(model="qwen/qwen3.5-0.8b", batch_size=8, epochs=3, thinking="off")
+recipe = SFTRecipe(model="qwen/qwen3.5-0.8b", batch_size=8, epochs=2, thinking="off")
 print(client.runs.plan(dataset=dataset, name="yoda", recipe=recipe))
 
 run = client.runs.create(dataset=dataset, name="yoda", recipe=recipe, max_cost_usd=0.05).wait()
@@ -155,7 +155,7 @@ const dataset = await grad.datasets.fromHf("dvgodoy/yoda_sentences", {
 const params = {
   dataset,
   name: "yoda",
-  recipe: recipes.sft({ model: "qwen/qwen3.5-0.8b", batchSize: 8, epochs: 3, thinking: "off" }),
+  recipe: recipes.sft({ model: "qwen/qwen3.5-0.8b", batchSize: 8, epochs: 2, thinking: "off" }),
   maxCostUsd: 0.05,
 };
 
@@ -179,7 +179,7 @@ dataset, _ := client.Datasets.FromHF(ctx, "dvgodoy/yoda_sentences", grad.HFOptio
 params := grad.RunParams{
 	Dataset:    dataset,
 	Name:       "yoda",
-	Recipe:     grad.SFTRecipe{Common: grad.Common{Model: "qwen/qwen3.5-0.8b", BatchSize: 8, Epochs: 3}},
+	Recipe:     grad.SFTRecipe{Common: grad.Common{Model: "qwen/qwen3.5-0.8b", BatchSize: 8, Epochs: 2}},
 	MaxCostUSD: 0.05,
 }
 
