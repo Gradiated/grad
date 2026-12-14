@@ -117,6 +117,23 @@ describe("deploy through grad-server on delegated tokens", () => {
     });
   });
 
+  it("mints a no-store playground credential for a signed-in member", async () => {
+    const { token } = await login("member");
+    const res = await t.request("/v1/deployments/playground-credential", {
+      method: "POST",
+      token,
+    });
+    expect(res.status).toBe(201);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const body = (await res.json()) as Json;
+    expect(String(body.secret)).toMatch(/^grad_playground_/);
+    expect(typeof body.expires_at).toBe("string");
+    expect(cloud.tokenRequests[0]).toMatchObject({
+      scope: "models:read",
+      resource: `${cloud.url}/internal`,
+    });
+  });
+
   it("publishes, publishes again idempotently, promotes and reads back: the deploy flow end to end", async () => {
     const { token } = await login("admin");
     const published = await t.json<Json>(

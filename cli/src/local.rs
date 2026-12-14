@@ -404,9 +404,11 @@ fn docker_bin() -> String {
         .unwrap_or_else(|| "docker".into())
 }
 
-fn interactive() -> bool {
+fn interactive(ctx: &Ctx) -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    !ctx.global.is_non_interactive()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {
@@ -924,7 +926,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     "--dev-models is the default now; the flag does nothing and will be removed",
                 );
             }
-            let mprocs = if detach || out.json || !interactive() {
+            let mprocs = if detach || out.json || !interactive(ctx) {
                 None
             } else {
                 find_or_install_mprocs(ctx).await?
@@ -1166,7 +1168,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let profile = local_profile(ctx)?;
             if !yes {
                 use std::io::IsTerminal;
-                if !std::io::stdin().is_terminal() {
+                if ctx.global.is_non_interactive() || !std::io::stdin().is_terminal() {
                     return Err(CliError::usage(
                         "`grad local reset` deletes all local data; pass --yes to confirm",
                     ));

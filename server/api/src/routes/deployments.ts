@@ -97,6 +97,18 @@ const PromoteSchema = z
   .strict()
   .openapi("PromoteModelVersion");
 
+const PlaygroundCredentialSchema = z
+  .object({
+    secret: z.string().openapi({
+      description: "A one-hour hidden inference API key (`grad_…`).",
+    }),
+    expires_at: z
+      .string()
+      .openapi({ description: "ISO-8601 expiry timestamp of the key." }),
+  })
+  .passthrough()
+  .openapi("DeploymentPlaygroundCredential");
+
 const segment = (value: string) => encodeURIComponent(value);
 
 export const registerDeploymentRoutes = (
@@ -298,6 +310,37 @@ export const registerDeploymentRoutes = (
       });
 
       return c.json(res.json as z.infer<typeof DeployedModelSchema>, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/v1/deployments/playground-credential",
+      operationId: "createDeploymentPlaygroundCredential",
+      summary: "Create a one-hour inference key for the CLI deploy playground",
+      description:
+        "Gradiated Cloud with a `grad login` session: mints or rotates the signed-in member's hidden one-hour playground inference key (`grad_…`) so `grad deploy` can chat with the deployed model immediately. API keys call inference directly (403 `api_key_deploys_direct` here); a self-hosted server answers 404 `deploy_unavailable`.",
+      tags: ["Deployments"],
+      responses: {
+        201: jsonResponse(
+          PlaygroundCredentialSchema,
+          "A one-hour hidden inference key.",
+        ),
+        ...defaultErrors,
+      },
+    }),
+    async (c) => {
+      const res = await call(c, "models:read", {
+        method: "POST",
+        path: "/playground-credentials",
+      });
+
+      c.header("Cache-Control", "no-store");
+      return c.json(
+        res.json as z.infer<typeof PlaygroundCredentialSchema>,
+        201,
+      );
     },
   );
 };

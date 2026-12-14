@@ -41,6 +41,7 @@ use crate::output::{compact, num, pct, thousands, usd, CliError};
 use wire::{AttemptKind, Gpu, Phase, RunEvent};
 
 pub mod inline;
+pub mod playground;
 pub mod trainer;
 
 // ---------------------------------------------------------------- palette
@@ -1928,11 +1929,11 @@ pub enum Outcome {
     TimedOut(Run),
 }
 
-/// Use the TUI: stdout and stdin are terminals, no --json/--plain, and the
-/// terminal reports a usable size.
-pub fn enabled(json: bool, plain: bool) -> bool {
+/// Use the TUI: stdout and stdin are terminals, no --json/--plain/--non-interactive,
+/// and the terminal reports a usable size.
+pub fn enabled(json: bool, non_interactive: bool) -> bool {
     !json
-        && !plain
+        && !non_interactive
         && std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal()
         && std::env::var("TERM").map_or(true, |t| t != "dumb")

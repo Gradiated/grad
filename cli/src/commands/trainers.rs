@@ -492,7 +492,7 @@ pub(crate) async fn watch_trainer(
         };
     }
     let out = &ctx.out;
-    let final_t = if tui::enabled(ctx.out.json, ctx.global.plain) {
+    let final_t = if tui::enabled(ctx.out.json, ctx.global.is_non_interactive()) {
         let initial_ops = c
             .trainers()
             .ops(

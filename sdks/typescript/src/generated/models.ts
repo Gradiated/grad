@@ -699,6 +699,14 @@ export type DeploymentMode = "cloud" | "self-hosted";
 
 export const DeploymentModeValues = ["cloud", "self-hosted"] as const;
 
+export interface DeploymentPlaygroundCredential {
+  /** A one-hour hidden inference API key (`grad_…`). */
+  secret: string;
+  /** ISO-8601 expiry timestamp of the key. */
+  expiresAt: string;
+  [key: string]: unknown;
+}
+
 /** `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`. */
 export interface DroLoss {
   type: "dro";

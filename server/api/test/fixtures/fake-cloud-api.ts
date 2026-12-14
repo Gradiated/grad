@@ -526,7 +526,7 @@ export const startFakeCloudApi = async (
   const deployCalls: FakeCloudApi["deployCalls"] = [];
   let qualification: "passed" | "pending" | "rejected" = "passed";
   const DEPLOY_ROUTE =
-    /^\/api\/internal\/v1\/training\/workspaces\/([^/]+)\/(member|tasks\/([^/]+)(?:\/(versions|production)(?:\/([^/]+))?)?)$/;
+    /^\/api\/internal\/v1\/training\/workspaces\/([^/]+)\/(member|playground-credentials|tasks\/([^/]+)(?:\/(versions|production)(?:\/([^/]+))?)?)$/;
 
   /** The product's internal deploy routes: delegated tokens from service:grad only (docs/AUTH_TOKENS.md step 2). */
   const deployRoute = (
@@ -559,7 +559,9 @@ export const startFakeCloudApi = async (
     const ws = decodeURIComponent(match[1] ?? "");
     if (claims.ws !== ws) return problem(404, "not_found");
     const scopes = String(claims.scope ?? "").split(" ");
-    const write = method !== "GET";
+    const isPlaygroundCred =
+      method === "POST" && match[2] === "playground-credentials";
+    const write = method !== "GET" && !isPlaygroundCred;
     if (!scopes.includes(write ? "models:deploy" : "models:read")) {
       return problem(403, "insufficient_scope");
     }
@@ -576,6 +578,15 @@ export const startFakeCloudApi = async (
           organization_id: ORG_ID,
           organization_name: "Acme",
           organization_slug: FAKE_ORG_SLUG,
+        },
+      ];
+    }
+    if (isPlaygroundCred) {
+      return [
+        201,
+        {
+          secret: `grad_playground_${ws.slice(0, 8)}_${String(claims.sub).slice(0, 8)}`,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         },
       ];
     }

@@ -246,6 +246,24 @@ pub struct Global {
         help_heading = "Global options"
     )]
     pub plain: bool,
+
+    /// Disable interactive TUIs, playgrounds, and prompts (for scripts and agents)
+    #[arg(
+        long,
+        global = true,
+        env = "GRAD_NON_INTERACTIVE",
+        hide_env_values = true,
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Global options"
+    )]
+    pub non_interactive: bool,
+}
+
+impl Global {
+    /// True when interactive TUIs, playgrounds, and prompts must not run.
+    pub fn is_non_interactive(&self) -> bool {
+        self.non_interactive || self.plain || self.json
+    }
 }
 
 impl std::fmt::Debug for Global {
@@ -256,6 +274,7 @@ impl std::fmt::Debug for Global {
             .field("profile", &self.profile)
             .field("json", &self.json)
             .field("plain", &self.plain)
+            .field("non_interactive", &self.non_interactive)
             .finish()
     }
 }
@@ -459,7 +478,10 @@ name: its released artifact), or an artifact name (its latest version). The mode
 named after the artifact unless --model; the version after the artifact's version
 unless --version. Deploying the same artifact again returns its version and tests it
 again. It waits (up to --timeout) until serving has loaded and tested the version,
-then makes it the production version, and prints how to call it. --smoke-state
+then makes it the production version. In an interactive terminal, chat-capable
+models open an interactive playground so you can try your model right away; press
+Esc to exit and print the curl and Python instructions (pass --no-playground to
+skip the playground). --smoke-state
 also runs pinned inference with your JSON state and requires an API key. It
 promotes only when you pass --promote and the smoke check passes.
 
@@ -689,6 +711,10 @@ pub struct DeployArgs {
     /// Seconds to wait for serving to load and test the version
     #[arg(long, value_name = "SECS", default_value_t = 900)]
     pub timeout: u64,
+
+    /// Print usage instructions immediately without opening the interactive playground
+    #[arg(long)]
+    pub no_playground: bool,
 }
 
 #[derive(Args, Debug)]

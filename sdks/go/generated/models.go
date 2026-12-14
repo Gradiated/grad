@@ -1481,6 +1481,43 @@ const (
 	DeploymentModeSelfHosted DeploymentMode = "self-hosted"
 )
 
+// DeploymentPlaygroundCredential is generated from the OpenAPI schema.
+type DeploymentPlaygroundCredential struct {
+	// Secret A one-hour hidden inference API key (`grad_…`).
+	Secret string `json:"secret"`
+	// ExpiresAt ISO-8601 expiry timestamp of the key.
+	ExpiresAt string `json:"expires_at"`
+	// AdditionalProperties holds members not declared in the schema (round-tripped verbatim).
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+var knownDeploymentPlaygroundCredentialFields = map[string]bool{
+	"secret":     true,
+	"expires_at": true,
+}
+
+// MarshalJSON encodes declared fields plus AdditionalProperties.
+func (m DeploymentPlaygroundCredential) MarshalJSON() ([]byte, error) {
+	type plain DeploymentPlaygroundCredential
+	return MarshalWithAdditional(plain(m), m.AdditionalProperties)
+}
+
+// UnmarshalJSON decodes declared fields and keeps the rest in AdditionalProperties.
+func (m *DeploymentPlaygroundCredential) UnmarshalJSON(data []byte) error {
+	type plain DeploymentPlaygroundCredential
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	extra, err := AdditionalFields(data, knownDeploymentPlaygroundCredentialFields)
+	if err != nil {
+		return err
+	}
+	*m = DeploymentPlaygroundCredential(p)
+	m.AdditionalProperties = extra
+	return nil
+}
+
 // DroLoss `scale * sum(w * (-r * A + 0.5 * beta * (logprob - sampling_logprob)^2))` with `r = exp(logprob - sampling_logprob)`: direct reward optimization with quadratic log-prob regularization strictly masked by `w`. Reads `weights`, `sampling_logprobs` and `advantages`.
 type DroLoss struct {
 	Type DroLossType `json:"type"`
