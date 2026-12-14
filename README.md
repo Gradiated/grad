@@ -311,6 +311,12 @@ Pull requests are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) for local set
 
 Release history is in [CHANGELOG.md](CHANGELOG.md).
 
+## Community
+
+PRs and issues are welcome - just raise one on the repo. If you want to ship a huge PR then it may be worth you talking to us first.
+
+[Community discord](https://discord.gg/RbpyBCX29q) - to chat to us informally, give us feedback, feature requests or just to meet others using the platform
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
