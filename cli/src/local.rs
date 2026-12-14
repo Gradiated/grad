@@ -24,7 +24,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::cli::{ComposeArgs, LocalCmd};
-use crate::commands::auth::{save_profile, save_profile_default_if_unset};
+use crate::commands::auth::{save_profile, set_default_profile_if_unset};
 use crate::commands::{on_interrupt, Ctx};
 use crate::output::{CliError, CliResult, EXIT_AUTH, EXIT_USAGE};
 
@@ -772,8 +772,6 @@ struct LocalKeys {
     s3_access: String,
     s3_secret: String,
     created: bool,
-    is_default: bool,
-    made_default: bool,
 }
 
 fn new_secrets_key() -> String {
@@ -785,7 +783,7 @@ fn new_secrets_key() -> String {
 
 fn ensure_keys(profile: &str, base_url: &str) -> CliResult<LocalKeys> {
     let mut out = None;
-    let (_, is_default, made_default) = save_profile_default_if_unset(profile, |p| {
+    save_profile(profile, |p| {
         let admin = p.api_key.clone().filter(|k| !k.is_empty());
         let extra = |name: &str| {
             p.extra
@@ -817,14 +815,9 @@ fn ensure_keys(profile: &str, base_url: &str) -> CliResult<LocalKeys> {
             s3_access,
             s3_secret,
             created,
-            is_default: false,
-            made_default: false,
         });
     })?;
-    let mut keys = out.expect("profile callback ran");
-    keys.is_default = is_default;
-    keys.made_default = made_default;
-    Ok(keys)
+    Ok(out.expect("profile callback ran"))
 }
 
 /// The profile `grad local up` and `reset` write: always `local`, whatever
@@ -1014,6 +1007,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     ));
                 }
             }
+            let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
             }
@@ -1027,7 +1021,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     profile
                 ));
             }
-            if keys.made_default {
+            if made_default {
                 out.line(format!(
                     "  Set '{}' as the default profile (run `grad login` anytime to switch to Cloud)",
                     profile
@@ -1038,7 +1032,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             out.line(format!(
                 "  Web UI: {}  ({} opens it with the key filled in)",
                 ui_url,
-                if keys.is_default {
+                if is_default {
                     "grad ui".to_string()
                 } else {
                     format!("grad --profile {} ui", profile)
@@ -1055,7 +1049,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                  Grafana are panes in `grad local up` (in a terminal, with mprocs).",
             );
             out.line("  Next:");
-            if !keys.is_default {
+            if !is_default {
                 out.line(format!(
                     "    export GRADIATED_PROFILE={}   # use the local stack by default in this shell",
                     profile
@@ -1458,8 +1452,6 @@ mod tests {
                 s3_access: "x".into(),
                 s3_secret: "y".into(),
                 created: false,
-                is_default: false,
-                made_default: false,
             },
             DEFAULT_PORTS
         )

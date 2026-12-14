@@ -379,7 +379,22 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
             )
         })??;
     let mut file = ConfigFile::load(&path)?;
-    let name = profile_name(ctx);
+    let name = ctx
+        .global
+        .profile
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(config::ENV_PROFILE)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            file.default_profile
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
     let mut revoked = false;
     let mut was_oauth = false;
 
@@ -428,6 +443,9 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         Some(p) if p.has_credentials() => {
             p.api_key = None;
             p.clear_oauth();
+            if file.default_profile.as_deref() == Some(name.as_str()) {
+                file.default_profile = None;
+            }
             true
         }
         _ => false,
@@ -676,18 +694,21 @@ pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathB
     Ok(path)
 }
 
-/// Save a profile, setting `default_profile` to `name` when no default profile
-/// is configured yet. Returns `(path, is_default, made_default)`.
-pub fn save_profile_default_if_unset(
-    name: &str,
-    f: impl FnOnce(&mut Profile),
-) -> CliResult<(PathBuf, bool, bool)> {
+/// Set `default_profile` to `name` when no default profile is configured yet
+/// and no `GRADIATED_API_KEY` / `GRAD_API_KEY` / `GRADIATED_BASE_URL` env vars
+/// are active in this shell. Returns `(is_default, made_default)`.
+pub fn set_default_profile_if_unset(name: &str) -> CliResult<(bool, bool)> {
     let path = config_path()?;
     let _lock = ConfigFile::lock(&path)?;
     let mut file = ConfigFile::load(&path)?;
-    let entry = file.profiles.entry(name.to_string()).or_default();
-    f(entry);
     let mut made_default = false;
+    let has_env_auth = [
+        config::ENV_API_KEY,
+        config::ENV_API_KEY_ALT,
+        config::ENV_BASE_URL,
+    ]
+    .iter()
+    .any(|v| std::env::var(v).ok().is_some_and(|s| !s.trim().is_empty()));
     let has_explicit_default = file
         .default_profile
         .as_deref()
@@ -695,14 +716,14 @@ pub fn save_profile_default_if_unset(
     let has_default_profile = file.profiles.get(DEFAULT_PROFILE).is_some_and(|p| {
         p.has_credentials() || p.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
     });
-    if !has_explicit_default && !has_default_profile {
+    if !has_env_auth && !has_explicit_default && !has_default_profile {
         file.default_profile = Some(name.to_string());
         made_default = true;
+        file.save(&path)?;
+        tighten_config_dir(&path);
     }
     let is_default = file.default_profile.as_deref() == Some(name);
-    file.save(&path)?;
-    tighten_config_dir(&path);
-    Ok((path, is_default, made_default))
+    Ok((is_default, made_default))
 }
 
 #[cfg(all(test, unix))]
