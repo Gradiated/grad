@@ -1,17 +1,28 @@
 name: Release
+run-name: Release v${{ inputs.version }}
 
-# Pushing a tag like v0.3.0 builds everything, then publishes it from the `release`
-# environment (v* tags only, no approval step). See "Releasing" in CONTRIBUTING.md.
+# Run by hand on main with the version to release ("Releasing" in CONTRIBUTING.md): it checks
+# that main is at that version, builds everything, tags vX.Y.Z and publishes.
+#
+# Nothing here is triggered by a tag or runs from one. Every job that publishes runs in the
+# `release` environment, which GitHub only lets runs of `main` enter, and PyPI, npm and
+# crates.io only trust this workflow in that environment. So a copy of this file on another
+# branch or tag can be edited freely but never gets to publish; only reviewed code on main
+# does. Keep it that way: no job may publish without `environment: release`
+# (scripts/release-workflows.test.mjs checks it).
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, like 0.4.0 or 0.4.0-rc.1. main must already be at it.
+        type: string
+        required: true
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -29,28 +40,32 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      # The environment only admits v* tags, and anyone with write access can push one, so
-      # refuse a tag on a commit that never landed on main (fetch-depth 0 fetches origin/main).
-      - name: The tagged commit is on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-
-      - name: Every version field matches the tag, and CHANGELOG.md has notes for it
-        id: version
+      # Only a quicker, clearer failure than the `release` environment turning the publish jobs
+      # away after the builds. The environment is the control; this file can't be.
+      - name: The run is on main
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          scripts/bump-version --check "$version"
-          scripts/bump-version --notes "$version" > release-notes.md
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$version" == *-* ]]; then
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases run from main, not $GITHUB_REF. Run the workflow on main."
+            exit 1
+          fi
+
+      - name: Every version field matches the input, and CHANGELOG.md has notes for it
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          scripts/bump-version --check "$VERSION"
+          scripts/bump-version --notes "$VERSION" > release-notes.md
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           else
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           # Until 1.0 every release is a 0.x pre-release or minor, and `npm i @gradiated/grad`
           # should get the newest one; from 1.0 on, pre-releases go to `next`.
-          if [[ "$version" == *-* && "$version" != 0.* ]]; then
+          if [[ "$VERSION" == *-* && "$VERSION" != 0.* ]]; then
             echo "npm-tag=next" >> "$GITHUB_OUTPUT"
           else
             echo "npm-tag=latest" >> "$GITHUB_OUTPUT"
@@ -61,6 +76,13 @@ jobs:
         with:
           name: release-notes
           path: release-notes.md
+
+      # Fail now, not after the builds, if this version was already released from another commit.
+      - name: The version's tag is not already on another commit
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-tag --check "v$VERSION"
 
   python-build:
     name: Build the Python SDK
@@ -79,7 +101,10 @@ jobs:
           cp LICENSE sdks/python/
           python3 -m venv /tmp/build-venv
           /tmp/build-venv/bin/pip install "build==1.6.1" "twine==7.0.0"
-          /tmp/build-venv/bin/python -m build --outdir dist sdks/python
+          # The build backend (setuptools), pinned by hash; --no-isolation builds with it instead of
+          # fetching the newest one into an isolated environment.
+          /tmp/build-venv/bin/pip install --require-hashes --no-deps -r sdks/python/build-requirements.txt
+          /tmp/build-venv/bin/python -m build --no-isolation --outdir dist sdks/python
           /tmp/build-venv/bin/twine check --strict dist/*
 
       - name: Upload the distributions
@@ -147,14 +172,41 @@ jobs:
           name: cli-${{ matrix.target }}
           path: grad-${{ matrix.target }}.tar.gz*
 
-  # Everything below publishes. Each job runs in the `release` environment (v* tags only) and
-  # starts only after every build above has passed. The registry
+  # Everything below publishes. Each job runs in the `release` environment (main only) and
+  # starts only after every build above has passed and the version is tagged. The registry
   # jobs (PyPI, npm, crates.io, Go) are independent: one failing fails the run but doesn't hold
   # back the others, the GitHub Release or Homebrew, and re-running it alone touches nothing else.
 
+  # First, so a version is tied to one commit before anything is published from it.
+  tag:
+    name: Tag v${{ needs.prepare.outputs.version }}
+    needs: [prepare, python-build, cli-build]
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://github.com/Gradiated/grad/tree/v${{ needs.prepare.outputs.version }}
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # RELEASE_TAG_DEPLOY_KEY (environment secret, optional): a deploy key that the tag ruleset
+      # lets create release tags. Without it the Actions token pushes the tag, which only works
+      # while no ruleset restricts v* tags.
+      - name: Push the vX.Y.Z tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_DEPLOY_KEY: ${{ secrets.RELEASE_TAG_DEPLOY_KEY }}
+        run: scripts/release-tag "v$VERSION"
+
   pypi:
     name: Publish grad-sdk to PyPI
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -174,7 +226,7 @@ jobs:
 
   npm:
     name: Publish @gradiated/grad to npm
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -183,8 +235,6 @@ jobs:
       contents: read
       id-token: write
     env:
-      # Only for the very first publish, before npm knows the package; Trusted Publishing after.
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
       DIST_TAG: ${{ needs.prepare.outputs.npm-tag }}
     steps:
       - name: Checkout
@@ -205,19 +255,17 @@ jobs:
           pnpm -C sdks/typescript install --frozen-lockfile
           pnpm -C sdks/typescript build
 
-      # npm 11.5.1+ publishes with Trusted Publishing (OIDC); provenance comes from publishConfig.
+      # npm 11.5.1+ publishes with Trusted Publishing (OIDC), no token involved; provenance comes
+      # from publishConfig.
       - name: Publish
         working-directory: sdks/typescript
         run: |
           npm install -g npm@11.21.3
-          if [ -n "$NPM_TOKEN" ]; then
-            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
-          fi
           npm publish --tag "$DIST_TAG"
 
   crates:
     name: Publish grad-sdk and grad-cli to crates.io
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -225,9 +273,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      # Only for the very first publish, before crates.io knows the crates; Trusted Publishing after.
-      BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -241,18 +286,16 @@ jobs:
           # No shared cache in jobs that hold publish credentials.
           cache: false
 
-      # Trusted Publishing first, so a leftover CARGO_REGISTRY_TOKEN can't shadow it once it is
-      # configured; the token is only the fallback for crates.io not trusting this workflow yet.
+      # Trusted Publishing: crates.io trusts this workflow and environment, no stored token.
       - name: Get a short-lived crates.io token (Trusted Publishing)
         id: auth
-        continue-on-error: ${{ env.BOOTSTRAP_TOKEN != '' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       # The CLI depends on the exact grad-sdk version, so grad-sdk goes first. cargo waits for
       # each crate to reach the index before returning. --allow-dirty is for the copied LICENSE.
       - name: Publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.BOOTSTRAP_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           cp LICENSE sdks/rust/
           cp LICENSE cli/
@@ -261,7 +304,7 @@ jobs:
 
   go:
     name: Tag the Go module
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -270,21 +313,18 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # Go modules in a subdirectory are versioned by a tag with that prefix.
-      # Idempotent: a maintainer may push the tag by hand (git push origin sdks/go/vX.Y.Z);
-      # then this only checks it points at the released commit.
       - name: Push the sdks/go/vX.Y.Z tag
-        run: |
-          ref="tags/sdks/go/v$VERSION"
-          if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/$ref" -q .object.sha 2>/dev/null); then
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$existing" -q .object.sha 2>/dev/null || echo "$existing")
-            echo "sdks/go/v$VERSION already exists at $sha"
-            test "$sha" = "$GITHUB_SHA" || { echo "::error::sdks/go/v$VERSION points at $sha, not $GITHUB_SHA"; exit 1; }
-          else
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/$ref" -f sha="$GITHUB_SHA"
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_DEPLOY_KEY: ${{ secrets.RELEASE_TAG_DEPLOY_KEY }}
+        run: scripts/release-tag "sdks/go/v$VERSION"
 
       - name: Ask the Go module proxy to fetch it
         run: |
@@ -294,20 +334,21 @@ jobs:
   # The same build main publishes on every push (images.yml), tagged X.Y.Z (+ latest) here.
   images:
     name: Publish the container images to Docker Hub and GHCR
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/images.yml
     with:
       version: ${{ needs.prepare.outputs.version }}
-      environment: release
-    # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (repository secrets).
+    # Passes nothing by name: the build job there runs in the `images` environment (main only),
+    # which holds DOCKERHUB_USERNAME and DOCKERHUB_TOKEN, and a called workflow only sees
+    # environment secrets when the caller inherits.
     secrets: inherit
 
   helm:
     name: Publish the Helm chart
-    needs: [prepare, python-build, cli-build]
+    needs: [prepare, tag]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -348,15 +389,16 @@ jobs:
   github-release:
     name: Create the GitHub Release
     # Not the registry jobs: a failed upload to one of them must not hold back the release.
-    needs: [prepare, python-build, cli-build, images, helm]
+    needs: [prepare, tag, images, helm]
     runs-on: ubuntu-latest
     environment:
       name: release
-      url: https://github.com/Gradiated/grad/releases/tag/${{ github.ref_name }}
+      url: https://github.com/Gradiated/grad/releases/tag/v${{ needs.prepare.outputs.version }}
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.prepare.outputs.version }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
       - name: Download the CLI archives, Python distributions, chart and notes
@@ -372,9 +414,10 @@ jobs:
           flags=()
           if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
           # Named patterns, not assets/*: the image builds upload *.dockerbuild records too.
-          gh release create "$GITHUB_REF_NAME" \
+          # --verify-tag: the tag job made it; never let this create a tag somewhere else.
+          gh release create "$TAG" \
             assets/*.tar.gz assets/*.tar.gz.sha256 assets/*.whl assets/*.tgz assets/sha256sums.txt \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
             --notes-file release-notes.md "${flags[@]}"
 
   # After the GitHub Release, so the formula's download URLs exist. The deploy key can push to
@@ -410,6 +453,8 @@ jobs:
           repository: Gradiated/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           path: tap
+          # The push below uses the key.
+          persist-credentials: true
 
       - name: Commit and push Formula/grad.rb
         working-directory: tap

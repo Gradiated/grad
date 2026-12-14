@@ -4,10 +4,13 @@ name: Images
 #   docker.io/gradiated/grad-server         linux/amd64 + linux/arm64
 #   docker.io/gradiated/grad-trainer        CPU, linux/amd64 + linux/arm64
 #   docker.io/gradiated/grad-trainer:*-gpu  CUDA, linux/amd64
-# and the same tags under ghcr.io/gradiated/. Docker Hub uses the repository secrets
-# DOCKERHUB_USERNAME (the org name, for an organization access token) and DOCKERHUB_TOKEN;
-# release.yml passes them with `secrets: inherit`. A push to main also syncs each Docker Hub
+# and the same tags under ghcr.io/gradiated/. A push to main also syncs each Docker Hub
 # repository overview from deploy/dockerhub/<image>.md.
+#
+# The jobs that push run in the `images` environment, which GitHub only lets runs of `main`
+# enter (a release runs on main too). It holds the Docker Hub secrets DOCKERHUB_USERNAME (the
+# org name, for an organization access token) and DOCKERHUB_TOKEN, so a copy of this file on
+# another branch can't read them. Keep them out of the repository secrets, which any branch can.
 # A push to main tags `main` and `sha-<7>` (GPU: `main-gpu`, `sha-<7>-gpu`). The GPU image is
 # large, so main rebuilds it only when server/trainer/ or this workflow changed, or on a manual
 # run with `gpu`. release.yml calls this with `version`, which tags `X.Y.Z` (and `latest` unless
@@ -37,23 +40,15 @@ on:
         description: Release version (X.Y.Z) to tag the images with
         type: string
         required: true
-      environment:
-        description: Deployment environment for the publish jobs (release, for a tag)
-        type: string
-        default: ""
-    secrets:
-      DOCKERHUB_USERNAME:
-        required: true
-      DOCKERHUB_TOKEN:
-        required: true
 
 permissions: {}
 
 jobs:
   plan:
     name: Pick the images to build
-    # Only main and releases publish; a manual run on another branch would move `main`.
-    if: inputs.version != '' || github.ref == 'refs/heads/main'
+    # Only main publishes (a release is a run on main); a manual run on another branch would
+    # move `main`. This saves the build; the `images` environment is what enforces it.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -101,15 +96,16 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.target == 'gpu' && 90 || 60 }}
-    environment: ${{ inputs.environment }}
+    environment: images
     permissions:
       contents: read
       packages: write
     # One build per image at a time. On main only the newest commit matters: a newer push
     # replaces the build still waiting, never the one running (main gets pushes every few
-    # minutes, so cancelling would starve the slow arm64 builds).
+    # minutes, so cancelling would starve the slow arm64 builds). A release has its own group,
+    # so a push to main can't replace its build.
     concurrency:
-      group: images-${{ github.ref }}-${{ matrix.image }}${{ matrix.suffix }}
+      group: images-${{ inputs.version || github.ref }}-${{ matrix.image }}${{ matrix.suffix }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -208,6 +204,7 @@ jobs:
     if: ${{ !cancelled() && inputs.version == '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: images
     permissions:
       contents: read
     strategy:

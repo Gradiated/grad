@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Create a release tag at the commit being released. Run by .github/workflows/release.yml.
+#
+#     scripts/release-tag v0.4.0            push the tag at $GITHUB_SHA
+#     scripts/release-tag --check v0.4.0    only fail if it already points at another commit
+#
+# Safe to re-run: a tag already at $GITHUB_SHA is left alone, a tag anywhere else is an error
+# (a version is one commit; cut a new patch version instead of moving a tag).
+#
+# Pushes over SSH with RELEASE_TAG_DEPLOY_KEY when it is set (a deploy key can be allowed past a
+# tag ruleset; the Actions token can't), else over HTTPS with GH_TOKEN. Needs a checkout of
+# $GITHUB_SHA in the current directory.
+set -euo pipefail
+
+check_only=false
+if [ "${1:-}" = "--check" ]; then
+  check_only=true
+  shift
+fi
+tag="${1:?usage: scripts/release-tag [--check] <tag>}"
+: "${GITHUB_SHA:?}" "${GITHUB_REPOSITORY:?}"
+
+git=(git)
+if [ -n "${RELEASE_TAG_REMOTE:-}" ]; then
+  remote="$RELEASE_TAG_REMOTE" # tests
+elif [ -n "${RELEASE_TAG_DEPLOY_KEY:-}" ]; then
+  key="$(mktemp)"
+  trap 'rm -f "$key"' EXIT
+  printf '%s\n' "$RELEASE_TAG_DEPLOY_KEY" > "$key"
+  # GitHub's published SSH host keys (https://api.github.com/meta, ssh_keys).
+  known_hosts="$(mktemp)"
+  cat > "$known_hosts" <<'EOF'
+github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+EOF
+  export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$known_hosts"
+  remote="git@github.com:$GITHUB_REPOSITORY.git"
+else
+  : "${GH_TOKEN:?set GH_TOKEN or RELEASE_TAG_DEPLOY_KEY}"
+  basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+  git=(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic")
+  remote="https://github.com/$GITHUB_REPOSITORY.git"
+fi
+
+# For an annotated tag the peeled line (^{}) names the commit.
+existing="$("${git[@]}" ls-remote --tags "$remote" "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)"
+
+if [ -n "$existing" ]; then
+  if [ "$existing" != "$GITHUB_SHA" ]; then
+    echo "::error::$tag already points at $existing, not $GITHUB_SHA. Release a new version instead of moving the tag."
+    exit 1
+  fi
+  echo "$tag already exists at $GITHUB_SHA"
+elif [ "$check_only" = "true" ]; then
+  echo "$tag does not exist yet"
+else
+  "${git[@]}" push "$remote" "$GITHUB_SHA:refs/tags/$tag"
+  echo "Pushed $tag at $GITHUB_SHA"
+fi

@@ -679,6 +679,11 @@ jobs:
       - name: Every package has the same version
         run: scripts/bump-version --check
 
+      # Publishing jobs stay in their main-only environments, actions stay pinned, and
+      # scripts/release-tag never moves a tag.
+      - name: Release workflow guards
+        run: node --test scripts/release-workflows.test.mjs
+
   secrets:
     name: Secret Scan
     runs-on: ubuntu-latest

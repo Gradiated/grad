@@ -193,14 +193,15 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
    Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
-2. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
+2. Run the [Release workflow](.github/workflows/release.yml) on `main` with that version, from the Actions tab or:
 
    ```bash
-   git fetch origin main
-   git tag -a v0.4.0 <release-commit-sha> -m v0.4.0 && git push origin v0.4.0
+   gh workflow run release.yml --ref main -f version=0.4.0
    ```
 
-3. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) right away with no manual approval step, so only push a tag you mean to ship. It checks that the commit is on `main` and all version fields match, builds the Python distributions and CLI binaries, and publishes:
+   It releases the commit `main` is at when you start it, so start it once the release PR is the latest commit (or you're happy to ship what landed after it).
+
+3. The run starts right away with no manual approval step, so only start one you mean to ship. It checks that all version fields on `main` match the version you gave, builds the Python distributions and CLI binaries, tags the commit `v0.4.0`, and publishes:
 
    - `grad-sdk` to PyPI and `@gradiated/grad` to npm (Trusted Publishing)
    - `grad-sdk`, then `grad-cli`, to crates.io (Trusted Publishing)
@@ -211,4 +212,17 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
 
-The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag.
+The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag. The workflow refuses a version whose tag is already on another commit; if a run failed before it published anything and the fix had to land on `main`, an admin can delete the `v0.4.0` (and `sdks/go/v0.4.0`) tag and run it again.
+
+Don't push `v*` or `sdks/go/v*` tags by hand. Tags trigger nothing, and the workflow creates both.
+
+### What keeps a release to reviewed code
+
+Only code that was reviewed and merged into `main` can publish. That holds because of settings outside the workflow files, which a branch or tag can't change:
+
+- The publishing jobs run in the `release` environment, and the image builds in the `images` environment. Both environments only admit runs of the `main` branch (**Settings → Environments → Deployment branches and tags**: selected branches and tags, the branch `main` and nothing else). A copy of a workflow on another branch or tag can say anything, but GitHub won't start its jobs in these environments, so it gets neither their secrets nor an identity the registries accept.
+- PyPI, npm and crates.io use Trusted Publishing with no stored tokens. Each trusted publisher names the repository `Gradiated/grad`, the workflow `release.yml` and the environment `release`. The environment name is the part that matters: without it a registry would accept `release.yml` from any branch.
+- Secrets live in those environments, never in the repository's own secrets, which every workflow on every branch can read: `HOMEBREW_TAP_DEPLOY_KEY` (and `RELEASE_TAG_DEPLOY_KEY`, if a tag ruleset is in place) in `release`, and `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` in `images`.
+- A tag ruleset stops anyone but the release workflow's deploy key and admins from creating, moving or deleting `v*` and `sdks/go/v*` tags. Go modules are published by the tag alone, so this is what protects `sdks/go`.
+
+When you change `release.yml` or `images.yml`, keep every job that publishes in its environment. `node --test scripts/release-workflows.test.mjs` (run in CI) checks that, but it runs from the branch it checks, so the settings above are what actually enforce it. Two things they don't cover: anyone with write access can still push to `ghcr.io/gradiated/*` and create or edit GitHub Releases from a workflow on any branch, because those use the repository's own Actions token. Docker Hub is the primary registry, and every published image, npm package and PyPI file carries a provenance attestation naming the workflow and ref that built it.
