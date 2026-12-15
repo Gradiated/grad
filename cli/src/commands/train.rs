@@ -296,7 +296,6 @@ fn print_plan(
             "duration",
             format!("~{}", fmt_duration(plan.estimated_duration_s)),
         ),
-        ("device", "Automatic".into()),
     ];
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
         rows.push(("adapter", compact_json(&adapter)));

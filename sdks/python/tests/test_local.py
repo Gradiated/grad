@@ -59,7 +59,9 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(plan.estimated_steps, 1)
         self.assertIn("cuda:1 · Local GPU · 16 GiB", str(plan))
         self.assertIn("QLoRA", str(plan))
-        self.assertIn("Automatic", str(Plan.from_api(PLAN)))
+        queued = Plan.from_api({**PLAN, "warnings": ["Local training on Apple Metal (mps)."]})
+        self.assertIn("Apple Metal (mps)", str(queued))
+        self.assertNotIn("Automatic", str(queued))
         self.assertFalse(requests[0].parent.exists())
 
     def test_train_forwards_paths_and_returns_absolute_paths(self) -> None:

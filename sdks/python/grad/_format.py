@@ -60,7 +60,7 @@ def _adapter(adapter: Mapping[str, Any] | None) -> str:
     return str(kind)
 
 
-def format_plan(plan: Any, max_cost_usd: float | None = None, *, device: str = "Automatic") -> str:
+def format_plan(plan: Any, max_cost_usd: float | None = None, *, device: str | None = None) -> str:
     """The ``runs.plan(...)`` readout: resolved defaults, split, estimate and warnings."""
     cfg: Mapping[str, Any] = plan.resolved_config or {}
     split: Mapping[str, Any] = cfg.get("split") or {}
@@ -113,7 +113,8 @@ def format_plan(plan: Any, max_cost_usd: float | None = None, *, device: str = "
             f"evals ~{_usd(parts.get('eval_usd', 0))} (held-out evals during training aren't billed)"
         )
     lines.append(f"Duration    ~{_duration(getattr(plan, 'estimated_duration_s', None))}")
-    lines.append(f"Device      {device}")
+    if device:
+        lines.append(f"Device      {device}")
     teacher = getattr(plan, "teacher", None)
     if teacher:
         lines.append(

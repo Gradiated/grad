@@ -1251,7 +1251,6 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
         "~1.1M",
         "$0.17",
         "~2m20s",
-        "Automatic",
         "breakdown  train $0.15 · teacher $0.00 · evals $0.02 (held-out evals during training aren't billed)",
         "3 records have no scores",
     ] {
@@ -1263,6 +1262,7 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
         );
     }
     assert!(!r.stdout.contains("on one GPU"));
+    assert!(!r.stdout.contains("Automatic"));
     let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
     assert_eq!(
         body,
