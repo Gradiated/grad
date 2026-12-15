@@ -11,7 +11,7 @@ pub fn worker_key(issuer: &str, host: &str, lease: &str) -> String {
 // concurrent INSERT would be invisible to row locks on the existing tokens.
 async fn lock_grants(tx: &Transaction<'_>, issuer: &str, lease: &str) -> Result<(), StoreError> {
     tx.query_one(
-        "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))",
+        "SELECT pg_advisory_xact_lock(72419034,hashtext($1::text || '/' || $2::text))",
         &[&issuer, &lease],
     )
     .await?;
@@ -62,8 +62,8 @@ impl Store {
         if tx
             .query_opt(
                 "SELECT 1 FROM grad_worker_tokens WHERE created_by=$1 AND lease_id=$2
-            AND revoked_at IS NOT NULL LIMIT 1",
-                &[&grant.issuer, &grant.lease],
+            AND host_id=$3 AND retired_at IS NOT NULL LIMIT 1",
+                &[&grant.issuer, &grant.lease, &grant.host],
             )
             .await?
             .is_some()
@@ -89,19 +89,20 @@ impl Store {
         lock_grants(&tx, issuer, lease).await?;
         let grants = tx
             .query(
-                "SELECT host_id=$3 AND kinds <@ ARRAY['train','trainer']::text[]
-            FROM grad_worker_tokens WHERE created_by=$1 AND lease_id=$2 FOR UPDATE",
+                "SELECT revoked_at IS NOT NULL OR expires_at<=now() OR kinds <@ ARRAY['train','trainer']::text[]
+            FROM grad_worker_tokens WHERE created_by=$1 AND lease_id=$2 AND host_id=$3 FOR UPDATE",
                 &[&issuer, &lease, &host],
             )
             .await?;
         if grants.is_empty() || grants.iter().any(|r| !r.get::<_, bool>(0)) {
             return Ok(false);
         }
+        // An expired deadline is not a handoff. A concurrent heartbeat may
+        // still commit. Wait for completion or reclamation to clear ownership.
         let key = worker_key(issuer, host, lease);
         if tx
             .query_opt(
-                "SELECT 1 FROM grad_jobs WHERE worker_key=$1 AND status IN ('running','cancelled')
-            AND lease_expires_at>now() LIMIT 1",
+                "SELECT 1 FROM grad_jobs WHERE worker_key=$1 AND status IN ('running','cancelled') LIMIT 1",
                 &[&key],
             )
             .await?
@@ -109,8 +110,12 @@ impl Store {
         {
             return Ok(false);
         }
-        tx.execute("UPDATE grad_worker_tokens SET revoked_at=now() WHERE created_by=$1 AND lease_id=$2 AND revoked_at IS NULL",
-            &[&issuer,&lease]).await?;
+        tx.execute(
+            "UPDATE grad_worker_tokens SET revoked_at=coalesce(revoked_at,now()),retired_at=now()
+            WHERE created_by=$1 AND lease_id=$2 AND host_id=$3 AND retired_at IS NULL",
+            &[&issuer, &lease, &host],
+        )
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -133,15 +138,18 @@ impl Store {
     }
 
     pub async fn revoke_worker_tokens(&self, issuer: &str, lease: &str) -> Result<u64, StoreError> {
-        Ok(self
-            .client()
-            .await?
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        lock_grants(&tx, issuer, lease).await?;
+        let count = tx
             .execute(
                 "UPDATE grad_worker_tokens SET revoked_at=now()
             WHERE created_by=$1 AND lease_id=$2 AND revoked_at IS NULL",
                 &[&issuer, &lease],
             )
-            .await?)
+            .await?;
+        tx.commit().await?;
+        Ok(count)
     }
 
     pub async fn active_worker_ids(&self, kinds: &[String]) -> Result<Vec<String>, StoreError> {

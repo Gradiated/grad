@@ -158,7 +158,16 @@ async fn active(
         }
     }
     let ids = state.store.active_worker_ids(&kinds).await?;
-    let ready = state.store.ready_trainer_leases(&issuer.0).await?;
+    // Keep active job ownership available when the optional readiness
+    // lookup fails. An empty set pauses replacement and retirement.
+    let ready = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        state.store.ready_trainer_leases(&issuer.0),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     Ok((
         [(CACHE_CONTROL, "no-store")],
         Json(json!({"worker_ids":ids,"ready_lease_ids":ready})),

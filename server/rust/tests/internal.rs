@@ -151,8 +151,17 @@ async fn exercise(url: String) {
         client.post(&claim).bearer_auth(gpu_key["token"].as_str().unwrap())
         .json(&json!({"worker_id":"gpu-a-123","kinds":["train","trainer"],"device":"gpu","gpu":{"memory_gb":79}}))
     };
-    request(gpu_claim(), 200).await;
     let fleet = || client.get(&active).bearer_auth(&other);
+    request(
+        client
+            .post(&claim)
+            .bearer_auth(gpu_key["token"].as_str().unwrap())
+            .json(&json!({"worker_id":"gpu-a-123","kinds":["train","trainer"]})),
+        200,
+    )
+    .await;
+    assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
+    request(gpu_claim(), 200).await;
     assert_eq!(
         request(fleet(), 200).await["ready_lease_ids"],
         json!(["gpu:1"])
@@ -189,6 +198,33 @@ async fn exercise(url: String) {
         request(fleet(), 200).await["ready_lease_ids"],
         json!(["gpu:1"])
     );
+    db.batch_execute(
+        "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id='active'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        request(retire(&other, "gpu-a"), 200).await["retired"],
+        false
+    );
+    let mut limited = gpu.clone();
+    limited["kinds"] = json!(["train"]);
+    request(
+        client
+            .post(&worker_tokens)
+            .bearer_auth(&other)
+            .json(&limited),
+        201,
+    )
+    .await;
+    db.batch_execute("UPDATE grad_worker_tokens SET expires_at=now()-interval '1 second' WHERE lease_id='gpu:1' AND 'trainer'=ANY(kinds)").await.unwrap();
+    assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
+    request(issue_gpu(), 201).await;
+    assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
+    let mut moved = gpu.clone();
+    moved["host_id"] = json!("gpu-b");
+    let issue_moved = || client.post(&worker_tokens).bearer_auth(&other).json(&moved);
+    request(issue_moved(), 201).await;
     db.batch_execute("DELETE FROM grad_jobs WHERE id='active'")
         .await
         .unwrap();
@@ -197,6 +233,18 @@ async fn exercise(url: String) {
     }
     assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
     request(gpu_claim(), 401).await;
+    request(issue_gpu(), 409).await;
+    assert_eq!(
+        request(
+            client
+                .delete(format!("{worker_tokens}/gpu:1"))
+                .bearer_auth(&other),
+            200
+        )
+        .await["revoked"],
+        1
+    );
+    request(issue_moved(), 201).await;
     request(issue_gpu(), 409).await;
     serve.abort();
 }

@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- GPU orchestrators can check replacement readiness and retire an idle training lease atomically.
+- GPU orchestrators can check replacement readiness and retire an idle training lease atomically. Retirement permanently closes that host and lease ID pair. Ordinary token revocation still permits rotation.
 
 - Cloud replicas report `grad_price_list_confirmed 0` and a price age of `+Inf` until the first successful refresh. Billing backlog samples now flag missing data and counts above 10,000.
 

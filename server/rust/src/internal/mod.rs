@@ -147,6 +147,7 @@ impl WorkerAuth {
                     .iter()
                     .find(|k| bool::from(k.hash.ct_eq(&digest)))
                     .map(|k| Worker {
+                        grant_fingerprint: None,
                         key: hex::encode(digest),
                         kinds: k.kinds.clone(),
                         host: None,
@@ -156,7 +157,7 @@ impl WorkerAuth {
                     .store
                     .worker_grant(&hex::encode(digest))
                     .await
-                    .map(|g| g.map(Worker::from))
+                    .map(|g| g.map(|grant| Worker::leased(grant, digest)))
                     .map_err(|_| Problem::unavailable()),
                 Mode::Lease => continue,
                 Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
@@ -171,17 +172,17 @@ impl WorkerAuth {
     }
 }
 
-impl From<Grant> for Worker {
-    fn from(g: Grant) -> Self {
+impl Worker {
+    fn leased(g: Grant, digest: [u8; 32]) -> Self {
         Self {
+            grant_fingerprint: Some(hex::encode(Sha256::digest(hex::encode(digest)))),
             key: grad_store::internal::worker_key(&g.issuer, &g.host, &g.lease),
             kinds: g.kinds,
             host: Some(g.host),
             gpu_memory_gb: g.gpu_memory_gb,
         }
     }
-}
-impl Worker {
+
     pub(crate) fn check_claim(&self, claim: &mut Value) -> Result<()> {
         if let Some(host) = &self.host {
             let id = claim["worker_id"].as_str().unwrap_or_default();

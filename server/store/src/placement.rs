@@ -40,6 +40,7 @@ pub struct WorkerCapabilities {
 }
 
 pub struct WorkerClaim<'a> {
+    pub gpu_grant: Option<String>,
     pub worker: &'a str,
     pub key: &'a str,
     pub seconds: i32,
@@ -49,6 +50,8 @@ pub struct WorkerClaim<'a> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Sighting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_grant: Option<String>,
     owner: String,
     worker: String,
     kinds: Vec<String>,
@@ -104,6 +107,7 @@ impl Store {
         }
         let gpu = &request["gpu"];
         Ok(WorkerClaim {
+            gpu_grant: None,
             worker,
             key,
             seconds,
@@ -126,6 +130,7 @@ impl Store {
             Update::Withdraw
         } else {
             Update::Observe(Sighting {
+                gpu_grant: claim.gpu_grant.clone(),
                 owner: owner.clone(),
                 worker: claim.worker.to_owned(),
                 kinds: kinds.to_owned(),
@@ -219,7 +224,7 @@ impl Store {
     }
 
     pub async fn ready_trainer_leases(&self, issuer: &str) -> Result<Vec<String>, StoreError> {
-        let owners: std::collections::HashSet<_> = self
+        let grants: std::collections::HashSet<_> = self
             .online_workers(Duration::from_secs(15))
             .await
             .into_iter()
@@ -229,20 +234,30 @@ impl Store {
                         .iter()
                         .all(|kind| s.kinds.iter().any(|k| k == kind))
             })
-            .map(|s| s.owner)
+            .filter_map(|s| s.gpu_grant)
             .collect();
-        if owners.is_empty() {
+        if grants.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self.client().await?.query("SELECT DISTINCT host_id,lease_id FROM grad_worker_tokens
-            WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now() ORDER BY host_id,lease_id", &[&issuer]).await?;
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT token_sha256,lease_id FROM grad_worker_tokens
+            WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now() ORDER BY lease_id",
+                &[&issuer],
+            )
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|row| {
                 let lease: String = row.get(1);
-                let key = crate::internal::worker_key(issuer, row.get(0), &lease);
-                owners.contains(&hash(key)).then_some(lease)
+                grants
+                    .contains(&hash(row.get::<_, &str>(0)))
+                    .then_some(lease)
             })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect())
     }
 

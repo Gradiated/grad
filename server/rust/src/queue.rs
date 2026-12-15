@@ -76,6 +76,9 @@ async fn claim(
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>> {
     validate(&w, &mut body, None)?;
+    // A grant's memory ceiling may fill in an omitted report for placement.
+    // Only the worker's own GPU observation establishes rollout readiness.
+    let reported_gpu = body["gpu"]["memory_gb"].as_f64().is_some_and(|n| n > 0.);
     w.check_claim(&mut body)?;
     if body.get("lease_seconds").is_none() {
         body["lease_seconds"] = json!(180);
@@ -96,7 +99,10 @@ async fn claim(
             "No requested kind is allowed.",
         ));
     }
-    let claim = s.store.worker_claim(&body)?;
+    let mut claim = s.store.worker_claim(&body)?;
+    if reported_gpu {
+        claim.gpu_grant = w.grant_fingerprint;
+    }
     if !claim.capabilities.interactive {
         allowed.retain(|kind| kind != "trainer");
     }
