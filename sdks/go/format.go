@@ -37,7 +37,7 @@ func (p *RunPlan) String() string {
 	lines = append(lines, fmt.Sprintf("Estimate    ~%s tokens (~%s at %s/M)", fmtTokens(p.EstimatedTokens), fmtUSD(p.EstimatedCostUSD), fmtUSD(p.PricePerMillionTokens)))
 	b := p.CostBreakdown
 	lines = append(lines, fmt.Sprintf("Breakdown   train ~%s · teacher ~%s · evals ~%s (held-out evals during training aren't billed)", fmtUSD(b.TrainUSD), fmtUSD(b.TeacherUSD), fmtUSD(b.EvalUSD)))
-	lines = append(lines, fmt.Sprintf("Duration    ~%s", fmtDuration(p.EstimatedDurationS)), "Device      Automatic")
+	lines = append(lines, fmt.Sprintf("Duration    ~%s", fmtDuration(p.EstimatedDurationS)))
 	if t := p.Teacher; t != nil {
 		lines = append(lines, fmt.Sprintf("Teacher     %s: ~%s tokens, ~%s at %s/M (included above)", t.Model, fmtTokens(t.EstimatedTokens), fmtUSD(t.EstimatedCostUSD), fmtUSD(t.PricePerMillionTokens)))
 	}

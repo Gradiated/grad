@@ -84,7 +84,6 @@ impl fmt::Display for PlanRunResponse {
             "Duration    ~{}",
             duration(self.estimated_duration_s)
         ));
-        lines.push("Device      Automatic".into());
         if let Some(t) = &self.teacher {
             lines.push(format!(
                 "Teacher     {}: ~{} tokens, ~{} at {}/M (included above)",

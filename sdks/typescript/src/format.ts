@@ -66,7 +66,7 @@ export const formatPlan = (plan: PlanRunResponse): string => {
       `Breakdown   train ~${usd(b.trainUsd)} · teacher ~${usd(b.teacherUsd)} · evals ~${usd(b.evalUsd)} (held-out evals during training aren't billed)`,
     );
   }
-  lines.push(`Duration    ~${duration(plan.estimatedDurationS)}`, "Device      Automatic");
+  lines.push(`Duration    ~${duration(plan.estimatedDurationS)}`);
   const t = plan.teacher;
   if (t) {
     lines.push(

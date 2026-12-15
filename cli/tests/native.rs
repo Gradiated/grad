@@ -104,6 +104,78 @@ fn cloud_cannot_accidentally_use_a_local_endpoint() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_hf_fetch_reuses_the_training_locks_even_for_previews() {
+    let home = tempfile::tempdir().unwrap();
+    let uv = home.path().join("uv");
+    fs::write(
+        &uv,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+request = json.load(sys.stdin)
+device = os.environ["GRAD_TRAINER_DEVICE"]
+assert device == os.environ["EXPECTED_DEVICE"], device
+locks = [pathlib.Path(arg).name for arg in sys.argv if arg.endswith(".lock")]
+expected = ["requirements-" + name + ".lock" for name in os.environ["EXPECTED_LOCKS"].split(",")]
+if request["action"] == "fetch":
+    assert locks == expected, locks
+    pathlib.Path(request["path"]).write_text('{"prompt":"Hi","completion":"Hello"}\n')
+    print("{}")
+else:
+    assert request["action"] == "train" and request["plan"]
+    assert locks == ([] if device == "cpu" else expected), locks
+    plan = request["resolved"]
+    plan["device"] = {"id": device, "name": "selected hardware"}
+    print(json.dumps(plan))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(uv, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(home.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for (device, locks) in [
+        ("cpu", "cpu"),
+        ("cuda:1", "gpu"),
+        ("rocm:0", "rocm"),
+        ("cuda:0", "gpu,nf4"),
+    ] {
+        let mut cli = grad(&home);
+        cli.env_remove("GRAD_TRAINER_PYTHON")
+            .env("PATH", &path)
+            .env("EXPECTED_DEVICE", device)
+            .env("EXPECTED_LOCKS", locks)
+            .args([
+                "train",
+                "--direct",
+                "--device",
+                device,
+                "--plan",
+                "--recipe",
+                "sft",
+                "--model",
+                "test/tiny-qwen3",
+                "--name",
+                "tiny",
+                "--dataset",
+                "hf://owner/data@rev",
+            ]);
+        if locks == "gpu,nf4" {
+            cli.arg("--qlora");
+        }
+        let output = cli.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{device}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("selected hardware"));
+    }
+}
+
 #[test]
 fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
     let home = tempfile::tempdir().unwrap();

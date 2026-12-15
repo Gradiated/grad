@@ -17,9 +17,13 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult {
         .ok_or_else(|| CliError::usage("A dataset is required"))?;
     let path = if dataset.starts_with("hf://") {
         let path = dir.join("dataset.jsonl");
+        // Fetch needs the training dependencies even for a CPU-only preview.
         invoke(
             ctx,
-            &json!({"action":"fetch", "dataset":dataset,"path":path,"device":"cpu"}),
+            &json!({
+                "action": "fetch", "dataset": dataset, "path": path,
+                "device": args["device"], "qlora": args["qlora"],
+            }),
         )
         .await?;
         path

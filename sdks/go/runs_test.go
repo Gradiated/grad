@@ -107,7 +107,10 @@ func TestRunsPlanCreateWait(t *testing.T) {
 	gb := 36.0
 	labeled.EstimatedDurationS, labeled.MinGPUMemoryGb = 843, &gb
 	text = labeled.String()
-	for _, want := range []string{"Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]", "Labeling    1,200 model · 3 judge calls, ~$0.0040", "Teacher     big: ~25.0M tokens, ~$1,234.50", "Duration    ~14 min\nDevice      Automatic"} {
+	if strings.Contains(text, "Device      ") {
+		t.Fatalf("managed plan unexpectedly shows a device:\n%s", text)
+	}
+	for _, want := range []string{"Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]", "Labeling    1,200 model · 3 judge calls, ~$0.0040", "Teacher     big: ~25.0M tokens, ~$1,234.50", "Duration    ~14 min"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("plan readout lacks %q:\n%s", want, text)
 		}

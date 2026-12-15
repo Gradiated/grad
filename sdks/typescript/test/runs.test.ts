@@ -56,7 +56,8 @@ describe("runs", () => {
     ]) {
       expect(text).toContain(want);
     }
-    expect(text).toContain("Device      Automatic");
+    expect(text).toContain("Duration    ~");
+    expect(text).not.toContain("Device      ");
     expect(text).not.toContain("on one GPU");
     expect(server.lastBody("POST", "/v1/runs/plan")).toEqual({
       dataset: "support-prod",
