@@ -67,8 +67,21 @@ async fn legacy_worker(dir: &Path) -> bool {
     else {
         return false;
     };
-    // Framework Python can change its executable path. The launch cwd
-    // identifies the project even after a re-exec. Never signal this PID.
+    // Framework Python can change its executable path. Match the module
+    // and the project directory independently. Never signal a saved PID.
+    if !tokio::process::Command::new("/bin/ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
+        .output()
+        .await
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim_end()
+                    .ends_with(" -m grad_trainer.worker")
+        })
+    {
+        return false;
+    }
     let source = dir.join("source");
     #[cfg(target_os = "macos")]
     return tokio::process::Command::new("/usr/sbin/lsof")
@@ -416,8 +429,18 @@ fi
     fs::write(&active, std::process::id().to_string()).unwrap();
     assert!(!alive(&dir));
     assert!(!legacy_worker(&dir).await);
+    // A reused PID in the same project is insufficient.
+    let mut unrelated = std::process::Command::new("/bin/cat")
+        .current_dir(&source)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(&active, unrelated.id().to_string()).unwrap();
+    assert!(!legacy_worker(&dir).await);
+    unrelated.wait().unwrap();
     // Even an identical command in another project's directory must not block shutdown.
-    let mut old = std::process::Command::new("/bin/cat")
+    let mut old = std::process::Command::new("/bin/sh")
+        .args(["-c", "read line", "python", "-m", "grad_trainer.worker"])
         .current_dir(&source)
         .stdin(Stdio::piped())
         .spawn()
