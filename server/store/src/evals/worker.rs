@@ -32,8 +32,9 @@ impl Store {
             return self.eval_for_worker(&id, &lease).await.map(Some);
         }
         let expired=tx.query("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,
+                worker_key=NULL,failed_attempts=failed_attempts+(status='running')::int,
                 last_error=CASE WHEN status='running' THEN 'Evaluation worker lease expired' ELSE 'Evaluation timed out waiting for client inputs' END
-            WHERE kind='eval' AND ((status='running' AND attempt>=max_attempts AND lease_expires_at<=now())
+            WHERE kind='eval' AND ((status='running' AND failed_attempts+1>=max_attempts AND lease_expires_at<=now())
             OR (status IN ('awaiting_outputs','awaiting_scores') AND updated_at<now()-interval '24 hours')) RETURNING id",&[]).await?;
         for row in expired {
             super::labels::settle(&tx, row.try_get(0)?).await?;
@@ -48,7 +49,10 @@ impl Store {
             tx.commit().await?;
             return Ok(None);
         };
+        // A running candidate lost its lease. Account for it once, as part
+        // of the new claim. Queued handoffs have already spent their budget.
         let row=tx.query_one("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
+            failed_attempts=failed_attempts+(status='running')::int,payload=payload-'abandoned_by',
             lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
             WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
         let attempt = row.try_get(0)?;
@@ -83,11 +87,71 @@ impl Store {
             .await?
             .query_opt(
                 "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND worker_key=$2 AND attempt=$3
-            AND kind='eval' AND worker_id IS NULL AND status NOT IN ('running','queued')",
-                &[&id, &lease.key, &lease.attempt],
+            AND kind='eval' AND worker_id IS NULL AND status<>'running'
+            AND (status<>'queued' OR payload->>'abandoned_by'=$4)",
+                &[&id, &lease.key, &lease.attempt, &lease.worker],
             )
             .await?;
         Ok(row.ok_or(StoreError::Conflict)?.try_get(0)?)
+    }
+
+    pub async fn abandon_eval(
+        &self,
+        id: &str,
+        lease: &Lease,
+        preempted: bool,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        Guard::Worker(lease).lock(&tx, id).await?;
+        // Output and judgment writes bill tokens under this same lock. The
+        // per-attempt counter resets on claim, so old outputs cannot count.
+        let row = tx.query_one(
+            "SELECT failed_attempts,max_attempts,preemptions,billed_through>0 FROM grad_jobs WHERE id=$1",
+            &[&id],
+        ).await?;
+        let mut failures: i32 = row.try_get(0)?;
+        let max_attempts: i32 = row.try_get(1)?;
+        let mut preemptions: i32 = row.try_get(2)?;
+        let max_preemptions = std::env::var("MAX_PREEMPTIONS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|n| (1..=1000).contains(n))
+            .unwrap_or(20);
+        let (reason, failed) = if preempted {
+            preemptions = if row.try_get(3)? { 0 } else { preemptions + 1 };
+            ("Compute reclaimed", preemptions >= max_preemptions)
+        } else {
+            failures += 1;
+            ("Worker error", failures >= max_attempts)
+        };
+        let mut message = format!("{reason} on eval attempt {}", lease.attempt);
+        if let Some(error) = error.filter(|s| !s.is_empty()) {
+            message.push_str(": ");
+            message.extend(error.chars().take(200));
+        }
+        if !failed {
+            message.push_str(". Requeued.");
+        } else if preempted {
+            message.push_str(&format!(
+                ". Reached {preemptions} preemptions without progress."
+            ));
+        } else {
+            message.push_str(&format!(". Reached {failures} failed attempts."));
+        }
+        tx.execute(
+            "UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
+                failed_attempts=$3,preemptions=$4,last_error=$5,updated_at=now(),
+                finished_at=CASE WHEN $2 THEN now() END,payload=payload||jsonb_build_object('abandoned_by',worker_id),
+                worker_id=NULL,lease_expires_at=NULL WHERE id=$1",
+            &[&id,&failed,&failures,&preemptions,&message],
+        ).await?;
+        if failed {
+            super::labels::settle(&tx, id).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn release_cancelled_eval(&self, id: &str, lease: &Lease) -> Result<()> {

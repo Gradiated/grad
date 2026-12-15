@@ -112,7 +112,7 @@ async fn serve_until(
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);
     let _trainer_maintenance = trainers::start_maintenance(store.clone());
-    let _evaluator = config.worker.then(|| evals::start(store.clone()));
+    let evaluator = config.worker.then(|| evals::start(store.clone()));
     // Use the effective address of a pre-bound listener; never trust a request
     // header for links that carry a scoped transfer capability.
     let mut config = config;
@@ -134,9 +134,9 @@ async fn serve_until(
     let retiring = draining.clone();
     let shutdown = async move {
         shutdown.await;
-        if let Some(executor) = executor {
+        if let (Some(executor), Some(evaluator)) = (executor, evaluator) {
             retiring.store(true, std::sync::atomic::Ordering::Release);
-            executor.drain().await;
+            tokio::join!(executor.drain(), evaluator.drain());
         }
     };
     listeners::serve(

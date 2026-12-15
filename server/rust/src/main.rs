@@ -59,10 +59,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::json!({"applied":applied}));
             Ok(())
         }
-        [cmd,flag,kinds] if cmd=="worker" && flag=="--kinds" && kinds=="eval"=>tokio::select!{
-            _=shutdown()=>Ok(()),
-            result=grad_server::evals::remote_worker()=>result,
-        },
+        [cmd,flag,kinds] if cmd=="worker" && flag=="--kinds" && kinds=="eval"=> grad_server::evals::remote_worker(shutdown()).await,
         [cmd] if cmd == "local" => local().await,
         [] => Ok(grad_server::serve(Config::from_env()?,shutdown()).await?),
         [cmd] if cmd == "--help" || cmd == "-h" => {

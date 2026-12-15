@@ -128,12 +128,17 @@ pub(crate) async fn complete_worker(
     if spec["status"] != "cancelled" {
         match text(body, "status") {
             "completed" => aggregate::finish(store, ws, id, &guard).await?,
-            "abandoned" if lease.attempt < 3 => {
+            "abandoned" => {
                 store
-                    .transition_eval(id, &guard, "queued", body["error"].as_str(), None)
+                    .abandon_eval(
+                        id,
+                        &lease,
+                        body["reason"] == "compute_reclaimed",
+                        body["error"].as_str(),
+                    )
                     .await?
             }
-            "abandoned" | "failed" => {
+            "failed" => {
                 store
                     .transition_eval(
                         id,
@@ -322,13 +327,47 @@ impl Settings {
         Duration::from_secs((self.lease as u64 / 3).min(30))
     }
 }
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, future::Future, time::Duration};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-/// Dropping the owner stops claims, inference, and the isolated validator subprocess.
-pub struct Evaluator(tokio::task::JoinHandle<()>);
-impl Drop for Evaluator {
-    fn drop(&mut self) {
-        self.0.abort();
+// Leave time within Compose's 30s grace period to flush completed rows and
+// hand back the lease, even if a model endpoint or the API stops responding.
+pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(25);
+
+async fn inference_cutoff(stop: &CancellationToken) {
+    stop.cancelled().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+}
+
+pub(super) async fn attempt(
+    stop: &CancellationToken,
+    work: impl Future<Output = Result<()>>,
+) -> Option<Result<()>> {
+    if stop.is_cancelled() {
+        return None;
+    }
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => {
+            let _ = tokio::time::timeout(Duration::from_secs(15), work).await;
+            None
+        }
+        result = &mut work => Some(result),
+    }
+}
+
+pub struct Evaluator {
+    stop: CancellationToken,
+    task: AbortOnDropHandle<()>,
+}
+
+impl Evaluator {
+    pub async fn drain(self) {
+        self.stop.cancel();
+        if tokio::time::timeout(DRAIN_LIMIT, self.task).await.is_err() {
+            eprintln!("Local evaluation worker did not drain before its deadline.");
+        }
     }
 }
 
@@ -343,8 +382,10 @@ pub fn start(store: Store) -> Evaluator {
     });
     let worker = format!("eval-{}", uuid::Uuid::new_v4());
     let key = uuid::Uuid::new_v4().to_string();
-    Evaluator(tokio::spawn(async move {
-        loop {
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let task = tokio::spawn(async move {
+        while !shutdown.is_cancelled() {
             match store.claim_eval(&worker, &key, settings.lease).await {
                 Ok(Some(spec)) => {
                     let id = text(&spec, "id");
@@ -353,20 +394,43 @@ pub fn start(store: Store) -> Evaluator {
                         key: key.clone(),
                         attempt: spec["attempt"].as_i64().unwrap() as i32,
                     };
-                    if execute(&store, &lease, &spec, &settings).await.is_err() {
-                        let _=store.transition_eval(id,&Guard::Worker(&lease),"failed",Some("Evaluation worker failed to read inputs, score outputs or commit the evaluation."),None).await;
+                    let work = execute(&store, &lease, &spec, &settings, &shutdown);
+                    match attempt(&shutdown, work).await {
+                        Some(Ok(())) => {}
+                        Some(Err(_)) => {
+                            let _=store.transition_eval(id,&Guard::Worker(&lease),"failed",Some("Evaluation worker failed to read inputs, score outputs or commit the evaluation."),None).await;
+                        }
+                        None => {
+                            if store.abandon_eval(id, &lease, true, None).await.is_err() {
+                                eprintln!(
+                                    "Could not release the local evaluation lease during shutdown."
+                                );
+                            }
+                        }
                     }
                     continue;
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("Cannot claim evaluation job: {e}"),
             }
-            tokio::time::sleep(settings.poll).await;
+            shutdown
+                .run_until_cancelled(tokio::time::sleep(settings.poll))
+                .await;
         }
-    }))
+    });
+    Evaluator {
+        stop,
+        task: AbortOnDropHandle::new(task),
+    }
 }
 
-async fn execute(store: &Store, lease: &Lease, spec: &Value, settings: &Settings) -> Result<()> {
+async fn execute(
+    store: &Store,
+    lease: &Lease,
+    spec: &Value,
+    settings: &Settings,
+    stop: &CancellationToken,
+) -> Result<()> {
     let id = text(spec, "id");
     let mut renew = tokio::time::interval(settings.renew());
     let run = async {
@@ -376,8 +440,12 @@ async fn execute(store: &Store, lease: &Lease, spec: &Value, settings: &Settings
             spec,
             &scorers,
             settings.concurrency,
+            stop,
         )
         .await?;
+        if stop.is_cancelled() {
+            return Ok(());
+        }
         aggregate::finish(store, text(spec, "workspace_id"), id, &Guard::Worker(lease)).await
     };
     tokio::pin!(run);
@@ -429,9 +497,10 @@ pub(super) async fn perform(
     spec: &Value,
     scorers: &Scorers,
     concurrency: usize,
+    stop: &CancellationToken,
 ) -> Result<()> {
     if spec["mode"] == "env" {
-        return judge_env(&delivery, spec, scorers, concurrency).await;
+        return judge_env(&delivery, spec, scorers, concurrency, stop).await;
     }
     let (records, done) = match delivery {
         Delivery::Embedded(store, lease) => {
@@ -465,7 +534,10 @@ pub(super) async fn perform(
     // pending work immediately when the worker loses its lease.
     let mut pending = FuturesUnordered::new();
     let mut batch = Vec::new();
-    for record in records {
+    'records: for record in records {
+        if stop.is_cancelled() {
+            break;
+        }
         if spec["limit"].as_u64().is_some_and(|n| index >= n as usize) {
             break;
         }
@@ -498,7 +570,10 @@ pub(super) async fn perform(
                     Ok::<Value, Problem>(row)
                 });
                 if pending.len() >= concurrency {
-                    batch.push(pending.next().await.ok_or_else(Problem::internal)??);
+                    let Some(next) = stop.run_until_cancelled(pending.next()).await else {
+                        break 'records;
+                    };
+                    batch.push(next.ok_or_else(Problem::internal)??);
                     if !score || batch.len() == 32 {
                         delivery.insert(spec, std::mem::take(&mut batch)).await?;
                     }
@@ -507,6 +582,10 @@ pub(super) async fn perform(
         }
         index += 1;
     }
+    // Give only already admitted calls a chance to finish. A slow call must
+    // not prevent delivery of the completed part of a scoring batch.
+    let pending = pending.take_until(inference_cutoff(stop));
+    tokio::pin!(pending);
     while let Some(row) = pending.next().await {
         batch.push(row?);
         if !score || batch.len() == 32 {
@@ -524,9 +603,13 @@ async fn judge_env(
     spec: &Value,
     scorers: &Scorers,
     concurrency: usize,
+    stop: &CancellationToken,
 ) -> Result<()> {
     let id = text(spec, "id");
     loop {
+        if stop.is_cancelled() {
+            return Ok(());
+        }
         let mut page = match delivery {
             Delivery::Embedded(store, _) => page(store, spec, None, 32).await?,
             Delivery::Remote(client, job) => {
@@ -540,7 +623,7 @@ async fn judge_env(
             return Ok(());
         }
         let embedded = matches!(delivery, Delivery::Embedded(..));
-        let batch=stream::iter(std::mem::take(rows)).map(|mut row|async move{
+        let batch=stream::iter(std::mem::take(rows)).take_until(stop.cancelled()).map(|mut row|async move{
             let target = &row["expected_output"];
             let reference = if target.is_null() {
                 None
@@ -559,7 +642,10 @@ async fn judge_env(
                 entry["judge_cost_usd"] = json!(cost);
             }
             Ok::<Value,Problem>(entry)
-        }).buffer_unordered(concurrency).try_collect::<Vec<_>>().await?;
+        }).buffer_unordered(concurrency).take_until(inference_cutoff(stop)).try_collect::<Vec<_>>().await?;
+        if batch.is_empty() {
+            return Ok(());
+        }
         match delivery {
             Delivery::Embedded(store, lease) => {
                 store

@@ -192,13 +192,17 @@ async fn exercise(url: String) {
     for id in ids {
         check(api.post(&format!("/evals/{id}/cancel"), &json!({})), 200).await;
     }
+    #[cfg(unix)]
+    shutdown_handoff(&api, &store).await;
     let evaluator = grad_server::evals::start(store.clone());
     score_dataset(&api).await;
     inference_eval(&api).await;
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
     drop(evaluator);
     let remote = tokio::spawn(async {
-        grad_server::evals::remote_worker().await.unwrap();
+        grad_server::evals::remote_worker(std::future::pending())
+            .await
+            .unwrap();
     });
     inference_eval(&api).await;
     assert_eq!(calls.max.load(Ordering::SeqCst), 2);
@@ -207,6 +211,74 @@ async fn exercise(url: String) {
     remote.abort();
     server.abort();
     mock.abort();
+}
+
+// Stop the actual worker while its first model request is in flight. Its
+// replacement must skip that output and resume without waiting for lease expiry.
+#[cfg(unix)]
+async fn shutdown_handoff(api: &Api, store: &Store) {
+    use rustix::process::{kill_process, Pid, Signal};
+    use tokio::{process::Command, sync::Notify, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let started = Arc::new(Notify::new());
+    let signal = started.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            signal.notify_one();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Json(json!({"choices":[{"message":{"content":"42"}}],
+            "usage":{"prompt_tokens":12,"completion_tokens":2}}))
+        }),
+    );
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let job = check(
+        api.post(
+            "/evals",
+            &json!({
+                "name":"handoff","dataset":"quiz","models":["test/tiny-qwen3"],"samples":3,
+                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+            }),
+        ),
+        202,
+    )
+    .await;
+    let id = job["id"].as_str().unwrap();
+    // Go beyond the normal attempt limit. Planned restarts must not exhaust it.
+    for expected in 1..=4 {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_grad-server"))
+            .args(["worker", "--kinds", "eval"])
+            .env("GRAD_INFERENCE_BASE_URL", &url)
+            .env("EVAL_CONCURRENCY", "1")
+            .env("GRAD_LEASE_SECONDS", "180")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        kill_process(
+            Pid::from_raw(process.id().unwrap() as i32).unwrap(),
+            Signal::TERM,
+        )
+        .unwrap();
+        let status = timeout(Duration::from_secs(10), process.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        let handed_back = api.get(&format!("/evals/{id}")).await;
+        assert_eq!(handed_back["status"], "queued", "{handed_back}");
+        assert_eq!(handed_back["progress"]["generated"], expected);
+    }
+    mock.abort();
+    let replacement = grad_server::evals::start(store.clone());
+    let result = api.wait(id, "completed").await;
+    assert_eq!(result["progress"]["generated"], 6);
+    assert_eq!(result["summary"][0]["overall"], 0.5);
+    replacement.drain().await;
 }
 
 async fn env_eval(api: &Api) {

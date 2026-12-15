@@ -4,7 +4,8 @@ use super::{array, scoring::Scorers, text, worker, Result};
 use crate::Problem;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{future::Future, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 pub(super) struct Remote {
     http: Client,
@@ -107,7 +108,7 @@ impl Remote {
         Ok(records)
     }
 
-    async fn execute(&self, job: &Value) -> Result<()> {
+    async fn execute(&self, job: &Value, stop: &CancellationToken) -> Result<()> {
         let spec = &job["eval"];
         let scorers = Scorers::new(array(&spec["rubric"]))?;
         let mut renewal = tokio::time::interval(self.settings.renew());
@@ -116,6 +117,7 @@ impl Remote {
             spec,
             &scorers,
             self.settings.concurrency,
+            stop,
         );
         tokio::pin!(execution);
         loop {
@@ -128,7 +130,7 @@ impl Remote {
         }
     }
 
-    async fn poll(&self) -> Result<bool> {
+    async fn poll(&self, stop: &CancellationToken) -> Result<bool> {
         let request = json!({"worker_id":self.worker,"kinds":["eval"],"lease_seconds":self.settings.lease,"capabilities":["dataset_provider_snapshots"]});
         let response = self
             .request("/v1/trainer-jobs/claim", Some(&request))
@@ -140,9 +142,10 @@ impl Remote {
         if job["kind"] != "eval" || !job["eval"].is_object() {
             return Err(Problem::internal());
         }
-        let final_state = match self.execute(job).await {
-            Ok(()) => json!({"status":"completed"}),
-            Err(_) => {
+        let final_state = match worker::attempt(stop, self.execute(job, stop)).await {
+            None => json!({"status":"abandoned","reason":"compute_reclaimed"}),
+            Some(Ok(())) => json!({"status":"completed"}),
+            Some(Err(_)) => {
                 json!({"status":"abandoned","reason":"worker_error","error":"Evaluation worker could not finish this attempt."})
             }
         };
@@ -151,7 +154,9 @@ impl Remote {
     }
 }
 
-pub async fn remote_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub async fn remote_worker(
+    shutdown: impl Future<Output = ()>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let base = std::env::var("GRAD_SERVER_URL")
         .map_err(|_| "Set GRAD_SERVER_URL to the Grad API origin.")?;
     let parsed = Url::parse(&base)?;
@@ -181,12 +186,29 @@ pub async fn remote_worker() -> std::result::Result<(), Box<dyn std::error::Erro
         base: base.trim_end_matches('/').into(),
         worker,
     };
-    loop {
-        match remote.poll().await {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(_) => eprintln!("Evaluation worker could not complete its request. Retrying."),
+    let stop = CancellationToken::new();
+    let run = async {
+        while !stop.is_cancelled() {
+            match remote.poll(&stop).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => eprintln!("Evaluation worker could not complete its request."),
+            }
+            stop.run_until_cancelled(tokio::time::sleep(remote.settings.poll))
+                .await;
         }
-        tokio::time::sleep(remote.settings.poll).await;
+    };
+    tokio::pin!(run);
+    // Keep an outstanding claim alive so a lease committed just before
+    // shutdown can be returned with its original attempt and worker ID.
+    tokio::select! {
+        biased;
+        _ = shutdown => {
+            stop.cancel();
+            tokio::time::timeout(worker::DRAIN_LIMIT, run).await
+                .map_err(|_| "Evaluation worker exceeded its shutdown deadline.")?;
+        }
+        _ = &mut run => {}
     }
+    Ok(())
 }

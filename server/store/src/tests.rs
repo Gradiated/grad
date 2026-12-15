@@ -1313,3 +1313,185 @@ async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_back
     }
     db.cleanup().await;
 }
+
+async fn queued_eval(s: &Store) {
+    s.migrate().await.unwrap();
+    s.push_records(
+        "a",
+        "demo",
+        &[json!({"id":"x","prompt":"one"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    s.client().await.unwrap().batch_execute(
+        "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+            VALUES ('eval','a','eval','queued',2,now(),now());
+         INSERT INTO grad_evals(id,name,models,model_targets,dataset_id,dataset_name,dataset_version,rubric,samples,temperature,max_tokens,pass_threshold)
+            SELECT 'eval','demo','[\"m\"]','{}',id,name,version,'[]',1,0,100,0.5 FROM grad_datasets;
+         INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,waiting_on)
+            VALUES ('dependent','a','train','queued',2,now(),now(),'eval');"
+    ).await.unwrap();
+}
+
+async fn claim_eval_attempt(s: &Store, attempt: i32) -> evals::Lease {
+    let claim = s.claim_eval("worker", "key", 60).await.unwrap().unwrap();
+    assert_eq!(claim["attempt"], attempt);
+    evals::Lease {
+        worker: "worker".into(),
+        key: "key".into(),
+        attempt,
+    }
+}
+
+#[tokio::test]
+async fn eval_handoffs_preserve_progress_and_fence_superseded_leases() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let client = s.client().await.unwrap();
+    let first = claim_eval_attempt(s, 1).await;
+    s.abandon_eval("eval", &first, true, None).await.unwrap();
+    assert_eq!(s.eval_closed_by("eval", &first).await.unwrap(), "a");
+    let other = evals::Lease {
+        worker: "other".into(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        s.eval_closed_by("eval", &other).await,
+        Err(StoreError::Conflict)
+    ));
+    let second = claim_eval_attempt(s, 2).await;
+    assert!(matches!(
+        s.eval_closed_by("eval", &first).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        s.abandon_eval("eval", &first, false, None).await,
+        Err(StoreError::Conflict)
+    ));
+    let row = json!({"task_index":0,"task_id":"x","model":"m","sample_index":0,"record":{},"input":[],"output":"yes","prompt_tokens":4});
+    s.insert_eval_outputs("eval", &evals::Guard::Worker(&second), vec![row])
+        .await
+        .unwrap();
+    s.abandon_eval("eval", &second, true, None).await.unwrap();
+    let third = claim_eval_attempt(s, 3).await;
+    assert_eq!(s.eval_done("eval", &third).await.unwrap(), json!({"m":[0]}));
+    let state: Value = client
+        .query_one(
+            "SELECT jsonb_build_array(preemptions,failed_attempts) FROM grad_jobs WHERE id='eval'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(state, json!([0, 0]));
+    let expire = "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id='eval'";
+    client.execute(expire, &[]).await.unwrap();
+    assert!(matches!(
+        s.abandon_eval("eval", &third, true, None).await,
+        Err(StoreError::Conflict)
+    ));
+    let fourth = claim_eval_attempt(s, 4).await;
+    assert_eq!(
+        s.eval_done("eval", &fourth).await.unwrap(),
+        json!({"m":[0]})
+    );
+    client.execute(expire, &[]).await.unwrap();
+    assert!(s.claim_eval("worker", "key", 60).await.unwrap().is_none());
+    assert!(matches!(
+        s.eval_closed_by("eval", &fourth).await,
+        Err(StoreError::Conflict)
+    ));
+    let state: Value = client.query_one("SELECT jsonb_build_array(status,attempt,failed_attempts,(SELECT status FROM grad_jobs WHERE id='dependent')) FROM grad_jobs WHERE id='eval'",&[]).await.unwrap().get(0);
+    assert_eq!(state, json!(["failed", 4, 2, "cancelled"]));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn eval_abandonment_spends_one_failure_per_attempt_and_settles_dependents() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let first = claim_eval_attempt(s, 1).await;
+    let (a, b) = tokio::join!(
+        s.abandon_eval("eval", &first, false, Some("disconnected")),
+        s.abandon_eval("eval", &first, false, Some("disconnected"))
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(StoreError::Conflict)) | (Err(StoreError::Conflict), Ok(()))
+    ));
+    let second = claim_eval_attempt(s, 2).await;
+    s.abandon_eval("eval", &second, false, Some("disconnected"))
+        .await
+        .unwrap();
+    assert_eq!(s.eval_closed_by("eval", &second).await.unwrap(), "a");
+    assert!(s.claim_eval("worker", "key", 60).await.unwrap().is_none());
+    let state: Value = s.client().await.unwrap().query_one("SELECT jsonb_build_array(status,failed_attempts,preemptions,last_error LIKE '%disconnected%',(SELECT status FROM grad_jobs WHERE id='dependent')) FROM grad_jobs WHERE id='eval'",&[]).await.unwrap().get(0);
+    assert_eq!(state, json!(["failed", 2, 0, true, "cancelled"]));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn eval_preemption_limit_is_independent_of_failure_budget() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let client = s.client().await.unwrap();
+    let limit = std::env::var("MAX_PREEMPTIONS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|n| (1..=1000).contains(n))
+        .unwrap_or(20);
+    client
+        .execute(
+            "UPDATE grad_jobs SET attempt=$1,preemptions=$1 WHERE id='eval'",
+            &[&(limit - 1)],
+        )
+        .await
+        .unwrap();
+    let lease = claim_eval_attempt(s, limit).await;
+    s.abandon_eval("eval", &lease, true, None).await.unwrap();
+    let state: Value = client.query_one(
+        "SELECT jsonb_build_array(status,failed_attempts,preemptions) FROM grad_jobs WHERE id='eval'",
+        &[]).await.unwrap().get(0);
+    assert_eq!(state, json!(["failed", 0, limit]));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn eval_success_replays_after_releasing_worker_id() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let lease = claim_eval_attempt(s, 1).await;
+    s.transition_eval(
+        "eval",
+        &evals::Guard::Worker(&lease),
+        "completed",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.eval_closed_by("eval", &lease).await.unwrap(), "a");
+    let other = evals::Lease {
+        key: "other".into(),
+        ..lease
+    };
+    assert!(matches!(
+        s.eval_closed_by("eval", &other).await,
+        Err(StoreError::Conflict)
+    ));
+    db.cleanup().await;
+}
