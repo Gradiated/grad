@@ -244,7 +244,7 @@ def generate(
     )
     tok = loaded.tokenizer
     ids = tok.encode(rendered.text, add_special_tokens=False)[-(CONTEXT_TOKENS - max_tokens) :]
-    input_ids = torch.tensor([ids], dtype=torch.long)
+    input_ids = torch.tensor([ids], dtype=torch.long, device=getattr(loaded.model, "device", None))
     sampling = {"do_sample": True, "temperature": temperature, "top_k": 0, "top_p": 1.0} if temperature > 0 else {"do_sample": False}
     torch.manual_seed(seed)
     with torch.no_grad():
@@ -267,7 +267,8 @@ def generate(
 
 
 class Service:
-    def __init__(self, store: ModelStore, max_tokens: int = 64) -> None:
+    def __init__(self, store: ModelStore, max_tokens: int = 64, *, local: bool = False) -> None:
+        self.local = local
         self.store = store
         self.max_tokens = max(1, min(max_tokens, CONTEXT_TOKENS // 2))
         self.lock = threading.Lock()
@@ -278,7 +279,7 @@ class Service:
             raise InferenceRequestError(400, "invalid_request", "'model' is required.")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             raise InferenceRequestError(400, "invalid_request", "'messages' must be a non-empty list of messages.")
-        if model_id.strip().lower() == JUDGE_ID:
+        if not self.local and model_id.strip().lower() == JUDGE_ID:
             text = json.dumps({"score": judge_score(messages)})
             prompt_words = sum(len(message_text(m.get("content")).split()) for m in messages)
             usage, finish = (prompt_words, 1), "stop"
@@ -349,7 +350,7 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                 self._send(200, {"status": "ok"})
             elif self.path == "/v1/models":
                 extras = [m for m in _extra_allowed_models() if m not in CHAT_MODELS]
-                ids = [*CHAT_MODELS, *extras, JUDGE_ID]
+                ids = ["local"] if service.local else [*CHAT_MODELS, *extras, JUDGE_ID]
                 self._send(200, {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "grad"} for i in ids]})
             else:
                 self._error(InferenceRequestError(404, "not_found", f"No route GET {self.path}."))

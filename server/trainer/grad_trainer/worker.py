@@ -48,7 +48,7 @@ from . import bulk_import
 from . import dataset_jobs
 from . import limits, logs
 from . import import_runner as connector_import_runner
-from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
+from .bundles import MAX_UPLOAD_BYTES, bundle_directory, bundle_run, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
@@ -258,6 +258,7 @@ class ProtocolClient:
         # The current job's W3C traceparent: its requests join the trace that created it.
         self.traceparent: str | None = None
         self._opener = urllib.request.build_opener(_RefuseRedirects)
+        self.local_s3_port: int | None = None
 
     def resolve(self, url: str) -> str:
         """Absolute URLs pass through; server paths are joined to the base URL."""
@@ -294,7 +295,13 @@ class ProtocolClient:
                     hdrs["Authorization"] = f"Bearer {token}"
                 if self.traceparent:
                     hdrs["traceparent"] = self.traceparent
-            req = urllib.request.Request(full, data=data, headers=hdrs, method=method)
+            # A host trainer reaches Compose storage on its published loopback port.
+            # Keep the original Host header covered by the S3 signature.
+            target = full
+            if self.local_s3_port and full.startswith("http://seaweedfs:8333/"):
+                hdrs["Host"] = "seaweedfs:8333"
+                target = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{self.local_s3_port}/", 1)
+            req = urllib.request.Request(target, data=data, headers=hdrs, method=method)
             try:
                 return self._opener.open(req, timeout=self.timeout_s)
             except urllib.error.HTTPError as exc:
@@ -1601,16 +1608,7 @@ class TrainerWorker:
             self._phase(state, "uploading")
             bundle = job_dir / "artifact.grad.tar.gz"
             try:
-                info = bundle_directory(
-                    artifact_dir,
-                    bundle,
-                    manifest={
-                        **output.manifest,
-                        "format": output.artifact_format,
-                        "provenance": {"source": "run", "run_id": state.job_id},
-                    },
-                    eval_report=output.eval_report or None,
-                )
+                info = bundle_run(output, bundle, state.job_id)
             except ValueError as exc:
                 # A bundle that breaks its format spec won't pass on a retry either.
                 return self._complete(
@@ -2039,12 +2037,13 @@ def _fold_progress(spec: dict[str, Any], every_s: float = 30.0) -> Callable[[dic
     return report
 
 
-def main() -> None:
+def main(*, local_s3_port: int | None = None) -> None:
     # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    worker.client.local_s3_port = local_s3_port
     logs.set_worker(worker_id=worker.worker_id)
     _log(
         f"worker '{worker.worker_id}' ({','.join(worker.kinds)}) polling {worker.client.base_url}",

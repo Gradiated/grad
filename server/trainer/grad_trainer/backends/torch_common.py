@@ -17,7 +17,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from safetensors.torch import load_file, save_file
 
-from ..config import TrainSpec
+from ..config import OptimizerSpec, TrainSpec
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 
@@ -90,7 +90,9 @@ def load_tokenizer(resolved: ResolvedModel) -> Any:
     return tok
 
 
-def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: bool = False) -> Any:
+def load_causal_lm(
+    resolved: ResolvedModel, device: torch.device, *, packed: bool = False, safetensors_only: bool = False
+) -> Any:
     """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)
     when every layer is softmax attention (``packable``); the rest train on padded rows.
 
@@ -110,6 +112,7 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
+        use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
     )
     model.config.use_cache = False
@@ -483,9 +486,12 @@ def load_named(params: dict[str, torch.nn.Parameter], directory: Path) -> None:
 
 
 def make_optimizer(params: Iterable[torch.nn.Parameter], spec: TrainSpec) -> torch.optim.Optimizer:
-    opt = spec.optimizer
+    return adamw(params, spec.lr, spec.optimizer)
+
+
+def adamw(params: Iterable[torch.nn.Parameter], lr: float, opt: OptimizerSpec) -> torch.optim.Optimizer:
     return torch.optim.AdamW(
-        list(params), lr=spec.lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
+        list(params), lr=lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
     )
 
 

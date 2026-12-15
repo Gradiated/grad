@@ -252,6 +252,33 @@ We've implemented popular training methods for you using the Trainer API:
 
 See more in the [paper library](https://gradiated.com/papers).
 
+## Train directly on Linux
+
+For a single CPU or NVIDIA GPU, `grad train --direct` runs in the foreground without Docker, login or a Grad server. Install Git, uv, Node.js and pnpm first. Release builds cache the matching Grad source tag on first use. Grad runs the same TypeScript planner as the API and uses uv to cache the pinned trainer dependencies. Set `GRAD_TRAINER_DEVICE=cpu` to force the CPU lock on a GPU host.
+
+Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
+
+```bash
+echo '{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}' > demo.jsonl
+grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --plan
+grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
+```
+
+Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
+
+Every completed run writes `plan.json`, `metrics.jsonl` and a canonical `artifact.grad.tar.gz` under `.grad/runs/<run-id>/`. Copy the printed archive path into `BUNDLE`. For a LoRA bundle, merging or serving also needs access to its base weights.
+
+```bash
+grad serve "$BUNDLE"                       # loopback /v1/chat/completions, model local
+grad artifacts export "$BUNDLE" --format merged_hf --output ./merged
+grad artifacts export support@latest --format peft_dir --output ./adapter
+grad artifacts export "$BUNDLE" --format ollama --quant q4_k_m --output ./ollama
+```
+
+The development server accepts non-streaming text requests on port 8000 by default. It uses a 512-token context and generates up to 64 tokens. Exports read a local bundle or a registry reference and write a new directory. `gguf` and `ollama` need llama.cpp's executable `convert_hf_to_gguf.py` and `llama-quantize` on PATH. Ollama exports include a Modelfile. To publish an export, add `--push-to owner/new-repo` with Hugging Face authentication configured. This creates a new private repo and uploads the exported files.
+
+For a development checkout, set `GRAD_DIRECT_SOURCE` to its absolute path (automatic in debug builds). Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interpreter to bypass uv.
+
 ## Self-hosting
 
 Self-hosted `grad` keeps all prompts, traces, checkpoints, and weights inside your own infrastructure.
@@ -268,6 +295,8 @@ grad local up -d                 # start core services in the background (for CI
 export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
 grad doctor                      # verify the local stack and auth
 ```
+
+Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. Compose still handles imports and dataset jobs. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to stop the stack or `grad local up -d` to restore containerized training.
 
 Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 

@@ -434,6 +434,16 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.direct {
+        let request = build_request(&a.spec)?;
+        if request.max_cost_usd.is_some() {
+            return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
+        }
+        return crate::direct::run(
+            &ctx.out,
+            json!({"action":"train","request":request,"plan":a.plan,"export":a.export}),
+        );
+    }
     if a.plan {
         return plan(ctx, a.spec, true).await;
     }

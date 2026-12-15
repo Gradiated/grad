@@ -58,6 +58,7 @@ class SFTTask(TorchTask):
             spec.model,
             spec.adapter,
             device=self.device,
+            runtime=self.runtime,
             seed=spec.seed,
             adapter_dir=None if base is None else base.directory,
             gradient_checkpointing=tc.use_gradient_checkpointing(spec, self.device),

@@ -4,6 +4,7 @@
 mod agent;
 mod cli;
 mod commands;
+mod direct;
 mod docs;
 mod local;
 mod oauth;
@@ -35,6 +36,10 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Import(a) => data::import(ctx, a).await,
         Command::Imports { action } => data::imports(ctx, action).await,
         Command::Render(a) => data::render(ctx, a).await,
+        Command::Serve { bundle, port } => direct::run(
+            &ctx.out,
+            serde_json::json!({"action":"serve","bundle":bundle,"port":port}),
+        ),
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,

@@ -942,13 +942,10 @@ fn live_router_quickstart_with_torch_worker() {
         &[],
     );
     ok(&o);
+    assert!(home.dir.join("support-router/router_config.json").is_file());
     assert!(home
         .dir
-        .join("support-router/adapter_config.json")
-        .is_file());
-    assert!(home
-        .dir
-        .join("support-router/adapter_model.safetensors")
+        .join("support-router/router_head.safetensors")
         .is_file());
 
     // docs: artifacts.mdx "Upload or import an artifact": the harness's tiny LoRAs.
@@ -1084,4 +1081,72 @@ fn live_router_quickstart_with_torch_worker() {
     );
     ok(&o);
     assert_eq!(o.json()["data"]["format"], "reward_bundle");
+}
+
+#[test]
+fn direct_plan_and_train_share_a_config_without_a_profile() {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1")
+        || !repo().join("server/api/node_modules/tsx").exists()
+    {
+        return;
+    }
+    let Some(python) = torch_python() else { return };
+    let home = Home::new("direct");
+    write_sft(&home.dir.join("train.jsonl"), 4);
+    let env = [
+        ("GRAD_TRAINER_PYTHON", python.as_str()),
+        ("GRAD_TRAINER_DEVICE", "cpu"),
+        ("GRAD_TORCH_THREADS", "2"),
+        ("HF_HUB_OFFLINE", "1"),
+        ("GRADIATED_BASE_URL", "http://127.0.0.1:1"),
+    ];
+    let mut args = vec![
+        "train",
+        "--direct",
+        "--json",
+        "--dataset",
+        "train.jsonl",
+        "--recipe",
+        "sft",
+        "--name",
+        "demo",
+        "--model",
+        "test/tiny-qwen3",
+        "--batch-size",
+        "2",
+        "--plan",
+    ];
+    let plan = grad(&home, &args, &env);
+    ok(&plan);
+    assert!(!home.dir.join(".grad/runs").exists());
+    assert_eq!(plan.json()["data"]["resolved_config"]["batch_size"], 2);
+    args.pop();
+    args.extend(["--export", "peft_dir"]);
+    let run = grad(&home, &args, &env);
+    ok(&run);
+    let output = &run.json()["data"];
+    let bundle = output["artifact"].as_str().unwrap();
+    let path = home.dir.join(bundle);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(path.parent().unwrap().join("plan.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved, plan.json()["data"]);
+    assert!(home
+        .dir
+        .join(output["export"].as_str().unwrap())
+        .join("adapter_model.safetensors")
+        .exists());
+    let export = [
+        "artifacts",
+        "export",
+        bundle,
+        "--format",
+        "merged_hf",
+        "--output",
+        "merged",
+    ];
+    ok(&grad(&home, &export, &env));
+    assert!(home.dir.join("merged/model.safetensors").exists());
+    assert_ne!(grad(&home, &export, &env).code, 0);
+    assert!(path.exists());
 }

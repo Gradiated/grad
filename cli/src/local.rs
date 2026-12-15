@@ -900,6 +900,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             compose: args,
             detach,
             mut build,
+            native_trainer,
             image_tag,
             port,
             no_wait,
@@ -926,13 +927,18 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     "--dev-models is the default now; the flag does nothing and will be removed",
                 );
             }
-            let mprocs = if detach || out.json || !interactive(ctx) {
+            let mprocs = if native_trainer || detach || out.json || !interactive(ctx) {
                 None
             } else {
                 find_or_install_mprocs(ctx).await?
             };
             let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
-            let overrides = vec![write_dev_models_override()?];
+            let mut overrides = vec![write_dev_models_override()?];
+            if native_trainer {
+                let path = data_dir()?.join("native-trainer.yml");
+                std::fs::write(&path, "services:\n  grad-trainer:\n    environment:\n      GRAD_WORKER_KINDS: import,dataset\n")?;
+                overrides.push(path);
+            }
             let mut files = compose_files(&args, build, tag)?;
             files.extend(overrides.iter().cloned());
             let profile = local_profile(ctx)?;
@@ -1010,6 +1016,13 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 }
             }
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
+            if native_trainer {
+                out.note(format!("Grad is running at {base_url}. Ctrl-C stops the host trainer. Use grad local down to stop the stack."));
+                return crate::direct::run(
+                    &ctx.out,
+                    json!({"action":"worker", "url":base_url, "key":keys.trainer, "s3_port":ports.s3}),
+                );
+            }
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
             }

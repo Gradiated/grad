@@ -1235,6 +1235,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "data",
             ..Default::default()
         },
+        Command::Serve { .. } => CommandMeta {
+            command: "serve",
+            command_group: "train",
+            ..Default::default()
+        },
         Command::Train(a) => CommandMeta {
             command: if a.plan { "train plan" } else { "train" },
             command_group: "train",
@@ -1439,6 +1444,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         Command::Artifacts { action } => match action {
             ArtifactsCmd::List { .. } => CommandMeta {
                 command: "artifacts list",
+                command_group: "artifacts",
+                ..Default::default()
+            },
+            ArtifactsCmd::Export { .. } => CommandMeta {
+                command: "artifacts export",
                 command_group: "artifacts",
                 ..Default::default()
             },
