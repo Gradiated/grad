@@ -282,6 +282,7 @@ describe("ReadThroughCache (in-memory)", () => {
   it("fails open when the cache backend rejects", async () => {
     const clock = new ManualClock();
     const brokenBackend: CacheBackend = {
+      compareAndSet: async () => false,
       get: async () => null,
       set: async () => undefined,
       del: async () => undefined,

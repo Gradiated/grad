@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { Redis } from "ioredis";
@@ -85,11 +86,18 @@ export const closeRedisClient = async (client: Redis): Promise<void> => {
   client.disconnect(false);
 };
 
+export interface CacheChange {
+  key: string;
+  expected?: string | null;
+  value: string | null;
+}
+
 /** Low-level string key/value backend with TTL used by `ReadThroughCache`. */
 export interface CacheBackend {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ttlMs: number): Promise<void>;
   del(...keys: string[]): Promise<void>;
+  compareAndSet(changes: CacheChange[], ttlMs: number): Promise<boolean>;
 }
 
 const DEFAULT_MEMORY_MAX_ENTRIES = 10_000;
@@ -119,7 +127,9 @@ export class MemoryCacheBackend implements CacheBackend {
     this.maxEntries = options.maxEntries ?? DEFAULT_MEMORY_MAX_ENTRIES;
   }
 
-  get = async (key: string): Promise<string | null> => {
+  get = async (key: string) => this.read(key);
+
+  private read = (key: string): string | null => {
     const entry = this.entries.get(key);
     if (!entry) return null;
 
@@ -137,7 +147,10 @@ export class MemoryCacheBackend implements CacheBackend {
     return entry.value;
   };
 
-  set = async (key: string, value: string, ttlMs: number): Promise<void> => {
+  set = async (key: string, value: string, ttlMs: number) =>
+    this.write(key, value, ttlMs);
+
+  private write = (key: string, value: string, ttlMs: number): void => {
     if (ttlMs <= 0) {
       this.entries.delete(key);
 
@@ -162,7 +175,37 @@ export class MemoryCacheBackend implements CacheBackend {
   del = async (...keys: string[]): Promise<void> => {
     for (const key of keys) this.entries.delete(key);
   };
+
+  compareAndSet = async (changes: CacheChange[], ttlMs: number) => {
+    for (const { key, expected } of changes) {
+      if (expected !== undefined && this.read(key) !== expected) return false;
+    }
+    for (const { key, value } of changes) {
+      if (value === null) this.entries.delete(key);
+      else this.write(key, value, ttlMs);
+    }
+
+    return true;
+  };
 }
+
+const COMPARE_AND_SET = `
+for i, key in ipairs(KEYS) do
+  local expected = ARGV[3*i-1]
+  if expected ~= "" then
+    local current = redis.call("GET", key)
+    if (current and redis.sha1hex(current) or "missing") ~= expected then return 0 end
+  end
+end
+for i, key in ipairs(KEYS) do
+  if ARGV[3*i] == "DEL" then
+    redis.call("DEL", key)
+  else
+    redis.call("SET", key, ARGV[3*i+1], "PX", ARGV[1])
+  end
+end
+return 1
+`;
 
 /**
  * Fail-open Redis/Valkey `CacheBackend`. Transient Redis errors are logged and
@@ -213,6 +256,33 @@ export class RedisCacheBackend implements CacheBackend {
       log("warn", "redis cache del failed", {
         error: sanitizeRedisError(error),
       });
+    }
+  };
+
+  compareAndSet = async (changes: CacheChange[], ttlMs: number) => {
+    const keys = changes.map(({ key }) => this.fullKey(key));
+    const args = changes.flatMap(({ expected, value }) => [
+      expected === undefined
+        ? ""
+        : expected === null
+          ? "missing"
+          : createHash("sha1").update(expected).digest("hex"),
+      value === null ? "DEL" : "SET",
+      value ?? "",
+    ]);
+
+    try {
+      return (
+        (await this.client.eval(
+          COMPARE_AND_SET,
+          keys.length,
+          ...keys,
+          ttlMs,
+          ...args,
+        )) === 1
+      );
+    } catch (error) {
+      throw sanitizeRedisError(error);
     }
   };
 }

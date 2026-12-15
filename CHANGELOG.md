@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- The trainer session list now stays current across API replicas and includes sessions active for more than a day.
 - Trainer sessions started at the same time now all appear in the session list.
 
 ## [0.4.2] - 2026-12-14

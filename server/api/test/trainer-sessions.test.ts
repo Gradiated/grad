@@ -10,9 +10,10 @@ import {
 import type { TrainerService } from "../src/services/trainers.js";
 import { ManualClock } from "./fixtures/clock.js";
 
-const sessions = () => {
-  const clock = new ManualClock();
-  const cacheBackend = new MemoryCacheBackend({ clock });
+const sessions = (
+  clock = new ManualClock(),
+  cacheBackend = new MemoryCacheBackend({ clock }),
+) => {
   const result = {
     results: [
       {
@@ -74,4 +75,25 @@ it("lists and clears every concurrent first turn", async () => {
   expect((await api.list()).map((t) => t.session_id).sort()).toEqual(ids);
   expect(await api.clear()).toEqual({ cleared: 2 });
   for (const id of ids) expect(await api.list(id)).toEqual([]);
+});
+
+it("keeps the shared index current across replicas and active turns", async () => {
+  const clock = new ManualClock();
+  const backend = new MemoryCacheBackend({ clock });
+  const a = sessions(clock, backend);
+  const b = sessions(clock, backend);
+  const reader = sessions(clock, backend);
+
+  await a.turn("one");
+  await b.turn("two");
+  await a.turn("three");
+  await Promise.all([a.turn("four"), b.turn("five")]);
+  expect(await reader.list()).toHaveLength(5);
+
+  clock.advanceSeconds(12 * 3600);
+  await a.turn("one");
+  clock.advanceSeconds(12 * 3600);
+  expect(await sessions(clock, backend).list()).toMatchObject([
+    { session_id: "one", turns: 2 },
+  ]);
 });

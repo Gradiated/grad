@@ -7,6 +7,7 @@ import {
   ReadThroughCache,
   type CacheBackend,
 } from "../cache/index.js";
+import type { CacheChange } from "../cache/backend.js";
 import { addSeconds } from "../clock.js";
 import type {
   CreateTrainerEndpointTokenRequest,
@@ -872,7 +873,16 @@ const CachedTokenSchema = z.object({
 });
 type CachedToken = z.infer<typeof CachedTokenSchema>;
 
-const CachedSessionIndexSchema = z.array(z.string());
+const CachedSessionIndexSchema = z.object({ v: z.array(z.string()) });
+const CachedSessionSchema = z.object({
+  v: z.custom<SessionState>(
+    (raw) =>
+      isRecord(raw) &&
+      typeof raw.sessionId === "string" &&
+      Array.isArray(raw.trajectories) &&
+      Array.isArray(raw.heads),
+  ),
+});
 
 interface WireSampleEntry {
   tokens: Tensor;
@@ -944,44 +954,18 @@ export const createTrainerEndpointService = (
     },
   });
 
-  const sessionIndexCache = new ReadThroughCache<string[]>({
-    namespace: "trainer-endpoint-sessions-idx",
-    backend,
-    clock,
-    ttlMs: SESSION_CACHE_TTL_MS,
-    validate: (raw) => {
-      const parsed = CachedSessionIndexSchema.safeParse(raw);
-
-      return parsed.success ? parsed.data : undefined;
-    },
-  });
-
-  const sessionStateCache = new ReadThroughCache<SessionState>({
-    namespace: "trainer-endpoint-session",
-    backend,
-    clock,
-    ttlMs: SESSION_CACHE_TTL_MS,
-    validate: (raw) =>
-      isRecord(raw) &&
-      typeof raw.sessionId === "string" &&
-      Array.isArray(raw.trajectories) &&
-      Array.isArray(raw.heads)
-        ? (raw as unknown as SessionState)
-        : undefined,
-  });
-
   const localSessions = new Map<string, SessionState>();
-  const localIndex = new Map<string, Set<string>>();
   const sessionLocks = new Map<string, Promise<void>>();
 
   const sessionKey = (
     workspaceId: string,
     trainerId: string,
     sessionId: string,
-  ): string => `${workspaceId}:${trainerId}:${sessionId}`;
+  ): string =>
+    `trainer-endpoint-session:${workspaceId}:${trainerId}:${sessionId}`;
 
   const indexKey = (workspaceId: string, trainerId: string): string =>
-    `${workspaceId}:${trainerId}`;
+    `trainer-endpoint-sessions-idx:${workspaceId}:${trainerId}`;
 
   const withSessionLock = async <T>(
     key: string,
@@ -1013,48 +997,69 @@ export const createTrainerEndpointService = (
     const key = sessionKey(workspaceId, trainerId, sessionId);
     const local = localSessions.get(key);
     if (local) return local;
-    const cached = await sessionStateCache.getOrNull(key);
-    const state: SessionState = cached ?? {
-      sessionId,
-      trajectories: [],
-      heads: [],
-    };
+    const raw = await backend.get(key);
+    const state =
+      raw === null
+        ? { sessionId, trajectories: [], heads: [] }
+        : CachedSessionSchema.parse(JSON.parse(raw)).v;
     localSessions.set(key, state);
 
     return state;
   };
+
+  const readIndex = async (key: string) => {
+    const raw = await backend.get(key);
+    const ids =
+      raw === null ? [] : CachedSessionIndexSchema.parse(JSON.parse(raw)).v;
+
+    return { raw, ids: new Set(ids) };
+  };
+
+  const updateIndex = async (
+    key: string,
+    edit: (ids: Set<string>) => CacheChange[],
+  ) =>
+    withSessionLock(key, async () => {
+      for (let attempt = 0; attempt < 128; attempt++) {
+        const { raw, ids } = await readIndex(key);
+        const changes = edit(ids);
+        const value = ids.size ? JSON.stringify({ v: [...ids] }) : null;
+        changes.push({ key, expected: raw, value });
+        if (await backend.compareAndSet(changes, SESSION_CACHE_TTL_MS)) {
+          for (const change of changes) {
+            if (change.value === null) localSessions.delete(change.key);
+          }
+
+          return;
+        }
+      }
+
+      throw conflict("session_conflict", "Concurrent trainer session updates.");
+    });
 
   const saveSession = async (
     workspaceId: string,
     trainerId: string,
     state: SessionState,
   ): Promise<void> => {
-    const idxKey = indexKey(workspaceId, trainerId);
-    await withSessionLock(idxKey, async () => {
-      const key = sessionKey(workspaceId, trainerId, state.sessionId);
-      localSessions.set(key, state);
-      await sessionStateCache.set(key, state, SESSION_CACHE_TTL_MS);
+    const key = sessionKey(workspaceId, trainerId, state.sessionId);
+    const value = JSON.stringify({ v: state });
 
-      let ids = localIndex.get(idxKey);
-      if (!ids) {
-        const existing = await sessionIndexCache.getOrNull(idxKey);
-        ids = new Set(existing ?? []);
-        localIndex.set(idxKey, ids);
+    await updateIndex(indexKey(workspaceId, trainerId), (ids) => {
+      const changes: CacheChange[] = [{ key, value }];
+      ids.add(state.sessionId);
+      if (ids.size > MAX_SESSIONS_PER_TRAINER) {
+        const oldest = ids.values().next().value!;
+        ids.delete(oldest);
+        changes.push({
+          key: sessionKey(workspaceId, trainerId, oldest),
+          value: null,
+        });
       }
-      if (!ids.has(state.sessionId)) {
-        if (ids.size >= MAX_SESSIONS_PER_TRAINER) {
-          const oldest = ids.values().next().value;
-          if (oldest !== undefined) {
-            ids.delete(oldest);
-            const oldKey = sessionKey(workspaceId, trainerId, oldest);
-            localSessions.delete(oldKey);
-            await sessionStateCache.invalidate(oldKey);
-          }
-        }
-        ids.add(state.sessionId);
-        await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
-      }
+
+      return changes;
     });
+    localSessions.set(key, state);
   };
 
   const resolveSampleResultPayload = async (
@@ -1724,12 +1729,7 @@ export const createTrainerEndpointService = (
 
         return state.trajectories.map(toWireTrajectory);
       }
-      const idxKey = indexKey(workspaceId, trainerId);
-      const cachedIds = await sessionIndexCache.getOrNull(idxKey);
-      const ids = new Set<string>([
-        ...(localIndex.get(idxKey) ?? []),
-        ...(cachedIds ?? []),
-      ]);
+      const { ids } = await readIndex(indexKey(workspaceId, trainerId));
       const out: TrainerSessionTrajectory[] = [];
       for (const sid of ids) {
         const state = await loadSession(workspaceId, trainerId, sid);
@@ -1743,39 +1743,18 @@ export const createTrainerEndpointService = (
 
     clearSessions: async (workspaceId, trainerId, sessionId) => {
       await trainers.get(workspaceId, trainerId);
-      const idxKey = indexKey(workspaceId, trainerId);
-      return withSessionLock(idxKey, async () => {
-        const cachedIds = await sessionIndexCache.getOrNull(idxKey);
-        const ids = new Set<string>([
-          ...(localIndex.get(idxKey) ?? []),
-          ...(cachedIds ?? []),
-        ]);
-        if (sessionId !== undefined) {
-          const key = sessionKey(workspaceId, trainerId, sessionId);
-          const existed =
-            ids.delete(sessionId) ||
-            localSessions.has(key) ||
-            (await sessionStateCache.getOrNull(key)) !== null;
-          localSessions.delete(key);
-          await sessionStateCache.invalidate(key);
-          localIndex.set(idxKey, ids);
-          await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
+      let cleared = 0;
+      await updateIndex(indexKey(workspaceId, trainerId), (ids) => {
+        const removed = sessionId === undefined ? [...ids] : [sessionId];
+        cleared = 0;
 
-          return { cleared: existed ? 1 : 0 };
-        }
-
-        let cleared = 0;
-        for (const sid of ids) {
-          const key = sessionKey(workspaceId, trainerId, sid);
-          localSessions.delete(key);
-          await sessionStateCache.invalidate(key);
-          cleared += 1;
-        }
-        localIndex.delete(idxKey);
-        await sessionIndexCache.invalidate(idxKey);
-
-        return { cleared };
+        return removed.map((id) => {
+          if (ids.delete(id)) cleared++;
+          return { key: sessionKey(workspaceId, trainerId, id), value: null };
+        });
       });
+
+      return { cleared };
     },
   };
 };
