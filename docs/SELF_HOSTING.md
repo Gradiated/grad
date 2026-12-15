@@ -13,15 +13,67 @@ grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per
 grad local up -d   # the same core services in the background (CI, scripts, agents)
 ```
 
+The default stack probes a local accelerator on startup. Override selection
+with `GRAD_TRAINER_DEVICE=cpu`, `mps`, `cuda:0` or `rocm:0`. Auto mode reports
+a failed setup and continues on CPU. An explicit accelerator request reports
+an error if its probe fails. Custom Compose files and custom CPU images
+require explicit accelerator selection.
+
+- Apple Silicon with macOS 14+ and `uv` runs the matching trainer natively
+  using the CPU image's Python source and hashed dependencies. Only use
+  trusted images. `grad local down` also stops the native worker.
+- Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
+  2.24.4+. The GPU image downloads on first use. Select an attached device
+  by its host index. Each worker sees one allocation.
+- Metal and ROCm workers accept SFT on `test/tiny-qwen3` by default.
+  Other jobs can still use the CPU. On self-hosted servers set
+  `GRAD_PORTABLE_SFT_MODELS` to a comma-separated list of tested model IDs.
+  Upgrade the server before these workers so it enforces the model list.
+
+### AMD training without Gradiated Cloud
+
+On a Linux host with AMD CDI, use `GRAD_TRAINER_DEVICE=rocm:0 grad local up`.
+For a source deployment using Compose directly, the following example selects
+GPU 0 on a host where its render node is `renderD128`. Adjust the node and
+`GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
+local credentials and storage configuration.
+
+```bash
+export GRAD_KFD_GID=$(stat -c %g /dev/kfd)
+export GRAD_RENDER_GID=$(stat -c %g /dev/dri/renderD128)
+docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
+  -f server/docker-compose.rocm.yml --profile gpu up -d --build
+```
+
+With the AMD Kubernetes device plugin, set `workers.train.gpuResource=amd.com/gpu`,
+`workers.train.image.tag=<your-version>-rocm` and `workers.train.kinds=[train]`.
+If the runtime preserves host device ownership, set
+`workers.train.supplementalGroups` to the numeric group IDs for `/dev/kfd`
+and the allocated render nodes. Run `stat -c %g /dev/kfd /dev/dri/renderD* | sort -u`
+on the worker nodes and use the distinct device GIDs, for example `[44, 108]`.
+Use nodes with consistent device groups in each pool.
+Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
+submitting work. Keep a general worker for other recipes or interactive sessions.
+Use a fixed replica count with `keda.enabled=false` for ROCm. The chart's KEDA
+trigger counts all open training jobs, including those a portable worker cannot claim.
+A GPU worker exits if its optimizer probe fails so it never claims jobs it cannot
+run. Use a separate CPU worker for imports and dataset jobs that must remain
+available during GPU outages.
+The server matches workers locally. Neither path requires a cloud autoscaler.
+
+### Local process controls
+
 In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
 
 | Pane                 | Starts                                                                 |
 | -------------------- | ---------------------------------------------------------------------- |
 | `grad-dev-inference` | A CPU OpenAI-compatible endpoint for evals on the test models          |
-| `grad-trainer-gpu`   | The CUDA trainer (NVIDIA Container Toolkit)                            |
+| `grad-trainer-gpu`   | Linux GPU trainer (automatic when detected)                            |
 | `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
 
-Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, only the core services start, in the background.
+If automatic GPU startup fails, the GPU pane controls a surviving container without recreating it. If none survives, the pane is hidden until you retry with `grad local up`.
+
+Stopping a pane stops its containers. With Metal, core panes only follow logs so the services stay available while the native trainer drains. Quitting mprocs stops the stack. The native worker gets 30 seconds to hand back its job and exits after 35 seconds if still stuck. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
 
 On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
 

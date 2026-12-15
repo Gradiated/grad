@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import random
 import secrets
@@ -294,7 +295,13 @@ class ProtocolClient:
                     hdrs["Authorization"] = f"Bearer {token}"
                 if self.traceparent:
                     hdrs["traceparent"] = self.traceparent
-            req = urllib.request.Request(full, data=data, headers=hdrs, method=method)
+            destination = full
+            port = os.environ.get("GRAD_LOCAL_STORAGE_PORT")
+            if port and not same_origin and full.startswith("http://seaweedfs:8333/"):
+                # The signed Host must survive the native worker's loopback connection.
+                hdrs["Host"] = "seaweedfs:8333"
+                destination = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{int(port)}/", 1)
+            req = urllib.request.Request(destination, data=data, headers=hdrs, method=method)
             try:
                 return self._opener.open(req, timeout=self.timeout_s)
             except urllib.error.HTTPError as exc:
@@ -663,6 +670,7 @@ class TrainerWorker:
             )
         self.termination_notice = termination_notice
         # True: detect with nvidia-smi on first claim; a dict or None: use as given.
+        self.device_caps: list[str] = []
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
@@ -1028,7 +1036,7 @@ class TrainerWorker:
             "worker_id": self.worker_id,
             "lease_seconds": self.lease_seconds,
             "kinds": self.kinds,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": [*CAPABILITIES, *self.device_caps],
         }
         if self.recipes:
             payload["recipes"] = self.recipes
@@ -1927,11 +1935,14 @@ def _transient(exc: BaseException) -> bool:
     return bool(getattr(exc, "transient", False))
 
 
-def detect_gpu(run: Callable[..., Any] = subprocess.run) -> dict[str, Any] | None:
-    """The first GPU's name and memory (``nvidia-smi``), or None without one."""
+def detect_gpu(run: Callable[..., Any] = subprocess.run, *, uuid: str | None = None) -> dict[str, Any] | None:
+    """Query nvidia-smi for the selected GPU, defaulting to the first device."""
     try:
+        cmd = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
+        if uuid:
+            cmd.append("--id=" + (uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid))
         out = run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=10,
@@ -2039,18 +2050,95 @@ def _fold_progress(spec: dict[str, Any], every_s: float = 30.0) -> Callable[[dic
     return report
 
 
+def configure_device(worker: TrainerWorker) -> None:
+    requested = os.environ.get("GRAD_TRAINER_DEVICE") or None
+    if {"train", "trainer"}.intersection(worker.kinds) and (requested or importlib.util.find_spec("torch")):
+        from .devices import select
+
+        device = select(requested or "auto")
+        portable = {"mps", "rocm", "xpu"}
+        if device.backend in portable and "train" not in worker.kinds and requested in (None, "auto"):
+            _log("Interactive sessions require CUDA or CPU. Using CPU.", "warn")
+            os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
+            device = select("cpu")
+        if worker._gpu is True:
+            # Preserve CUDA catalog thresholds using driver capacity. The torch
+            # allocator can see less memory than the device's reported total.
+            uuid = device.cuda_uuid
+            driver = detect_gpu(uuid=uuid) if uuid and not uuid.startswith("MIG-") else None
+            # A driver query can return the parent card for an unprefixed slice UUID.
+            if driver and driver["memory_gb"] > math.ceil(device.memory_bytes / 2**30):
+                driver = None
+            worker._gpu = driver or device.gpu()
+        worker.device_caps.append(f"backend_{device.backend}")
+        if device.backend in portable:
+            if "trainer" in worker.kinds:
+                _log("Portable GPUs support SFT only. Use a CPU or CUDA worker for interactive sessions.", "warn")
+            worker.kinds = [kind for kind in worker.kinds if kind != "trainer"]
+            if "train" not in worker.kinds:
+                raise ValueError("Portable accelerator workers require train jobs")
+            if worker.recipes and "sft" not in worker.recipes:
+                raise ValueError("Portable accelerator workers require the sft recipe")
+            worker.recipes = ["sft"]
+            worker.device_caps.append("portable_sft_v1")
+        _log(f"Training device: {device.backend} ({device.target}, {device.name})")
+    if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
+        worker.device_caps.append("local_cpu_fallback")
+
+
+# LOCAL_WORKER_PROTOCOL 1: hold the readiness lock while serving and exit
+# within the CLI drain timeout when the generation or parent disappears.
+def lock_local_worker(marker: str) -> BinaryIO:
+    active = Path(marker).with_name("active").open("ab")
+    fcntl.flock(active, fcntl.LOCK_EX)
+    active.truncate(0)  # Clear any stale pre-lock PID only after taking ownership.
+    return active
+
+
 def main() -> None:
     # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    configure_device(worker)
+    marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
+    active = None
+    if marker:
+        generation = os.environ["GRAD_LOCAL_WORKER_GENERATION"]
+        active = lock_local_worker(marker)
+        if not Path(marker).exists() or Path(marker).read_text() != generation:
+            active.close()
+            return
+
+        parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
+
+        def supervise() -> None:
+            while not parent or os.getppid() == parent:
+                try:
+                    if Path(marker).read_text() != generation:
+                        break
+                except OSError:
+                    break
+                time.sleep(1)
+            # Bound even a stalled upload. Only the supervised local process
+            # exits, so no PID lookup or signal to another process is needed.
+            deadline = threading.Timer(35, os._exit, args=(70,))
+            deadline.daemon = True
+            deadline.start()
+            worker.request_shutdown(grace_s=30)
+
+        threading.Thread(target=supervise, daemon=True).start()
     logs.set_worker(worker_id=worker.worker_id)
     _log(
         f"worker '{worker.worker_id}' ({','.join(worker.kinds)}) polling {worker.client.base_url}",
         kinds=",".join(worker.kinds),
     )
-    sys.exit(worker.serve_forever())
+    try:
+        sys.exit(worker.serve_forever())
+    finally:
+        if active:
+            active.close()
 
 
 if __name__ == "__main__":

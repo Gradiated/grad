@@ -106,7 +106,7 @@ export const ClaimJobRequestSchema = z
       .optional()
       .openapi({
         description:
-          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown values are ignored.",
+          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. The portable_sft_v1 capability restricts training to SFT on server-approved models and permits import and dataset jobs. A local_cpu_fallback worker leaves training and interactive trainer jobs to compatible online GPUs when they fit. Jobs up to 4 GB can use the CPU when those GPUs are busy. Unknown values are ignored.",
       }),
   })
   .openapi("ClaimJobRequest");
@@ -847,3 +847,6 @@ export const SourceRecordsResponseSchema = z
     cursor: z.string().nullable(),
   })
   .openapi("SourceRecordsResponse");
+
+/** Base models up to this much GPU memory (an encoder) train fine on a CPU worker. */
+export const CPU_TRAINABLE_GB = 4;

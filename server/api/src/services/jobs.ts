@@ -100,7 +100,9 @@ export const queueView = (
   }
 
   const need = job.min_gpu_memory_gb;
-  const gpus = snapshot.workerGpus;
+  const gpus = snapshot.workerGpus.concat(
+    snapshot.portableGpusByJob?.[job.id] ?? [],
+  );
   const unfit =
     need !== null &&
     gpus.length > 0 &&
@@ -486,6 +488,8 @@ export const createJobQueue = (
       const gpuMemoryGb = claimGpuMemoryGb(principal, input.gpu?.memory_gb);
       await store.jobs.seeWorker({
         id: input.workerId,
+        capabilities: input.capabilities,
+        recipes: input.recipes,
         kinds: input.kinds,
         device: input.device ?? (input.gpu ? "gpu" : null),
         gpuMemoryGb,

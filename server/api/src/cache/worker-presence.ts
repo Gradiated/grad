@@ -16,6 +16,8 @@ export interface WorkerSighting {
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
   gpuMemoryGb: number | null;
+  capabilities?: readonly string[] | undefined;
+  recipes?: readonly string[] | undefined;
   now: Date;
 }
 
@@ -24,6 +26,8 @@ export interface OnlineWorker {
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
   gpuMemoryGb: number | null;
+  capabilities?: readonly string[] | undefined;
+  recipes?: readonly string[] | undefined;
   lastSeenAtMs: number;
 }
 
@@ -77,13 +81,21 @@ export interface WorkerPresence {
   ): Promise<Map<string, JobWorkerStats>>;
 }
 
-const JOB_KIND_SCHEMA = z.enum(["train", "import", "eval", "trainer"]);
+const JOB_KIND_SCHEMA = z.enum([
+  "train",
+  "import",
+  "eval",
+  "trainer",
+  "dataset",
+]);
 
 const OnlineWorkerSchema = z.object({
   id: z.string(),
   kinds: z.array(JOB_KIND_SCHEMA),
   device: z.enum(["cpu", "gpu"]).nullable(),
   gpuMemoryGb: z.number().nullable(),
+  capabilities: z.array(z.string()).optional(),
+  recipes: z.array(z.string()).optional(),
   lastSeenAtMs: z.number(),
 });
 
@@ -100,7 +112,8 @@ const JobWorkerStatsSchema = z.object({
 const smallestGpu = (workers: readonly OnlineWorker[]): number | null => {
   let min: number | null = null;
   for (const w of workers) {
-    if (w.gpuMemoryGb === null) continue;
+    if (w.gpuMemoryGb === null || w.capabilities?.includes("portable_sft_v1"))
+      continue;
     if (min === null || w.gpuMemoryGb < min) min = w.gpuMemoryGb;
   }
 
@@ -162,12 +175,22 @@ export const createMemoryWorkerPresence = (
   };
 
   return {
-    seeWorker: async ({ id, kinds, device, gpuMemoryGb, now }) => {
+    seeWorker: async ({
+      id,
+      kinds,
+      device,
+      gpuMemoryGb,
+      capabilities,
+      recipes,
+      now,
+    }) => {
       workers.set(id, {
         id,
         kinds: [...kinds].sort(),
         device,
         gpuMemoryGb,
+        capabilities,
+        recipes,
         lastSeenAtMs: now.getTime(),
       });
     },
@@ -343,13 +366,23 @@ export const createRedisWorkerPresence = (
   };
 
   return {
-    seeWorker: async ({ id, kinds, device, gpuMemoryGb, now }) => {
+    seeWorker: async ({
+      id,
+      kinds,
+      device,
+      gpuMemoryGb,
+      capabilities,
+      recipes,
+      now,
+    }) => {
       const nowMs = now.getTime();
       const record: OnlineWorker = {
         id,
         kinds: [...kinds].sort(),
         device,
         gpuMemoryGb,
+        capabilities,
+        recipes,
         lastSeenAtMs: nowMs,
       };
       const staleCutoff = nowMs - WORKER_STALE_PRUNE_SECONDS * 1_000;

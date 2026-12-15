@@ -164,6 +164,10 @@ export const metrics = {
     "Queued jobs that wait because their workspace is at its running cap (GRAD_MAX_RUNNING_PER_WORKSPACE_*), by kind; not counted in grad_jobs_open.",
     ["kind"],
   ),
+  portableSftGb: gauge(
+    "grad_portable_sft_required_gb",
+    "Largest GPU requirement in GB for a queue of only portable SFT jobs (minimum 1, zero for empty or mixed queues).",
+  ),
   jobsUnfit: gauge(
     "grad_jobs_unfit",
     "Queued train jobs that need more GPU memory (min_gpu_memory_gb) than any online train worker has.",

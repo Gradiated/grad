@@ -277,3 +277,12 @@ A torch upgrade also updates both wheel URLs in `requirements-cpu-override.txt`.
 
 `docker build --target gpu` (default) builds the CUDA 13 image; `--target cpu` the CPU one.
 Both run as uid 10001.
+
+### Portable trainer locks
+
+The macOS and ROCm environments omit NVML. Regenerate their locks from this directory.
+
+```bash
+sed '/^nvidia-ml-py/d' requirements.txt | MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile --python-version 3.13 --python-platform aarch64-apple-darwin --generate-hashes --no-header --no-annotate - -o requirements-mps.lock
+sed -e '/^nvidia-ml-py/d' -e 's/^torch==2.15.0$/torch==2.15.0+rocm7.14/' requirements.txt | uv pip compile --python-version 3.12 --python-platform x86_64-manylinux_2_28 --index https://download.pytorch.org/whl/rocm7.14 --index-strategy unsafe-best-match --generate-hashes --no-header --no-annotate --emit-index-url - -o requirements-rocm.lock
+```

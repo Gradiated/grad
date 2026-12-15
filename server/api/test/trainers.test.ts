@@ -88,6 +88,30 @@ describe("trainers", () => {
     return res.body;
   };
 
+  it("allows local CPU fallback while the interactive GPU is leased", async () => {
+    const gpu = {
+      kinds: ["trainer"],
+      device: "gpu",
+      gpu: { name: "CUDA", memory_gb: 80 },
+    };
+    const cpu = new FakeWorker(t, "cpu");
+    const fallback = {
+      kinds: ["trainer"],
+      device: "cpu",
+      capabilities: ["local_cpu_fallback"],
+    };
+    expect(await worker.claim(gpu)).toBeNull();
+    await create();
+    expect(await cpu.claim(fallback)).toBeNull();
+    expect(await worker.claim(gpu)).not.toBeNull();
+    await create({ model: "qwen/qwen3.5-9b" });
+    expect(await cpu.claim(fallback)).toBeNull();
+    await create(); // No memory estimate in the test catalog.
+    expect(await cpu.claim(fallback)).toBeNull();
+    await create({ model: "test/tiny-qwen3-teacher" });
+    expect(await cpu.claim(fallback)).not.toBeNull();
+  });
+
   const submit = (id: string, type: string, body: Record<string, unknown>) =>
     t.json<Op>(`/v1/trainers/${id}/${type}`, { method: "POST", body });
 

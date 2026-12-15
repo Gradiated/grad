@@ -3,6 +3,7 @@ name: Images
 # Builds the container images once and pushes them to Docker Hub (primary) and GHCR (mirror):
 #   docker.io/gradiated/grad-server         linux/amd64 + linux/arm64
 #   docker.io/gradiated/grad-trainer        CPU, linux/amd64 + linux/arm64
+#   docker.io/gradiated/grad-trainer:*-rocm AMD ROCm, linux/amd64
 #   docker.io/gradiated/grad-trainer:*-gpu  CUDA, linux/amd64
 # and the same tags under ghcr.io/gradiated/. Docker Hub uses the repository secrets
 # DOCKERHUB_USERNAME (the org name, for an organization access token) and DOCKERHUB_TOKEN;
@@ -91,7 +92,7 @@ jobs:
             {"image":"grad-trainer","context":"server/trainer","file":"server/trainer/Dockerfile","target":"cpu","platforms":"linux/amd64,linux/arm64","suffix":""}
           ]'
           if [ "$gpu" = "true" ]; then
-            matrix=$(jq -c '. + [{"image":"grad-trainer","context":"server/trainer","file":"server/trainer/Dockerfile","target":"gpu","platforms":"linux/amd64","suffix":"-gpu"}]' <<<"$matrix")
+            matrix=$(jq -c '. + [{"image":"grad-trainer","context":"server/trainer","file":"server/trainer/Dockerfile","target":"gpu","platforms":"linux/amd64","suffix":"-gpu"},{"image":"grad-trainer","context":"server/trainer","file":"server/trainer/Dockerfile","target":"rocm","platforms":"linux/amd64","suffix":"-rocm"}]' <<<"$matrix")
           fi
           echo "matrix=$(jq -c . <<<"$matrix")" >> "$GITHUB_OUTPUT"
           echo "GPU image: $gpu"
@@ -100,7 +101,7 @@ jobs:
     name: ${{ matrix.image }}${{ matrix.suffix }}
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.target == 'gpu' && 90 || 60 }}
+    timeout-minutes: ${{ startsWith(matrix.suffix, '-') && 90 || 60 }}
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
@@ -125,7 +126,7 @@ jobs:
 
       # The CUDA torch + vLLM image does not fit on a stock runner disk.
       - name: Free disk space
-        if: matrix.target == 'gpu'
+        if: startsWith(matrix.suffix, '-')
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift /usr/local/share/boost
 
       - name: Set up QEMU
@@ -185,7 +186,7 @@ jobs:
           provenance: mode=max
           # The GPU image's layers would crowd the CPU images out of the 10 GB cache.
           cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
-          cache-to: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }},mode=${{ matrix.target == 'gpu' && 'min' || 'max' }}
+          cache-to: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }},mode=${{ startsWith(matrix.suffix, '-') && 'min' || 'max' }}
 
       - name: Summary
         env:
