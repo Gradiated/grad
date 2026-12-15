@@ -58,12 +58,28 @@ fn installed(bin: &Path) -> bool {
 
 async fn lock_package(cache: &Path, package: &str) -> std::io::Result<File> {
     let path = cache.join(format!(".{package}.lock"));
-    tokio::task::spawn_blocking(move || {
-        let lock = File::options().create(true).append(true).open(path)?;
-        lock.lock()?;
-        Ok(lock)
-    })
-    .await?
+    let lock = File::options().create(true).append(true).open(path)?;
+    // The local server can be stopped during startup. Dropping this wait
+    // must release the file immediately, even if the installer is suspended.
+    let wait = async {
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(330), wait)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Timed out waiting for the PostgreSQL installer",
+            )
+        })?
 }
 
 async fn install(dir: &Path) -> Result<PathBuf> {
@@ -326,17 +342,19 @@ mod tests {
     async fn concurrent_installers_serialize_per_package() {
         let cache = tempfile::tempdir().unwrap();
         let owner = lock_package(cache.path(), "pg-test").await.unwrap();
-        let second = File::options()
-            .append(true)
-            .open(cache.path().join(".pg-test.lock"))
-            .unwrap();
-        assert!(matches!(
-            second.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        let waiting = lock_package(cache.path(), "pg-test");
+        assert!(tokio::time::timeout(Duration::from_millis(20), waiting)
+            .await
+            .is_err());
         let _other = lock_package(cache.path(), "pg-other").await.unwrap();
         drop(owner);
-        second.try_lock().unwrap();
+        let _next = tokio::time::timeout(
+            Duration::from_secs(1),
+            lock_package(cache.path(), "pg-test"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     /// Downloads the pinned native package once. CI runs as an ordinary user.
