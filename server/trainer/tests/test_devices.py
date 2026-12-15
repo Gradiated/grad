@@ -1,7 +1,10 @@
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from grad_trainer import worker as worker_module
 from grad_trainer.devices import Device, accelerator, active_accelerator, probe, resolve
 from grad_trainer.recipes import V0_RECIPES
 from grad_trainer.telemetry import gpu_stats
@@ -14,6 +17,33 @@ class Devices(unittest.TestCase):
         self.torch.cuda.is_available.return_value = False
         self.torch.backends.mps.is_available.return_value = False
         self.torch.xpu.is_available.return_value = False
+
+    def test_native_exit_withdraws_before_unlocking(self):
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "generation"
+            marker.write_text("test")
+            active = marker.with_name("active")
+            env = {"GRAD_LOCAL_WORKER_MARKER": str(marker), "GRAD_LOCAL_WORKER_GENERATION": "test"}
+            worker = worker_from_env({})
+            worker.serve_forever = Mock(return_value=0)
+            seen = []
+            worker.client.post_json = Mock(side_effect=lambda *a, **kw: seen.append(active.read_text()))
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(worker_module, "worker_from_env", return_value=worker),
+                patch.object(worker_module, "configure_device"),
+                patch.object(worker_module, "logs"),
+                patch.object(worker_module.limits, "raise_open_files"),
+                patch.object(worker_module.threading, "Thread"),
+                self.assertRaises(SystemExit) as result,
+            ):
+                worker_module.main()
+            self.assertEqual(result.exception.code, 0)
+            worker.client.post_json.assert_called_once_with(
+                "/v1/trainer-jobs/claim", {"worker_id": worker.worker_id, "kinds": []}, attempts=1
+            )
+            self.assertEqual(seen, [str(os.getpid())])
+            self.assertEqual(active.read_text(), "")
 
     @patch.dict(os.environ, {}, clear=True)
     @patch("grad_trainer.devices.select")

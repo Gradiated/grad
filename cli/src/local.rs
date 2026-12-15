@@ -31,6 +31,23 @@ use crate::commands::auth::{save_profile, set_default_profile_if_unset};
 use crate::commands::{on_interrupt, Ctx};
 use crate::output::{CliError, CliResult, EXIT_AUTH, EXIT_USAGE};
 
+pub(crate) fn metal_running(project: &str) -> bool {
+    device::project_directory(project).is_ok_and(|dir| device::alive(&dir))
+}
+
+fn remove_native_env(ctx: &Ctx, args: &ComposeArgs) -> CliResult {
+    let venv = device::directory(args)?.join("venv");
+    if venv.exists() {
+        if let Err(error) = std::fs::remove_dir_all(&venv) {
+            ctx.out.warn(format!(
+                "Could not remove the cached Metal environment at {}: {error}",
+                venv.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub const EMBEDDED_COMPOSE: &str = include_str!("../assets/docker-compose.yml");
 /// The dev-models override every `up` layers on: tiny test models in the catalog and the trainer.
 pub const DEV_MODELS_COMPOSE: &str = include_str!("../assets/dev-models.yml");
@@ -1163,7 +1180,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             let started = match device {
                 Device::Cpu => Ok(()),
-                Device::Metal => device::metal(&args, &files, ports, &keys, mprocs.is_some()).await,
+                Device::Metal => {
+                    out.note("Preparing the native Metal trainer. The first run may take longer.");
+                    device::metal(&args, &files, ports, &keys, mprocs.is_some()).await
+                }
                 Device::Docker { backend, index } => {
                     device::docker(
                         &args,
@@ -1214,7 +1234,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     return Err(e);
                 }
                 Ok(()) => {
-                    out.note(format!("Training device: {device:?}"));
+                    out.note(format!("Training device: {}", device.label()));
                     match device {
                         Device::Cpu => TrainerPane::Cpu,
                         Device::Metal => TrainerPane::Metal,
@@ -1246,6 +1266,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;
+            }
+            let training_device = match &running {
+                TrainerPane::Cpu | TrainerPane::FailedDocker => Some(Device::Cpu.label()),
+                TrainerPane::ExistingDocker(_) => None,
+                _ => Some(device.label()),
+            };
+            if matches!(running, TrainerPane::Metal) {
+                out.line("  Native Metal logs: grad local logs metal --follow");
             }
             let existing_gpu = matches!(running, TrainerPane::ExistingDocker(_));
             if let TrainerPane::Docker(overlay) = running {
@@ -1306,6 +1334,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "ports": ports,
                 "profile": profile,
                 "compose_files": files,
+                "training_device": training_device,
                 "existing_gpu_container": existing_gpu,
                 "project": args.project_name,
                 "keys_created": keys.created,
@@ -1325,6 +1354,9 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 cmd.arg("--volumes");
             }
             run_with(ctx, cmd, "down", true).await?;
+            if volumes {
+                remove_native_env(ctx, &args)?;
+            }
             out.line(if volumes {
                 "✓ Stopped grad and deleted its data"
             } else {
@@ -1337,6 +1369,16 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let mut cmd = compose_all(&args, &files);
             cmd.arg("ps");
             run(ctx, cmd, "ps").await?;
+            let dir = device::directory(&args)?;
+            let native = device::native_running(&args).await?.then(|| {
+                let pid = std::fs::read_to_string(dir.join("active"))
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok());
+                let log = dir.join("trainer.log");
+                let detail = pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+                out.line(format!("Metal:      running{detail} · {}", log.display()));
+                json!({"device":"mps", "running":true, "pid":pid, "log_path":log})
+            });
             // The ports the last `up` chose; else the local profile's URL; else the defaults.
             let saved = saved_ports(&args.project_name);
             let base_url = saved
@@ -1381,6 +1423,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "playground_url": playground_url,
                 "grafana_url": grafana_url,
                 "prometheus_url": prometheus_url,
+                "native_trainer": native,
                 "healthy": healthy,
             }))
         }
@@ -1390,6 +1433,38 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             follow,
             tail,
         } => {
+            if service.as_deref() == Some("metal")
+                || (service.as_deref() == Some("grad-trainer-gpu")
+                    && args.file.is_empty()
+                    && device::native_running(&args).await?)
+            {
+                let log = device::directory(&args)?.join("trainer.log");
+                if !log.is_file() {
+                    return Err(CliError::usage("No Metal trainer log for this project"));
+                }
+                let lines = if tail == "all" {
+                    "+1".to_string()
+                } else {
+                    tail.parse::<u64>()
+                        .map_err(|_| CliError::usage("--tail expects a line count or all"))?
+                        .to_string()
+                };
+                if !out.json {
+                    let mut cmd = tokio::process::Command::new("tail");
+                    cmd.kill_on_drop(true).arg("-n").arg(lines);
+                    if follow {
+                        on_interrupt("stopped following logs");
+                        cmd.arg("-f");
+                    }
+                    if !cmd.arg(&log).status().await?.success() {
+                        return Err(CliError::general(
+                            "metal_logs",
+                            "Could not read the Metal trainer log",
+                        ));
+                    }
+                }
+                return out.done(&json!({"project":args.project_name,"log_path":log}));
+            }
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
             cmd.arg("logs").arg("--tail").arg(&tail);
@@ -1424,6 +1499,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             device::stop_native(&args).await?;
             cmd.arg("down").arg("--volumes").arg("--remove-orphans");
             run_with(ctx, cmd, "down", true).await?;
+            remove_native_env(ctx, &args)?;
             save_profile(profile, |p| {
                 p.api_key = None;
                 p.extra.remove("trainer_key");

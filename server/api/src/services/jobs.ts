@@ -482,7 +482,7 @@ export const createJobQueue = (
 
   return {
     claim: async (principal, input) => {
-      await expireLeases(clock.now());
+      if (input.kinds.length > 0) await expireLeases(clock.now());
       const worker: ClaimWorker = { gpu: input.gpu ?? null };
       // A lease token's gpu_memory_gb caps what the worker may be given.
       const gpuMemoryGb = claimGpuMemoryGb(principal, input.gpu?.memory_gb);
@@ -495,6 +495,9 @@ export const createJobQueue = (
         gpuMemoryGb,
         now: clock.now(),
       });
+
+      // An explicit empty poll replaces the previous sighting with no available kinds.
+      if (input.kinds.length === 0) return null;
 
       // A worker retrying a claim whose response was lost gets its job back:
       // only under the same key and kinds as a fresh claim.

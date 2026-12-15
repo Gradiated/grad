@@ -98,7 +98,7 @@ export const registerTrainerJobRoutes = (
       const input = c.req.valid("json");
       // The key decides what it may claim: import jobs carry workspace secrets.
       const kinds = claimableKinds(principal, input.kinds);
-      if (kinds.length === 0) {
+      if (input.kinds.length > 0 && kinds.length === 0) {
         throw forbidden(
           "job_kind_forbidden",
           `This trainer key may claim only ${(principal.workerKinds ?? []).join(", ")} jobs, not ${input.kinds.join(", ")}.`,
