@@ -969,6 +969,17 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     if gpu { "grad-trainer-gpu" } else { "prometheus grafana" }
                 )));
             }
+            let requested = std::env::var("GRAD_TRAINER_DEVICE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "auto".into());
+            let device = if requested == "auto"
+                && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some())
+            {
+                Device::Cpu
+            } else {
+                Device::requested(&requested)?
+            };
             if dev_models {
                 out.note(
                     "--dev-models is the default now; the flag does nothing and will be removed",
@@ -1020,17 +1031,6 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     files = std::iter::once(source).chain(overrides).collect();
                 }
             }
-            let requested = std::env::var("GRAD_TRAINER_DEVICE")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "auto".into());
-            let device = if requested == "auto"
-                && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some())
-            {
-                Device::Cpu
-            } else {
-                Device::requested(&requested)?
-            };
             if device != Device::Metal {
                 device::stop_native(&args).await?;
             }
@@ -1117,7 +1117,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         TrainerPane::Cpu
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.hint(format!(
+                    "Core services started in the background. Stop them with `grad local down --project-name {}`.",
+                    args.project_name
+                ))),
                 Ok(()) => {
                     out.note(format!("Training device: {device:?}"));
                     match device {

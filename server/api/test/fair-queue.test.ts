@@ -123,6 +123,26 @@ describe("fair claims (store)", () => {
     expect((await claim("cpu", cpu))?.id).toBe(big.id);
   });
 
+  it("allows small local training jobs on CPU while the fitting GPU is leased", async () => {
+    const cpu = {
+      capabilities: ["dataset_provider_snapshots", "local_cpu_fallback"],
+    };
+    await store.jobs.seeWorker({
+      id: "gpu",
+      kinds: ["train"],
+      device: "gpu",
+      gpuMemoryGb: 24,
+      capabilities: ["dataset_provider_snapshots"],
+      now: clock.now(),
+    });
+    const first = await queueRun("ws", { minGpuMemoryGb: 16 });
+    expect((await claim("gpu", { gpuMemoryGb: 24 }))?.id).toBe(first.id);
+    await queueRun("ws", { minGpuMemoryGb: 8 });
+    const small = await queueRun("ws", { minGpuMemoryGb: 4 });
+    expect((await claim("cpu", cpu))?.id).toBe(small.id);
+    expect(await claim("cpu", cpu)).toBeNull();
+  });
+
   it("reserves only compatible SFT for a live portable worker", async () => {
     const other = await queueRun("ws");
     const tiny = await queueRun("ws", {

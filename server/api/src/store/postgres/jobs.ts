@@ -340,8 +340,9 @@ const capableOf = (j: string, caps: string, now: string): string =>
         CASE WHEN coalesce(${j}.min_gpu_memory_gb, 0) <= ${CPU_TRAINABLE_GB}
           THEN ($9::float8[])[1] ELSE ($9::float8[])[2] END)
    AND (${j}.kind <> 'train' OR NOT EXISTS (
-      SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean)
-      WHERE ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
+      SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean, busy boolean)
+      WHERE (NOT gpu.busy OR coalesce(${j}.min_gpu_memory_gb, 0) > ${CPU_TRAINABLE_GB})
+        AND ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
         AND (NOT gpu.portable OR ${portableRun(j, "$10")})))
    AND (${j}.kind NOT IN ('train', 'eval', 'dataset')
      OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
@@ -489,6 +490,11 @@ export const createJobRepository = (
         : null;
 
     const fallback = capabilities?.includes("local_cpu_fallback");
+    // A busy GPU only reserves jobs larger than the local CPU threshold.
+    const leased =
+      fallback && (kinds.includes("train") || kinds.includes("trainer"))
+        ? await listLeasedWorkerIds(db, now)
+        : new Set<string>();
     const training =
       fallback && kinds.includes("train")
         ? (await workers.listOnline("train", now))
@@ -499,16 +505,14 @@ export const createJobRepository = (
             )
             .map((w) => ({
               memory: w.gpuMemoryGb,
+              busy: leased.has(w.id),
               recipes: w.recipes,
               portable: w.capabilities?.includes("portable_sft_v1"),
             }))
         : [];
-    // Small sessions can use CPU while a GPU is busy. Larger ones wait
-    // for any compatible GPU, including those with an active lease.
     let idleMemory = -1;
     let onlineMemory = -1;
     if (fallback && kinds.includes("trainer")) {
-      const leased = await listLeasedWorkerIds(db, now);
       for (const w of await workers.listOnline("trainer", now)) {
         if (
           w.capabilities?.includes("portable_sft_v1") ||

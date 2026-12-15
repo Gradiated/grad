@@ -54,6 +54,11 @@ on the worker nodes and use the distinct device GIDs, for example `[44, 108]`.
 Use nodes with consistent device groups in each pool.
 Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
 submitting work. Keep a general worker for other recipes or interactive sessions.
+Use a fixed replica count with `keda.enabled=false` for ROCm. The chart's KEDA
+trigger counts all open training jobs, including those a portable worker cannot claim.
+A GPU worker exits if its optimizer probe fails so it never claims jobs it cannot
+run. Use a separate CPU worker for imports and dataset jobs that must remain
+available during GPU outages.
 The server matches workers locally. Neither path requires a cloud autoscaler.
 
 ### Local process controls

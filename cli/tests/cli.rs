@@ -5111,6 +5111,8 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
             .env("GRAD_TRAINER_DEVICE", device);
         run(cmd, &["local", "up", "--no-wait", "-d"])
     };
+    expect(&up("cuda:all"), 2);
+    assert!(!sb.path("docker.log").exists());
     let cuda_up = up("cuda:2");
     expect(&cuda_up, 0);
     assert!(cuda_up.stdout.contains("running in the background"));
@@ -5160,6 +5162,9 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         let failed = up("rocm");
         assert_ne!(failed.code, 0);
         assert!(failed.stderr.contains(message), "{}", failed.stderr);
+        assert!(failed
+            .stderr
+            .contains("Core services started in the background"));
         assert_eq!(std::fs::read_to_string(&overlay).unwrap(), cuda);
         assert!(!dir.join("device.next.yaml").exists());
     }

@@ -2072,6 +2072,8 @@ def configure_device(worker: TrainerWorker) -> None:
             worker.kinds = [kind for kind in worker.kinds if kind != "trainer"]
             if "train" not in worker.kinds:
                 raise ValueError("Portable accelerator workers require train jobs")
+            if worker.recipes and "sft" not in worker.recipes:
+                raise ValueError("Portable accelerator workers require the sft recipe")
             worker.recipes = ["sft"]
             worker.device_caps.append("portable_sft_v1")
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")

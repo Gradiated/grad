@@ -6416,7 +6416,7 @@ components:
             `dataset_provider_snapshots`, and exports also need `export_include_raw`. The portable_sft_v1 capability
             restricts training to SFT on server-approved models and permits import and dataset jobs. A
             local_cpu_fallback worker leaves training and interactive trainer jobs to compatible online GPUs when they
-            fit. Unknown values are ignored.
+            fit. Jobs up to 4 GB can use the CPU when those GPUs are busy. Unknown values are ignored.
       required:
         - worker_id
     TrainerHeartbeatResponse:

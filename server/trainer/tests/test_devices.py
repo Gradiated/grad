@@ -59,6 +59,14 @@ class Devices(unittest.TestCase):
             detect.assert_called_once_with(uuid="GPU-selected")
             self.assertEqual(worker._gpu_info()["memory_gb"], 40)
 
+    @patch.dict(os.environ, GRAD_TRAINER_DEVICE="rocm")
+    @patch("grad_trainer.devices.select", return_value=Device("rocm", "cuda:0", "AMD", 8 * 2**30))
+    def test_portable_worker_respects_recipe_restrictions(self, _select):
+        worker = worker_from_env({"GRAD_WORKER_KINDS": "train"})
+        worker.recipes = ["dpo"]
+        with self.assertRaisesRegex(ValueError, "require the sft recipe"):
+            configure_device(worker)
+
     def test_cuda_fp32_memory(self):
         cuda = self.torch.cuda
         cuda.is_available.return_value = True
