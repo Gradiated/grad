@@ -94,6 +94,7 @@ async fn exercise(url: String) {
             .unwrap(),
     };
     dashboard(&api).await;
+    control(&api).await;
     api.post("/v1/datasets", &json!({"name":"train"}), 201)
         .await;
     let example = json!({"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}],"raw":{"private":true}});
@@ -422,8 +423,8 @@ async fn worker(url: String) {
         .unwrap()
         .contains("Fixture CPU (cpu)"));
 
-    // A stuck trainer must release its slot after cancellation. A subsequent
-    // job completing before its 20s sleep expires demonstrates lease fencing.
+    // The same worker must be able to claim another job once the server
+    // rejects the cancelled job’s heartbeat.
     for (name, expected) in [
         ("cancel", "cancelled"),
         ("success", "completed"),
@@ -470,4 +471,41 @@ async fn worker(url: String) {
         .unwrap()
         .unwrap();
     assert!(status.success());
+}
+
+async fn control(api: &Api) {
+    let body = json!({"name":"reader","scopes":["runs:read","runs:read"]});
+    let create = || {
+        api.request(Method::POST, "/v1/keys")
+            .header("idempotency-key", "one-key")
+            .json(&body)
+    };
+    let issued = data(create(), 201).await;
+    let key = issued["secret"].as_str().unwrap();
+    let id = issued["key"]["id"].as_str().unwrap();
+    assert_eq!(issued["key"]["scopes"], json!(["runs:read"]));
+    data(create(), 409).await;
+    let listed = api.get("/v1/keys").await;
+    assert!(!listed.to_string().contains(key));
+    assert_eq!(listed["data"][0], issued["key"]);
+    let path = format!("/v1/keys/{id}");
+    assert_eq!(api.get(&path).await, issued["key"]);
+    let limited = |route: &str| {
+        api.client
+            .get(format!("{}{route}", api.url))
+            .bearer_auth(key)
+    };
+    data(limited("/v1/keys"), 403).await;
+    data(limited("/v1/runs"), 200).await;
+    let usage = data(
+        limited("/v1/usage/summary?group_by=month&from=2026-01-01&to=2026-01-31"),
+        200,
+    )
+    .await;
+    assert_eq!(usage["tokens"], 0);
+    assert_eq!(usage["groups"], json!([]));
+    assert_eq!(usage["group_by"], "month");
+    assert_eq!(api.get("/v1/usage").await["data"], json!([]));
+    data(api.request(Method::DELETE, &path), 200).await;
+    data(limited("/v1/runs"), 401).await;
 }

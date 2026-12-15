@@ -1,0 +1,144 @@
+//! Aggregates for metrics and autoscaling. A single query classifies queue
+//! entries, counts leased workers and enforces per-workspace demand limits.
+use crate::{Store, StoreError};
+use std::collections::BTreeMap;
+
+pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
+pub const STATES: [&str; 6] = [
+    "queued",
+    "blocked",
+    "waiting_for_compute",
+    "running",
+    "awaiting_outputs",
+    "awaiting_scores",
+];
+
+#[derive(Default)]
+pub struct Kind {
+    pub jobs: BTreeMap<String, i64>,
+    pub open: i64,
+    pub oldest_seconds: f64,
+    pub fair_share_wait: f64,
+    pub over_limit: i64,
+    pub workers: i64,
+    pub rejections: u64,
+}
+
+pub struct Source {
+    pub provider: String,
+    pub count: i64,
+    pub paused: i64,
+    pub failures: i32,
+    pub lag: f64,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub kinds: BTreeMap<String, Kind>,
+    pub workspaces: Vec<(String, String, String, i64)>,
+    pub sources: Vec<Source>,
+    pub lag: f64,
+}
+
+impl Store {
+    pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
+        let client = self.client().await?;
+        let mut snapshot = Snapshot::default();
+        for kind in KINDS {
+            snapshot.kinds.insert(kind.into(), Kind::default());
+        }
+        if let Ok(counts) = self.rejections.lock() {
+            for (kind, n) in counts.iter() {
+                if let Some(entry) = snapshot.kinds.get_mut(*kind) {
+                    entry.rejections = *n;
+                }
+            }
+        }
+        let rows=client.query("WITH jobs AS (
+            SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
+              CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
+                   WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
+                   WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
+              j.workspace_id, j.updated_at, j.worker_id IS NOT NULL AND j.lease_expires_at>now() AS leased
+            FROM grad_jobs j LEFT JOIN LATERAL (
+                SELECT e.payload->>'phase' AS phase FROM grad_job_events e WHERE e.job_id=j.id AND e.type='phase' ORDER BY e.seq DESC LIMIT 1
+            ) p ON j.status='queued'
+            WHERE j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL
+        ), grouped AS (
+            SELECT pool,kind,state,workspace_id,count(*) AS n,
+              count(*) FILTER(WHERE state IN ('queued','waiting_for_compute') OR leased) AS open,
+              max(EXTRACT(epoch FROM now()-updated_at)) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS age
+            FROM jobs GROUP BY 1,2,3,4
+        ), demand AS (
+            SELECT pool, workspace_id, min(updated_at) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS oldest,
+                count(*) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS q,
+                count(*) FILTER(WHERE state='running' AND leased) AS r, coalesce(($1::jsonb->>pool)::int,8) AS cap
+            FROM jobs GROUP BY 1,2
+        )
+        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,coalesce(max(age),0)::float8
+            FROM grouped GROUP BY 1,2,3
+        UNION ALL
+        SELECT pool,'cap',NULL,sum(greatest(0,q-greatest(0,cap-r)))::bigint,0,
+            coalesce(max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap),0)::float8
+            FROM demand GROUP BY pool
+        UNION ALL
+        SELECT kind,'worker',NULL,count(DISTINCT worker_id),0,
+            coalesce(max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'),0)::float8
+            FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
+            &[&self.limits.running(),&by_workspace]).await?;
+        for row in rows {
+            let kind: &str = row.try_get(0)?;
+            let state: &str = row.try_get(1)?;
+            let n: i64 = row.try_get(3)?;
+            let age: f64 = row.try_get(5)?;
+            let Some(entry) = snapshot.kinds.get_mut(kind) else {
+                continue;
+            };
+            match state {
+                "worker" => {
+                    entry.workers = n;
+                    snapshot.lag = snapshot.lag.max(age);
+                }
+                "cap" => {
+                    entry.over_limit = n;
+                    entry.fair_share_wait = age.max(0.);
+                }
+                _ => {
+                    entry.open += row.try_get::<_, i64>(4)?;
+                    entry.oldest_seconds = entry.oldest_seconds.max(age);
+                    if STATES.contains(&state) {
+                        *entry.jobs.entry(state.into()).or_default() += n;
+                        if let Some(ws) = row.try_get::<_, Option<String>>(2)? {
+                            snapshot
+                                .workspaces
+                                .push((ws, kind.to_owned(), state.to_owned(), n));
+                        }
+                    }
+                }
+            }
+        }
+        // Imports and source syncs share one concurrency cap. Never subtract
+        // their excess from a different kind in the same worker pool.
+        for pool in KINDS {
+            let mut excess = snapshot.kinds[pool].over_limit;
+            for kind in [pool, "sync"] {
+                let Some(entry) = snapshot.kinds.get_mut(kind) else {
+                    continue;
+                };
+                let take = excess.min(entry.open);
+                entry.open -= take;
+                excess -= take;
+                if pool != "import" || excess == 0 {
+                    break;
+                }
+            }
+        }
+        for row in client.query("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+            coalesce(max(consecutive_failures),0)::int,
+            coalesce(max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL),0)::float8
+            FROM grad_sources GROUP BY provider",&[]).await?{
+            snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
+        }
+        Ok(snapshot)
+    }
+}

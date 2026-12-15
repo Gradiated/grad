@@ -23,6 +23,8 @@ pub struct Split {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[serde(skip)]
+    pub labelled: bool,
     pub kind: String,
     pub model: Option<String>,
     pub adapter: Option<Adapter>,
@@ -538,6 +540,14 @@ impl Recipe {
 }
 
 impl Recipe {
+    pub fn off_policy(&self) -> bool {
+        self.kind == "distill"
+            && self
+                .rollout
+                .as_ref()
+                .is_some_and(|r| r.kind == "off_policy")
+    }
+
     fn teacher_params(&self) -> Result<Value> {
         let distill = self.kind == "distill";
         let top_k = self
@@ -563,17 +573,13 @@ impl Recipe {
         }
         if distill {
             if let Some(rollout) = &self.rollout {
-                if rollout.kind == "off_policy" {
-                    return Err(unsupported(
-                        "Off-policy distillation requires an inference endpoint and labeling eval",
-                    ));
-                }
-                if rollout.kind != "on_policy"
+                if !matches!(rollout.kind.as_str(), "on_policy" | "off_policy")
                     || rollout.max_new_tokens.as_ref().is_some_and(|v| {
-                        v != "auto" && v.as_u64().is_none_or(|n| !(1..=8192).contains(&n))
+                        (rollout.kind != "on_policy" || v != "auto")
+                            && v.as_u64().is_none_or(|n| !(1..=8192).contains(&n))
                     })
                 {
-                    return Err(invalid("Expected on_policy rollout with max_new_tokens=auto or an integer from 1 to 8192"));
+                    return Err(invalid("Expected on_policy or off_policy rollout with 1 to 8192 max_new_tokens. Only on_policy accepts auto."));
                 }
             }
             if self.teacher.is_none() {

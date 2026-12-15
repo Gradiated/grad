@@ -37,6 +37,26 @@ impl Store {
         max_cost_usd: Option<f64>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, StoreError> {
+        self.create_run_with_labels(
+            workspace,
+            dataset,
+            plan,
+            max_cost_usd,
+            idempotency_key,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_run_with_labels(
+        &self,
+        workspace: &str,
+        dataset: &DatasetRecords,
+        plan: &Value,
+        max_cost_usd: Option<f64>,
+        idempotency_key: Option<&str>,
+        labels: Option<&Value>,
+    ) -> Result<Value, StoreError> {
         let config = &plan["resolved_config"];
         let name = text(config, "name")?;
         let kind = text(config, "recipe_kind")?;
@@ -48,8 +68,20 @@ impl Store {
             .as_f64()
             .ok_or(StoreError::InvalidRecord)?;
         let memory = plan["min_gpu_memory_gb"].as_f64();
-        let fingerprint =
-            hash(json!([dataset.id, dataset.version, config, max_cost_usd]).to_string());
+        let mut identity = vec![
+            json!(dataset.id),
+            json!(dataset.version),
+            config.clone(),
+            json!(max_cost_usd),
+        ];
+        if let Some(labels) = labels {
+            identity.push(json!([
+                labels["models"],
+                labels["rubric"],
+                labels["max_tokens"]
+            ]));
+        }
+        let fingerprint = hash(json!(identity).to_string());
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let mut id = new_id("run");
@@ -62,10 +94,22 @@ impl Store {
             id = tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='train' AND request_hash=$3",
                 &[&workspace,&idempotency_key,&fingerprint]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         } else {
+            let mut config = config.clone();
+            if let Some(spec) = labels {
+                let (label_id, _) =
+                    Self::insert_eval(&tx, workspace, spec, None, &fingerprint).await?;
+                tx.execute(
+                    "UPDATE grad_jobs SET waiting_on=$2 WHERE id=$1",
+                    &[&id, &label_id],
+                )
+                .await?;
+                config["label_eval_id"] = json!(label_id);
+            }
+            self.check_admission(&tx, workspace, "train").await?;
             let created = tx.execute(
-                "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps)
-                 SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",
-                &[&id,&name,&dataset.id,&(dataset.version as i32),&kind,&config,&max_cost_usd,&price,&steps,&workspace]).await?;
+                "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps,price_version)
+                 SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9,$11 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",
+                &[&id,&name,&dataset.id,&(dataset.version as i32),&kind,&config,&max_cost_usd,&price,&steps,&workspace,&plan["price_version"].as_str()]).await?;
             if created != 1 {
                 return Err(StoreError::NotFound);
             }
@@ -108,12 +152,21 @@ impl Store {
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
         self.client().await?.execute(
-            "UPDATE grad_jobs SET status='cancelled',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now()
+            "UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND payload->>'executor'='local' AND status IN ('queued','running')",
             &[&workspace,&id]).await?;
         let run = self.run(workspace, id).await?;
         if run.as_ref().is_some_and(|r| r["status"] != "cancelled") {
             return Err(StoreError::Conflict);
+        }
+        if let Some(label_id) = run
+            .as_ref()
+            .and_then(|r| r["resolved_config"]["label_eval_id"].as_str())
+        {
+            match self.cancel_eval(workspace, label_id).await {
+                Ok(()) | Err(StoreError::Conflict) => (),
+                Err(error) => return Err(error),
+            }
         }
         Ok(run)
     }
@@ -124,20 +177,19 @@ impl Store {
         tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
                 lease_expires_at=NULL,last_error='Training worker lease expired'
             WHERE kind='train' AND payload->>'executor'='local' AND status='running' AND lease_expires_at<=now() AND attempt>=max_attempts", &[]).await?;
-        let Some(row) = tx.query_opt(
-            "WITH candidate AS (
-                SELECT id FROM grad_jobs WHERE kind='train' AND payload->>'executor'='local'
-                AND (status='queued' OR (status='running' AND lease_expires_at<=now() AND attempt<max_attempts))
-                ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
-            )
-            UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
+        let Some(id) = self.candidate(&tx, crate::limits::Pool::LocalTrain).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let row = tx.query_one(
+            "UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
                 lease_expires_at=now()+interval '120 seconds', updated_at=now()
-            FROM grad_runs r WHERE j.id=(SELECT id FROM candidate) AND r.id=j.id
+            FROM grad_runs r WHERE j.id=$2 AND r.id=j.id
             RETURNING j.id,j.workspace_id,j.attempt,r.resolved_config,r.dataset_id,r.dataset_version,
                 CASE WHEN r.max_cost_usd IS NOT NULL THEN greatest(0,
                   r.max_cost_usd-(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000) END,
                 r.price_per_million_tokens,r.current_step,j.max_attempts",
-            &[&worker_id]).await? else { tx.commit().await?; return Ok(None); };
+            &[&worker_id, &id]).await?;
         let mut claim = Claim {
             id: row.try_get(0)?,
             workspace_id: row.try_get(1)?,
@@ -180,18 +232,24 @@ impl Store {
             self.stop_budget(&claim).await?;
             return Ok(None);
         }
-        let dataset = self
-            .renew_while(
-                &claim,
-                self.dataset_records(&claim.workspace_id, dataset_id, Some(version as u64)),
-            )
+        let records = self
+            .renew_while(&claim, async {
+                if let Some(label_id) = claim.config["label_eval_id"].as_str() {
+                    self.label_records(&claim.workspace_id, label_id).await
+                } else {
+                    self.dataset_records(&claim.workspace_id, dataset_id, Some(version as u64))
+                        .await?
+                        .map(|ds| ds.records)
+                        .ok_or(StoreError::NotFound)
+                }
+            })
             .await;
-        match dataset {
-            Ok(Some(ds)) => claim.records = ds.records,
-            other => {
+        match records {
+            Ok(records) => claim.records = records,
+            Err(error) => {
                 self.complete(&claim, Err("Unable to read the pinned dataset"))
                     .await?;
-                return Err(other.err().unwrap_or(StoreError::NotFound));
+                return Err(error);
             }
         }
         Ok(Some(claim))
@@ -263,6 +321,10 @@ impl Store {
             metric["attempt"] = claim.attempt.into();
             tx.execute("UPDATE grad_runs SET current_step=$2, attempt_tokens=greatest(attempt_tokens,$3),latest_metric=$4
                 WHERE id=$1 AND current_step <= $2", &[&claim.id,&step,&tokens,&metric]).await?;
+            // The job lock fences both retries and concurrent workers. Record only the
+            // newly reported cumulative tokens for this attempt. Embedded runs are free.
+            tx.execute(include_str!("training_usage.sql"), &[&claim.id, &tokens])
+                .await?;
             tx.execute(
                 "UPDATE grad_jobs SET updated_at=now() WHERE id=$1",
                 &[&claim.id],
@@ -273,14 +335,45 @@ impl Store {
         Ok(())
     }
 
-    pub async fn stop_budget(&self, claim: &Claim) -> Result<(), StoreError> {
-        self.finish(
-            claim,
-            "stopped_budget",
-            Some("Stopped at the training budget"),
-            None,
+    /// Completion reports cumulative usage including work since the last metric.
+    /// The same job lock and high-water mark fence both paths, including retries.
+    pub async fn flush_training_usage(&self, claim: &Claim, tokens: i64) -> Result<(), StoreError> {
+        if tokens < 0 {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        claim.lock(&tx).await?;
+        tx.execute(
+            "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
+            &[&claim.id, &tokens],
         )
-        .await
+        .await?;
+        tx.execute(include_str!("training_usage.sql"), &[&claim.id, &tokens])
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn stop_budget(&self, claim: &Claim) -> Result<(), StoreError> {
+        self.stop_training(claim, false, None).await
+    }
+
+    pub async fn stop_training(
+        &self,
+        claim: &Claim,
+        insufficient_balance: bool,
+        bundle: Option<&Path>,
+    ) -> Result<(), StoreError> {
+        let (status, reason) = if insufficient_balance {
+            (
+                "stopped_balance",
+                "Insufficient workspace balance. Top up before resuming the run.",
+            )
+        } else {
+            ("stopped_budget", "Stopped at the training budget")
+        };
+        self.finish(claim, status, Some(reason), bundle, None).await
     }
 
     pub async fn complete(
@@ -288,13 +381,26 @@ impl Store {
         claim: &Claim,
         outcome: Result<&Path, &str>,
     ) -> Result<(), StoreError> {
+        self.complete_with_examples(claim, outcome, None).await
+    }
+
+    pub async fn complete_with_examples(
+        &self,
+        claim: &Claim,
+        outcome: Result<&Path, &str>,
+        examples: Option<&Value>,
+    ) -> Result<(), StoreError> {
         match outcome {
-            Ok(path) => match self.finish(claim, "completed", None, Some(path)).await {
+            Ok(path) => match self
+                .finish(claim, "completed", None, Some(path), examples)
+                .await
+            {
                 Err(error @ (StoreError::InvalidRecord | StoreError::Storage)) => {
                     self.finish(
                         claim,
                         "failed",
                         Some("Unable to publish the training artifact"),
+                        None,
                         None,
                     )
                     .await?;
@@ -302,7 +408,7 @@ impl Store {
                 }
                 result => result,
             },
-            Err(error) => self.finish(claim, "failed", Some(error), None).await,
+            Err(error) => self.finish(claim, "failed", Some(error), None, None).await,
         }
     }
 
@@ -312,8 +418,9 @@ impl Store {
         status: &str,
         error: Option<&str>,
         path: Option<&Path>,
+        examples: Option<&Value>,
     ) -> Result<(), StoreError> {
-        let bundle = match path {
+        let mut bundle = match path {
             Some(path) => Some(
                 self.renew_while(
                     claim,
@@ -323,10 +430,25 @@ impl Store {
             ),
             None => None,
         };
+        if let (Some((staged, _, _)), Some(path), Ok(objects @ crate::Objects::S3(_))) =
+            (&mut bundle, path, self.objects())
+        {
+            let key = format!(
+                "artifacts/{}/{}",
+                crate::workspace_key(&claim.workspace_id),
+                staged.meta.sha256
+            );
+            self.renew_while(claim, objects.put_file(&key, path))
+                .await?;
+            staged.meta.key = key;
+        }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         if let Some((blob, manifest, report)) = &bundle {
+            if let Some(examples) = examples {
+                tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
+            }
             let artifact = artifacts::register(&tx, claim, &blob.meta, manifest, report).await?;
             tx.execute(
                 "UPDATE grad_runs SET artifact_id=$2,eval_report=$3 WHERE id=$1",
@@ -337,7 +459,9 @@ impl Store {
         tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
         tx.execute("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1",
             &[&claim.id,&status,&error]).await?;
-        if let Some((staged, _, _)) = bundle {
+        if let Some((staged, _, _)) =
+            bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
+        {
             staged.publish()?;
         }
         tx.commit().await?;

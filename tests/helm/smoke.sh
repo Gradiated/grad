@@ -96,15 +96,16 @@ echo "ok: service accounts, TokenReview-only RBAC and the training PriorityClass
 # with verify-full against database.caBundle. Without the bundle, or under a name
 # the certificate lacks, the same connection must fail.
 DB_URL=$(secret_key database-url)
-migrate_fails() {  # migrate_fails <expected error> <env args...>
-  local want=$1 out; shift
-  if out=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- env "$@" node dist/main.js migrate 2>&1); then
-    echo "FAIL: migrate with $* connected" >&2; exit 1
+kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- grad-server migrate >/dev/null
+migrate_fails() {
+  local out
+  if out=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- env "$@" grad-server migrate 2>&1); then
+    echo "FAIL: migrate accepted an untrusted connection" >&2; exit 1
   fi
-  grep -q "$want" <<<"$out" || { echo "FAIL: migrate with $* failed otherwise: $out" >&2; exit 1; }
+  grep -q "PostgreSQL connection unavailable" <<<"$out" || { echo "FAIL: unexpected migration error" >&2; exit 1; }
 }
-migrate_fails "no encryption" -u PGSSLROOTCERT
-migrate_fails "is not in the cert's altnames" DATABASE_URL="${DB_URL/@postgres:/@postgres-alias:}"
+migrate_fails -u PGSSLROOTCERT
+migrate_fails DATABASE_URL="${DB_URL/@postgres:/@postgres-alias:}"
 echo "ok: Postgres verify-full (database.caBundle): no bundle and a wrong hostname are refused"
 # workers.auth=static still renders one key per pool, scoped to its kinds.
 helm template "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --set workers.auth=static \
@@ -116,13 +117,13 @@ GENERATED=$(kubectl -n "$NS" get secret "$SECRET" -o jsonpath='{.data}')
 helm template "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --set keda.enabled=true --set keda.trigger=metrics-api \
   | python3 -c 'import json,re,sys; [print(json.loads(u)) for u in re.findall(r"^ +url: (\".*\")$", sys.stdin.read(), re.M)]' \
   | while read -r url; do
-      body=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- node -e "fetch(process.argv[1]).then(r=>r.text()).then(t=>console.log(t))" "$url")
+      body=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())' "$url")
       python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert isinstance(d["open"], int), d' "$body" \
         || { echo "FAIL: KEDA metrics-api $url answered '$body'" >&2; exit 1; }
       echo "ok: KEDA metrics-api $url -> $body"
     done
-kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- node -e \
-  "fetch('http://127.0.0.1:9464/metrics').then(r=>r.text()).then(t=>{if(!/^grad_jobs_open\{kind=\"train\"\} \d+/m.test(t))process.exit(1)})" \
+kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- python3 -c \
+  'import re, urllib.request; data = urllib.request.urlopen("http://127.0.0.1:9464/metrics", timeout=10).read(); assert re.search(rb"^grad_jobs_open\{kind=\"train\"\} \d+", data, re.M)' \
   || { echo "FAIL: /metrics has no grad_jobs_open series" >&2; exit 1; }
 echo "ok: /metrics exports grad_jobs_open"
 python3 "$ROOT/tests/helm/smoke.py" --namespace "$NS" --release "$RELEASE" --admin-key "$ADMIN_KEY"

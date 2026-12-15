@@ -16,6 +16,7 @@ With [mise](https://mise.jdx.dev) (make sure `mise` is activated in your shell, 
 git clone https://github.com/Gradiated/grad && cd grad
 mise install
 pnpm -C server/api install --frozen-lockfile
+cargo build --locked --bin grad-server
 ```
 
 If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:
@@ -36,7 +37,8 @@ Pass `-d` to run in the background without `mprocs`. The local stack registers `
 
 ## Repo layout
 
-- `server/api/`: TypeScript control plane (`grad-server`)
+- `server/rust/` and `server/store/` contain the Rust API, worker protocol, and PostgreSQL store.
+- `server/api/` contains SQL migrations, contract generation, and the previous implementation used as a test reference.
 - `server/ui/`: React web console
 - `server/trainer/`: Python training worker and recipes (`grad-trainer`)
 - `server/helm/grad/`: Kubernetes Helm chart
@@ -57,7 +59,7 @@ The SDK and CLI live tests boot a real stack via [`tests/harness/stack.ts`](test
 ```bash
 pnpm -C server/api format:check
 pnpm -C server/api check
-pnpm -C server/api build
+cargo build --locked --bin grad --bin grad-server
 pnpm -C server/api openapi:check
 ```
 

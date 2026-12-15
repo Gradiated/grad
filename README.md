@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <a href="https://gradiated.com/docs/training/"><img alt="Docs" src="https://img.shields.io/badge/docs-gradiated.com-bb5b16.svg"></a>
   <a href="#sdks-and-cli"><img alt="SDKs: Python, TypeScript, Go, Rust" src="https://img.shields.io/badge/SDKs-Python%20%C2%B7%20TypeScript%20%C2%B7%20Go%20%C2%B7%20Rust-211d17.svg"></a>
-  <a href="#self-hosting"><img alt="Self-host: Postgres + S3 + Redis" src="https://img.shields.io/badge/self--host-Postgres%20%2B%20S3%20%2B%20Redis-336791.svg"></a>
+  <a href="#self-hosting"><img alt="Self-host: Postgres + S3" src="https://img.shields.io/badge/self--host-Postgres%20%2B%20S3-336791.svg"></a>
   <a href="https://discord.gg/RbpyBCX29q"><img alt="Discord" src="https://img.shields.io/badge/Discord-join%20the%20community-5865F2.svg?logo=discord&logoColor=white"></a>
 </p>
 
@@ -219,6 +219,24 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 | `EmbeddingRecipe` *(coming soon)* | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
 | `DistillRecipe` *(coming soon)* | Small LoRA student trained from a larger teacher | Prompts + `teacher` model |
 
+### Train a router from local traces
+
+The sample support traces include cost and quality scores. This example estimates the cost of training a router, then submits a run with a $20 cap to the active profile.
+
+```python
+from grad import Grad
+from grad.recipes import RouterRecipe
+
+client = Grad()
+dataset = client.datasets.push("support-prod", "./examples/support_traces.jsonl")
+recipe = RouterRecipe(rubric="resolved")
+print(client.runs.plan(dataset=dataset, name="support-router", recipe=recipe))
+run = client.runs.create(
+    dataset=dataset, name="support-router", recipe=recipe, max_cost_usd=20
+).wait()
+print(run.eval_report)
+```
+
 ## Interactive trainers and RL
 
 When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/trainer-api/).
@@ -254,7 +272,7 @@ See more in the [paper library](https://gradiated.com/papers).
 
 ## Train locally
 
-Install the Grad release and [uv](https://docs.astral.sh/uv/). The Rust CLI includes the training planner and Python trainer sources. Grad uses uv to cache Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
+Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
 
 Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
@@ -286,6 +304,8 @@ grad artifacts export "$BUNDLE" --format ollama --quant q4_k_m --output ./ollama
 
 The development server accepts non-streaming text requests on port 8000 by default. It uses a 512-token context and generates up to 64 tokens. Exports read a local bundle or a registry reference and write a new directory. `gguf` and `ollama` need llama.cpp's executable `convert_hf_to_gguf.py` and `llama-quantize` on PATH. Ollama exports include a Modelfile. To publish an export, add `--push-to owner/new-repo` with Hugging Face authentication configured. This creates a new private repo and uploads the exported files.
 
+The managed macOS training environment requires Apple silicon. Intel Macs can use the CLI, dashboard, and Cloud.
+
 Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interpreter to bypass uv.
 
 ### Run a local queue and dashboard
@@ -306,7 +326,7 @@ grad ui
 grad artifacts export demo@latest --format peft_dir --output ./adapter
 ```
 
-Rust serves the prebuilt dashboard at the API origin. The native server supports local JSONL imports, queued training, metrics, cancellation and artifact downloads. Direct runs stay in the current project. Use the Compose stack below for interactive trainers, remote connectors, evaluation jobs and other services still being ported.
+The Rust server serves the prebuilt dashboard at the API origin. It stores runs and datasets locally, starts a trainer on demand, and supports queued training, interactive sessions, evaluations, metrics, cancellation and artifact downloads. Some evaluations need an inference endpoint. Direct runs stay in the current project. Use Compose to run services in separate containers with S3-compatible storage.
 
 Set `GRAD_DATABASE_URL` to use your own dedicated PostgreSQL database. Grad applies migrations there and leaves the database running on shutdown. Keep the local data directory (`$XDG_DATA_HOME/gradiated/local/native`, default `~/.local/share/gradiated/local/native`) with the database since it holds dataset and artifact files. Use a separate database from other Grad installations.
 
@@ -316,7 +336,7 @@ To build from source, run `cargo build --bin grad --bin grad-server`. To include
 
 Self-hosted `grad` keeps all prompts, traces, checkpoints, and weights inside your own infrastructure.
 
-We try to keep the external infrastructure dependencies to a minimum to keep things simple - the `grad` stack depends on Postgres, S3 and Redis.
+The self-hosted server uses PostgreSQL and S3-compatible storage. The trainer runs in Python.
 
 Read through the [self-hosting guide](https://gradiated.com/docs/training/self-hosting/) to get `grad` set up in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
 

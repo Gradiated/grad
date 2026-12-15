@@ -1,12 +1,12 @@
 # Self-Hosting Guide
 
-Self-hosted `grad` requires **PostgreSQL 17** and **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2), plus **Valkey / Redis** (`REDIS_URL`) for multi-replica API deployments (ephemeral worker presence, read-through caches, cross-replica pub/sub, maintenance leader locks, and trainer SSE token streaming; single-replica deployments fall back to in-process memory when unset).
+The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and stream replay. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and stores files on the local filesystem. No Node.js runtime is required.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
 ## Local stack (`grad local up`)
 
-`grad local up` runs PostgreSQL 17, SeaweedFS (S3), Valkey, `grad-server`, a CPU trainer worker, and an eval worker in Docker from any directory:
+`grad local up` runs PostgreSQL 17, SeaweedFS (S3), `grad-server`, a CPU trainer worker, and an eval worker in Docker from any directory:
 
 ```bash
 grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per service
@@ -179,7 +179,8 @@ the compatibility, template and drain checks on rollback.
 | `INTERNAL_PORT` | off | Internal-only port for `lease` token minting and/or Cloud internal routes (never exposed publicly). |
 | `DATABASE_URL` | required | PostgreSQL 17 connection string (direct or session-mode; avoid transaction-pooling PgBouncer). |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
-| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`node dist/main.js migrate`). |
+| `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
+| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
 | `S3_BUCKET` | required | Object storage bucket for datasets, checkpoints, and artifacts (uses AWS default credential chain). |
 | `S3_REGION`, `S3_ENDPOINT` | AWS default, AWS S3 | Region and custom endpoint for SeaweedFS, MinIO, R2, etc. (enables path-style addressing). |
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Client-reachable S3 endpoint used when signing browser/SDK upload and download URLs. |
@@ -203,9 +204,6 @@ the compatibility, template and drain checks on rollback.
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
 | `SSE_POLL_MS` | `2000` | Safety poll interval backing Postgres `LISTEN/NOTIFY` run event streams. |
-| `REDIS_URL` | none (in-memory) | Valkey/Redis 6.2+ URL (`redis://` or `rediss://`) for multi-replica API deployments (worker presence, caches, pub/sub, leader locks, and trainer SSE token streaming). |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require `REDIS_URL` and a successful PING before starting the API and maintenance. Any boot migrations run before this check. The API retries for 75 seconds with up to one second between attempts. The final PING can take up to two more seconds. Budget for bootstrap plus this 77-second window. With the check enabled, Helm allows about 200 seconds instead of 120. For slower migrations set `api.startupFailureThreshold` (one probe every two seconds). The server image gives all containers a 200-second health check start period. Override it with `docker run --health-start-period` or Compose `healthcheck.start_period` if needed. Startup fails if the cache remains unavailable. Later outages leave the existing readiness and retry behavior unchanged. |
-| `REDIS_CA_FILE` | none | Optional PEM CA bundle for `rediss://` connections. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |
 | `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on metrics endpoints. |
@@ -277,7 +275,7 @@ Serving stacks only need read-only access to the `artifacts/` prefix. For artifa
 Evals, `dataset.score()`, router labeling, distillation teacher generation, and checkpoint evals run on dedicated eval workers (a second entrypoint of `grad-server`, so API deploys never interrupt evals):
 
 ```bash
-node dist/main.js worker --kinds eval
+grad-server worker --kinds eval
 ```
 
 | Variable | Default | Notes |
@@ -314,7 +312,6 @@ kubectl -n grad create secret generic grad \
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
 | `inference-api-key`, `judge-api-key` | Eval workers | API keys for `evals.inferenceBaseUrl` / `evals.judgeBaseUrl` |
-| `redis-url` | API | Valkey/Redis URL (required for multi-replica API deployments; ephemeral state, caches, pub/sub, leader locks, and trainer SSE) |
 | `metrics-token` | API, Prometheus, KEDA | Bearer token when `metrics.requireToken=true` |
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |
 | `orchestrator-keys-json` | API | Lease worker auth only (`workers.auth` includes `lease`) |
@@ -357,12 +354,6 @@ metrics:
 ```
 
 Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance (or start the `grafana` pane of `grad local up` locally). Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
-
-### Fresh Valkey / Redis connections
-
-With `REDIS_URL` and metrics enabled, each API replica opens a separate connection at startup and every 30 seconds using the configured credentials and TLS settings. The probe inherits the shared client's 2-second connection timeout and 2-second command timeout. It allows at most 3 seconds overall to connect and receive a `PONG`, then disconnects. The probe never accesses keys. It runs independently of scrapes, worker processes, readiness and `REDIS_REQUIRED_AT_STARTUP`.
-
-Check `grad_redis_probe_last_success_timestamp_seconds` **per scrape target**. After a network change, allow for clock skew and require a timestamp more than 3 seconds after the change on every expected replica and check `grad_redis_probe_failures_total` for increases. A missing target or a zero timestamp gives no evidence of success. Failures leave the timestamp unchanged. Both values start at zero on process restart and stay zero in memory mode. A successful probe confirms a fresh connection to the configured endpoint only, without testing worker isolation or permissions on keys.
 
 ### KEDA
 

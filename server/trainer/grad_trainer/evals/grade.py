@@ -1,0 +1,25 @@
+"""Line-oriented bridge to the SDK and trainer's deterministic graders.
+
+Rust starts this module once per evaluation in an isolated Python interpreter.
+Each request contains a validator name, generated text and optional reference.
+No customer code or arbitrary module names are accepted.
+"""
+
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+
+from graders.sdk import ifeval_score, math_equivalence_matches
+from graders.trainer import choice_matches, final_number_matches
+
+CHECKS = {
+    "choice": choice_matches,
+    "final_number": final_number_matches,
+    "math_equivalence": math_equivalence_matches,
+    "ifeval": ifeval_score,
+}
+
+for line in sys.stdin:
+    name, output, reference = json.loads(line)
+    print(float(CHECKS[name](output, reference)), flush=True)

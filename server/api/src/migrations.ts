@@ -48,7 +48,7 @@ const withPool = async <T>(
 };
 
 /**
- * `node dist/main.js migrate`: apply pending migrations and exit. Helm runs it
+ * `grad-server migrate`: apply pending migrations and exit. Helm runs it
  * as a pre-install/pre-upgrade Job, and the API replicas start with
  * MIGRATE_ON_BOOT=false. It needs only DATABASE_URL.
  */
@@ -79,7 +79,7 @@ export const assertMigrated = async (
   );
   if (pending.length > 0) {
     throw new Error(
-      `MIGRATE_ON_BOOT=false but migrations ${pending.join(", ")} are not applied. Run \`node dist/main.js migrate\` (the Helm chart's migrations Job) first, or set MIGRATE_ON_BOOT=true.`,
+      `MIGRATE_ON_BOOT=false but migrations ${pending.join(", ")} are not applied. Run \`grad-server migrate\` (the Helm chart's migrations Job) first, or set MIGRATE_ON_BOOT=true.`,
     );
   }
 };

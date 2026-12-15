@@ -1191,3 +1191,112 @@ fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
     assert_ne!(invalid.code, 0);
     assert!(invalid.stderr.contains("Unknown device"));
 }
+
+/// Exercise both sides of the Cloud boundary against the local product fixture.
+/// Only the fixture issues credentials and records deployment changes.
+#[tokio::test]
+async fn live_cloud_login_deployment_and_service_channels() {
+    let Some(stack) = start(&["--cloud"]) else {
+        return;
+    };
+    let api = stack.url();
+    let cloud = stack.info["cloud_url"].as_str().unwrap();
+    let internal = stack.info["internal_url"].as_str().unwrap();
+    let ws = stack.info["workspace_id"].as_str().unwrap();
+    let http = reqwest::Client::new();
+    let issue = |kind: &str, scopes: &[&str]| {
+        http.post(format!("{cloud}/_control/{kind}"))
+            .json(&json!({"workspace_id":ws,"scopes":scopes}))
+    };
+    async fn request(builder: reqwest::RequestBuilder, expected: u16) -> Value {
+        let response = builder.send().await.unwrap();
+        let status = response.status();
+        let data = response.json::<Value>().await.unwrap();
+        assert_eq!(status.as_u16(), expected, "code: {}", data["code"]);
+        data
+    }
+    let login = request(issue("console-token", &[]), 200).await;
+    let token = login["token"].as_str().unwrap();
+    let deploy = format!("{api}/v1/deployments");
+    let identity = format!("{deploy}/identity");
+    let who = request(http.get(&identity).bearer_auth(token), 200).await;
+    assert_eq!(who["workspace_id"], ws);
+    request(http.get(&identity).bearer_auth(stack.key()), 403).await;
+    request(
+        http.post(format!("{deploy}/playground-credential"))
+            .bearer_auth(token),
+        201,
+    )
+    .await;
+    let model = format!("{deploy}/models/demo");
+    let missing = request(http.get(&model).bearer_auth(token), 404).await;
+    assert_eq!(missing["code"], "not_found");
+    let publish = |body: Value| {
+        http.post(format!("{model}/versions"))
+            .bearer_auth(token)
+            .json(&body)
+    };
+    request(publish(json!({"artifact":"bad","extra":true})), 422).await;
+    let version = request(
+        publish(json!({"artifact":"demo@latest","name":"canary"})),
+        201,
+    )
+    .await;
+    let listed = request(
+        http.get(format!("{model}/versions/canary"))
+            .bearer_auth(token),
+        200,
+    )
+    .await;
+    assert_eq!(listed["id"], version["id"]);
+    let promoted = request(
+        http.put(format!("{model}/production"))
+            .bearer_auth(token)
+            .json(&json!({"version_id":version["id"]})),
+        200,
+    )
+    .await;
+    assert_eq!(promoted["production_version_id"], version["id"]);
+
+    let base = format!("{internal}/internal/v1/workspaces/{ws}");
+    for kind in ["service-token", "service-access-token"] {
+        let grant = request(
+            issue(
+                kind,
+                &[
+                    "integrations:usage",
+                    "integrations:rotated",
+                    "artifacts:read",
+                ],
+            ),
+            200,
+        )
+        .await;
+        let key = grant["token"].as_str().unwrap();
+        request(
+            http.get(format!("{base}/artifacts/missing"))
+                .bearer_auth(key),
+            404,
+        )
+        .await;
+        let integration = format!("{base}/integrations/int_missing");
+        request(
+            http.get(format!("{integration}/usage")).bearer_auth(key),
+            200,
+        )
+        .await;
+        let result = request(
+            http.post(format!("{integration}/rotated")).bearer_auth(key),
+            200,
+        )
+        .await;
+        assert_eq!(result["resumed"], json!([]));
+        let restricted = request(issue(kind, &["integrations:usage"]), 200).await;
+        request(
+            http.post(format!("{integration}/rotated"))
+                .bearer_auth(restricted["token"].as_str().unwrap()),
+            403,
+        )
+        .await;
+    }
+}

@@ -1,4 +1,23 @@
 //! The shared PostgreSQL schema, for both managed and user-supplied databases.
+pub mod billing;
+pub mod checkpoints;
+pub mod control;
+mod environments;
+pub mod evals;
+pub mod internal;
+mod limits;
+mod media;
+pub mod metrics;
+pub use limits::QueueLimits;
+mod objects;
+pub mod queue;
+mod segments;
+pub mod sources;
+pub mod trainers;
+pub use segments::{decode as decode_segment, parquet_rows};
+mod imports;
+pub use imports::benchmark;
+pub use objects::{workspace_key, Objects, SignedUpload};
 mod artifacts;
 mod blobs;
 mod connection;
@@ -38,8 +57,16 @@ pub enum StoreError {
     InvalidFilter,
     #[error("the requested resource does not exist")]
     NotFound,
+    #[error("workspace queue limit reached ({limit})")]
+    QueueLimit { limit: i32 },
+    #[error("the dataset changed while the provider sync ran")]
+    SourceDatasetChanged,
+    #[error("the source no longer owns this sync")]
+    SourceRemoved,
     #[error("the operation conflicts with current state")]
     Conflict,
+    #[error("idempotency key already used with a different request")]
+    IdempotencyReused,
     #[error("unsupported storage operation")]
     Unsupported,
     #[error("local blob storage unavailable or corrupt")]
@@ -61,10 +88,15 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    limits: QueueLimits,
+    portable_models: Vec<String>,
+    rejections: limits::Rejections,
     blob_dir: Option<PathBuf>,
+    objects: Option<Objects>,
 }
 
 pub struct WorkspaceKey {
+    pub name: String,
     pub workspace_id: String,
     pub scopes: Vec<String>,
 }
@@ -73,12 +105,17 @@ impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
         Ok(Self {
             pool: connection::pool(url)?,
+            limits: QueueLimits::default(),
+            portable_models: vec!["test/tiny-qwen3".into()],
+            rejections: Default::default(),
             blob_dir: None,
+            objects: None,
         })
     }
 
     pub fn with_blob_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.blob_dir = Some(directory.into());
+        self.objects = self.blob_dir.clone().map(Objects::local);
         self
     }
 
@@ -88,7 +125,7 @@ impl Store {
         Ok(store)
     }
 
-    async fn client(&self) -> Result<Client, StoreError> {
+    pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
 
@@ -107,11 +144,12 @@ impl Store {
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
         let row = self.client().await?.query_opt(
-            "SELECT workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+            "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;
         row.map(|row| {
             Ok(WorkspaceKey {
+                name: row.try_get("name")?,
                 workspace_id: row.try_get("workspace_id")?,
                 scopes: serde_json::from_value(row.try_get("scopes")?)
                     .map_err(|_| StoreError::InvalidRecord)?,

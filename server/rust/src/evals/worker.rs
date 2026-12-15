@@ -1,0 +1,580 @@
+use super::{aggregate, api, array, conflict, text, Result};
+use crate::{auth::Worker, AppState, Problem};
+use axum::{
+    extract::{Path, State},
+    Extension, Json,
+};
+use grad_store::{
+    evals::{Guard, Lease, Page},
+    Store, StoreError,
+};
+use serde_json::{json, Value};
+
+fn lease(key: &str, request: &Value) -> Result<Lease> {
+    let worker = text(request, "worker_id");
+    let attempt = request["attempt"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0);
+    if key.is_empty() || worker.is_empty() || attempt.is_none() {
+        return Err(Problem::invalid(
+            "Expected a worker and a positive attempt.",
+        ));
+    }
+    Ok(Lease {
+        key: key.into(),
+        worker: worker.into(),
+        attempt: attempt.unwrap(),
+    })
+}
+
+fn lost(e: StoreError) -> Problem {
+    if matches!(e, StoreError::Conflict) {
+        conflict("lease_lost", "The worker lease is no longer active.")
+    } else {
+        e.into()
+    }
+}
+
+fn duration(request: &Value) -> Result<Option<i32>> {
+    request
+        .get("lease_seconds")
+        .map(|v| {
+            v.as_i64()
+                .filter(|n| (1..=3600).contains(n))
+                .map(|n| n as i32)
+                .ok_or_else(|| Problem::invalid("Invalid eval lease duration."))
+        })
+        .transpose()
+}
+
+pub(crate) async fn claim_worker(state: &AppState, request: &Value) -> Result<Option<Value>> {
+    let worker = text(request, "worker_id");
+    let key = text(request, "worker_key");
+    if key.is_empty() || worker.is_empty() {
+        return Err(Problem::invalid("Missing evaluation worker."));
+    }
+    let Some(spec) = state
+        .store
+        .claim_eval(worker, key, duration(request)?.unwrap_or(180))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let id = text(&spec, "id");
+    let attempt = spec["attempt"].as_i64().unwrap() as i32;
+    let lease = Lease {
+        key: key.to_owned(),
+        worker: worker.to_owned(),
+        attempt,
+    };
+    let mut targets = json!({});
+    if let Some(models) = spec["model_targets"].as_object() {
+        for (name, target) in models {
+            targets[name] = target["inference_model"].clone();
+        }
+    }
+    let mut judges = spec["judge_targets"].clone();
+    if let Some(models) = judges.as_object_mut() {
+        for target in models.values_mut() {
+            target
+                .as_object_mut()
+                .unwrap()
+                .remove("price_per_million_tokens");
+        }
+    }
+    let done = if spec["mode"] == "env" {
+        json!({})
+    } else {
+        state.store.eval_done(id, &lease).await?
+    };
+    Ok(Some(json!({
+        "id":id,"kind":"eval","attempt":attempt,"lease_seconds":spec["lease_seconds"],"lease_expires_at":spec["lease_expires_at"],
+        "run":null,"import":null,"price_per_million_tokens":null,"max_cost_usd":null,"resume":null,"base":null,
+        "dataset":{"version":spec["dataset_version"],"record_count":spec["record_count"],
+            "download_url":format!("/v1/trainer-jobs/{id}/dataset?attempt={attempt}")},
+        "eval":{"id":id,"workspace_id":spec["workspace_id"],"name":spec["name"],"mode":spec["mode"],
+            "models":spec["models"],"model_targets":targets,"judge_targets":judges,
+            "rubric":spec["rubric"],"samples":spec["samples"],"temperature":spec["temperature"],
+            "max_tokens":spec["max_tokens"],"limit":spec["limit"],"done":done}
+    })))
+}
+
+pub(crate) async fn heartbeat_worker(store: &Store, id: &str, request: &Value) -> Result<Value> {
+    let lease = lease(text(request, "worker_key"), request)?;
+    store
+        .heartbeat_eval(id, &lease, duration(request)?)
+        .await
+        .map_err(lost)
+}
+
+pub(crate) async fn complete_worker(
+    store: &Store,
+    key: &str,
+    id: &str,
+    body: &Value,
+) -> Result<Value> {
+    let lease = lease(key, body)?;
+    let spec = match store.eval_for_worker(id, &lease).await {
+        Ok(spec) => spec,
+        Err(StoreError::Conflict) => {
+            let ws = store.eval_closed_by(id, &lease).await.map_err(lost)?;
+            return completion_response(store, &ws, id).await;
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let ws = text(&spec, "workspace_id");
+    let guard = Guard::Worker(&lease);
+    if spec["status"] != "cancelled" {
+        match text(body, "status") {
+            "completed" => aggregate::finish(store, ws, id, &guard).await?,
+            "abandoned" if lease.attempt < 3 => {
+                store
+                    .transition_eval(id, &guard, "queued", body["error"].as_str(), None)
+                    .await?
+            }
+            "abandoned" | "failed" => {
+                store
+                    .transition_eval(
+                        id,
+                        &guard,
+                        "failed",
+                        Some(
+                            body["error"]
+                                .as_str()
+                                .unwrap_or("Evaluation worker failed."),
+                        ),
+                        None,
+                    )
+                    .await?
+            }
+            _ => return Err(Problem::invalid("Invalid evaluation completion status.")),
+        }
+    }
+    if spec["status"] == "cancelled" {
+        store.release_cancelled_eval(id, &lease).await?;
+    }
+    completion_response(store, ws, id).await
+}
+
+async fn completion_response(store: &Store, ws: &str, id: &str) -> Result<Value> {
+    let eval = api::load(store, ws, id).await?;
+    Ok(
+        json!({"job_id":id,"kind":"eval","status":eval["status"],"run":null,"artifact":null,"import":null,"eval":eval}),
+    )
+}
+
+pub(super) async fn post(
+    State(state): State<AppState>,
+    Extension(worker): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Result<Json<Value>> {
+    worker.require("eval")?;
+    let lease = lease(&worker.key, &body)?;
+    let spec = state
+        .store
+        .eval_for_worker(&id, &lease)
+        .await
+        .map_err(lost)?;
+    if spec["status"] == "cancelled" {
+        return Ok(Json(
+            json!({"accepted":0,"generated":spec["generated"],"should_stop":true}),
+        ));
+    }
+    let Some(Value::Array(rows)) = body.get_mut("outputs").map(Value::take) else {
+        return Err(Problem::invalid("Expected an outputs array."));
+    };
+    let (accepted, generated) = api::insert(
+        &state.store,
+        text(&spec, "workspace_id"),
+        &spec,
+        &Guard::Worker(&lease),
+        rows,
+    )
+    .await?;
+    Ok(Json(
+        json!({"accepted":accepted,"generated":generated,"should_stop":false}),
+    ))
+}
+
+pub(super) async fn page(
+    store: &Store,
+    spec: &Value,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let mut page = store
+        .eval_outputs(
+            text(spec, "workspace_id"),
+            text(spec, "id"),
+            &Page {
+                limit,
+                cursor,
+                for_judging: true,
+                ..Page::default()
+            },
+        )
+        .await?;
+    for row in page["data"].as_array_mut().unwrap() {
+        if let Some(Value::String(key)) = row.as_object_mut().unwrap().remove("trajectory_key") {
+            let raw = store.objects()?.get(&key).await?;
+            row["trajectory"] = serde_json::from_slice(&raw).unwrap_or_default();
+        }
+    }
+    Ok(page)
+}
+
+pub(super) async fn outputs(
+    State(state): State<AppState>,
+    Extension(worker): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    worker.require("eval")?;
+    let lease = lease(&worker.key, &body)?;
+    let spec = state
+        .store
+        .eval_for_worker(&id, &lease)
+        .await
+        .map_err(lost)?;
+    Ok(Json(
+        page(
+            &state.store,
+            &spec,
+            body["cursor"].as_str(),
+            body["limit"].as_u64().unwrap_or(50) as usize,
+        )
+        .await?,
+    ))
+}
+
+pub(super) async fn scores(
+    State(state): State<AppState>,
+    Extension(worker): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>> {
+    worker.require("eval")?;
+    let lease = lease(&worker.key, &body)?;
+    let spec = state
+        .store
+        .eval_for_worker(&id, &lease)
+        .await
+        .map_err(lost)?;
+    if spec["status"] == "cancelled" {
+        return Ok(Json(json!({"accepted":0,"should_stop":true})));
+    }
+    let mut batch = Vec::new();
+    for entry in array(&body["scores"]) {
+        let (tokens, cost) = api::judge_cost(&spec, &entry["judge_tokens"])?;
+        if !entry["scores"].is_object() {
+            return Err(Problem::invalid("Expected scorer values."));
+        }
+        batch.push(
+            json!({"output_id":entry["output_id"],"scores":entry["scores"],"error":entry["error"],
+            "judge_tokens":tokens,"judge_cost_usd":cost}),
+        );
+    }
+    let accepted = state
+        .store
+        .set_eval_judgments(&id, &lease, &Value::Array(batch))
+        .await?;
+    Ok(Json(json!({"accepted":accepted,"should_stop":false})))
+}
+
+use super::{plan, scoring::Scorers};
+use futures_util::{
+    stream::{self, FuturesUnordered},
+    StreamExt, TryStreamExt,
+};
+
+pub(super) struct Settings {
+    pub lease: i32,
+    pub poll: Duration,
+    pub concurrency: usize,
+}
+impl Settings {
+    pub fn from_env() -> std::result::Result<Self, &'static str> {
+        let get = |key, default: &str| std::env::var(key).unwrap_or_else(|_| default.to_owned());
+        let lease = get("GRAD_LEASE_SECONDS", "180")
+            .parse()
+            .ok()
+            .filter(|n| (30..=3600).contains(n))
+            .ok_or("GRAD_LEASE_SECONDS must be between 30 and 3600")?;
+        let poll = get("GRAD_POLL_INTERVAL_S", "1")
+            .parse::<f64>()
+            .ok()
+            .filter(|n| (0.05..=60.).contains(n))
+            .ok_or("GRAD_POLL_INTERVAL_S must be between 0.05 and 60")?;
+        let concurrency = get("EVAL_CONCURRENCY", "8")
+            .parse()
+            .ok()
+            .filter(|n| (1..=256).contains(n))
+            .ok_or("EVAL_CONCURRENCY must be between 1 and 256")?;
+        Ok(Self {
+            lease,
+            poll: Duration::from_secs_f64(poll),
+            concurrency,
+        })
+    }
+    pub fn renew(&self) -> Duration {
+        Duration::from_secs((self.lease as u64 / 3).min(30))
+    }
+}
+use std::{collections::BTreeSet, time::Duration};
+
+/// Dropping the owner stops claims, inference, and the isolated validator subprocess.
+pub struct Evaluator(tokio::task::JoinHandle<()>);
+impl Drop for Evaluator {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub fn start(store: Store) -> Evaluator {
+    let settings = Settings::from_env().unwrap_or_else(|error| {
+        eprintln!("{error}. Using embedded evaluation worker defaults.");
+        Settings {
+            lease: 180,
+            poll: Duration::from_secs(1),
+            concurrency: 8,
+        }
+    });
+    let worker = format!("eval-{}", uuid::Uuid::new_v4());
+    let key = uuid::Uuid::new_v4().to_string();
+    Evaluator(tokio::spawn(async move {
+        loop {
+            match store.claim_eval(&worker, &key, settings.lease).await {
+                Ok(Some(spec)) => {
+                    let id = text(&spec, "id");
+                    let lease = Lease {
+                        worker: worker.clone(),
+                        key: key.clone(),
+                        attempt: spec["attempt"].as_i64().unwrap() as i32,
+                    };
+                    if execute(&store, &lease, &spec, &settings).await.is_err() {
+                        let _=store.transition_eval(id,&Guard::Worker(&lease),"failed",Some("Evaluation worker failed to read inputs, score outputs or commit the evaluation."),None).await;
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("Cannot claim evaluation job: {e}"),
+            }
+            tokio::time::sleep(settings.poll).await;
+        }
+    }))
+}
+
+async fn execute(store: &Store, lease: &Lease, spec: &Value, settings: &Settings) -> Result<()> {
+    let id = text(spec, "id");
+    let mut renew = tokio::time::interval(settings.renew());
+    let run = async {
+        let scorers = Scorers::new(array(&spec["rubric"]))?;
+        perform(
+            Delivery::Embedded(store, lease),
+            spec,
+            &scorers,
+            settings.concurrency,
+        )
+        .await?;
+        aggregate::finish(store, text(spec, "workspace_id"), id, &Guard::Worker(lease)).await
+    };
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            result=&mut run=>return result,
+            _=renew.tick()=>{
+                if store.heartbeat_eval(id,lease,None).await?["should_stop"]==true{
+                    store.release_cancelled_eval(id,lease).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum Delivery<'a> {
+    Embedded(&'a Store, &'a Lease),
+    Remote(&'a super::remote::Remote, &'a Value),
+}
+
+impl Delivery<'_> {
+    async fn insert(&self, spec: &Value, rows: Vec<Value>) -> Result<()> {
+        match self {
+            Self::Embedded(store, lease) => {
+                api::insert(
+                    store,
+                    text(spec, "workspace_id"),
+                    spec,
+                    &Guard::Worker(lease),
+                    rows,
+                )
+                .await?;
+            }
+            Self::Remote(client, job) => {
+                if client.post(job, "outputs", json!({"outputs":rows})).await?["should_stop"]
+                    == true
+                {
+                    return Err(Problem::unavailable());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn perform(
+    delivery: Delivery<'_>,
+    spec: &Value,
+    scorers: &Scorers,
+    concurrency: usize,
+) -> Result<()> {
+    if spec["mode"] == "env" {
+        return judge_env(&delivery, spec, scorers, concurrency).await;
+    }
+    let (records, done) = match delivery {
+        Delivery::Embedded(store, lease) => {
+            let data = store
+                .dataset_records(
+                    text(spec, "workspace_id"),
+                    text(spec, "dataset_id"),
+                    spec["dataset_version"].as_u64(),
+                )
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            (
+                data.records,
+                store.eval_done(text(spec, "id"), lease).await?,
+            )
+        }
+        Delivery::Remote(client, job) => (client.records(job).await?, spec["done"].clone()),
+    };
+    let score = spec["mode"] == "score";
+    let samples = spec["samples"].as_u64().unwrap_or(1);
+    let mut index = 0;
+    let mut seen = BTreeSet::new();
+    if let Some(done) = done.as_object() {
+        for (model, cells) in done {
+            for n in array(cells).iter().filter_map(Value::as_u64) {
+                seen.insert((model.as_str(), n));
+            }
+        }
+    }
+    // Bound live records and HTTP calls. Dropping this collection cancels
+    // pending work immediately when the worker loses its lease.
+    let mut pending = FuturesUnordered::new();
+    let mut batch = Vec::new();
+    for record in records {
+        if spec["limit"].as_u64().is_some_and(|n| index >= n as usize) {
+            break;
+        }
+        let Some(task) = plan::task(&record, index) else {
+            continue;
+        };
+        if score
+            && (task.answer.is_none()
+                || text(&record, "id").is_empty()
+                || plan::already_scored(&record, array(&spec["rubric"])))
+        {
+            continue;
+        }
+        for model in array(&spec["models"]).iter().filter_map(Value::as_str) {
+            for sample in 0..samples {
+                if seen.contains(&(model, index as u64 * samples + sample)) {
+                    continue;
+                }
+                let mut row = json!({"model":model,"task_index":index,"task_id":task.id,"sample_index":sample,"record":record,
+                    "input":task.prompt,"expected_output":record["expected_output"],"output":null,"error":null,"scores":{}});
+                if score {
+                    row["output"] = json!(task.answer);
+                }
+                let reference = task.reference.clone();
+                pending.push(async move {
+                    if !score {
+                        scorers.generate(spec, &mut row).await;
+                    }
+                    scorers.score(spec, &mut row, reference.as_deref()).await?;
+                    Ok::<Value, Problem>(row)
+                });
+                if pending.len() >= concurrency {
+                    batch.push(pending.next().await.ok_or_else(Problem::internal)??);
+                    if !score || batch.len() == 32 {
+                        delivery.insert(spec, std::mem::take(&mut batch)).await?;
+                    }
+                }
+            }
+        }
+        index += 1;
+    }
+    while let Some(row) = pending.next().await {
+        batch.push(row?);
+        if !score || batch.len() == 32 {
+            delivery.insert(spec, std::mem::take(&mut batch)).await?;
+        }
+    }
+    if !batch.is_empty() {
+        delivery.insert(spec, batch).await?;
+    }
+    Ok(())
+}
+
+async fn judge_env(
+    delivery: &Delivery<'_>,
+    spec: &Value,
+    scorers: &Scorers,
+    concurrency: usize,
+) -> Result<()> {
+    let id = text(spec, "id");
+    loop {
+        let mut page = match delivery {
+            Delivery::Embedded(store, _) => page(store, spec, None, 32).await?,
+            Delivery::Remote(client, job) => {
+                client
+                    .post(job, "eval-outputs", json!({"limit":32}))
+                    .await?
+            }
+        };
+        let rows = page["data"].as_array_mut().ok_or_else(Problem::internal)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let embedded = matches!(delivery, Delivery::Embedded(..));
+        let batch=stream::iter(std::mem::take(rows)).map(|mut row|async move{
+            let target = &row["expected_output"];
+            let reference = if target.is_null() {
+                None
+            } else {
+                Some(
+                    target
+                        .as_str()
+                        .map_or_else(|| target.to_string(), str::to_owned),
+                )
+            };
+            scorers.score(spec, &mut row, reference.as_deref()).await?;
+            let mut entry = json!({"output_id":row["id"],"scores":row["scores"],"error":row["error"],"judge_tokens":row["judge_tokens"]});
+            if embedded {
+                let (count, cost) = api::judge_cost(spec, &row["judge_tokens"])?;
+                entry["judge_tokens"] = json!(count);
+                entry["judge_cost_usd"] = json!(cost);
+            }
+            Ok::<Value,Problem>(entry)
+        }).buffer_unordered(concurrency).try_collect::<Vec<_>>().await?;
+        match delivery {
+            Delivery::Embedded(store, lease) => {
+                store
+                    .set_eval_judgments(id, lease, &Value::Array(batch))
+                    .await?;
+            }
+            Delivery::Remote(client, job) => {
+                if client
+                    .post(job, "eval-scores", json!({"scores":batch}))
+                    .await?["should_stop"]
+                    == true
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}

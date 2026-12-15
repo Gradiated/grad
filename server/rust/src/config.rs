@@ -20,8 +20,14 @@ fn valid_label(value: &str) -> bool {
 /// Local deployment settings. Deliberately no Debug implementation because the
 /// connection string may contain credentials.
 pub struct Config {
+    pub(crate) drain: std::time::Duration,
+    pub(crate) draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) database_url: String,
+    pub(crate) limits: grad_store::QueueLimits,
+    pub(crate) local_unauthed: bool,
+    pub(crate) workers: Vec<crate::auth::WorkerKey>,
     pub(crate) admin_hash: [u8; 32],
+    pub(crate) cloud: Option<std::sync::Arc<crate::cloud::Cloud>>,
     pub(crate) workspace: String,
     pub(crate) include_dev: bool,
     pub(crate) migrate: bool,
@@ -45,8 +51,14 @@ impl Config {
         hex::decode_to_slice(admin_hash_hex.trim(), &mut admin_hash)
             .map_err(|_| Invalid("ADMIN_API_KEY_HASH must be a SHA-256 hex digest"))?;
         Ok(Self {
+            drain: std::time::Duration::ZERO,
+            draining: Default::default(),
             database_url,
+            limits: grad_store::QueueLimits::default(),
+            local_unauthed: false,
+            workers: Vec::new(),
             admin_hash,
+            cloud: None,
             workspace: "local".into(),
             include_dev: false,
             migrate: true,
@@ -124,13 +136,50 @@ impl Config {
             None => Ok(default),
             _ => Err(Invalid("boolean options accept true, false, 1 or 0")),
         };
-        if value("AUTH_MODE").is_some_and(|mode| mode != "api_key") {
-            return Err(Invalid("The native server requires AUTH_MODE=api_key"));
+        let cloud = value("AUTH_MODE").as_deref() == Some("cloud");
+        let none = match value("AUTH_MODE").as_deref() {
+            Some("none") => true,
+            None | Some("api_key" | "cloud") => false,
+            _ => return Err(Invalid("Unknown AUTH_MODE")),
+        };
+        let admin = if none || cloud {
+            "00".repeat(32)
+        } else {
+            value("ADMIN_API_KEY_HASH").unwrap_or_default()
+        };
+        let mut config = Self::new(value("DATABASE_URL").unwrap_or_default(), &admin)?;
+        let limits = &mut config.limits;
+        for (name, cap) in [
+            ("GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN", &mut limits.train),
+            ("GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT", &mut limits.import),
+            ("GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL", &mut limits.eval),
+            (
+                "GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER",
+                &mut limits.trainer,
+            ),
+            ("GRAD_MAX_QUEUED_PER_WORKSPACE", &mut limits.queued),
+        ] {
+            if let Some(raw) = value(name) {
+                *cap = raw
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or(Invalid("Workspace queue limits must be positive integers."))?;
+            }
         }
-        let mut config = Self::new(
-            value("DATABASE_URL").unwrap_or_default(),
-            &value("ADMIN_API_KEY_HASH").unwrap_or_default(),
-        )?;
+        config.local_unauthed = none;
+        if let Some(raw) = value("SHUTDOWN_DRAIN_SECONDS") {
+            config.drain = std::time::Duration::from_secs(
+                raw.parse()
+                    .ok()
+                    .filter(|n| *n <= 120)
+                    .ok_or(Invalid("SHUTDOWN_DRAIN_SECONDS must be between 0 and 120"))?,
+            );
+        }
+        if cloud {
+            config.cloud = Some(std::sync::Arc::new(crate::cloud::Cloud::read(&value)?));
+        }
+        config.workers = crate::auth::worker_keys(&value)?;
         if let Some(raw) = value("GRAD_PUBLIC_URL") {
             let invalid = || Invalid("GRAD_PUBLIC_URL must be an HTTP(S) origin");
             let url = reqwest::Url::parse(&raw).map_err(|_| invalid())?;
@@ -170,10 +219,19 @@ impl Config {
             }
             config.storage_dir = path.into();
         }
-        config.ui_enabled = flag("UI_ENABLED", true)?;
+        config.ui_enabled = flag("UI_ENABLED", !cloud)?;
         config.ui_dir = value("UI_DIR")
             .filter(|dir| !dir.trim().is_empty())
             .map(PathBuf::from);
+        if none
+            && !config
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            && !flag("AUTH_MODE_NONE_ALLOW_REMOTE", false)?
+        {
+            return Err(Invalid("AUTH_MODE=none requires a loopback host or explicit AUTH_MODE_NONE_ALLOW_REMOTE=true"));
+        }
         config.include_dev = flag("GRAD_DEV_MODELS", false)?;
         config.migrate = flag("MIGRATE_ON_BOOT", true)?;
         config.worker = flag("GRAD_LOCAL_WORKER", false)?;
@@ -229,7 +287,7 @@ mod tests {
             })
         };
         for (k, v) in [
-            ("AUTH_MODE", "none"),
+            ("AUTH_MODE", "invalid"),
             ("AUTH_MODE", "cloud"),
             ("ADMIN_API_KEY_HASH", "bad"),
             ("DATABASE_URL", " "),
@@ -237,11 +295,21 @@ mod tests {
             ("GRAD_PUBLIC_URL", "https://example.test/invalid/path"),
             ("PORT", "0"),
             ("GRAD_LOCAL_WORKER", "yes"),
+            ("GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL", "-1"),
+            ("GRAD_MAX_QUEUED_PER_WORKSPACE", "0"),
             ("DEFAULT_WORKSPACE_ID", ""),
             ("GRAD_STORAGE_DIR", ""),
         ] {
             assert!(read(k, v).is_err(), "{k}");
         }
+        assert!(read("AUTH_MODE", "none").unwrap().local_unauthed);
+        assert!(Config::read(|k| match k {
+            "DATABASE_URL" => Some("postgres://localhost/grad".into()),
+            "AUTH_MODE" => Some("none".into()),
+            "HOST" => Some("0.0.0.0".into()),
+            _ => None,
+        })
+        .is_err());
         let config = read("MIGRATE_ON_BOOT", "0").unwrap();
         assert!(!config.migrate && !config.worker && !config.include_dev);
         assert_eq!(config.host, "127.0.0.1");

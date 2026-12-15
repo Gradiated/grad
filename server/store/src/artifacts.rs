@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::{blobs::Blob, text, Claim, RunQuery, Store, StoreError};
 
-const RELEASE: &str = "SELECT jsonb_build_object(
+pub(crate) const RELEASE: &str = "SELECT jsonb_build_object(
     'id', id, 'name', name, 'workspace_id', workspace_id, 'version', version, 'run_id',run_id,
     'checkpoint_id',source_id, 'base_model',base_model, 'recipe_kind',recipe_kind, 'format',format,
     'sha256',sha256,'size_bytes',size_bytes,'manifest',manifest,'eval_report',eval_report,
@@ -57,6 +57,26 @@ impl Store {
             .map(|(value, _)| value))
     }
 
+    pub async fn artifact_key(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.release(workspace, reference)
+            .await?
+            .map(|(value, key)| {
+                let sha = text(&value, "sha256")?;
+                if key == format!("artifacts/{}/{sha}", crate::workspace_key(workspace))
+                    || key.starts_with(&format!("ws/{}/", crate::workspace_key(workspace)))
+                {
+                    return Ok(key);
+                }
+                self.object_path(workspace, sha, &key, "grad.tar.gz")?;
+                Ok(format!("{}/{key}", crate::blobs::hash(workspace)))
+            })
+            .transpose()
+    }
+
     pub async fn artifact_path(
         &self,
         workspace: &str,
@@ -104,5 +124,46 @@ pub(crate) async fn register(
         VALUES ($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())",
         &[&id,workspace,&name,&version,&day,&seq,&claim.id,&model,&recipe,&format,
             &blob.key,&blob.sha256,&blob.bytes,manifest,report]).await?;
+    Ok(id)
+}
+
+pub(crate) async fn register_import(
+    tx: &Transaction<'_>,
+    ws: &str,
+    artifact: &Value,
+    manifest: &Value,
+    key: &str,
+    sha: &str,
+    size: i64,
+) -> Result<String, StoreError> {
+    let name = text(artifact, "name")?;
+    let model = text(artifact, "base_model")?;
+    let format = text(artifact, "format")?;
+    if manifest["format"] != format || manifest["base_model"] != model {
+        return Err(StoreError::InvalidRecord);
+    }
+    let recipe = match format {
+        "peft_lora" | "merged_safetensors" => "sft",
+        "encoder_safetensors" => "embedding",
+        "cartridge" => "cartridge",
+        "router_bundle" => "router",
+        "decision_bundle" => "decision",
+        "reward_bundle" => "reward",
+        _ => return Err(StoreError::InvalidRecord),
+    };
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&format!("artifact:{ws}:{name}")],
+    )
+    .await?;
+    let row=tx.query_one("SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD'),coalesce(max(version_seq),0)+1 FROM grad_artifacts
+        WHERE workspace_id=$1 AND name=$2 AND kind='release' AND version_day=to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD')",&[&ws,&name]).await?;
+    let day: &str = row.try_get(0)?;
+    let seq: i32 = row.try_get(1)?;
+    let version = format!("{day}-{seq}");
+    let id = format!("{name}@{version}");
+    tx.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,name,version,version_day,version_seq,base_model,recipe_kind,format,
+        storage_key,sha256,size_bytes,manifest,created_at) VALUES($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())",
+        &[&id,&ws,&name,&version,&day,&seq,&model,&recipe,&format,&key,&sha,&size,&manifest]).await?;
     Ok(id)
 }

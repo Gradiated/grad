@@ -1,3 +1,5 @@
+use crate::common::{check_slug, idempotency};
+use axum::http::{HeaderMap, StatusCode};
 use axum::{
     body::Body,
     extract::{Path, Query, State},
@@ -6,9 +8,6 @@ use axum::{
     Extension, Json,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use tokio::fs::File;
-use tokio_util::io::ReaderStream;
 
 use crate::{
     common::List,
@@ -51,7 +50,8 @@ pub(super) async fn get(
 
 #[derive(Clone)]
 pub(super) struct Download {
-    path: PathBuf,
+    key: String,
+    objects: grad_store::Objects,
     filename: String,
     sha: String,
     size: u64,
@@ -70,7 +70,7 @@ impl Download {
         let id = text("id")?;
         let path = state
             .store
-            .artifact_path(ws, id)
+            .artifact_key(ws, id)
             .await?
             .ok_or_else(|| missing(id))?;
         let filename = format!("{}-{}.grad.tar.gz", text("name")?, text("version")?);
@@ -81,7 +81,8 @@ impl Download {
             return Err(Problem::internal());
         }
         Ok(Self {
-            path,
+            key: path,
+            objects: state.store.objects()?.clone(),
             filename,
             sha: text("sha256")?.to_owned(),
             size: artifact["size_bytes"]
@@ -91,14 +92,7 @@ impl Download {
     }
 
     async fn stream(self) -> Result<Response> {
-        let file = File::open(self.path)
-            .await
-            .map_err(|_| Problem::internal())?;
-        let len = file
-            .metadata()
-            .await
-            .map_err(|_| Problem::internal())?
-            .len();
+        let len = self.objects.head(&self.key).await?;
         if self.size != len {
             return Err(Problem::internal());
         }
@@ -115,7 +109,7 @@ impl Download {
                     self.sha,
                 ),
             ],
-            Body::from_stream(ReaderStream::new(file)),
+            Body::from_stream(self.objects.stream(&self.key).await?),
         )
             .into_response())
     }
@@ -138,6 +132,15 @@ pub(super) async fn download_url(
     Path(reference): Path<String>,
 ) -> Result<Json<Value>> {
     let grant = Download::lookup(&state, &user, &reference).await?;
+    if let Some(url) = grant.objects.public_get(&grant.key, 900).await? {
+        let expires_at = crate::tickets::timestamp(
+            time::OffsetDateTime::now_utc() + time::Duration::minutes(15),
+        )?;
+        return Ok(Json(
+            json!({"url":url,"expires_at":expires_at,"sha256":grant.sha,
+            "size_bytes":grant.size,"filename":grant.filename}),
+        ));
+    }
     let origin = state.public_url.as_deref().ok_or_else(|| {
         Problem::unsupported(
             "Set GRAD_PUBLIC_URL to the server's HTTP(S) origin when listening on all addresses.",
@@ -156,4 +159,103 @@ pub(super) async fn receive(
     Path(ticket): Path<String>,
 ) -> Result<Response> {
     state.downloads.resolve(&ticket)?.stream().await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Import {
+    name: Option<String>,
+    base_model: String,
+    format: Option<String>,
+    source: Value,
+}
+
+pub(crate) async fn create_import(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    headers: HeaderMap,
+    Json(input): Json<Import>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let ws = user.require("artifacts:write")?;
+    let format = input.format.as_deref().unwrap_or("peft_lora");
+    if !matches!(
+        format,
+        "peft_lora"
+            | "merged_safetensors"
+            | "cartridge"
+            | "encoder_safetensors"
+            | "router_bundle"
+            | "decision_bundle"
+            | "reward_bundle"
+    ) {
+        return Err(Problem::invalid("Unknown artifact format."));
+    }
+    if !state.models.iter().any(|m| m["id"] == input.base_model) {
+        return Err(Problem::invalid("Unknown base model."));
+    }
+    let mut source = input.source;
+    let (key, provenance, name) = match source["kind"].as_str() {
+        Some("upload") => {
+            let sha = source["upload_id"]
+                .as_str()
+                .ok_or_else(|| Problem::invalid("Expected upload_id."))?;
+            let key = crate::uploads::staging(ws, sha)?;
+            source = json!({"kind":"upload","upload_id":sha,"size_bytes":state.store.objects()?.head(&key).await?});
+            (
+                Some(key),
+                "upload",
+                input
+                    .name
+                    .ok_or_else(|| Problem::invalid("An upload requires an artifact name."))?,
+            )
+        }
+        Some("hf") => {
+            let repo = crate::datasets::validate_repo(&source)?;
+            let fallback = repo
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            crate::sources::bind_hf(&state.store, ws, &mut source).await?;
+            (None, "import", input.name.unwrap_or(fallback))
+        }
+        _ => return Err(Problem::invalid("Expected upload or hf source.")),
+    };
+    check_slug(&name)?;
+    let payload = json!({"upload_key":key,"artifact":{"name":name,"format":format,"base_model":input.base_model,
+        "source":source,"artifact_id":null,"error_code":null,
+        "provenance":{"source":provenance,"trainer_id":null,"run_id":null,"uploader":(provenance=="upload").then_some(&user.actor),"uri":null}}});
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            state
+                .store
+                .queue_import(ws, &payload, idempotency(&headers)?)
+                .await?,
+        ),
+    ))
+}
+
+pub(crate) async fn imports(
+    State(s): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(list): Query<List>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        s.store
+            .artifact_imports(user.require("artifacts:read")?, &list.query()?)
+            .await?,
+    ))
+}
+pub(crate) async fn get_import(
+    State(s): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        s.store
+            .import_record(user.require("artifacts:read")?, &id, true)
+            .await?
+            .ok_or_else(|| Problem::missing("artifact import", "artifact_import_not_found", &id))?,
+    ))
 }

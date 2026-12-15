@@ -185,6 +185,14 @@ pub(super) fn reference(r: &Value) -> Option<String> {
         .map(text)
 }
 
+pub(super) fn prompt(record: &Value) -> Vec<Value> {
+    let mut prompt = conversation(record);
+    while prompt.last().is_some_and(|m| m["role"] == "assistant") {
+        prompt.pop();
+    }
+    prompt
+}
+
 fn grpo_prompt(r: &Value) -> Vec<Value> {
     let input = array(&r["input"]["messages"]);
     if !input.is_empty() {

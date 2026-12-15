@@ -1,0 +1,195 @@
+use super::*;
+use deadpool_postgres::tokio_postgres::Transaction;
+
+async fn enqueue(tx: &Transaction<'_>, ws: &str, id: &str, mut spec: Value) -> Result<String> {
+    let source=tx.query_one("SELECT j.provider,j.dataset_id,d.name,j.pending_full FROM grad_sources j JOIN grad_datasets d ON d.id=j.dataset_id
+        WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE OF j",&[&ws,&id]).await?;
+    let explicit =
+        spec.get("from").is_some() || spec["replay"] == true || spec.get("manifest").is_some();
+    let full = spec["full"] == true || !explicit && source.try_get::<_, bool>(3)?;
+    spec["kind"] = json!("provider");
+    spec["provider"] = json!(source.try_get::<_, &str>(0)?);
+    spec["source_id"] = json!(id);
+    spec["full"] = json!(full);
+    let payload = json!({"dataset_id":source.try_get::<_,&str>(1)?,"dataset":source.try_get::<_,&str>(2)?,"source":spec,"connector":"auto"});
+    let job = new_id("imp");
+    tx.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+        VALUES($1,$2,'import','queued',3,$3,now(),now())",&[&job,&ws,&payload]).await?;
+    tx.execute("UPDATE grad_sources SET sync_job_id=$2,pending_full=pending_full AND NOT $3,updated_at=now() WHERE id=$1",&[&id,&job,&full]).await?;
+    Ok(job)
+}
+
+impl Store {
+    pub async fn schedule_sources(&self) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let due=tx.query("SELECT s.id,s.workspace_id,s.schedule,l.status FROM grad_sources s LEFT JOIN grad_jobs l ON l.id=s.sync_job_id
+            WHERE s.status='active' AND s.schedule IS NOT NULL AND s.next_sync_at<=now() ORDER BY s.next_sync_at LIMIT 50 FOR UPDATE OF s SKIP LOCKED",&[]).await?;
+        for row in due {
+            let id: &str = row.try_get(0)?;
+            let Ok(next) = next_fire(row.try_get(2)?) else {
+                tx.execute("UPDATE grad_sources SET status='paused',paused_reason='Invalid schedule',next_sync_at=NULL WHERE id=$1",&[&id]).await?;
+                continue;
+            };
+            if !matches!(
+                row.try_get::<_, Option<&str>>(3)?,
+                Some("queued" | "running")
+            ) {
+                enqueue(&tx, row.try_get(1)?, id, json!({"scheduled":true})).await?;
+            }
+            tx.execute("UPDATE grad_sources SET next_sync_at=$2::text::timestamptz,updated_at=now() WHERE id=$1",&[&id,&next]).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn sync_source(&self, ws: &str, id: &str, options: Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let cooldown = std::env::var("SOURCE_SYNC_INTERVAL_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|n| (0..=3600).contains(n))
+            .unwrap_or(60);
+        let source=tx.query_opt("SELECT s.sync_job_id,l.status,ceil(extract(epoch FROM l.created_at+make_interval(secs=>$3::int)-now()))::int,
+            l.payload->'source'->>'full',s.status,s.schedule FROM grad_sources s LEFT JOIN grad_jobs l ON l.id=s.sync_job_id
+            WHERE s.workspace_id=$1 AND s.id=$2 FOR UPDATE OF s",&[&ws,&id,&cooldown]).await?.ok_or(StoreError::NotFound)?;
+        let active = matches!(
+            source.try_get::<_, Option<&str>>(1)?,
+            Some("queued" | "running")
+        );
+        let retry = source
+            .try_get::<_, Option<i32>>(2)?
+            .filter(|s| *s > 0 && !active);
+        let explicit = options.get("from").is_some()
+            || options["replay"] == true
+            || options.get("manifest").is_some();
+        let (job, disposition) = if active || retry.is_some() {
+            if explicit {
+                return Err(StoreError::Conflict);
+            }
+            if active
+                && options["full"] == true
+                && source.try_get::<_, Option<&str>>(3)? != Some("true")
+            {
+                tx.execute(
+                    "UPDATE grad_sources SET pending_full=true,updated_at=now() WHERE id=$1",
+                    &[&id],
+                )
+                .await?;
+            }
+            (source.try_get(0)?, if active { "active" } else { "reused" })
+        } else {
+            if source.try_get::<_, &str>(4)? == "paused" {
+                let next = source
+                    .try_get::<_, Option<&str>>(5)?
+                    .map(next_fire)
+                    .transpose()?;
+                tx.execute("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,next_sync_at=$2::text::timestamptz WHERE id=$1",&[&id,&next]).await?;
+            }
+            (enqueue(&tx, ws, id, options).await?, "queued")
+        };
+        tx.commit().await?;
+        drop(client);
+        let mut public = self
+            .import_record(ws, &job, false)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        public["sync_request"] = json!({"disposition":disposition,"retry_after_seconds":retry});
+        Ok(public)
+    }
+    pub async fn source_records(&self, ws: &str, job: &str, version: u64) -> Result<Vec<Value>> {
+        let source = self.source_worker_spec(ws, job).await?;
+        let dataset = text(&source, "dataset_id")?;
+        if version
+            > source["dataset_version"]
+                .as_u64()
+                .ok_or(StoreError::InvalidRecord)?
+        {
+            return Err(StoreError::Conflict);
+        }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let rows = self.load_parts(&tx, ws, dataset, version as i32).await?;
+        tx.commit().await?;
+        Ok(crate::segments::merge_for_source(rows))
+    }
+    pub async fn source_worker_spec(&self, ws: &str, job: &str) -> Result<Value> {
+        let row=self.client().await?.query_opt("SELECT j.payload->'source'||jsonb_build_object(
+            'dataset_id',s.dataset_id,'dataset_version',coalesce(j.payload->'source_version',to_jsonb(d.ready_version)),'integration_id',s.integration_id,
+            'project_scope',coalesce(s.integration_id,s.workspace_id),'project',s.project,'filters',s.filters,
+            'sample_rate',s.sample_rate,'max_records',least(s.max_records_per_sync,CASE WHEN s.max_records_per_day IS NOT NULL THEN
+                greatest(0,s.max_records_per_day-CASE WHEN s.records_day=(now() AT TIME ZONE 'UTC')::date::text THEN s.records_today ELSE 0 END) END),
+            'watermark',s.watermark,'reconciliation_seconds',CASE WHEN s.provider IN ('braintrust','gradiated') THEN 0 ELSE 3600 END)
+            FROM grad_jobs j JOIN grad_sources s ON s.sync_job_id=j.id JOIN grad_datasets d ON d.id=s.dataset_id
+            WHERE j.workspace_id=$1 AND j.id=$2 AND j.status='running' AND j.kind='import' AND j.payload->'source'->>'kind'='provider'
+            AND s.workspace_id=j.workspace_id AND d.workspace_id=s.workspace_id AND s.id=j.payload->'source'->>'source_id'",
+            &[&ws,&job]).await?.ok_or(StoreError::NotFound)?;
+        let mut spec: Value = row.try_get(0)?;
+        if spec["full"] == true {
+            spec["merge_watermark"] = spec["watermark"].take();
+        }
+        Ok(spec)
+    }
+}
+
+pub(crate) async fn finish_sync(
+    tx: &Transaction<'_>,
+    ws: &str,
+    job: &str,
+    payload: &Value,
+    req: &Value,
+    status: &str,
+) -> Result<()> {
+    let source = &payload["source"];
+    if source["kind"] != "provider" || status == "queued" {
+        return Ok(());
+    }
+    let id = text(source, "source_id")?;
+    let Some(row)=tx.query_opt("SELECT pending_full,schedule,consecutive_failures FROM grad_sources WHERE workspace_id=$1 AND id=$2 AND sync_job_id=$3 FOR UPDATE",
+        &[&ws,&id,&job]).await?else{return Ok(())};
+    let schedule = row
+        .try_get::<_, Option<&str>>(1)?
+        .map(next_fire)
+        .transpose()?;
+    if status == "completed" {
+        let summary = &req["import_summary"];
+        let traces = summary["traces"]
+            .as_i64()
+            .unwrap_or(0)
+            .clamp(0, 1_000_000_000);
+        let watermark = summary.get("watermark").filter(|v| v.is_object());
+        tx.execute("UPDATE grad_sources SET last_synced_at=now(),watermark=coalesce($2,watermark),
+             records_today=least(2147483647,$3::bigint+CASE WHEN records_day=(now() AT TIME ZONE 'UTC')::date::text THEN records_today ELSE 0 END),
+             records_day=(now() AT TIME ZONE 'UTC')::date::text,last_error=NULL,last_error_at=NULL,
+             next_sync_at=CASE WHEN consecutive_failures>0 THEN $4::text::timestamptz ELSE next_sync_at END,
+             consecutive_failures=0,updated_at=now() WHERE id=$1",&[&id,&watermark,&traces,&schedule]).await?;
+        if summary["sync"]["has_more"] == true && summary["sync"]["capped_rows"] == 0 {
+            enqueue(tx, ws, id, source.clone()).await?;
+            return Ok(());
+        }
+    } else if req["status"] == "abandoned" && req["error_code"] == "source_dataset_busy" {
+        // Exhausting retries due to competing writes must not pause a healthy source.
+        tx.execute(
+            "UPDATE grad_sources SET last_error='Dataset changed during sync',last_error_at=now(),
+            pending_full=pending_full OR $2,updated_at=now() WHERE id=$1",
+            &[&id, &(source["full"] == true)],
+        )
+        .await?;
+        return Ok(());
+    } else {
+        let failures = row.try_get::<_, i32>(2)? + 1;
+        let paused = failures >= 10;
+        let seconds = (60_i32 << failures.min(6)).min(3600);
+        tx.execute("UPDATE grad_sources SET last_error=$2,last_error_at=now(),consecutive_failures=$3,status=CASE WHEN $4 THEN 'paused' ELSE status END,
+            paused_reason=CASE WHEN $4 THEN 'Repeated source failures' END,
+            next_sync_at=CASE WHEN NOT $4 AND schedule IS NOT NULL THEN greatest(next_sync_at,now()+make_interval(secs=>$5::int)) END,
+            updated_at=now() WHERE id=$1",&[&id,&req["error"].as_str().unwrap_or("Source sync failed"),&failures,&paused,&seconds]).await?;
+        if paused {
+            return Ok(());
+        }
+    }
+    if row.try_get::<_, bool>(0)? {
+        enqueue(tx, ws, id, json!({"full":true})).await?;
+    }
+    Ok(())
+}

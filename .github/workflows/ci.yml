@@ -47,7 +47,7 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
-          install_args: node pnpm python
+          install_args: node pnpm python rust
 
       # The S3 store is not a service container: the suite's globalSetup starts
       # one SeaweedFS (gradr8-s3-<pid>, a generated key and its S3 config file
@@ -92,8 +92,8 @@ jobs:
           flags: web-ui
           files: server/ui/coverage/lcov.info
 
-      - name: Build
-        run: pnpm -C server/api build
+      - name: Build the server with the dashboard
+        run: cargo build --locked --bin grad-server
 
       - name: Verify OpenAPI spec is up to date
         run: pnpm -C server/api openapi:check
@@ -134,7 +134,10 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
-          install_args: node pnpm python go
+          install_args: node pnpm python go rust
+
+      - name: Build Grad for live trainer tests
+        run: cargo build --locked --bin grad-server
 
       # The split parity check runs server/api code; the live worker tests start
       # tests/harness/stack.ts (its own Postgres container).
@@ -234,9 +237,12 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
-          install_args: node pnpm python go
+          install_args: node pnpm python go rust
 
       # The live suites start tests/harness/stack.ts (its own Postgres container).
+      - name: Build Grad for live tests
+        run: cargo build --locked --bin grad-server
+
       - name: Install server/api dependencies for the live tests
         run: pnpm -C server/api install --frozen-lockfile
 
@@ -317,7 +323,7 @@ jobs:
           files: sdks/go/cover.out
 
   rust:
-    name: Rust SDK & CLI (coverage gate)
+    name: Rust server, SDK and CLI (coverage gate)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -394,7 +400,15 @@ jobs:
         run: |
           rustup component add llvm-tools-preview
           cargo install cargo-llvm-cov --locked --version 0.9.2
-          cargo llvm-cov --locked --workspace \
+          export GRAD_TEST_NATIVE_SERVER="$PWD/target/llvm-cov-target/debug/grad-server"
+          export GRAD_TEST_MANAGED_POSTGRES=1
+          cargo llvm-cov --locked --workspace --no-report
+          # Include the SDK driving the instrumented native server and eval worker.
+          python3 -m pip install "httpx==0.29.0"
+          LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \
+            PYTHONPATH="$PWD/sdks/python:$PWD/sdks/python/tests" \
+            python3 -m unittest test_live.SelfHostedLiveTests test_live.CloudReferenceLiveTests test_live_sources
+          cargo llvm-cov report \
             --ignore-filename-regex 'generated\.rs|/tests/' \
             --fail-under-lines 85 --lcov --output-path lcov.info
           cargo build --locked --bin grad

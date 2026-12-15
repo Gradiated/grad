@@ -66,35 +66,10 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # Ephemeral runtime store for caches, worker presence, pub/sub, leader locks,
-  # and trainer sample SSE (`REDIS_URL`). Not published: only grad-server talks
-  # to it, over the compose network.
-  valkey:
-    image: valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
-    command:
-      - valkey-server
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - allkeys-lru
-    mem_limit: ${GRAD_VALKEY_MEMORY:-256m}
-    healthcheck:
-      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-
   # Applies database migrations once, then exits (the Helm chart's migrations Job).
   migrate:
     image: ${GRAD_SERVER_IMAGE:-docker.io/gradiated/grad-server:__GRAD_VERSION__}
-    command: ["node", "dist/main.js", "migrate"]
+    command: ["grad-server", "migrate"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,15 +87,13 @@ services:
         condition: service_healthy
       seaweedfs:
         condition: service_healthy
-      valkey:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
+      GRAD_PUBLIC_URL: "http://127.0.0.1:${GRAD_PORT:-18787}"
       DATABASE_URL: "postgres://grad:${GRAD_POSTGRES_PASSWORD:-grad_local_dev_only}@postgres:5432/grad"
-      REDIS_URL: "redis://valkey:6379"
       AUTH_MODE: "${GRAD_AUTH_MODE:-api_key}"
       ADMIN_API_KEY_HASH: "${GRAD_ADMIN_API_KEY_HASH:-}"
       TRAINER_API_KEY: "${GRAD_TRAINER_API_KEY:-}"
@@ -145,7 +118,7 @@ services:
     ports:
       - "127.0.0.1:${GRAD_PORT:-18787}:8787"
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8787/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test: ["CMD", "grad-server", "health", "ready"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -157,7 +130,7 @@ services:
   # it calls the inference and judge endpoints and posts outputs to the API.
   grad-eval-worker:
     image: ${GRAD_SERVER_IMAGE:-docker.io/gradiated/grad-server:__GRAD_VERSION__}
-    command: ["node", "dist/main.js", "worker", "--kinds", "eval"]
+    command: ["grad-server", "worker", "--kinds", "eval"]
     depends_on:
       grad-server:
         condition: service_healthy

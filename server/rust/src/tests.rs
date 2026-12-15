@@ -20,6 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_origins("")
+    }
+
+    fn with_origins(origins: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let ui = tmp.path().join("ui");
         fs::create_dir_all(ui.join("assets")).unwrap();
@@ -32,9 +36,11 @@ impl Fixture {
         )
         .unwrap()
         .with_storage_dir(tmp.path().to_owned());
-        let store = Store::connect_lazy(&config.database_url).unwrap();
+        let store = Store::connect_lazy(&config.database_url)
+            .unwrap()
+            .with_blob_dir(tmp.path());
         config.ui_dir = Some(ui);
-        let app = router(store, config).unwrap();
+        let (app, _) = router(store, config, origins).unwrap();
         Self { app, tmp }
     }
 
@@ -195,7 +201,6 @@ async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
         "/assets/missing.js",
         "/internal/admin",
         "/metrics",
-        "/openapi.json",
     ] {
         assert_eq!(fixture.send(nav(path)).await.status(), 404);
     }
@@ -206,12 +211,32 @@ async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
 
 #[tokio::test]
 async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_origins("https://console.example");
     let contents = "{}\n";
     let sha = hex::encode(Sha256::digest(contents));
     let req = json!({"filename":"demo.jsonl","purpose":"dataset_import","size_bytes":contents.len(),"sha256":sha});
     let ticket = data(fixture.api("/v1/uploads", req).await).await;
     let url = ticket["url"].as_str().unwrap();
+    for (origin, permitted) in [
+        ("https://console.example", true),
+        ("https://other.example", false),
+    ] {
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(url)
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let response = fixture.send(preflight).await;
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            permitted
+        );
+    }
     let put = |url: &str, body: &'static str| Request::put(url).body(Body::from(body)).unwrap();
     assert_eq!(
         fixture
@@ -264,7 +289,12 @@ async fn release_assets_are_served_without_a_ui_directory() {
         &hex::encode(Sha256::digest("fixture-key")),
     )
     .unwrap();
-    let app = router(Store::connect_lazy(&config.database_url).unwrap(), config).unwrap();
+    let (app, _) = router(
+        Store::connect_lazy(&config.database_url).unwrap(),
+        config,
+        "",
+    )
+    .unwrap();
     let dist = std::path::Path::new(dist);
     let html = fs::read_to_string(dist.join("index.html")).unwrap();
     let script = html
@@ -297,5 +327,44 @@ async fn release_assets_are_served_without_a_ui_directory() {
             Sha256::digest(to_bytes(response.into_body(), usize::MAX).await.unwrap()),
             Sha256::digest(expected)
         );
+    }
+}
+
+#[tokio::test]
+async fn published_contract_matches_the_native_routes() {
+    let fixture = Fixture::new();
+    let spec = data(fixture.api("/openapi.json", Value::Null).await).await;
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    let params = regex::Regex::new(r"\{[^}]+\}").unwrap();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.len() >= 108);
+    for (path, item) in paths {
+        let uri = params.replace_all(path, "example");
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(uri.as_ref())
+            .header(header::AUTHORIZATION, "Bearer fixture-key")
+            .body(Body::empty())
+            .unwrap();
+        let res = fixture.send(req).await;
+        let allowed = res
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        for method in item
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|s| matches!(s.as_str(), "get" | "post" | "put" | "delete" | "patch"))
+        {
+            assert!(
+                allowed
+                    .split(',')
+                    .any(|m| m.trim().eq_ignore_ascii_case(method)),
+                "{method} {path}, got {} with Allow={allowed}",
+                res.status()
+            );
+        }
     }
 }

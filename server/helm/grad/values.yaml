@@ -78,11 +78,8 @@ database:
     # the chart puts it in the ConfigMap <release>-grad-postgres-ca.
     pem: ""
 
-# Redis / Valkey backend for ephemeral state (worker presence, heartbeat stats),
-# read-through caches, cross-replica pub/sub wake-ups, maintenance leader locks,
-# and trainer SSE token streaming. Required for multi-replica API deployments;
-# when unset, each API replica falls back to in-process memory (single-replica only).
-# Operate Redis/Valkey as a trusted internal store (TLS + AUTH + NetworkPolicy).
+# Retained for upgrades with older API pods. The native server coordinates
+# replicas and stores short-lived training sessions in PostgreSQL.
 redis:
   # Plain URL (e.g. redis://valkey.training.svc:6379). For URLs with a password,
   # prefer redis.existingSecret or secrets.redisUrl instead.
@@ -92,6 +89,8 @@ redis:
   existingSecretKey: redis-url
 
 api:
+  # Trusted HTTP(S) origin for interactive endpoints and transfer links behind a proxy.
+  publicUrl: ""
   replicaCount: 2
   image:
     repository: docker.io/gradiated/grad-server
@@ -121,6 +120,7 @@ api:
   queue:
     maxRunningPerWorkspace:
       train: 8
+      trainer: 8
       import: 8
       eval: 8
     maxQueuedPerWorkspace: 500

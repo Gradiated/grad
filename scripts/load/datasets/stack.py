@@ -169,11 +169,12 @@ class Stack:
             "GRAD_EXTRA_MODELS_JSON": json.dumps(TINY_MODELS),
             "GRAD_SECRETS_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
             "MAINTENANCE_INTERVAL_MS": "1000",
-            "NODE_OPTIONS": os.environ.get("GRAD_SCALE_NODE_OPTIONS", "--max-old-space-size=4096"),
+            "GRAD_DEV_MODELS": "1",
             **server_env,
         }
         api_log = open(self.log_dir / "grad-server.log", "ab")
-        api = subprocess.Popen(["node", "--import", "tsx", "src/main.ts"], cwd=API_DIR, env=self.env,
+        binary = os.environ.get("GRAD_TEST_NATIVE_SERVER", str(REPO / "target/debug/grad-server"))
+        api = subprocess.Popen([binary], cwd=API_DIR, env=self.env,
                                stdout=api_log, stderr=subprocess.STDOUT)
         self.procs["api"].append(api)
         _wait(f"{self.base_url}/health/ready", 120, api)

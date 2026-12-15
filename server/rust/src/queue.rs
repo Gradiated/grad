@@ -1,0 +1,418 @@
+//! Shared trainer protocol. Credential scopes and the leased attempt are
+//! checked before emitting any dataset URL or accepting a worker write.
+use crate::{
+    auth::Worker,
+    datasets,
+    error::{Problem, Result},
+    evals, uploads, AppState,
+};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use futures_util::TryStreamExt;
+use grad_store::{queue::job_blob, Claim};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/trainer-jobs/claim", post(claim))
+        .route("/trainer-jobs/{id}/heartbeat", post(heartbeat))
+        .route("/trainer-jobs/{id}/events", post(event))
+        .route("/trainer-jobs/{id}/progress", post(progress))
+        .route("/trainer-jobs/{id}/uploads", post(upload))
+        .route("/trainer-jobs/{id}/checkpoints", post(checkpoint))
+        .route("/trainer-jobs/{id}/complete", post(complete))
+        .route("/trainer-jobs/{id}/dataset", get(dataset))
+}
+
+fn job_kind(id: &str) -> Result<&'static str> {
+    match id.split_once('_').map(|v| v.0) {
+        Some("run") => Ok("train"),
+        Some("eval") => Ok("eval"),
+        Some("trn") => Ok("trainer"),
+        Some("imp") => Ok("import"),
+        Some("dsj") => Ok("dataset"),
+        _ => Err(Problem::missing("job", "job_not_found", id)),
+    }
+}
+fn validate(worker: &Worker, body: &mut Value, id: Option<&str>) -> Result<()> {
+    if !body["worker_id"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 256)
+    {
+        return Err(Problem::invalid("Expected a worker_id."));
+    }
+    if let Some(id) = id {
+        worker.require(job_kind(id)?)?;
+        attempt(body)?;
+    }
+    if let Some(sec) = body.get("lease_seconds") {
+        if !sec.as_i64().is_some_and(|n| (30..=3600).contains(&n)) {
+            return Err(Problem::invalid(
+                "Lease must be between 30 and 3600 seconds.",
+            ));
+        }
+    }
+    body["worker_key"] = json!(worker.key);
+    Ok(())
+}
+fn attempt(req: &Value) -> Result<i32> {
+    req["attempt"]
+        .as_u64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Problem::invalid("Expected an attempt number."))
+}
+
+async fn claim(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Json(mut body): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut body, None)?;
+    w.check_claim(&mut body)?;
+    if body.get("lease_seconds").is_none() {
+        body["lease_seconds"] = json!(180);
+    }
+    let kinds: Vec<String> = serde_json::from_value(
+        body.get("kinds")
+            .cloned()
+            .unwrap_or(json!(["train", "import"])),
+    )
+    .map_err(|_| Problem::invalid("Invalid worker kinds."))?;
+    let allowed: Vec<_> = kinds.into_iter().filter(|k| w.kinds.contains(k)).collect();
+    if allowed.is_empty() {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "job_kind_forbidden",
+            "Forbidden",
+            "No requested kind is allowed.",
+        ));
+    }
+    let portable = grad_store::queue::portable(&body);
+    let mut job = None;
+    for kind in allowed {
+        if portable && !matches!(kind.as_str(), "train" | "import" | "dataset") {
+            continue;
+        }
+        job = match kind.as_str() {
+            "trainer" => s.store.claim_trainer(&body).await?,
+            "train" => s.store.claim_training(&body).await?,
+            "eval" => evals::claim_worker(&s, &body).await?,
+            "import" => datasets::claim_import(&s, &body).await?,
+            _ => None,
+        };
+        if let Some(ref mut job) = job {
+            if kind == "train" {
+                let ws = job["run"]["workspace_id"]
+                    .as_str()
+                    .ok_or_else(Problem::internal)?;
+                if let Some(id) = job["run"]["resolved_config"]["base_artifact"]["id"].as_str() {
+                    let digest = &job["run"]["resolved_config"]["base_artifact"]["sha256"];
+                    let artifact = s
+                        .store
+                        .artifact(ws, id)
+                        .await?
+                        .filter(|a| a["sha256"] == *digest)
+                        .ok_or_else(|| {
+                            Problem::invalid("The starting artifact is missing or changed.")
+                        })?;
+                    let key = s
+                        .store
+                        .artifact_key(ws, id)
+                        .await?
+                        .ok_or_else(Problem::internal)?;
+                    let base =
+                        json!({"artifact_id":artifact["id"],"storage_key":key,"sha256":digest});
+                    job["base"] = base;
+                }
+                let ws = job["run"]["workspace_id"]
+                    .as_str()
+                    .ok_or_else(Problem::internal)?;
+                let loggers =
+                    crate::sources::loggers(&s.store, ws, &job["run"]["resolved_config"]).await?;
+                if loggers.as_array().is_some_and(|a| !a.is_empty()) {
+                    job["loggers"] = loggers;
+                }
+            }
+            for field in ["resume", "base"] {
+                if let Some(path) = job[field]
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("storage_key"))
+                {
+                    job[field]["download_url"] = json!(
+                        uploads::get_url(&s, path.as_str().ok_or_else(Problem::internal)?).await?
+                    );
+                }
+            }
+            break;
+        }
+    }
+    Ok(Json(
+        json!({"protocol":"grad.trainer-protocol/1","job":job}),
+    ))
+}
+
+async fn heartbeat(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut req, Some(&id))?;
+    let kind = job_kind(&id)?;
+    let mut result = match kind {
+        "trainer" => s.store.trainer_heartbeat(&id, &req).await?,
+        "eval" => evals::heartbeat_worker(&s.store, &id, &req).await?,
+        "import" => s.store.import_heartbeat(&id, &req).await?,
+        _ => s.store.training_heartbeat(&id, &req).await?,
+    };
+    if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
+        let ws = s.store.billing_workspace(&id).await?;
+        if !s.billing.can_continue(&ws).await {
+            result["should_stop"] = json!(true);
+            result["stop_reason"] = json!("insufficient_balance");
+        }
+    }
+    Ok(Json(result))
+}
+#[derive(Deserialize)]
+struct Attempt {
+    attempt: i32,
+}
+async fn dataset(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Query(q): Query<Attempt>,
+) -> Result<Json<Value>> {
+    w.require(job_kind(&id)?)?;
+    let (ws, dataset, version, labels) = s.store.pinned_input(&id, q.attempt, &w.key).await?;
+    Ok(Json(
+        datasets::dataset_plan(&s, &ws, &dataset, version as u64, labels.as_deref()).await?,
+    ))
+}
+async fn event(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<StatusCode> {
+    validate(&w, &mut req, Some(&id))?;
+    if job_kind(&id)? != "train" {
+        return Err(Problem::invalid("Only training jobs can report events."));
+    }
+    s.store.training_event(&id, &req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn progress(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut req, Some(&id))?;
+    let lease = s.store.training_lease(&id, &req).await?;
+    if !req["metric"]["step"].is_u64() || !req["metric"]["tokens"].is_u64() {
+        return Err(Problem::invalid(
+            "A metric requires a step and token count.",
+        ));
+    }
+    s.store.metric(&lease, &req["metric"]).await?;
+    let run = s
+        .store
+        .run(&lease.workspace_id, &id)
+        .await?
+        .ok_or_else(Problem::internal)?;
+    let stop = lease
+        .max_cost_usd
+        .zip(run["cost_usd"].as_f64())
+        .is_some_and(|(budget, cost)| cost >= budget);
+    let reason = if stop {
+        Some("budget")
+    } else if !s.billing.can_continue(&lease.workspace_id).await {
+        Some("insufficient_balance")
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({"status":run["status"],"should_stop":reason.is_some(),"stop_reason":reason,"cost_usd":run["cost_usd"]}),
+    ))
+}
+
+fn digest<'a>(req: &'a Value, field: &str) -> Result<&'a str> {
+    req[field]
+        .as_str()
+        .filter(|sha| {
+            sha.len() == 64
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .ok_or_else(|| Problem::invalid("Expected a SHA-256 digest."))
+}
+
+async fn upload(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut req, Some(&id))?;
+    let ws = match (job_kind(&id)?, req["kind"].as_str()) {
+        ("trainer", Some("checkpoint" | "artifact")) => s.store.trainer_lease(&id, &req).await?,
+        ("import", Some("records" | "artifact")) => s.store.import_lease(&id, &req).await?,
+        ("train", Some("checkpoint" | "artifact")) => {
+            s.store.training_lease(&id, &req).await?.workspace_id
+        }
+        _ => return Err(Problem::invalid("Upload kind does not match the job.")),
+    };
+    let sha = digest(&req, "sha256")?;
+    let size = req["size_bytes"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Problem::invalid("Expected a positive size."))?;
+    let key = job_blob(&ws, &id, attempt(&req)?, sha);
+    Ok(Json(uploads::put_url(&s, &key, sha, size).await?))
+}
+
+async fn verified(
+    s: &AppState,
+    lease: &Claim,
+    req: &Value,
+    mut output: Option<tokio::fs::File>,
+) -> Result<(String, i64)> {
+    let sha = digest(req, "upload_id")?;
+    let key = job_blob(&lease.workspace_id, &lease.id, lease.attempt, sha);
+    let mut chunks = s.store.objects()?.stream(&key).await?;
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    while let Some(chunk) = chunks
+        .try_next()
+        .await
+        .map_err(|_| Problem::unavailable())?
+    {
+        hash.update(&chunk);
+        size += chunk.len() as i64;
+        if let Some(file) = &mut output {
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| Problem::internal())?;
+        }
+    }
+    if let Some(file) = &mut output {
+        file.flush().await.map_err(|_| Problem::internal())?;
+    }
+    if size == 0 || hex::encode(hash.finalize()) != sha {
+        return Err(Problem::invalid("Invalid worker upload."));
+    }
+    Ok((key, size))
+}
+
+async fn checkpoint(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut req, Some(&id))?;
+    let lease = s.store.training_lease(&id, &req).await?;
+    let (key, bytes) = verified(&s, &lease, &req, None).await?;
+    let checkpoint = s.store.record_checkpoint(&lease, &req, &key, bytes).await?;
+    crate::checkpoints::dispatch(&s, &lease, &checkpoint).await?;
+    Ok(Json(checkpoint))
+}
+
+async fn complete(
+    State(s): State<AppState>,
+    Extension(w): Extension<Worker>,
+    Path(id): Path<String>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>> {
+    validate(&w, &mut req, Some(&id))?;
+    match job_kind(&id)? {
+        "trainer" => return Ok(Json(s.store.trainer_complete(&id, &req).await?)),
+        "import" => return Ok(Json(s.store.import_complete(&id, &req).await?)),
+        "eval" => {
+            return Ok(Json(
+                evals::complete_worker(&s.store, &w.key, &id, &req).await?,
+            ))
+        }
+        _ => (),
+    }
+    let lease = s.store.training_lease(&id, &req).await?;
+    let status = req["status"]
+        .as_str()
+        .ok_or_else(|| Problem::invalid("Expected a completion status."))?;
+    if !matches!(
+        status,
+        "completed" | "stopped_budget" | "failed" | "cancelled" | "interrupted" | "abandoned"
+    ) {
+        return Err(Problem::invalid("Invalid training completion status."));
+    }
+    let bundle =
+        if status == "completed" || (status == "stopped_budget" && !req["upload_id"].is_null()) {
+            let file = tempfile::NamedTempFile::new().map_err(|_| Problem::internal())?;
+            let (handle, path) = file.into_parts();
+            verified(&s, &lease, &req, Some(tokio::fs::File::from_std(handle))).await?;
+            Some(path)
+        } else {
+            None
+        };
+    if let Some(tokens) = req.get("tokens_processed") {
+        let tokens = tokens
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| Problem::invalid("Invalid final token count."))?;
+        s.store.flush_training_usage(&lease, tokens).await?;
+    }
+    match status {
+        "completed" => {
+            let examples = crate::history::bounded_examples(&req["examples"]);
+            s.store
+                .complete_with_examples(
+                    &lease,
+                    Ok(bundle.as_deref().ok_or_else(Problem::internal)?),
+                    examples.as_ref(),
+                )
+                .await?;
+        }
+        "stopped_budget" => {
+            s.store
+                .stop_training(
+                    &lease,
+                    req["stop_reason"] == "insufficient_balance",
+                    bundle.as_deref(),
+                )
+                .await?
+        }
+        "failed" => {
+            s.store
+                .complete(
+                    &lease,
+                    Err(req["error"].as_str().unwrap_or("Training failed")),
+                )
+                .await?
+        }
+        _ => s.store.interrupt_training(&id, &req).await?,
+    }
+    let run = s
+        .store
+        .run(&lease.workspace_id, &id)
+        .await?
+        .ok_or_else(Problem::internal)?;
+    let artifact = match run["artifact_id"].as_str() {
+        Some(artifact) => s.store.artifact(&lease.workspace_id, artifact).await?,
+        None => None,
+    };
+    Ok(Json(
+        json!({"job_id":id,"kind":"train","status":run["status"],"run":run,"artifact":artifact,"import":null,"eval":null,"trainer":null}),
+    ))
+}

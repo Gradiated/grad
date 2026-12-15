@@ -1,0 +1,414 @@
+//! End-to-end evaluation state transitions in an isolated PostgreSQL schema.
+//! The HTTP inference fixture and records are synthetic and local to this process.
+use axum::{routing::post, Json, Router};
+use grad_server::{migrate, serve_on, Config};
+use grad_store::Store;
+use reqwest::{Client, RequestBuilder};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+struct Api {
+    base: String,
+    token: String,
+    http: Client,
+}
+impl Api {
+    async fn get(&self, path: &str) -> Value {
+        check(
+            self.http
+                .get(format!("{}{path}", self.base))
+                .bearer_auth(&self.token),
+            200,
+        )
+        .await
+    }
+    fn post(&self, path: &str, body: &Value) -> RequestBuilder {
+        self.http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .json(body)
+    }
+    async fn wait(&self, id: &str, status: &str) -> Value {
+        for _ in 0..100 {
+            let row = self.get(&format!("/evals/{id}")).await;
+            if row["status"] == status {
+                return row;
+            }
+            assert_ne!(row["status"], "failed", "{row}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("evaluation {id} did not reach {status}");
+    }
+}
+
+async fn check(req: RequestBuilder, expected: u16) -> Value {
+    let response = req.send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status.as_u16(), expected, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn evaluation_api_and_worker() {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let schema = format!("grad_eval_test_{}", Uuid::new_v4().simple());
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let delim = if url.contains('?') { '&' } else { '?' };
+    let isolated = format!("{url}{delim}options=-csearch_path%3D{schema}");
+    let result = tokio::spawn(exercise(isolated)).await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+async fn exercise(url: String) {
+    let directory = tempfile::tempdir().unwrap();
+    migrate(&url).await.unwrap();
+    let key = Uuid::new_v4().to_string();
+    let worker_key = Uuid::new_v4().to_string();
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let inference = format!("http://{}/v1", endpoint.local_addr().unwrap());
+    #[derive(Default)]
+    struct Calls {
+        current: AtomicUsize,
+        max: AtomicUsize,
+    }
+    let calls = Arc::new(Calls::default());
+    let fixture=Router::new().route("/v1/chat/completions",post(|axum::extract::State(calls):axum::extract::State<Arc<Calls>>,Json(body):Json<Value>|async move{
+        let n=calls.current.fetch_add(1,Ordering::SeqCst)+1;
+        calls.max.fetch_max(n,Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        calls.current.fetch_sub(1,Ordering::SeqCst);
+        let answer=if body["max_tokens"]==256{r#"{"score":0.8}"#}else{"42"};
+        Json(json!({"choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}))
+    })).with_state(Arc::clone(&calls));
+    let mock = tokio::spawn(async move {
+        axum::serve(endpoint, fixture).await.unwrap();
+    });
+    // This integration test owns its process. Never send real keys to a fixture.
+    for key in [
+        "TRAINER_API_KEY_HASH",
+        "TRAINER_KEYS_JSON",
+        "GRAD_CLOUD_GATEWAY_URL",
+        "GRAD_CLOUD_GATEWAY_TOKEN",
+        "INTERNAL_PORT",
+        "GRAD_ORCHESTRATOR_KEYS_JSON",
+        "GRAD_INFERENCE_API_KEY",
+        "GRAD_JUDGE_API_KEY",
+        "GRAD_WORKER_TOKEN",
+        "GRAD_WORKER_TOKEN_FILE",
+    ] {
+        std::env::remove_var(key);
+    }
+    std::env::set_var("GRAD_LEASE_SECONDS", "45");
+    std::env::set_var("GRAD_POLL_INTERVAL_S", "0.1");
+    std::env::set_var("EVAL_CONCURRENCY", "2");
+    std::env::set_var("AUTH_MODE", "api_key");
+    std::env::set_var("BILLING_MODE", "noop");
+    std::env::set_var("GRAD_WORKER_AUTH", "static");
+    std::env::set_var("GRAD_INFERENCE_BASE_URL", &inference);
+    std::env::set_var("GRAD_JUDGE_BASE_URL", &inference);
+    std::env::set_var("GRAD_SERVER_URL", &root);
+    std::env::set_var("TRAINER_API_KEY", &worker_key);
+    std::env::set_var("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&key)));
+    let config = Config::local_from_env(url.clone())
+        .unwrap()
+        .with_dev_models(true)
+        .with_worker(false)
+        .with_storage_dir(directory.path().to_owned());
+    let server = tokio::spawn(serve_on(listener, config));
+    let api = Api {
+        base: format!("{root}/v1"),
+        token: key,
+        http: Client::new(),
+    };
+    check(api.post("/datasets", &json!({"name":"quiz"})), 201).await;
+    check(api.post("/datasets/quiz/records",&json!({"records":[
+        {"id":"q1","prompt":"What is two?","completion":"2","expected_output":"2"},
+        {"id":"q2","prompt":"What is six times seven?","completion":"42","expected_output":"42"}
+    ]})),200).await;
+    env_eval(&api).await;
+    let store = Store::connect(&url)
+        .await
+        .unwrap()
+        .with_blob_dir(directory.path().to_owned());
+    let worker = Api {
+        base: api.base.clone(),
+        token: worker_key,
+        http: api.http.clone(),
+    };
+    cancelled_labels(&api, &store, &worker).await;
+    let evaluator = grad_server::evals::start(store.clone());
+    score_dataset(&api).await;
+    inference_eval(&api).await;
+    assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
+    drop(evaluator);
+    let remote = tokio::spawn(async {
+        grad_server::evals::remote_worker().await.unwrap();
+    });
+    inference_eval(&api).await;
+    assert_eq!(calls.max.load(Ordering::SeqCst), 2);
+    judge_environment(&api).await;
+    label_training(&api, &store, &worker).await;
+    remote.abort();
+    server.abort();
+    mock.abort();
+}
+
+async fn env_eval(api: &Api) {
+    let body = json!({"name":"agent-test","dataset":"quiz","models":["base","candidate"],
+        "env":{"name":"arithmetic","max_turns":2},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
+        "rubric":[{"kind":"code","name":"correct"}]});
+    let plan = check(api.post("/evals/plan", &body), 200).await;
+    assert_eq!(plan["estimated_tasks"], 2);
+    assert_eq!(plan["estimated_model_calls"], 0);
+    let created = check(
+        api.post("/evals", &body)
+            .header("Idempotency-Key", "example"),
+        202,
+    )
+    .await;
+    let again = check(
+        api.post("/evals", &body)
+            .header("Idempotency-Key", "example"),
+        202,
+    )
+    .await;
+    assert_eq!(created["id"], again["id"]);
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["status"], "awaiting_outputs");
+    let complete = format!("/evals/{id}/complete");
+    check(api.post(&complete, &json!({})), 409).await;
+    let mut rows = Vec::new();
+    for model in ["base", "candidate"] {
+        for index in 0..2 {
+            rows.push(json!({"model":model,"task_index":index,"task_id":format!("q{}",index+1),"sample_index":0,
+                "record":{"prompt":"Question"},"input":[],"output":"Answer","scores":{"correct":if model=="base"{1}else{0}},
+                "trajectory":{"messages":[],"turns":2,"finish_reason":"stop"}}));
+        }
+    }
+    let path = format!("/evals/{id}/outputs");
+    for expected in [4, 0] {
+        let posted = check(api.post(&path, &json!({"outputs":rows})), 200).await;
+        assert_eq!(posted["accepted"], expected);
+        assert_eq!(posted["generated"], 4);
+    }
+    let page = api.get(&format!("{path}?limit=2&fields=key")).await;
+    assert_eq!(page["data"].as_array().unwrap().len(), 2);
+    assert!(page["data"][0].get("record").is_none());
+    let next = api
+        .get(&format!(
+            "{path}?cursor={}",
+            page["next_cursor"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(next["data"][0]["score"], 1.0);
+    let final_row = check(api.post(&complete, &json!({})), 200).await;
+    assert_eq!(final_row["status"], "completed");
+    assert_eq!(final_row["gate"]["regressed"], json!(["candidate"]));
+    assert_eq!(final_row["summary"][0]["mean_turns"], 2.0);
+    let results = api.get(&format!("/evals/{id}/results?model=base")).await;
+    assert_eq!(results["data"][0]["passed"], true);
+    let failures = api.get(&format!("/evals/{id}/failures")).await;
+    assert_eq!(failures["data"].as_array().unwrap().len(), 2);
+    let second = check(api.post("/evals", &body), 202).await;
+    let cancel = format!("/evals/{}/cancel", second["id"].as_str().unwrap());
+    for _ in 0..2 {
+        assert_eq!(
+            check(api.post(&cancel, &json!({})), 200).await["status"],
+            "cancelled"
+        );
+    }
+}
+
+async fn score_dataset(api: &Api) {
+    let request = json!({"rubric":[
+        {"kind":"validator","validator":"math_equivalence","name":"math"},
+        {"kind":"regex","pattern":"^[0-9]+$","name":"numeric"},
+        {"kind":"code","name":"checked"}
+    ]});
+    let job = check(api.post("/datasets/quiz/score", &request), 202).await;
+    let id = job["id"].as_str().unwrap();
+    api.wait(id, "awaiting_scores").await;
+    let page = api
+        .get(&format!("/evals/{id}/outputs?missing_scorer=checked"))
+        .await;
+    let outputs = page["data"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    for row in outputs {
+        assert_eq!(row["scores"]["math"].as_f64(), Some(1.));
+        assert_eq!(row["scores"]["numeric"].as_f64(), Some(1.));
+    }
+    for (index, row) in outputs.iter().enumerate() {
+        let score = json!({"scores":[{"output_id":row["id"],"scorer":"checked","score":0.5}]});
+        let response = check(api.post(&format!("/evals/{id}/scores"), &score), 200).await;
+        assert_eq!(response["pending_local_scores"], 1 - index);
+    }
+    let final_row = api.wait(id, "completed").await;
+    assert_eq!(final_row["scored_dataset_version"], 2);
+    let rows = api.get("/datasets/quiz/records").await;
+    assert_eq!(rows["data"][0]["scores"]["checked"], 0.5);
+    assert_eq!(rows["data"].as_array().unwrap().len(), 2);
+}
+
+async fn inference_eval(api: &Api) {
+    let body = json!({"name":"compare","dataset":"quiz","models":["test/tiny-qwen3"],"samples":2,
+        "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"},
+        {"kind":"judge","name":"quality","model":"test/tiny-qwen3"}]});
+    let plan = check(api.post("/evals/plan", &body), 200).await;
+    assert_eq!(plan["estimated_judge_calls"], 4);
+    let job = check(api.post("/evals", &body), 202).await;
+    let id = job["id"].as_str().unwrap();
+    let row = api.wait(id, "completed").await;
+    assert_eq!(row["progress"]["generated"], 4);
+    let summary = &row["summary"][0];
+    assert_eq!(summary["overall"], 0.65);
+    assert_eq!(summary["pass_at_k"]["pass@2"], 0.5);
+    assert!(row["total_cost_usd"].as_f64().unwrap() > 0.);
+}
+
+async fn judge_environment(api: &Api) {
+    let body = json!({"name":"trajectory","dataset":"quiz","limit":1,"models":["policy"],
+        "env":{"name":"arithmetic","max_turns":3},"rubric":[{"kind":"judge","name":"quality","model":"test/tiny-qwen3"}]});
+    let created = check(api.post("/evals", &body), 202).await;
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/evals/{id}/outputs");
+    check(api.post(&path, &Value::Null), 422).await;
+    let trajectory = json!({"turns":2,"finish_reason":"stop","messages":[{"role":"user","content":"x".repeat(20000)}]});
+    let batch = json!({"outputs":[{"task_id":"q1","task_index":0,"model":"policy","sample_index":0,
+        "record":{"id":"q1"},"input":[],"output":"Answer","trajectory":trajectory}]});
+    check(api.post(&path, &batch), 200).await;
+    let page = api.get(&path).await;
+    let url = page["data"][0]["trajectory_url"].as_str().unwrap();
+    let fetched = check(api.http.get(url), 200).await;
+    assert_eq!(fetched, trajectory);
+    check(api.post(&format!("/evals/{id}/complete"), &json!({})), 200).await;
+    let row = api.wait(id, "completed").await;
+    assert_eq!(row["summary"][0]["overall"], 0.8);
+    assert!(row["total_cost_usd"].as_f64().unwrap() > 0.);
+}
+
+fn distill() -> Value {
+    json!({"name":"distill","dataset":"quiz","split":{"eval_fraction":0},
+        "recipe":{"kind":"distill","model":"test/tiny-qwen3","teacher":"test/tiny-qwen3-teacher",
+        "rollout":{"kind":"off_policy","max_new_tokens":16}}})
+}
+
+async fn train_claim(worker: &Api) -> Value {
+    check(
+        worker.post(
+            "/trainer-jobs/claim",
+            &json!({"worker_id":"train","kinds":["train"]}),
+        ),
+        200,
+    )
+    .await["job"]
+        .clone()
+}
+
+async fn cancelled_labels(api: &Api, store: &Store, worker: &Api) {
+    let run = check(api.post("/runs", &distill()), 202).await;
+    let id = run["id"].as_str().unwrap();
+    let label = run["resolved_config"]["label_eval_id"].as_str().unwrap();
+    assert!(train_claim(worker).await.is_null());
+    assert!(store.claim_run("embedded").await.unwrap().is_none());
+    check(api.post(&format!("/evals/{label}/cancel"), &json!({})), 200).await;
+    assert_eq!(api.get(&format!("/runs/{id}")).await["status"], "cancelled");
+    let run = check(api.post("/runs", &distill()), 202).await;
+    let id = run["id"].as_str().unwrap();
+    let label = run["resolved_config"]["label_eval_id"].as_str().unwrap();
+    check(api.post(&format!("/runs/{id}/cancel"), &json!({})), 200).await;
+    assert_eq!(
+        api.get(&format!("/evals/{label}")).await["status"],
+        "cancelled"
+    );
+}
+
+async fn label_training(api: &Api, store: &Store, worker: &Api) {
+    let plan = check(api.post("/runs/plan", &distill()), 200).await;
+    assert_eq!(plan["labeling"]["estimated_model_calls"], 2);
+    assert_eq!(
+        plan["labeling"]["estimated_cost_usd"],
+        plan["cost_breakdown"]["eval_usd"]
+    );
+    assert!(plan["resolved_config"]["label_eval_id"].is_null());
+    let create = || {
+        api.post("/runs", &distill())
+            .header("Idempotency-Key", "distill")
+    };
+    let run = check(create(), 202).await;
+    let label = run["resolved_config"]["label_eval_id"].as_str().unwrap();
+    assert_eq!(
+        check(create(), 202).await["resolved_config"]["label_eval_id"],
+        label
+    );
+    api.wait(label, "completed").await;
+    let claim = store.claim_run("embedded").await.unwrap().unwrap();
+    assert_eq!(claim.id, run["id"]);
+    assert_eq!(claim.records.len(), 2);
+    assert_eq!(claim.records[0]["messages"][1]["content"], "42");
+    assert_eq!(
+        claim.records[0]["metadata"]["model"],
+        "test/tiny-qwen3-teacher"
+    );
+    let body = json!({"name":"router","dataset":"quiz","split":{"eval_fraction":0},
+        "recipe":{"kind":"router","model":"test/tiny-qwen3",
+         "models":["test/tiny-qwen3","test/tiny-qwen3-teacher"],
+         "rubric":[{"kind":"validator","name":"correct","validator":"exact_match"}]}});
+    let plan = check(api.post("/runs/plan", &body), 200).await;
+    assert_eq!(plan["labeling"]["estimated_model_calls"], 4);
+    assert_eq!(plan["router_summary"]["complete_groups"], 2);
+    assert_eq!(plan["resolved_config"]["recipe_params"]["rubric"], "rubric");
+    let run = check(api.post("/runs", &body), 202).await;
+    let label = run["resolved_config"]["label_eval_id"].as_str().unwrap();
+    api.wait(label, "completed").await;
+    let claim = train_claim(worker).await;
+    assert_eq!(claim["id"], run["id"]);
+    assert_eq!(claim["dataset"]["record_count"], 4);
+    let path = claim["dataset"]["download_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/v1")
+        .unwrap();
+    let plan = worker.get(path).await;
+    assert_eq!(plan["record_count"], 4);
+    let bytes = api
+        .http
+        .get(plan["base"][0]["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let labels = grad_store::decode_segment(bytes.to_vec()).await.unwrap();
+    assert_eq!(labels.len(), 4);
+    assert_eq!(labels[0]["group_id"], labels[1]["group_id"]);
+    assert_ne!(labels[0]["group_id"], labels[2]["group_id"]);
+    assert_eq!(labels[0]["scores"]["rubric"].as_f64(), Some(0.));
+    assert_eq!(labels[2]["scores"]["rubric"].as_f64(), Some(1.));
+    assert!(labels[0]["metrics"]["cost_usd"].as_f64().unwrap() > 0.);
+}

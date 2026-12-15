@@ -2,13 +2,29 @@
 //! listener or the standalone process. Storage owns all SQL and migrations.
 mod artifacts;
 mod auth;
+mod billing;
+mod checkpoints;
+pub(crate) mod cloud;
 mod common;
 mod config;
+mod continuation;
+mod control;
+mod cors;
 mod datasets;
+mod environments;
 mod error;
-pub mod executor;
+pub mod evals;
+mod executor;
+mod history;
+mod internal;
+mod listeners;
+mod media;
+mod metrics;
+mod queue;
 mod runs;
+mod sources;
 mod tickets;
+mod trainers;
 mod ui;
 mod uploads;
 
@@ -41,9 +57,17 @@ pub enum ServerError {
 #[derive(Clone)]
 struct AppState {
     store: Store,
+    local_unauthed: bool,
+    draining: Arc<std::sync::atomic::AtomicBool>,
     admin_hash: [u8; 32],
+    cloud: Option<Arc<cloud::Cloud>>,
+    workers: Arc<Vec<auth::WorkerKey>>,
+    worker_auth: Arc<internal::WorkerAuth>,
+    billing: Arc<billing::Billing>,
+    trainer_cache: Arc<trainers::Cache>,
     workspace: Arc<str>,
     models: Arc<Vec<Value>>,
+    catalog: Arc<grad_core::Catalog>,
     local_notice: Option<Arc<str>>,
     uploads: uploads::Uploads,
     downloads: tickets::Tickets<artifacts::Download>,
@@ -55,24 +79,40 @@ pub async fn migrate(database_url: &str) -> Result<Vec<&'static str>, ServerErro
     Ok(Store::connect(database_url).await?.migrate().await?)
 }
 
-pub async fn serve(config: Config) -> Result<(), ServerError> {
+pub async fn serve(
+    config: Config,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), ServerError> {
     let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
-    serve_on(listener, config).await
+    serve_until(listener, config, shutdown).await
 }
 
 pub async fn serve_on(listener: TcpListener, config: Config) -> Result<(), ServerError> {
-    let store = Store::connect_lazy(&config.database_url)?.with_blob_dir(&config.storage_dir);
+    serve_until(listener, config, std::future::pending()).await
+}
+
+async fn serve_until(
+    listener: TcpListener,
+    config: Config,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), ServerError> {
+    let store = Store::connect_lazy(&config.database_url)?
+        .with_queue_limits(config.limits)
+        .with_blob_dir(&config.storage_dir)
+        .with_object_env()?;
+    let store = match std::env::var("GRAD_PORTABLE_SFT_MODELS") {
+        Ok(models) => store.with_portable_models(&models),
+        Err(_) => store,
+    };
     if config.migrate {
         store.migrate().await?;
     }
     store.ready().await?;
-    let _executor = config.worker.then(|| {
-        executor::start(
-            store.clone(),
-            config.storage_dir.clone(),
-            config.device.clone(),
-        )
-    });
+    let _dataset_recovery = datasets::start_recovery(store.clone());
+    let scheduler = sources::scheduler(store.clone());
+    let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);
+    let _trainer_maintenance = trainers::start_maintenance(store.clone());
+    let _evaluator = config.worker.then(|| evals::start(store.clone()));
     // Use the effective address of a pre-bound listener; never trust a request
     // header for links that carry a scoped transfer capability.
     let mut config = config;
@@ -80,19 +120,47 @@ pub async fn serve_on(listener: TcpListener, config: Config) -> Result<(), Serve
     if config.public_url.is_none() && !addr.ip().is_unspecified() {
         config.public_url = Some(format!("http://{addr}"));
     }
-    let app = router(store, config)?;
-    eprintln!("grad-server listening at {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
-    Ok(())
+    let _executor = config
+        .worker
+        .then(|| executor::start(store.clone(), &mut config, addr))
+        .transpose()?;
+    let draining = config.draining.clone();
+    let grace = config.drain;
+    let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
+    let (app, internal) = router(store.clone(), config, &origins)?;
+    let (app, metrics) = metrics::attach(app, store)?;
+    listeners::serve(
+        (listener, app),
+        [("internal", internal), ("metrics", metrics)],
+        draining,
+        grace,
+        shutdown,
+    )
+    .await
 }
 
-fn router(store: Store, config: Config) -> Result<Router, ServerError> {
+type Listeners = (Router, Option<(u16, Router)>);
+
+fn router(store: Store, config: Config, origins: &str) -> Result<Listeners, ServerError> {
+    let catalog = grad_core::Catalog::configured(
+        config.include_dev,
+        std::env::var("GRAD_EXTRA_MODELS_JSON").ok().as_deref(),
+    )
+    .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
     let state = AppState {
+        billing: Arc::new(billing::Billing::start(store.clone())?),
         local_notice: config.local_notice().map(Into::into),
         store,
+        local_unauthed: config.local_unauthed,
+        draining: config.draining,
         admin_hash: config.admin_hash,
+        cloud: config.cloud,
+        workers: Arc::new(config.workers),
+        worker_auth: Arc::new(internal::WorkerAuth::from_env()?),
+        trainer_cache: Default::default(),
         workspace: config.workspace.into(),
-        models: Arc::new(grad_core::models(config.include_dev)),
+        models: Arc::new(catalog.public()),
+        catalog: Arc::new(catalog),
         downloads: tickets::Tickets::new(),
         public_url: config.public_url.map(Into::into),
         uploads: uploads::Uploads::new(config.storage_dir.join("uploads")),
@@ -101,17 +169,14 @@ fn router(store: Store, config: Config) -> Result<Router, ServerError> {
     let api = Router::new()
         .route("/whoami", get(whoami))
         .route("/base-models", get(base_models))
-        .route("/uploads", post(uploads::ticket))
-        .route("/datasets", get(datasets::list).post(datasets::create))
-        .route("/datasets/{name}", get(datasets::get))
-        .route(
-            "/datasets/{name}/records",
-            get(datasets::records).post(datasets::push),
-        )
-        .route("/datasets/{name}/imports", post(datasets::import))
-        .route("/imports", get(datasets::imports))
-        .route("/imports/{id}", get(datasets::get_import))
-        .route("/evals", get(runs::evals))
+        .merge(datasets::routes())
+        .merge(evals::routes())
+        .merge(trainers::routes())
+        .merge(control::routes())
+        .merge(cloud::routes())
+        .merge(history::routes())
+        .merge(checkpoints::routes())
+        .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
         .route("/runs", get(runs::list).post(runs::create))
         .route("/runs/counts", get(runs::counts))
@@ -121,13 +186,6 @@ fn router(store: Store, config: Config) -> Result<Router, ServerError> {
         .route("/runs/{id}/events", get(runs::events))
         .route("/runs/{id}/checkpoints", get(runs::checkpoints))
         .route("/runs/{id}/metrics", get(runs::metrics))
-        .route("/artifacts", get(artifacts::list))
-        .route("/artifacts/{reference}", get(artifacts::get))
-        .route(
-            "/artifacts/{reference}/download-url",
-            get(artifacts::download_url),
-        )
-        .route("/artifacts/{reference}/download", get(artifacts::download))
         .fallback(|| async {
             Problem::unsupported("This operation is not available in the native server.")
         })
@@ -137,21 +195,52 @@ fn router(store: Store, config: Config) -> Result<Router, ServerError> {
         ))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
 
-    Ok(Router::new()
-        .route(
-            "/health/live",
-            get(|| async { Json(json!({"status":"ok"})) }),
-        )
-        .route("/health/ready", get(ready))
-        .route("/downloads/{ticket}", get(artifacts::receive))
+    let worker_api = queue::routes()
+        .merge(datasets::internal())
+        .merge(sources::internal())
+        .merge(trainers::internal())
+        .merge(evals::internal())
+        .layer(middleware::from_fn_with_state(state.clone(), auth::worker))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+    let api = api.merge(worker_api).merge(trainers::endpoints());
+    let api = Router::new()
         .route("/uploads/{ticket}", put(uploads::receive))
-        .nest("/v1", api)
-        .fallback(ui::serve)
-        .layer(middleware::from_fn(error::envelope))
-        .with_state(state))
+        .nest("/v1", api);
+    let api = match cors::layer(origins)? {
+        Some(layer) => api.layer(layer),
+        None => api,
+    };
+    let private = internal::listener(&state)?;
+    Ok((
+        Router::new()
+            .route(
+                "/health/live",
+                get(|| async { Json(json!({"status":"ok"})) }),
+            )
+            .route("/health/ready", get(ready))
+            .route(
+                "/openapi.json",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        include_str!(concat!(env!("OUT_DIR"), "/openapi.json")),
+                    )
+                }),
+            )
+            .route("/objects/{ticket}", get(uploads::receive_get))
+            .route("/downloads/{ticket}", get(artifacts::receive))
+            .merge(api)
+            .fallback(ui::serve)
+            .layer(middleware::from_fn(error::envelope))
+            .with_state(state),
+        private,
+    ))
 }
 
 async fn ready(State(state): State<AppState>) -> error::Result<Json<Value>> {
+    if state.draining.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Problem::unavailable());
+    }
     state
         .store
         .health()
@@ -160,15 +249,25 @@ async fn ready(State(state): State<AppState>) -> error::Result<Json<Value>> {
     Ok(Json(json!({"status":"ready"})))
 }
 
-async fn whoami(Extension(user): Extension<Principal>) -> Json<Value> {
+async fn whoami(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
+    let console = std::env::var("GRAD_CONSOLE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("{}/runs", s.trim_end_matches('/')));
+    let session = state.cloud.is_some() && cloud::is_session(&headers);
     Json(
-        json!({"workspace_id":user.workspace, "workspace_name":null, "auth_kind":"api_key",
-        "deployment_mode":"self-hosted", "console_url":null}),
+        json!({"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},
+        "deployment_mode":if state.cloud.is_some(){"cloud"}else{"self-hosted"}, "console_url":console}),
     )
 }
 
-async fn base_models(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({"data":state.models.as_ref()}))
+async fn base_models(State(state): State<AppState>) -> error::Result<Json<Value>> {
+    let prices = state.billing.prices().await?;
+    Ok(Json(json!({"data":prices.listed(&state.models)})))
 }
 
 #[cfg(test)]

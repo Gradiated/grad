@@ -118,12 +118,19 @@ def main():
             if args["action"] == "device":
                 print(json.dumps(asdict(device)), file=stdout)
                 return
-            if args["action"] in ("probe", "worker"):
+            if args["action"] in ("probe", "worker", "local_worker"):
                 from . import worker  # Check the host dependencies before changing Compose.
 
                 if args["action"] == "probe":
                     print(json.dumps({"device": asdict(device)}), file=stdout)
                     return
+                if args["action"] == "local_worker":
+                    os.environ.update(
+                        GRAD_SERVER_URL=args["url"],
+                        GRAD_WORKER_TOKEN=args.pop("key"),
+                        GRAD_WORKER_KINDS="train,trainer,import",
+                    )
+                    return worker.main()
                 os.environ.update(
                     GRAD_SERVER_URL=args["url"], GRAD_WORKER_TOKEN=args.pop("key"), GRAD_WORKER_KINDS="train,trainer",
                     GRAD_LOCAL_STORAGE_PORT=str(args["s3_port"]),

@@ -35,6 +35,6 @@ grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/ti
 
 Choose `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0` to override automatic placement. Add `--qlora` for direct SFT with a frozen NF4 base on CUDA. After an interruption, repeat the original command with `--resume .grad/runs/<run-id>` to restore the most recent complete checkpoint into a new run. The records and resolved configuration must match.
 
-Run `grad local` for a persistent queue and a browser dashboard. Use `grad local --device cuda:0` to pin the worker. From another terminal, select the local profile and run `grad ui`. The release includes the built dashboard. Install uv for the Python trainer. Grad installs PostgreSQL on first use unless you set `GRAD_DATABASE_URL` to your own dedicated database.
+Run `grad local` for a persistent queue and a browser dashboard. Use `grad local --device cuda:0` to pin the worker. From another terminal, select the local profile and run `grad ui`. The release includes the built dashboard. Grad downloads uv if needed, then uses it to install Python and the trainer dependencies. Grad installs PostgreSQL on first use unless you set `GRAD_DATABASE_URL` to your own dedicated database.
 
 Use `grad train --cloud` with a registered Cloud dataset for automatic placement and time and cost estimates. Import local files separately before switching to Cloud.

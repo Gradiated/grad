@@ -12,8 +12,8 @@ pip install grad-sdk
 
 ## Train on this machine
 
-Install the Grad CLI on your `PATH` and `uv` for the Python training runtime. The CLI
-sets up its dependencies on first use. Direct training needs no server, profile or
+Put the Grad CLI on your `PATH`. Grad downloads uv, Python, and the training
+packages on first use if needed. Direct training needs no server, profile or
 Grad API key. Try the tiny test model to check the workflow on a CPU.
 
 ```python

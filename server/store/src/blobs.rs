@@ -1,6 +1,6 @@
 //! Immutable local objects. Paths are derived from digests, never dataset names,
 //! run ids, URL parameters, or database-supplied filesystem paths.
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::read::GzDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -68,32 +68,6 @@ impl Store {
             return Err(StoreError::Unsupported);
         }
         Ok(self.directory(workspace)?.join(key))
-    }
-
-    pub(crate) async fn stage_records(
-        &self,
-        workspace: &str,
-        records: &[Value],
-    ) -> Result<StagedBlob, StoreError> {
-        let directory = self.directory(workspace)?;
-        let mut data = Vec::new();
-        for row in records {
-            if !row.is_object() {
-                return Err(StoreError::InvalidRecord);
-            }
-            serde_json::to_writer(&mut data, row).map_err(|_| StoreError::InvalidRecord)?;
-            data.push(b'\n');
-        }
-        tokio::task::spawn_blocking(move || {
-            fs::create_dir_all(&directory)?;
-            let mut file = NamedTempFile::new_in(&directory)?;
-            let mut gzip = GzEncoder::new(&mut file, Compression::fast());
-            gzip.write_all(&data)?;
-            gzip.finish()?;
-            stage(directory, file, hash(data), "jsonl.gz")
-        })
-        .await
-        .map_err(|_| StoreError::Storage)?
     }
 
     pub(crate) async fn read_parts(

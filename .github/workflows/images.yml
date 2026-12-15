@@ -20,7 +20,12 @@ on:
       - main
     paths:
       - server/api/**
-      - auth/typescript/**
+      - auth/rust/**
+      - server/rust/**
+      - server/store/**
+      - core/**
+      - Cargo.toml
+      - Cargo.lock
       - server/ui/**
       - sdks/typescript/src/**
       - server/trainer/**

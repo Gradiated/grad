@@ -148,7 +148,7 @@ spec:
         - name: grad-eval-worker
           image: "{{ $.Values.api.image.repository }}:{{ default $.Values.api.image.tag $.Values.evals.workerImageTag }}"
           imagePullPolicy: {{ $.Values.api.image.pullPolicy }}
-          command: ["node", "dist/main.js", "worker", "--kinds", "eval"]
+          command: ["grad-server", "worker", "--kinds", "eval"]
           env:
             - name: GRAD_SERVER_URL
               value: "http://{{ include "grad.fullname" $ }}-api:{{ $.Values.api.service.port }}"

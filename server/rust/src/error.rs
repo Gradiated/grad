@@ -14,22 +14,26 @@ pub(crate) type Result<T> = std::result::Result<T, Problem>;
 #[derive(Clone, Debug)]
 pub(crate) struct Problem {
     pub status: StatusCode,
-    code: &'static str,
-    title: &'static str,
+    code: String,
+    title: String,
+    retry_after: Option<u64>,
+    used_by: Option<Box<serde_json::Value>>,
     detail: String,
 }
 
 impl Problem {
     pub fn new(
         status: StatusCode,
-        code: &'static str,
-        title: &'static str,
+        code: impl Into<String>,
+        title: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
         Self {
             status,
-            code,
-            title,
+            code: code.into(),
+            title: title.into(),
+            retry_after: None,
+            used_by: None,
             detail: detail.into(),
         }
     }
@@ -79,24 +83,55 @@ impl Problem {
         )
     }
 
+    pub fn retry_after(mut self, seconds: Option<u64>) -> Self {
+        self.retry_after = seconds.filter(|s| *s > 0);
+        self
+    }
+
+    pub fn integration_in_use(usage: serde_json::Value) -> Self {
+        let mut problem = Self::new(
+            StatusCode::CONFLICT,
+            "integration_in_use",
+            "Conflict",
+            "Remove the sources using this integration or wait for its pending jobs to finish before deleting it.",
+        );
+        problem.used_by = Some(Box::new(usage));
+        problem
+    }
+
     fn render(&self, id: &str) -> Response {
-        let body = Json(json!({
+        let mut body = json!({
             "type":format!("https://gradiated.com/problems/{}",self.code),
             "status":self.status.as_u16(), "code":self.code, "title":self.title,
             "detail":self.detail.chars().take(4000).collect::<String>(), "request_id":id
-        }));
-        (
+        });
+        if let Some(usage) = &self.used_by {
+            body["used_by"] = usage.as_ref().clone();
+        }
+        let mut response = (
             self.status,
             [(header::CONTENT_TYPE, "application/problem+json")],
-            body,
+            Json(body),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 
 impl From<StoreError> for Problem {
     fn from(error: StoreError) -> Self {
         match error {
+            StoreError::QueueLimit { limit } => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "queue_limit",
+                "Too many queued jobs",
+                format!("This workspace can queue up to {limit} jobs (runs, imports and evals). Wait for some to start, or cancel queued jobs, then retry."),
+            ),
             StoreError::InvalidCursor => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_cursor",
@@ -109,6 +144,18 @@ impl From<StoreError> for Problem {
                 "not_found",
                 "Not found",
                 "The requested resource was not found.",
+            ),
+            StoreError::SourceDatasetChanged => Self::new(
+                StatusCode::CONFLICT,
+                "source_dataset_version_changed",
+                "Dataset version changed",
+                "Retry against the latest version.",
+            ),
+            StoreError::SourceRemoved => Self::new(
+                StatusCode::CONFLICT,
+                "source_removed",
+                "Source removed",
+                "The source no longer owns this sync.",
             ),
             StoreError::Conflict => Self::new(
                 StatusCode::CONFLICT,
@@ -149,9 +196,14 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         .cloned()
         .unwrap_or_else(|| format!("req_{}", Uuid::new_v4()).parse().unwrap());
     let mut res = next.run(req).await;
-    if let Some(problem) = res.extensions_mut().remove::<Problem>() {
-        res = problem.render(id.to_str().unwrap());
-    } else if res.status().is_client_error() {
+    let problem = if let Some(problem) = res.extensions_mut().remove::<Problem>() {
+        Some(problem)
+    } else if res.status().is_client_error()
+        && !res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
+    {
         let problem = match res.status() {
             StatusCode::PAYLOAD_TOO_LARGE => Problem::new(
                 res.status(),
@@ -167,7 +219,21 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
             ),
             _ => Problem::invalid("Invalid request body, parameters or query."),
         };
-        res = problem.render(id.to_str().unwrap());
+        Some(problem)
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        let mut rendered = problem.render(id.to_str().unwrap());
+        for (name, value) in res.headers() {
+            if *name == header::ALLOW
+                || *name == header::VARY
+                || name.as_str().starts_with("access-control-")
+            {
+                rendered.headers_mut().append(name, value.clone());
+            }
+        }
+        res = rendered;
     }
     let headers = res.headers_mut();
     headers.insert("x-request-id", id);

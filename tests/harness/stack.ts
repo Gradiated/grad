@@ -52,7 +52,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -318,6 +318,8 @@ const main = async () => {
       AWS_ACCESS_KEY_ID: bucket.accessKeyId,
       AWS_SECRET_ACCESS_KEY: bucket.secretAccessKey,
       GRAD_EXTRA_MODELS_JSON: JSON.stringify(TINY_MODELS),
+      GRAD_DEV_MODELS: "1",
+      GRAD_STORAGE_DIR: join(scratch, "storage"),
       // The frontier judges the docs use, priced like an operator would.
       GRAD_JUDGE_MODELS_JSON: JSON.stringify(
         JUDGES.map((id) => ({ id, price_per_million_tokens_usd: 3 })),
@@ -341,14 +343,19 @@ const main = async () => {
       DATABASE_URL: databaseUrl,
     };
     if (cloud) {
+      const assertion = join(scratch, "fixture-assertion");
+      writeFileSync(assertion, cloud.serviceAccountToken, { mode: 0o600 });
       // Evals go to the gateway, which bills them (no GRAD_INFERENCE_BASE_URL).
       delete env.GRAD_INFERENCE_BASE_URL;
       Object.assign(env, {
         AUTH_MODE: "cloud",
         BILLING_MODE: "cloud",
         GRAD_CLOUD_AUTH_DATABASE_URL: cloud.authDatabaseUrl as string,
+        GRAD_CLOUD_AUTH_SCHEMA: new URL(cloud.authDatabaseUrl as string).searchParams.get("application_name")!,
         GRAD_CLOUD_JWKS_URL: cloud.jwksUrl,
         GRAD_CLOUD_JWT_ISSUER: cloud.issuer,
+        GRAD_CLOUD_TOKEN_URL: cloud.tokenUrl,
+        GRAD_CLOUD_CLIENT_ASSERTION_FILE: assertion,
         GRAD_CLOUD_BILLING_URL: cloud.billingUrl,
         GRAD_CLOUD_PRICES_URL: cloud.pricesUrl,
         GRAD_CLOUD_GATEWAY_URL: cloud.gatewayUrl,
@@ -365,7 +372,14 @@ const main = async () => {
       });
     }
 
-    // `node --import tsx` keeps each replica one process (one PID to kill).
+    // Each replica and eval worker is one process. SIGKILL tests target these PIDs.
+    const native = resolve(
+      process.env.GRAD_TEST_NATIVE_SERVER ??
+        join(process.env.CARGO_TARGET_DIR ?? join(repo, "target"), "debug", "grad-server"),
+    );
+    if (!existsSync(native)) {
+      throw new Error("Missing grad-server. Run cargo build --locked --bin grad-server before live tests.");
+    }
     const replicas: Array<{ url: string; pid: number }> = [];
     let internalUrl = "";
     for (let i = 0; i < Math.max(1, Number(args.replicas)); i += 1) {
@@ -374,8 +388,8 @@ const main = async () => {
       while (internalPort === port) internalPort = await freePort();
       internalUrl ||= `http://127.0.0.1:${internalPort}`;
       const server = spawn(
-        process.execPath,
-        ["--import", "tsx", cloud ? "test/fixtures/cloud-server.ts" : "src/main.ts"],
+        native,
+        [],
         {
           cwd: apiDir,
           env: {
@@ -405,8 +419,8 @@ const main = async () => {
     // The eval worker (`grad-server worker --kinds eval`): evals,
     // dataset.score(), router labelling and checkpoint evals.
     const evalWorker = spawn(
-      process.execPath,
-      ["--import", "tsx", "src/main.ts", "worker", "--kinds", "eval"],
+      native,
+      ["worker", "--kinds", "eval"],
       {
         cwd: apiDir,
         env: {

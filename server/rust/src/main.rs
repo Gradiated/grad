@@ -39,13 +39,19 @@ async fn local() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Invalid GRAD_DATABASE_URL".into()),
     };
     let config = Config::local_from_env(url)?;
-    grad_server::serve(config).await?;
+    grad_server::serve(config, shutdown()).await?;
     Ok(())
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd,check] if cmd == "health" && matches!(check.as_str(),"live"|"ready") => {
+            let port=env::var("PORT").unwrap_or_else(|_|"8787".into()).parse::<u16>()?;
+            reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build()?
+                .get(format!("http://127.0.0.1:{port}/health/{check}")).send().await?.error_for_status()?;
+            Ok(())
+        }
         [cmd] if cmd == "migrate" => {
             let url = env::var("DATABASE_URL")
                 .map_err(|_| ServerError::Configuration("DATABASE_URL is required"))?;
@@ -53,19 +59,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::json!({"applied":applied}));
             Ok(())
         }
-        [cmd] if cmd == "local" => tokio::select! {
-            biased;
-            _ = shutdown() => Ok(()),
-            result = local() => result,
+        [cmd,flag,kinds] if cmd=="worker" && flag=="--kinds" && kinds=="eval"=>tokio::select!{
+            _=shutdown()=>Ok(()),
+            result=grad_server::evals::remote_worker()=>result,
         },
-        [] => tokio::select! {
-            _ = shutdown() => Ok(()),
-            result = grad_server::serve(Config::from_env()?) => Ok(result?),
-        },
+        [cmd] if cmd == "local" => local().await,
+        [] => Ok(grad_server::serve(Config::from_env()?,shutdown()).await?),
         [cmd] if cmd == "--help" || cmd == "-h" => {
-            println!("grad-server [migrate]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");
+            println!("grad-server [local | migrate | health live | health ready | worker --kinds eval]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");
             Ok(())
         }
-        _ => Err(ServerError::Configuration("usage: grad-server [migrate]").into()),
+        _ => Err(ServerError::Configuration("usage: grad-server [local | migrate | health live | health ready | worker --kinds eval]").into()),
     }
 }

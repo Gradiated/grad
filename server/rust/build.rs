@@ -7,6 +7,14 @@ use std::{
 };
 
 fn main() -> io::Result<()> {
+    let spec_path = "../../spec/openapi.yaml";
+    println!("cargo:rerun-if-changed={spec_path}");
+    let spec: serde_json::Value =
+        serde_norway::from_slice(&fs::read(spec_path)?).map_err(io::Error::other)?;
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("openapi.json"),
+        serde_json::to_vec(&spec)?,
+    )?;
     println!("cargo:rerun-if-env-changed=GRAD_UI_ASSETS");
     println!("cargo:rerun-if-changed=ui_files.rs");
     let explicit = env::var_os("GRAD_UI_ASSETS");

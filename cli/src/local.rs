@@ -48,13 +48,12 @@ const IMAGE_OVERRIDES: [&str; 3] = [
 ];
 /// The mprocs panes after `status`: (name, compose services, starts with mprocs).
 /// The optional services are compose profiles, so `-d` never starts them.
-const PANES: [(&str, &[&str], bool); 9] = [
+const PANES: [(&str, &[&str], bool); 8] = [
     ("grad-server", &["grad-server"], true),
     ("grad-trainer", &["grad-trainer"], true),
     ("grad-eval-worker", &["grad-eval-worker"], true),
     ("postgres", &["postgres"], true),
     ("seaweedfs", &["seaweedfs"], true),
-    ("valkey", &["valkey"], true),
     ("grad-dev-inference", &["grad-dev-inference"], false),
     ("grad-trainer-gpu", &["grad-trainer-gpu"], false),
     ("grafana", &["prometheus", "grafana"], false),
@@ -986,6 +985,7 @@ pub fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult
         )
         .env("GRAD_STORAGE_DIR", data_dir()?.join("native"))
         .env("GRAD_LOCAL_WORKER", "1")
+        .env("GRAD_SECRETS_KEY", &keys.secrets)
         .env("GRAD_DEV_MODELS", "1")
         .env("MIGRATE_ON_BOOT", "true")
         .env("DEFAULT_WORKSPACE_ID", "local");

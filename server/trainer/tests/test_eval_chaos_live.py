@@ -42,7 +42,7 @@ class EvalChaosLiveTest(unittest.TestCase):
         log = (self.server.dir / f"eval-worker-{tag}.log").open("wb")
         self.addCleanup(log.close)
         proc = subprocess.Popen(
-            [os.environ.get("NODE", "node"), "--import", "tsx", "src/main.ts", "worker", "--kinds", "eval"],
+            [os.environ.get("GRAD_TEST_NATIVE_SERVER", str(API_DIR.parents[1] / "target/debug/grad-server")), "worker", "--kinds", "eval"],
             cwd=API_DIR,
             env={
                 **os.environ,

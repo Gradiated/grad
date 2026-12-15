@@ -1,0 +1,103 @@
+use super::{Guard, Lease, Result, Store, StoreError};
+use serde_json::{json, Value};
+
+impl Store {
+    pub async fn claim_eval(&self, worker: &str, key: &str, seconds: i32) -> Result<Option<Value>> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let expired=tx.query("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,
+                last_error=CASE WHEN status='running' THEN 'Evaluation worker lease expired' ELSE 'Evaluation timed out waiting for client inputs' END
+            WHERE kind='eval' AND ((status='running' AND attempt>=max_attempts AND lease_expires_at<=now())
+            OR (status IN ('awaiting_outputs','awaiting_scores') AND updated_at<now()-interval '24 hours')) RETURNING id",&[]).await?;
+        for row in expired {
+            super::labels::settle(&tx, row.try_get(0)?).await?;
+        }
+        tx.execute(
+            "UPDATE grad_jobs SET worker_id=NULL,lease_expires_at=NULL
+             WHERE kind='eval' AND status='cancelled' AND lease_expires_at<=now()",
+            &[],
+        )
+        .await?;
+        let Some(id) = self.candidate(&tx, crate::limits::Pool::Eval).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let row=tx.query_one("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
+            lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
+            WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
+        let attempt = row.try_get(0)?;
+        tx.commit().await?;
+        drop(client);
+        self.eval_for_worker(
+            &id,
+            &Lease {
+                worker: worker.into(),
+                key: key.into(),
+                attempt,
+            },
+        )
+        .await
+        .map(Some)
+    }
+
+    pub async fn eval_for_worker(&self, id: &str, lease: &Lease) -> Result<Value> {
+        let row=self.client().await?.query_opt("SELECT to_jsonb(e) || jsonb_build_object(
+            'workspace_id',j.workspace_id,'status',j.status,'attempt',j.attempt,'lease_seconds',j.lease_seconds,
+            'lease_expires_at',j.lease_expires_at,'record_count',v.record_count)
+            FROM grad_jobs j JOIN grad_evals e USING (id)
+            JOIN grad_dataset_versions v ON v.dataset_id=e.dataset_id AND v.version=e.dataset_version
+            WHERE j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.status IN ('running','cancelled')
+              AND j.lease_expires_at>now()", &[&id,&lease.worker,&lease.key,&lease.attempt]).await?;
+        Ok(row.ok_or(StoreError::Conflict)?.try_get(0)?)
+    }
+
+    pub async fn eval_closed_by(&self, id: &str, lease: &Lease) -> Result<String> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND worker_key=$2 AND attempt=$3
+            AND kind='eval' AND worker_id IS NULL AND status NOT IN ('running','queued')",
+                &[&id, &lease.key, &lease.attempt],
+            )
+            .await?;
+        Ok(row.ok_or(StoreError::Conflict)?.try_get(0)?)
+    }
+
+    pub async fn release_cancelled_eval(&self, id: &str, lease: &Lease) -> Result<()> {
+        self.client().await?.execute("UPDATE grad_jobs SET worker_id=NULL,lease_expires_at=NULL
+            WHERE kind='eval' AND status='cancelled' AND id=$1 AND worker_key=$2 AND worker_id=$3 AND attempt=$4",
+            &[&id,&lease.key,&lease.worker,&lease.attempt]).await?;
+        Ok(())
+    }
+
+    pub async fn heartbeat_eval(
+        &self,
+        id: &str,
+        lease: &Lease,
+        seconds: Option<i32>,
+    ) -> Result<Value> {
+        let row=self.client().await?.query_opt(
+            "UPDATE grad_jobs SET lease_seconds=coalesce($5,lease_seconds),
+               lease_expires_at=now()+make_interval(secs=>coalesce($5,lease_seconds)::int),updated_at=now()
+             WHERE kind='eval' AND id=$1 AND worker_id=$2 AND worker_key=$3 AND attempt=$4
+               AND status IN ('running','cancelled') AND lease_expires_at>now()
+             RETURNING jsonb_build_object('status',status,'should_stop',status='cancelled',
+               'stop_reason',CASE WHEN status='cancelled' THEN 'cancelled' END,'lease_expires_at',lease_expires_at)",
+             &[&id,&lease.worker,&lease.key,&lease.attempt,&seconds]).await?;
+        Ok(row.ok_or(StoreError::Conflict)?.try_get(0)?)
+    }
+
+    pub async fn eval_done(&self, id: &str, lease: &Lease) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        Guard::Worker(lease).lock(&tx, id).await?;
+        let mut done = json!({});
+        for row in tx.query("SELECT o.model,jsonb_agg(o.task_index::int8*e.samples+o.sample_index)
+            FROM grad_eval_outputs o JOIN grad_evals e ON e.id=o.eval_id WHERE e.id=$1 GROUP BY o.model",&[&id]).await?{
+            done[row.try_get::<_,&str>(0)?]=row.try_get(1)?;
+        }
+        tx.commit().await?;
+        Ok(done)
+    }
+}

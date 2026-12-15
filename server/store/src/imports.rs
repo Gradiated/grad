@@ -1,0 +1,321 @@
+//! The shared job queue is also used for remote dataset and artifact imports.
+//! Parts stay invisible until the owning attempt finalizes the new version.
+use crate::{
+    blobs::hash, new_id, page::Filter, queue::job_blob, text, workspace_key, RunQuery, Store,
+    StoreError,
+};
+use serde_json::{json, Value};
+
+const IMPORT: &str = include_str!("import.sql");
+const ARTIFACT_IMPORT: &str = include_str!("artifact_import.sql");
+type Result<T> = std::result::Result<T, StoreError>;
+
+static BENCHMARKS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("benchmarks.json")).expect("benchmark catalog")
+});
+
+pub fn benchmark(name: &str) -> Option<Value> {
+    let b = BENCHMARKS.get(name)?;
+    Some(
+        json!({"kind":"hf","benchmark":name,"repo":b["repo"],"config":b["config"],"split":b["split"],"revision":b["revision"],"columns":{}}),
+    )
+}
+fn benchmark_metadata(name: &str) -> Option<Value> {
+    let b = BENCHMARKS.get(name)?;
+    Some(
+        json!({"benchmark":{"name":name,"repo":b["repo"],"config":b["config"],"split":b["split"],"revision":b["revision"]},
+        "rubric":[{"name":b["score"],"kind":"validator","weight":1,"validator":b["validator"]}]}),
+    )
+}
+
+fn integer(v: &Value, key: &str) -> Result<i32> {
+    v[key]
+        .as_u64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(StoreError::InvalidRecord)
+}
+fn digest(v: &Value, key: &str) -> Result<String> {
+    let s = text(v, key)?;
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok(s.into())
+}
+impl Store {
+    pub async fn queue_import(
+        &self,
+        ws: &str,
+        payload: &Value,
+        key: Option<&str>,
+    ) -> Result<Value> {
+        let artifact = payload.get("artifact").is_some();
+        let fingerprint = hash(payload.to_string());
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let row=tx.query_opt(
+            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
+             VALUES($1,$2,'import','queued',3,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
+            &[&new_id("imp"),&ws,&payload,&key,&fingerprint]).await?;
+        let id:String=match row{
+            Some(row)=>{
+                self.check_admission(&tx, ws, "import").await?;
+                row.try_get(0)?
+            },
+            None=>tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND kind='import'
+             AND ((idempotency_key=$2 AND request_hash=$3) OR (payload->>'dataset_id'=$4 AND payload->'source'->>'sha256'=$5 AND status<>'failed'))",
+                &[&ws,&key,&fingerprint,&payload["dataset_id"].as_str(),&payload["source"]["sha256"].as_str()]).await?.ok_or(StoreError::Conflict)?.try_get(0)?,
+        };
+        tx.commit().await?;
+        drop(client);
+        self.import_record(ws, &id, artifact)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+    pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
+        let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                &format!("{public} AND j.workspace_id=$1 AND j.id=$2"),
+                &[&ws, &id],
+            )
+            .await?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
+    }
+    pub async fn artifact_imports(&self, ws: &str, q: &RunQuery) -> Result<Value> {
+        self.page(ws, q, ARTIFACT_IMPORT, Filter::Status).await
+    }
+    pub async fn claim_import(&self, req: &Value) -> Result<Option<Value>> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
+        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
+              worker_key=NULL,worker_id=NULL,last_error='Import worker lease expired'
+            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now()",&[]).await?;
+        let Some(id) = self.candidate(&tx, crate::limits::Pool::Import).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        // Pin the readable version per attempt, including retries. Keep it
+        // outside the public source descriptor and any continuation job.
+        let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+1,worker_id=$1,worker_key=$2,
+              payload=CASE WHEN payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
+                'source_version',(SELECT ready_version FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id))
+                ELSE payload END,
+              lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
+             WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
+             &[&text(req,"worker_id")?,&text(req,"worker_key")?,&lease,&id]).await?;
+        tx.commit().await?;
+        let id: &str = row.try_get(0)?;
+        let ws: &str = row.try_get(1)?;
+        let attempt: i32 = row.try_get(2)?;
+        let deadline: Value = row.try_get(3)?;
+        let p: Value = row.try_get(4)?;
+        let mut job = json!({"id":id,"kind":"import","attempt":attempt,"lease_seconds":lease,"lease_expires_at":deadline,
+            "run":null,"dataset":null,"resume":null,"price_per_million_tokens":null,"max_cost_usd":null,
+            "eval":null,"artifact_import":null,"import":null});
+        if let Some(artifact) = p.get("artifact") {
+            job["artifact_import"] = json!({"id":id,"workspace_id":ws,"name":artifact["name"],"format":artifact["format"],
+                "source":artifact["source"],"base_model":artifact["base_model"],"provenance":artifact["provenance"]});
+        } else {
+            job["import"] = json!({"id":id,"workspace_id":ws,"dataset":p["dataset"],"connector":p["connector"],"source":p["source"]});
+        }
+        Ok(Some(job))
+    }
+    pub async fn import_lease(&self, id: &str, req: &Value) -> Result<String> {
+        let row=self.client().await?.query_opt("SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
+            AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()",
+            &[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)?;
+        Ok(row.try_get(0)?)
+    }
+    pub async fn import_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
+        let row=self.client().await?.query_opt("UPDATE grad_jobs SET lease_expires_at=now()+make_interval(secs=>lease_seconds),updated_at=now()
+            WHERE id=$1 AND kind='import' AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()
+            RETURNING to_jsonb(lease_expires_at)",&[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)?;
+        Ok(
+            json!({"status":"running","lease_expires_at":row.try_get::<_,Value>(0)?,"should_stop":false,"stop_reason":null}),
+        )
+    }
+    pub async fn import_part(&self, id: &str, req: &Value) -> Result<Value> {
+        let ws = self.import_lease(id, req).await?;
+        let attempt = integer(req, "attempt")?;
+        let key = job_blob(&ws, id, attempt, &digest(req, "upload_id")?);
+        let size = self.objects()?.head(&key).await? as i64;
+        let scores: Vec<String> =
+            serde_json::from_value(req.get("detected_scores").cloned().unwrap_or(json!([])))
+                .map_err(|_| StoreError::InvalidRecord)?;
+        let count = i64::from(integer(req, "count")?);
+        let rows = i64::from(integer(req, "records")?);
+        let updates = req["score_updates"].as_i64().unwrap_or_default();
+        if size < 8 || count > rows || updates < 0 || updates > rows || scores.len() > 1000 {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let job = lock(&tx, id, req).await?;
+        let data: Value = job.try_get("payload")?;
+        let n=tx.execute("INSERT INTO grad_dataset_parts (dataset_id,job_id,attempt,batch,key,count,resets,sha256,bytes,format,rows,updates,score_names,min_ts,max_ts,created_at,source_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,$11,$12,$13::text::timestamptz,$14::text::timestamptz,now(),$15)
+            ON CONFLICT(job_id,attempt,batch) DO NOTHING",
+            &[&text(&data,"dataset_id")?,&id,&attempt,&integer(req,"seq")?,&key,&count,&req["resets"].as_bool().unwrap_or(false),
+            &digest(req,"sha256")?,&size,&rows,&updates,&scores,&req["min_ts"].as_str(),&req["max_ts"].as_str(),&data["source"]["source_id"].as_str()]).await?;
+        tx.commit().await?;
+        Ok(json!({"staged":n==1}))
+    }
+
+    pub async fn import_complete(&self, id: &str, req: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let job = lock(&tx, id, req).await?;
+        let ws: &str = job.try_get("workspace_id")?;
+        let mut payload: Value = job.try_get("payload")?;
+        let artifact = payload.get("artifact").is_some();
+        let attempt = integer(req, "attempt")?;
+        let mut status = text(req, "status")?;
+        match status {
+            "completed" if artifact => {
+                let sha = digest(req, "upload_id")?;
+                let key = job_blob(ws, id, attempt, &sha);
+                let bytes = self.objects()?.head(&key).await? as i64;
+                let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
+                self.objects()?.copy(&key, &dest).await?;
+                if payload["artifact"]["source"]["kind"] == "hf" {
+                    let uri = text(&req["manifest"]["provenance"], "uri")?;
+                    let repo = text(&payload["artifact"]["source"], "repo")?;
+                    let revision = uri
+                        .strip_prefix(&format!("hf://{repo}@"))
+                        .filter(|s| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                        .ok_or(StoreError::InvalidRecord)?;
+                    payload["artifact"]["source"]["revision"] = json!(revision);
+                }
+                let release = crate::artifacts::register_import(
+                    &tx,
+                    ws,
+                    &payload["artifact"],
+                    &req["manifest"],
+                    &dest,
+                    &sha,
+                    bytes,
+                )
+                .await?;
+                payload["artifact"]["artifact_id"] = json!(release);
+            }
+            "completed" => {
+                let ds = text(&payload, "dataset_id")?.to_owned();
+                let row=tx.query_one("SELECT version,record_count FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR UPDATE",&[&ds,&ws]).await?;
+                let mut version: i32 = row.try_get(0)?;
+                if payload["source"]["kind"] == "provider" {
+                    // Hold both locks through publication and watermark advancement,
+                    // including no-op syncs. Never accept a newer client-supplied pin.
+                    tx.query_opt("SELECT 1 FROM grad_sources WHERE workspace_id=$1 AND id=$2 AND sync_job_id=$3 AND dataset_id=$4 FOR UPDATE",
+                        &[&ws,&text(&payload["source"],"source_id")?,&id,&ds]).await?.ok_or(StoreError::SourceRemoved)?;
+                    let reported = req["import_summary"].get("dataset_version");
+                    let pinned = payload.get("source_version").or(reported);
+                    if pinned != Some(&json!(version))
+                        || reported.is_some_and(|v| Some(v) != pinned)
+                    {
+                        return Err(StoreError::SourceDatasetChanged);
+                    }
+                }
+                let parts=tx.query("SELECT batch,key,resets,count,score_names FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch",&[&id,&attempt]).await?;
+                let mut count = 0i64;
+                let mut scores = std::collections::BTreeSet::<String>::new();
+                let mut reset = false;
+                for (i, p) in parts.iter().enumerate() {
+                    if p.try_get::<_, i32>(0)? != i as i32 {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                    if p.try_get::<_, bool>(2)? {
+                        count = 0;
+                        reset = true;
+                    }
+                    count += p.try_get::<_, i64>(3)?;
+                    scores.extend(p.try_get::<_, Vec<String>>(4)?);
+                }
+                if !parts.is_empty() {
+                    let mut records = if reset {
+                        Vec::new()
+                    } else {
+                        self.load_parts(&tx, ws, &ds, version).await?
+                    };
+                    for p in &parts {
+                        if p.try_get::<_, bool>(2)? {
+                            records.clear();
+                        }
+                        let bytes = self.objects()?.get(p.try_get(1)?).await?;
+                        records.extend(crate::segments::decode(bytes).await?);
+                    }
+                    let merged = crate::segments::merge(records);
+                    let total = merged.len() as i64;
+                    version += 1;
+                    tx.execute("UPDATE grad_dataset_parts SET version=$3 WHERE job_id=$1 AND attempt=$2 AND version IS NULL",&[&id,&attempt,&version]).await?;
+                    tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&ds,&version,&total]).await?;
+                    tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at) VALUES($1,$2,'ready',$3,now(),now())",&[&ds,&version,&total]).await?;
+                }
+                if let Some(metadata) = payload["source"]["benchmark"]
+                    .as_str()
+                    .and_then(benchmark_metadata)
+                {
+                    tx.execute(
+                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                        &[&ds, &metadata],
+                    )
+                    .await?;
+                }
+                payload["imported_count"] = json!(count);
+                payload["dataset_version"] = json!((!parts.is_empty()).then_some(version));
+                payload["detected_scores"] = json!(scores);
+                for field in ["dropped_count", "drop_reasons", "sync"] {
+                    if let Some(v) = req["import_summary"].get(field) {
+                        payload[field] = v.clone();
+                    }
+                }
+            }
+            "abandoned" => {
+                status = if attempt < job.try_get::<_, i32>("max_attempts")? {
+                    "queued"
+                } else {
+                    "failed"
+                }
+            }
+            "failed" => {
+                if artifact {
+                    payload["artifact"]["error_code"] = req["error_code"].clone();
+                }
+            }
+            _ => return Err(StoreError::InvalidRecord),
+        }
+        tx.execute("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+             updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
+             &[&id,&status,&payload,&req["error"].as_str()]).await?;
+        crate::sources::finish_sync(&tx, ws, id, &payload, req, status).await?;
+        tx.commit().await?;
+        drop(client);
+        let public = self.import_record(ws, id, artifact).await?;
+        let mut result = json!({"kind":"import","status":status,"run":null,"artifact":null,"import":null,"artifact_import":null});
+        if artifact {
+            if let Some(reference) = payload["artifact"]["artifact_id"].as_str() {
+                result["artifact"] = json!(self.artifact(ws, reference).await?);
+            }
+            result["artifact_import"] = json!(public);
+        } else {
+            result["import"] = json!(public);
+        }
+        Ok(result)
+    }
+}
+
+async fn lock(
+    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    id: &str,
+    req: &Value,
+) -> Result<deadpool_postgres::tokio_postgres::Row> {
+    tx.query_opt("SELECT workspace_id,payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
+          AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
+          &[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)
+}

@@ -249,6 +249,7 @@ describe("migrations 0026 and 0027: workspace secrets become integrations", () =
         "0028",
         "0029",
         "0030",
+        "0031",
       ]);
     } finally {
       await after.end();
@@ -538,6 +539,7 @@ describe("migration 0027: integration statuses", () => {
         "0028",
         "0029",
         "0030",
+        "0031",
       ]);
       const rows = await pool.query<{ id: string; status: string }>(
         `SELECT id, status FROM "${schema}".grad_integrations ORDER BY id`,

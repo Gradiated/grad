@@ -326,3 +326,36 @@ fn router_reports_missing_fallback_scores_and_session_skew() {
     req["recipe"]["fallback"] = json!("not-a-candidate");
     assert!(plan(&req, &rows, 1).is_err());
 }
+
+#[test]
+fn off_policy_prices_only_the_student_and_never_reserves_a_teacher_gpu() {
+    let mut req = request(json!({"kind":"distill","model":"test/tiny-qwen3",
+        "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}));
+    req["split"] = json!({"eval_fraction":0});
+    let records = [json!({"prompt":"What is two?"})];
+    assert!(plan(&req, &records, 2).unwrap_err().is_unsupported());
+    let p = grad_core::plan_with_labels(req, &records, 2).unwrap();
+    assert!(p["teacher"].is_null());
+    assert_eq!(p["cost_breakdown"]["teacher_usd"], 0.);
+    assert_eq!(
+        p["resolved_config"]["recipe_params"]["rollout"],
+        json!({"kind":"off_policy","max_new_tokens":8})
+    );
+    assert!(p["resolved_config"]["recipe_params"]["teacher_token_weight"].is_null());
+    let model = models(true)
+        .into_iter()
+        .find(|m| m["id"] == "test/tiny-qwen3")
+        .unwrap();
+    assert_eq!(p["min_gpu_memory_gb"], model["min_gpu_memory_gb"]);
+}
+
+#[test]
+fn label_recipes_reject_incompatible_settings() {
+    for recipe in [
+        json!({"kind":"distill","model":"test/tiny-qwen3","teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":"auto"}}),
+        json!({"kind":"router","model":"test/tiny-qwen3","models":["a","b"],"rubric":[{"kind":"validator","validator":"non_empty"}],"score_range":[1,5]}),
+    ] {
+        let err = grad_core::plan_with_labels(request(recipe), &[record()], 2).unwrap_err();
+        assert!(!err.is_unsupported());
+    }
+}

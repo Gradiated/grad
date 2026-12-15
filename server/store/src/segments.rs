@@ -1,0 +1,344 @@
+//! Interoperability with the trainer's grad.dataset/2 Parquet segments. Keep
+//! multiplicity until after ingestion ordering: updates may precede content.
+use crate::{blobs::hash, StoreError};
+use arrow_array::{
+    builder::{Float64Builder, ListBuilder, MapBuilder, StringBuilder},
+    ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt64Array,
+};
+use md5::{Digest, Md5};
+use parquet::{
+    arrow::ArrowWriter,
+    basic::Compression,
+    file::{
+        properties::WriterProperties,
+        reader::{FileReader, SerializedFileReader},
+    },
+};
+use serde_json::{json, Map, Value};
+use std::{collections::HashMap, sync::Arc};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+type Result<T> = std::result::Result<T, StoreError>;
+fn bad<E>(_: E) -> StoreError {
+    StoreError::InvalidRecord
+}
+
+pub async fn decode(bytes: Vec<u8>) -> Result<Vec<Value>> {
+    tokio::task::spawn_blocking(move || parquet_rows(bytes))
+        .await
+        .map_err(bad)?
+}
+
+pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
+    let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).map_err(bad)?;
+    let mut rows = Vec::new();
+    for row in file.get_row_iter(None).map_err(bad)? {
+        let row = row.map_err(bad)?.to_json_value();
+        if row.get("id_hash").is_none() || row.get("payload").is_none() {
+            rows.push((rows.len() as i64, row));
+            continue;
+        }
+        let mut record: Value = match row["payload"].as_str() {
+            Some(s) => serde_json::from_str(s).map_err(bad)?,
+            None => json!({}),
+        };
+        if !record.is_object() || !row["id"].is_string() {
+            return Err(StoreError::InvalidRecord);
+        }
+        record["id"] = row["id"].clone();
+        if !row["scores"].is_null() {
+            record["scores"] = row["scores"].clone();
+        }
+        if let Some(output) = row["expected_output"].as_str() {
+            record["expected_output"] = serde_json::from_str(output).map_err(bad)?;
+        }
+        let mut metadata = Map::new();
+        if let Some(entries) = row["metadata"].as_object() {
+            for (k, v) in entries {
+                metadata.insert(
+                    k.clone(),
+                    serde_json::from_str(v.as_str().ok_or(StoreError::InvalidRecord)?)
+                        .map_err(bad)?,
+                );
+            }
+        }
+        if row["kind"] == "update" {
+            metadata.insert("score_update".into(), true.into());
+        }
+        if let Some(filter) = row["score_filter"].as_str() {
+            metadata.insert(
+                "score_filter".into(),
+                serde_json::from_str(filter).map_err(bad)?,
+            );
+        }
+        if !metadata.is_empty() || row["metadata"].is_object() {
+            record["metadata"] = Value::Object(metadata);
+        }
+        rows.push((row["seq"].as_i64().unwrap_or(rows.len() as i64), record));
+    }
+    rows.sort_by_key(|r| r.0);
+    Ok(rows.into_iter().map(|(_, record)| record).collect())
+}
+
+pub(crate) fn admitted(row: &Value) -> bool {
+    let f = &row["metadata"]["score_filter"];
+    if f["provider_pending"] == true {
+        return false;
+    }
+    let empty = Map::new();
+    let scores = row["scores"].as_object().unwrap_or(&empty);
+    if f["has_feedback"] == true && scores.is_empty() && row["expected_output"].is_null() {
+        return false;
+    }
+    match &f["min_score"] {
+        Value::Number(n) => !scores.is_empty() && scores.values().all(|v| v.as_f64() >= n.as_f64()),
+        Value::Object(mins) => mins
+            .iter()
+            .all(|(k, n)| n.is_number() && scores.get(k).and_then(Value::as_f64) >= n.as_f64()),
+        _ => true,
+    }
+}
+
+pub(crate) fn merge(rows: Vec<Value>) -> Vec<Value> {
+    merge_for_source(rows)
+        .into_iter()
+        .filter(admitted)
+        .map(|mut row| {
+            if let Some(m) = row.get_mut("metadata").and_then(Value::as_object_mut) {
+                for k in [
+                    "score_update",
+                    "score_filter",
+                    "dataset_reset",
+                    "_grad_provider_revisions",
+                    "_grad_provider_project",
+                    "_grad_source_id",
+                    "_grad_source_filter",
+                ] {
+                    m.remove(k);
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+// The source reconciler needs hidden rows and provider revision information.
+// Public reads filter them only after merging deltas and score updates.
+pub(crate) fn merge_for_source(rows: Vec<Value>) -> Vec<Value> {
+    let mut by_id = HashMap::<String, (usize, Value)>::new();
+    for (index, mut row) in rows.into_iter().enumerate() {
+        if !row.is_object() {
+            continue;
+        }
+        let id = row["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("rec_{}", &hash(format!("{index}:{row}"))[..16]));
+        let (position, old) = by_id.entry(id.clone()).or_insert((usize::MAX, json!({})));
+        let mut scores = old.get_mut("scores").map(Value::take).unwrap_or_default();
+        if let Some(delta) = row.get_mut("scores").and_then(Value::as_object_mut) {
+            if !scores.is_object() {
+                scores = json!({});
+            }
+            if let Some(map) = scores.as_object_mut() {
+                map.append(delta);
+            }
+        }
+        if row["expected_output"].is_null() && !old["expected_output"].is_null() {
+            row["expected_output"] = old["expected_output"].take();
+        }
+        if row["metadata"]["score_update"] == true {
+            if !row["expected_output"].is_null() {
+                old["expected_output"] = row["expected_output"].take();
+            }
+        } else {
+            *position = index;
+            row["id"] = id.into();
+            *old = row;
+        }
+        if scores.is_object() {
+            old["scores"] = scores;
+        }
+    }
+    let mut rows: Vec<_> = by_id
+        .into_values()
+        .filter(|(i, _)| *i != usize::MAX)
+        .collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
+    let mut ids = StringBuilder::new();
+    let mut hashes = Vec::new();
+    let mut ts = Vec::new();
+    let mut tags = ListBuilder::new(StringBuilder::new());
+    let mut scores = MapBuilder::new(None, StringBuilder::new(), Float64Builder::new());
+    let mut metadata = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    let mut filters = StringBuilder::new();
+    let mut expected = StringBuilder::new();
+    let mut payloads = StringBuilder::new();
+    for record in records {
+        let id = record["id"].as_str().ok_or(StoreError::InvalidRecord)?;
+        ids.append_value(id);
+        hashes.push(u64::from_be_bytes(
+            Md5::digest(id.as_bytes())[..8].try_into().map_err(bad)?,
+        ));
+        ts.push(
+            record["timestamp"]
+                .as_str()
+                .and_then(|v| OffsetDateTime::parse(v, &Rfc3339).ok())
+                .map(|v| (v.unix_timestamp_nanos() / 1000) as i64),
+        );
+        let m = &record["metadata"];
+        if let Some(values) = m["tags"]
+            .as_array()
+            .filter(|a| a.iter().all(Value::is_string))
+        {
+            for v in values {
+                tags.values().append_option(v.as_str());
+            }
+            tags.append(true);
+        } else {
+            tags.append(false);
+        }
+        if let Some(map) = record["scores"].as_object() {
+            for (k, v) in map {
+                scores.keys().append_value(k);
+                scores
+                    .values()
+                    .append_value(v.as_f64().ok_or(StoreError::InvalidRecord)?);
+            }
+        }
+        scores.append(record["scores"].is_object()).map_err(bad)?;
+        if let Some(map) = m.as_object() {
+            for (k, v) in map {
+                if !matches!(
+                    k.as_str(),
+                    "score_filter" | "score_update" | "dataset_reset"
+                ) {
+                    metadata.keys().append_value(k);
+                    metadata.values().append_value(v.to_string());
+                }
+            }
+        }
+        metadata.append(m.is_object()).map_err(bad)?;
+        filters.append_option(m.get("score_filter").map(Value::to_string));
+        expected.append_option(record.get("expected_output").map(Value::to_string));
+        let mut payload = record.as_object().ok_or(StoreError::InvalidRecord)?.clone();
+        for key in ["id", "scores", "expected_output", "metadata"] {
+            payload.remove(key);
+        }
+        payloads.append_option((!payload.is_empty()).then(|| Value::Object(payload).to_string()));
+    }
+    let mut cols: Vec<(&str, ArrayRef, bool)> = vec![
+        ("id", Arc::new(ids.finish()), false),
+        ("id_hash", Arc::new(UInt64Array::from(hashes)), false),
+    ];
+    if !export {
+        cols.push((
+            "seq",
+            Arc::new(Int64Array::from_iter_values(0..records.len() as i64)),
+            false,
+        ));
+        cols.push((
+            "kind",
+            Arc::new(StringArray::from_iter_values(records.iter().map(|r| {
+                if r["metadata"]["score_update"] == true {
+                    "update"
+                } else {
+                    "record"
+                }
+            }))),
+            false,
+        ));
+    }
+    cols.push((
+        "ts",
+        Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+        true,
+    ));
+    for field in ["session_id", "source"] {
+        cols.push((
+            field,
+            Arc::new(StringArray::from_iter(
+                records.iter().map(|r| r[field].as_str()),
+            )),
+            true,
+        ));
+    }
+    cols.push(("tags", Arc::new(tags.finish()), true));
+    cols.push(("scores", Arc::new(scores.finish()), true));
+    cols.push(("metadata", Arc::new(metadata.finish()), true));
+    cols.push(("score_filter", Arc::new(filters.finish()), true));
+    cols.push(("expected_output", Arc::new(expected.finish()), true));
+    cols.push(("payload", Arc::new(payloads.finish()), true));
+    let batch = RecordBatch::try_from_iter_with_nullable(cols).map_err(bad)?;
+    let mut schema = batch.schema().as_ref().clone();
+    schema
+        .metadata
+        .insert("grad.format".into(), "grad.dataset/2".into());
+    batch.with_schema(Arc::new(schema)).map_err(bad)
+}
+
+pub(crate) fn encode(records: &[Value], export: bool) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(Default::default()))
+        .build();
+    let mut chunks = records.chunks(16384);
+    let first = columns(chunks.next().unwrap_or_default(), export)?;
+    let mut writer = ArrowWriter::try_new(&mut buf, first.schema(), Some(props)).map_err(bad)?;
+    writer.write(&first).map_err(bad)?;
+    for chunk in chunks {
+        writer.write(&columns(chunk, export)?).map_err(bad)?;
+    }
+    writer.close().map_err(bad)?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trainer_and_store_read_each_others_parquet() {
+        let Some(python) = std::env::var_os("GRAD_TEST_PYTHON") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let data = vec![
+            json!({"id":"r","prompt":"Hello","completion":"Hi","metadata":{"tags":["a"],"more":{"k":2}},"scores":{"a":1.0}}),
+        ];
+        let path = tmp.path().join("input.parquet");
+        std::fs::write(&path, encode(&data, false).unwrap()).unwrap();
+        let output = tmp.path().join("output.parquet");
+        let result=std::process::Command::new(python)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"),"/../trainer"))
+            .arg("-c").arg(r#"import sys, json
+from pathlib import Path
+from grad_trainer import segments
+records=segments.read_records(sys.argv[1])
+assert records==json.loads(sys.argv[3])
+segments.write_table(segments.rows_table([segments.record_to_row(r,n) for n,r in enumerate(records)]),Path(sys.argv[2]),sorted_by_hash=False)"#)
+            .arg(path).arg(&output).arg(json!(data).to_string()).status().unwrap();
+        assert!(result.success());
+        assert_eq!(parquet_rows(std::fs::read(output).unwrap()).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn parquet_round_trip_keeps_nested_values_and_updates() {
+        let records = vec![
+            json!({"id":"a","prompt":"ok","metadata":{"x":[1,2],"tags":["a"]},"scores":{"a":1.0}}),
+            json!({"id":"b","completion":"x"}),
+            json!({"id":"a","metadata":{"score_update":true},"scores":{"b":2.0}}),
+        ];
+        let decoded = decode(encode(&records, false).unwrap()).await.unwrap();
+        assert_eq!(decoded, records);
+        let merged = merge(decoded);
+        assert_eq!(merged[0]["scores"], json!({"a":1.0,"b":2.0}));
+        assert_eq!(
+            decode(encode(&merged, true).unwrap()).await.unwrap(),
+            merged
+        );
+    }
+}

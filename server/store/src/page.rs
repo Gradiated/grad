@@ -59,6 +59,7 @@ pub(crate) enum Filter<'a> {
     Any,
     Status,
     Import,
+    Provider(Option<&'a str>),
     Name(Option<&'a str>),
 }
 
@@ -102,6 +103,10 @@ impl Store {
             Filter::Status | Filter::Import if !query.status.is_empty() => {
                 args.push(&query.status);
                 "AND j.status = ANY($6::text[])"
+            }
+            Filter::Provider(Some(provider)) => {
+                args.push(provider);
+                "AND j.provider=$6"
             }
             Filter::Name(Some(name)) => {
                 args.push(name);

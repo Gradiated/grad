@@ -64,3 +64,24 @@ impl Store {
         Ok(json!({"by_status": counts, "total":total}))
     }
 }
+
+impl Store {
+    pub async fn run_examples(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<(Option<Value>, Option<String>), StoreError> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT e.examples,r.eval_report->>'fallback_model'
+          FROM grad_runs r JOIN grad_jobs j USING(id) LEFT JOIN grad_run_examples e ON e.run_id=r.id
+          WHERE j.workspace_id=$1 AND j.id=$2",
+                &[&workspace, &id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+}

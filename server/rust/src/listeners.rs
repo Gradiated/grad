@@ -1,0 +1,107 @@
+use crate::ServerError;
+use axum::Router;
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+/// Keep the listener accepting traffic while the load balancer removes this
+/// replica, then give requests a bounded interval to finish (including SSE).
+pub(crate) async fn serve(
+    public: (TcpListener, Router),
+    auxiliary: [(&'static str, Option<(u16, Router)>); 2],
+    draining: Arc<AtomicBool>,
+    grace: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServerError> {
+    let addr = public.0.local_addr()?;
+    let mut listeners = JoinSet::new();
+    let (close, signal) = watch::channel(false);
+    let mut launch = |listener, app: Router| {
+        let mut signal = signal.clone();
+        listeners.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = signal.changed().await;
+                })
+                .await
+        });
+    };
+    for (name, listener) in auxiliary {
+        if let Some((port, routes)) = listener {
+            let private = TcpListener::bind((addr.ip(), port)).await?;
+            eprintln!("grad-server {name} listener at {}", private.local_addr()?);
+            launch(private, routes);
+        }
+    }
+    launch(public.0, public.1);
+    eprintln!("grad-server listening at {addr}");
+    tokio::select! {
+        result=listeners.join_next()=>{
+            if let Some(result)=result{result.map_err(std::io::Error::other)??;}
+            return Ok(())
+        },
+        _=shutdown=>(),
+    }
+    draining.store(true, Ordering::Release);
+    sleep(grace).await;
+    close.send_replace(true);
+    let finish = async {
+        while let Some(joined) = listeners.join_next().await {
+            joined.map_err(std::io::Error::other)??;
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(20), finish)
+        .await
+        .unwrap_or(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn shutdown_marks_unready_before_stopping_the_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let draining = Arc::new(AtomicBool::new(false));
+        let flag = draining.clone();
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(move || async move { flag.load(Ordering::Acquire).to_string() }),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve(
+            (listener, router),
+            [("a", None), ("b", None)],
+            draining.clone(),
+            Duration::from_millis(300),
+            async move { stopped.await.unwrap() },
+        ));
+        let url = format!("http://{addr}");
+        assert_eq!(
+            reqwest::get(&url).await.unwrap().text().await.unwrap(),
+            "false"
+        );
+        stop.send(()).unwrap();
+        while !draining.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            reqwest::get(&url).await.unwrap().text().await.unwrap(),
+            "true"
+        );
+        server.await.unwrap().unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
+}

@@ -522,3 +522,597 @@ async fn dashboard_pages_filter_status_and_redact_internal_fields() {
     drop(client);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let data = vec![json!({"id":"r","prompt":"one","scores":{"a":1.0},"raw":{"source":"test"}})];
+    s.push_records("a", "train", &data, json!({"k":1}), Some("first"))
+        .await
+        .unwrap();
+    let update = json!({"id":"r","scores":{"b":2.0},"metadata":{"score_update":true}});
+    let merged = s
+        .push_records(
+            "a",
+            "train",
+            &[update],
+            json!({"other":true}),
+            Some("second"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged["metadata"], json!({"k":1,"other":true}));
+    assert_eq!(merged["record_count"], 1);
+    let version = s
+        .versions("a", "train", &RunQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(version["data"][0]["kind"], "score");
+    assert_eq!(version["data"][1]["kind"], "push");
+    assert_eq!(version["data"][2]["kind"], "created");
+    let snapshot = s
+        .dataset_records("a", "train", Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.records, data);
+    let plan = s.dataset_plan("a", &snapshot.id, 2).await.unwrap();
+    let key = plan["base"][0]["key"].as_str().unwrap();
+    let rows = decode_segment(s.objects().unwrap().get(key).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["scores"], json!({"a":1.0,"b":2.0}));
+    let export = s
+        .create_export("a", snapshot, "parquet", false)
+        .await
+        .unwrap();
+    let id = export["id"].as_str().unwrap();
+    assert!(s.export("b", "train", id).await.unwrap().is_none());
+    let key = export["files"][0]["key"].as_str().unwrap();
+    let rows = decode_segment(s.objects().unwrap().get(key).await.unwrap())
+        .await
+        .unwrap();
+    assert!(rows[0].get("raw").is_none());
+    assert_eq!(rows[0]["scores"], json!({"a":1.0}));
+    let view = json!({"source":"train","version":2,"filter":{"ids":[]}});
+    let (fresh, empty) = s.save_view("a", "empty", &view, &[]).await.unwrap();
+    assert!(fresh);
+    assert_eq!(empty["record_count"], 0);
+    assert!(!s.save_view("a", "empty", &view, &[]).await.unwrap().0);
+    assert!(!s.delete_dataset("b", "empty").await.unwrap());
+    assert!(s.delete_dataset("a", "empty").await.unwrap());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn import_worker_can_only_publish_parts_from_its_own_lease() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "remote", &json!({})).await.unwrap();
+    let payload = json!({"dataset":"remote","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let job = s
+        .queue_import("a", &payload, Some("push_remote"))
+        .await
+        .unwrap();
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(
+        s.queue_import("a", &payload, Some("push_remote"))
+            .await
+            .unwrap()["id"],
+        id
+    );
+    let mut request =
+        json!({"worker_key":"test-key","worker_id":"test-worker","lease_seconds":120});
+    let claim = s.claim_import(&request).await.unwrap().unwrap();
+    assert_eq!(claim["import"]["id"], id);
+    request["attempt"] = json!(1);
+    assert_eq!(
+        s.import_heartbeat(id, &request).await.unwrap()["status"],
+        "running"
+    );
+    let rows = vec![json!({"id":"one","prompt":"train","completion":"yes"})];
+    let bytes = segments::encode(&rows, false).unwrap();
+    let sha = blobs::hash(&bytes);
+    let key = crate::queue::job_blob("a", id, 1, &sha);
+    s.objects().unwrap().put(&key, bytes).await.unwrap();
+    let mut part = json!({"worker_key":"wrong","worker_id":"test-worker","attempt":1,"seq":0,"sha256":sha,"upload_id":sha,"count":1,"records":1});
+    assert!(matches!(
+        s.import_part(id, &part).await,
+        Err(StoreError::Conflict)
+    ));
+    part["worker_key"] = request["worker_key"].clone();
+    assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], true);
+    assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], false);
+    assert_eq!(
+        s.dataset("a", "remote").await.unwrap().unwrap()["record_count"],
+        0
+    );
+    request["status"] = json!("completed");
+    let result = s.import_complete(id, &request).await.unwrap();
+    assert_eq!(result["import"]["dataset_version"], 1);
+    assert_eq!(
+        s.dataset_records("a", "remote", Some(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .records,
+        rows
+    );
+    assert!(matches!(
+        s.import_heartbeat(id, &request).await,
+        Err(StoreError::Conflict)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn media_and_environments_use_scoped_immutable_objects() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let value = b"\x89PNG\r\n\x1a\n".to_vec();
+    let item = s
+        .save_media("a", "image", "image/png", value.clone())
+        .await
+        .unwrap();
+    assert!(item.get("storage_key").is_none());
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(
+        s.save_media("a", "image", "image/png", value)
+            .await
+            .unwrap()["id"],
+        id
+    );
+    assert!(s.media("b", id).await.unwrap().is_none());
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (name, data) in [
+        ("task.toml", "[agent]\ntimeout_sec=15"),
+        ("instruction.md", "Example task"),
+        ("tests/test.txt", "Private verifier"),
+        ("environment/compose.yml", "services: {}"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, name, data.as_bytes()).unwrap();
+    }
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    for version in ["v1", "v2"] {
+        let env = s
+            .create_environment("a", "sample", None, None, json!({}), bytes.clone())
+            .await
+            .unwrap();
+        assert_eq!(env["format"], "harbor");
+        assert_eq!(env["version"], version);
+        assert!(env["requires_compose"].as_bool().unwrap());
+        assert_eq!(env["tasks_meta"][0]["timeout_s"].as_f64(), Some(15.0));
+        assert!(!env.to_string().contains("Private verifier"));
+    }
+    let (env, key) = s.environment("a", "sample@latest").await.unwrap().unwrap();
+    assert_eq!(env["version"], "v2");
+    assert_eq!(s.objects().unwrap().get(&key).await.unwrap(), bytes);
+    assert!(s.environment("b", "sample").await.unwrap().is_none());
+    assert!(s
+        .delete_environment("a", env["id"].as_str().unwrap())
+        .await
+        .unwrap());
+    assert_eq!(
+        s.environments("a", &RunQuery::default(), Some("sample"))
+            .await
+            .unwrap()["data"][0]["version"],
+        "v1"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn stale_source_attempt_cannot_publish_staged_rows_or_advance_checkpoint() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let input = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = s.add_source("a", "traces", &input, None).await.unwrap();
+    let source_id = source["id"].as_str().unwrap();
+    let job = s.sync_source("a", source_id, json!({})).await.unwrap();
+    let id = job["id"].as_str().unwrap();
+    let mut req = json!({"worker_id":"test","worker_key":"test","attempt":1});
+    s.claim_import(&req).await.unwrap().unwrap();
+    let bytes = segments::encode(&[json!({"id":"x","prompt":"stale"})], false).unwrap();
+    let sha = blobs::hash(&bytes);
+    let key = crate::queue::job_blob("a", id, 1, &sha);
+    s.objects().unwrap().put(&key, bytes).await.unwrap();
+    let part = json!({"worker_id":"test","worker_key":"test","attempt":1,"seq":0,"sha256":sha,"upload_id":sha,"count":1,"records":1});
+    s.import_part(id, &part).await.unwrap();
+    let current = vec![json!({"id":"x","prompt":"current"})];
+    s.push_records("a", "traces", &current, json!({}), None)
+        .await
+        .unwrap();
+    req["status"] = json!("completed");
+    // A worker cannot override its pin with a newer version.
+    req["import_summary"] = json!({"dataset_version":1,"watermark":{"next":"bad"}});
+    assert!(matches!(
+        s.import_complete(id, &req).await,
+        Err(StoreError::SourceDatasetChanged)
+    ));
+    let spec = s.source_worker_spec("a", id).await.unwrap();
+    assert_eq!(spec["dataset_version"], 0);
+    assert!(spec["watermark"].is_null());
+    assert_eq!(
+        s.dataset_records("a", "traces", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .records,
+        current
+    );
+    s.delete_source("a", source_id).await.unwrap();
+    assert!(matches!(
+        s.import_complete(id, &req).await,
+        Err(StoreError::SourceRemoved)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_dataset_retries_do_not_count_as_source_failures() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let input = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = s.add_source("a", "traces", &input, None).await.unwrap();
+    let id = source["id"].as_str().unwrap();
+    let job = s.sync_source("a", id, json!({"full":true})).await.unwrap();
+    for attempt in 1..=3 {
+        let req = json!({"worker_id":"test","worker_key":"test","attempt":attempt,"status":"abandoned","error_code":"source_dataset_busy"});
+        s.claim_import(&req).await.unwrap().unwrap();
+        let result = s
+            .import_complete(job["id"].as_str().unwrap(), &req)
+            .await
+            .unwrap();
+        assert_eq!(
+            result["status"],
+            if attempt < 3 { "queued" } else { "failed" }
+        );
+    }
+    assert_eq!(s.source("a", id).await.unwrap()["consecutive_failures"], 0);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn source_sync_queue_is_serialized_and_checkpoints_stay_private() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let ws = "workspace";
+    let sealed = sources::Sealed {
+        key_id: "key".into(),
+        nonce: vec![0; 12],
+        ciphertext: vec![1; 32],
+    };
+    let integration = store
+        .insert_integration(
+            ws,
+            "int_fixture",
+            None,
+            "langsmith",
+            "https://example.test",
+            Some(&sealed),
+        )
+        .await
+        .unwrap();
+    assert_eq!(integration["status"], "pending");
+    assert!(integration.get("secret_name").is_none());
+    assert_eq!(
+        store
+            .integrations(ws, Some("langsmith"), &RunQuery::default())
+            .await
+            .unwrap()["data"][0],
+        integration
+    );
+    assert!(store
+        .integration("other", "langsmith")
+        .await
+        .unwrap()
+        .is_none());
+    let binding = store.binding(ws, "int_fixture").await.unwrap();
+    store.check_integration(ws, &binding, None).await.unwrap();
+    assert!(matches!(
+        store
+            .rotate_integration(ws, &binding, "https://changed.example", None)
+            .await,
+        Err(StoreError::Conflict)
+    ));
+    let input = json!({"provider":{"kind":"langsmith","integration":"langsmith","integration_id":"int_fixture","filters":{}},"schedule":"*/5 * * * *"});
+    let (source, replayed) = store
+        .add_source(ws, "traces", &input, Some("replay"))
+        .await
+        .unwrap();
+    assert!(!replayed);
+    assert!(
+        store
+            .add_source(ws, "traces", &input, Some("replay"))
+            .await
+            .unwrap()
+            .1
+    );
+    let id = source["id"].as_str().unwrap();
+    assert_eq!(
+        store
+            .sources(ws, Some("traces"), &RunQuery::default())
+            .await
+            .unwrap()["data"][0],
+        source
+    );
+    assert_eq!(
+        store.integration_usage(ws, "int_fixture").await.unwrap()["count"],
+        1
+    );
+    assert!(matches!(
+        store.remove_integration(ws, "langsmith").await,
+        Err(StoreError::Conflict)
+    ));
+    let patch =
+        json!({"filters":{"tags":["prod"]},"max_records_per_sync":8,"max_records_per_day":4});
+    assert_eq!(
+        store.patch_source(ws, id, &patch).await.unwrap()["provider"]["filters"],
+        patch["filters"]
+    );
+    let (a, b) = tokio::join!(
+        store.sync_source(ws, id, json!({})),
+        store.sync_source(ws, id, json!({}))
+    );
+    let first = a.unwrap();
+    assert_eq!(first["id"], b.unwrap()["id"]);
+    let job = first["id"].as_str().unwrap();
+    store
+        .sync_source(ws, id, json!({"full":true}))
+        .await
+        .unwrap();
+    let mut request = json!({"worker_key":"test","worker_id":"unit","attempt":1});
+    let claim = store.claim_import(&request).await.unwrap().unwrap();
+    assert_eq!(claim["id"], job);
+    let spec = store.source_worker_spec(ws, job).await.unwrap();
+    assert_eq!(spec["max_records"], 4);
+    assert_eq!(spec["dataset_version"], 0);
+    request["status"] = json!("completed");
+    request["import_summary"] = json!({"traces":1,"watermark":{"next":"private"},"sync":{"has_more":false,"checkpoint":{"next":"private"}}});
+    let completed = store.import_complete(job, &request).await.unwrap();
+    assert!(!completed.to_string().contains("private"));
+    let next = store.claim_import(&request).await.unwrap().unwrap();
+    let next_id = next["id"].as_str().unwrap();
+    assert_ne!(job, next_id);
+    let spec = store.source_worker_spec(ws, next_id).await.unwrap();
+    assert_eq!(spec["max_records"], 3);
+    assert_eq!(spec["full"], true);
+    assert_eq!(spec["merge_watermark"]["next"], "private");
+    assert!(spec["watermark"].is_null());
+    request["status"] = json!("failed");
+    store.import_complete(next_id, &request).await.unwrap();
+    let detail = store.source(ws, id).await.unwrap();
+    assert_eq!(detail["consecutive_failures"], 1);
+    assert!(!detail.to_string().contains("private"));
+    let retry = store.sync_source(ws, id, json!({})).await.unwrap();
+    assert_eq!(retry["sync_request"]["disposition"], "reused");
+    store.delete_source(ws, id).await.unwrap();
+    store.remove_integration(ws, "langsmith").await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn queue_admission_and_fair_claims_across_replicas() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let limits = QueueLimits {
+        queued: 3,
+        train: 1,
+        import: 2,
+        ..Default::default()
+    };
+    let s = db.store.clone().with_queue_limits(limits);
+    let mut url = Url::parse(&std::env::var("GRAD_TEST_DATABASE_URL").unwrap()).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={}", db.schema));
+    let replica = Store::connect_lazy(url.as_str())
+        .unwrap()
+        .with_queue_limits(limits);
+
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = plan("first");
+    let run = s
+        .create_run("a", &ds, &config, None, Some("stable"))
+        .await
+        .unwrap();
+    s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let payload = json!({"dataset":"examples","source":{"kind":"hf","repo":"example/data"}});
+    let creates = tokio::join!(
+        s.queue_import("a", &payload, Some("one")),
+        replica.queue_import("a", &payload, Some("two"))
+    );
+    let (ok, refused) = if creates.0.is_ok() {
+        creates
+    } else {
+        (creates.1, creates.0)
+    };
+    assert!(matches!(refused, Err(StoreError::QueueLimit { limit: 3 })));
+    let first = ok.unwrap();
+    // Idempotent retries must still resolve even at the limit.
+    assert_eq!(
+        replica
+            .create_run("a", &ds, &config, None, Some("stable"))
+            .await
+            .unwrap()["id"],
+        run["id"]
+    );
+    let req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120});
+    let mut portable = req.clone();
+    portable["capabilities"] = json!(["portable_sft_v1", "dataset_provider_snapshots"]);
+    for models in ["", "other"] {
+        let restricted = s.clone().with_portable_models(models);
+        assert!(restricted
+            .claim_training(&portable)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let approved = s.clone().with_portable_models("other, tiny");
+    let (a, b) = tokio::join!(
+        approved.claim_training(&portable),
+        replica.claim_training(&req)
+    );
+    let claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0]["id"], run["id"]);
+    let mut holder = replica.client().await.unwrap();
+    let tx = holder.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(72419032, hashtext('train'))",
+        &[],
+    )
+    .await
+    .unwrap();
+    let poll = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_run("local")).await;
+    tx.commit().await.unwrap();
+    assert!(poll.unwrap().unwrap().is_none());
+
+    s.client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+            &[&run["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snapshot.kinds["train"].open, 1);
+    assert_eq!(snapshot.kinds["train"].over_limit, 1);
+    let retry = replica.claim_training(&req).await.unwrap().unwrap();
+    assert_eq!(retry["id"], run["id"]);
+    assert_eq!(retry["attempt"], 2);
+    assert_eq!(
+        s.claim_import(&req).await.unwrap().unwrap()["id"],
+        first["id"]
+    );
+    // The older queued import in a waits for b's first turn even though a
+    // remains under its running cap. Jobs from other pools do not count.
+    let second = s.queue_import("a", &payload, None).await.unwrap();
+    s.queue_import("a", &payload, None).await.unwrap();
+    let later = s.queue_import("b", &payload, None).await.unwrap();
+    assert_eq!(
+        replica.claim_import(&req).await.unwrap().unwrap()["id"],
+        later["id"]
+    );
+    assert_eq!(
+        s.claim_import(&req).await.unwrap().unwrap()["id"],
+        second["id"]
+    );
+    assert!(replica.claim_import(&req).await.unwrap().is_none());
+    let snap = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snap.kinds["train"].over_limit, 1);
+    assert_eq!(snap.kinds["import"].over_limit, 1);
+    assert_eq!(snap.kinds["import"].open, 3);
+    let id = run["id"].as_str().unwrap();
+    s.cancel_run("a", id).await.unwrap();
+    s.queue_import("a", &payload, None).await.unwrap();
+    assert!(matches!(
+        s.resume_training("a", id, None).await,
+        Err(StoreError::QueueLimit { limit: 3 })
+    ));
+    assert_eq!(
+        s.run("a", id).await.unwrap().unwrap()["status"],
+        "cancelled"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let client = s.client().await.unwrap();
+    for name in ["queued", "running", "unscheduled", "unfinished-view"] {
+        s.create_dataset("a", name, &json!({})).await.unwrap();
+        for prompt in ["old", "new"] {
+            s.append_records("a", name, &[json!({"id":"one","prompt":prompt})], None)
+                .await
+                .unwrap();
+        }
+    }
+    client.batch_execute(
+        "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL;
+         UPDATE grad_datasets SET ready_version=0,record_count=2;
+         UPDATE grad_datasets SET metadata='{\"view\":{}}' WHERE name='unfinished-view';
+         INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at,lease_expires_at)
+           SELECT name, workspace_id,'dataset',CASE WHEN name='running' THEN 'running' ELSE 'queued' END,3,
+             jsonb_build_object('dataset_id',id,'op',CASE WHEN name='unfinished-view' THEN 'filter' ELSE 'fold' END),
+             now(),now(),CASE WHEN name='running' THEN now()+interval '1 hour' END
+           FROM grad_datasets WHERE name<>'unscheduled';"
+    ).await.unwrap();
+    let (a, b) = tokio::join!(s.recover_pending_datasets(), s.recover_pending_datasets());
+    a.unwrap();
+    b.unwrap();
+    for name in ["queued", "unscheduled"] {
+        let data = s.dataset_records("a", name, None).await.unwrap().unwrap();
+        assert_eq!(data.version, 2);
+        assert_eq!(data.records, [json!({"id":"one","prompt":"new"})]);
+        let versions = s.versions("a", name, &RunQuery::default()).await.unwrap();
+        assert_eq!(versions["data"][0]["state"], "ready");
+        assert_eq!(versions["data"][0]["record_count"], 1);
+        assert_eq!(versions["data"][1]["state"], "superseded");
+    }
+    for name in ["running", "unfinished-view"] {
+        assert_eq!(
+            s.dataset("a", name).await.unwrap().unwrap()["ready_version"],
+            0
+        );
+    }
+    client
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now() WHERE id='running'",
+            &[],
+        )
+        .await
+        .unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    let updated = s
+        .append_records(
+            "a",
+            "running",
+            &[json!({"id":"two","prompt":"another"})],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["record_count"], 2);
+    assert!(s.delete_dataset("a", "queued").await.unwrap());
+    assert!(s.delete_dataset("a", "running").await.unwrap());
+    db.cleanup().await;
+}

@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::{
     common::{check_slug, cursor, idempotency, List},
     error::{Problem, Result},
+    evals::Labeling,
     AppState, Principal,
 };
 
@@ -124,7 +125,11 @@ pub(super) async fn cancel(
 
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
-async fn resolve(state: &AppState, ws: &str, request: Value) -> Result<(DatasetRecords, Value)> {
+async fn resolve(
+    state: &AppState,
+    ws: &str,
+    mut request: Value,
+) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     let name = request["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
@@ -134,8 +139,22 @@ async fn resolve(state: &AppState, ws: &str, request: Value) -> Result<(DatasetR
         .dataset_records(ws, name, None)
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    let budget = request["max_cost_usd"].as_f64();
+    let recipe = request["recipe"]
+        .as_object_mut()
+        .ok_or_else(|| Problem::invalid("A recipe is required."))?;
+    let base = crate::continuation::pin(state, ws, recipe).await?;
+    let loggers = recipe.remove("loggers");
+    let evals = recipe.remove("evals");
+    let labels = Labeling::prepare(state, ws, &request, dataset.version).await?;
+    let labelled = labels.is_some();
+    let catalog = state.catalog.clone();
     let (dataset, plan) = tokio::task::spawn_blocking(move || {
-        let plan = grad_core::plan(&request, &dataset.records, dataset.version);
+        let plan = if labelled {
+            catalog.plan_with_labels(request, &dataset.records, dataset.version)
+        } else {
+            catalog.plan(&request, &dataset.records, dataset.version)
+        };
         (dataset, plan)
     })
     .await
@@ -156,13 +175,27 @@ async fn resolve(state: &AppState, ws: &str, request: Value) -> Result<(DatasetR
             "This model is unavailable on this server.",
         ));
     }
+    state.billing.prices().await?.training(&mut plan, budget)?;
+    if let Some(labels) = &labels {
+        labels.add_cost(&mut plan)?;
+    }
+    if let Some(base) = base {
+        plan["resolved_config"]["base_artifact"] = base;
+    }
+    if let Some(loggers) = loggers {
+        plan["resolved_config"]["loggers"] = loggers;
+        crate::sources::bind_loggers(&state.store, ws, &mut plan["resolved_config"]).await?;
+    }
+    if let Some(specs) = evals {
+        checkpoint_evals(state, ws, &mut plan, specs).await?;
+    }
     if let Some(notice) = &state.local_notice {
         let warnings = plan["warnings"]
             .as_array_mut()
             .ok_or_else(Problem::internal)?;
         warnings.insert(0, Value::from(notice.as_ref()));
     }
-    Ok((dataset, plan))
+    Ok((dataset, plan, labels))
 }
 
 pub(super) async fn plan(
@@ -170,7 +203,20 @@ pub(super) async fn plan(
     Extension(user): Extension<Principal>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
-    let (_, plan) = resolve(&state, user.require("runs:read")?, request).await?;
+    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request).await?;
+    if let Some(loggers) = plan["resolved_config"]
+        .get_mut("loggers")
+        .and_then(Value::as_array_mut)
+    {
+        for entry in loggers {
+            if let Some(spec) = entry.as_object_mut() {
+                spec.remove("integration_id");
+            }
+        }
+    }
+    plan.as_object_mut()
+        .ok_or_else(Problem::internal)?
+        .remove("price_version");
     Ok(Json(plan))
 }
 
@@ -183,10 +229,26 @@ pub(super) async fn create(
     let ws = user.require("runs:write")?;
     let key = idempotency(&headers)?;
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan) = resolve(&state, ws, request).await?;
+    let (dataset, plan, labels) = resolve(&state, ws, request).await?;
+    let eval = plan["cost_breakdown"]["eval_usd"]
+        .as_f64()
+        .unwrap_or_default();
+    let train = (plan["estimated_cost_usd"]
+        .as_f64()
+        .ok_or_else(Problem::internal)?
+        - eval)
+        .max(0.);
+    state
+        .billing
+        .start_job(ws, train.min(budget.unwrap_or(train)) + eval)
+        .await?;
+    let labels = match labels {
+        Some(labels) => Some(labels.publish(ws).await?),
+        None => None,
+    };
     let run = state
         .store
-        .create_run(ws, &dataset, &plan, budget, key)
+        .create_run_with_labels(ws, &dataset, &plan, budget, key, labels.as_ref())
         .await?;
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
@@ -299,4 +361,68 @@ fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
         Sse::new(stream).keep_alive(KeepAlive::default()),
     )
         .into_response()
+}
+
+async fn checkpoint_evals(
+    state: &AppState,
+    ws: &str,
+    plan: &mut Value,
+    specs: Value,
+) -> Result<()> {
+    use serde_json::json;
+    let specs = specs
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 16)
+        .ok_or_else(|| Problem::invalid("Expected checkpoint evaluations."))?;
+    if state.cloud.is_some() || state.billing.enabled() {
+        return Err(Problem::unsupported(
+            "Cloud evaluations require a published artifact.",
+        ));
+    }
+    let mut pinned = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut cost = 0.;
+    for spec in specs {
+        let name = spec
+            .get("name")
+            .unwrap_or(&spec["dataset"])
+            .as_str()
+            .ok_or_else(|| Problem::invalid("Expected an evaluation dataset."))?;
+        if !names.insert(name) {
+            return Err(Problem::invalid(
+                "Checkpoint evaluation names must be unique.",
+            ));
+        }
+        let request = json!({"name":name,"models":[plan["resolved_config"]["model"]],"dataset":spec["dataset"],
+            "dataset_version":spec["version"],"rubric":spec["rubric"],"limit":spec["limit"],"samples":1,"temperature":0});
+        let (estimate, config) = crate::evals::plan::prepare(state, ws, request, false).await?;
+        if config["local_scorers"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+            || estimate["estimated_tasks"] == 0
+        {
+            return Err(Problem::invalid(
+                "Checkpoint evaluations need records and server-side scorers.",
+            ));
+        }
+        pinned.push(json!({"name":name,"dataset":config["dataset_name"],"dataset_version":config["dataset_version"],"rubric":config["rubric"],"limit":spec["limit"]}));
+        cost += estimate["estimated_cost_usd"].as_f64().unwrap_or_default();
+    }
+    let every = plan["resolved_config"]["eval_every_steps"]
+        .as_u64()
+        .unwrap_or(1)
+        .max(1);
+    let points = plan["estimated_steps"]
+        .as_u64()
+        .unwrap_or_default()
+        .div_ceil(every)
+        .max(1);
+    let add = |v: &Value| {
+        json!(((v.as_f64().unwrap_or_default() + cost * points as f64) * 1e6).round() / 1e6)
+    };
+    plan["cost_breakdown"]["eval_usd"] = add(&plan["cost_breakdown"]["eval_usd"]);
+    plan["estimated_cost_usd"] = add(&plan["estimated_cost_usd"]);
+    plan["warnings"].as_array_mut().ok_or_else(Problem::internal)?.push(json!(format!("Evaluating about {points} checkpoints at an estimated ${cost:.4} each. Evaluations are billed separately from max_cost_usd.")));
+    plan["resolved_config"]["checkpoint_evals"] = Value::Array(pinned);
+    Ok(())
 }

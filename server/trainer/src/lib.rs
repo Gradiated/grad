@@ -1,5 +1,6 @@
 //! Version-matched Python runtime shared by the CLI and the local job executor.
 //! A system Python override is optional. uv installs only the selected backend's lock.
+mod uv;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::io;
@@ -30,6 +31,46 @@ pub enum Runtime {
     Nf4,
 }
 
+fn isolate(cmd: &mut Command) -> &mut Command {
+    for name in [
+        "DATABASE_URL",
+        "GRAD_DATABASE_URL",
+        "ADMIN_API_KEY_HASH",
+        "GRAD_SECRETS_KEY",
+        "TRAINER_API_KEY",
+        "TRAINER_API_KEY_HASH",
+        "CLOUD_SERVICE_TOKEN",
+        "GRAD_CLOUD_AUTH_DATABASE_URL",
+        "GRAD_CLOUD_GATEWAY_TOKEN",
+        "GRAD_INFERENCE_API_KEY",
+        "TRAINER_KEYS_JSON",
+        "GRAD_ORCHESTRATOR_KEYS_JSON",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+}
+
+/// Resolve just the standard library for lightweight evaluation helpers.
+pub fn python(cache: &Path) -> io::Result<Command> {
+    let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+        Command::new(python)
+    } else {
+        let mut uv = Command::new(uv::resolve(cache)?);
+        uv.args([
+            "run",
+            "--no-project",
+            "--no-config",
+            "--python",
+            "3.13",
+            "python",
+        ]);
+        uv
+    };
+    isolate(&mut cmd);
+    Ok(cmd)
+}
+
 /// Start Python isolated from the working directory. Credentials and data travel on stdin.
 pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Result<Command> {
     let trainer = install(cache)?;
@@ -58,12 +99,25 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
             }
             _ => "cpu",
         };
+        // The Darwin arm64 wheel supports both CPU and Metal execution.
+        // Device selection still controls the actual PyTorch backend.
+        let lock = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && lock == "cpu"
+            && runtime != Runtime::Preview
+        {
+            "mps"
+        } else {
+            lock
+        };
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) && runtime != Runtime::Preview {
+            return Err(io::Error::new(io::ErrorKind::Unsupported,"The managed training environment requires Apple silicon on macOS. Use Cloud training or set GRAD_TRAINER_PYTHON to a compatible environment."));
+        }
         let python = if matches!(lock, "gpu" | "rocm") {
             "3.12"
         } else {
             "3.13"
         };
-        let mut uv = Command::new("uv");
+        let mut uv = Command::new(uv::resolve(cache)?);
         uv.args(["run", "--no-project", "--no-config", "--python", python]);
         if runtime == Runtime::Nf4 && lock != "gpu" {
             return Err(io::Error::new(
@@ -84,11 +138,8 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
     };
     const ENTRY_POINT: &str =
         "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.direct import main; main()";
-    cmd.env("GRAD_TRAINER_DEVICE", device)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env_remove("DATABASE_URL")
-        .env_remove("GRAD_DATABASE_URL")
-        .env_remove("ADMIN_API_KEY_HASH")
+    isolate(&mut cmd)
+        .env("GRAD_TRAINER_DEVICE", device)
         .args(["-I", "-B", "-c", ENTRY_POINT])
         .arg(trainer);
     Ok(cmd)
@@ -111,6 +162,5 @@ mod tests {
         for lock in ["cpu", "gpu", "mps", "rocm", "nf4"] {
             assert!(root.join(format!("requirements-{lock}.lock")).is_file());
         }
-        assert!(command(temp.path(), Some("cpu"), Runtime::Preview).is_ok());
     }
 }

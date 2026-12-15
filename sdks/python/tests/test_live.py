@@ -131,7 +131,11 @@ class SelfHostedLiveTests(_LiveCase):
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        self.assertEqual(len(blocks), 7)
+        self.assertEqual(len(blocks), 8)
+        # Direct training has its own CPU smoke test. The server quickstart follows it.
+        local_example = blocks.pop(0)
+        self.assertIn("local.train(", local_example)
+        compile(local_example, "README.md", "exec")
         cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, cwd)
@@ -442,7 +446,7 @@ class CloudTorchLiveTests(_LiveCase):
         repo = Path(__file__).resolve().parents[3]
         readme = (repo / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        quickstart = blocks[0]
+        quickstart = next(code for code in blocks if "RouterRecipe(" in code)
         self.assertIn('RouterRecipe(rubric="resolved")', quickstart)
         code = quickstart.replace('RouterRecipe(rubric="resolved")', f'RouterRecipe(model="{LLM}", rubric="resolved")')
         code = code.replace("./examples/support_traces.jsonl", str(repo / "examples" / "support_traces.jsonl"))
@@ -455,7 +459,7 @@ class CloudTorchLiveTests(_LiveCase):
         assert run.eval_report is not None
         self.assertIsNotNone(run.eval_report.pareto_summary["cost_savings_pct"], "the sample traces carry metrics.cost_usd")
         self.assertEqual(scope["dataset"].count(), 96)
-        for block in blocks[1:3]:
+        for block in blocks:
             compile(block, "README.md", "exec")
 
     def test_distill_and_reward_model(self) -> None:

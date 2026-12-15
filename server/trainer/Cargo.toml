@@ -9,6 +9,7 @@ description = "Grad's versioned Python trainer runtime for the CLI and server"
 include = ["LICENSE", "src/**", "build.rs", "grad_trainer/**/*.py", "grad_trainer/**/*.json", "grad_trainer/**/*.jinja", "grad_trainer/LOCAL_WORKER_PROTOCOL", "requirements-*.lock"]
 
 [dependencies]
+reqwest = {version = "0.12.28", default-features = false, features = ["rustls-tls","blocking"]}
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"

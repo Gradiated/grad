@@ -2,7 +2,7 @@
 //! folds and average repeated observations within each group before scoring.
 use crate::{
     invalid,
-    records::{conversation, Counts, Split},
+    records::{prompt, Counts, Split},
     render::{json_text, Renderer},
     request::Recipe,
     schedule::round,
@@ -11,14 +11,6 @@ use crate::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-
-fn prompt(record: &Value) -> Vec<Value> {
-    let mut prompt = conversation(record);
-    while prompt.last().is_some_and(|m| m["role"] == "assistant") {
-        prompt.pop();
-    }
-    prompt
-}
 
 fn group_id(r: &Value) -> String {
     if let Some(id) = r["group_id"].as_str() {
@@ -151,6 +143,11 @@ pub fn measure(
     if r.candidates.is_some() && r.models.is_some() && r.candidates != r.models {
         return Err(invalid("recipe.candidates and recipe.models differ"));
     }
+    if r.labelled && r.score_range.is_some() {
+        return Err(invalid(
+            "Omit recipe.score_range when a rubric labels scores in [0, 1].",
+        ));
+    }
     if r.score_range.is_some_and(|[min, max]| min >= max) {
         return Err(invalid("Expected an increasing recipe.score_range"));
     }
@@ -172,8 +169,12 @@ pub fn measure(
             *sessions.entry(id).or_insert(0usize) += 1;
         }
         let prompt = prompt(record);
-        let observations = scores(record, r)?;
-        if observations.is_empty() || prompt.is_empty() {
+        let observations = if r.labelled {
+            Vec::new()
+        } else {
+            scores(record, r)?
+        };
+        if (!r.labelled && observations.is_empty()) || prompt.is_empty() {
             continue;
         }
         counts.usable += 1;
@@ -191,6 +192,9 @@ pub fn measure(
         }
         if let Some(id) = session {
             group.sessions.insert(id.to_owned());
+        }
+        if r.labelled {
+            continue;
         }
         let priced = record["metrics"]["cost_usd"].is_number();
         missing += usize::from(!priced);
@@ -251,7 +255,7 @@ pub fn measure(
     let mut heldout = 0;
     for ((eval, id), group) in &groups {
         lengths.push(group.length);
-        complete += usize::from(group.scores.len() == names.len());
+        complete += usize::from(r.labelled || group.scores.len() == names.len());
         for (name, values) in &group.scores {
             let mean = values.iter().sum::<f64>() / values.len() as f64;
             let acc = models.get_mut(name).unwrap();
@@ -283,6 +287,8 @@ pub fn measure(
         }
         params["fallback"] = json!(&name);
         name
+    } else if r.labelled {
+        names.last().unwrap().clone()
     } else {
         names
             .iter()
@@ -299,16 +305,21 @@ pub fn measure(
     let partial = total - complete;
     let absent = groups
         .values()
-        .filter(|g| !g.scores.contains_key(&fallback))
+        .filter(|g| !r.labelled && !g.scores.contains_key(&fallback))
         .count();
     let unpriced: Vec<_> = names
         .iter()
-        .filter(|m| !models[*m].priced)
+        .filter(|m| !r.labelled && !models[*m].priced)
         .cloned()
         .collect();
     let mut per_model = json!({});
     for name in &names {
         let m = &models[name];
+        if r.labelled {
+            per_model[name] =
+                json!({"records":total,"groups":total,"mean_score":null,"missing_cost_records":0});
+            continue;
+        }
         let mean = (!m.means.is_empty())
             .then(|| round(m.means.iter().sum::<f64>() / m.means.len() as f64, 6));
         per_model[name] = json!({"records":m.records,"groups":m.means.len(),"mean_score":mean,"missing_cost_records":m.missing});

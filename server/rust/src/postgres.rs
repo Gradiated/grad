@@ -192,6 +192,46 @@ impl Drop for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Downloads the pinned native package once. CI runs as an ordinary user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_cluster_restarts_with_existing_data_and_excludes_other_owners() {
+        if std::env::var("GRAD_TEST_MANAGED_POSTGRES").as_deref() != Ok("1") {
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("grad database ")
+            .tempdir()
+            .unwrap();
+        for first in [true, false] {
+            let cluster = Cluster::start(root.path()).await.unwrap();
+            assert!(Cluster::start(root.path()).await.is_err());
+            let (client, conn) = tokio_postgres::connect(&cluster.url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            let task = tokio::spawn(conn);
+            if first {
+                client
+                    .batch_execute("CREATE TABLE persisted AS SELECT 42 AS value")
+                    .await
+                    .unwrap();
+            }
+            let row = client
+                .query_one(
+                    "SELECT value, current_setting('listen_addresses') FROM persisted",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, i32>(0), 42);
+            assert_eq!(row.get::<_, String>(1), "");
+            drop(client);
+            task.await.unwrap().unwrap();
+            drop(cluster);
+            assert!(!root.path().join("pgdata-17/postmaster.pid").exists());
+        }
+    }
+
     #[test]
     fn pinned_packages_and_library_links() {
         for os in ["linux", "macos"] {

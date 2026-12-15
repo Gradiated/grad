@@ -1,40 +1,84 @@
 #!/usr/bin/env python3
 """Exercise the local worker protocol without installing any model dependencies."""
 
+import hashlib
 import io
 import json
 import os
-import pathlib
 import sys
 import tarfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 request = json.load(sys.stdin)
-assert request["action"] == "execute"
-assert request["config"]["model"] == "test/tiny-qwen3"
+assert request["action"] == "local_worker"
 assert os.getenv("GRAD_TRAINER_DEVICE") == "cpu"
 assert {"DATABASE_URL", "ADMIN_API_KEY_HASH", "GRAD_DATABASE_URL"}.isdisjoint(os.environ)
-records = json.loads(pathlib.Path(request["records_path"]).read_text())
-assert len(records) == 1 and records[0]["completion"] == "world"
 
-name = request["config"]["name"]
-if name == "malformed":
-    print("malformed metric")
-    sys.exit(0)
 
-print(json.dumps({"step": 1, "loss": 0.125, "tokens": 8}), flush=True)
-if name == "budget":
-    sys.exit(42)
-if name == "cancel":
-    time.sleep(20)
-    sys.exit(1)
+def call(path, **body):
+    req = urllib.request.Request(
+        request["url"] + path,
+        data=json.dumps({"worker_id": "fixture", **body}).encode() if body else None,
+        headers={"Authorization": "Bearer " + request["key"], "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as response:
+        return json.load(response)
 
-manifest = json.dumps({
-    "format": "peft_lora",
-    "provenance": {"source": "run", "run_id": request["run_id"]},
-}).encode()
-path = pathlib.Path(request["directory"]) / "artifact.grad.tar.gz"
-with tarfile.open(path, "w:gz") as archive:
-    member = tarfile.TarInfo("manifest.json")
-    member.size = len(manifest)
-    archive.addfile(member, io.BytesIO(manifest))
+
+def artifact(job_id):
+    manifest = json.dumps({
+        "format": "peft_lora",
+        "provenance": {"source": "run", "run_id": job_id},
+    }).encode()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        member = tarfile.TarInfo("manifest.json")
+        member.size = len(manifest)
+        archive.addfile(member, io.BytesIO(manifest))
+    return output.getvalue()
+
+
+while True:
+    job = call("/v1/trainer-jobs/claim", kinds=["train"])["job"]
+    if not job:
+        time.sleep(0.05)
+        continue
+    path = "/v1/trainer-jobs/" + job["id"]
+    attempt = job["attempt"]
+    assert job["run"]["resolved_config"]["model"] == "test/tiny-qwen3"
+    assert job["dataset"]["record_count"] == 1
+    plan = call(job["dataset"]["download_url"])
+    assert plan["base"] or plan["deltas"]
+    name = job["run"]["name"]
+    if name == "malformed":
+        try:
+            call(path + "/progress", attempt=attempt, metric={"step": "invalid"})
+        except urllib.error.HTTPError as error:
+            assert error.code == 422
+        else:
+            raise AssertionError("Invalid metric accepted")
+        call(path + "/complete", attempt=attempt, status="failed", error="Invalid metric")
+        continue
+    call(path + "/progress", attempt=attempt, metric={"step": 1, "loss": 0.125, "tokens": 8})
+    if name == "cancel":
+        # The old lease cannot update a run once its owner cancels it.
+        while True:
+            time.sleep(0.1)
+            try:
+                call(path + "/heartbeat", attempt=attempt, lease_seconds=180)
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+                break
+    elif name == "budget":
+        call(path + "/complete", attempt=attempt, status="stopped_budget")
+    else:
+        data = artifact(job["id"])
+        ticket = call(path + "/uploads", attempt=attempt, kind="artifact",
+                      sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        url = urllib.parse.urljoin(request["url"], ticket["url"])
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, method="PUT"), timeout=5):
+            pass
+        call(path + "/complete", attempt=attempt, status="completed", upload_id=ticket["upload_id"])
