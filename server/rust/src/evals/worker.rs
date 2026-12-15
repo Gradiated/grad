@@ -392,7 +392,7 @@ pub(super) async fn attempt(
             // A restart spends the preemption budget even if the last
             // in-flight response also establishes a quota reset.
             let retry_after = match tokio::time::timeout(Duration::from_secs(15), work).await {
-                Ok(Err(e)) if e.code() == "rate_limited" => e.retry_after_seconds(),
+                Ok(Err(e)) => e.retry_after_seconds(),
                 _ => None,
             };
             Attempt::Reclaimed { retry_after }
@@ -591,8 +591,8 @@ impl Delivery<'_> {
 struct Batch {
     rows: Vec<Value>,
     outage: Option<Problem>,
-    // Closing admission stops new rows and generation retries. Only an
-    // actual quota reset should bar a shared judge from finishing a row.
+    // Closing admission stops new rows and generation retries. A quota
+    // reset or a failed shared judge also stops new judgments.
     admission: CancellationToken,
     quota: CancellationToken,
     shutdown: CancellationToken,
@@ -611,25 +611,25 @@ impl Batch {
     fn push(&mut self, cell: Result<Value>) -> Result<()> {
         match cell {
             Ok(row) => self.rows.push(row),
-            Err(error) if error.code() == "rate_limited" => {
-                // Stop pulling new judgments, but let accepted requests finish.
-                // Parallel endpoints can report different quota reset times.
-                self.admission.cancel();
-                self.quota.cancel();
-                if self.outage.is_none()
-                    || error.retry_after_seconds()
-                        > self.outage.as_ref().and_then(Problem::retry_after_seconds)
-                {
-                    self.outage = Some(error);
-                }
-            }
             Err(error) if super::scoring::capacity_expired(&error) => {
                 self.capacity_expired = true;
                 self.outage.get_or_insert(error);
             }
             Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
                 self.admission.cancel();
-                self.outage.get_or_insert(error);
+                // A concurrent gateway failure can carry a longer delay than
+                // the first outage. Keep the quota signal and the longest wait.
+                let previous = self.outage.take();
+                let delay = error
+                    .retry_after_seconds()
+                    .max(previous.as_ref().and_then(Problem::retry_after_seconds));
+                let cause = if error.code() == "rate_limited" {
+                    self.quota.cancel();
+                    error
+                } else {
+                    previous.unwrap_or(error)
+                };
+                self.outage = Some(cause.retry_after(delay));
             }
             Err(error) => return Err(error),
         }
@@ -920,6 +920,22 @@ mod tests {
         let failure = batch.outage.unwrap();
         assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!capacity_expired(&failure));
+    }
+
+    #[test]
+    fn concurrent_gateway_errors_keep_the_quota_and_longest_delay() {
+        let mut batch = Batch::default();
+        for error in [
+            super::super::scoring::inference_outage(),
+            capacity_timeout("rate_limited").retry_after(Some(30)),
+            super::super::scoring::inference_outage().retry_after(Some(60)),
+        ] {
+            batch.push(Err(error)).unwrap();
+        }
+        assert!(batch.quota.is_cancelled());
+        let error = batch.outage.unwrap();
+        assert_eq!(error.code(), "rate_limited");
+        assert_eq!(error.retry_after_seconds(), Some(60));
     }
 
     #[tokio::test]

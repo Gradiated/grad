@@ -94,6 +94,7 @@ struct Calls {
     cooldown: AtomicUsize,
     cold_probe: AtomicUsize,
     transient_probe: AtomicUsize,
+    retry_at: std::sync::OnceLock<tokio::time::Instant>,
     warm_probe: AtomicUsize,
     slow_body: AtomicUsize,
     cooldown_judge: AtomicUsize,
@@ -165,8 +166,17 @@ async fn completion(
                 )
                     .into_response()
             }
-            1 => return (StatusCode::BAD_GATEWAY, [("retry-after", "120")]).into_response(),
-            _ => {}
+            1 => {
+                calls
+                    .retry_at
+                    .set(tokio::time::Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+                return (StatusCode::BAD_GATEWAY, [("retry-after", "2")]).into_response();
+            }
+            _ => assert!(
+                tokio::time::Instant::now() >= *calls.retry_at.get().unwrap(),
+                "the next lease ignored Retry-After"
+            ),
         }
     } else if judge && prompt.contains("cooldown") {
         if calls.cooldown_judge.fetch_add(1, Ordering::SeqCst) == 0 {

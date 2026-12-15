@@ -340,7 +340,7 @@ fn judge_messages(item: &Value, row: &Value, reference: Option<&str>, target: &V
 // the response and must never become a stored evaluation cell.
 enum InferenceFailure {
     Outage,
-    Capacity(Problem),
+    Unavailable(Problem),
     Rejected(&'static str),
 }
 
@@ -383,8 +383,26 @@ pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
 
 const HTTP_RETRY_LIMIT: Duration = Duration::from_secs(120);
 
+// Preserve the provider's instructions when another lease must retry the call.
+#[derive(Clone, Copy)]
+struct Retry {
+    rate_limited: bool,
+    after: Option<Duration>,
+}
+
+impl Retry {
+    fn handoff(self) -> InferenceFailure {
+        let (error, limit) = if self.rate_limited {
+            (capacity_timeout("rate_limited"), 86_400)
+        } else {
+            (inference_outage(), HTTP_RETRY_LIMIT.as_secs())
+        };
+        InferenceFailure::Unavailable(error.retry_after(self.after.map(|d| d.as_secs().min(limit))))
+    }
+}
+
 // A drain may allow a first judgment for an accepted generation while
-// prohibiting retries. Never interrupt a request that was already sent.
+// prohibiting retries. The batch bounds how long sent requests can drain.
 #[derive(Clone, Copy)]
 pub(super) struct Admission<'a> {
     pub start: &'a CancellationToken,
@@ -399,13 +417,25 @@ impl<'a> Admission<'a> {
         }
     }
 
-    async fn backoff(self, delay: Duration) -> std::result::Result<(), InferenceFailure> {
+    async fn backoff(
+        self,
+        delay: Duration,
+        retry: Retry,
+    ) -> std::result::Result<(), InferenceFailure> {
+        let started = tokio::time::Instant::now();
         tokio::select! {
             biased;
-            _ = self.start.cancelled() => Err(InferenceFailure::Outage),
-            _ = self.retry.cancelled() => Err(InferenceFailure::Outage),
-            _ = tokio::time::sleep(delay) => Ok(()),
+            _ = self.start.cancelled() => (),
+            _ = self.retry.cancelled() => (),
+            _ = tokio::time::sleep(delay) => return Ok(()),
         }
+        // Do not restart the entire backoff when a drain interrupts it.
+        let elapsed = Duration::from_secs(started.elapsed().as_secs());
+        Err(Retry {
+            after: retry.after.map(|d| d.saturating_sub(elapsed)),
+            ..retry
+        }
+        .handoff())
     }
 }
 
@@ -586,7 +616,7 @@ impl Scorers {
             // providers may withhold headers until the whole answer is ready.
             if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
                 return Err(match last_capacity {
-                    Some(reason) => InferenceFailure::Capacity(capacity_timeout(reason)),
+                    Some(reason) => InferenceFailure::Unavailable(capacity_timeout(reason)),
                     None => Outage,
                 });
             }
@@ -594,12 +624,16 @@ impl Scorers {
                 .timeout(Duration::from_secs(if cloud { 120 } else { 90 }))
                 .send()
                 .await;
-            let retry = reply
+            let after = reply
                 .as_ref()
                 .ok()
                 .and_then(|r| r.headers().get(reqwest::header::RETRY_AFTER))
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| retry_delay(s, std::time::SystemTime::now()));
+            let retry = Retry {
+                rate_limited: reply.as_ref().is_ok_and(|r| r.status().as_u16() == 429),
+                after,
+            };
             if let Ok(response) = reply {
                 if response.status().is_success() {
                     // A reset while reading a response is as retryable as
@@ -617,7 +651,7 @@ impl Scorers {
                     let now = tokio::time::Instant::now();
                     let end = deadline.unwrap_or(now + self.capacity_wait);
                     let left = end.saturating_duration_since(now);
-                    let rate_limited = reason == "rate_limited";
+                    let rate_limited = retry.rate_limited;
                     // The five-minute cap on cold-pool estimates never applies to quota resets.
                     // Give the worker other work if this lease cannot wait that long.
                     if rate_limited {
@@ -630,30 +664,27 @@ impl Scorers {
                                 *hint >= left
                             }
                         };
-                        if let Some(hint) = retry.filter(defer) {
-                            return Err(InferenceFailure::Capacity(
-                                capacity_timeout(reason)
-                                    .retry_after(Some(hint.as_secs().min(86_400))),
-                            ));
+                        if after.as_ref().is_some_and(defer) {
+                            return Err(retry.handoff());
                         }
                     }
                     if !rate_limited || !self.capacity_wait.is_zero() {
                         deadline = Some(end);
                         last_capacity = Some(reason);
-                        let delay = if rate_limited && retry.is_some() {
-                            retry
+                        let delay = if rate_limited && after.is_some() {
+                            after
                                 .map(|d| d.max(Duration::from_millis(100)))
                                 .filter(|d| *d < left)
                         } else {
-                            capacity_delay(backoff, retry, left)
+                            capacity_delay(backoff, after, left)
                         };
                         if let Some(delay) = delay {
-                            admission.backoff(delay).await?;
+                            admission.backoff(delay, retry).await?;
                             backoff = (backoff * 2).min(Duration::from_secs(30));
                             continue;
                         }
-                        admission.backoff(left).await?;
-                        return Err(InferenceFailure::Capacity(capacity_timeout(reason)));
+                        admission.backoff(left, retry).await?;
+                        return Err(InferenceFailure::Unavailable(capacity_timeout(reason)));
                     }
                 }
             }
@@ -662,15 +693,15 @@ impl Scorers {
             last_capacity = None;
             attempt += 1;
             if attempt == attempts {
-                return Err(Outage);
+                return Err(retry.handoff());
             }
             let base = if cloud { 1000 } else { 200 };
-            let delay = retry.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
+            let delay = after.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
             let delay = delay.min(HTTP_RETRY_LIMIT);
             if deadline.is_some_and(|end| tokio::time::Instant::now() + delay >= end) {
-                return Err(Outage);
+                return Err(retry.handoff());
             }
-            admission.backoff(delay).await?;
+            admission.backoff(delay, retry).await?;
         }
     }
 
@@ -691,7 +722,7 @@ impl Scorers {
                 row["completion_tokens"] = json!(completion);
             }
             Err(InferenceFailure::Rejected(error)) => row["error"] = json!(error),
-            Err(InferenceFailure::Capacity(error)) => return Err(error),
+            Err(InferenceFailure::Unavailable(error)) => return Err(error),
             Err(InferenceFailure::Outage) => return Err(inference_outage()),
         }
         Ok(())
@@ -784,7 +815,7 @@ impl Scorers {
                             score_reply(&reply).ok_or("Invalid judge score")
                         }
                         Err(InferenceFailure::Rejected(e)) => Err(e),
-                        Err(InferenceFailure::Capacity(error)) => {
+                        Err(InferenceFailure::Unavailable(error)) => {
                             admission.start.cancel();
                             return Err(error);
                         }
@@ -824,7 +855,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_drain_interrupts_backoff_without_blocking_an_initial_judgment() {
+    async fn a_drain_preserves_the_shared_judges_quota_reset() {
         let start = CancellationToken::new();
         let retry = CancellationToken::new();
         let admission = Admission {
@@ -832,14 +863,25 @@ mod tests {
             retry: &retry,
         };
         let result = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(admission.backoff(Duration::from_secs(60)), async {
-                retry.cancel()
-            })
+            tokio::join!(
+                admission.backoff(
+                    Duration::from_secs(60),
+                    Retry {
+                        rate_limited: true,
+                        after: Some(Duration::from_secs(60))
+                    }
+                ),
+                async { retry.cancel() }
+            )
             .0
         })
         .await
         .unwrap();
-        assert!(matches!(result, Err(InferenceFailure::Outage)));
+        let Err(InferenceFailure::Unavailable(error)) = result else {
+            panic!("lost rate limit")
+        };
+        assert_eq!(error.code(), "rate_limited");
+        assert_eq!(error.retry_after_seconds(), Some(60));
         assert!(!start.is_cancelled());
     }
 
