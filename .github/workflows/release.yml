@@ -268,7 +268,8 @@ jobs:
           index="$RUNNER_TEMP/crate-index"
           published_checksum() {
             local status
-            status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 1
+            status=$(curl -sS --retry 3 --max-time 15 --retry-max-time 30 -H 'Cache-Control: no-cache' \
+              -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 1
             case "$status" in
               404) return 0 ;;
               200) jq -r --arg version "$version" '
@@ -285,9 +286,16 @@ jobs:
               if cargo publish --locked --allow-dirty -p "$crate"; then
                 continue
               fi
-              # A concurrent upload or a stale index can race the first check.
-              checksum=$(published_checksum "$crate")
-              [[ -n "$checksum" ]] || exit 1
+              # Allow time for a concurrent upload to reach the sparse index.
+              for delay in 2 4 8 16; do
+                sleep "$delay"
+                checksum=$(published_checksum "$crate")
+                if [[ -n "$checksum" ]]; then break; fi
+              done
+              if [[ -z "$checksum" ]]; then
+                echo "Publish failed and $crate $version is still absent from the crates.io index." >&2
+                exit 1
+              fi
             fi
             cargo package --locked --allow-dirty --no-verify -p "$crate"
             echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
