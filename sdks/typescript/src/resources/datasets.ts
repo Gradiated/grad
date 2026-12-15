@@ -431,10 +431,15 @@ export const pushRecords = async (
     request,
   );
   let batch: DatasetRecord[] = [overflow];
+  let batchNumber = 1;
   bytes = jsonSize(overflow);
   const flush = async () => {
     if (batch.length === 0) return;
-    result = await core.api.pushDatasetRecords(name, { records: batch }, request);
+    const batchRequest = request.idempotencyKey === undefined
+      ? request
+      : { ...request, idempotencyKey: `${request.idempotencyKey}:batch:${batchNumber}` };
+    result = await core.api.pushDatasetRecords(name, { records: batch }, batchRequest);
+    batchNumber++;
     batch = [];
     bytes = 0;
   };
