@@ -13,6 +13,7 @@ class Device:
     target: str
     name: str
     memory_bytes: int
+    cuda_uuid: str | None = None
 
     def gpu(self) -> dict[str, Any] | None:
         if self.backend == "cpu":
@@ -54,7 +55,9 @@ def resolve(torch: Any, requested: str) -> Device:
     memory = props.total_memory
     if kind == "xpu" or (api == "cuda" and not runtime.is_bf16_supported()):
         memory //= 2
-    return Device(kind, f"{api}:{ordinal}", props.name, memory)
+    # Match the actual CUDA allocation even when CUDA_VISIBLE_DEVICES remaps ordinals.
+    uuid = getattr(props, "uuid", None) if kind == "cuda" and memory == props.total_memory else None
+    return Device(kind, f"{api}:{ordinal}", props.name, memory, str(uuid) if uuid else None)
 
 
 def probe(device: Device) -> None:

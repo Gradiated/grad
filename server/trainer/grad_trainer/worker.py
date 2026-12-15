@@ -1934,11 +1934,14 @@ def _transient(exc: BaseException) -> bool:
     return bool(getattr(exc, "transient", False))
 
 
-def detect_gpu(run: Callable[..., Any] = subprocess.run) -> dict[str, Any] | None:
-    """The first GPU's name and memory (``nvidia-smi``), or None without one."""
+def detect_gpu(run: Callable[..., Any] = subprocess.run, *, uuid: str | None = None) -> dict[str, Any] | None:
+    """Query nvidia-smi for the selected GPU, defaulting to the first device."""
     try:
+        cmd = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
+        if uuid:
+            cmd.append("--id=" + (uuid if uuid.startswith(("GPU-", "MIG-")) else "GPU-" + uuid))
         out = run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=10,
@@ -2058,7 +2061,10 @@ def configure_device(worker: TrainerWorker) -> None:
             os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
             device = select("cpu")
         if worker._gpu is True:
-            worker._gpu = device.gpu()
+            # Preserve CUDA catalog thresholds using driver capacity. The torch
+            # allocator can see less memory than the device's reported total.
+            driver = detect_gpu(uuid=device.cuda_uuid) if device.cuda_uuid else None
+            worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
         if device.backend in portable:
             if "trainer" in worker.kinds:

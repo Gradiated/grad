@@ -499,7 +499,7 @@ enum TrainerPane {
     FailedDocker,
     Metal,
     Docker(PathBuf),
-    ExistingDocker,
+    ExistingDocker(String),
 }
 
 /// The mprocs config: a `status` pane, then one per service running
@@ -558,12 +558,17 @@ fn mprocs_config(
             cmd.extend(["logs".into(), "--follow".into()]);
         } else {
             cmd.extend(["up".into(), "--no-deps".into()]);
-            if gpu && matches!(trainer, TrainerPane::ExistingDocker) {
-                // Keep Ctrl-C stop control without replacing the surviving worker.
-                cmd.extend(["--no-recreate", "--no-build", "--pull", "never"].map(String::from));
-            }
         }
         cmd.extend(services.iter().map(|s| s.to_string()));
+        if gpu {
+            if let TrainerPane::ExistingDocker(id) = trainer {
+                // Compose up can create a replacement even with --no-recreate.
+                // Keep both controls bound to this container. Arguments are positional.
+                cmd = vec!["/bin/sh".into(), "-c".into(),
+                    r#"trap '"$1" stop --time 120 "$2"; exit' INT TERM; "$1" start "$2" && "$1" logs --tail 100 --follow "$2""#.into(),
+                    "grad-gpu".into(), docker_bin(), id.clone()];
+            }
+        }
         yaml.push_str(&format!(
             "  {}:\n    cmd: {}\n    autostart: {}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
             pane,
@@ -572,7 +577,7 @@ fn mprocs_config(
                 || (gpu
                     && matches!(
                         trainer,
-                        TrainerPane::Docker(_) | TrainerPane::ExistingDocker
+                        TrainerPane::Docker(_) | TrainerPane::ExistingDocker(_)
                     ))
         ));
     }
@@ -1073,7 +1078,16 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 Device::Cpu => Ok(()),
                 Device::Metal => device::metal(&args, &files, ports, &keys, mprocs.is_some()).await,
                 Device::Docker { backend, index } => {
-                    device::docker(&args, &files, &env, backend, index, build, tag).await
+                    device::docker(
+                        &args,
+                        &files,
+                        &env,
+                        (backend, index),
+                        requested == "auto",
+                        build,
+                        tag,
+                    )
+                    .await
                 }
             };
             let running = match started {
@@ -1084,19 +1098,20 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                             e.message
                         ));
                         TrainerPane::Metal
-                    } else if matches!(device, Device::Docker { .. })
-                        && device::gpu_container(&args)
-                            .await
-                            .is_some_and(|id| !id.is_empty())
-                    {
-                        out.note(format!(
-                            "{}; existing GPU container is still running",
-                            e.message
-                        ));
-                        TrainerPane::ExistingDocker
                     } else if matches!(device, Device::Docker { .. }) {
-                        out.note(format!("{}; CPU training remains available. Run grad local up again to retry GPU detection.", e.message));
-                        TrainerPane::FailedDocker
+                        if let Some(id) = device::gpu_container(&args)
+                            .await
+                            .filter(|id| !id.is_empty())
+                        {
+                            out.note(format!(
+                                "{}; existing GPU container is still running",
+                                e.message
+                            ));
+                            TrainerPane::ExistingDocker(id)
+                        } else {
+                            out.note(format!("{}; CPU training remains available. Run grad local up again to retry GPU detection.", e.message));
+                            TrainerPane::FailedDocker
+                        }
                     } else {
                         out.note(format!("{}; CPU training remains available", e.message));
                         TrainerPane::Cpu
@@ -1118,7 +1133,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;
             }
-            let existing_gpu = matches!(running, TrainerPane::ExistingDocker);
+            let existing_gpu = matches!(running, TrainerPane::ExistingDocker(_));
             if let TrainerPane::Docker(overlay) = running {
                 files.push(overlay);
             }
@@ -1523,7 +1538,7 @@ mod tests {
         assert!(failed.contains("grad-server"));
         for (trainer, overlay, existing) in [
             (TrainerPane::Docker("/d/device.yaml".into()), true, false),
-            (TrainerPane::ExistingDocker, false, true),
+            (TrainerPane::ExistingDocker("abc123".into()), false, true),
         ] {
             let config = mprocs_config(Path::new("/bin/grad"), &args, &files, &trainer);
             assert_eq!(
@@ -1533,11 +1548,9 @@ mod tests {
             let pane = config.split("  grad-trainer-gpu:\n").nth(1).unwrap();
             let cmd = pane.lines().next().unwrap();
             assert_eq!(cmd.contains("/d/device.yaml"), overlay);
-            assert!(cmd.contains(r#""up", "--no-deps""#));
-            assert_eq!(
-                cmd.contains(r#""--no-recreate", "--no-build", "--pull", "never""#),
-                existing
-            );
+            assert_eq!(cmd.contains(r#""up", "--no-deps""#), !existing);
+            assert_eq!(cmd.contains("abc123"), existing);
+            assert_eq!(cmd.contains("stop --time 120"), existing);
             assert_eq!(pane.lines().nth(1).unwrap().trim(), "autostart: true");
         }
         // The core panes are exactly the services `up -d` starts: those without a profile.

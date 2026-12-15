@@ -43,6 +43,22 @@ class Devices(unittest.TestCase):
             self.assertIsNone(worker._gpu_info())
             self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cpu")
 
+    @patch.dict(os.environ, GRAD_TRAINER_DEVICE="cuda:1")
+    @patch("grad_trainer.worker.detect_gpu")
+    def test_cuda_claim_uses_selected_driver_capacity(self, detect):
+        cuda = self.torch.cuda
+        cuda.is_available.return_value = True
+        cuda.device_count.return_value = 2
+        self.torch.version.hip = None
+        props = cuda.get_device_properties.return_value
+        props.name, props.uuid, props.total_memory = "A100", "GPU-selected", int(39.4 * 2**30)
+        detect.return_value = {"name": "A100", "memory_gb": 40.0}
+        with patch("grad_trainer.devices.select", return_value=resolve(self.torch, "cuda:1")):
+            worker = worker_from_env({})
+            configure_device(worker)
+            detect.assert_called_once_with(uuid="GPU-selected")
+            self.assertEqual(worker._gpu_info()["memory_gb"], 40)
+
     def test_cuda_fp32_memory(self):
         cuda = self.torch.cuda
         cuda.is_available.return_value = True

@@ -295,22 +295,69 @@ pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-pub(super) async fn docker(
+// Exercise Docker's allocation with the already-local CPU trainer before
+// pulling or building a GPU image. Presence of /dev/kfd alone includes APUs.
+async fn check_runtime(
     args: &ComposeArgs,
     files: &[PathBuf],
     env: &[(&str, String)],
     backend: &str,
     index: u32,
+) -> CliResult {
+    let images = compose_all(args, files)
+        .envs(env.iter().cloned())
+        .args(["images", "-q", "grad-trainer"])
+        .output()
+        .await?;
+    let image = String::from_utf8_lossy(&images.stdout);
+    let mut run = tokio::process::Command::new(docker_bin());
+    run.args([
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--entrypoint",
+        "python",
+    ]);
+    if backend == "rocm" {
+        run.arg("--device").arg(format!("amd.com/gpu={index}"));
+    } else {
+        run.arg("--gpus").arg(format!("device={index}"));
+    }
+    if !images.status.success()
+        || image.trim().is_empty()
+        || !run
+            .args([image.trim(), "-V"])
+            .stdout(Stdio::null())
+            .status()
+            .await?
+            .success()
+    {
+        return Err(CliError::general(
+            "gpu_runtime",
+            format!("Docker could not allocate {backend}:{index}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn docker(
+    args: &ComposeArgs,
+    files: &[PathBuf],
+    env: &[(&str, String)],
+    gpu: (&str, u32),
+    auto: bool,
     build: bool,
     tag: &str,
 ) -> CliResult {
     let dir = directory(args)?;
     fs::create_dir_all(&dir)?;
     let path = dir.join("device.yaml");
+    let (backend, index) = gpu;
+    if !valid_tag(tag) {
+        return Err(CliError::usage("Invalid trainer image tag"));
+    }
     let allocation = if backend == "rocm" {
-        if !valid_tag(tag) {
-            return Err(CliError::usage("Invalid trainer image tag"));
-        }
         #[cfg(unix)]
         let group = {
             use std::os::unix::fs::MetadataExt;
@@ -352,29 +399,38 @@ pub(super) async fn docker(
         "train,trainer"
     };
     let staged = dir.join("device.next.yaml");
-    let overlay = format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
+    let overlay = format!("# trainer {tag}\nservices:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
+    let previous = gpu_container(args).await;
+    let reuse = auto
+        && !build
+        && previous.as_ref().is_some_and(|id| !id.is_empty())
+        && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay);
+    if auto && !reuse {
+        check_runtime(args, files, env, backend, index).await?;
+    }
     let result = async {
         fs::write(&staged, overlay)?;
         let mut candidate = files.to_vec();
         candidate.push(staged.clone());
-        let mut probe = compose(args, &candidate);
-        probe
-            .envs(env.iter().cloned())
-            .args(["run", "--rm", "--no-deps"]);
-        if build {
-            probe.arg("--build");
+        if !reuse {
+            let mut probe = compose(args, &candidate);
+            probe
+                .envs(env.iter().cloned())
+                .args(["run", "--rm", "--no-deps"]);
+            if build {
+                probe.arg("--build");
+            }
+            probe.args([
+                "grad-trainer-gpu",
+                "python",
+                "-m",
+                "grad_trainer.devices",
+                backend,
+            ]);
+            if !probe.stdout(Stdio::null()).status().await?.success() {
+                return Err(CliError::general("gpu_probe", "GPU container probe failed"));
+            }
         }
-        probe.args([
-            "grad-trainer-gpu",
-            "python",
-            "-m",
-            "grad_trainer.devices",
-            backend,
-        ]);
-        if !probe.stdout(Stdio::null()).status().await?.success() {
-            return Err(CliError::general("gpu_probe", "GPU container probe failed"));
-        }
-        let previous = gpu_container(args).await;
         let mut up = compose(args, &candidate);
         up.envs(env.iter().cloned())
             .args(["up", "-d", "--no-deps", "grad-trainer-gpu"]);
@@ -508,6 +564,56 @@ fi
     assert!(!alive(&dir));
     finished.await.unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_checks_runtime_before_probe_and_reuses_running_gpu() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("GRAD_TEST_GPU_CHILD").is_none() {
+        let root = std::env::temp_dir().join(new_key("gpu-runtime-"));
+        fs::create_dir_all(&root).unwrap();
+        let shim = root.join("docker");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+case "$*" in
+  "ps -q"*) if test -f "$HOME/running"; then echo abc123; fi ;;
+  *"images -q grad-trainer") echo cpu-image ;;
+  "run --rm --pull=never"*"--device amd.com/gpu=0 cpu-image -V") test -f "$HOME/ready" ;;
+  *"grad_trainer.devices rocm") echo probe >> "$HOME/probes" ;;
+  *"up -d --no-deps grad-trainer-gpu") touch "$HOME/running" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("auto_checks_runtime_before_probe_and_reuses_running_gpu")
+            .env("GRAD_TEST_GPU_CHILD", "1")
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env("GRAD_DOCKER", shim)
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let args = ComposeArgs {
+        project_name: "test".into(),
+        file: vec![],
+    };
+    let up = || docker(&args, &[], &[], ("rocm", 0), true, false, "main");
+    assert!(up().await.is_err());
+    assert!(!root.join("probes").exists());
+    fs::write(root.join("ready"), "").unwrap();
+    up().await.unwrap();
+    fs::remove_file(root.join("ready")).unwrap();
+    up().await.unwrap();
+    assert_eq!(fs::read_to_string(root.join("probes")).unwrap(), "probe\n");
 }
 
 #[cfg(unix)]
