@@ -126,6 +126,26 @@ class EventsIteratorTests(unittest.TestCase):
         self.assertEqual(list(client.runs.events(RID, follow=True, timeout=3)), [])
         self.assertGreaterEqual(clock.now, 1003)
 
+    def test_live_stream_does_not_open_or_reconnect_after_its_deadline(self) -> None:
+        client, sender, clock = make_client({f"GET /v1/runs/{RID}/events": sse_reply(": ping\n\n")})
+        self.assertEqual(list(client.runs.events(RID, follow=True, timeout=0)), [])
+        self.assertEqual(sender.sent, [])
+
+        with mock.patch.object(client.wire, "list_run_events_stream", wraps=client.wire.list_run_events_stream) as opening:
+            self.assertEqual(list(client.runs.events(RID, follow=True, timeout=0.25)), [])
+        opening.assert_called_once_with(RID, last_event_id=None, timeout=0.25)
+        self.assertEqual(len(sender.sent), 1)
+        self.assertEqual(clock.sleeps, [0.25])
+
+    def test_poll_fallback_uses_the_remaining_time_and_does_not_poll_at_deadline(self) -> None:
+        empty = {**PAGE, "data": [], "next_cursor": None}
+        client, sender, clock = make_client({f"GET /v1/runs/{RID}/events": json_reply(empty)})
+        with mock.patch.object(client.wire, "list_run_events", wraps=client.wire.list_run_events) as polling:
+            self.assertEqual(list(client.runs.events(RID, follow=True, timeout=0.25)), [])
+        polling.assert_called_once_with(RID, cursor=None, limit=100, timeout=0.25)
+        self.assertEqual(len(sender.sent), 2)
+        self.assertEqual(clock.sleeps, [0.25])
+
     def test_a_server_that_was_never_up_fails_after_the_request_retries(self) -> None:
         client, sender, clock = make_client({f"GET /v1/runs/{RID}/events": refused()})
         with self.assertRaises(grad.APIConnectionError) as ctx:

@@ -1147,14 +1147,17 @@ class Runs(_Resource):
         retry_ms = 1000
         path = f"/v1/runs/{quote_path_param(run_id, 'id')}/events"
         while True:
+            timeout = self._event_request_timeout(deadline, SSE_READ_TIMEOUT)
+            if timeout <= 0:
+                return
             try:
-                resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=SSE_READ_TIMEOUT)
+                resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=timeout)
             except TRANSIENT as exc:
+                if self._expired(deadline):
+                    return
                 failures += 1
                 if not connected or failures > MAX_EVENT_RECONNECTS:
                     raise exc
-                if self._expired(deadline):
-                    return
                 self._sleep(min(10.0, retry_ms / 1000 * failures), deadline)
                 continue
             if "text/event-stream" not in resp.headers.get("content-type", ""):
@@ -1197,8 +1200,11 @@ class Runs(_Resource):
         cursor: str | None = None
         backoff = h.Backoff()
         while True:
+            timeout = self._event_request_timeout(deadline, self._client._transport.timeout)
+            if timeout <= 0:
+                return
             try:
-                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT, timeout=timeout)
             except TRANSIENT:
                 page = None
             if page is not None:
@@ -1234,11 +1240,16 @@ class Runs(_Resource):
                 return
             cursor = nxt
 
+    def _event_request_timeout(self, deadline: float | None, default: float) -> float:
+        if deadline is None:
+            return default
+        return min(default, deadline - float(self._clock.monotonic()))
+
     def _lines_until(self, resp: Any, deadline: float | None) -> Iterator[str]:
         for line in resp.iter_lines():
-            yield line
             if self._expired(deadline):
                 return
+            yield line
 
     def wait(
         self,
