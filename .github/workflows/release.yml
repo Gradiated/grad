@@ -251,9 +251,10 @@ jobs:
         continue-on-error: ${{ env.BOOTSTRAP_TOKEN != '' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # The CLI depends on the exact grad-sdk version, so grad-sdk goes first. cargo waits for
-      # each crate to reach the index before returning. --allow-dirty is for the copied LICENSE.
+      # The CLI depends on the other three crates at this exact version.
+      # --allow-dirty is for the copied LICENSE.
       - name: Publish
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.BOOTSTRAP_TOKEN }}
         run: |
@@ -261,10 +262,19 @@ jobs:
           cp LICENSE cli/
           cp LICENSE core/
           cp LICENSE server/trainer/
-          cargo publish --locked --allow-dirty -p grad-sdk
-          cargo publish --locked --allow-dirty -p grad-core
-          cargo publish --locked --allow-dirty -p grad-runtime
-          cargo publish --locked --allow-dirty -p grad-cli
+          # A new crate needs its first publish before Trusted Publishing can
+          # take over. On bootstrap or retry, verify any existing archive.
+          version="${GITHUB_REF_NAME#v}"
+          for crate in grad-sdk grad-core grad-runtime grad-cli; do
+            checksum=$(curl --fail --silent --show-error --retry 3 "https://index.crates.io/gr/ad/$crate" |
+              jq -r --arg version "$version" 'select(.vers == $version and .yanked == false) | .cksum')
+            if [[ -z "$checksum" ]]; then
+              cargo publish --locked --allow-dirty -p "$crate"
+            else
+              cargo package --locked --allow-dirty --no-verify -p "$crate"
+              echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
+            fi
+          done
 
   go:
     name: Tag the Go module

@@ -201,17 +201,19 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
    Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
-2. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
+2. For a crate's first release, publish it from the merged commit before tagging. Use the pinned Rust toolchain, copy `LICENSE` into the crate directory as the workflow does, and run `cargo publish --locked --allow-dirty -p <crate>` with a temporary `publish-new` token. Configure Trusted Publishing for subsequent versions. The release job verifies the checksum of each already published crate against the tagged source.
+
+3. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
 
    ```bash
    git fetch origin main
    git tag -a v0.4.0 <release-commit-sha> -m v0.4.0 && git push origin v0.4.0
    ```
 
-3. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) right away with no manual approval step, so only push a tag you mean to ship. It checks that the commit is on `main` and all version fields match, builds the Python distributions and CLI binaries, and publishes:
+4. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) right away with no manual approval step, so only push a tag you mean to ship. It checks that the commit is on `main` and all version fields match, builds the Python distributions and CLI binaries, and publishes:
 
    - `grad-sdk` to PyPI and `@gradiated/grad` to npm (Trusted Publishing)
-   - `grad-sdk`, then `grad-cli`, to crates.io (Trusted Publishing)
+   - `grad-sdk`, `grad-core`, `grad-runtime`, then `grad-cli` to crates.io (Trusted Publishing)
    - the Go module by tagging `sdks/go/v0.4.0`
    - `docker.io/gradiated/grad-server` and `docker.io/gradiated/grad-trainer` (`0.4.0` for CPU, `0.4.0-gpu` for CUDA), mirrored to `ghcr.io/gradiated/`, with SBOM and provenance attestations via [`.github/workflows/images.yml`](.github/workflows/images.yml) (pushes to `main` also publish `main` / `sha-<7>` and sync Docker Hub overviews from `deploy/dockerhub/`)
    - the Helm chart to `oci://ghcr.io/gradiated/charts/grad`
