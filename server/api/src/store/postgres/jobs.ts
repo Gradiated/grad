@@ -1,3 +1,4 @@
+import { portableModels, portableRun } from "./portable.js";
 import type { NotifyBus, WorkerPresence } from "../../cache/index.js";
 import { addSeconds, type Clock } from "../../clock.js";
 import { queueLimit, workspaceInactive } from "../../errors.js";
@@ -331,7 +332,11 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  */
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
-  `(${j}.kind NOT IN ('train', 'eval', 'dataset')
+  `('portable_sft_v1' <> ALL(${caps}::text[]) OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
+   AND (${j}.kind <> 'train' OR
+        (coalesce(${j}.min_gpu_memory_gb, 0) > $8::float8 AND
+         (coalesce(${j}.min_gpu_memory_gb, 0) > $9::float8 OR NOT ${portableRun(j, "$10")})))
+   AND (${j}.kind NOT IN ('train', 'eval', 'dataset')
      OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
    AND (${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
@@ -476,6 +481,21 @@ export const createJobRepository = (
           )
         : null;
 
+    // Only the local fallback worker defers to online GPUs. -1 leaves even
+    // jobs with no memory estimate eligible when the last GPU disappears.
+    let general = -1;
+    let portable = -1;
+    if (
+      capabilities?.includes("local_cpu_fallback") &&
+      kinds.includes("train")
+    ) {
+      for (const worker of await workers.listOnline("train", now)) {
+        const memory = worker.gpuMemoryGb ?? -1;
+        if (worker.portableSft) portable = Math.max(portable, memory);
+        else general = Math.max(general, memory);
+      }
+    }
+
     const params = [
       [...kinds],
       recipes ? [...recipes] : null,
@@ -484,6 +504,9 @@ export const createJobRepository = (
       smallestOnlineGpuGb,
       [...(capabilities ?? [])],
       now.toISOString(),
+      general,
+      portable,
+      portableModels(),
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -515,8 +538,8 @@ export const createJobRepository = (
                FOR UPDATE SKIP LOCKED
              )
              UPDATE grad_jobs
-             SET status = 'running', attempt = attempt + 1, worker_id = $8, worker_key = $9,
-                 lease_expires_at = $10::timestamptz, lease_seconds = $11, updated_at = $7::timestamptz,
+             SET status = 'running', attempt = attempt + 1, worker_id = $11, worker_key = $12,
+                 lease_expires_at = $13::timestamptz, lease_seconds = $14, updated_at = $7::timestamptz,
                  billed_through = 0, billed_cost = 0, billed_at = $7::timestamptz,
                  payload = payload - '${WAITING_MARK}'
              WHERE id = (SELECT id FROM locked)

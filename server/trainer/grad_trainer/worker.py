@@ -294,7 +294,13 @@ class ProtocolClient:
                     hdrs["Authorization"] = f"Bearer {token}"
                 if self.traceparent:
                     hdrs["traceparent"] = self.traceparent
-            req = urllib.request.Request(full, data=data, headers=hdrs, method=method)
+            destination = full
+            port = os.environ.get("GRAD_LOCAL_STORAGE_PORT")
+            if port and not same_origin and full.startswith("http://seaweedfs:8333/"):
+                # The signed Host must survive the native worker's loopback connection.
+                hdrs["Host"] = "seaweedfs:8333"
+                destination = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{int(port)}/", 1)
+            req = urllib.request.Request(destination, data=data, headers=hdrs, method=method)
             try:
                 return self._opener.open(req, timeout=self.timeout_s)
             except urllib.error.HTTPError as exc:
@@ -663,6 +669,7 @@ class TrainerWorker:
             )
         self.termination_notice = termination_notice
         # True: detect with nvidia-smi on first claim; a dict or None: use as given.
+        self.device_caps: list[str] = []
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
@@ -1028,7 +1035,7 @@ class TrainerWorker:
             "worker_id": self.worker_id,
             "lease_seconds": self.lease_seconds,
             "kinds": self.kinds,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": [*CAPABILITIES, *self.device_caps],
         }
         if self.recipes:
             payload["recipes"] = self.recipes
@@ -2045,6 +2052,39 @@ def main() -> None:
     logs.install()
     limits.raise_open_files()
     worker = worker_from_env(os.environ)
+    requested = os.environ.get("GRAD_TRAINER_DEVICE")
+    if not requested and sys.platform == "darwin" and "train" in worker.kinds:
+        requested = "auto"
+    if requested:
+        from .devices import select
+
+        device = select(requested)
+        worker._gpu = device.gpu()
+        worker.device_caps.append(f"backend_{device.backend}")
+        if device.backend in {"mps", "rocm", "xpu"}:
+            worker.kinds = ["train"] if "train" in worker.kinds else []
+            if not worker.kinds:
+                raise ValueError("Portable accelerator workers require train jobs")
+            worker.recipes = ["sft"]
+            worker.device_caps.append("portable_sft_v1")
+        _log(f"Training device: {device.backend} ({device.target}, {device.name})")
+    if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
+        worker.device_caps.append("local_cpu_fallback")
+    marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
+    if marker:
+        generation = os.environ["GRAD_LOCAL_WORKER_GENERATION"]
+
+        def supervise() -> None:
+            while True:
+                try:
+                    if Path(marker).read_text() != generation:
+                        break
+                except OSError:
+                    break
+                time.sleep(1)
+            worker.request_shutdown(grace_s=30)
+
+        threading.Thread(target=supervise, daemon=True).start()
     logs.set_worker(worker_id=worker.worker_id)
     _log(
         f"worker '{worker.worker_id}' ({','.join(worker.kinds)}) polling {worker.client.base_url}",

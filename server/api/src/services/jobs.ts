@@ -486,6 +486,7 @@ export const createJobQueue = (
       const gpuMemoryGb = claimGpuMemoryGb(principal, input.gpu?.memory_gb);
       await store.jobs.seeWorker({
         id: input.workerId,
+        portableSft: input.capabilities?.includes("portable_sft_v1"),
         kinds: input.kinds,
         device: input.device ?? (input.gpu ? "gpu" : null),
         gpuMemoryGb,

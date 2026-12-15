@@ -519,6 +519,7 @@ export interface QueueSnapshot {
 
 /** What a claiming worker said about itself (grad_workers). */
 interface WorkerSighting {
+  portableSft?: boolean | undefined;
   id: string;
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
@@ -2192,6 +2193,7 @@ export interface TelemetrySnapshot {
   }>;
   /** Queued train jobs no online train worker has the GPU memory for. */
   unfit: number;
+  portableSftGb?: number;
   sources: Array<{
     provider: string;
     count: number;

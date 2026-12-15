@@ -1,0 +1,56 @@
+import os
+import unittest
+from unittest.mock import Mock, patch
+
+from grad_trainer.devices import probe, resolve
+from grad_trainer.worker import ProtocolClient
+
+
+class Devices(unittest.TestCase):
+    def setUp(self):
+        self.torch = Mock()
+        self.torch.cuda.is_available.return_value = False
+        self.torch.backends.mps.is_available.return_value = False
+        self.torch.xpu.is_available.return_value = False
+
+    def test_real_optimizer(self):
+        probe(resolve(self.torch, "cpu"))
+
+    def test_cpu_and_missing_override(self):
+        self.assertIsNone(resolve(self.torch, "auto").gpu())
+        for name in ("cuda", "rocm", "mps", "xpu"):
+            with self.assertRaises(RuntimeError):
+                resolve(self.torch, name)
+        with self.assertRaises(ValueError):
+            resolve(self.torch, "cuda:-1")
+
+    def test_metal(self):
+        self.torch.backends.mps.is_available.return_value = True
+        self.torch.mps.recommended_max_memory.return_value = 16 * 2**30
+        self.assertEqual(resolve(self.torch, "auto").gpu()["memory_gb"], 8)
+        self.assertEqual(resolve(self.torch, "cpu").backend, "cpu")
+
+    def test_hip_uses_cuda_interface(self):
+        cuda = self.torch.cuda
+        cuda.is_available.return_value = True
+        cuda.device_count.return_value = 2
+        self.torch.version.hip = "7.14"
+        self.assertEqual(resolve(self.torch, "auto").backend, "rocm")
+        self.assertEqual(resolve(self.torch, "rocm:1").target, "cuda:1")
+        cuda.set_device.assert_called_with(1)
+        with self.assertRaises(RuntimeError):
+            resolve(self.torch, "cuda")
+        self.torch.version.hip = None
+        self.assertEqual(resolve(self.torch, "cuda:1").backend, "cuda")
+        with self.assertRaises(RuntimeError):
+            resolve(self.torch, "cuda:2")
+
+    @patch.dict(os.environ, GRAD_LOCAL_STORAGE_PORT="18786")
+    def test_native_signed_storage(self):
+        client = ProtocolClient("http://127.0.0.1:18787", "test")
+        client._opener = Mock()
+        client._open("GET", "http://seaweedfs:8333/bucket/object?x=1")
+        req = client._opener.open.call_args.args[0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:18786/bucket/object?x=1")
+        self.assertEqual(req.get_header("Host"), "seaweedfs:8333")
+        self.assertIsNone(req.get_header("Authorization"))

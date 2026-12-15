@@ -17,6 +17,9 @@
 //! key of the stack's S3 store (SeaweedFS) and stores them in the `local`
 //! profile; the server only ever sees the admin key's SHA-256.
 
+mod device;
+
+use device::Device;
 use grad_sdk::Client;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -533,6 +536,7 @@ fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf]) -> String {
             pane,
             list(&cmd),
             autostart
+                || (pane == "grad-trainer-gpu" && files.iter().any(|f| f.ends_with("device.yaml")))
         ));
     }
     yaml
@@ -972,6 +976,15 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     files = std::iter::once(source).chain(overrides).collect();
                 }
             }
+            let requested = std::env::var("GRAD_TRAINER_DEVICE").unwrap_or_else(|_| "auto".into());
+            let device = if requested == "auto"
+                && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some())
+            {
+                Device::Cpu
+            } else {
+                Device::requested(&requested)?
+            };
+            device::stop_previous(ctx, &args, &files).await?;
             let env = stack_env(&keys, ports);
             let mut cmd = compose(&args, &files);
             cmd.arg("up").arg("-d");
@@ -1009,9 +1022,25 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     ));
                 }
             }
+            let started = match device {
+                Device::Cpu => Ok(()),
+                Device::Metal => device::metal(&args, &files, ports, &keys).await,
+                Device::Docker { backend, index } => {
+                    device::docker(&args, &mut files, &env, backend, index, build, tag).await
+                }
+            };
+            match started {
+                Err(e) if requested == "auto" => {
+                    out.note(format!("{}; continuing on CPU", e.message))
+                }
+                Err(e) => return Err(e),
+                Ok(()) => out.note(format!("Training device: {device:?}")),
+            }
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
-                return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
+                let result = run_mprocs(ctx, &mprocs, &args, &files, &env).await;
+                device::stop_native(&args)?;
+                return result;
             }
             out.line(format!(
                 "✓ grad is running at {} (profile '{}')",
@@ -1081,6 +1110,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
         } => {
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
+            device::stop_native(&args)?;
             cmd.arg("down");
             if volumes {
                 cmd.arg("--volumes");
@@ -1182,6 +1212,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
+            device::stop_native(&args)?;
             cmd.arg("down").arg("--volumes").arg("--remove-orphans");
             run_with(ctx, cmd, "down", true).await?;
             save_profile(profile, |p| {

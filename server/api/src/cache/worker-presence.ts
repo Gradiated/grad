@@ -16,6 +16,7 @@ export interface WorkerSighting {
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
   gpuMemoryGb: number | null;
+  portableSft?: boolean | undefined;
   now: Date;
 }
 
@@ -24,6 +25,7 @@ export interface OnlineWorker {
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
   gpuMemoryGb: number | null;
+  portableSft?: boolean | undefined;
   lastSeenAtMs: number;
 }
 
@@ -77,13 +79,20 @@ export interface WorkerPresence {
   ): Promise<Map<string, JobWorkerStats>>;
 }
 
-const JOB_KIND_SCHEMA = z.enum(["train", "import", "eval", "trainer"]);
+const JOB_KIND_SCHEMA = z.enum([
+  "train",
+  "import",
+  "eval",
+  "trainer",
+  "dataset",
+]);
 
 const OnlineWorkerSchema = z.object({
   id: z.string(),
   kinds: z.array(JOB_KIND_SCHEMA),
   device: z.enum(["cpu", "gpu"]).nullable(),
   gpuMemoryGb: z.number().nullable(),
+  portableSft: z.boolean().optional(),
   lastSeenAtMs: z.number(),
 });
 
@@ -162,12 +171,13 @@ export const createMemoryWorkerPresence = (
   };
 
   return {
-    seeWorker: async ({ id, kinds, device, gpuMemoryGb, now }) => {
+    seeWorker: async ({ id, kinds, device, gpuMemoryGb, portableSft, now }) => {
       workers.set(id, {
         id,
         kinds: [...kinds].sort(),
         device,
         gpuMemoryGb,
+        portableSft,
         lastSeenAtMs: now.getTime(),
       });
     },
@@ -343,13 +353,14 @@ export const createRedisWorkerPresence = (
   };
 
   return {
-    seeWorker: async ({ id, kinds, device, gpuMemoryGb, now }) => {
+    seeWorker: async ({ id, kinds, device, gpuMemoryGb, portableSft, now }) => {
       const nowMs = now.getTime();
       const record: OnlineWorker = {
         id,
         kinds: [...kinds].sort(),
         device,
         gpuMemoryGb,
+        portableSft,
         lastSeenAtMs: nowMs,
       };
       const staleCutoff = nowMs - WORKER_STALE_PRUNE_SECONDS * 1_000;

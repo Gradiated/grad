@@ -13,15 +13,32 @@ grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per
 grad local up -d   # the same core services in the background (CI, scripts, agents)
 ```
 
+The default stack probes a local accelerator on startup. Override selection
+with `GRAD_TRAINER_DEVICE=cpu`, `mps`, `cuda:0` or `rocm:0`. Auto mode reports
+a failed setup and continues on CPU. An explicit accelerator request reports
+an error if its probe fails. Custom Compose files and custom CPU images
+require explicit accelerator selection.
+
+- Apple Silicon with macOS 14+ and `uv` runs the matching trainer natively
+  using the CPU image's Python source and hashed dependencies. Only use
+  trusted images. `grad local down` also stops the native worker.
+- Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
+  2.24.4+. The GPU image downloads on first use. Select an attached device
+  by its host index. Each worker sees one allocation.
+- Metal and ROCm workers accept SFT on `test/tiny-qwen3` by default.
+  Other jobs can still use the CPU. On self-hosted servers set
+  `GRAD_PORTABLE_SFT_MODELS` to a comma-separated list of tested model IDs.
+  Upgrade the server before these workers so it enforces the model list.
+
 In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
 
 | Pane                 | Starts                                                                 |
 | -------------------- | ---------------------------------------------------------------------- |
 | `grad-dev-inference` | A CPU OpenAI-compatible endpoint for evals on the test models          |
-| `grad-trainer-gpu`   | The CUDA trainer (NVIDIA Container Toolkit)                            |
+| `grad-trainer-gpu`   | Linux GPU trainer (automatic when detected)                            |
 | `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
 
-Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, only the core services start, in the background.
+Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
 
 On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
 

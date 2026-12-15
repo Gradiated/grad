@@ -115,6 +115,8 @@ def gpu_stats() -> list[dict[str, float]]:
     try:
         import torch
 
+        if torch.backends.mps.is_available():
+            return [{"utilization": -1.0, "memory_used_bytes": float(torch.mps.current_allocated_memory())}]
         if not torch.cuda.is_available():
             return []
         return [

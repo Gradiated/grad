@@ -188,6 +188,7 @@ services:
       GRAD_SERVER_URL: "http://grad-server:8787"
       TRAINER_API_KEY: "${GRAD_TRAINER_API_KEY:-}"
       GRAD_WORKER_ID: "local-cpu-trainer"
+      GRAD_LOCAL_CPU_FALLBACK: "1"
       GRAD_POLL_INTERVAL_S: "1.0"
       GRAD_WORKER_METRICS_PORT: "9465"
       # Sources on this machine (a local Langfuse): --host http://host.docker.internal:PORT,
