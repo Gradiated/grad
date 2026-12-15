@@ -102,6 +102,9 @@ async fn exercise(url: String) {
     let key = synthetic();
     let worker = synthetic();
     for var in [
+        "METRICS_TOKEN",
+        "METRICS_PORT",
+        "METRICS_ENABLED",
         "GRAD_INFERENCE_BASE_URL",
         "GRAD_JUDGE_BASE_URL",
         "GRAD_CLOUD_GATEWAY_URL",
@@ -208,6 +211,25 @@ async fn exercise(url: String) {
         .await
         .unwrap();
     assert_eq!(parked.get::<_, Option<&str>>(0), Some("invalid_price"));
+    let metrics = client
+        .get(format!("{}/metrics", root.trim_end_matches("/v1")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let metric = |prefix| {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(metric("grad_price_list_age_seconds ") > 0.);
+    assert_eq!(metric("grad_usage_parked_rows "), 1.);
+    assert!(metric("grad_usage_export_lag_seconds ") >= 0.);
     let events = fixture.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event_id"], "training:ok");

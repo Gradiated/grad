@@ -158,7 +158,7 @@ the compatibility, template and drain checks on rollback.
 | `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
 | `REDIS_URL` | none | Shared Valkey or Redis for trainer stream replay, worker presence and notifications. Set the same URL on all replicas (Helm `redis.url` or `redis.existingSecret`). Without a URL, a standalone self-hosted server keeps this state in process memory. |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. The server checks connectivity at startup when a URL is configured. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. With a URL configured, startup always checks connectivity. When required, Grad retries connection failures for up to 75 seconds and allows two more seconds for the last response. |
 | `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
 | `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
@@ -276,6 +276,8 @@ grad-server worker --kinds eval
 
 The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
 
+Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
+
 ### 1. Create the Secret
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
@@ -338,6 +340,10 @@ metrics:
 ```
 
 With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
+
+Every 30 seconds each API replica also opens a fresh connection and checks for PONG within three seconds. Confirm that `grad_redis_probe_last_success_timestamp_seconds` advances and `grad_redis_probe_failures_total` stays flat after networking changes. The existing connection can keep working when new connections fail.
+
+In Cloud mode, `grad_price_list_age_seconds` measures time since the last successful price refresh. It stays at zero until the first confirmation. Monitor `grad_usage_export_lag_seconds` for delayed exports and `grad_usage_parked_rows` for permanent rejections.
 
 Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance. Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 

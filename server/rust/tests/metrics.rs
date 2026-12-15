@@ -53,9 +53,15 @@ async fn valkey_proxy(command: &mut Command) -> Option<tokio::task::JoinHandle<(
         .env("REDIS_URL", url.as_str())
         .env("REDIS_REQUIRED_AT_STARTUP", "1");
     Some(tokio::spawn(async move {
+        // Refuse the initial connection manager's four attempts. The required
+        // startup check must retry, then the established socket must still
+        // work when new connections are blocked again.
+        for _ in 0..4 {
+            drop(listener.accept().await.unwrap());
+        }
         let (mut client, _) = listener.accept().await.unwrap();
-        drop(listener);
         let mut server = TcpStream::connect(upstream).await.unwrap();
+        drop(listener);
         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     }))
 }
@@ -206,8 +212,24 @@ async fn exercise(url: String) {
             .unwrap()
             .contains("text/plain"));
         let text = res.text().await.unwrap();
+        assert!(text.contains("grad_maintenance_last_tick_timestamp_seconds "));
+        assert!(text.contains(r#"grad_maintenance_step_errors_total{step="jobs"} 0"#));
+        assert!(!text.contains("grad_price_list_age_seconds"));
         if let Some(proxy) = proxy {
             assert!(text.contains("grad_valkey_up 1"));
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let body = get("").send().await.unwrap().text().await.unwrap();
+                    assert!(body.contains("grad_valkey_up 1"));
+                    if body.contains("grad_redis_probe_failures_total 1") {
+                        assert!(body.contains("grad_redis_probe_last_success_timestamp_seconds 0"));
+                        break;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
             proxy.abort();
             let _ = proxy.await;
             let degraded = get("").send().await.unwrap();
@@ -221,6 +243,7 @@ async fn exercise(url: String) {
             assert_eq!(ready.status(), 200);
         } else {
             assert!(!text.contains("grad_valkey_up"));
+            assert!(!text.contains("grad_redis_probe_"));
         }
         for line in [
             "grad_queue_limit_rejections_total{kind=\"import\"} 1",

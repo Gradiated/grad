@@ -20,6 +20,7 @@ const POLL: Duration = Duration::from_secs(300);
 const MAX_STALE: Duration = Duration::from_secs(86400);
 const BATCH: i64 = 500;
 
+#[derive(Default)]
 pub(crate) struct Billing {
     cloud: Option<Arc<Cloud>>,
     task: Option<JoinHandle<()>>,
@@ -36,6 +37,8 @@ struct Cloud {
     base: String,
     prices_url: String,
     prices: Mutex<Cache>,
+    // Scrapes must never wait for the in-flight HTTP request holding prices.
+    confirmed: tokio::sync::watch::Sender<Option<Instant>>,
     balances: Mutex<HashMap<String, (Instant, bool)>>,
 }
 #[derive(Default)]
@@ -168,7 +171,9 @@ impl Cloud {
                 .and_then(Prices::parse)
             {
                 Ok(prices) => {
-                    cache.current = Some((Instant::now(), Arc::new(prices)));
+                    let now = Instant::now();
+                    cache.current = Some((now, Arc::new(prices)));
+                    self.confirmed.send_replace(Some(now));
                     cache.retry = Some(Instant::now() + POLL);
                     cache.failures = 0;
                 }
@@ -274,12 +279,7 @@ impl Cloud {
 impl Billing {
     pub(crate) fn start(store: Store) -> std::result::Result<Self, ServerError> {
         match std::env::var("BILLING_MODE").as_deref() {
-            Ok("noop") | Err(std::env::VarError::NotPresent) => {
-                return Ok(Self {
-                    cloud: None,
-                    task: None,
-                })
-            }
+            Ok("noop") | Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
             Ok("cloud") => {}
             _ => {
                 return Err(ServerError::Configuration(
@@ -310,6 +310,7 @@ impl Billing {
             base: url("GRAD_CLOUD_BILLING_URL")?.trim_end_matches('/').into(),
             prices_url: url("GRAD_CLOUD_PRICES_URL")?,
             prices: Default::default(),
+            confirmed: tokio::sync::watch::Sender::new(None),
             balances: Default::default(),
         });
         let worker = Arc::clone(&cloud);
@@ -333,6 +334,16 @@ impl Billing {
             cloud: Some(cloud),
             task: Some(task),
         })
+    }
+
+    pub(crate) fn price_age(&self) -> Option<f64> {
+        let cloud = self.cloud.as_ref()?;
+        Some(
+            cloud
+                .confirmed
+                .borrow()
+                .map_or(0.0, |at| at.elapsed().as_secs_f64()),
+        )
     }
 
     pub(crate) fn enabled(&self) -> bool {

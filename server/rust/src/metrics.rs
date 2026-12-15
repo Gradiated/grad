@@ -78,7 +78,37 @@ struct Requests {
     totals: Mutex<HttpTotals>,
 }
 
+#[derive(Default)]
+struct Probe {
+    last_success: AtomicU64,
+    failures: AtomicU64,
+}
+
+impl Probe {
+    async fn run(self: Arc<Self>, store: Store) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(30));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            match store.probe_valkey().await {
+                None => return,
+                Some(true) => self.last_success.store(
+                    OffsetDateTime::now_utc().unix_timestamp() as u64,
+                    Ordering::Relaxed,
+                ),
+                Some(false) => {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
 struct Metrics {
+    billing: Arc<crate::billing::Billing>,
+    health: Arc<crate::maintenance::Health>,
+    probe: Arc<Probe>,
+    _probe_task: tokio_util::task::AbortOnDropHandle<()>,
     settings: Settings,
     store: Store,
     last: tokio::sync::Mutex<Option<Arc<Sample>>>,
@@ -111,12 +141,24 @@ impl Metrics {
     }
 }
 
-pub(crate) fn attach(app: Router, store: Store) -> Result<Listeners, ServerError> {
+pub(crate) fn attach(
+    app: Router,
+    store: Store,
+    billing: Arc<crate::billing::Billing>,
+    health: Arc<crate::maintenance::Health>,
+) -> Result<Listeners, ServerError> {
     let Some(settings) = Settings::read(|key| std::env::var(key).ok())? else {
         return Ok((app, None));
     };
     let port = settings.port;
+    let probe = Arc::new(Probe::default());
     let state = Arc::new(Metrics {
+        billing,
+        health,
+        _probe_task: tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            probe.clone().run(store.clone()),
+        )),
+        probe,
         settings,
         store,
         last: Default::default(),
@@ -359,7 +401,45 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
     let (snapshot, valkey) = tokio::join!(state.sample(), state.store.valkey_healthy());
     let snapshot = snapshot?;
     let mut body = format_metrics(&snapshot, &state.requests);
+    let health = &state.health;
+    let _ = writeln!(
+        body,
+        "grad_maintenance_last_tick_timestamp_seconds {}",
+        health.tick.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(body, "# TYPE grad_maintenance_step_errors_total counter");
+    for (step, errors) in [
+        ("jobs", &health.jobs),
+        ("trainers", &health.trainers),
+        ("storage", &health.storage),
+    ] {
+        let _ = writeln!(
+            body,
+            "grad_maintenance_step_errors_total{{step=\"{step}\"}} {}",
+            errors.load(Ordering::Relaxed)
+        );
+    }
+    if let Some(age) = state.billing.price_age() {
+        let _ = writeln!(body, "grad_price_list_age_seconds {age}");
+        let (lag, parked) = state
+            .store
+            .usage_backlog()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let _ = writeln!(body, "grad_usage_export_lag_seconds {lag}");
+        let _ = writeln!(body, "grad_usage_parked_rows {parked}");
+    }
     if let Some(up) = valkey {
+        let _ = writeln!(
+            body,
+            "grad_redis_probe_last_success_timestamp_seconds {}",
+            state.probe.last_success.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE grad_redis_probe_failures_total counter\ngrad_redis_probe_failures_total {}",
+            state.probe.failures.load(Ordering::Relaxed)
+        );
         let _ = writeln!(
             body,
             "# TYPE grad_valkey_up gauge\ngrad_valkey_up {}",

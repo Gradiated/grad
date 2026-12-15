@@ -24,6 +24,7 @@ pub struct Config {
     pub(crate) draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) database_url: String,
     pub redis_url: Option<String>,
+    pub(crate) redis_required: bool,
     pub(crate) policy: grad_store::JobPolicy,
     pub(crate) maintenance_interval: std::time::Duration,
     pub(crate) limits: grad_store::QueueLimits,
@@ -58,6 +59,7 @@ impl Config {
             draining: Default::default(),
             database_url,
             redis_url: None,
+            redis_required: false,
             policy: grad_store::JobPolicy::default(),
             maintenance_interval: std::time::Duration::from_secs(15),
             limits: grad_store::QueueLimits::default(),
@@ -157,7 +159,8 @@ impl Config {
         };
         let mut config = Self::new(value("DATABASE_URL").unwrap_or_default(), &admin)?;
         config.redis_url = value("REDIS_URL").filter(|url| !url.trim().is_empty());
-        if config.redis_url.is_none() && flag("REDIS_REQUIRED_AT_STARTUP", false)? {
+        config.redis_required = flag("REDIS_REQUIRED_AT_STARTUP", false)?;
+        if config.redis_url.is_none() && config.redis_required {
             return Err(Invalid(
                 "REDIS_URL is required when REDIS_REQUIRED_AT_STARTUP is enabled",
             ));

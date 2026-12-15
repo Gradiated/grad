@@ -5,6 +5,24 @@ use serde_json::Value;
 use std::future::Future;
 
 impl Store {
+    /// Age of the next unexported event and count of permanent rejections.
+    /// Keep this off the queue depth path used by autoscalers.
+    pub async fn usage_backlog(&self) -> Result<(f64, i64), StoreError> {
+        let client = self.client().await?;
+        // Use the same ordered cursor and partial indexes as the exporter.
+        let usage = client
+            .query_one(
+                "SELECT coalesce((
+            SELECT greatest(0,extract(epoch FROM now()-u.created_at))::float8
+            FROM grad_usage_export c JOIN grad_usage u ON (u.txid,u.seq)>(c.txid,c.seq)
+            WHERE c.name='cloud' AND u.billed_by='grad' ORDER BY u.txid,u.seq LIMIT 1
+        ),0), (SELECT count(*) FROM grad_usage WHERE parked_at IS NOT NULL)",
+                &[],
+            )
+            .await?;
+        Ok((usage.try_get(0)?, usage.try_get(1)?))
+    }
+
     pub async fn billing_workspace(&self, id: &str) -> Result<String, StoreError> {
         Ok(self
             .client()
