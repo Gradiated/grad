@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -136,7 +137,7 @@ pub(super) struct Task {
     pub id: String,
     pub prompt: Vec<Value>,
     pub answer: Option<String>,
-    pub reference: Option<String>,
+    expected: Option<String>,
 }
 
 fn content(m: &Value) -> String {
@@ -190,18 +191,29 @@ pub(super) fn task(row: &Value, index: usize) -> Option<Task> {
         return None;
     }
     let target = &row["expected_output"];
-    let reference = target
+    let expected = target
         .as_str()
         .or_else(|| target["content"].as_str())
         .or_else(|| target["label"].as_str())
-        .map(str::to_owned)
-        .or_else(|| answer.clone());
+        .map(str::to_owned);
     Some(Task {
         id,
         prompt,
         answer,
-        reference,
+        expected,
     })
+}
+
+impl Task {
+    // A generation can be graded against the dataset completion. In a score
+    // job that same completion is the candidate and cannot be its own answer key.
+    pub(super) fn reference(&self, score: bool) -> Option<&str> {
+        if score {
+            self.expected.as_deref()
+        } else {
+            self.expected.as_deref().or(self.answer.as_deref())
+        }
+    }
 }
 
 pub(super) fn already_scored(row: &Value, rubric: &[Value]) -> bool {
@@ -389,17 +401,19 @@ pub(crate) async fn prepare(
         .dataset(ws, &request.dataset)
         .await?
         .ok_or_else(|| Problem::missing("Dataset", "dataset_not_found", &request.dataset))?;
-    let data = state
-        .store
-        .dataset_records(ws, &request.dataset, request.dataset_version)
-        .await?
-        .ok_or_else(|| {
-            Problem::missing(
-                "Dataset version",
-                "dataset_version_not_found",
-                &request.dataset,
-            )
-        })?;
+    let ready = dataset["ready_version"]
+        .as_u64()
+        .ok_or_else(Problem::internal)?;
+    let version = request.dataset_version.unwrap_or(ready);
+    if version > ready {
+        return Err(Problem::missing(
+            "Dataset version",
+            "dataset_version_not_found",
+            &request.dataset,
+        ));
+    }
+    let dataset_id = text(&dataset, "id");
+    let dataset_name = text(&dataset, "name");
     let mut items = request
         .rubric
         .or_else(|| dataset["metadata"]["rubric"].as_array().cloned())
@@ -449,10 +463,13 @@ pub(crate) async fn prepare(
     let mut scored = 0;
     let mut tokens = 0;
     let estimate = |s: &str| s.trim().encode_utf16().count().div_ceil(4);
-    for row in &data.records {
-        if count >= request.limit.unwrap_or(u32::MAX) as usize {
+    let mut rows =
+        super::remote::snapshot_records(&state.store, ws, dataset_id, Some(version)).await?;
+    while count < request.limit.unwrap_or(u32::MAX) as usize {
+        let Some(record) = rows.try_next().await? else {
             break;
-        }
+        };
+        let row = &record;
         let Some(t) = task(row, count) else {
             if env {
                 count += 1;
@@ -513,7 +530,7 @@ pub(crate) async fn prepare(
         tokens += if score {
             t.answer.as_deref()
         } else {
-            t.reference.as_deref()
+            t.reference(false)
         }
         .map_or(256, estimate);
         count += 1;
@@ -533,8 +550,8 @@ pub(crate) async fn prepare(
             })?;
         if other["status"] != "completed"
             || other["mode"] != mode
-            || other["task_source"]["dataset"] != data.name
-            || other["task_source"]["version"] != data.version
+            || other["task_source"]["dataset"] != dataset_name
+            || other["task_source"]["version"] != version
             || !array(&other["models"]).contains(&base["model"])
             || comparable(&other["rubric"]) != comparable(&json!(items))
             || other["samples"] != samples
@@ -632,7 +649,7 @@ pub(crate) async fn prepare(
         ));
     }
     let response = json!({
-        "task_source_kind":"dataset","dataset_version":data.version,"estimated_tasks":count,
+        "task_source_kind":"dataset","dataset_version":version,"estimated_tasks":count,
         "estimated_model_calls":if env||score{0}else{outputs},"estimated_judge_calls":outputs*judge_count,
         "estimated_cost_usd":(cost*1e6).round()/1e6,"judge_models":judges,
         "local_scorers":local,"pass_threshold":threshold,"warnings":warnings
@@ -641,7 +658,7 @@ pub(crate) async fn prepare(
         "billing":{"price_version":prices.version(),"billed_by":if super::scoring::gateway().is_some(){"gateway"}else{"grad"}},
         "name":request.name,"models":request.models,"model_targets":targets,"baseline":request.baseline,
         "baseline_eval":request.baseline_eval,"gate":gate,"env":request.env,"mode":mode,
-        "dataset_id":data.id,"dataset_name":data.name,"dataset_version":data.version,"rubric":items,
+        "dataset_id":dataset_id,"dataset_name":dataset_name,"dataset_version":version,"rubric":items,
         "samples":samples,"temperature":temperature,"max_tokens":max_tokens,"limit":request.limit,
         "pass_threshold":threshold,"judge_models":judges,"judge_targets":judge_targets,
         "local_scorers":local,"total_outputs":outputs
@@ -718,10 +735,11 @@ mod tests {
             assert_eq!(task.id, "task_5");
             assert_eq!(task.prompt, vec![input.clone()]);
             assert_eq!(task.answer.as_deref(), Some("answer"));
-            assert_eq!(task.reference, task.answer);
+            assert_eq!(task.reference(false), task.answer.as_deref());
+            assert_eq!(task.reference(true), None);
         }
         let row = json!({"prompt":"p","expected_output":{"label":"ref"},"scores":{"a":0.0}});
-        assert_eq!(task(&row, 0).unwrap().reference.as_deref(), Some("ref"));
+        assert_eq!(task(&row, 0).unwrap().reference(true), Some("ref"));
         assert!(already_scored(&row, &[json!({"name":"a"})]));
         assert!(!already_scored(&row, &[json!({"name":"b"})]));
         for row in [json!({"messages":[reply]}), json!({"prompt":[]}), json!({})] {

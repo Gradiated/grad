@@ -1,5 +1,5 @@
 """Writes render_parity.json: chats -> render_chat() text and trained text for every chat
-template, and records -> prompt_messages() / prompt_key(). server/api/test/trainer-parity.test.ts
+template, and records -> prompt_messages() / prompt_key(). core/src/render/tests.rs
 replays it against renderMessages and the planner's prompt groups; run this after changing
 either rule.
 

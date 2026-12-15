@@ -324,6 +324,67 @@ fn judge_messages(item: &Value, row: &Value, reference: Option<&str>, target: &V
     ])
 }
 
+// A task-specific rejection is a result. An outage says nothing about
+// the response and must never become a stored evaluation cell.
+enum InferenceFailure {
+    Outage,
+    Rejected(&'static str),
+}
+
+fn inference_outage() -> Problem {
+    Problem::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "inference_unavailable",
+        "Inference unavailable",
+        "The evaluation endpoint is temporarily unavailable.",
+    )
+}
+
+async fn decode_completion(
+    mut reply: reqwest::Response,
+) -> std::result::Result<(String, u64, u64), InferenceFailure> {
+    use InferenceFailure::{Outage, Rejected};
+    let mut bytes = Vec::new();
+    while let Some(chunk) = reply.chunk().await.map_err(|_| Outage)? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(Rejected("Inference response too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data: Value =
+        serde_json::from_slice(&bytes).map_err(|_| Rejected("Malformed inference response"))?;
+    let message = &data["choices"][0]["message"];
+    let answer = message["content"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            message
+                .get("tool_calls")
+                .filter(|c| c.is_array())
+                .map(Value::to_string)
+        })
+        .ok_or(Rejected("Missing chat completion"))?;
+    Ok((
+        answer,
+        data["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        data["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+    ))
+}
+
+fn generation_request(spec: &Value, row: &Value) -> Value {
+    let target = &spec["model_targets"][text(row, "model")];
+    let mut body = json!({"model":target.get("inference_model").unwrap_or(target),
+            "messages":row["input"],"temperature":spec["temperature"],"max_tokens":spec["max_tokens"]});
+    let record = &row["record"];
+    if let Some(tools) = record["tools"]
+        .as_array()
+        .or_else(|| record["input"]["tools"].as_array())
+    {
+        body["tools"] = json!(tools);
+    }
+    body
+}
+
 impl Scorers {
     pub fn new(rubric: &[Value]) -> Result<Self> {
         let http = reqwest::Client::builder()
@@ -347,8 +408,9 @@ impl Scorers {
         spec: &Value,
         body: Value,
         judge: bool,
-    ) -> std::result::Result<(String, u64, u64), &'static str> {
-        let url = endpoint(judge).ok_or("Inference unavailable")?;
+    ) -> std::result::Result<(String, u64, u64), InferenceFailure> {
+        use InferenceFailure::{Outage, Rejected};
+        let url = endpoint(judge).ok_or(Outage)?;
         let separate =
             judge && std::env::var("GRAD_JUDGE_BASE_URL").is_ok_and(|s| !s.trim().is_empty());
         let cloud = gateway().is_some();
@@ -361,7 +423,7 @@ impl Scorers {
         })
         .ok();
         if cloud && key.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            return Err("Gateway credentials unavailable");
+            return Err(Outage);
         }
         let attempts = if cloud { 6 } else { 3 };
         for attempt in 0..attempts {
@@ -380,38 +442,6 @@ impl Scorers {
                 request = request.bearer_auth(key);
             }
             let reply = request.send().await;
-            if reply.as_ref().is_ok_and(|r| r.status().is_success()) {
-                let mut reply = reply.unwrap();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = reply
-                    .chunk()
-                    .await
-                    .map_err(|_| "Inference stream interrupted")?
-                {
-                    if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                        return Err("Inference response too large");
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                let data: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| "Malformed inference response")?;
-                let message = &data["choices"][0]["message"];
-                let answer = message["content"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        message
-                            .get("tool_calls")
-                            .filter(|c| c.is_array())
-                            .map(Value::to_string)
-                    })
-                    .ok_or("Missing chat completion")?;
-                return Ok((
-                    answer,
-                    data["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-                    data["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-                ));
-            }
             let retry = reply
                 .as_ref()
                 .ok()
@@ -419,10 +449,20 @@ impl Scorers {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .map(|n| Duration::from_secs(n.min(120)));
-            if reply.is_ok_and(|r| {
-                !matches!(r.status().as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
-            }) {
-                return Err("Inference request rejected");
+            if let Ok(response) = reply {
+                if response.status().is_success() {
+                    // A reset while reading a response is as retryable as
+                    // one while connecting to the endpoint.
+                    match decode_completion(response).await {
+                        Err(Outage) => (),
+                        result => return result,
+                    }
+                } else if !matches!(
+                    response.status().as_u16(),
+                    408 | 425 | 429 | 500 | 502 | 503 | 504
+                ) {
+                    return Err(Rejected("Inference request rejected"));
+                }
             }
             if attempt + 1 < attempts {
                 let base = if cloud { 1000 } else { 200 };
@@ -430,24 +470,21 @@ impl Scorers {
                     .await;
             }
         }
-        Err("Inference endpoint unreachable")
+        Err(Outage)
     }
 
-    pub async fn generate(&self, spec: &Value, row: &mut Value) {
-        let target = &spec["model_targets"][text(row, "model")];
-        let mut body = json!({"model":target.get("inference_model").unwrap_or(target),
-            "messages":row["input"],"temperature":spec["temperature"],"max_tokens":spec["max_tokens"]});
-        if let Some(tools) = row["record"].get("tools").filter(|v| v.is_array()) {
-            body["tools"] = tools.clone();
-        }
+    pub async fn generate(&self, spec: &Value, row: &mut Value) -> Result<()> {
+        let body = generation_request(spec, row);
         match self.complete(spec, body, false).await {
             Ok((output, prompt, completion)) => {
                 row["output"] = json!(output);
                 row["prompt_tokens"] = json!(prompt);
                 row["completion_tokens"] = json!(completion);
             }
-            Err(error) => row["error"] = json!(error),
+            Err(InferenceFailure::Rejected(error)) => row["error"] = json!(error),
+            Err(InferenceFailure::Outage) => return Err(inference_outage()),
         }
+        Ok(())
     }
 
     async fn python_score(
@@ -535,7 +572,8 @@ impl Scorers {
                             tokens[model] = json!(tokens[model].as_u64().unwrap_or(0) + p + c);
                             score_reply(&reply).ok_or("Invalid judge score")
                         }
-                        Err(e) => Err(e),
+                        Err(InferenceFailure::Rejected(e)) => Err(e),
+                        Err(InferenceFailure::Outage) => return Err(inference_outage()),
                     };
                     match result {
                         Ok(score) => score,
@@ -631,6 +669,35 @@ mod tests {
                     .await
                     .unwrap(),
                 1.
+            );
+        }
+    }
+
+    #[test]
+    fn replay_uses_nested_tools_unless_the_record_overrides_them() {
+        let spec = json!({"model_targets":{"m":{"inference_model":"served"}}});
+        let mut row = json!({"model":"m","record":{"input":{"tools":[{"name":"lookup"}]}}});
+        let body = generation_request(&spec, &row);
+        assert_eq!(body["model"], "served");
+        assert_eq!(body["tools"], row["record"]["input"]["tools"]);
+        row["record"]["tools"] = json!([]);
+        assert_eq!(generation_request(&spec, &row)["tools"], json!([]));
+        row["record"] = json!({});
+        assert!(generation_request(&spec, &row).get("tools").is_none());
+    }
+
+    #[test]
+    fn judge_requests_match_the_development_service() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/wire/judge-prompts.json"
+        ))
+        .unwrap();
+        let item = json!({"prompt": "Is it right?"});
+        let row = json!({"input":[{"role":"user","content":"Reset my password"}],"output":"Open"});
+        for case in cases {
+            assert_eq!(
+                judge_messages(&item, &row, case["reference"].as_str(), &json!({})),
+                case["messages"]
             );
         }
     }

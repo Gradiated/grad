@@ -74,14 +74,21 @@ while True:
         continue
     call(path + "/progress", attempt=attempt, metric={"step": 1, "loss": 0.125, "tokens": 8})
     if name == "cancel":
-        # The old lease cannot update a run once its owner cancels it.
+        # A cancelled lease allows one last usage report. It cannot be renewed.
         while True:
             time.sleep(0.1)
-            try:
-                call(path + "/heartbeat", attempt=attempt, lease_seconds=180)
-            except urllib.error.HTTPError as error:
-                assert error.code == 409
+            stop = call(path + "/heartbeat", attempt=attempt, lease_seconds=180)
+            if stop["should_stop"]:
+                assert stop["stop_reason"] == "cancelled"
                 break
+        done = call(path + "/complete", attempt=attempt, status="cancelled", tokens_processed=8)
+        assert done["status"] == "cancelled"
+        try:
+            call(path + "/heartbeat", attempt=attempt, lease_seconds=180)
+        except urllib.error.HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("Cancelled attempt still owns a lease")
     elif name == "budget":
         call(path + "/complete", attempt=attempt, status="stopped_budget")
     else:

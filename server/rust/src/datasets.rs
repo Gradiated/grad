@@ -36,7 +36,7 @@ pub(super) async fn list(
     Extension(user): Extension<Principal>,
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
-    Ok(Json(
+    Ok(crate::console::Resource::Dataset.json(
         state
             .store
             .datasets(user.require("datasets:read")?, &query.query()?)
@@ -79,16 +79,15 @@ pub(super) async fn create(
             &Value::Object(body.metadata),
             key.map(|key| (key, digest.as_str())),
         )
-        .await
-        .map_err(|e| match e {
-            StoreError::IdempotencyReused => Problem::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "idempotency_key_reused",
-                "Idempotency key reused",
-                "Use a new key for a different request.",
-            ),
-            _ => e.into(),
-        })?;
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        replay_headers(replayed),
+        crate::console::Resource::Dataset.json(dataset),
+    ))
+}
+
+fn replay_headers(replayed: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if replayed {
         headers.insert(
@@ -96,7 +95,7 @@ pub(super) async fn create(
             axum::http::HeaderValue::from_static("true"),
         );
     }
-    Ok((StatusCode::CREATED, headers, Json(dataset)))
+    headers
 }
 
 fn missing(name: &str) -> Problem {
@@ -110,7 +109,7 @@ pub(super) async fn get(
 ) -> Result<Json<Value>> {
     let ws = user.require("datasets:read")?;
     check_slug(&name)?;
-    Ok(Json(
+    Ok(crate::console::Resource::Dataset.json(
         state
             .store
             .dataset(ws, &name)
@@ -184,12 +183,35 @@ pub(super) async fn push(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
     Path(name): Path<String>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
-    Json(body): Json<Push>,
-) -> Result<Json<Value>> {
+    raw: axum::body::Bytes,
+) -> Result<(HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let key = idempotency(&headers)?;
+    let digest = key.map(|_| {
+        let suffix = query
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("?{s}"))
+            .unwrap_or_default();
+        hex::encode(
+            Sha256::new()
+                .chain_update(format!("POST /v1/datasets/{name}/records{suffix}\n"))
+                .chain_update(&raw)
+                .finalize(),
+        )
+    });
+    if let Some((key, digest)) = key.zip(digest.as_deref()) {
+        if let Some(dataset) = state.store.replay_push(ws, &name, key, digest).await? {
+            return Ok((
+                replay_headers(true),
+                crate::console::Resource::Dataset.json(dataset),
+            ));
+        }
+    }
+    let Json(body) = Json::<Push>::from_bytes(&raw)
+        .map_err(|_| Problem::invalid("Expected dataset records or an upload."))?;
     let records = match (body.records, body.upload_id, body.format.as_deref()) {
         (Some(records), None, None) if records.len() <= 50_000 => records,
         (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
@@ -202,11 +224,19 @@ pub(super) async fn push(
         }
     };
     let records = validate(records).await?;
-    Ok(Json(
-        state
-            .store
-            .push_records(ws, &name, &records, Value::Object(body.metadata), key)
-            .await?,
+    let (dataset, replayed) = state
+        .store
+        .push_batch(
+            ws,
+            &name,
+            &records,
+            Value::Object(body.metadata),
+            (key, digest.as_deref()),
+        )
+        .await?;
+    Ok((
+        replay_headers(replayed),
+        crate::console::Resource::Dataset.json(dataset),
     ))
 }
 

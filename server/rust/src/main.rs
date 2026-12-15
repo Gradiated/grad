@@ -1,4 +1,8 @@
+#[cfg(unix)]
+mod local_control;
 mod postgres;
+#[cfg(unix)]
+mod valkey;
 
 use std::{env, path::PathBuf, process::ExitCode};
 
@@ -34,17 +38,32 @@ async fn shutdown() {
 async fn local() -> Result<(), Box<dyn std::error::Error>> {
     let directory =
         PathBuf::from(env::var_os("GRAD_STORAGE_DIR").ok_or("Missing GRAD_STORAGE_DIR")?);
+    #[cfg(unix)]
+    let control = local_control::Control::start(&directory)?;
+    #[cfg(unix)]
+    let stop = control.shutdown();
+    #[cfg(not(unix))]
+    let stop = shutdown();
+    tokio::pin!(stop);
     let managed;
     let url = match env::var("GRAD_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => url,
         Err(env::VarError::NotPresent) => {
-            managed = postgres::Cluster::start(&directory.join("database")).await?;
+            let db = directory.join("database");
+            managed = tokio::select! {
+                _ = &mut stop => return Ok(()),
+                result = postgres::Cluster::start(&db) => result?,
+            };
             managed.url()
         }
         _ => return Err("Invalid GRAD_DATABASE_URL".into()),
     };
     let config = Config::local_from_env(url)?;
-    grad_server::serve(config, shutdown()).await?;
+    #[cfg(unix)]
+    if config.redis_url.is_none() {
+        return valkey::serve(config, &directory.join("valkey"), stop).await;
+    }
+    grad_server::serve(config, stop).await?;
     Ok(())
 }
 

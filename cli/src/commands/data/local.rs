@@ -144,24 +144,22 @@ pub(super) fn preview(
     model: Option<&str>,
     limit: usize,
 ) -> CliResult {
+    let mut options = json!({"kind": recipe});
+    if let Some(id) = model {
+        options["model"] = id.into();
+    }
     let mut samples = Vec::new();
     for result in rows(path)?.take(limit) {
         let (line, row) = result?;
-        let estimate = plan(std::slice::from_ref(&row), recipe, model)
-            .map_err(|error| CliError::usage(format!("Line {line}: {}", error.message)))?;
-        let config = &estimate["resolved_config"];
-        let mut sample = json!({
-            "line": line, "record": row, "model": config["model"],
-            "template_revision": config["template_revision"],
-            "estimated_tokens": estimate["estimated_tokens"],
-            "estimated_trained_fraction": estimate["trained_token_fraction"],
-        });
-        if recipe == "sft" {
-            let mut rendering = grad_core::preview(&row, model.unwrap_or_default())
-                .map_err(|error| CliError::usage(format!("Line {line}: {error}")))?;
-            sample["segments"] = rendering["segments"].take();
-            sample["estimated_trained_tokens"] = rendering["estimated_trained_tokens"].take();
-        }
+        let mut sample = grad_core::preview_options(&row, &options)
+            .map_err(|error| CliError::usage(format!("Line {line}: {error}")))?;
+        let tokens = sample["estimated_tokens"].as_u64().unwrap_or_default();
+        let trained = sample["estimated_trained_tokens"]
+            .as_u64()
+            .unwrap_or_default();
+        sample["estimated_trained_fraction"] = json!(trained as f64 / tokens.max(1) as f64);
+        sample["record"] = row;
+        sample["line"] = line.into();
         samples.push(sample);
     }
     nonempty(samples.len())?;

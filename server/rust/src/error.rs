@@ -132,6 +132,12 @@ impl From<StoreError> for Problem {
                 "Too many queued jobs",
                 format!("This workspace can queue up to {limit} jobs (runs, imports and evals). Wait for some to start, or cancel queued jobs, then retry."),
             ),
+            StoreError::IdempotencyReused => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "idempotency_key_reused",
+                "Idempotency key reused",
+                "Use a new key for a different request.",
+            ),
             StoreError::InvalidCursor => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_cursor",
@@ -166,7 +172,7 @@ impl From<StoreError> for Problem {
             StoreError::Unsupported => Self::unsupported(
                 "This operation requires a storage format unavailable in the native server.",
             ),
-            StoreError::Unavailable | StoreError::PendingMigrations => Self::unavailable(),
+            StoreError::Unavailable | StoreError::Valkey | StoreError::PendingMigrations => Self::unavailable(),
             _ => Self::internal(),
         }
     }

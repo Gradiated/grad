@@ -7,6 +7,7 @@ mod checkpoints;
 pub(crate) mod cloud;
 mod common;
 mod config;
+mod console;
 mod continuation;
 mod control;
 mod cors;
@@ -18,6 +19,7 @@ mod executor;
 mod history;
 mod internal;
 mod listeners;
+mod maintenance;
 mod media;
 mod metrics;
 mod queue;
@@ -96,10 +98,16 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    let secrets = sources::credentials::Keys::read()?;
     let store = Store::connect_lazy(&config.database_url)?
+        .with_job_policy(config.policy)
         .with_queue_limits(config.limits)
         .with_blob_dir(&config.storage_dir)
         .with_object_env()?;
+    let store = match config.redis_url.as_deref() {
+        Some(url) => store.with_redis(url).await?,
+        None => store,
+    };
     let store = match std::env::var("GRAD_PORTABLE_SFT_MODELS") {
         Ok(models) => store.with_legacy_models(&models),
         Err(_) => store,
@@ -108,10 +116,11 @@ async fn serve_until(
         store.migrate().await?;
     }
     store.ready().await?;
+    let _rotation = secrets.start_rotation(store.clone());
     let _dataset_recovery = datasets::start_recovery(store.clone());
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);
-    let _trainer_maintenance = trainers::start_maintenance(store.clone());
+    let _maintenance = maintenance::start(store.clone(), config.maintenance_interval);
     let evaluator = config.worker.then(|| evals::start(store.clone()));
     // Use the effective address of a pre-bound listener; never trust a request
     // header for links that carry a scoped transfer capability.
@@ -264,10 +273,7 @@ async fn whoami(
     Extension(user): Extension<Principal>,
     headers: axum::http::HeaderMap,
 ) -> Json<Value> {
-    let console = std::env::var("GRAD_CONSOLE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| format!("{}/runs", s.trim_end_matches('/')));
+    let console = console::base().map(|base| format!("{base}/runs"));
     let session = state.cloud.is_some() && cloud::is_session(&headers);
     Json(
         json!({"workspace_id":user.workspace, "workspace_name":user.workspace_name, "auth_kind":if state.local_unauthed{"dev"}else if session{"session"}else{"api_key"},

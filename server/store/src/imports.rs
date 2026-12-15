@@ -58,8 +58,8 @@ impl Store {
         let tx = client.transaction().await?;
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
-             VALUES($1,$2,'import','queued',3,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
-            &[&new_id("imp"),&ws,&payload,&key,&fingerprint]).await?;
+             VALUES($1,$2,'import','queued',$6,$3,$4,$5,now(),now()) ON CONFLICT DO NOTHING RETURNING id",
+            &[&new_id("imp"),&ws,&payload,&key,&fingerprint,&self.policy.max_attempts]).await?;
         let id:String=match row{
             Some(row)=>{
                 self.check_admission(&tx, ws, "import").await?;
@@ -193,6 +193,7 @@ impl Store {
                 let key = job_blob(ws, id, attempt, &sha);
                 let bytes = self.objects()?.head(&key).await? as i64;
                 let dest = format!("artifacts/{}/{sha}", workspace_key(ws));
+                crate::maintenance::protect_blob(&tx, &dest).await?;
                 self.objects()?.copy(&key, &dest).await?;
                 if payload["artifact"]["source"]["kind"] == "hf" {
                     let uri = text(&req["manifest"]["provenance"], "uri")?;
@@ -303,7 +304,8 @@ impl Store {
         tx.execute("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
              &[&id,&status,&payload,&req["error"].as_str()]).await?;
-        crate::sources::finish_sync(&tx, ws, id, &payload, req, status).await?;
+        crate::sources::finish_sync(&tx, ws, id, &payload, req, status, self.policy.max_attempts)
+            .await?;
         tx.commit().await?;
         drop(client);
         let public = self.import_record(ws, id, artifact).await?;

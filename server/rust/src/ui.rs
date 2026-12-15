@@ -119,7 +119,12 @@ pub(crate) async fn serve(State(state): State<AppState>, request: Request) -> Re
         .headers()
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("text/html"));
+        .map_or(path == "/", |accept| {
+            accept.split(',').any(|entry| {
+                let mime = entry.split(';').next().unwrap_or_default().trim();
+                mime.eq_ignore_ascii_case("text/html") || (path == "/" && mime == "*/*")
+            })
+        });
     let file = files
         .get(path)
         .or_else(|| {

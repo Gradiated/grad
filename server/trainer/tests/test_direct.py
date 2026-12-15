@@ -51,6 +51,12 @@ class DirectTests(TempDirCase):
         output = RunOutput("completed", files, "peft_lora", manifest, {"loss": 1}, 4)
         bundle_run(output, self.bundle, "run_local")
 
+    def test_step_summary_keeps_zero_loss_and_omits_missing_metrics(self):
+        metric = {"step": 3, "loss": 0.0, "tokens": 1234, "eval_metrics": {"eval_loss": 1.25}}
+        self.assertEqual(direct._step_summary(metric, 5), "step 3/5  loss 0  eval 1.25  tokens 1,234")
+        self.assertEqual(direct._step_summary({"step": 1}, 2), "step 1/2")
+        self.assertEqual(direct._step_summary({"step": 1}, None), "step 1")
+
     def test_export_is_read_only(self):
         before = self.bundle.read_bytes()
         dest = self.root / "peft"

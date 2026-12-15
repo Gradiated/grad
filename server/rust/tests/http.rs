@@ -229,6 +229,8 @@ async fn exercise(url: String) {
     tokio::spawn(async move {
         conn.await.unwrap();
     });
+    run_retries(&api, &client).await;
+    dataset_push_retries(&api, tmp.path(), &sha).await;
     let reader = Uuid::new_v4().to_string();
     client
         .execute(
@@ -256,6 +258,128 @@ async fn exercise(url: String) {
     data(other.request(Method::GET, "/v1/runs"), 401).await;
     server.abort();
     let _ = server.await;
+}
+
+async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
+    let path = "/v1/datasets/retries/records";
+    let push = |key: &str, body: &Value| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", key)
+            .json(body)
+    };
+    let initial =
+        json!({"records":[{"prompt":"test","completion":"one"}],"metadata":{"stage":"first"}});
+    let (a, b) = tokio::join!(
+        push("first", &initial).send(),
+        push("first", &initial).send()
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.status(), 200);
+    assert_eq!(b.status(), 200);
+    assert_ne!(
+        a.headers().contains_key("idempotent-replayed"),
+        b.headers().contains_key("idempotent-replayed")
+    );
+    let first = a.json::<Value>().await.unwrap();
+    assert_eq!(first["version"], 1);
+    assert_eq!(b.json::<Value>().await.unwrap()["id"], first["id"]);
+    let second =
+        json!({"records":[{"prompt":"another","completion":"two"}],"metadata":{"stage":"second"}});
+    let changed = data(push("first", &second), 422).await;
+    assert_eq!(changed["code"], "idempotency_key_reused");
+    let latest = data(push("second", &second), 200).await;
+    assert_eq!(latest["version"], 2);
+
+    // Replaying a push returns the current resource, without reapplying old metadata.
+    let replay = push("first", &initial).send().await.unwrap();
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    let replay = replay.json::<Value>().await.unwrap();
+    assert_eq!(replay["record_count"], 2);
+    assert_eq!(replay["version"], 2);
+    assert_eq!(replay["metadata"]["stage"], "second");
+
+    let staged = json!({"upload_id":sha});
+    let accepted = data(push("staged", &staged), 200).await;
+    std::fs::remove_file(
+        storage
+            .join("uploads")
+            .join(grad_store::workspace_key("local"))
+            .join(sha),
+    )
+    .unwrap();
+    let replay = push("staged", &staged).send().await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["version"],
+        accepted["version"]
+    );
+}
+
+// A retry must identify its original job, even if a newer dataset version
+// has since become available or a different replica accepts the retry.
+async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
+    let path = "/v1/runs?request=one";
+    let key = "run-retry";
+    let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"test/tiny-qwen3" } }"#;
+    let request = |path: &str, body: &str| {
+        api.request(Method::POST, path)
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+    };
+    let (a, b) = tokio::join!(request(path, body).send(), request(path, body).send());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.status(), 202);
+    assert_eq!(b.status(), 202);
+    assert_ne!(
+        a.headers().contains_key("idempotent-replayed"),
+        b.headers().contains_key("idempotent-replayed")
+    );
+    let first = a.json::<Value>().await.unwrap();
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(b.json::<Value>().await.unwrap()["id"], id);
+    let version = first["dataset_version"].as_i64().unwrap();
+    let next = api
+        .post(
+            "/v1/datasets/train/records",
+            &json!({"records":[{"prompt":"New row","completion":"ok"}]}),
+            200,
+        )
+        .await;
+    assert_eq!(next["version"], version + 1);
+    let retry = request(path, body).send().await.unwrap();
+    assert_eq!(retry.status(), 202);
+    assert_eq!(retry.headers()["idempotent-replayed"], "true");
+    let replayed = retry.json::<Value>().await.unwrap();
+    assert_eq!(replayed["id"], id);
+    assert_eq!(replayed["dataset_version"], version);
+    for changed in [
+        request("/v1/runs?request=two", body),
+        request(path, &body.replace("retry", "other")),
+    ] {
+        assert_eq!(data(changed, 422).await["code"], "idempotency_key_reused");
+    }
+
+    // Existing jobs have the original HTTP request digest and no executor field.
+    let digest = hex::encode(Sha256::digest(format!("POST {path}\n{body}")));
+    assert_eq!(
+        db.execute(
+            "UPDATE grad_jobs SET payload='{}' WHERE id=$1 AND request_hash=$2",
+            &[&id, &digest]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(data(request(path, body), 202).await["id"], id);
+    let cancelled = data(
+        api.request(Method::POST, &format!("/v1/runs/{id}/cancel")),
+        200,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(data(request(path, body), 202).await["status"], "cancelled");
 }
 
 // The CLI resolves whoami before navigating. The dashboard authenticates with
@@ -413,7 +537,10 @@ async fn worker(url: String) {
         .arg("local")
         .kill_on_drop(true)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .envs(
+            std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE" || k == "GRAD_VALKEY_BIN"),
+        )
+        .envs(std::env::var_os("GRAD_TEST_REDIS_URL").map(|url| ("REDIS_URL", url)))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("PORT", addr.port().to_string())
         .env("GRAD_DATABASE_URL", &url)
@@ -464,7 +591,7 @@ async fn worker(url: String) {
         .contains("Fixture CPU (cpu)"));
 
     // The same worker must be able to claim another job once the server
-    // rejects the cancelled job’s heartbeat.
+    // accepts the cancelled attempt’s final usage and closes its lease.
     for (name, expected) in [
         ("cancel", "cancelled"),
         ("success", "completed"),

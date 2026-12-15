@@ -60,7 +60,14 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     } else {
         Runtime::Standard
     };
-    let mut cmd = grad_runtime::command(&cache, request["device"].as_str(), mode)?;
+    let mut cmd = grad_runtime::command(&cache, request["device"].as_str(), mode).map_err(
+        |error| match error.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+                CliError::usage(error.to_string())
+            }
+            _ => error.into(),
+        },
+    )?;
     cmd.env(
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),
@@ -70,7 +77,7 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("GRAD_TOOL_PATH", path);
     }
-    let foreground = matches!(request["action"].as_str(), Some("worker" | "serve"));
+    let foreground = request["action"] == "serve";
     if !foreground {
         cmd.stdout(Stdio::piped());
     }
@@ -156,16 +163,6 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     Ok(Some(data))
 }
 
-/// Probe the full worker runtime before starting Compose, then use the same
-/// resolved device for the foreground worker, even when the selector was auto.
-pub async fn probe_worker(ctx: &Ctx, selector: Option<&str>) -> CliResult<String> {
-    invoke(ctx, &json!({"action":"probe", "device":selector}))
-        .await?
-        .and_then(|data| data["device"]["id"].as_str().map(str::to_owned))
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| CliError::general("runtime_output", "Missing worker device"))
-}
-
 pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
     invoke(
         ctx,
@@ -178,6 +175,25 @@ pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> 
 
 pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     let out = &ctx.out;
+    if request["action"] == "serve" {
+        let path = Path::new(
+            request["bundle"]
+                .as_str()
+                .ok_or_else(|| CliError::usage("A local bundle is required"))?,
+        );
+        let metadata = path.metadata().map_err(|err| {
+            CliError::usage(format!(
+                "Cannot open local bundle '{}' ({err})",
+                path.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(CliError::usage(format!(
+                "Expected a local bundle file at '{}'",
+                path.display()
+            )));
+        }
+    }
     let snapshot;
     if request["action"] == "train" {
         snapshot = tempfile::tempdir()?;

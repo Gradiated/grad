@@ -75,12 +75,9 @@ impl Store {
             WHERE expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)",&[]).await?;
         tx.execute("DELETE FROM grad_endpoint_sessions WHERE (trainer_id,name) IN (SELECT trainer_id,name FROM grad_endpoint_sessions
             WHERE expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)",&[]).await?;
-        tx.execute("DELETE FROM grad_trainer_chunks WHERE (op_id,seq) IN (
-            SELECT c.op_id,c.seq FROM grad_trainer_chunks c JOIN grad_trainer_ops o ON o.id=c.op_id
-            WHERE c.created_at<now()-interval '15 minutes' AND o.finished_at<now()-interval '15 minutes'
-            LIMIT 10000 FOR UPDATE OF c SKIP LOCKED)",&[]).await?;
         tx.commit().await?;
         drop(client);
+        self.chunks.expire();
         for row in removed {
             for col in 0..2 {
                 if let Some(key) = row.try_get::<_, Option<&str>>(col)? {

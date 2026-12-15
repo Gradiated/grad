@@ -1,6 +1,6 @@
 """Parse and validate the server's resolved run config into a typed ``TrainSpec``.
 
-The server resolves ``"auto"`` values in ``runs.plan`` (see ``server/api/src/planner.ts``).
+The server resolves ``"auto"`` values in ``runs.plan`` (see ``core/src/lib.rs``).
 The trainer still accepts ``lr="auto"`` and applies the documented per-recipe defaults so a
 config written by hand behaves like the docs say.
 """

@@ -1,7 +1,23 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
+use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::Value;
+
+/// Keep the latest three plus the best score and any explicitly pinned states.
+pub(crate) async fn trim(tx: &Transaction<'_>, run_id: &str) -> Result<(), StoreError> {
+    tx.execute(include_str!("retain_checkpoints.sql"), &[&run_id, &false])
+        .await?;
+    Ok(())
+}
+
+/// Pin the winners in the transaction that closes the attempt. A resumed
+/// run can replace either flag, but never shortens a previous pin's lifetime.
+pub(crate) async fn pin(tx: &Transaction<'_>, run_id: &str) -> Result<(), StoreError> {
+    tx.execute(include_str!("retain_checkpoints.sql"), &[&run_id, &true])
+        .await?;
+    Ok(())
+}
 
 impl Store {
     /// A conflict indicates the checkpoint expired and cannot be reactivated.
@@ -79,6 +95,7 @@ impl Store {
         }
         let sha: &str = row.try_get(1)?;
         let key = format!("artifacts/{}/{sha}", workspace_key(ws));
+        crate::maintenance::protect_blob(&tx, &key).await?;
         self.objects()?.copy(row.try_get(0)?, &key).await?;
         let release = Release {
             name,

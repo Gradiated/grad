@@ -71,7 +71,7 @@ pub(crate) async fn claim_worker(state: &AppState, request: &Value) -> Result<Op
     let mut targets = json!({});
     if let Some(models) = spec["model_targets"].as_object() {
         for (name, target) in models {
-            targets[name] = target["inference_model"].clone();
+            targets[name] = json!({"inference_model": target["inference_model"]});
         }
     }
     let mut judges = spec["judge_targets"].clone();
@@ -291,7 +291,7 @@ pub(super) async fn scores(
 use super::{plan, scoring::Scorers};
 use futures_util::{
     stream::{self, FuturesUnordered},
-    StreamExt, TryStreamExt,
+    StreamExt,
 };
 
 pub(super) struct Settings {
@@ -397,6 +397,24 @@ pub fn start(store: Store) -> Evaluator {
                     let work = execute(&store, &lease, &spec, &settings, &shutdown);
                     match attempt(&shutdown, work).await {
                         Some(Ok(())) => {}
+                        Some(Err(e)) if e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                            // Match the standalone worker: retry the uncommitted cells
+                            // under a fresh lease, bounded by the job's failure budget.
+                            if store
+                                .abandon_eval(
+                                    id,
+                                    &lease,
+                                    false,
+                                    Some("Evaluation service unavailable"),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                eprintln!(
+                                    "Could not release a retryable local evaluation attempt."
+                                );
+                            }
+                        }
                         Some(Err(_)) => {
                             let _=store.transition_eval(id,&Guard::Worker(&lease),"failed",Some("Evaluation worker failed to read inputs, score outputs or commit the evaluation."),None).await;
                         }
@@ -492,6 +510,36 @@ impl Delivery<'_> {
     }
 }
 
+// A failed endpoint must not erase the other cells already in flight.
+// Commit the successful ones before handing the attempt back for a retry.
+#[derive(Default)]
+struct Batch {
+    rows: Vec<Value>,
+    outage: Option<Problem>,
+}
+
+impl Batch {
+    fn push(&mut self, cell: Result<Value>) -> Result<()> {
+        match cell {
+            Ok(row) => self.rows.push(row),
+            Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                self.outage = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self, delivery: &Delivery<'_>, spec: &Value, size: usize) -> Result<()> {
+        if self.rows.len() >= size {
+            delivery
+                .insert(spec, std::mem::take(&mut self.rows))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn perform(
     delivery: Delivery<'_>,
     spec: &Value,
@@ -502,21 +550,11 @@ pub(super) async fn perform(
     if spec["mode"] == "env" {
         return judge_env(&delivery, spec, scorers, concurrency, stop).await;
     }
-    let (records, done) = match delivery {
-        Delivery::Embedded(store, lease) => {
-            let data = store
-                .dataset_records(
-                    text(spec, "workspace_id"),
-                    text(spec, "dataset_id"),
-                    spec["dataset_version"].as_u64(),
-                )
-                .await?
-                .ok_or(StoreError::NotFound)?;
-            (
-                data.records,
-                store.eval_done(text(spec, "id"), lease).await?,
-            )
-        }
+    let (mut records, done) = match delivery {
+        Delivery::Embedded(store, lease) => (
+            super::remote::embedded_records(store, spec).await?,
+            store.eval_done(text(spec, "id"), lease).await?,
+        ),
         Delivery::Remote(client, job) => (client.records(job).await?, spec["done"].clone()),
     };
     let score = spec["mode"] == "score";
@@ -533,14 +571,16 @@ pub(super) async fn perform(
     // Bound live records and HTTP calls. Dropping this collection cancels
     // pending work immediately when the worker loses its lease.
     let mut pending = FuturesUnordered::new();
-    let mut batch = Vec::new();
-    'records: for record in records {
-        if stop.is_cancelled() {
+    let mut batch = Batch::default();
+    let batch_size = if score { 32 } else { 1 };
+    // The done bitmap indexes eligible tasks in snapshot order. Both delivery
+    // modes read the pinned bucket/file order, including delta replacements.
+    let limit = spec["limit"].as_u64().unwrap_or(u64::MAX);
+    'records: while (index as u64) < limit {
+        let Some(Some(record)) = stop.run_until_cancelled(records.next()).await else {
             break;
-        }
-        if spec["limit"].as_u64().is_some_and(|n| index >= n as usize) {
-            break;
-        }
+        };
+        let record = record?;
         let Some(task) = plan::task(&record, index) else {
             continue;
         };
@@ -556,27 +596,40 @@ pub(super) async fn perform(
                 if seen.contains(&(model, index as u64 * samples + sample)) {
                     continue;
                 }
-                let mut row = json!({"model":model,"task_index":index,"task_id":task.id,"sample_index":sample,"record":record,
-                    "input":task.prompt,"expected_output":record["expected_output"],"output":null,"error":null,"scores":{}});
+                let mut row = json!({
+                    "model": model, "task_index": index, "task_id": task.id, "sample_index": sample,
+                    "record": record, "input": task.prompt, "expected_output": record["expected_output"],
+                    "output": null, "error": null, "scores": {},
+                    "prompt_tokens": 0, "completion_tokens": 0,
+                });
                 if score {
                     row["output"] = json!(task.answer);
                 }
-                let reference = task.reference.clone();
+                let reference = task.reference(score).map(str::to_owned);
+                if !score && row["expected_output"].is_null() {
+                    row["expected_output"] = json!(reference);
+                }
                 pending.push(async move {
                     if !score {
-                        scorers.generate(spec, &mut row).await;
+                        scorers.generate(spec, &mut row).await?;
                     }
                     scorers.score(spec, &mut row, reference.as_deref()).await?;
+                    if score {
+                        // Older API replicas bill the explicit usage fields.
+                        let (tokens, _) = api::judge_cost(spec, &row["judge_tokens"])?;
+                        row["prompt_tokens"] = json!(tokens);
+                    }
                     Ok::<Value, Problem>(row)
                 });
                 if pending.len() >= concurrency {
                     let Some(next) = stop.run_until_cancelled(pending.next()).await else {
                         break 'records;
                     };
-                    batch.push(next.ok_or_else(Problem::internal)??);
-                    if !score || batch.len() == 32 {
-                        delivery.insert(spec, std::mem::take(&mut batch)).await?;
+                    batch.push(next.ok_or_else(Problem::internal)?)?;
+                    if batch.outage.is_some() {
+                        break 'records;
                     }
+                    batch.flush(&delivery, spec, batch_size).await?;
                 }
             }
         }
@@ -587,15 +640,11 @@ pub(super) async fn perform(
     let pending = pending.take_until(inference_cutoff(stop));
     tokio::pin!(pending);
     while let Some(row) = pending.next().await {
-        batch.push(row?);
-        if !score || batch.len() == 32 {
-            delivery.insert(spec, std::mem::take(&mut batch)).await?;
-        }
+        batch.push(row)?;
+        batch.flush(&delivery, spec, batch_size).await?;
     }
-    if !batch.is_empty() {
-        delivery.insert(spec, batch).await?;
-    }
-    Ok(())
+    batch.flush(&delivery, spec, 1).await?;
+    batch.outage.map_or(Ok(()), Err)
 }
 
 async fn judge_env(
@@ -623,44 +672,55 @@ async fn judge_env(
             return Ok(());
         }
         let embedded = matches!(delivery, Delivery::Embedded(..));
-        let batch=stream::iter(std::mem::take(rows)).take_until(stop.cancelled()).map(|mut row|async move{
-            let target = &row["expected_output"];
-            let reference = if target.is_null() {
-                None
-            } else {
-                Some(
+        let pending = stream::iter(std::mem::take(rows))
+            .take_until(stop.cancelled())
+            .map(|mut row| async move {
+                let target = &row["expected_output"];
+                let reference = (!target.is_null()).then(|| {
                     target
                         .as_str()
-                        .map_or_else(|| target.to_string(), str::to_owned),
-                )
-            };
-            scorers.score(spec, &mut row, reference.as_deref()).await?;
-            let mut entry = json!({"output_id":row["id"],"scores":row["scores"],"error":row["error"],"judge_tokens":row["judge_tokens"]});
-            if embedded {
-                let (count, cost) = api::judge_cost(spec, &row["judge_tokens"])?;
-                entry["judge_tokens"] = json!(count);
-                entry["judge_cost_usd"] = json!(cost);
-            }
-            Ok::<Value,Problem>(entry)
-        }).buffer_unordered(concurrency).take_until(inference_cutoff(stop)).try_collect::<Vec<_>>().await?;
-        if batch.is_empty() {
-            return Ok(());
+                        .map_or_else(|| target.to_string(), str::to_owned)
+                });
+                scorers.score(spec, &mut row, reference.as_deref()).await?;
+                let mut entry = json!({
+                    "output_id": row["id"], "scores": row["scores"],
+                    "error": row["error"], "judge_tokens": row["judge_tokens"],
+                });
+                if embedded {
+                    let (count, cost) = api::judge_cost(spec, &row["judge_tokens"])?;
+                    entry["judge_tokens"] = json!(count);
+                    entry["judge_cost_usd"] = json!(cost);
+                }
+                Ok::<Value, Problem>(entry)
+            })
+            .buffer_unordered(concurrency)
+            .take_until(inference_cutoff(stop));
+        tokio::pin!(pending);
+        let mut batch = Batch::default();
+        while let Some(row) = pending.next().await {
+            batch.push(row)?;
+        }
+        if batch.rows.is_empty() {
+            return batch.outage.map_or(Ok(()), Err);
         }
         match delivery {
             Delivery::Embedded(store, lease) => {
                 store
-                    .set_eval_judgments(id, lease, &Value::Array(batch))
+                    .set_eval_judgments(id, lease, &Value::Array(batch.rows))
                     .await?;
             }
             Delivery::Remote(client, job) => {
                 if client
-                    .post(job, "eval-scores", json!({"scores":batch}))
+                    .post(job, "eval-scores", json!({"scores": batch.rows}))
                     .await?["should_stop"]
                     == true
                 {
                     return Ok(());
                 }
             }
+        }
+        if let Some(error) = batch.outage {
+            return Err(error);
         }
     }
 }

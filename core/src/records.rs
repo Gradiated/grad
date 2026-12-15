@@ -600,3 +600,31 @@ pub fn measure(
     }
     Ok(counts)
 }
+
+#[test]
+fn splits_match_shared_trainer_fixtures() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../server/trainer/tests/fixtures");
+    let read = |file| -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(fixtures.join(file)).unwrap()).unwrap()
+    };
+    let cases = read("split_parity_records.json");
+    let expected = read("split_parity_expected.json");
+    assert_eq!(cases.len(), expected.len());
+    for (case, expected) in cases.iter().zip(expected) {
+        let request = Request::parse(&json!({
+            "name":"parity","dataset":"fixture",
+            "recipe":{"kind":case["kind"].as_str().unwrap_or("sft"),"model":"test/tiny-qwen3"},
+            "split":case["options"]
+        }))
+        .unwrap();
+        let split = Split::new(&request, case["records"].as_array().unwrap());
+        let (eval, train): (Vec<_>, Vec<_>) = (0..split.held.len()).partition(|&i| split.held[i]);
+        assert_eq!(
+            json!({"train": train, "eval":eval}),
+            expected,
+            "{}",
+            case["options"]
+        );
+    }
+}

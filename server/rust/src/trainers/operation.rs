@@ -366,16 +366,32 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     }
 }
 
+/// Native clients supply their own sequence numbers. Compatibility endpoints
+/// submit independent samples and let the store allocate a sequence atomically.
+pub(super) enum Submission<'a> {
+    Client(&'a str),
+    Endpoint,
+}
+
 pub(super) async fn enqueue(
     state: &AppState,
     ws: &str,
     id: &str,
-    kind: &str,
+    submission: Submission<'_>,
     snapshot: Option<i32>,
     mut body: Value,
 ) -> Result<(StatusCode, Json<Value>)> {
     let trainer = load(state, ws, id).await?;
-    let (seq, client_key, deadline_s) = if snapshot.is_none() {
+    let kind = match submission {
+        Submission::Client(kind) => kind,
+        Submission::Endpoint => "sample",
+    };
+    let (seq, client_key, deadline_s) = if matches!(submission, Submission::Endpoint) {
+        match snapshot {
+            None => (None, None, 0),
+            Some(_) => (None, Some(uuid::Uuid::new_v4().to_string()), 900),
+        }
+    } else if snapshot.is_none() {
         (Some(number(&body, "seq", 1, i32::MAX, None)?), None, 0)
     } else {
         let key = body["request_key"]
@@ -520,7 +536,15 @@ pub(super) async fn submit(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    enqueue(&state, user.require("runs:write")?, &id, kind, None, body).await
+    enqueue(
+        &state,
+        user.require("runs:write")?,
+        &id,
+        Submission::Client(kind),
+        None,
+        body,
+    )
+    .await
 }
 
 pub(super) async fn sample(
@@ -533,7 +557,7 @@ pub(super) async fn sample(
         &state,
         user.require("runs:write")?,
         &id,
-        "sample",
+        Submission::Client("sample"),
         Some(seq),
         body,
     )
@@ -570,13 +594,20 @@ pub(super) async fn op(
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
     let until = deadline(q.wait.unwrap_or_default())?;
+    let mut updates = state.store.updates(id.as_ref());
     loop {
         let mut row = state.store.trainer_op(ws, &id, &op).await?;
         if finished(&row) || Instant::now() >= until {
             resolve(&state, &mut row).await?;
             return Ok(Json(row));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        updates
+            .wait(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500)),
+            )
+            .await;
     }
 }
 
@@ -600,6 +631,7 @@ async fn page(
         return Err(Problem::invalid("Invalid page limit or sequence."));
     }
     let until = deadline(q.wait.unwrap_or_default())?;
+    let mut updates = state.store.updates(id.as_ref());
     loop {
         let mut page = state
             .store
@@ -612,7 +644,13 @@ async fn page(
             }
             return Ok(Json(page));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        updates
+            .wait(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500)),
+            )
+            .await;
     }
 }
 

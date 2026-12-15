@@ -16,6 +16,7 @@ pub struct Sealed {
     pub key_id: String,
     pub nonce: Vec<u8>,
     pub ciphertext: Vec<u8>,
+    pub wrapped_key: Option<Vec<u8>>,
 }
 pub struct Binding {
     pub id: String,
@@ -28,10 +29,10 @@ pub struct Binding {
 }
 
 async fn write_secret(tx: &Transaction<'_>, ws: &str, name: &str, s: &Sealed) -> Result<()> {
-    tx.execute("INSERT INTO grad_secrets(id,workspace_id,name,key_id,nonce,ciphertext,allowed_hosts,created_at,updated_at)
-        VALUES($1,$2,$3,$4,$5,$6,'{}',now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET
-        key_id=excluded.key_id,nonce=excluded.nonce,ciphertext=excluded.ciphertext,wrapped_key=NULL,updated_at=now()",
-        &[&new_id("sec"),&ws,&name,&s.key_id,&s.nonce,&s.ciphertext]).await?;
+    tx.execute("INSERT INTO grad_secrets(id,workspace_id,name,key_id,nonce,ciphertext,wrapped_key,allowed_hosts,created_at,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,'{}',now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET
+        key_id=excluded.key_id,nonce=excluded.nonce,ciphertext=excluded.ciphertext,wrapped_key=excluded.wrapped_key,updated_at=now()",
+        &[&new_id("sec"),&ws,&name,&s.key_id,&s.nonce,&s.ciphertext,&s.wrapped_key]).await?;
     Ok(())
 }
 async fn remove_unused(tx: &Transaction<'_>, ws: &str, name: Option<&str>) -> Result<()> {
@@ -65,7 +66,7 @@ impl Store {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
     pub async fn binding(&self, ws: &str, id: &str) -> Result<Binding> {
-        let row=self.client().await?.query_opt("SELECT i.id,i.name,i.provider,i.host,i.secret_name,s.key_id,s.nonce,s.ciphertext,i.updated_at::text
+        let row=self.client().await?.query_opt("SELECT i.id,i.name,i.provider,i.host,i.secret_name,s.key_id,s.nonce,s.ciphertext,i.updated_at::text,s.wrapped_key
             FROM grad_integrations i LEFT JOIN grad_secrets s ON s.workspace_id=i.workspace_id AND s.name=i.secret_name
             WHERE i.workspace_id=$1 AND i.id=$2",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let secret_name: Option<String> = row.try_get(4)?;
@@ -74,6 +75,7 @@ impl Store {
                 key_id: row.try_get(5)?,
                 nonce: row.try_get(6)?,
                 ciphertext: row.try_get(7)?,
+                wrapped_key: row.try_get(9)?,
             })
         } else {
             None
@@ -209,5 +211,55 @@ impl Store {
         self.client().await?.query("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,updated_at=now(),
             next_sync_at=CASE WHEN schedule IS NOT NULL THEN now() END WHERE workspace_id=$1 AND integration_id=$2 AND status='paused' RETURNING id",
             &[&ws,&id]).await?.into_iter().map(|r|Ok(r.try_get(0)?)).collect()
+    }
+}
+
+pub struct PendingSecret {
+    pub id: String,
+    pub workspace: String,
+    pub name: String,
+    pub sealed: Sealed,
+}
+
+impl Store {
+    pub async fn secrets_for_rotation(
+        &self,
+        current: &str,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<PendingSecret>> {
+        self.client()
+            .await?
+            .query(
+                "SELECT id,workspace_id,name,key_id,nonce,ciphertext,wrapped_key FROM grad_secrets
+            WHERE key_id<>$1 AND id>$2 ORDER BY id LIMIT $3",
+                &[&current, &after, &limit],
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok(PendingSecret {
+                    id: row.try_get(0)?,
+                    workspace: row.try_get(1)?,
+                    name: row.try_get(2)?,
+                    sealed: Sealed {
+                        key_id: row.try_get(3)?,
+                        nonce: row.try_get(4)?,
+                        ciphertext: row.try_get(5)?,
+                        wrapped_key: row.try_get(6)?,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    // KMS calls run without a database connection. Preserve a concurrent edit,
+    // including one made under the same old key during a rolling upgrade.
+    pub async fn replace_sealed(&self, prior: &PendingSecret, next: &Sealed) -> Result<bool> {
+        let old = &prior.sealed;
+        let n=self.client().await?.execute("UPDATE grad_secrets SET key_id=$5, nonce=$6, ciphertext=$7, wrapped_key=$8
+            WHERE id=$1 AND key_id=$2 AND nonce=$3 AND ciphertext=$4 AND wrapped_key IS NOT DISTINCT FROM $9",
+            &[&prior.id,&old.key_id,&old.nonce,&old.ciphertext,&next.key_id,&next.nonce,&next.ciphertext,&next.wrapped_key,&old.wrapped_key]).await?;
+        Ok(n == 1)
     }
 }

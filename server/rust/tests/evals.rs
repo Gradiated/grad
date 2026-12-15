@@ -82,6 +82,49 @@ async fn evaluation_api_and_worker() {
     result.unwrap();
 }
 
+#[derive(Default)]
+struct Calls {
+    current: AtomicUsize,
+    max: AtomicUsize,
+    generation: AtomicUsize,
+    judge: AtomicUsize,
+    stable: AtomicUsize,
+}
+
+async fn completion(
+    axum::extract::State(calls): axum::extract::State<Arc<Calls>>,
+    Json(body): Json<Value>,
+) -> (axum::http::StatusCode, Json<Value>) {
+    use axum::http::StatusCode;
+    let n = calls.current.fetch_add(1, Ordering::SeqCst) + 1;
+    calls.max.fetch_max(n, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    calls.current.fetch_sub(1, Ordering::SeqCst);
+    let judge = body["max_tokens"] == 256;
+    let prompt = body["messages"].to_string();
+    if prompt.contains("retry-cell") {
+        // Exhaust the three HTTP retries once, then recover on the next lease.
+        let requests = if judge {
+            &calls.judge
+        } else {
+            &calls.generation
+        };
+        if requests.fetch_add(1, Ordering::SeqCst) < 3 {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
+    } else if prompt.contains("stable-cell") {
+        calls.stable.fetch_add(1, Ordering::SeqCst);
+    }
+    let answer = if judge { r#"{"score":0.8}"# } else { "42" };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "choices": [{"message": {"content": answer}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 2},
+        })),
+    )
+}
+
 async fn exercise(url: String) {
     let directory = tempfile::tempdir().unwrap();
     migrate(&url).await.unwrap();
@@ -91,20 +134,10 @@ async fn exercise(url: String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let inference = format!("http://{}/v1", endpoint.local_addr().unwrap());
-    #[derive(Default)]
-    struct Calls {
-        current: AtomicUsize,
-        max: AtomicUsize,
-    }
     let calls = Arc::new(Calls::default());
-    let fixture=Router::new().route("/v1/chat/completions",post(|axum::extract::State(calls):axum::extract::State<Arc<Calls>>,Json(body):Json<Value>|async move{
-        let n=calls.current.fetch_add(1,Ordering::SeqCst)+1;
-        calls.max.fetch_max(n,Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        calls.current.fetch_sub(1,Ordering::SeqCst);
-        let answer=if body["max_tokens"]==256{r#"{"score":0.8}"#}else{"42"};
-        Json(json!({"choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}))
-    })).with_state(Arc::clone(&calls));
+    let fixture = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(Arc::clone(&calls));
     let mock = tokio::spawn(async move {
         axum::serve(endpoint, fixture).await.unwrap();
     });
@@ -194,7 +227,14 @@ async fn exercise(url: String) {
     }
     #[cfg(unix)]
     shutdown_handoff(&api, &store).await;
+    let partial = legacy_worker(&api, &worker, &store, &url).await;
     let evaluator = grad_server::evals::start(store.clone());
+    api.wait(&partial, "completed").await;
+    let page = api.get(&format!("/evals/{partial}/outputs")).await;
+    assert_eq!(page["data"][0]["output"], "stored");
+    assert_eq!(page["data"][1]["task_id"], "q2");
+    assert_eq!(page["data"][1]["output"], "42");
+    retry_generation(&api, &calls).await;
     score_dataset(&api).await;
     inference_eval(&api).await;
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
@@ -206,6 +246,7 @@ async fn exercise(url: String) {
     });
     inference_eval(&api).await;
     assert_eq!(calls.max.load(Ordering::SeqCst), 2);
+    retry_judge_and_bill(&api, &calls).await;
     judge_environment(&api).await;
     label_training(&api, &store, &worker).await;
     remote.abort();
@@ -345,6 +386,162 @@ async fn env_eval(api: &Api) {
             "cancelled"
         );
     }
+}
+
+// A pre-upgrade worker reads model_targets[model].inference_model. Its
+// validator-only output is durable progress even without any usage tokens.
+async fn legacy_worker(api: &Api, worker: &Api, store: &Store, url: &str) -> String {
+    // The fold records q1 then q2, while ingestion saw q2 then q1. A worker
+    // rebuilding from ingest parts would skip q2 and generate q1 twice.
+    check(api.post("/datasets/legacy/records", &json!({"records":[
+        {"id":"q2","prompt":"What is six times seven?","completion":"42","expected_output":"42"},
+        {"id":"q1","prompt":"What is two?","completion":"2","expected_output":"2"}
+    ]})), 200).await;
+    let model = "test/tiny-qwen3";
+    let created = check(
+        api.post(
+            "/evals",
+            &json!({
+                "name":"legacy", "dataset":"legacy", "models":[model],
+                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+            }),
+        ),
+        202,
+    )
+    .await;
+    let id = created["id"].as_str().unwrap();
+    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let ws = created["workspace_id"].as_str().unwrap();
+    let snapshot = store.dataset_plan(ws, "quiz", 1).await.unwrap();
+    let file = &snapshot["base"][0];
+    db.execute(
+        "WITH fold AS (
+            INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+            SELECT 'quiz-base',id,'base',1,0,2,2,$1,now() FROM grad_datasets WHERE name='legacy' RETURNING id
+        ) INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
+          SELECT id,0,0,$2,2,2,$1 FROM fold",
+        &[&file["bytes"].as_i64().unwrap(), &file["key"].as_str().unwrap()],
+    ).await.unwrap();
+    db.batch_execute(
+        "UPDATE grad_dataset_versions SET base_fold='quiz-base'
+         WHERE dataset_id=(SELECT id FROM grad_datasets WHERE name='legacy') AND version=1",
+    )
+    .await
+    .unwrap();
+    let claim = check(worker.post("/trainer-jobs/claim", &json!({
+        "worker_id":"legacy", "kinds":["eval"], "capabilities":["dataset_provider_snapshots"]
+    })), 200).await;
+    let job = &claim["job"];
+    assert_eq!(job["id"], id);
+    assert_eq!(
+        job["eval"]["model_targets"][model],
+        json!({"inference_model":model})
+    );
+    let outputs = json!({
+        "worker_id":"legacy", "attempt":job["attempt"], "outputs":[{
+            "model":model, "task_index":0, "task_id":"q1", "sample_index":0,
+            "record":{"id":"q1"}, "input":[], "output":"stored", "scores":{"correct":0}
+        }]
+    });
+    let accepted = check(
+        worker.post(&format!("/trainer-jobs/{id}/outputs"), &outputs),
+        200,
+    )
+    .await;
+    assert_eq!(accepted["accepted"], 1);
+    let stopped = check(worker.post(&format!("/trainer-jobs/{id}/complete"), &json!({
+        "worker_id":"legacy", "attempt":job["attempt"], "status":"abandoned", "reason":"compute_reclaimed"
+    })), 200).await;
+    assert_eq!(stopped["status"], "queued");
+    let row = db
+        .query_one("SELECT preemptions FROM grad_jobs WHERE id=$1", &[&id])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 0);
+    id.into()
+}
+
+async fn retry_generation(api: &Api, calls: &Calls) {
+    check(
+        api.post(
+            "/datasets/resilience/records",
+            &json!({"records":[
+                {"id":"r1","prompt":"stable-cell","completion":"42"},
+                {"id":"r2","prompt":"retry-cell","completion":"wrong"}
+            ]}),
+        ),
+        200,
+    )
+    .await;
+    let job = check(
+        api.post(
+            "/evals",
+            &json!({
+                "name":"generation-retry","dataset":"resilience","models":["test/tiny-qwen3"],
+                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+            }),
+        ),
+        202,
+    )
+    .await;
+    let id = job["id"].as_str().unwrap();
+    let result = api.wait(id, "completed").await;
+    assert_eq!(result["summary"][0]["overall"], 0.5);
+    assert_eq!(calls.generation.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.stable.load(Ordering::SeqCst), 1);
+    let page = api.get(&format!("/evals/{id}/outputs")).await;
+    for output in page["data"].as_array().unwrap() {
+        assert!(output["error"].is_null());
+        assert_eq!(output["output"], "42");
+    }
+}
+
+async fn retry_judge_and_bill(api: &Api, calls: &Calls) {
+    let job = check(
+        api.post(
+            "/datasets/resilience/score",
+            &json!({"rubric":[
+                {"kind":"validator","validator":"exact_match","name":"correct"},
+                {"kind":"judge","name":"quality","model":"test/tiny-qwen3"}
+            ]}),
+        ),
+        202,
+    )
+    .await;
+    let id = job["id"].as_str().unwrap();
+    let result = api.wait(id, "completed").await;
+    assert_eq!(calls.judge.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.stable.load(Ordering::SeqCst), 2);
+    let page = api.get(&format!("/evals/{id}/outputs")).await;
+    for output in page["data"].as_array().unwrap() {
+        assert_eq!(output["usage"]["prompt_tokens"], 14);
+        assert_eq!(output["usage"]["completion_tokens"], 0);
+        // No explicit expected_output, so the completion is never its own reference.
+        assert_eq!(output["scores"]["correct"].as_f64(), Some(0.));
+        assert_eq!(output["scores"]["quality"], 0.8);
+        assert!(output["error"].is_null());
+    }
+    let usage = api.get(&format!("/usage?eval_id={id}")).await;
+    let entries = usage["data"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|r| r["tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        28
+    );
+    let paid = entries
+        .iter()
+        .map(|r| r["cost_usd"].as_f64().unwrap())
+        .sum::<f64>();
+    assert!(paid > 0.);
+    assert_eq!(
+        (paid * 1e6).round() / 1e6,
+        result["total_cost_usd"].as_f64().unwrap()
+    );
 }
 
 async fn score_dataset(api: &Api) {

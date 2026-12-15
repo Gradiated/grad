@@ -1,4 +1,4 @@
-"""Splits (parity with planner.ts), statistics, config parsing, LR schedule and model resolution."""
+"""Splits (parity with grad-core), statistics, config parsing, LR schedule and model resolution."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import json
 import os
 import random
 import shutil
-import subprocess
 import sys
 import types
 import unittest
@@ -31,7 +30,6 @@ from grad_trainer.recipes.data import prepare_router_records
 from grad_trainer.splits import split_records, two_folds
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-REPO = Path(__file__).resolve().parents[3]
 
 
 class SplitParityTests(unittest.TestCase):
@@ -48,19 +46,9 @@ class SplitParityTests(unittest.TestCase):
             out.append({"train": [ids[key(r)] for r in train], "eval": [ids[key(r)] for r in held]})
         return out
 
-    def test_matches_golden_from_planner_ts(self) -> None:
+    def test_matches_shared_planner_fixtures(self) -> None:
         expected = json.loads((FIXTURES / "split_parity_expected.json").read_text())
         self.assertEqual(self._python(), expected)
-
-    def test_matches_live_planner_ts_when_node_modules_exist(self) -> None:
-        tsx = REPO / "server" / "api" / "node_modules" / ".bin" / "tsx"
-        if not tsx.exists():
-            self.skipTest("server/api node_modules not installed")
-        result = subprocess.run(
-            [str(tsx), str(FIXTURES / "split_parity.mts"), str(REPO / "server" / "api" / "src" / "planner.ts")],
-            cwd=REPO / "server" / "api", capture_output=True, text=True, timeout=120, check=True,
-        )
-        self.assertEqual(json.loads(result.stdout), self._python())
 
     def test_two_or_more_groups_always_hold_one_out(self) -> None:
         # r8: 12 reward pairs at eval_fraction 0.1 trained with no eval side ~29% of the time.

@@ -40,7 +40,7 @@ MAX_BUNDLE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # in-memory reads
 MAX_EXTRACT_BYTES = 512 * 1024**3  # on-disk extraction (imports of large local models)
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024  # manifest.json is JSON metadata; never OOM on extract
 MAX_BUNDLE_MEMBERS = 1024
-# grad-server's cap on one upload (MAX_UPLOAD_BYTES in server/api/src/contracts/datasets.ts):
+# grad-server's cap on one upload (MAX_UPLOAD_BYTES in spec/openapi.yaml):
 # a bundle goes to storage as a single PutObject, which S3 limits to 5 GiB.
 MAX_UPLOAD_BYTES = 5 * 1024**3
 _CHUNK = 1024 * 1024

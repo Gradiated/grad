@@ -1,6 +1,6 @@
 """Chaos test: real workers and two API replicas on one Postgres, through a fault proxy.
 
-The proxy (tests/harness/fault-proxy.ts) cuts every few worker POST responses
+The proxy (tests/harness/src/proxy.rs) cuts every few worker POST responses
 after the server committed them (the lost ack), and fails over from a dead
 replica. Mid-run, the worker and one API replica are killed with SIGKILL; a
 fresh worker finishes the run. Invariants: lost acks cost no attempt (the

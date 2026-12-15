@@ -116,22 +116,37 @@ impl Store {
         records: &[Value],
         idempotency_key: Option<&str>,
     ) -> Result<Value, StoreError> {
+        Ok(self
+            .append_batch(tx, workspace, id, records, (idempotency_key, None))
+            .await?
+            .0)
+    }
+
+    async fn append_batch(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        id: &str,
+        records: &[Value],
+        (idempotency_key, request_hash): (Option<&str>, Option<&str>),
+    ) -> Result<(Value, bool), StoreError> {
         let row=tx.query_opt("SELECT version,ready_version FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
         let current: i32 = row.try_get(0)?;
-        if current != row.try_get::<_, i32>(1)? {
-            return Err(StoreError::Conflict);
-        }
         let mut data = records.to_vec();
         let fingerprint = hash(serde_json::to_vec(&data).map_err(|_| StoreError::InvalidRecord)?);
         let previous = tx
             .query(
-                "SELECT push_sha256 FROM grad_dataset_parts WHERE dataset_id=$1
+                "SELECT push_sha256,idempotency_key,request_hash FROM grad_dataset_parts WHERE dataset_id=$1
             AND (idempotency_key=$2 OR push_sha256=$3)",
                 &[&id, &idempotency_key, &fingerprint],
             )
             .await?;
+        let mut replayed = false;
         if previous.is_empty() {
+            if current != row.try_get::<_, i32>(1)? {
+                return Err(StoreError::Conflict);
+            }
             for (i, r) in data.iter_mut().enumerate() {
                 if !r.is_object() {
                     return Err(StoreError::InvalidRecord);
@@ -164,22 +179,39 @@ impl Store {
                     hash(&bytes)
                 ),
             };
-            tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now())",
-                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates]).await?;
+            tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
+                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
             tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
             tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
                 SELECT id,version,'ready',record_count,now(),now() FROM grad_datasets WHERE id=$1",&[&id]).await?;
             self.objects()?.put(&key, bytes).await?;
-        } else if previous.len() != 1
-            || previous[0].try_get::<_, Option<String>>(0)?.as_deref() != Some(&fingerprint)
-        {
-            return Err(StoreError::Conflict);
+        } else if let Some(hit) = previous.iter().find(|r| {
+            idempotency_key.is_some()
+                && r.get::<_, Option<&str>>("idempotency_key") == idempotency_key
+        }) {
+            // Previous native writers persisted only the record digest.
+            let matches = match (
+                request_hash,
+                hit.try_get::<_, Option<&str>>("request_hash")?,
+            ) {
+                (Some(expected), Some(stored)) => expected == stored,
+                _ => hit.try_get::<_, Option<&str>>("push_sha256")? == Some(fingerprint.as_str()),
+            };
+            if !matches {
+                return Err(if request_hash.is_some() {
+                    StoreError::IdempotencyReused
+                } else {
+                    StoreError::Conflict
+                });
+            }
+            replayed = true;
         }
-        Ok(tx
+        let result = tx
             .query_one(&format!("{DATASET} AND id=$1"), &[&id])
             .await?
-            .try_get(0)?)
+            .try_get(0)?;
+        Ok((result, replayed))
     }
 
     pub(crate) async fn load_parts(
@@ -289,12 +321,46 @@ fn records_sha(rows: &[Value]) -> String {
 }
 
 impl Store {
+    /// A ready fold already describes an immutable worker snapshot. Return only
+    /// the segment manifest, in bucket and file order, without reading any objects.
+    pub async fn folded_plan(
+        &self,
+        ws: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<Option<Value>, StoreError> {
+        let version = i32::try_from(version).map_err(|_| StoreError::NotFound)?;
+        let plan=self.client().await?.query_opt(
+            "SELECT jsonb_build_object(
+                'format','grad.dataset/2','version',v.version,'record_count',v.record_count,
+                'bucket_bits',coalesce(b.bucket_bits,d.bucket_bits),
+                'base',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                     'bucket',f.bucket,'key',f.key,'rows',f.rows,'bytes',f.bytes)
+                     ORDER BY f.bucket,f.ordinal)
+                    FROM grad_dataset_fold_files f WHERE f.fold_id=b.id),'[]'::jsonb),
+                'deltas',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                     'bucket',f.bucket,'key',f.key,'rows',f.rows,'bytes',f.bytes)
+                     ORDER BY f.bucket,f.ordinal)
+                    FROM grad_dataset_fold_files f WHERE f.fold_id=d.id),'[]'::jsonb))
+             FROM grad_dataset_versions v JOIN grad_datasets ds ON ds.id=v.dataset_id
+             LEFT JOIN grad_dataset_folds b ON b.id=v.base_fold AND b.dataset_id=v.dataset_id AND b.kind='base'
+             LEFT JOIN grad_dataset_folds d ON d.id=v.delta_fold AND d.dataset_id=v.dataset_id AND d.kind='delta'
+             WHERE ds.workspace_id=$1 AND ds.id=$2 AND v.version=$3 AND v.state='ready'
+               AND (v.base_fold IS NOT NULL OR v.delta_fold IS NOT NULL)
+               AND v.base_fold IS NOT DISTINCT FROM b.id AND v.delta_fold IS NOT DISTINCT FROM d.id",
+            &[&ws,&id,&version]).await?;
+        Ok(plan.map(|row| row.try_get(0)).transpose()?)
+    }
+
     pub async fn dataset_plan(
         &self,
         ws: &str,
         id: &str,
         version: u64,
     ) -> Result<Value, StoreError> {
+        if let Some(plan) = self.folded_plan(ws, id, version).await? {
+            return Ok(plan);
+        }
         let ds = self
             .dataset_records(ws, id, Some(version))
             .await?
@@ -442,14 +508,53 @@ impl Store {
         metadata: Value,
         key: Option<&str>,
     ) -> Result<Value, StoreError> {
+        Ok(self
+            .push_batch(ws, name, records, metadata, (key, None))
+            .await?
+            .0)
+    }
+
+    /// Staged files can expire after acceptance. Resolve their retries before reading storage.
+    pub async fn replay_push(
+        &self,
+        ws: &str,
+        name: &str,
+        key: &str,
+        digest: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let row=self.client().await?.query_opt(&format!(
+            "SELECT p.request_hash, ({DATASET} AND j.id=p.dataset_id)
+             FROM grad_dataset_parts p JOIN grad_datasets d ON d.id=p.dataset_id
+             WHERE d.workspace_id=$1 AND d.name=$2 AND p.idempotency_key=$3 AND p.request_hash IS NOT NULL"),
+            &[&ws,&name,&key]).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.try_get::<_, &str>(0)? != digest {
+            return Err(StoreError::IdempotencyReused);
+        }
+        Ok(Some(row.try_get(1)?))
+    }
+
+    pub async fn push_batch(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+    ) -> Result<(Value, bool), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
-            VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET metadata=d.metadata || EXCLUDED.metadata RETURNING id",
+            VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        let result = self.append_in(&tx, ws, &id, records, key).await?;
+        let (mut result, replayed) = self.append_batch(&tx, ws, &id, records, identity).await?;
+        if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
+            result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
+        }
         tx.commit().await?;
-        Ok(result)
+        Ok((result, replayed))
     }
 
     pub async fn create_export(

@@ -44,3 +44,4 @@ rustix = { version = "1", features = ["fs", "process"] }
 [dev-dependencies]
 assert_cmd = "2"
 flate2 = "1.0"
+regex = "1"

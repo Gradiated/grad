@@ -1,7 +1,7 @@
-//! Local Compose has one API and an always-on CPU worker. Remember accelerator
-//! polls briefly so the CPU can cover unsupported jobs without racing a GPU.
-//! This is a placement hint. PostgreSQL still owns leases and capacity limits.
-use crate::{text, Store, StoreError};
+//! Worker presence is a short-lived scheduling hint. PostgreSQL owns leases
+//! and capacity limits even while Valkey is unavailable.
+use crate::{blobs::hash, text, Store, StoreError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -9,10 +9,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod stats;
+use stats::Stats;
+
 const ONLINE: Duration = Duration::from_secs(60);
+const MAX_SIGHTINGS: usize = 4096;
+
+// Keep both keys in the same Valkey cluster slot.
+const INFO: &str = "grad:presence:{workers}:info";
+const SEEN: &str = "grad:presence:{workers}:seen";
 
 #[derive(Clone, Default)]
-pub(crate) struct Accelerators(Arc<Mutex<HashMap<String, Accelerator>>>);
+pub(crate) struct WorkerPresence(Arc<Mutex<Memory>>);
+
+#[derive(Default)]
+struct Memory {
+    workers: HashMap<String, (Instant, Sighting)>,
+    stats: HashMap<String, (Instant, Stats)>,
+}
 
 /// Placement depends on what the worker advertises, never its backend name.
 #[derive(Clone)]
@@ -33,12 +47,32 @@ pub struct WorkerClaim<'a> {
     pub capabilities: WorkerCapabilities,
 }
 
-struct Accelerator {
-    key: String,
-    seen: Instant,
-    train: bool,
-    trainer: bool,
-    capabilities: WorkerCapabilities,
+#[derive(Clone, Serialize, Deserialize)]
+struct Sighting {
+    owner: String,
+    worker: String,
+    kinds: Vec<String>,
+    memory: Option<f64>,
+    recipes: Option<Vec<String>>,
+    models: Option<Vec<String>>,
+}
+
+enum Update {
+    Observe(Sighting),
+    Withdraw,
+    Touch,
+}
+
+// A slow presence backend should not block heartbeat responses or hold
+// the PostgreSQL claim transaction while the client reconnects.
+async fn best_effort<T: Default>(
+    op: impl std::future::Future<Output = redis::RedisResult<T>>,
+) -> T {
+    tokio::time::timeout(Duration::from_millis(250), op)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 impl Store {
@@ -85,69 +119,109 @@ impl Store {
         })
     }
 
-    pub fn observe_accelerator(&self, claim: &WorkerClaim<'_>, kinds: &[String]) {
-        let train = kinds.iter().any(|kind| kind == "train");
-        let trainer = claim.capabilities.interactive && kinds.iter().any(|kind| kind == "trainer");
-        let Ok(mut online) = self.accelerators.0.lock() else {
-            return;
+    pub async fn observe_worker(&self, claim: &WorkerClaim<'_>, kinds: &[String]) {
+        let owner = hash(claim.key);
+        let caps = &claim.capabilities;
+        let change = if kinds.is_empty() {
+            Update::Withdraw
+        } else {
+            Update::Observe(Sighting {
+                owner: owner.clone(),
+                worker: claim.worker.to_owned(),
+                kinds: kinds.to_owned(),
+                memory: caps.memory_gb.filter(|n| !caps.cpu && *n > 0.),
+                recipes: caps.recipes.clone(),
+                models: caps.models.clone(),
+            })
         };
-        // An empty poll withdraws the worker before it releases the local
-        // process lock. A different credential cannot retire its sighting.
-        if !(train || trainer)
-            || claim
-                .capabilities
-                .memory_gb
-                .is_none_or(|memory| memory <= 0.)
-        {
-            if online
-                .get(claim.worker)
-                .is_some_and(|gpu| gpu.key == claim.key)
-            {
-                online.remove(claim.worker);
-            }
-            return;
-        }
-        online.retain(|_, gpu| gpu.seen.elapsed() < ONLINE);
-        online.insert(
-            claim.worker.to_owned(),
-            Accelerator {
-                key: claim.key.to_owned(),
-                seen: Instant::now(),
-                train,
-                trainer,
-                capabilities: claim.capabilities.clone(),
-            },
-        );
+        self.update_worker(claim.worker, &owner, change).await;
     }
 
-    pub fn touch_accelerator(&self, worker: &str, key: &str) {
-        if let Ok(mut online) = self.accelerators.0.lock() {
-            if let Some(gpu) = online.get_mut(worker).filter(|gpu| gpu.key == key) {
-                gpu.seen = Instant::now();
-            }
-        }
-    }
-
-    pub(crate) fn compatible_gpus(&self, kind: &str) -> Value {
-        let Ok(online) = self.accelerators.0.lock() else {
-            return json!([]);
-        };
-        let devices = online
-            .iter()
-            .filter(|(_, gpu)| {
-                gpu.seen.elapsed() < ONLINE
-                    && if kind == "train" {
-                        gpu.train
-                    } else {
-                        gpu.trainer
+    async fn update_worker(&self, worker: &str, owner: &str, update: Update) {
+        if let Some(mut connection) = self.redis() {
+            let (action, data) = match update {
+                Update::Observe(record) => {
+                    let Ok(payload) = serde_json::to_string(&record) else {
+                        return;
+                    };
+                    ("observe", payload)
+                }
+                Update::Withdraw => ("withdraw", String::new()),
+                Update::Touch => ("touch", String::new()),
+            };
+            best_effort(
+                redis::Script::new(include_str!("placement/observe.lua"))
+                    .key(INFO)
+                    .key(SEEN)
+                    .arg(worker)
+                    .arg(owner)
+                    .arg(action)
+                    .arg(data)
+                    .arg(MAX_SIGHTINGS)
+                    .invoke_async::<i32>(&mut connection),
+            )
+            .await;
+        } else if let Ok(mut local) = self.presence.0.lock() {
+            let workers = &mut local.workers;
+            match update {
+                Update::Observe(record) => {
+                    workers.retain(|_, (seen, _)| seen.elapsed() < Duration::from_secs(3600));
+                    if workers.len() >= MAX_SIGHTINGS && !workers.contains_key(worker) {
+                        if let Some((id, _)) = workers.iter().min_by_key(|(_, (seen, _))| *seen) {
+                            workers.remove(&id.clone());
+                        }
                     }
-            })
-            .map(|(id, gpu)| {
-                json!({
-                    "worker":id, "memory":gpu.capabilities.memory_gb, "recipes":gpu.capabilities.recipes,
-                    "models":gpu.capabilities.models,
+                    workers.insert(worker.to_owned(), (Instant::now(), record));
+                }
+                Update::Withdraw | Update::Touch => {
+                    if let Some((seen, _)) =
+                        workers.get_mut(worker).filter(|(_, s)| s.owner == owner)
+                    {
+                        if matches!(update, Update::Withdraw) {
+                            workers.remove(worker);
+                        } else {
+                            *seen = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn online_workers(&self) -> Vec<Sighting> {
+        if let Some(mut connection) = self.redis() {
+            let records = best_effort(
+                redis::Script::new(include_str!("placement/online.lua"))
+                    .key(INFO)
+                    .key(SEEN)
+                    .arg(ONLINE.as_secs())
+                    .invoke_async::<Vec<String>>(&mut connection),
+            )
+            .await;
+            records
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str(&raw).ok())
+                .collect()
+        } else {
+            self.presence
+                .0
+                .lock()
+                .map(|local| {
+                    local
+                        .workers
+                        .values()
+                        .filter(|(seen, _)| seen.elapsed() < ONLINE)
+                        .map(|(_, record)| record.clone())
+                        .collect()
                 })
-            })
+                .unwrap_or_default()
+        }
+    }
+
+    pub(crate) async fn compatible_gpus(&self, kind: &str) -> Value {
+        let devices = self.online_workers().await.into_iter()
+            .filter(|gpu| gpu.memory.is_some() && gpu.kinds.iter().any(|k| k == kind))
+            .map(|gpu| json!({"worker":gpu.worker, "memory":gpu.memory, "recipes":gpu.recipes, "models":gpu.models}))
             .collect();
         Value::Array(devices)
     }

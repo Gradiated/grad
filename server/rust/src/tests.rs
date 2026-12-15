@@ -177,6 +177,18 @@ async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(body, "<main>Grad</main>");
     }
+    for (url, accept, expected) in [
+        ("/", "*/*", 200),
+        ("/", "application/json", 404),
+        ("/runs", "*/*", 404),
+    ] {
+        let req = Request::builder()
+            .uri(url)
+            .header(header::ACCEPT, accept)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(fixture.send(req).await.status(), expected);
+    }
     let res = fixture.send(nav("/runs/test")).await;
     assert_eq!(res.status(), 200);
     assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");

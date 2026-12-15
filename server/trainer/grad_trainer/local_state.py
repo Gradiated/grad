@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 
 from .runner_types import ResumeState
@@ -32,11 +33,15 @@ class LocalRun:
             if saved["resolved_config"] != plan["resolved_config"] or (prior / "records.sha256").read_text() != digest:
                 raise ValueError("Resume requires the original training configuration and records.")
             try:
-                step = int((prior / "latest").read_text())
+                suffix = (prior / "latest").read_text().strip()
             except FileNotFoundError as error:
                 raise ValueError("This run has no complete checkpoint yet.") from error
-            resume = ResumeState(step, prior / f"checkpoint-{step}")
-            if step <= 0 or not resume.checkpoint_dir.is_dir():
+            # A second save at the same step carries a generation suffix.
+            match = re.fullmatch(r"([1-9][0-9]*)(?:-[0-9]+)?", suffix)
+            if not match:
+                raise ValueError("Missing or invalid local checkpoint.")
+            resume = ResumeState(int(match[1]), prior / f"checkpoint-{suffix}")
+            if not resume.checkpoint_dir.is_dir():
                 raise ValueError("Missing or invalid local checkpoint.")
         directory.mkdir(mode=0o700, parents=True)
         (directory / "plan.json").write_text(json.dumps(plan, indent=2))
@@ -48,11 +53,19 @@ class LocalRun:
     def save(self, step: int, _score: float | None, source: Path, _metadata: dict) -> None:
         # The runner writes under this directory and removes source after the
         # callback. Rename on the same filesystem and publish only complete state.
-        checkpoint = self.directory / f"checkpoint-{step}"
+        suffix = str(step)
+        generation = 0
+        while (checkpoint := self.directory / f"checkpoint-{suffix}").exists():
+            generation += 1
+            suffix = f"{step}-{generation}"
         source.rename(checkpoint)
         pointer = self.directory / "latest.tmp"
-        pointer.write_text(str(step))
-        pointer.replace(self.directory / "latest")
+        try:
+            pointer.write_text(suffix)
+            pointer.replace(self.directory / "latest")
+        except OSError:
+            shutil.rmtree(checkpoint, ignore_errors=True)
+            raise
         if self.latest:
             shutil.rmtree(self.latest)
         self.latest = checkpoint

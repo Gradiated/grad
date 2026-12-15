@@ -22,7 +22,7 @@ pub(super) async fn list(
 ) -> Result<Json<Value>> {
     let ws = user.require("artifacts:read")?;
     let name = query.name.take();
-    Ok(Json(
+    Ok(crate::console::Resource::Artifact.json(
         state
             .store
             .artifacts_named(ws, &query.query()?, name.as_deref())
@@ -39,7 +39,7 @@ pub(super) async fn get(
     Extension(user): Extension<Principal>,
     Path(reference): Path<String>,
 ) -> Result<Json<Value>> {
-    Ok(Json(
+    Ok(crate::console::Resource::Artifact.json(
         state
             .store
             .artifact(user.require("artifacts:read")?, &reference)

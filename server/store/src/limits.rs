@@ -120,7 +120,7 @@ impl Store {
             }
         });
         let gpus = if worker.is_some_and(|w| w.fallback) {
-            self.compatible_gpus(kind)
+            self.compatible_gpus(kind).await
         } else {
             json!([])
         };

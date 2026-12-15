@@ -38,7 +38,7 @@ async fn read(
     s.store
         .checkpoint(user.require("runs:read")?, &id, None)
         .await
-        .map(Json)
+        .map(|row| crate::console::Resource::Checkpoint.json(row))
         .map_err(|e| problem(&id, e))
 }
 
@@ -74,7 +74,7 @@ async fn update(
     s.store
         .checkpoint(ws, &id, Some(&body))
         .await
-        .map(Json)
+        .map(|row| crate::console::Resource::Checkpoint.json(row))
         .map_err(|e| problem(&id, e))
 }
 
@@ -107,7 +107,10 @@ async fn promote(
         .promote_checkpoint(ws, &id, name)
         .await
         .map_err(|e| problem(&id, e))?;
-    Ok((StatusCode::CREATED, Json(release)))
+    Ok((
+        StatusCode::CREATED,
+        crate::console::Resource::Artifact.json(release),
+    ))
 }
 
 /// Dispatch only after checkpoint registration commits. Retried worker requests

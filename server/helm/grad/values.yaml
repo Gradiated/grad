@@ -30,7 +30,7 @@ secrets:
   #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth lookup functions
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
-  #   redis-url             optional Redis/Valkey URL for ephemeral state, caches, pub/sub, and trainer SSE (`REDIS_URL`)
+  #   redis-url             Redis/Valkey URL for worker presence, notifications and trainer SSE (`REDIS_URL`)
   #   orchestrator-keys-json  workers.auth with lease: GRAD_ORCHESTRATOR_KEYS_JSON, who may mint lease tokens
   #                         [{"label": "gpu-fleet", "sha256": "<hex of the key>", "kinds": ["train"]}]
   #   aws-access-key-id / aws-secret-access-key   static S3 keys (SeaweedFS, MinIO, R2); omit them with Pod Identity or IRSA
@@ -78,8 +78,8 @@ database:
     # the chart puts it in the ConfigMap <release>-grad-postgres-ca.
     pem: ""
 
-# Retained for upgrades with older API pods. The native server coordinates
-# replicas and stores short-lived training sessions in PostgreSQL.
+# Configure a shared Valkey for multiple API replicas. Without a URL, stream
+# replay and worker presence stay in the memory of a single server.
 redis:
   # Plain URL (e.g. redis://valkey.training.svc:6379). For URLs with a password,
   # prefer redis.existingSecret or secrets.redisUrl instead.

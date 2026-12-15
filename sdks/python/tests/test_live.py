@@ -1,8 +1,8 @@
-"""Live integration tests against the shared harness stack (tests/harness/stack.ts).
+"""Live integration tests against the shared harness stack (grad-test-stack).
 
 They run the docs quickstart snippets nearly verbatim, with only the base URL, key and
 models swapped for the harness and its tiny test models. They skip cleanly when
-``server/api/node_modules`` is missing or ``GRAD_SKIP_LIVE=1``; the Cloud torch-worker tests
+``grad-test-stack`` is missing or ``GRAD_SKIP_LIVE=1``; the Cloud torch-worker tests
 also needs ``GRAD_TRAINER_PYTHON`` (a Python with torch, transformers and peft).
 
 Run them with ``PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests

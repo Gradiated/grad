@@ -150,6 +150,17 @@ async fn exercise(url: String) {
         api.get(&t).await["logged_metrics"][0]["metrics"]["score"],
         0.5
     );
+    let invalid = api
+        .user(
+            &format!("{t}/forward"),
+            json!({"seq":1,"data":[],"loss":"ce"}),
+            422,
+        )
+        .await;
+    assert!(
+        invalid["detail"].as_str().unwrap().contains("loss"),
+        "{invalid}"
+    );
     let sample = json!({"seq":1,"prompts":[{"messages":[{"role":"user","content":"Hello"}]}],"max_tokens":5,"stream":true});
     let first = api.user(&format!("{t}/sample"), sample.clone(), 202).await;
     let op = first["id"].as_str().unwrap();
@@ -225,14 +236,34 @@ async fn exercise(url: String) {
         )
         .await;
     assert_eq!(next["op"]["id"], op);
-    let chunk = json!({"start_seq":1,"chunks":[{"index":0,"delta_text":"Hi","delta_tokens":[2]}]});
-    for accepted in [1, 0] {
-        assert_eq!(
-            api.worker(&format!("{w}/ops/{op}/chunks"), chunk.clone(), 200)
-                .await["accepted"],
-            accepted
-        );
-    }
+    let path = format!("{w}/ops/{op}/chunks");
+    let hi = json!({"index":0,"delta_text":"Hi","delta_tokens":[2]});
+    let end = json!({"index":0,"delta_text":"!","delta_tokens":[3]});
+    let chunk = json!({"start_seq":1,"chunks":[hi]});
+    api.worker(&path, json!({"start_seq":2, "chunks":[hi]}), 409)
+        .await;
+    api.worker(&path, json!({"attempt":2, "chunks":[hi]}), 409)
+        .await;
+    let replica = Api {
+        url: peer.clone(),
+        client: api.client.clone(),
+        user: api.user.clone(),
+        worker: api.worker.clone(),
+    };
+    // Two API processes share Valkey. Without it, transient deltas are local
+    // and only the durable terminal result is available from the other API.
+    let shared = std::env::var_os("GRAD_TEST_REDIS_URL").is_some();
+    let reader = if shared { &replica } else { &api };
+    let (a, b) = tokio::join!(
+        api.worker(&path, chunk.clone(), 200),
+        reader.worker(&path, chunk.clone(), 200)
+    );
+    assert_eq!(
+        a["accepted"].as_u64().unwrap() + b["accepted"].as_u64().unwrap(),
+        1
+    );
+    let overlap = json!({"start_seq":1,"chunks":[hi, end]});
+    assert_eq!(api.worker(&path, overlap, 200).await["accepted"], 1);
     let body = json!({"status":"done","step":0,"tokens":4,"prompt_tokens":3,"sampled_tokens":1,"result":{"results":[]}});
     for accepted in [true, false] {
         assert_eq!(
@@ -241,17 +272,31 @@ async fn exercise(url: String) {
             accepted
         );
     }
-    let stream = api
-        .client
-        .get(format!("{peer}{t}/ops/{op}/stream"))
-        .bearer_auth(&api.user)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(stream.contains("event: delta") && stream.contains("event: done"));
+    api.worker(&path, chunk, 409).await;
+    for (server, cursor, count) in [
+        (&api, "0-0", 2),
+        (reader, "1-0", 1),
+        (reader, "2-0", 0),
+        (&replica, "0-0", if shared { 2 } else { 0 }),
+    ] {
+        let stream = api
+            .client
+            .get(format!("{}{t}/ops/{op}/stream", server.url))
+            .bearer_auth(&api.user)
+            .header("last-event-id", cursor)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(stream.matches("event: delta").count(), count);
+        assert_eq!(stream.matches("event: done").count(), 1);
+        assert_eq!(stream.contains("id: 1-0"), count == 2);
+        assert_eq!(stream.contains("id: 2-0"), count >= 1);
+    }
     assert_eq!(api.get(&t).await["usage"]["tokens"], 4);
     assert_eq!(
         api.get(&format!("{t}/ops?after_seq=0")).await["data"][0]["id"],
@@ -336,7 +381,7 @@ async fn exercise(url: String) {
     assert_eq!(
         api.worker(
             &format!("{w}/ops/next"),
-            json!({"after_seq":4,"wait_s":0}),
+            json!({"after_seq":6,"wait_s":0}),
             200
         )
         .await["close"],
@@ -372,9 +417,14 @@ async fn start_server(
     dir: &std::path::Path,
 ) -> tokio::process::Child {
     let worker_key = hex::encode(Sha256::digest(&api.worker));
-    let mut server = Command::new(env!("CARGO_BIN_EXE_grad-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_grad-server"));
+    command
         .env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"));
+    if let Some(redis_url) = std::env::var_os("GRAD_TEST_REDIS_URL") {
+        command.env("REDIS_URL", redis_url);
+    }
+    let mut server = command
         .env("DATABASE_URL", url)
         .env(
             "GRAD_INFERENCE_BASE_URL",
@@ -481,6 +531,43 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
         403,
     )
     .await;
+    let request = |base: &str| {
+        api.client
+            .post(format!("{base}/openai/v1/chat/completions"))
+            .bearer_auth(&link.api_key)
+            .json(&json!({"messages":[{"role":"user","content":"Hello"}],"max_tokens":12}))
+    };
+    let complete = |seq: i32| async move {
+        let next = api
+            .worker(
+                &format!("{worker}/ops/next"),
+                json!({"after_seq":seq-1,"wait_s":4}),
+                200,
+            )
+            .await;
+        assert_eq!(next["op"]["type"], "sample");
+        if seq == 3 {
+            // A concurrent turn on the same explicit conversation on a
+            // different replica must not queue behind this sample.
+            let busy = request(peer).header("x-grad-session", "sdk-test").send();
+            let response = timeout(Duration::from_secs(2), busy)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), 429);
+        }
+        let result = json!({"results":[{
+            "prompt_tokens":{"dtype":"int32","b64":"AQAAAA=="},"reset":false,
+            "samples":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop",
+                "tokens":{"dtype":"int32","b64":"AgAAAA=="},"logprobs":{"dtype":"float32","b64":"AAAAAA=="}}]
+        }]});
+        api.worker(
+            &format!("{worker}/ops/{seq}/result"),
+            json!({"status":"done","step":0,"tokens":2,"result":result}),
+            200,
+        )
+        .await;
+    };
     for (seq, stream) in [(3, false), (4, true)] {
         let prompt = json!({"role":"user","content":"Hello"});
         let chat = if stream {
@@ -506,27 +593,7 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
                 assert_eq!(reply["choices"][0]["message"]["content"], "Hi");
             }
         };
-        let task = async {
-            let next = api
-                .worker(
-                    &format!("{worker}/ops/next"),
-                    json!({"after_seq":seq-1,"wait_s":4}),
-                    200,
-                )
-                .await;
-            assert_eq!(next["op"]["type"], "sample");
-            let result = json!({"results":[{
-                "prompt_tokens":{"dtype":"int32","b64":"AQAAAA=="},"reset":false,
-                "samples":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop",
-                    "tokens":{"dtype":"int32","b64":"AgAAAA=="},"logprobs":{"dtype":"float32","b64":"AAAAAA=="}}]
-            }]});
-            api.worker(
-                &format!("{worker}/ops/{seq}/result"),
-                json!({"status":"done","step":0,"tokens":2,"result":result}),
-                200,
-            )
-            .await;
-        };
+        let task = complete(seq);
         tokio::join!(client, task);
     }
     let history = session.trajectories(Some("sdk-test")).await.unwrap();
@@ -536,6 +603,29 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
     assert_eq!(history[0].segments[0].weights, [0., 1.]);
     assert_eq!(history[0].segments[0].turn_ids, [-1, 0]);
     assert_eq!(session.clear_sessions(Some("sdk-test")).await.unwrap(), 1);
+    // Identical requests without a session header must both be admitted
+    // before either receives an answer. Neither is an idempotent retry.
+    let route = format!("/trainers/{}", session.trainer().id);
+    let primary = format!("{}{route}", api.url);
+    let worker_task = async {
+        timeout(Duration::from_secs(4), async {
+            while api.get(&route).await["next_seq"] != 7 {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both endpoint samples should have distinct sequences");
+        complete(5).await;
+        complete(6).await;
+    };
+    let (a, b, ()) = tokio::join!(request(&primary).send(), request(peer).send(), worker_task);
+    assert_eq!(a.unwrap().status(), 200);
+    assert_eq!(b.unwrap().status(), 200);
+    let trajectories = session.trajectories(None).await.unwrap();
+    assert_eq!(trajectories.len(), 2);
+    assert_ne!(trajectories[0].session_id, trajectories[1].session_id);
+    assert!(trajectories.iter().all(|t| t.turns == 1));
+    assert_eq!(session.clear_sessions(None).await.unwrap(), 2);
     assert!(session.trajectories(None).await.unwrap().is_empty());
 }
 
@@ -967,7 +1057,10 @@ async fn eval_checkpoint(api: &Api, run: &str, checkpoint: &str, digest: &str) {
         .await;
     let job = &eval["job"];
     assert_eq!(job["eval"]["models"], json!([checkpoint]));
-    assert_eq!(job["eval"]["model_targets"][checkpoint], checkpoint);
+    assert_eq!(
+        job["eval"]["model_targets"][checkpoint],
+        json!({"inference_model": checkpoint})
+    );
     let id = job["id"].as_str().unwrap();
     let output = json!({"model":checkpoint,"task_index":0,"task_id":"task_1","sample_index":0,
         "record":{"prompt":"q"},"input":[{"role":"user","content":"q"}],"output":"a",

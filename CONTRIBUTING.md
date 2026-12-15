@@ -8,15 +8,17 @@ All contributions are licensed under the [MIT License](LICENSE).
 
 ## Getting set up
 
-You'll need Docker (the server tests and live SDK suites spin up throwaway Postgres and SeaweedFS containers) and the toolchains pinned in [`mise.toml`](mise.toml): Node, pnpm, Python, Go, Rust, Helm, and gitleaks.
+Use the toolchains pinned in [`mise.toml`](mise.toml). The CLI and server build with Rust. Node and pnpm build the web UI and TypeScript SDK and run SDK generation. Live integration tests use Docker for disposable PostgreSQL, Valkey and SeaweedFS instances.
 
 With [mise](https://mise.jdx.dev) (make sure `mise` is activated in your shell, or prefix commands with `mise exec --`):
 
 ```bash
 git clone https://github.com/Gradiated/grad && cd grad
 mise install
-pnpm -C server/api install --frozen-lockfile
-cargo build --locked --bin grad-server
+pnpm -C server/ui install --frozen-lockfile
+pnpm -C server/ui exec vite build
+cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
+scripts/build-valkey target/debug  # Linux requires musl-tools
 ```
 
 If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:
@@ -25,43 +27,45 @@ If you want to run the live SDK, CLI, or Web UI browser tests, also install the 
 mise exec -- scripts/install-jsonschema.sh
 ```
 
-To run the full local stack from your checkout instead of published images, build the CLI (`cargo build --bin grad`) and run:
+Run the local stack as a regular user.
 
 ```bash
-target/debug/grad local up --build
+target/debug/grad local up -d
 export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
 target/debug/grad doctor
 ```
 
-Pass `-d` to run in the background without `mprocs`. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
+Use `target/debug/grad local down` to stop it. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
 
 ## Repo layout
 
 - `server/rust/` and `server/store/` contain the Rust API, worker protocol, and PostgreSQL store.
-- `server/api/` contains SQL migrations, contract generation, and the previous implementation used as a test reference.
+- `server/api/` contains the SQL migrations and server image definition.
 - `server/ui/`: React web console
 - `server/trainer/`: Python training worker and recipes (`grad-trainer`)
 - `server/helm/grad/`: Kubernetes Helm chart
 - `sdks/`: Python, TypeScript, Go, and Rust SDKs
 - `cli/`: Rust `grad` CLI
-- `auth/`: Internal token verification libraries (`auth/typescript` and `auth/rust`)
-- `spec/openapi.yaml`: Generated OpenAPI 3.1 contract
+- `auth/`: Rust token verification library
+- `spec/openapi.yaml`: Canonical OpenAPI 3.1 contract
 - `examples/`: Cookbook scripts (`--dry-run` works offline)
 
 ## Running tests
 
 You don't have to run everything locally; just test the parts you changed. CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the full matrix on pull requests.
 
-The SDK and CLI live tests boot a real stack via [`tests/harness/stack.ts`](tests/harness/stack.ts), which needs Docker, `server/api` dependencies, and `scripts/install-jsonschema.sh`. Set `GRAD_SKIP_LIVE=1` when you just want a fast unit-test loop without Docker.
+The SDK and CLI live tests boot a real stack via the [Rust test harness](tests/harness), which needs Docker, the debug binaries built above and `scripts/install-jsonschema.sh`. Set `GRAD_SKIP_LIVE=1` when you just want a fast unit-test loop without Docker.
 
 ### Server API
 
 ```bash
-pnpm -C server/api format:check
-pnpm -C server/api check
-cargo build --locked --bin grad --bin grad-server
-pnpm -C server/api openapi:check
+cargo fmt --check -p grad-core -p grad-store -p grad-server -p grad-test-stack
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p grad-core -p grad-store -p grad-server -p grad-test-stack
+cargo run --locked -p grad-server --example record-schema -- --check
 ```
+
+Set `GRAD_TEST_DATABASE_URL` to a disposable local PostgreSQL database and `GRAD_TEST_REDIS_URL` to a test Valkey URL for the database-backed tests. Run `GRAD_BIN=target/debug/grad tests/native/smoke.sh` as a regular user to exercise the native lifecycle with an isolated home directory.
 
 To test presigned uploads against a disposable SeaweedFS bucket after building the server, run the following from the repository root with the Python SDK dependencies installed. The test checks the checksum and length, retries a valid PUT and imports the uploaded dataset through the worker.
 
@@ -118,19 +122,11 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-### Internal auth libraries
-
-If you touch `auth/`:
+### Internal auth
 
 ```bash
-pnpm -C auth/typescript install --frozen-lockfile
-pnpm -C auth/typescript vectors:check
-pnpm -C auth/typescript check
-pnpm -C auth/typescript dist:check
 cargo test --locked -p gradiated-auth --all-features
 ```
-
-`auth/typescript/dist/` is committed for git-dependency consumers, so run `pnpm -C auth/typescript build` if you change `auth/typescript/src/`.
 
 ### Helm chart
 
@@ -146,7 +142,7 @@ These run in CI:
 
 ```bash
 scripts/bump-version --check
-node scripts/bundle-cli-docs.mjs --check
+cargo run --locked -p grad-cli --example bundle-docs -- --check
 gitleaks git --no-banner --redact --verbose   # or --staged for a quick pre-commit check
 ```
 
@@ -159,22 +155,23 @@ for f in examples/*.py; do python3 "$f" --dry-run; done             # needs grad
 
 ## Changing the API and generated files
 
-[`spec/openapi.yaml`](spec/openapi.yaml) is generated from the routes in `server/api`, and the four SDK transport clients are generated from that spec. Don't edit the generated files by hand. After changing API routes or schemas, regenerate them and commit the diff:
+Edit [`spec/openapi.yaml`](spec/openapi.yaml) alongside the Rust routes. The server embeds this document and checks its operations against the router. Regenerate the shared record schema and the four SDK transports, then commit the diff.
 
 ```bash
-pnpm -C server/api openapi:generate
+cargo run --locked -p grad-server --example record-schema
+pnpm -C sdks/typescript install --frozen-lockfile
 node scripts/generate-sdks.mjs
 ```
 
-CI checks both with `pnpm -C server/api openapi:check` and `node scripts/generate-sdks.mjs --check` (and runs `node --test scripts/generate-sdks.test.mjs`).
+CI passes `--check` to both generators and runs `node --test scripts/generate-sdks.test.mjs`.
 
 If you add a new endpoint, you'll usually also want a hand-written method in each SDK and the CLI, plus a wire fixture in `tests/fixtures/wire/` so all four SDKs stay in sync.
 
 A few other generated files to watch out for:
 
 - `scripts/codegen/agent-tools.mjs` picks which public operations go into the shared CLI and MCP catalog (`sdks/rust/src/agent-tools.json`), covered by the same `generate-sdks.mjs` check. Maintainers can export the JSON for the hosted MCP with `node scripts/generate-sdks.mjs --agent-tools`.
-- If you add or change Prometheus metrics in `server/api/src/telemetry/metrics.ts`, run `pnpm -C server/api metrics:docs` to update `docs/METRICS.md`.
-- If you edit anything under `docs/`, run `node scripts/bundle-cli-docs.mjs` and commit the updated JSON in `cli/docs/`. Maintainers refreshing website articles can pass `--website /path/to/gradiated/product/website/dist/docs`.
+- If you add or change Prometheus metrics in `server/rust/src/metrics.rs`, update `docs/METRICS.md`.
+- If you edit anything under `docs/`, run `cargo run --locked -p grad-cli --example bundle-docs` and commit the updated JSON in `cli/docs/`. Maintainers refreshing website articles can pass `-- --website /path/to/gradiated/product/website/dist/docs`.
 
 ## Ground rules
 

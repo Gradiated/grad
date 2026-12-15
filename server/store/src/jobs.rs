@@ -57,17 +57,9 @@ impl Store {
         idempotency_key: Option<&str>,
         labels: Option<&Value>,
     ) -> Result<Value, StoreError> {
+        // In-process callers already supply a pinned plan. Keep their original identity
+        // and conflict semantics, independent of the HTTP request fingerprint.
         let config = &plan["resolved_config"];
-        let name = text(config, "name")?;
-        let kind = text(config, "recipe_kind")?;
-        let steps = plan["estimated_steps"]
-            .as_i64()
-            .and_then(|v| i32::try_from(v).ok())
-            .ok_or(StoreError::InvalidRecord)?;
-        let price = plan["price_per_million_tokens"]
-            .as_f64()
-            .ok_or(StoreError::InvalidRecord)?;
-        let memory = plan["min_gpu_memory_gb"].as_f64();
         let mut identity = vec![
             json!(dataset.id),
             json!(dataset.version),
@@ -82,22 +74,89 @@ impl Store {
             ]));
         }
         let fingerprint = hash(json!(identity).to_string());
+        self.create_run_once(
+            workspace,
+            dataset,
+            plan,
+            max_cost_usd,
+            (idempotency_key, &fingerprint),
+            labels,
+        )
+        .await
+        .map(|(run, _)| run)
+        .map_err(|error| match error {
+            StoreError::IdempotencyReused => StoreError::Conflict,
+            other => other,
+        })
+    }
+
+    /// Check the shared job namespace before resolving mutable dataset or pricing state.
+    pub async fn replay_run(
+        &self,
+        workspace: &str,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let row = self.client().await?.query_opt(
+            "SELECT id,kind,request_hash FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2",
+            &[&workspace, &key],
+        ).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.try_get::<_, &str>("kind")? != "train"
+            || row.try_get::<_, Option<&str>>("request_hash")? != Some(fingerprint)
+        {
+            return Err(StoreError::IdempotencyReused);
+        }
+        self.run(workspace, row.try_get("id")?).await
+    }
+
+    /// The unique workspace/key constraint chooses a winner when replicas race.
+    pub async fn create_run_once(
+        &self,
+        workspace: &str,
+        dataset: &DatasetRecords,
+        plan: &Value,
+        max_cost_usd: Option<f64>,
+        (idempotency_key, fingerprint): (Option<&str>, &str),
+        labels: Option<&Value>,
+    ) -> Result<(Value, bool), StoreError> {
+        let config = &plan["resolved_config"];
+        let name = text(config, "name")?;
+        let kind = text(config, "recipe_kind")?;
+        let steps = plan["estimated_steps"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or(StoreError::InvalidRecord)?;
+        let price = plan["price_per_million_tokens"]
+            .as_f64()
+            .ok_or(StoreError::InvalidRecord)?;
+        let memory = plan["min_gpu_memory_gb"].as_f64();
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let mut id = new_id("run");
+        let id = new_id("run");
         let inserted = tx.execute(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'train','queued',3,jsonb_build_object('executor','local'),$3,$4,now(),now(),$5)
+            VALUES ($1,$2,'train','queued',$6,jsonb_build_object('executor','local'),$3,$4,now(),now(),$5)
             ON CONFLICT (workspace_id, idempotency_key) DO NOTHING",
-            &[&id,&workspace,&idempotency_key,&fingerprint,&memory]).await?;
+            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts]).await?;
         if inserted == 0 {
-            id = tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='train' AND request_hash=$3",
-                &[&workspace,&idempotency_key,&fingerprint]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
-        } else {
+            tx.rollback().await?;
+            drop(client);
+            let key = idempotency_key.ok_or(StoreError::InvalidRecord)?;
+            let run = self
+                .replay_run(workspace, key, fingerprint)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            return Ok((run, true));
+        }
+        {
             let mut config = config.clone();
             if let Some(spec) = labels {
-                let (label_id, _) =
-                    Self::insert_eval(&tx, workspace, spec, None, &fingerprint).await?;
+                let (label_id, _) = self
+                    .insert_eval(&tx, workspace, spec, None, fingerprint)
+                    .await?;
                 tx.execute(
                     "UPDATE grad_jobs SET waiting_on=$2 WHERE id=$1",
                     &[&id, &label_id],
@@ -147,14 +206,22 @@ impl Store {
         if let Some(warnings) = plan.get("warnings") {
             run["warnings"] = warnings.clone();
         }
-        Ok(run)
+        Ok((run, false))
     }
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
-        self.client().await?.execute(
-            "UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now()
-             WHERE workspace_id=$1 AND id=$2 AND kind='train' AND payload->>'executor'='local' AND status IN ('queued','running')",
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let changed = tx.execute(
+            "UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
+             WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
+             AND coalesce(payload->>'executor','local')='local'",
             &[&workspace,&id]).await?;
+        if changed != 0 {
+            crate::checkpoints::pin(&tx, id).await?;
+        }
+        tx.commit().await?;
+        drop(client);
         let run = self.run(workspace, id).await?;
         if run.as_ref().is_some_and(|r| r["status"] != "cancelled") {
             return Err(StoreError::Conflict);
@@ -332,6 +399,8 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+        drop(client);
+        self.notify(&claim.id).await;
         Ok(())
     }
 
@@ -449,6 +518,10 @@ impl Store {
             if let Some(examples) = examples {
                 tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
             }
+            if let Ok(objects @ crate::Objects::S3(_)) = self.objects() {
+                crate::maintenance::protect_blob(&tx, &blob.meta.key).await?;
+                objects.head(&blob.meta.key).await?;
+            }
             let artifact = artifacts::register(&tx, claim, &blob.meta, manifest, report).await?;
             tx.execute(
                 "UPDATE grad_runs SET artifact_id=$2,eval_report=$3 WHERE id=$1",
@@ -459,12 +532,15 @@ impl Store {
         tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
         tx.execute("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1",
             &[&claim.id,&status,&error]).await?;
+        crate::checkpoints::pin(&tx, &claim.id).await?;
         if let Some((staged, _, _)) =
             bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
             staged.publish()?;
         }
         tx.commit().await?;
+        drop(client);
+        self.notify(&claim.id).await;
         Ok(())
     }
 }

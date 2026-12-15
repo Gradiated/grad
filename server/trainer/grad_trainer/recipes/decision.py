@@ -9,7 +9,7 @@ A ``score`` question's levels are its ``criteria``; it may give ``score_range: [
 instead (its levels are then the ratings ``"min"`` to ``"max"``) or with them (one level per
 rating). A numeric answer is a rating of ``score_range``; without one, the level of that name
 (``3`` is level ``"3"``), else, only when no level name is a number, the level at that index.
-Anything else is rejected rather than guessed (``score_number``; ``server/api/src/records.ts``
+Anything else is rejected rather than guessed (``score_number``; ``core/src/records.rs``
 ``validateScoreNumber`` applies the same rule). A score trained from a schema
 (``DecisionModelRecipe(schema=...)``) carries ``levels`` instead, each level's native value: a
 label is then the level with that value (``level_index``; ``records.ts`` ``levelIndex``). ``noul`` answers are numbers in [0, 1] or

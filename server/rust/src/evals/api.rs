@@ -18,10 +18,14 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(super) async fn load(store: &Store, ws: &str, id: &str) -> Result<Value> {
-    store.eval_by_id(ws, id).await.map_err(|e| match e {
-        StoreError::NotFound => Problem::missing("Evaluation", "eval_not_found", id),
-        _ => e.into(),
-    })
+    store
+        .eval_by_id(ws, id)
+        .await
+        .map(|row| crate::console::Resource::Eval.decorate(row))
+        .map_err(|e| match e {
+            StoreError::NotFound => Problem::missing("Evaluation", "eval_not_found", id),
+            _ => e.into(),
+        })
 }
 
 pub(super) async fn preview(
@@ -486,7 +490,15 @@ pub(super) async fn insert(
             let price = eval["model_targets"][text(row, "model")]["price_per_million_tokens"]
                 .as_f64()
                 .unwrap_or(0.);
-            let (_, cost) = judge_cost(eval, &row["judge_tokens"])?;
+            let (judge_tokens, cost) = judge_cost(eval, &row["judge_tokens"])?;
+            if eval["mode"] == "score" {
+                // Scoring an existing response makes no generation call. Use
+                // the judges' total exactly once, including for older workers
+                // that already copied that total into prompt_tokens.
+                row["prompt_tokens"] = json!(judge_tokens);
+                row["completion_tokens"] = json!(0);
+                tokens = 0;
+            }
             json!(
                 (cost + tokens as f64 * price / 1e6)
                     .mul_add(1e8, 0.)

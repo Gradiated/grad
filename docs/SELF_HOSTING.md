@@ -1,50 +1,45 @@
 # Self-Hosting Guide
 
-The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and stream replay. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and stores files on the local filesystem. No Node.js runtime is required.
+The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and Valkey and stores files on the local filesystem. No Node.js runtime is required.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
-## Local stack (`grad local up`)
+## Local stack
 
-`grad local up` runs PostgreSQL 17, SeaweedFS (S3), `grad-server`, a CPU trainer worker, and an eval worker in Docker from any directory:
+Install the Grad release and run it as a regular user on Linux or macOS. The first launch installs a checksum-verified PostgreSQL distribution. The release includes Valkey and the compiled dashboard. Neither database exposes a TCP port. Both use private sockets under your account.
 
 ```bash
-grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per service
-grad local up -d   # the same core services in the background (CI, scripts, agents)
+grad local                     # auto-select the device, Ctrl-C to stop
+grad local up -d --device cpu  # alternatively, start in the background
+export GRADIATED_PROFILE=local
+grad local status
+grad ui
+grad local logs --tail 100 --follow
+grad local down
 ```
 
-The default stack probes a local accelerator on startup. Override selection
-with `GRAD_TRAINER_DEVICE=cpu`, `mps`, `cuda:0` or `rocm:0`. Auto mode reports
-a failed setup and continues on CPU. An explicit accelerator request reports
-an error if its probe fails. Custom Compose files and custom CPU images
-require explicit accelerator selection.
+The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad writes the actual URL and credentials to the `local` profile and keeps any existing default profile. Use `--device` or `GRAD_TRAINER_DEVICE` to select the training device. Queued and interactive training use the same Python worker. Tiny models including `test/tiny-qwen3` and `test/tiny-bert` let you try the workflow on CPU.
 
-- Apple Silicon with macOS 14+ and `uv` runs the matching trainer natively
-  using the CPU image's Python source and hashed dependencies. Only use
-  trusted images. Check the native worker with `grad local status` and
-  follow its output with `grad local logs metal --follow`. The reported
-  memory budget is the amount reserved for scheduling, not total system RAM.
-  The first job may take longer to initialize. `grad local down` stops the
-  worker and keeps its Python environment for reuse. Add `--volumes` to
-  delete the stack data and that project's environment.
-- Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
-  2.24.4+. The GPU image downloads on first use. Select an attached device
-  by its host index. Each worker sees one allocation.
-- Workers on CPU, Metal, CUDA, ROCm and XPU use the same recipe registry
-  and interactive session protocol. The scheduler checks available memory,
-  job kinds and any recipe filters set by the operator. To size a worker,
-  run `grad train --plan --json` with your training arguments and read
-  `data.min_gpu_memory_gb` when present. This estimate does not reserve a device. Device-specific
-  optimizations can have additional requirements. NF4 training requires CUDA.
-- For Intel XPU, set `GRAD_TRAINER_PYTHON` to an environment with an XPU-enabled
-  PyTorch build and the trainer dependencies, then run `grad local --device xpu:0`.
-- During upgrades, older workers that explicitly advertise `portable_sft_v1`
-  keep their original recipe and model restrictions. Upgrade the worker image
-  or restart the host trainer with the new CLI to enable the full recipe set.
+Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
+
+**Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
+
+## Container deployments
+
+Compose remains available for testing the images and exercising presigned S3 transfers against SeaweedFS. Use the deployment files directly. Set `GRAD_AUTH_MODE=api_key`, `GRAD_ADMIN_API_KEY_HASH` (SHA-256 hex of your `GRADIATED_API_KEY`), `GRAD_TRAINER_API_KEY`, `GRAD_SECRETS_KEY` (32 random bytes, base64 encoded), `GRAD_S3_ACCESS_KEY`, `GRAD_S3_SECRET_KEY` and a URL-safe `GRAD_POSTGRES_PASSWORD` in your environment. Keep these values outside version control and reuse them when restarting.
+
+```bash
+docker compose -f server/docker-compose.yml up -d --build --wait
+export GRADIATED_BASE_URL=http://127.0.0.1:18787
+grad doctor
+docker compose -f server/docker-compose.yml down
+```
+
+To include test models and the CPU inference service, set `GRAD_DEV_INFERENCE_API_KEY` to the admin key and add `-f server/docker-compose.dev-models.yml --profile dev-models` before both `up` and `down`.
 
 ### AMD training without Gradiated Cloud
 
-On a Linux host with AMD CDI, use `GRAD_TRAINER_DEVICE=rocm:0 grad local up`.
+On Linux with a compatible AMD GPU, use `grad local --device rocm:0`.
 For a source deployment using Compose directly, the following example selects
 GPU 0 on a host where its render node is `renderD128`. Adjust the node and
 `GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
@@ -53,7 +48,7 @@ local credentials and storage configuration.
 ```bash
 export GRAD_KFD_GID=$(stat -c %g /dev/kfd)
 export GRAD_RENDER_GID=$(stat -c %g /dev/dri/renderD128)
-docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
+docker compose -f server/docker-compose.yml -f server/docker-compose.dev-models.yml \
   -f server/docker-compose.rocm.yml --profile gpu up -d --build
 ```
 
@@ -70,37 +65,6 @@ run. Use a separate CPU worker for imports and dataset jobs that must remain
 available during GPU outages.
 The server matches workers locally. Neither path requires a cloud autoscaler.
 
-### Local process controls
-
-In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
-
-| Pane                 | Starts                                                                 |
-| -------------------- | ---------------------------------------------------------------------- |
-| `grad-dev-inference` | A CPU OpenAI-compatible endpoint for evals on the test models          |
-| `grad-trainer-gpu`   | Linux GPU trainer (automatic when detected)                            |
-| `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
-
-If automatic GPU startup fails, the GPU pane controls a surviving container without recreating it. If none survives, the pane is hidden until you retry with `grad local up`.
-
-Stopping a pane stops its containers. With Metal, core panes only follow logs so the services stay available while the native trainer drains. Quitting mprocs stops the stack. The native worker gets 30 seconds to hand back its job and exits after 35 seconds if still stuck. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
-
-On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
-
-```bash
-export GRADIATED_PROFILE=local   # only needed if you already have another default profile
-grad doctor
-grad models list
-```
-
-Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]`, `grad local down [--volumes]`, and `grad local reset` (wipes volumes and keys).
-
-When upgrading a Grad-managed Compose stack, `grad local up` and `grad local down` remove the old Valkey cache container. With custom Compose files, remove the cache yourself once all API instances use Rust. PostgreSQL now holds shared state.
-
-- **Test models:** every local stack registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` (random tiny weights; artifacts are marked test-only), so training, evals, and artifact downloads run end to end in seconds without a GPU. Evals call the `grad-dev-inference` pane; export `GRAD_INFERENCE_BASE_URL` before `grad local up` to use your own endpoint instead.
-- **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
-- **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
-- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_DEV_INFERENCE_MEMORY`, `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
-
 ### Images
 
 Public multi-arch container images are published on Docker Hub (no login required):
@@ -111,7 +75,7 @@ Public multi-arch container images are published on Docker Hub (no login require
 | [`docker.io/gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) (CPU) | `linux/amd64`, `linux/arm64` | `X.Y.Z`, `latest` |
 | [`docker.io/gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) (CUDA) | `linux/amd64` | `X.Y.Z-gpu`, `latest-gpu` |
 
-Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
+Mirror container images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
 eval container. To change only the API and migration image tag within the same
@@ -191,9 +155,9 @@ the compatibility, template and drain checks on rollback.
 | `DATABASE_URL` | required | PostgreSQL 17 connection string (direct or session-mode; avoid transaction-pooling PgBouncer). |
 | `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
-| `REDIS_URL` | none | Legacy API pods only. Keep the existing value during a rolling upgrade. The Rust API uses PostgreSQL for shared state. |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Legacy API startup probe. The Rust server ignores this setting. |
-| `REDIS_CA_FILE` | none | CA bundle for legacy API pods during a rolling upgrade. |
+| `REDIS_URL` | none | Shared Valkey or Redis for trainer stream replay, worker presence and notifications. Set the same URL on all replicas (Helm `redis.url` or `redis.existingSecret`). Without a URL, a standalone self-hosted server keeps this state in process memory. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. The server checks connectivity when a URL is configured. |
+| `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
 | `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
 | `S3_BUCKET` | required | Object storage bucket for datasets, checkpoints, and artifacts (uses AWS default credential chain). |
@@ -214,11 +178,10 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_WORKER_AUTOSCALING` | `false` | Set `true` when GPU workers scale from zero (KEDA) so waiting runs report autoscaling status. |
 | `SOURCE_SYNC_INTERVAL_SECONDS` | `60` | Minimum interval between syncs of the same trace source. |
 | `SOURCE_RECONCILIATION_SECONDS` | `3600` | How far back scheduled reconciliation rereads timestamp-based sources. Set `0` to disable these rereads. Providers with change cursors use their own checkpoints. |
-| `MAINTENANCE_INTERVAL_MS` | `15000` | Interval for background lease expiry, retention sweeps, and metric gauge refreshes. |
+| `MAINTENANCE_INTERVAL_MS` | `15000` | Interval between background checks for expired leases, checkpoints, and unreferenced objects. |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
-| `SSE_POLL_MS` | `2000` | Safety poll interval backing Postgres `LISTEN/NOTIFY` run event streams. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |
 | `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on metrics endpoints. |
@@ -227,7 +190,7 @@ the compatibility, template and drain checks on rollback.
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
 | `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses (runs, trainers, evals, datasets, artifacts, checkpoints, `GET /v1/whoami`). `grad ui` and `grad <resource> view` open those links only on Gradiated Cloud; on a self-hosted server they open grad's own Web UI. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
-| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting integration credentials ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
+| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID, ARN or alias for envelope encryption. Use the server image or build `grad-server` with `--features kms` ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |
 
 ### Queue fairness
@@ -370,7 +333,7 @@ metrics:
   grafanaDashboards: { enabled: true }
 ```
 
-Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance (or start the `grafana` pane of `grad local up` locally). Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
+Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance. Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 
 ### KEDA
 

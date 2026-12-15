@@ -105,20 +105,21 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         Guard::Worker(lease).lock(&tx, id).await?;
-        // Output and judgment writes bill tokens under this same lock. The
-        // per-attempt counter resets on claim, so old outputs cannot count.
-        let row = tx.query_one(
-            "SELECT failed_attempts,max_attempts,preemptions,billed_through>0 FROM grad_jobs WHERE id=$1",
-            &[&id],
-        ).await?;
+        // A validator can commit useful work without spending tokens. Only
+        // cells first written or judged by this lease reset the restart budget.
+        let row = tx
+            .query_one(
+                "SELECT failed_attempts,max_attempts,preemptions,
+                EXISTS (SELECT 1 FROM grad_eval_outputs o WHERE o.eval_id=j.id
+                  AND (o.attempt=j.attempt OR o.judge_attempt=j.attempt))
+             FROM grad_jobs j WHERE j.id=$1",
+                &[&id],
+            )
+            .await?;
         let mut failures: i32 = row.try_get(0)?;
         let max_attempts: i32 = row.try_get(1)?;
         let mut preemptions: i32 = row.try_get(2)?;
-        let max_preemptions = std::env::var("MAX_PREEMPTIONS")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .filter(|n| (1..=1000).contains(n))
-            .unwrap_or(20);
+        let max_preemptions = self.policy.max_preemptions;
         let (reason, failed) = if preempted {
             preemptions = if row.try_get(3)? { 0 } else { preemptions + 1 };
             ("Compute reclaimed", preemptions >= max_preemptions)

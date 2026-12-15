@@ -15,10 +15,12 @@ fn integer(body: &Value, field: &str) -> Result<i32, StoreError> {
         .ok_or(StoreError::InvalidRecord)
 }
 
-const ACTIVE:&str="j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now() AND j.status='running'";
+const LEASE: &str =
+    "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
+const ACTIVE: &str = "j.status='running'";
 
 async fn fence(tx: &Transaction<'_>, id: &str, request: &Value) -> Result<(), StoreError> {
-    let sql = format!("SELECT 1 FROM grad_jobs j WHERE {ACTIVE} FOR UPDATE");
+    let sql = format!("SELECT 1 FROM grad_jobs j WHERE {LEASE} AND {ACTIVE} FOR UPDATE");
     tx.query_opt(
         &sql,
         &[
@@ -86,7 +88,13 @@ impl Store {
             )
             .await?
         {
-            interrupt(&tx, row.try_get(0)?, Interruption::LeaseLost).await?;
+            interrupt(
+                &tx,
+                self.policy.max_preemptions,
+                row.try_get(0)?,
+                Interruption::LeaseLost,
+            )
+            .await?;
         }
         let pool = crate::limits::Pool::Train(&request.capabilities);
         let held = held_job(&tx, "train", worker, key).await?;
@@ -164,7 +172,7 @@ impl Store {
         let worker = text(request, "worker_id")?;
         let attempt = integer(request, "attempt")?;
         let row=self.client().await?.query_opt(&format!("SELECT j.workspace_id,r.resolved_config,r.max_cost_usd,r.price_per_million_tokens
-            FROM grad_jobs j JOIN grad_runs r USING(id) WHERE {ACTIVE}"),&[&id,&worker,&text(request,"worker_key")?,&attempt]).await?.ok_or(StoreError::Conflict)?;
+            FROM grad_jobs j JOIN grad_runs r USING(id) WHERE {LEASE} AND {ACTIVE}"),&[&id,&worker,&text(request,"worker_key")?,&attempt]).await?.ok_or(StoreError::Conflict)?;
         Ok(Claim {
             id: id.into(),
             workspace_id: row.try_get(0)?,
@@ -200,9 +208,14 @@ impl Store {
             .get("lease_seconds")
             .map(|_| integer(request, "lease_seconds"))
             .transpose()?;
+        // A cancelled worker may acknowledge the stop until its original deadline.
+        // Never allow a heartbeat to extend that window or restart the job.
         let sql=format!("UPDATE grad_jobs j SET lease_seconds=coalesce($5,lease_seconds),
-            lease_expires_at=now()+make_interval(secs=>coalesce($5::int,lease_seconds)),updated_at=now()
-            WHERE {ACTIVE} RETURNING jsonb_build_object('status',status,'should_stop',false,'stop_reason',NULL,'lease_expires_at',lease_expires_at)");
+            lease_expires_at=CASE WHEN status='running' THEN now()+make_interval(secs=>coalesce($5::int,lease_seconds))
+                ELSE lease_expires_at END, updated_at=now()
+            WHERE {LEASE} AND status IN ('running','cancelled')
+            RETURNING jsonb_build_object('status',status,'should_stop',status='cancelled',
+                'stop_reason',CASE WHEN status='cancelled' THEN 'cancelled' END,'lease_expires_at',lease_expires_at)");
         let row = self
             .client()
             .await?
@@ -218,6 +231,51 @@ impl Store {
             )
             .await?;
         Ok(row.ok_or(StoreError::Conflict)?.get(0))
+    }
+
+    /// The only write permitted from a cancelled attempt is its final usage report.
+    /// The row lock serializes it with cancellation, expiry, resume and duplicate delivery.
+    pub async fn acknowledge_cancel(&self, id: &str, request: &Value) -> Result<Value, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let ws: String = tx
+            .query_opt(
+                &format!(
+                    "SELECT workspace_id FROM grad_jobs j WHERE {LEASE} AND kind='train'
+                AND status='cancelled' FOR UPDATE"
+                ),
+                &[
+                    &id,
+                    &text(request, "worker_id")?,
+                    &text(request, "worker_key")?,
+                    &integer(request, "attempt")?,
+                ],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?
+            .try_get(0)?;
+        if let Some(tokens) = request.get("tokens_processed") {
+            let tokens = tokens
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or(StoreError::InvalidRecord)?;
+            tx.execute(
+                "UPDATE grad_runs SET attempt_tokens=greatest(attempt_tokens,$2) WHERE id=$1",
+                &[&id, &tokens],
+            )
+            .await?;
+            tx.execute(include_str!("training_usage.sql"), &[&id, &tokens])
+                .await?;
+        }
+        tx.execute(
+            "UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL,lease_expires_at=NULL
+                     WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+        tx.commit().await?;
+        drop(client);
+        self.run(&ws, id).await?.ok_or(StoreError::NotFound)
     }
 
     pub async fn training_event(&self, id: &str, req: &Value) -> Result<(), StoreError> {
@@ -252,6 +310,8 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
+        drop(client);
+        self.notify(id).await;
         Ok(())
     }
 
@@ -296,18 +356,23 @@ impl Store {
         let sha = text(req, "upload_id")?;
         let format = req["format"].as_str();
         let score = req["eval_score"].as_f64();
+        let ttl = claim.config["checkpoint_ttl_days"]
+            .as_i64()
+            .unwrap_or(30)
+            .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
-            storage_key,sha256,size_bytes,manifest,created_at)
-            VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now())
+            storage_key,sha256,size_bytes,manifest,created_at,expires_at)
+            VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
             &[&claim.workspace_id,&new_id("ckpt"),&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
-               &text(&claim.config,"recipe_kind")?,&format,&storage,&sha,&bytes,&metadata]).await?.ok_or(StoreError::Conflict)?;
+               &text(&claim.config,"recipe_kind")?,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
         let ckpt: &str = row.get(0);
+        crate::checkpoints::trim(&tx, &claim.id).await?;
         event(
             &tx,
             &claim.id,
@@ -332,7 +397,13 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        interrupt(&tx, id, Interruption::Preparation).await?;
+        interrupt(
+            &tx,
+            self.policy.max_preemptions,
+            id,
+            Interruption::Preparation,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -348,6 +419,7 @@ impl Store {
                 &[&id],
             )
             .await?;
+            crate::checkpoints::pin(&tx, id).await?;
         } else {
             let reason = match request["reason"].as_str() {
                 Some("compute_reclaimed") => Interruption::Reclaimed,
@@ -355,7 +427,7 @@ impl Store {
                 Some("worker_error") | None => Interruption::WorkerError,
                 _ => return Err(StoreError::InvalidRecord),
             };
-            interrupt(&tx, id, reason).await?;
+            interrupt(&tx, self.policy.max_preemptions, id, reason).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -381,7 +453,12 @@ enum Interruption {
 
 // Caller holds the job row lock. Read the checkpoint after acquiring it so
 // concurrent progress, checkpoint uploads and shutdown agree on the resume step.
-async fn interrupt(tx: &Transaction<'_>, id: &str, reason: Interruption) -> Result<(), StoreError> {
+async fn interrupt(
+    tx: &Transaction<'_>,
+    max_preemptions: i32,
+    id: &str,
+    reason: Interruption,
+) -> Result<(), StoreError> {
     let (reason, description) = match reason {
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
@@ -407,7 +484,7 @@ async fn interrupt(tx: &Transaction<'_>, id: &str, reason: Interruption) -> Resu
     } else {
         failures += 1;
     }
-    let failed = failures >= max_attempts || reclaims >= 50;
+    let failed = failures >= max_attempts || reclaims >= max_preemptions;
     let message = format!("{description} at step {step}.");
     tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
         failed_attempts=$3, preemptions=$4, finished_at=CASE WHEN $2 THEN now() END, updated_at=now(),
@@ -427,6 +504,7 @@ async fn interrupt(tx: &Transaction<'_>, id: &str, reason: Interruption) -> Resu
     )
     .await?;
     if failed {
+        crate::checkpoints::pin(tx, id).await?;
         payload["event"] = json!("gave_up");
         payload["message"] = json!(format!("{message} No attempts remain."));
         event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;

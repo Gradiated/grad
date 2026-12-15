@@ -1,4 +1,4 @@
--- Shared short-lived endpoint grants, trajectory history and stream replay.
+-- Shared short-lived endpoint grants and trajectory history.
 -- Token material is never persisted. Workspace is inherited from the trainer.
 CREATE TABLE grad_endpoint_grants (
   token_hash BYTEA PRIMARY KEY CHECK (octet_length(token_hash) = 32),
@@ -22,12 +22,3 @@ CREATE TABLE grad_endpoint_sessions (
   PRIMARY KEY (trainer_id, name)
 );
 CREATE INDEX grad_endpoint_sessions_expiry ON grad_endpoint_sessions(expires_at);
-
-CREATE TABLE grad_trainer_chunks (
-  op_id TEXT NOT NULL REFERENCES grad_trainer_ops(id) ON DELETE CASCADE,
-  seq INTEGER NOT NULL CHECK (seq BETWEEN 1 AND 32768),
-  chunk JSON NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (op_id, seq)
-);
-CREATE INDEX grad_trainer_chunks_expiry ON grad_trainer_chunks(created_at);

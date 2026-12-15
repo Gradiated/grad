@@ -8,4 +8,5 @@ members = [
   "server/store",
   "server/rust",
   "server/trainer",
+  "tests/harness",
 ]

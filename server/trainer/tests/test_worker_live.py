@@ -1,4 +1,4 @@
-"""Live protocol test: TrainerWorker against a real server/api process."""
+"""Live protocol test: TrainerWorker against a real grad-server process."""
 
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ class LiveLeaseTokenTest(unittest.TestCase):
     port, a worker trains with it from GRAD_WORKER_TOKEN_FILE, revoking it locks the worker out."""
 
     def test_mint_train_revoke(self) -> None:
-        server = LiveServer(self, "--auth", "api_key")
+        server = LiveServer(self, auth="api_key")
         base, internal = server.base, server.info["internal_url"]
         admin = {"Authorization": f"Bearer {server.info['api_key']}"}
         orchestrator = {"Authorization": f"Bearer {server.info['orchestrator_key']}"}

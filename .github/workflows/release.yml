@@ -104,8 +104,6 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
-      # `grad local up` in a release binary pulls the images tagged with its version.
-      GRAD_IMAGE_TAG: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,8 +137,10 @@ jobs:
           dir="grad-$TARGET"
           mkdir "$dir"
           cp "target/$TARGET/release/grad" "target/$TARGET/release/grad-server" LICENSE README.md "$dir/"
+          scripts/build-valkey "$dir"
           "$dir/grad" --version
           "$dir/grad-server" --help
+          GRAD_BIN="$PWD/$dir/grad" tests/native/smoke.sh
           tar czf "$dir.tar.gz" "$dir"
           shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
 

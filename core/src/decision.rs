@@ -293,3 +293,22 @@ pub fn measure(
     split.warn_if_empty(warnings);
     Ok(counts)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_labels_match_trainer() {
+        let table: Value =
+            serde_json::from_str(include_str!("../../spec/fixtures/score_labels.json")).unwrap();
+        for row in array(&table["cases"]) {
+            let question = Question::parse("score", &row["question"]).unwrap();
+            assert_eq!(
+                question.accepts(&row["answer"]),
+                !row["index"].is_null(),
+                "{row}"
+            );
+        }
+    }
+}

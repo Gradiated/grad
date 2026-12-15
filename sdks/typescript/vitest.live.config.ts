@@ -1,6 +1,6 @@
 import { defineConfig } from "vitest/config";
 
-// Live tests against tests/harness/stack.ts (they skip when server/api/node_modules is missing).
+// Live tests against grad-test-stack (they skip when the binary is missing).
 export default defineConfig({
   test: {
     environment: "node",

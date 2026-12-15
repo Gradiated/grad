@@ -1,6 +1,6 @@
 //! Credentials are bound by immutable integration id at submission. Plaintext
 //! exists only while probing an integration or preparing a leased worker job.
-mod credentials;
+pub(crate) mod credentials;
 mod integrations;
 mod providers;
 

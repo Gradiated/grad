@@ -113,6 +113,55 @@ fn preview_reads_only_requested_examples_and_labels_estimates() {
 }
 
 #[test]
+fn preview_can_end_in_the_middle_of_a_prompt_group() {
+    let home = TempDir::new().unwrap();
+    let candidate = |model: &str| {
+        json!({"prompt":"Who?", "group_id":"pair",
+        "metadata":{"model":model},"scores":{"quality":0.5}})
+    };
+    let side = |role: &str, text: &str| {
+        json!({"group_id":"pair","role":role,
+        "input":{"messages":[{"role":"user","content":"Who?"}]},
+        "output":{"turns":[{"role":"assistant","content":text}]}})
+    };
+    for (recipe, first, second) in [
+        ("router", candidate("example/a"), candidate("example/b")),
+        ("dpo", side("chosen", "Me."), side("rejected", "Him.")),
+        ("reward", side("chosen", "Me."), side("rejected", "Him.")),
+    ] {
+        std::fs::write(
+            home.path().join("group.jsonl"),
+            format!("{first}\n{second}\n"),
+        )
+        .unwrap();
+        if recipe == "router" {
+            let valid = data(
+                &home,
+                &["validate", "group.jsonl", "--recipe", recipe, "--json"],
+            );
+            assert_eq!(valid["valid"], true);
+        }
+        let result = data(
+            &home,
+            &[
+                "preview",
+                "group.jsonl",
+                "--recipe",
+                recipe,
+                "--limit",
+                "1",
+                "--json",
+            ],
+        );
+        let examples = result["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 1);
+        assert_eq!(examples[0]["record"], first);
+        assert!(examples[0]["estimated_tokens"].as_u64().unwrap() > 0);
+        assert!(examples[0]["estimated_trained_fraction"].as_f64().unwrap() > 0.);
+    }
+}
+
+#[test]
 fn invalid_local_input_reports_the_source_line_without_the_prompt() {
     let home = TempDir::new().unwrap();
     for (row, expected) in [

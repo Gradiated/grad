@@ -610,17 +610,13 @@ with this profile's key: it goes once in the URL fragment, which browsers never
 send to the server, and is never printed. BROWSER overrides the browser command.")]
     Ui(UiArgs),
 
-    /// Diagnose config, auth, Docker, and hardware
+    /// Diagnose config, auth, the local server and hardware
     #[command(after_help = "\
 Examples:
   grad doctor
   grad --profile local doctor
   grad doctor --json")]
-    Doctor {
-        /// Compose project to inspect for Docker and native workers
-        #[arg(long, env = "COMPOSE_PROJECT_NAME", default_value = "grad-local")]
-        project_name: String,
-    },
+    Doctor,
 
     /// Generate shell completions
     #[command(
@@ -636,10 +632,10 @@ Examples:
         shell: clap_complete::Shell,
     },
 
-    /// Start the native local server, or manage the Docker Compose stack
+    /// Start or manage the local server, dashboard and training worker
     #[command(args_conflicts_with_subcommands = true)]
     Local {
-        /// Training device for this server (auto, cpu, mps, cuda[:N] or rocm[:N])
+        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
         #[arg(long)]
         device: Option<String>,
         /// Port for this server (default 18787)
@@ -2601,127 +2597,51 @@ pub struct SourceLimitArgs {
     pub version_interval: Option<u64>,
 }
 
-#[derive(Args, Debug, Clone)]
-pub struct ComposeArgs {
-    /// Compose file to use instead of the one built into grad; repeat it to
-    /// add override files (GRAD_COMPOSE_FILE takes a ':'-separated list)
-    #[arg(
-        long,
-        short = 'f',
-        env = "GRAD_COMPOSE_FILE",
-        value_name = "FILE",
-        value_delimiter = ':'
-    )]
-    pub file: Vec<PathBuf>,
-    /// Compose project name
-    #[arg(long, env = "COMPOSE_PROJECT_NAME", default_value = "grad-local")]
-    pub project_name: String,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
-    /// Start the stack on 127.0.0.1, with one mprocs pane per service
+    /// Start the local server and dashboard on loopback
     #[command(after_help = "\
 Examples:
-  grad local up                  # core services, then mprocs: one pane per service
-  grad local up -d               # core services in the background (CI, scripts, agents)
-  grad local up --build          # build images from a source checkout
+  grad local up                   # foreground, Ctrl-C to stop
+  grad local up -d --device cpu   # run in the background
+  grad local up -d --port 18790   # use a specific port
 
-In a terminal with mprocs installed (brew install mprocs, or cargo install
-mprocs), the core services (API, trainer, eval worker, Postgres, S3)
-run in their own panes and the optional ones start from theirs:
-grad-dev-inference (a CPU endpoint for evals on the tiny test models),
-grad-trainer-gpu (needs the NVIDIA Container Toolkit) and grafana (with
-Prometheus). Quitting mprocs stops the stack. Without mprocs, it offers to
-install it with Homebrew. With -d, --json, no terminal or no mprocs, only the
-core services start, in the background.
-
-Every local stack registers tiny, randomly initialised test models
-(test/tiny-qwen3, test/tiny-qwen3-teacher, test/tiny-bert) that train in
-seconds on a CPU; their artifacts are marked test_only.
-
-First run generates an admin key, a trainer key and the key that encrypts
-integration credentials, and saves them in the 'local' profile, so the local server runs with
-authentication on.
-
-Ports: the API and web UI on 127.0.0.1:18787, Grafana on 18788 and Prometheus
-on 18789. A busy one moves to a free port in 18790-18809 (one line says so);
-the choice is saved, so later runs keep the same URLs, and the 'local'
-profile follows it. `grad local status` prints the real URLs.")]
+Grad automatically provisions its local services on first launch. It saves
+the URL and access key in the local profile. Use GRADIATED_PROFILE=local
+to target it from another terminal.")]
     Up {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Run the local Rust server and Python trainer in the foreground without Docker
-        #[arg(long, conflicts_with_all = ["native_trainer", "detach", "build", "image_tag", "no_wait", "json"])]
-        native: bool,
-        /// Run the training worker on this host in the foreground, keeping the API in Compose
-        #[arg(long, conflicts_with_all = ["detach", "no_wait", "json"])]
-        native_trainer: bool,
-        /// Training device for the host worker (auto, cpu, mps, cuda[:N] or rocm[:N])
+        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
         #[arg(long)]
         device: Option<String>,
-        /// Start the core services in the background instead of opening mprocs
+        /// Run in the background (automatic with --json or --no-wait)
         #[arg(long, short = 'd')]
         detach: bool,
-        /// Build images from this source checkout instead of pulling them
+        /// Loopback port for the API and dashboard (default 18787)
         #[arg(long)]
-        build: bool,
-        /// Tag of the published images to pull (default: this binary's version for a
-        /// release build, `main` for a source build; see SELF_HOSTING.md)
-        #[arg(long, value_name = "TAG", conflicts_with = "build")]
-        image_tag: Option<String>,
-        /// Loopback port for the API and web UI (default 18787, or the port the
-        /// last `up` chose; a busy default falls back to a free port, a busy
-        /// --port fails)
-        #[arg(long, env = "GRAD_PORT")]
         port: Option<u16>,
-        /// Do not wait for the API to become healthy
+        /// Return once the process starts, before the API is ready
         #[arg(long)]
         no_wait: bool,
-        /// Seconds to wait for the API to become healthy
+        /// How long to wait for the background server to become ready
         #[arg(long, value_name = "SECS", default_value_t = 180)]
         timeout: u64,
-        /// Removed: start the grad-trainer-gpu pane
-        #[arg(long, hide = true)]
-        gpu: bool,
-        /// Removed: start the grafana pane
-        #[arg(long, hide = true)]
-        observability: bool,
-        /// The default now
-        #[arg(long, hide = true)]
-        dev_models: bool,
     },
-    /// Stop the stack (keeps data unless --volumes)
-    Down {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Also delete the database and stored artifacts
-        #[arg(long, short = 'v')]
-        volumes: bool,
-    },
-    /// Show container status, API health and the API, UI, Grafana and Prometheus URLs
-    Status {
-        #[command(flatten)]
-        compose: ComposeArgs,
-    },
-    /// Print container or native Metal trainer logs
+    /// Stop the local server gracefully and keep its data
+    Down,
+    /// Show the local server URL, readiness and training device
+    Status,
+    /// Print the background server log
     Logs {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Only this service (metal, grad-server, grad-eval-worker, grad-trainer, postgres)
-        service: Option<String>,
-        /// Follow log output
-        #[arg(long)]
+        /// Follow log output until the server stops
+        #[arg(long, short = 'f', conflicts_with = "json")]
         follow: bool,
-        /// Lines from the end of each log
-        #[arg(long, default_value = "200")]
-        tail: String,
+        /// Lines from the end of the log
+        #[arg(long, default_value_t = 200)]
+        tail: usize,
     },
-    /// Delete all local data and keys, then start fresh with `grad local up`
+    /// Stop the server and delete the managed local database and artifacts
     Reset {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Do not ask for confirmation
+        /// Confirm deletion without prompting
         #[arg(long, short = 'y')]
         yes: bool,
     },

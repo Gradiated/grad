@@ -36,7 +36,17 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
+      valkey:
+        image: valkey/valkey:8.1.9-alpine3.24@sha256:4934d214fd7e091d4ee77b398945b3fd62c6dd0ac71d8b79e2e3cbad8364f3b1
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
+          --health-timeout 2s
+          --health-retries 20
     env:
+      GRAD_TEST_REDIS_URL: redis://127.0.0.1:6379
       GRAD_TEST_DATABASE_URL: postgres://grad:grad_ci_only@127.0.0.1:5432/grad
     steps:
       - name: Checkout
@@ -49,12 +59,6 @@ jobs:
         with:
           install_args: node pnpm python rust
 
-      # The S3 store is not a service container: the suite's globalSetup starts
-      # one SeaweedFS (gradr8-s3-<pid>, a generated key and its S3 config file
-      # mounted) like on a laptop, and removes it afterwards.
-      - name: Install server/api dependencies
-        run: pnpm -C server/api install --frozen-lockfile
-
       # The web UI: typecheck, component tests with a coverage gate, a build (so
       # the server's UI smoke test below runs against the real bundle) and the
       # Storybook build, which renders every component and page state.
@@ -65,25 +69,12 @@ jobs:
           pnpm -C server/ui exec vite build
           pnpm -C server/ui build-storybook
 
-      - name: Check formatting
-        run: pnpm -C server/api format:check
+      - name: Test native API, planner and persistence
+        run: cargo test --locked -p grad-core -p grad-store -p grad-server -p grad-test-stack
 
-      - name: Typecheck
-        run: pnpm -C server/api exec tsc --noEmit
+      - name: Test the optional KMS integration used in the server image
+        run: cargo test --locked -p grad-server --features kms --lib sources::credentials
 
-      - name: Tests with coverage gate (Postgres store, SeaweedFS S3 storage)
-        run: pnpm -C server/api test:coverage
-
-      # Tokenless upload (OIDC); a failed upload never fails CI.
-      - name: Upload server-api coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          use_oidc: true
-          fail_ci_if_error: false
-          flags: server-api
-          files: server/api/coverage/lcov.info
-
-      # Tokenless upload (OIDC); a failed upload never fails CI.
       - name: Upload web-ui coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
@@ -93,13 +84,13 @@ jobs:
           files: server/ui/coverage/lcov.info
 
       - name: Build the server with the dashboard
-        run: cargo build --locked --bin grad-server
+        run: cargo build --locked --bin grad-server --bin grad-test-stack
 
-      - name: Verify OpenAPI spec is up to date
-        run: pnpm -C server/api openapi:check
+      - name: Check the dataset schemas against OpenAPI
+        run: cargo run --locked -p grad-server --example record-schema -- --check
 
       # The console's core journeys in a real browser (Chromium headless shell)
-      # against tests/harness/stack.ts with the reference worker: sign in with a
+      # against grad-test-stack with the reference worker: sign in with a
       # scoped key, a dataset's records, a run followed live to its artifact,
       # promote and delete, an eval comparing it with its base, URL filters, a
       # read-only key's refusal, and axe (WCAG 2.1 AA) on every page it opens.
@@ -137,12 +128,7 @@ jobs:
           install_args: node pnpm python go rust
 
       - name: Build Grad for live trainer tests
-        run: cargo build --locked --bin grad-server
-
-      # The split parity check runs server/api code; the live worker tests start
-      # tests/harness/stack.ts (its own Postgres container).
-      - name: Install server/api dependencies
-        run: pnpm -C server/api install --frozen-lockfile
+        run: cargo build --locked --bin grad-server --bin grad-test-stack
 
       - name: Install pinned CPU torch stack
         run: |
@@ -206,9 +192,8 @@ jobs:
         with:
           install_args: node pnpm python go rust
 
-      - name: Install server/api (YAML parser) and TypeScript SDK (tsc) dependencies
+      - name: Install SDK generator dependencies
         run: |
-          pnpm -C server/api install --frozen-lockfile
           pnpm -C sdks/typescript install --frozen-lockfile
 
       # The fixture-spec tests compile the generated TypeScript (tsc), Go (go vet/build)
@@ -239,16 +224,13 @@ jobs:
         with:
           install_args: node pnpm python go rust
 
-      # The live suites start tests/harness/stack.ts (its own Postgres container).
+      # The live suites start grad-test-stack (its own Postgres container).
       - name: Build Grad for live tests
-        run: cargo build --locked --bin grad-server
-
-      - name: Install server/api dependencies for the live tests
-        run: pnpm -C server/api install --frozen-lockfile
+        run: cargo build --locked --bin grad-server --bin grad-test-stack
 
       # The live stacks run the reference worker on `python3`; it validates bundles
       # with jsonschema (hash-pinned from server/trainer/requirements-cpu.lock).
-      - name: Install the reference worker's one dependency
+      - name: Install the reference worker dependencies
         run: scripts/install-jsonschema.sh
 
       - name: Test Python SDK (unit + live self-hosted/Cloud stack, coverage >= 90%, mypy --strict)
@@ -273,13 +255,6 @@ jobs:
           fail_ci_if_error: false
           flags: sdk-python
           files: sdks/python/coverage.xml
-
-      - name: "@gradiated/auth: the shipped vectors match spec/fixtures/auth; type-check, test with coverage, build"
-        run: |
-          pnpm -C auth/typescript install --frozen-lockfile
-          pnpm -C auth/typescript vectors:check
-          pnpm -C auth/typescript check
-          pnpm -C auth/typescript dist:check
 
       - name: Type-check, unit test with coverage (>= 90% lines), and build the TypeScript SDK
         run: |
@@ -322,6 +297,29 @@ jobs:
           flags: sdk-go
           files: sdks/go/cover.out
 
+  native-macos:
+    name: Native local lifecycle (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
+        with:
+          install_args: rust
+
+      - name: Build and exercise the native stack
+        run: |
+          cargo build --locked --bin grad --bin grad-server
+          scripts/build-valkey target/debug
+          GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
   rust:
     name: Rust server, SDK and CLI (coverage gate)
     runs-on: ubuntu-latest
@@ -343,7 +341,17 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
+      valkey:
+        image: valkey/valkey:8.1.9-alpine3.24@sha256:4934d214fd7e091d4ee77b398945b3fd62c6dd0ac71d8b79e2e3cbad8364f3b1
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 3s
+          --health-timeout 2s
+          --health-retries 20
     env:
+      GRAD_TEST_REDIS_URL: redis://127.0.0.1:6379
       GRAD_TEST_DATABASE_URL: postgres://grad:grad_ci_only@127.0.0.1:5432/grad?sslmode=disable
     steps:
       - name: Checkout
@@ -356,30 +364,35 @@ jobs:
         with:
           install_args: node pnpm python rust
 
-      - name: Install server/api dependencies for the live CLI tests
-        run: pnpm -C server/api install --frozen-lockfile
-
       - name: Build the dashboard for the native server
         run: |
           pnpm -C server/ui install --frozen-lockfile
           pnpm -C server/ui exec vite build
           echo "GRAD_UI_ASSETS=$PWD/server/ui/dist" >> "$GITHUB_ENV"
 
-      - name: Verify the Rust planner inputs
+      - name: Build the bundled Valkey server for native lifecycle tests
         run: |
-          cmp core/data/record.schema.json server/trainer/grad_trainer/record.schema.json
-          pnpm -C server/api exec tsx scripts/emit-rust-catalog.ts --check
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          scripts/build-valkey "$RUNNER_TEMP/grad-valkey"
+          echo "GRAD_VALKEY_BIN=$RUNNER_TEMP/grad-valkey/grad-valkey-server" >> "$GITHUB_ENV"
 
-      - name: Install the reference worker's one dependency
+      - name: Build native CLI, server and test harness
+        run: cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
+
+      - name: Exercise native startup, restart and shutdown
+        run: GRAD_SMOKE_IMPORT=1 GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
+      - name: Install the reference worker dependencies
         run: scripts/install-jsonschema.sh
 
       - name: Verify the bundled Grad docs
-        run: node scripts/bundle-cli-docs.mjs --check
+        run: cargo run --locked -p grad-cli --example bundle-docs -- --check
 
       - name: Lint Rust workspace (gradiated-auth + grad-sdk + grad CLI)
         run: |
           rustup component add rustfmt clippy
-          cargo fmt --check -p grad-cli -p gradiated-auth -p grad-runtime -p grad-server -p grad-store -p grad-core
+          cargo fmt --check -p grad-cli -p gradiated-auth -p grad-runtime -p grad-server -p grad-store -p grad-core -p grad-test-stack
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --all-features -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --no-default-features -- -D warnings
@@ -393,16 +406,14 @@ jobs:
           cargo test --locked -p gradiated-auth --all-features
           cargo test --locked --release -p gradiated-auth --all-features --test vectors
 
-      # Unit + mock-server tests, CLI integration tests (assert_cmd) and the live
-      # quickstart against tests/harness/stack.ts (server/api deps are installed
-      # above; the torch live test skips without GRAD_TRAINER_PYTHON).
       - name: Test Rust workspace with a coverage gate
         run: |
           rustup component add llvm-tools-preview
           cargo install cargo-llvm-cov --locked --version 0.9.2
+          export GRAD_TEST_STACK="$PWD/target/debug/grad-test-stack"
           export GRAD_TEST_NATIVE_SERVER="$PWD/target/llvm-cov-target/debug/grad-server"
           export GRAD_TEST_MANAGED_POSTGRES=1
-          cargo llvm-cov --locked --workspace --no-report
+          cargo llvm-cov --locked --workspace --exclude grad-test-stack --no-report
           # Include the SDK driving the instrumented native server and eval worker.
           python3 -m pip install "httpx==0.29.0"
           LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \
@@ -411,7 +422,6 @@ jobs:
           cargo llvm-cov report \
             --ignore-filename-regex 'generated\.rs|/tests/' \
             --fail-under-lines 85 --lcov --output-path lcov.info
-          cargo build --locked --bin grad
 
       - name: Verify native Rust provider request types
         run: cargo test --locked --manifest-path spec/provider-sdk-tests/rust/Cargo.toml
@@ -425,11 +435,8 @@ jobs:
           flags: rust
           files: lcov.info
 
-      - name: grad local up compose file is valid
-        run: docker compose -f cli/assets/docker-compose.yml -f cli/assets/dev-models.yml --profile dev-models config --quiet
-
   stack-smoke:
-    name: grad local up --build and Helm on kind (smoke tests)
+    name: Compose deployment and Helm on kind (smoke tests)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -460,7 +467,7 @@ jobs:
       # on grad-dev-inference and checks the report in the CLI, the SDK and the
       # web console, restarts the stack to check persistence, then tears it down
       # with its volumes.
-      - name: grad local up --build, quickstart, eval, restart, down --volumes
+      - name: Compose quickstart, eval, restart and teardown
         env:
           GRAD_BIN: ${{ github.workspace }}/target/debug/grad
           GRAD_SMOKE_PYTHON: /tmp/smoke-venv/bin/python
@@ -496,8 +503,7 @@ jobs:
         run: |
           docker compose -f server/docker-compose.yml config --quiet
           docker compose -f server/docker-compose.yml -f tests/compose/smoke.yml config --quiet
-          docker compose -f server/docker-compose.yml -f tests/compose/smoke.yml -f cli/assets/dev-models.yml --profile dev-models config --quiet
-          python3 tests/compose/same-stack.py
+          docker compose -f server/docker-compose.yml -f tests/compose/smoke.yml -f server/docker-compose.dev-models.yml --profile dev-models config --quiet
 
       - name: Lint, template and kubeconform the Helm chart (default, kind, air-gapped/KEDA, monitoring, Cloud)
         run: |

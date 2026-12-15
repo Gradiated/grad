@@ -1,5 +1,7 @@
 //! Interactive training. Every client submission, dequeue and worker mutation
 //! takes the job and trainer locks in the same order. Attempts fence stale workers.
+mod chunks;
+pub(crate) use chunks::Chunks;
 mod maintenance;
 mod ops;
 mod result;
@@ -131,8 +133,8 @@ impl Store {
         let digest = hash(input.to_string());
         let memory = input["min_gpu_memory_gb"].as_f64();
         let created=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'trainer','queued',3,$3,$4,now(),now(),$5) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
-            &[&id,&ws,&key,&digest,&memory]).await?;
+            VALUES ($1,$2,'trainer','queued',$6,$3,$4,now(),now(),$5) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
+            &[&id,&ws,&key,&digest,&memory,&self.policy.max_attempts]).await?;
         if created == 0 {
             id=tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND request_hash=$3 AND kind='trainer'",
                 &[&ws,&key,&digest]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;

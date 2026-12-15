@@ -244,6 +244,8 @@ impl Store {
               &[&format!("trainer-usage:{id}:{attempt}:{}",t["tokens"].as_i64().unwrap_or_default()+tokens),&ws,&id,&attempt,&tokens,&cost,&prompt,&sampled]).await?;
         }
         tx.commit().await?;
+        drop(client);
+        self.notify(id).await;
         Ok(json!({"accepted":true}))
     }
 }

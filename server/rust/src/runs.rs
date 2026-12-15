@@ -1,7 +1,7 @@
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -12,9 +12,11 @@ use axum::{
 use grad_store::{DatasetRecords, Store};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     common::{check_slug, cursor, idempotency, List},
+    console::Resource,
     error::{Problem, Result},
     evals::Labeling,
     AppState, Principal,
@@ -26,7 +28,7 @@ pub(super) async fn list(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Json(state.store.runs(ws, &query.query()?).await?))
+    Ok(Resource::Run.json(state.store.runs(ws, &query.query()?).await?))
 }
 
 pub(super) async fn trainers(
@@ -35,7 +37,7 @@ pub(super) async fn trainers(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Json(state.store.trainers(ws, &query.query()?).await?))
+    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.query()?).await?))
 }
 
 pub(super) async fn evals(
@@ -59,7 +61,7 @@ pub(super) async fn evals(
     }) {
         return Err(Problem::invalid("Unknown evaluation status."));
     }
-    Ok(Json(state.store.evals(ws, &filter).await?))
+    Ok(Resource::Eval.json(state.store.evals(ws, &filter).await?))
 }
 
 pub(super) async fn checkpoints(
@@ -69,7 +71,7 @@ pub(super) async fn checkpoints(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Json(
+    Ok(Resource::Checkpoint.json(
         state
             .store
             .run_checkpoints(ws, &id, &query.query()?)
@@ -100,7 +102,7 @@ pub(super) async fn get(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    Ok(Json(
+    Ok(Resource::Run.json(
         state
             .store
             .run(user.require("runs:read")?, &id)
@@ -114,7 +116,7 @@ pub(super) async fn cancel(
     Extension(user): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    Ok(Json(
+    Ok(Resource::Run.json(
         state
             .store
             .cancel_run(user.require("runs:write")?, &id)
@@ -235,13 +237,63 @@ pub(super) async fn plan(
 pub(super) async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
-    Json(request): Json<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
+    raw: axum::body::Bytes,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("runs:write")?;
     let key = idempotency(&headers)?;
+    // Match the request hashes already persisted by the previous server, including
+    // query and original JSON bytes, not a reserialized or resolved training plan.
+    let suffix = query
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let digest = hex::encode(
+        Sha256::new()
+            .chain_update(format!("POST /v1/runs{suffix}\n"))
+            .chain_update(&raw)
+            .finalize(),
+    );
+    let accepted = |run, replayed| {
+        let mut headers = HeaderMap::new();
+        if replayed {
+            headers.insert(
+                "idempotent-replayed",
+                header::HeaderValue::from_static("true"),
+            );
+        }
+        (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
+    };
+    if let Some(key) = key {
+        if let Some(run) = state.store.replay_run(ws, key, &digest).await? {
+            return Ok(accepted(run, true));
+        }
+    }
+    let Json(request) = Json::<Value>::from_bytes(&raw)
+        .map_err(|_| Problem::invalid("Expected a JSON run request."))?;
+    match submit(&state, ws, request, (key, &digest)).await {
+        Ok((run, replayed)) => Ok(accepted(run, replayed)),
+        Err(error) => {
+            // Another replica may have committed while we were planning or checking balance.
+            if let Some(key) = key {
+                if let Some(run) = state.store.replay_run(ws, key, &digest).await? {
+                    return Ok(accepted(run, true));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn submit(
+    state: &AppState,
+    ws: &str,
+    request: Value,
+    identity: (Option<&str>, &str),
+) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) = resolve(&state, ws, request).await?;
+    let (dataset, plan, labels) = resolve(state, ws, request).await?;
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();
@@ -258,11 +310,10 @@ pub(super) async fn create(
         Some(labels) => Some(labels.publish(ws).await?),
         None => None,
     };
-    let run = state
+    Ok(state
         .store
-        .create_run_with_labels(ws, &dataset, &plan, budget, key, labels.as_ref())
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(run)))
+        .create_run_once(ws, &dataset, &plan, budget, identity, labels.as_ref())
+        .await?)
 }
 
 #[derive(Deserialize)]
@@ -350,6 +401,7 @@ pub(super) async fn events(
 // terminal event only after the remaining history has been drained.
 fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
     let stream = async_stream::stream! {
+        let mut updates = store.updates(&id);
         while let Some(events) = page["data"].as_array() {
             for event in events {
                 let Some(kind) = event["type"].as_str() else { continue; };
@@ -361,7 +413,7 @@ fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
                 yield Ok(frame.id(event["seq"].to_string()));
             }
             if page["next_cursor"].is_null() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                updates.wait(Duration::from_millis(500)).await;
             }
             let Some(tail) = page["tail_cursor"].as_str() else { break; };
             let Ok(Some(next)) = store.run_events(&ws, &id, Some(tail), 256).await else { break; };

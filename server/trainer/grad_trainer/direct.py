@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 from dataclasses import asdict
 import json
+import logging
 import os
 import signal
 from pathlib import Path
 import sys
 import tempfile
 from uuid import uuid4
+import warnings
 
 from .gpu import ALLOC_CONF
 from .placement import Device, resolve_device
@@ -49,6 +51,21 @@ def plan(resolved: dict, device: Device) -> dict:
     return resolved
 
 
+def _step_summary(metric: dict, total: int | None) -> str:
+    step = metric["step"]
+    fields = [f"step {step}/{total}" if total else f"step {step}"]
+    for label, value in (
+        ("loss", metric.get("loss")),
+        ("eval", (metric.get("eval_metrics") or {}).get("eval_loss")),
+        ("lr", metric.get("lr")),
+    ):
+        if value is not None:
+            fields.append(f"{label} {value:.5g}")
+    if "tokens" in metric:
+        fields.append(f"tokens {metric['tokens']:,}")
+    return "  ".join(fields)
+
+
 def train(args: dict, device: Device, stdout) -> dict:
     queued = args["action"] == "execute"
     if queued:
@@ -81,7 +98,10 @@ def train(args: dict, device: Device, stdout) -> dict:
         def log(metric):
             line = json.dumps(metric)
             print(line, file=metrics, flush=True)
-            print(line, file=stdout if queued else sys.stderr, flush=True)
+            if queued:
+                print(line, file=stdout, flush=True)
+            else:
+                print(_step_summary(metric, resolved.get("estimated_steps")), file=sys.stderr, flush=True)
             return False
 
         output = runner.run(
@@ -123,6 +143,16 @@ def main():
 def _run(stdout):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
+    # This process runs one CLI request. Torch imports distributed logging even
+    # for single-device training, and PEFT still probes the old property name.
+    if sys.platform == "darwin":
+        logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").addFilter(
+            lambda event: event.getMessage() != "NOTE: Redirects are currently not supported in MacOs."
+        )
+    warnings.filterwarnings(
+        "ignore", message="`is_gradient_checkpointing` is deprecated", category=FutureWarning,
+        module=r"transformers\.modeling_utils",
+    )
     try:
         with contextlib.redirect_stdout(sys.stderr):
             if args["action"] == "fetch":

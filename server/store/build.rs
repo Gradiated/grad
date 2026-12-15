@@ -1,4 +1,4 @@
-//! Package exactly the migrations consumed by server/api/src/store/migrate.ts.
+//! Embed the ordered SQL migrations in the server binary.
 use std::{env, fs, path::PathBuf};
 
 fn main() {

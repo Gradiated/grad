@@ -1,0 +1,12 @@
+SELECT EXISTS (SELECT FROM grad_artifacts WHERE storage_key=$1 AND expired_at IS NULL)
+    OR EXISTS (SELECT FROM grad_dataset_parts WHERE key=$1)
+    OR EXISTS (SELECT FROM grad_dataset_fold_files WHERE key=$1)
+    OR EXISTS (SELECT FROM grad_trainer_ops WHERE request_key=$1 OR result_key=$1)
+    OR EXISTS (SELECT FROM grad_eval_outputs WHERE trajectory_key=$1)
+    OR EXISTS (SELECT FROM grad_media WHERE storage_key=$1)
+    OR EXISTS (SELECT FROM grad_environments WHERE bundle_key=$1 AND deleted_at IS NULL)
+    OR EXISTS (SELECT FROM grad_jobs WHERE id=split_part($1,'/',4)
+        AND split_part($1,'/',3)='jobs' AND status='running' AND attempt::text=split_part($1,'/',5))
+    OR EXISTS (SELECT FROM grad_jobs WHERE split_part($1,'/',1)='uploads' AND kind='import'
+        AND status IN ('queued','running') AND (payload->'source'->>'sha256'=split_part($1,'/',3)
+        OR payload->'artifact'->'source'->>'sha256'=split_part($1,'/',3)))

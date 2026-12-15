@@ -29,7 +29,19 @@ pub async fn decode(bytes: Vec<u8>) -> Result<Vec<Value>> {
         .map_err(bad)?
 }
 
+/// Folded files are already in the worker's traversal order. Only raw
+/// ingest segments need reordering by their original arrival sequence.
+pub async fn decode_fold_segment(bytes: Vec<u8>) -> Result<Vec<Value>> {
+    tokio::task::spawn_blocking(move || decode_rows(bytes, false))
+        .await
+        .map_err(bad)?
+}
+
 pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
+    decode_rows(bytes, true)
+}
+
+fn decode_rows(bytes: Vec<u8>, arrival_order: bool) -> Result<Vec<Value>> {
     let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).map_err(bad)?;
     let mut rows = Vec::new();
     for row in file.get_row_iter(None).map_err(bad)? {
@@ -76,7 +88,9 @@ pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
         }
         rows.push((row["seq"].as_i64().unwrap_or(rows.len() as i64), record));
     }
-    rows.sort_by_key(|r| r.0);
+    if arrival_order {
+        rows.sort_by_key(|r| r.0);
+    }
     Ok(rows.into_iter().map(|(_, record)| record).collect())
 }
 
@@ -99,27 +113,76 @@ pub(crate) fn admitted(row: &Value) -> bool {
     }
 }
 
+fn visible(mut row: Value) -> Option<Value> {
+    if !admitted(&row) || row["metadata"]["score_update"] == true {
+        return None;
+    }
+    if let Some(m) = row.get_mut("metadata").and_then(Value::as_object_mut) {
+        for k in [
+            "score_update",
+            "score_filter",
+            "dataset_reset",
+            "_grad_provider_revisions",
+            "_grad_provider_project",
+            "_grad_source_id",
+            "_grad_source_filter",
+        ] {
+            m.remove(k);
+        }
+    }
+    Some(row)
+}
+
 pub(crate) fn merge(rows: Vec<Value>) -> Vec<Value> {
     merge_for_source(rows)
         .into_iter()
-        .filter(admitted)
-        .map(|mut row| {
-            if let Some(m) = row.get_mut("metadata").and_then(Value::as_object_mut) {
-                for k in [
-                    "score_update",
-                    "score_filter",
-                    "dataset_reset",
-                    "_grad_provider_revisions",
-                    "_grad_provider_project",
-                    "_grad_source_id",
-                    "_grad_source_filter",
-                ] {
-                    m.remove(k);
+        .filter_map(visible)
+        .collect()
+}
+
+/// One bucket's delta contains at most one row per ID. Content replaces a
+/// base row entirely. Score updates overlay a base row without moving it.
+#[derive(Default)]
+pub struct FoldOverlay {
+    delta: Vec<Value>,
+    positions: HashMap<String, usize>,
+}
+
+impl FoldOverlay {
+    pub fn new(delta: Vec<Value>) -> Result<Self> {
+        let mut positions = HashMap::with_capacity(delta.len());
+        for (i, row) in delta.iter().enumerate() {
+            let id = row["id"].as_str().ok_or(StoreError::InvalidRecord)?;
+            if positions.insert(id.to_owned(), i).is_some() {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
+        Ok(Self { delta, positions })
+    }
+
+    pub fn base(&self, mut row: Value) -> Option<Value> {
+        if let Some(index) = self.positions.get(row["id"].as_str()?) {
+            let later = &self.delta[*index];
+            if later["metadata"]["score_update"] != true {
+                return None;
+            }
+            if let Some(scores) = later["scores"].as_object() {
+                if let Some(prior) = row["scores"].as_object_mut() {
+                    prior.extend(scores.clone());
+                } else {
+                    row["scores"] = later["scores"].clone();
                 }
             }
-            row
-        })
-        .collect()
+            if !later["expected_output"].is_null() {
+                row["expected_output"] = later["expected_output"].clone();
+            }
+        }
+        visible(row)
+    }
+
+    pub fn remaining(self) -> impl Iterator<Item = Value> {
+        self.delta.into_iter().filter_map(visible)
+    }
 }
 
 // The source reconciler needs hidden rows and provider revision information.

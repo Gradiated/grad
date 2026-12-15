@@ -3,6 +3,7 @@ use crate::page::{decode_cursor, encode_cursor};
 
 pub struct Operation {
     pub kind: String,
+    /// Absent for keyed snapshot requests and server-sequenced endpoint samples.
     pub seq: Option<i32>,
     pub snapshot: Option<i32>,
     pub client_key: Option<String>,
@@ -91,7 +92,15 @@ impl Store {
         let tx = client.transaction().await?;
         let t = lock(&tx, ws, id).await?;
         expire(&tx, id).await?;
-        let known=tx.query_opt("SELECT id,request_hash FROM grad_trainer_ops WHERE trainer_id=$1 AND (seq=$2 OR client_key=$3)",&[&id,&op.seq,&op.client_key]).await?;
+        // A compatibility endpoint has no client sequence to replay. Allocate
+        // one while holding the trainer lock, even for identical prompts.
+        let seq = if op.kind == "sample" && lane == "train" && op.seq.is_none() {
+            let last = t["next_seq"].as_i64().ok_or(StoreError::InvalidRecord)?;
+            Some(i32::try_from(last + 1).map_err(|_| Refused("seq_conflict"))?)
+        } else {
+            op.seq
+        };
+        let known=tx.query_opt("SELECT id,request_hash FROM grad_trainer_ops WHERE trainer_id=$1 AND (seq=$2 OR client_key=$3)",&[&id,&seq,&op.client_key]).await?;
         if let Some(row) = known {
             if row.try_get::<_, String>(1)? != fingerprint {
                 return Err(Refused(if lane == "sample" {
@@ -111,10 +120,7 @@ impl Store {
         if !t["close_seq"].is_null() || t["status"] == "completed" {
             return Err(Refused("trainer_closed"));
         }
-        if op
-            .seq
-            .is_some_and(|s| Some(i64::from(s) - 1) != t["next_seq"].as_i64())
-        {
+        if seq.is_some_and(|s| Some(i64::from(s) - 1) != t["next_seq"].as_i64()) {
             return Err(Refused("seq_conflict"));
         }
         if let Some(snapshot) = op.snapshot {
@@ -127,7 +133,7 @@ impl Store {
             if count >= t["max_snapshots"].as_i64().unwrap_or(4) {
                 return Err(Refused("too_many_snapshots"));
             }
-            tx.execute("INSERT INTO grad_trainer_snapshots(trainer_id,seq,status,created_at) VALUES($1,$2,'pending',now())",&[&id,&op.seq]).await?;
+            tx.execute("INSERT INTO grad_trainer_snapshots(trainer_id,seq,status,created_at) VALUES($1,$2,'pending',now())",&[&id,&seq]).await?;
         }
         let reservations=tx.query_one("SELECT COALESCE(sum(max_tokens),0)::bigint, count(*) FILTER(WHERE lane='sample') FROM grad_trainer_ops WHERE trainer_id=$1 AND status IN ('queued','running')",&[&id]).await?;
         if lane == "sample" && reservations.try_get::<_, i64>(1)? >= 1024 {
@@ -157,15 +163,16 @@ impl Store {
         tx.execute("INSERT INTO grad_trainer_ops(trainer_id,seq,id,type,status,request,request_key,max_tokens,request_hash,created_at,
             lane,snapshot_seq,client_key,sample_key,deadline_at,media_ids,adapter_ref)
             VALUES($1,$2,$3,$4,'queued',$5,$6,$7,$8,now(),$9,$10,$11,$12,CASE WHEN $9='sample' THEN now()+$13::int * interval '1 second' END,$14,$15)",
-            &[&id,&op.seq,&op_id,&op.kind,&body,&key,&op.tokens,&fingerprint,&lane,&op.snapshot,&op.client_key,&sample_key,&op.deadline_s,&op.media_ids,&op.adapter]).await?;
+            &[&id,&seq,&op_id,&op.kind,&body,&key,&op.tokens,&fingerprint,&lane,&op.snapshot,&op.client_key,&sample_key,&op.deadline_s,&op.media_ids,&op.adapter]).await?;
         tx.execute(
             "UPDATE grad_trainers SET next_seq=coalesce($2,next_seq),last_op_at=now() WHERE id=$1",
-            &[&id, &op.seq],
+            &[&id, &seq],
         )
         .await?;
         tx.execute("UPDATE grad_jobs SET status=CASE WHEN status='parked' THEN 'queued' ELSE status END,updated_at=now() WHERE id=$1",&[&id]).await?;
         tx.commit().await?;
         drop(client);
+        self.notify(id).await;
         Ok((self.trainer_op(ws, id, &op_id).await?, true))
     }
 

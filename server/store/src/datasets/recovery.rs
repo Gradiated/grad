@@ -5,6 +5,7 @@ use crate::{segments, Store, StoreError};
 
 impl Store {
     pub async fn recover_pending_datasets(&self) -> Result<(), StoreError> {
+        self.retire_legacy_scans().await?;
         let ids = self
             .client()
             .await?
@@ -24,6 +25,42 @@ impl Store {
             }
         }
         result
+    }
+
+    /// The native server runs these operations inline. An old worker may
+    /// still finish its lease during a rolling upgrade. Once it expires,
+    /// make the failure visible and free only empty filter placeholders.
+    async fn retire_legacy_scans(&self) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let failed = tx.query(
+            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+                last_error='Dataset operation interrupted by a server upgrade. Retry the request.'
+             WHERE kind='dataset' AND payload->>'op' IN ('filter','export')
+               AND (status='queued' OR (status='running' AND coalesce(lease_expires_at<=now(),true)))
+             RETURNING workspace_id,payload->>'dataset_id',payload->>'op'", &[]).await?;
+        for job in failed {
+            if job.try_get::<_, &str>(2)? != "filter" {
+                continue;
+            }
+            // The previous writer reserved version 1 without writing parts.
+            // A successful filter publishes its matches (even zero) at version 2.
+            tx.execute(
+                "DELETE FROM grad_datasets d WHERE d.workspace_id=$1 AND d.id=$2 AND d.metadata ? 'view'
+                   AND d.version=1 AND d.ready_version=0 AND d.record_count=0
+                   AND EXISTS (SELECT FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.version=1 AND v.state='pending')
+                   AND NOT EXISTS (SELECT FROM grad_dataset_parts p WHERE p.dataset_id=d.id)
+                   AND NOT EXISTS (SELECT FROM grad_dataset_folds f WHERE f.dataset_id=d.id)
+                   AND NOT EXISTS (SELECT FROM grad_sources s WHERE s.dataset_id=d.id)
+                   AND NOT EXISTS (SELECT FROM grad_runs r WHERE r.dataset_id=d.id)
+                   AND NOT EXISTS (SELECT FROM grad_evals e WHERE e.dataset_id=d.id)
+                   AND NOT EXISTS (SELECT FROM grad_jobs j WHERE j.payload->>'dataset_id'=d.id
+                      AND j.kind IN ('import','dataset') AND j.status IN ('queued','running'))",
+                &[&job.try_get::<_,&str>(0)?,&job.try_get::<_,Option<&str>>(1)?]).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn recover_dataset(&self, id: &str) -> Result<(), StoreError> {

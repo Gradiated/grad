@@ -73,6 +73,12 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         .send()
         .await?
         .error_for_status()?;
+    let mib = 1024 * 1024;
+    let total = response
+        .content_length()
+        .map(|n| format!(" of {} MiB", n.div_ceil(mib)))
+        .unwrap_or_default();
+    let mut progress = std::time::Instant::now();
     while let Some(bytes) = response.chunk().await? {
         size += bytes.len();
         if size > 256 * 1024 * 1024 {
@@ -80,11 +86,19 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         }
         hash.update(&bytes);
         file.write_all(&bytes)?;
+        if progress.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "Downloading PostgreSQL 17: {} MiB{total}",
+                size as u64 / mib
+            );
+            progress = std::time::Instant::now();
+        }
     }
     drop(file);
     if STANDARD.encode(hash.finalize()) != digest {
         return Err("PostgreSQL archive checksum mismatch".into());
     }
+    eprintln!("PostgreSQL 17 verified. Installing…");
     let mut tar = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     tar.unpack(temp.path())?;
     let native = temp.path().join("package/native");

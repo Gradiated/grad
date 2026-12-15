@@ -16,6 +16,8 @@ fn grad(home: &TempDir) -> Command {
         .env_remove("GRADIATED_API_KEY")
         .env_remove("GRADIATED_BASE_URL")
         .env_remove("GRADIATED_PROFILE")
+        .env_remove("GRAD_TRAINER_DEVICE")
+        .env_remove("GRAD_DATABASE_URL")
         .env_remove("GRAD_PORT");
     cmd
 }
@@ -47,7 +49,7 @@ printf '%s' "$GRAD_LOCAL_DEVICE_INFO"
         .unwrap()
         .port()
         .to_string();
-    for args in [vec!["local"], vec!["local", "up", "--native"]] {
+    for args in [vec!["local"], vec!["local", "up"]] {
         let output = grad(&home)
             .args(args)
             .args(["--device", "cpu", "--port", &port])
@@ -85,7 +87,38 @@ fn launcher_errors_before_modifying_the_local_profile() {
         .output()
         .unwrap();
     assert!(!busy.status.success());
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("free port"));
+    let detail = String::from_utf8_lossy(&busy.stderr);
+    assert!(detail.contains("free port") && detail.contains("--port"));
+    assert!(detail.contains(&port.local_addr().unwrap().to_string()));
+}
+
+#[test]
+fn doctor_explains_how_to_create_a_missing_local_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let result = grad(&home)
+        .env("GRADIATED_PROFILE", "local")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("grad local"), "{report}");
+    assert!(!report.contains("grad login"), "{report}");
+}
+
+#[test]
+fn json_usage_keeps_required_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let result = grad(&home)
+        .args(["keys", "create", "--name", "qa-key", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    let payload: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    let message = payload["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("--scopes") && !message.contains("Usage:"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -102,6 +135,78 @@ fn cloud_cannot_accidentally_use_a_local_endpoint() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+fn assert_preflight_error(home: &TempDir, args: &[&str], message: &str) {
+    // Any invocation, including a preview's HF fetch, must fail this test.
+    let uv = home.path().join("uv");
+    fs::write(&uv, "#!/bin/sh\necho called > runtime-started\nexit 1\n").unwrap();
+    fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = grad(home)
+        .env_remove("GRAD_TRAINER_PYTHON")
+        .env("PATH", home.path())
+        .env("GRAD_SERVER_BIN", "/bin/sh")
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{args:?} {stderr}");
+    assert!(output.stdout.is_empty());
+    let result: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(result["error"]["code"], "usage_error");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(message),
+        "{stderr}"
+    );
+    assert!(!home.path().join("runtime-started").exists());
+    assert!(!home.path().join("gradiated/local/runtime").exists());
+}
+
+#[test]
+fn rejects_bad_devices_before_fetching_data_or_installing_a_runtime() {
+    let home = tempfile::tempdir().unwrap();
+    let mut invalid = vec!["bogus", "cpu:0", "mps:0", "cuda:-1", "rocm:", "xpu:0"];
+    if cfg!(target_os = "macos") {
+        invalid.extend(["cuda:99", "cuda", "rocm:0", "rocm"]);
+    } else {
+        invalid.push("mps");
+    }
+    let train = [
+        "--recipe",
+        "sft",
+        "--model",
+        "test/tiny-qwen3",
+        "--name",
+        "tiny",
+        "--dataset",
+        "hf://owner/data@rev",
+    ];
+    for selector in invalid {
+        for alias in ["--local", "--direct"] {
+            let mut args = vec!["train", alias, "--device", selector, "--plan"];
+            args.extend(train);
+            assert_preflight_error(&home, &args, selector);
+        }
+    }
+    assert_preflight_error(&home, &["local", "up", "--device", "cpu:0"], "cpu:0");
+    let mut args = vec!["train", "--local", "--device", "cpu", "--plan", "--qlora"];
+    args.extend(train);
+    assert_preflight_error(&home, &args, "CUDA");
+}
+
+#[test]
+fn serve_reports_missing_bundle_before_starting_python() {
+    let home = tempfile::tempdir().unwrap();
+    assert_preflight_error(
+        &home,
+        &["serve", "missing.grad.tar.gz"],
+        "missing.grad.tar.gz",
+    );
+    assert_preflight_error(&home, &["serve", "."], "bundle file");
 }
 
 #[cfg(target_os = "linux")]
@@ -246,6 +351,7 @@ while True:
         )
         .unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(home.path().join("model.grad.tar.gz"), b"fixture").unwrap();
         let mut child = grad(&home)
             .args(["serve", "model.grad.tar.gz"])
             .env("GRAD_TRAINER_PYTHON", runtime)
@@ -261,4 +367,165 @@ while True:
         let received = fs::read_to_string(home.path().join("drained")).unwrap();
         assert_eq!(received, (code - 128).to_string());
     }
+}
+
+fn run_local(home: &TempDir, args: &[&str]) -> serde_json::Value {
+    let output = grad(home)
+        .args(["--json", "local"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "local {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["ok"], true);
+    value["data"].clone()
+}
+
+#[test]
+fn detached_lifecycle_preserves_profiles_and_stops_only_the_locked_instance() {
+    use serde_json::{json, Value};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("gradiated/local");
+    fs::create_dir_all(&dir).unwrap();
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let saved = format!("http://{}", busy.local_addr().unwrap());
+    let profile = json!({"base_url":saved, "api_key":"test_admin",
+        "s3_secret_key":"test_storage","secrets_key":"test_encryption","trainer_key":"test_trainer"});
+    let config = home.path().join("gradiated/config.json");
+    fs::write(
+        &config,
+        json!({"default_profile":"other", "profiles":{
+            "local":profile, "local-compose":{"api_key":"existing"}, "other":{"api_key":"unrelated"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("ports.json"), "legacy").unwrap();
+
+    // Model the server's control protocol independently of the full
+    // PostgreSQL/Valkey smoke test. An orphan cannot outlive this test suite.
+    let server = home.path().join("server");
+    fs::write(
+        &server,
+        r#"#!/usr/bin/env python3
+import fcntl, http.server, json, os, pathlib, signal, socket, tempfile, threading
+signal.alarm(30)
+root = pathlib.Path(os.environ["GRAD_STORAGE_DIR"])
+owner = (root / "server.lock").open("w")
+fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health/ready" else 404)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+port = int(os.environ["PORT"])
+api = http.server.HTTPServer(("127.0.0.1", port), Handler)
+threading.Thread(target=api.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    path = tmp + "/control.sock"
+    control = socket.socket(socket.AF_UNIX)
+    control.bind(path)
+    control.listen()
+    (root / "server.json").write_text(json.dumps({
+        "pid":os.getpid(), "port":port, "socket":path,
+        "device":os.environ["GRAD_TRAINER_DEVICE"], "detached":True, "managed_database":True
+    }))
+    print("first line", flush=True)
+    print("ready", flush=True)
+    assert control.accept()[0].recv(8) == b"shutdown"
+    (root / "stopped").touch()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let up = run_local(&home, &["up", "-d", "--device", "cpu", "--timeout", "10"]);
+    assert_eq!(up["healthy"], true);
+    assert_eq!(up["device"], "cpu");
+    assert_ne!(up["url"], saved);
+    assert_eq!(run_local(&home, &["up", "-d"])["pid"], up["pid"]);
+    assert_eq!(run_local(&home, &["status"])["pid"], up["pid"]);
+    assert_eq!(
+        run_local(&home, &["logs", "--tail", "1"])["lines"],
+        json!(["ready"])
+    );
+    let conflict = grad(&home)
+        .args(["local", "up", "-d", "--device", "mps"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    run_local(&home, &["down"]);
+    let root = dir.join("native");
+    assert!(root.join("stopped").exists());
+    // A stale PID file must never authorize a signal to an unrelated process.
+    let metadata = root.join("server.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    stale["pid"] = std::process::id().into();
+    fs::write(&metadata, stale.to_string()).unwrap();
+    assert_eq!(run_local(&home, &["status"])["running"], false);
+    run_local(&home, &["down"]);
+    let pending = run_local(&home, &["up", "--device", "cpu", "--no-wait"]);
+    assert_eq!(pending["running"], true);
+    let restarted = run_local(&home, &["up", "--device", "cpu"]);
+    assert_eq!(restarted["pid"], pending["pid"]);
+    assert_eq!(restarted["healthy"], true);
+    let conflict = grad(&home)
+        .env(
+            "GRAD_PORT",
+            if restarted["port"] == 18899 {
+                "18898"
+            } else {
+                "18899"
+            },
+        )
+        .args(["local", "up", "-d"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert_eq!(restarted["url"], up["url"]);
+    assert!(!grad(&home)
+        .args(["local", "reset", "--non-interactive"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    run_local(&home, &["reset", "--yes"]);
+    assert!(!root.exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("ports.json")).unwrap(),
+        "legacy"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(saved["default_profile"], "other");
+    assert_eq!(saved["profiles"]["other"]["api_key"], "unrelated");
+    assert_eq!(saved["profiles"]["local-compose"]["api_key"], "existing");
+    assert_eq!(saved["profiles"]["local-compose-2"], profile);
+    assert_eq!(saved["profiles"]["local"]["api_key"], profile["api_key"]);
+}
+
+#[test]
+fn failed_detached_launch_is_reported_with_logs_and_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let server = home.path().join("server");
+    fs::write(&server, "#!/bin/sh\necho 'server failed' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = grad(&home)
+        .args(["local", "up", "-d", "--device", "cpu"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("grad local logs"));
+    assert_eq!(run_local(&home, &["logs"])["lines"][0], "server failed");
+    fs::write(&server, "#!/bin/sh\nexec sleep 20\n").unwrap();
+    let output = grad(&home)
+        .args(["local", "up", "-d", "--timeout", "0", "--device", "cpu"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert_eq!(run_local(&home, &["status"])["running"], false);
 }

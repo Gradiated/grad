@@ -27,6 +27,10 @@ impl Database {
         let store = Store::connect(url.as_str())
             .await
             .unwrap()
+            .with_job_policy(JobPolicy {
+                max_attempts: 3,
+                ..JobPolicy::default()
+            })
             .with_blob_dir(blobs.path());
         admin
             .client()
@@ -792,6 +796,69 @@ async fn busy_dataset_retries_do_not_count_as_source_failures() {
 }
 
 #[tokio::test]
+async fn credential_rotation_preserves_concurrent_updates_and_wrapped_keys() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let store = &db.store;
+    store.migrate().await.unwrap();
+    let sealed = |n: u8| sources::Sealed {
+        key_id: "kms:old".into(),
+        nonce: vec![n; 12],
+        ciphertext: vec![n; 32],
+        wrapped_key: Some(vec![n; 48]),
+    };
+    store
+        .insert_integration(
+            "team",
+            "int_test",
+            None,
+            "langsmith",
+            "https://example.test",
+            Some(&sealed(1)),
+        )
+        .await
+        .unwrap();
+    let binding = store.binding("team", "int_test").await.unwrap();
+    assert_eq!(
+        binding.encrypted.as_ref().unwrap().wrapped_key,
+        sealed(1).wrapped_key
+    );
+    let stale = store
+        .secrets_for_rotation("kms:new", "", 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    store
+        .rotate_integration("team", &binding, &binding.host, Some(&sealed(2)))
+        .await
+        .unwrap();
+    let next = sources::Sealed {
+        key_id: "kms:new".into(),
+        wrapped_key: Some(vec![3; 48]),
+        ..sealed(2)
+    };
+    assert!(!store.replace_sealed(&stale, &next).await.unwrap());
+    let latest = store
+        .secrets_for_rotation("kms:new", "", 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(latest.sealed.wrapped_key, sealed(2).wrapped_key);
+    assert!(store.replace_sealed(&latest, &next).await.unwrap());
+    assert!(store
+        .secrets_for_rotation("kms:new", "", 1)
+        .await
+        .unwrap()
+        .is_empty());
+    let binding = store.binding("team", "int_test").await.unwrap();
+    assert_eq!(binding.encrypted.unwrap().wrapped_key, next.wrapped_key);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn source_sync_queue_is_serialized_and_checkpoints_stay_private() {
     let Some(db) = Database::new().await else {
         return;
@@ -800,6 +867,7 @@ async fn source_sync_queue_is_serialized_and_checkpoints_stay_private() {
     store.migrate().await.unwrap();
     let ws = "workspace";
     let sealed = sources::Sealed {
+        wrapped_key: None,
         key_id: "key".into(),
         nonce: vec![0; 12],
         ciphertext: vec![1; 32],
@@ -1115,6 +1183,105 @@ async fn queue_admission_and_fair_claims_across_replicas() {
 }
 
 #[tokio::test]
+async fn folded_dataset_plan_uses_pinned_files_without_reading_ingest_parts() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let client = s.client().await.unwrap();
+    // There are deliberately no local blobs. A pinned plan needs only the
+    // fold metadata, even when a newer head and many millions of rows exist.
+    client.batch_execute(
+        "INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,created_at,updated_at)
+         VALUES('ds_a','a','folded',3,3,94000000,now(),now());
+         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+         VALUES('base','ds_a','base',1,6,94000000,94000000,123,now()),
+               ('delta','ds_a','delta',2,6,1,1,20,now());
+         INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
+         VALUES('base',2,0,'third',8,8,88),('base',0,1,'second',2,2,11),('base',0,0,'first',1,1,10),
+               ('delta',2,0,'update',1,1,20);
+         INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,base_fold,delta_fold,created_at)
+         VALUES('ds_a',1,'ready',94000000,'base',NULL,now()),('ds_a',2,'ready',94000001,'base','delta',now()),
+               ('ds_a',3,'ready',94000000,NULL,NULL,now());
+         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+         VALUES('ds_a',1,'unavailable-ingest-file',94000000,now(),'parquet');"
+    ).await.unwrap();
+    let plan = s.dataset_plan("a", "ds_a", 2).await.unwrap();
+    assert_eq!(plan["record_count"], 94000001);
+    assert_eq!(plan["bucket_bits"], 6);
+    assert_eq!(plan["version"], 2);
+    assert_eq!(
+        plan["base"][0],
+        json!({"key":"first","bucket":0,"rows":1,"bytes":10})
+    );
+    assert_eq!(plan["base"][1]["key"], "second");
+    assert_eq!(plan["base"][2]["key"], "third");
+    assert_eq!(
+        plan["deltas"],
+        json!([{"key":"update","bucket":2,"rows":1,"bytes":20}])
+    );
+    assert_eq!(
+        s.dataset_plan("a", "ds_a", 1).await.unwrap()["deltas"],
+        json!([])
+    );
+    assert!(matches!(
+        s.dataset_plan("b", "ds_a", 2).await,
+        Err(StoreError::NotFound)
+    ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn legacy_dataset_scans_retire_without_stealing_live_leases_or_dropping_data() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute(
+        "INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,metadata,created_at,updated_at)
+         SELECT name,'a',name,1,0,0,jsonb_build_object('view',jsonb_build_object('source','src')),now(),now()
+         FROM unnest(ARRAY['queued','active','expired','existing']) name;
+         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) SELECT id,1,now() FROM grad_datasets;
+         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+         VALUES('existing',1,'preserve',1,now(),'parquet');
+         INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,payload,worker_id,lease_expires_at,created_at,updated_at)
+           SELECT name,'a','dataset',CASE WHEN name='queued' THEN 'queued' ELSE 'running' END,3,
+             jsonb_build_object('dataset_id',id,'op','filter'),'worker',
+             CASE WHEN name='active' THEN now()+interval '1 hour' ELSE now()-interval '1 hour' END,now(),now()
+           FROM grad_datasets;
+         INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+         VALUES ('export','a','dataset','queued',3,jsonb_build_object('dataset_id','existing','op','export'),now(),now());"
+    ).await.unwrap();
+    let (a, b) = tokio::join!(s.recover_pending_datasets(), s.recover_pending_datasets());
+    a.unwrap();
+    b.unwrap();
+    for name in ["queued", "expired"] {
+        assert!(s.dataset("a", name).await.unwrap().is_none());
+        s.create_dataset("a", name, &json!({})).await.unwrap();
+    }
+    for name in ["existing", "active"] {
+        assert!(s.dataset("a", name).await.unwrap().is_some());
+    }
+    let export = s.export("a", "existing", "export").await.unwrap().unwrap();
+    assert_eq!(export["status"], "failed");
+    assert!(export["error"].as_str().unwrap().contains("Retry"));
+    assert_eq!(client.query_one("SELECT count(*) FROM grad_jobs WHERE status='failed' AND worker_id IS NULL AND lease_expires_at IS NULL",&[]).await.unwrap().get::<_,i64>(0),4);
+    client
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now() WHERE id='active' AND status='running'",
+            &[],
+        )
+        .await
+        .unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    assert!(s.dataset("a", "active").await.unwrap().is_none());
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
     let Some(db) = Database::new().await else {
         return;
@@ -1188,6 +1355,29 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
     };
     db.store.migrate().await.unwrap();
     let s = db.store.clone().with_legacy_models("tiny");
+    check_worker_presence(&s, &s).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn valkey_shares_worker_presence_across_replicas() {
+    let Ok(url) = std::env::var("GRAD_TEST_REDIS_URL") else {
+        return;
+    };
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let replica = || db.store.clone().with_legacy_models("tiny").with_redis(&url);
+    let primary = replica().await.unwrap();
+    let mut other = replica().await.unwrap();
+    // Two connections and independent in-process caches, like separate APIs.
+    other.presence = Default::default();
+    check_worker_presence(&primary, &other).await;
+    db.cleanup().await;
+}
+
+async fn check_worker_presence(s: &Store, other_api: &Store) {
     s.create_dataset("a", "examples", &json!({})).await.unwrap();
     s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
         .await
@@ -1199,23 +1389,48 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
         .unwrap();
     let cpu = json!({"worker_id":"cpu","worker_key":"key","lease_seconds":120,
         "device":"cpu","capabilities":["local_cpu_fallback"]});
-    let gpu = json!({"worker_id":"gpu","worker_key":"key","lease_seconds":120,
+    let worker_id = new_id("gpu");
+    let gpu = json!({"worker_id":worker_id,"worker_key":"key","lease_seconds":120,
         "gpu":{"memory_gb":16},"capabilities":["portable_sft_v1"]});
     let claim_cpu = s.worker_claim(&cpu).unwrap();
     let claim_gpu = s.worker_claim(&gpu).unwrap();
-    s.observe_accelerator(&claim_gpu, &["train".into()]);
-    s.touch_accelerator("gpu", "key");
+    other_api
+        .observe_worker(&claim_gpu, &["train".into()])
+        .await;
+
     let mut small = plan("eligible");
     small["min_gpu_memory_gb"] = json!(4);
     let first = s.create_run("a", &ds, &small, None, None).await.unwrap();
     assert!(s.claim_training(&claim_cpu).await.unwrap().is_none());
-    let mut withdrawal = json!({"worker_id":"gpu","worker_key":"other-key","kinds":[]});
-    s.observe_accelerator(&s.worker_claim(&withdrawal).unwrap(), &[]);
-    assert_eq!(s.compatible_gpus("train").as_array().unwrap().len(), 1);
+    let mut withdrawal = json!({"worker_id":worker_id,"worker_key":"other-key","kinds":[]});
+    other_api
+        .observe_worker(&s.worker_claim(&withdrawal).unwrap(), &[])
+        .await;
+    assert_eq!(
+        s.compatible_gpus("train")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["worker"] == worker_id)
+            .count(),
+        1
+    );
     withdrawal["worker_key"] = json!("key");
-    s.observe_accelerator(&s.worker_claim(&withdrawal).unwrap(), &[]);
-    assert_eq!(s.compatible_gpus("train"), json!([]));
-    s.observe_accelerator(&claim_gpu, &["train".into()]);
+    other_api
+        .observe_worker(&s.worker_claim(&withdrawal).unwrap(), &[])
+        .await;
+    s.record_heartbeat("run_example", &gpu).await;
+    assert!(!other_api
+        .compatible_gpus("train")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["worker"] == worker_id));
+    other_api
+        .observe_worker(&claim_gpu, &["train".into()])
+        .await;
     let mut restricted = small.clone();
     restricted["resolved_config"]["model"] = json!("unsupported");
     let other = s
@@ -1248,7 +1463,24 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
             .unwrap()["id"],
         last["id"]
     );
-    db.cleanup().await;
+    let mut heartbeat = gpu;
+    heartbeat["attempt"] = json!(1);
+    heartbeat["stats"] = json!({"tokens_per_second":18.0, "gpu_utilization":0.4,
+        "gpu_memory_used_bytes":12345, "phase":"training"});
+    let job = first["id"].as_str().unwrap();
+    other_api.record_heartbeat(job, &heartbeat).await;
+    // A different attempt must not replace the leased attempt's stats.
+    heartbeat["attempt"] = json!(2);
+    heartbeat["stats"] = json!({"phase":"other", "tokens_per_second":200.0});
+    other_api.record_heartbeat(job, &heartbeat).await;
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let train = &snapshot.kinds["train"];
+    assert_eq!(train.tokens_per_second, 18.);
+    assert_eq!(train.gpu_utilization, 0.4);
+    assert_eq!(train.gpu_memory_used_bytes, 12345.);
+    assert_eq!(train.worker_phases["training"], 1);
+    s.observe_worker(&s.worker_claim(&withdrawal).unwrap(), &[])
+        .await;
 }
 
 #[tokio::test]
@@ -1493,5 +1725,199 @@ async fn eval_success_replays_after_releasing_worker_id() {
         s.eval_closed_by("eval", &other).await,
         Err(StoreError::Conflict)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn closing_a_run_selects_best_and_final_checkpoints() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    for (name, metadata, best) in [
+        ("loss", json!({"metric_name":"eval_loss"}), Some(3)),
+        ("acc", json!({"metric_mode":"max"}), Some(1)),
+        ("unscored", json!({}), None),
+    ] {
+        let run = s
+            .create_run("a", &ds, &plan(name), None, None)
+            .await
+            .unwrap();
+        let id = run["id"].as_str().unwrap();
+        let mut req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120});
+        let job = s
+            .claim_training(&s.worker_claim(&req).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        req["attempt"] = job["attempt"].clone();
+        let lease = s.training_lease(id, &req).await.unwrap();
+        let mut saved = Vec::new();
+        for (step, score) in [(1, 0.8), (2, 0.2), (3, 0.2), (4, 0.6)] {
+            req["step"] = json!(step);
+            req["upload_id"] = json!("c".repeat(64));
+            req["metadata"] = metadata.clone();
+            if best.is_some() {
+                req["eval_score"] = json!(score);
+            }
+            let ckpt = s.record_checkpoint(&lease, &req, "blob", 10).await.unwrap();
+            saved.push((step, ckpt["id"].as_str().unwrap().to_owned()));
+        }
+        if name == "acc" {
+            s.cancel_run("a", id).await.unwrap();
+        } else {
+            s.stop_budget(&lease).await.unwrap();
+        }
+        for (step, ckpt) in saved {
+            let data = s.checkpoint("a", &ckpt, None).await;
+            if step == 1 && best != Some(step) {
+                assert!(matches!(data, Err(StoreError::Conflict)));
+                continue;
+            }
+            let data = data.unwrap();
+            assert_eq!(
+                data["expires_at"].is_null(),
+                best == Some(step) || step == 4
+            );
+            assert_eq!(data["best"], best == Some(step), "{name} {step}");
+            assert_eq!(data["final"], step == 4);
+        }
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancelled_training_can_report_usage_once_without_extending_its_lease() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = db.store.clone().with_job_policy(JobPolicy {
+        max_attempts: 7,
+        event_days: 2,
+        ..JobPolicy::default()
+    });
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("cancel"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(run["max_attempts"], 7);
+    let id = run["id"].as_str().unwrap();
+    let mut req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120});
+    let job = s
+        .claim_training(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = job["attempt"].clone();
+    let lease = s.training_lease(id, &req).await.unwrap();
+    s.flush_training_usage(&lease, 12).await.unwrap();
+    s.cancel_run("a", id).await.unwrap();
+    let stop = s.training_heartbeat(id, &req).await.unwrap();
+    assert_eq!(stop["should_stop"], true);
+    assert_eq!(stop["stop_reason"], "cancelled");
+    assert_eq!(
+        s.training_heartbeat(id, &req).await.unwrap()["lease_expires_at"],
+        stop["lease_expires_at"]
+    );
+    assert!(s.training_lease(id, &req).await.is_err());
+    req["tokens_processed"] = json!(30);
+    let mut wrong = req.clone();
+    wrong["attempt"] = json!(2);
+    assert!(s.acknowledge_cancel(id, &wrong).await.is_err());
+    let saved = s.acknowledge_cancel(id, &req).await.unwrap();
+    assert_eq!(saved["status"], "cancelled");
+    assert_eq!(saved["tokens_processed"], 30);
+    assert!(s.acknowledge_cancel(id, &req).await.is_err());
+    let client = s.client().await.unwrap();
+    let billed: i64 = client
+        .query_one(
+            "SELECT sum(tokens)::bigint FROM grad_usage WHERE ref_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(billed, 30);
+    client
+        .execute(
+            "UPDATE grad_job_events SET created_at=now()-interval '3 days' WHERE job_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    s.maintain_jobs().await.unwrap();
+    assert!(client
+        .query_opt("SELECT 1 FROM grad_job_events WHERE job_id=$1", &[&id])
+        .await
+        .unwrap()
+        .is_none());
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_bytes() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let client = s.client().await.unwrap();
+    let objects = s.objects().unwrap();
+    let expired = queue::job_blob("w", "retired", 1, &"1".repeat(64));
+    let shared = queue::job_blob("w", "retired", 1, &"2".repeat(64));
+    let staged = format!("uploads/w/{}", "3".repeat(64));
+    let current = format!("uploads/w/{}", "4".repeat(64));
+    let orphan = format!("artifacts/w/{}", "5".repeat(64));
+    let foreign = "ws/w/datasets/parts/data.parquet".to_owned();
+    for key in [&expired, &shared, &current, &staged, &orphan, &foreign] {
+        objects.put(key, vec![1]).await.unwrap();
+        if key != &current {
+            std::fs::File::open(db.blobs.path().join(key))
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400),
+                )
+                .unwrap();
+        }
+    }
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,expires_at,created_at)
+        VALUES ('expired','w','checkpoint','model','sft',$1,repeat('1',64),1,now()-interval '1 second',now()),
+               ('shared','w','checkpoint','model','sft',$2,repeat('2',64),1,now()-interval '1 second',now())",
+        &[&expired,&shared]).await.unwrap();
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('pinned','w','release','model','sft',$1,repeat('2',64),1,'release','1','peft_lora',now())",
+        &[&shared]).await.unwrap();
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    for key in [&expired, &staged, &orphan] {
+        assert!(
+            matches!(objects.head(key).await, Err(StoreError::NotFound)),
+            "{key}"
+        );
+    }
+    for key in [&shared, &current, &foreign] {
+        assert_eq!(objects.get(key).await.unwrap(), vec![1]);
+    }
+    drop(client);
     db.cleanup().await;
 }

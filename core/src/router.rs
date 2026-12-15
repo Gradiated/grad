@@ -124,6 +124,21 @@ fn scores(record: &Value, r: &Recipe) -> Result<Vec<(String, f64)>> {
         .collect()
 }
 
+fn prompt_tokens(renderer: &Renderer<'_>, prompt: &[Value]) -> Result<usize> {
+    Ok(renderer.chat(prompt, &[])?.total + 3)
+}
+
+/// The router consumes a prompt once per group. A preview may contain just
+/// one candidate, so the set of model IDs is checked only by dataset planning.
+pub(super) fn preview(record: &Value, recipe: &Recipe, model: &Value) -> Result<usize> {
+    let chat = prompt(record);
+    if chat.is_empty() || (!recipe.labelled && scores(record, recipe)?.is_empty()) {
+        return Err(invalid("Router records need a prompt and model scores"));
+    }
+    let limit = recipe.params(model)?["max_seq_len"].as_u64().unwrap() as usize;
+    Ok(prompt_tokens(&Renderer::new(recipe, model)?, &chat)?.min(limit))
+}
+
 pub fn measure(
     r: &Recipe,
     model: &Value,
@@ -180,8 +195,8 @@ pub fn measure(
         counts.usable += 1;
         let group = groups.entry((eval, group_id(record))).or_default();
         if group.length == 0 {
-            group.length = summary_renderer.chat(&prompt, &[])?.total + 3;
-            let len = render.chat(&prompt, &[])?.total + 3;
+            group.length = prompt_tokens(&summary_renderer, &prompt)?;
+            let len = prompt_tokens(&render, &prompt)?;
             if eval {
                 counts.eval_tokens += len.min(counts.limit);
             } else {

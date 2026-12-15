@@ -2,10 +2,121 @@
 //! to the configured Grad server. Dataset segment URLs carry their own grants.
 use super::{array, scoring::Scorers, text, worker, Result};
 use crate::Problem;
+use futures_util::{stream::BoxStream, StreamExt};
+use grad_store::{FoldOverlay, Store, StoreError};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
+
+type Records<'a> = BoxStream<'a, Result<Value>>;
+
+#[derive(Default)]
+struct Bucket {
+    base: Vec<Value>,
+    delta: Option<Value>,
+}
+
+/// The task index used to resume a partial eval depends on this order:
+/// bucket, unreplaced base rows in file order, then delta content in file order.
+/// Load a bucket's delta once and only one base file at a time.
+fn plan_records<'a, F, Fut>(mut plan: Value, load: F) -> Result<Records<'a>>
+where
+    F: Fn(Value) -> Fut + Send + 'a,
+    Fut: Future<Output = Result<Vec<Value>>> + Send + 'a,
+{
+    let invalid = || Problem::invalid("Invalid dataset read plan.");
+    if plan["format"] != "grad.dataset/2" {
+        return Err(invalid());
+    }
+    let bits = plan["bucket_bits"]
+        .as_u64()
+        .filter(|n| *n <= 12)
+        .ok_or_else(invalid)?;
+    let count = plan["record_count"].as_u64().ok_or_else(invalid)?;
+    // Base plus delta counts are provisional until the next major fold.
+    let exact = array(&plan["base"]).is_empty() || array(&plan["deltas"]).is_empty();
+    let mut buckets = BTreeMap::<u64, Bucket>::new();
+    for field in ["base", "deltas"] {
+        let segments = plan[field].as_array_mut().ok_or_else(invalid)?;
+        for segment in segments.drain(..) {
+            let number = segment["bucket"]
+                .as_u64()
+                .filter(|n| *n < 1 << bits)
+                .ok_or_else(invalid)?;
+            let bucket = buckets.entry(number).or_default();
+            if field == "base" {
+                bucket.base.push(segment);
+            } else if bucket.delta.replace(segment).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(async_stream::try_stream! {
+        let mut seen=0_u64;
+        for bucket in buckets.into_values(){
+            let overlay=match bucket.delta {
+                Some(delta)=>FoldOverlay::new(load(delta).await?)?,
+                None=>FoldOverlay::default(),
+            };
+            for segment in bucket.base {
+                for row in load(segment).await? {
+                    if let Some(record)=overlay.base(row){
+                        seen+=1;
+                        yield record;
+                    }
+                }
+            }
+            for record in overlay.remaining() {
+                seen+=1;
+                yield record;
+            }
+        }
+        if exact && seen!=count {Err(Problem::invalid("Dataset record count mismatch."))?;}
+    }
+    .boxed())
+}
+
+async fn decode(segment: &Value, bytes: Vec<u8>) -> Result<Vec<Value>> {
+    if segment["bytes"] != bytes.len() {
+        return Err(Problem::invalid("Dataset segment size mismatch."));
+    }
+    Ok(grad_store::decode_fold_segment(bytes).await?)
+}
+
+pub(super) async fn embedded_records<'a>(store: &'a Store, spec: &Value) -> Result<Records<'a>> {
+    snapshot_records(
+        store,
+        text(spec, "workspace_id"),
+        text(spec, "dataset_id"),
+        spec["dataset_version"].as_u64(),
+    )
+    .await
+}
+
+/// Planning and both worker modes must enumerate the same eligible tasks for a pinned version.
+pub(super) async fn snapshot_records<'a>(
+    store: &'a Store,
+    ws: &str,
+    id: &str,
+    version: Option<u64>,
+) -> Result<Records<'a>> {
+    if let Some(version) = version {
+        if let Some(plan) = store.folded_plan(ws, id, version).await? {
+            let objects = store.objects()?;
+            return plan_records(plan, move |segment| async move {
+                let bytes = objects.get(text(&segment, "key")).await?;
+                decode(&segment, bytes).await
+            });
+        }
+    }
+    let ds = store
+        .dataset_records(ws, id, version)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    Ok(futures_util::stream::iter(ds.records.into_iter().map(Ok)).boxed())
+}
 
 pub(super) struct Remote {
     http: Client,
@@ -67,23 +178,17 @@ impl Remote {
             .await
     }
 
-    pub(super) async fn records(&self, job: &Value) -> Result<Vec<Value>> {
+    pub(super) async fn records(&self, job: &Value) -> Result<Records<'_>> {
         let path = text(&job["dataset"], "download_url");
         if !path.starts_with("/v1/trainer-jobs/") {
             return Err(Problem::invalid("Invalid dataset read plan URL."));
         }
         let plan = self.request(path, None).await?;
-        if plan["format"] != "grad.dataset/2"
-            || plan["version"] != job["dataset"]["version"]
-            || !array(&plan["deltas"]).is_empty()
-        {
-            return Err(Problem::invalid(
-                "Expected a complete materialized dataset snapshot.",
-            ));
+        if plan["version"] != job["dataset"]["version"] {
+            return Err(Problem::invalid("Dataset snapshot version mismatch."));
         }
-        let mut records = Vec::new();
-        for segment in array(&plan["base"]) {
-            let address = text(segment, "url");
+        plan_records(plan, move |segment| async move {
+            let address = text(&segment, "url");
             let url = if address.starts_with('/') {
                 format!("{}{address}", self.base)
             } else {
@@ -97,15 +202,8 @@ impl Remote {
                 .and_then(reqwest::Response::error_for_status)
                 .map_err(|_| Problem::unavailable())?;
             let bytes = response.bytes().await.map_err(|_| Problem::unavailable())?;
-            if segment["bytes"] != bytes.len() {
-                return Err(Problem::invalid("Dataset segment size mismatch."));
-            }
-            records.extend(grad_store::decode_segment(bytes.to_vec()).await?);
-        }
-        if plan["record_count"] != records.len() {
-            return Err(Problem::invalid("Dataset record count mismatch."));
-        }
-        Ok(records)
+            decode(&segment, bytes.to_vec()).await
+        })
     }
 
     async fn execute(&self, job: &Value, stop: &CancellationToken) -> Result<()> {
@@ -211,4 +309,79 @@ pub async fn remote_worker(
         _ = &mut run => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn folded_snapshot_matches_python_bucket_and_delta_fixtures() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../trainer/tests/fixtures/segments");
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(root.join("py_plan.json")).unwrap()).unwrap();
+        let expected: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(root.join("py_expected.json")).unwrap()).unwrap();
+        let mut plan = json!({"format":"grad.dataset/2", "record_count":expected.len(),
+            "bucket_bits":fixture["bits"], "base":[], "deltas":[]});
+        for (bucket, files) in array(&fixture["base"]).iter().enumerate() {
+            for file in array(files) {
+                plan["base"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"bucket":bucket,"key":file["file"]}));
+            }
+            if let Some(file) = fixture["delta"][bucket]["file"].as_str() {
+                plan["deltas"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"bucket":bucket,"key":file}));
+            }
+        }
+        let mut stream = plan_records(plan, |file| {
+            let path = root.join(file["key"].as_str().unwrap());
+            async move { Ok(grad_store::decode_fold_segment(std::fs::read(path).unwrap()).await?) }
+        })
+        .unwrap();
+        for row in expected {
+            assert_eq!(stream.next().await.unwrap().unwrap(), row);
+        }
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn folded_snapshot_order_is_stable_and_later_files_are_lazy() {
+        let loaded = AtomicUsize::new(0);
+        let plan = json!({"format":"grad.dataset/2","record_count":5,"bucket_bits":1,
+            "base":[
+                {"bucket":0,"data":[{"id":"a","scores":{"old":1}},{"id":"b","scores":{"base":1}},
+                 {"id":"pending","metadata":{"score_update":true}}]},
+                {"bucket":0,"data":[{"id":"c"}]},
+                {"bucket":1,"data":[{"id":"d"}]}
+            ],
+            "deltas":[{"bucket":0,"data":[{"id":"b","metadata":{"score_update":true},"scores":{"new":2}},
+                {"id":"a","scores":{"replacement":1}},{"id":"hidden","metadata":{"score_filter":{"provider_pending":true}}}]}]
+        });
+        let mut stream = plan_records(plan, |mut file| {
+            loaded.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok(std::mem::take(file["data"].as_array_mut().unwrap())))
+        })
+        .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first, json!({"id":"b","scores":{"base":1,"new":2}}));
+        assert_eq!(loaded.load(Ordering::Relaxed), 2);
+        let rest: Vec<Value> = futures_util::TryStreamExt::try_collect(stream)
+            .await
+            .unwrap();
+        assert_eq!(
+            rest,
+            vec![
+                json!({"id":"c"}),
+                json!({"id":"a","scores":{"replacement":1}}),
+                json!({"id":"d"})
+            ]
+        );
+    }
 }

@@ -124,6 +124,46 @@ impl Catalog {
         let req = Request::parse(&json!({"recipe":recipe,"dataset":"preview","name":"preview"}))?;
         let model = self.model_for(&req)?;
         media::validate(record, &req.recipe, model)?;
+        let recipe = &req.recipe;
+        // A preview is bounded by the requested number of rows. Do not infer
+        // folds, candidate sets, or training schedules from that prefix.
+        if recipe.kind != "sft" {
+            let (total, trained) = match recipe.kind.as_str() {
+                "router" => {
+                    let tokens = router::preview(record, recipe, model)?;
+                    (tokens, tokens)
+                }
+                "dpo" | "reward"
+                    if record["group_id"].is_string()
+                        && matches!(record["role"].as_str(), Some("chosen" | "rejected")) =>
+                {
+                    // The other side of a preference pair may be outside the preview.
+                    let chat = records::conversation(record);
+                    let tokens = render::Renderer::new(recipe, model)?.chat(&chat, &[])?;
+                    if tokens.trained == 0 {
+                        return Err(invalid("Record has no trained assistant tokens"));
+                    }
+                    (tokens.total, tokens.trained)
+                }
+                kind => {
+                    let rows = std::slice::from_ref(record);
+                    let split = records::Split::new(&req, rows);
+                    let params = recipe.params(model)?;
+                    let counts = if kind == "decision" {
+                        decision::measure(&params, model, rows, &split, &mut vec![])?
+                    } else {
+                        records::measure(recipe, model, rows, &split, &mut vec![])?
+                    };
+                    (counts.tokens, counts.trained)
+                }
+            };
+            return Ok(json!({
+                "template_revision": model["template_revision"],
+                "model": model["id"],
+                "estimated_tokens": total,
+                "estimated_trained_tokens": trained,
+            }));
+        }
         let renderer = render::Renderer::new(&req.recipe, model)?;
         let chat = records::conversation(record);
         let tokens = renderer.render(&chat, render::array(&record["tools"]), true)?;

@@ -335,7 +335,7 @@ pub(super) async fn resolve(
             return Err(invalid());
         }
         let host = host(provider, Some(&b.host))?;
-        let value = credentials::open(ws, &b)?;
+        let value = credentials::open(ws, &b).await?;
         Ok(Resolved {
             host,
             value,
@@ -424,7 +424,7 @@ async fn create(
         return Err(grad_store::StoreError::Conflict.into());
     }
     let id = format!("int_{:.24}", uuid::Uuid::new_v4().simple().to_string());
-    let sealed = credentials::seal(ws, &id, value.as_deref())?;
+    let sealed = credentials::seal(ws, &id, value.as_deref()).await?;
     let saved = s
         .store
         .insert_integration(
@@ -476,7 +476,7 @@ async fn update(
         return Err(invalid());
     }
     if let Some(binding) = old.local {
-        let sealed = credentials::seal(ws, id, value.as_deref())?;
+        let sealed = credentials::seal(ws, id, value.as_deref()).await?;
         return Ok(Json(
             s.store
                 .rotate_integration(ws, &binding, &url, sealed.as_ref())

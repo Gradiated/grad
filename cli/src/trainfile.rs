@@ -698,10 +698,8 @@ mod tests {
         assert_eq!(req.split.unwrap().seed, Some(0));
     }
 
-    /// Every recipe kind's resolved config (tests/fixtures/wire/resolved-configs.json, written
-    /// by the planner test) exports to a run file whose request is pinned in
-    /// exported-runs.json; server/api/test/recipe-params.test.ts re-plans each one and
-    /// expects the same resolved config. Regenerate with GRAD_UPDATE_FIXTURES=1.
+    /// Each trainer config in resolved-configs.json exports to the pinned
+    /// request in exported-runs.json. Regenerate with GRAD_UPDATE_FIXTURES=1.
     #[test]
     fn export_round_trips_every_recipe_kind() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/wire");

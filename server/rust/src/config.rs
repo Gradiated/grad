@@ -23,6 +23,9 @@ pub struct Config {
     pub(crate) drain: std::time::Duration,
     pub(crate) draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) database_url: String,
+    pub redis_url: Option<String>,
+    pub(crate) policy: grad_store::JobPolicy,
+    pub(crate) maintenance_interval: std::time::Duration,
     pub(crate) limits: grad_store::QueueLimits,
     pub(crate) local_unauthed: bool,
     pub(crate) workers: Vec<crate::auth::WorkerKey>,
@@ -54,6 +57,9 @@ impl Config {
             drain: std::time::Duration::ZERO,
             draining: Default::default(),
             database_url,
+            redis_url: None,
+            policy: grad_store::JobPolicy::default(),
+            maintenance_interval: std::time::Duration::from_secs(15),
             limits: grad_store::QueueLimits::default(),
             local_unauthed: false,
             workers: Vec::new(),
@@ -125,6 +131,8 @@ impl Config {
     pub fn local_from_env(database_url: String) -> Result<Self, ServerError> {
         Self::read(|key| match key {
             "DATABASE_URL" => Some(database_url.clone()),
+            // Native startup provisions a private server when no URL is supplied.
+            "REDIS_REQUIRED_AT_STARTUP" => None,
             _ => env::var(key).ok(),
         })
     }
@@ -148,6 +156,38 @@ impl Config {
             value("ADMIN_API_KEY_HASH").unwrap_or_default()
         };
         let mut config = Self::new(value("DATABASE_URL").unwrap_or_default(), &admin)?;
+        config.redis_url = value("REDIS_URL").filter(|url| !url.trim().is_empty());
+        if config.redis_url.is_none() && flag("REDIS_REQUIRED_AT_STARTUP", false)? {
+            return Err(Invalid(
+                "REDIS_URL is required when REDIS_REQUIRED_AT_STARTUP is enabled",
+            ));
+        }
+        for (name, field, max) in [
+            ("MAX_ATTEMPTS", &mut config.policy.max_attempts, 50),
+            ("MAX_PREEMPTIONS", &mut config.policy.max_preemptions, 1000),
+            (
+                "JOB_EVENT_RETENTION_DAYS",
+                &mut config.policy.event_days,
+                3650,
+            ),
+            ("ORPHAN_BLOB_DAYS", &mut config.policy.orphan_days, 3650),
+        ] {
+            if let Some(raw) = value(name) {
+                *field = raw
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=max).contains(n))
+                    .ok_or(Invalid("Job retry or retention setting is out of range."))?;
+            }
+        }
+        if let Some(raw) = value("MAINTENANCE_INTERVAL_MS") {
+            let ms = raw
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 100)
+                .ok_or(Invalid("MAINTENANCE_INTERVAL_MS must be at least 100."))?;
+            config.maintenance_interval = std::time::Duration::from_millis(ms.into());
+        }
         let limits = &mut config.limits;
         for (name, cap) in [
             ("GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN", &mut limits.train),
@@ -277,6 +317,28 @@ mod tests {
     }
 
     #[test]
+    fn config_applies_job_policy() {
+        let config = Config::read(|key| {
+            Some(match key {
+                "DATABASE_URL" => "postgres://localhost/grad".into(),
+                "ADMIN_API_KEY_HASH" => "11".repeat(32),
+                "MAX_ATTEMPTS" => "5".into(),
+                "MAX_PREEMPTIONS" => "7".into(),
+                "JOB_EVENT_RETENTION_DAYS" => "80".into(),
+                "ORPHAN_BLOB_DAYS" => "12".into(),
+                "MAINTENANCE_INTERVAL_MS" => "2000".into(),
+                _ => return None,
+            })
+        })
+        .unwrap();
+        assert_eq!(config.policy.max_attempts, 5);
+        assert_eq!(config.policy.max_preemptions, 7);
+        assert_eq!(config.policy.event_days, 80);
+        assert_eq!(config.policy.orphan_days, 12);
+        assert_eq!(config.maintenance_interval.as_secs(), 2);
+    }
+
+    #[test]
     fn config_fails_closed() {
         let read = |key: &str, val: &str| {
             Config::read(|k| match k {
@@ -287,6 +349,11 @@ mod tests {
             })
         };
         for (k, v) in [
+            ("MAX_ATTEMPTS", "51"),
+            ("MAX_PREEMPTIONS", "0"),
+            ("JOB_EVENT_RETENTION_DAYS", "-1"),
+            ("ORPHAN_BLOB_DAYS", "3651"),
+            ("MAINTENANCE_INTERVAL_MS", "99"),
             ("AUTH_MODE", "invalid"),
             ("AUTH_MODE", "cloud"),
             ("ADMIN_API_KEY_HASH", "bad"),
@@ -295,6 +362,7 @@ mod tests {
             ("GRAD_PUBLIC_URL", "https://example.test/invalid/path"),
             ("PORT", "0"),
             ("GRAD_LOCAL_WORKER", "yes"),
+            ("REDIS_REQUIRED_AT_STARTUP", "1"),
             ("GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL", "-1"),
             ("GRAD_MAX_QUEUED_PER_WORKSPACE", "0"),
             ("DEFAULT_WORKSPACE_ID", ""),
@@ -302,6 +370,13 @@ mod tests {
         ] {
             assert!(read(k, v).is_err(), "{k}");
         }
+        assert_eq!(
+            read("REDIS_URL", "redis://valkey")
+                .unwrap()
+                .redis_url
+                .as_deref(),
+            Some("redis://valkey")
+        );
         assert!(read("AUTH_MODE", "none").unwrap().local_unauthed);
         assert!(Config::read(|k| match k {
             "DATABASE_URL" => Some("postgres://localhost/grad".into()),

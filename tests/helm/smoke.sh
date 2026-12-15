@@ -62,7 +62,7 @@ kubectl -n "$NS" create secret tls postgres-tls --cert "$TLS/tls.crt" --key "$TL
 kubectl -n "$NS" create configmap postgres-ca --from-file=ca.pem="$TLS/ca.pem" >/dev/null
 rm -rf "$TLS"
 kubectl -n "$NS" apply -f "$ROOT/tests/helm/fixtures.yaml"
-kubectl -n "$NS" rollout status deploy/postgres deploy/seaweedfs --timeout 180s
+kubectl -n "$NS" rollout status deploy/postgres deploy/seaweedfs deploy/valkey --timeout 180s
 
 step "helm install"
 helm install "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --wait --timeout 6m

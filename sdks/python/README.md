@@ -50,7 +50,7 @@ directory printed by the CLI. The resumed run writes to a new directory.
 Use your Cloud credentials or start the local server for the managed API.
 
 ```bash
-grad local up
+grad local up -d
 export GRADIATED_PROFILE=local
 ```
 

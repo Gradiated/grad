@@ -3,9 +3,13 @@ pub mod billing;
 pub mod checkpoints;
 pub mod control;
 mod environments;
+mod ephemeral;
+pub use ephemeral::Updates;
 pub mod evals;
 pub mod internal;
 mod limits;
+mod maintenance;
+pub use maintenance::{JobPolicy, Sweep};
 mod media;
 pub mod metrics;
 mod placement;
@@ -16,7 +20,7 @@ pub mod queue;
 mod segments;
 pub mod sources;
 pub mod trainers;
-pub use segments::{decode as decode_segment, parquet_rows};
+pub use segments::{decode as decode_segment, decode_fold_segment, parquet_rows, FoldOverlay};
 mod imports;
 pub use imports::benchmark;
 pub use objects::{workspace_key, Objects, SignedUpload};
@@ -45,6 +49,10 @@ pub enum StoreError {
     Configuration,
     #[error("cannot load PostgreSQL TLS certificates")]
     Tls,
+    #[error("invalid Valkey connection settings")]
+    ValkeyConfiguration,
+    #[error("Valkey connection unavailable")]
+    Valkey,
     #[error("PostgreSQL connection unavailable")]
     Unavailable,
     #[error("PostgreSQL query failed (SQLSTATE {0})")]
@@ -90,10 +98,14 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    policy: JobPolicy,
     limits: QueueLimits,
     legacy_models: Vec<String>,
     rejections: limits::Rejections,
-    accelerators: placement::Accelerators,
+    presence: placement::WorkerPresence,
+    chunks: trainers::Chunks,
+    redis: Option<redis::aio::ConnectionManager>,
+    updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
 }
@@ -108,10 +120,14 @@ impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
         Ok(Self {
             pool: connection::pool(url)?,
+            policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],
             rejections: Default::default(),
-            accelerators: Default::default(),
+            presence: Default::default(),
+            chunks: Default::default(),
+            redis: None,
+            updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
         })
@@ -135,7 +151,7 @@ impl Store {
 
     pub async fn health(&self) -> Result<(), StoreError> {
         self.client().await?.simple_query("SELECT 1").await?;
-        Ok(())
+        self.check_valkey().await
     }
 
     pub async fn ready(&self) -> Result<(), StoreError> {

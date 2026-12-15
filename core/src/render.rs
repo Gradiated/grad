@@ -1,5 +1,7 @@
 //! Estimate tokens from emitted chat-template pieces. The trainer tokenizes
 //! the original records at execution time.
+mod gemma;
+
 use crate::{invalid, request::Recipe, unsupported, Result};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -159,8 +161,14 @@ fn emit_calls(body: &mut String, calls: &[Value], version: u8) -> Result<()> {
     Ok(())
 }
 
+enum Template {
+    Qwen(u8),
+    Gemma { small: bool },
+    Encoder,
+}
+
 pub struct Renderer<'a> {
-    version: u8,
+    template: Template,
     pub cpt: f64,
     recipe: &'a Recipe,
 }
@@ -188,12 +196,14 @@ impl Tokens {
 
 impl<'a> Renderer<'a> {
     pub fn new(recipe: &'a Recipe, model: &Value) -> Result<Self> {
-        let version = match model["template_revision"].as_str() {
-            Some("qwen3@3") => 3,
-            Some("qwen3.5@1") => 35,
-            Some("qwen3.6@1") => 36,
-            Some("qwen3.8@1") => 38,
-            Some("bge@1") if recipe.kind == "embedding" => 0,
+        let template = match model["template_revision"].as_str() {
+            Some("qwen3@3") => Template::Qwen(3),
+            Some("qwen3.5@1") => Template::Qwen(35),
+            Some("qwen3.6@1") => Template::Qwen(36),
+            Some("qwen3.8@1") => Template::Qwen(38),
+            Some("gemma4@1") => Template::Gemma { small: false },
+            Some("gemma4-e@1") => Template::Gemma { small: true },
+            Some("bge@1") if recipe.kind == "embedding" => Template::Encoder,
             _ => {
                 return Err(unsupported(format!(
                     "Unsupported template {}",
@@ -202,7 +212,7 @@ impl<'a> Renderer<'a> {
             }
         };
         Ok(Self {
-            version,
+            template,
             cpt: model["chars_per_token"].as_f64().unwrap(),
             recipe,
         })
@@ -217,7 +227,8 @@ impl<'a> Renderer<'a> {
         });
         let marks = SPECIAL.find_iter(s).count();
         marks
-            + 511 * s.matches("<|image_pad|>").count()
+            + 511 * (s.matches("<|image_pad|>").count() + s.matches("<|image|>").count())
+            + 255 * s.matches("<|audio|>").count()
             + text_tokens(&SPECIAL.replace_all(s, ""), self.cpt)
     }
 
@@ -226,7 +237,14 @@ impl<'a> Renderer<'a> {
     }
 
     pub fn render(&self, messages: &[Value], tools: &[Value], preview: bool) -> Result<Tokens> {
-        let modern = self.version >= 35;
+        let version = match self.template {
+            Template::Qwen(version) => version,
+            Template::Gemma { small } => return self.gemma(messages, tools, preview, small),
+            Template::Encoder => {
+                return Err(unsupported("Encoder models do not use chat templates"))
+            }
+        };
+        let modern = version >= 35;
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
@@ -329,7 +347,7 @@ impl<'a> Renderer<'a> {
                             self.piece("<|im_start|>assistant\n"),
                             false,
                         );
-                        if i > last_query || preserve || self.version >= 38 {
+                        if i > last_query || preserve || version >= 38 {
                             if train && has_reason {
                                 tokens.emit("<think>\n", 1, false);
                                 let piece = format!("{}\n</think>\n\n", reason.trim());
@@ -340,7 +358,7 @@ impl<'a> Renderer<'a> {
                             }
                         }
                         let mut body = answer.trim().to_owned();
-                        emit_calls(&mut body, calls, self.version)?;
+                        emit_calls(&mut body, calls, version)?;
                         body.push_str("<|im_end|>");
                         tokens.emit(&body, self.piece(&body), train);
                         tokens.emit("\n", 0, false);
@@ -362,7 +380,7 @@ impl<'a> Renderer<'a> {
                             answer
                         }
                         .to_owned();
-                        emit_calls(&mut body, calls, self.version)?;
+                        emit_calls(&mut body, calls, version)?;
                         let n = text_tokens(&body, self.cpt) + 1;
                         body.push_str("<|im_end|>");
                         tokens.emit(&body, n, train);
@@ -382,7 +400,7 @@ impl<'a> Renderer<'a> {
             system = system.trim().to_owned();
         }
         let mut blocks = Vec::new();
-        if self.version >= 38 && thinking_on {
+        if version >= 38 && thinking_on {
             blocks.push(QWEN38_REASONING.to_owned());
         }
         if !tools.is_empty() && modern {
@@ -394,7 +412,7 @@ impl<'a> Renderer<'a> {
         if !tools.is_empty() && !modern {
             blocks.push(tools_intro(tools, false));
         }
-        if !blocks.is_empty() || (first_is_system && self.version < 38) {
+        if !blocks.is_empty() || (first_is_system && version < 38) {
             let body = blocks.join("\n\n");
             let piece = format!("<|im_start|>system\n{body}<|im_end|>\n");
             let n = if modern {
@@ -410,3 +428,6 @@ impl<'a> Renderer<'a> {
         Ok(tokens)
     }
 }
+
+#[cfg(test)]
+mod tests;

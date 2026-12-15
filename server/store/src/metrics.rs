@@ -21,6 +21,10 @@ pub struct Kind {
     pub fair_share_wait: f64,
     pub over_limit: i64,
     pub workers: i64,
+    pub worker_phases: BTreeMap<String, u64>,
+    pub tokens_per_second: f64,
+    pub gpu_memory_used_bytes: f64,
+    pub gpu_utilization: f64,
     pub rejections: u64,
 }
 
@@ -75,17 +79,19 @@ impl Store {
                 count(*) FILTER(WHERE state='running' AND leased) AS r, coalesce(($1::jsonb->>pool)::int,8) AS cap
             FROM jobs GROUP BY 1,2
         )
-        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,coalesce(max(age),0)::float8
+        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,coalesce(max(age),0)::float8,NULL::text[]
             FROM grouped GROUP BY 1,2,3
         UNION ALL
         SELECT pool,'cap',NULL,sum(greatest(0,q-greatest(0,cap-r)))::bigint,0,
-            coalesce(max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap),0)::float8
+            coalesce(max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap),0)::float8,NULL::text[]
             FROM demand GROUP BY pool
         UNION ALL
         SELECT kind,'worker',NULL,count(DISTINCT worker_id),0,
-            coalesce(max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'),0)::float8
+            coalesce(max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'),0)::float8,
+            array_agg(id || ':' || attempt)
             FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
             &[&self.limits.running(),&by_workspace]).await?;
+        let mut leased = BTreeMap::new();
         for row in rows {
             let kind: &str = row.try_get(0)?;
             let state: &str = row.try_get(1)?;
@@ -97,6 +103,7 @@ impl Store {
             match state {
                 "worker" => {
                     entry.workers = n;
+                    leased.insert(kind.to_owned(), row.try_get::<_, Vec<String>>(6)?);
                     snapshot.lag = snapshot.lag.max(age);
                 }
                 "cap" => {
@@ -139,6 +146,13 @@ impl Store {
             FROM grad_sources GROUP BY provider",&[]).await?{
             snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
         }
+        drop(client);
+        futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
+            leased
+                .remove(kind)
+                .map(|attempts| self.worker_stats(attempts, entry))
+        }))
+        .await;
         Ok(snapshot)
     }
 }

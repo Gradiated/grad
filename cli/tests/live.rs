@@ -1,7 +1,7 @@
-//! Live CLI suite against the real grad-server started by tests/harness/stack.ts.
+//! Live CLI suite against the real grad-server started by grad-test-stack.
 //!
-//! Skips cleanly when `server/api/node_modules/.bin/tsx` is missing (run
-//! `pnpm -C server/api install --frozen-lockfile`) or `GRAD_SKIP_LIVE=1` is set.
+//! Skips cleanly when `grad-test-stack` is missing (run
+//! `cargo build --bin grad-test-stack --bin grad-server`) or `GRAD_SKIP_LIVE=1` is set.
 //! The torch test also uploads the harness's tiny LoRAs (`grad artifacts
 //! upload`), valid and invalid, and plans continued training from one. It
 //! needs `GRAD_TRAINER_PYTHON` pointing at a Python with the pinned torch stack
@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -23,7 +23,6 @@ fn repo() -> PathBuf {
 
 struct Stack {
     child: Child,
-    _stdin: Option<ChildStdin>,
     info: Value,
 }
 
@@ -38,11 +37,7 @@ impl Stack {
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        // Closing stdin makes the harness tear everything down; SIGTERM as a backstop.
-        self._stdin.take();
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
+        // wait() closes the child's stdin, which triggers the stack's cleanup.
         let _ = self.child.wait();
     }
 }
@@ -52,24 +47,25 @@ fn start(args: &[&str]) -> Option<Stack> {
         eprintln!("skipping live test: GRAD_SKIP_LIVE=1");
         return None;
     }
-    let tsx = repo().join("server/api/node_modules/.bin/tsx");
-    if !tsx.exists() {
-        eprintln!(
-            "skipping live test: {} not found (pnpm -C server/api install)",
-            tsx.display()
-        );
+    let repo = repo();
+    let harness = std::env::var_os("GRAD_TEST_STACK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+            repo.join(target).join("debug/grad-test-stack")
+        });
+    if !harness.exists() && std::env::var_os("GRAD_TEST_STACK").is_none() {
+        eprintln!("skipping live test: {} not built", harness.display());
         return None;
     }
-    let mut child = Command::new(&tsx)
-        .arg("../../tests/harness/stack.ts")
+    let mut child = Command::new(harness)
         .args(args)
-        .current_dir(repo().join("server/api"))
+        .current_dir(repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("start harness");
-    let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -81,12 +77,8 @@ fn start(args: &[&str]) -> Option<Stack> {
         .recv_timeout(Duration::from_secs(300))
         .expect("harness did not report ready");
     let info: Value = serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("harness output {:?}: {}", line, e));
-    Some(Stack {
-        child,
-        _stdin: stdin,
-        info,
-    })
+        .unwrap_or_else(|e| panic!("invalid harness response: {e}"));
+    Some(Stack { child, info })
 }
 
 struct Home {
@@ -1188,8 +1180,12 @@ fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
     assert!(!plan.stdout.contains("GPU memory"));
     local[11] = "unknown";
     let invalid = grad(&home, &local, &env);
-    assert_ne!(invalid.code, 0);
-    assert!(invalid.stderr.contains("Unknown device"));
+    assert_eq!(invalid.code, 2);
+    assert!(
+        invalid.stderr.contains("Invalid training device 'unknown'"),
+        "{}",
+        invalid.stderr
+    );
 }
 
 /// Exercise both sides of the Cloud boundary against the local product fixture.

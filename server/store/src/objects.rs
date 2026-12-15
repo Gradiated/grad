@@ -83,7 +83,7 @@ impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
     }
-    fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
+    pub(crate) fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
@@ -94,7 +94,7 @@ impl Objects {
             }
         }
     }
-    fn path(key: &str) -> Result<Path, StoreError> {
+    pub(crate) fn path(key: &str) -> Result<Path, StoreError> {
         if key.is_empty() || key.starts_with('/') || key.contains('\\') {
             return Err(StoreError::InvalidRecord);
         }

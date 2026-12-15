@@ -301,6 +301,28 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
                 k.fair_share_wait
             );
             let _ = writeln!(out, "grad_workers_online{{kind=\"{name}\"}} {}", k.workers);
+            let _ = writeln!(
+                out,
+                "grad_worker_tokens_per_second{{kind=\"{name}\"}} {}",
+                k.tokens_per_second
+            );
+            let _ = writeln!(
+                out,
+                "grad_worker_gpu_memory_used_bytes{{kind=\"{name}\"}} {}",
+                k.gpu_memory_used_bytes
+            );
+            let _ = writeln!(
+                out,
+                "grad_worker_gpu_utilization_ratio{{kind=\"{name}\"}} {}",
+                k.gpu_utilization
+            );
+            for (phase, count) in &k.worker_phases {
+                let _ = writeln!(
+                    out,
+                    "grad_worker_phase{{kind=\"{name}\",phase=\"{}\"}} {count}",
+                    label(phase)
+                );
+            }
         }
     }
     for (ws, kind, status, count) in &sample.data.workspaces {
@@ -374,6 +396,17 @@ mod tests {
             at: Instant::now(),
             timestamp: String::new(),
             data: Snapshot {
+                kinds: [(
+                    "train".into(),
+                    grad_store::metrics::Kind {
+                        tokens_per_second: 18.,
+                        gpu_memory_used_bytes: 12345.,
+                        gpu_utilization: 0.4,
+                        worker_phases: [("training".into(), 1)].into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
                 workspaces: vec![("a\"b\nc".into(), "train".into(), "queued".into(), 2)],
                 sources: vec![grad_store::metrics::Source {
                     provider: "test".into(),
@@ -387,6 +420,10 @@ mod tests {
         };
         let text = format_metrics(&sample, &Requests::default());
         assert!(text.contains(r#"workspace="a\"b\nc""#));
+        assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
+        assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));
+        assert!(text.contains(r#"grad_worker_gpu_memory_used_bytes{kind="train"} 12345"#));
+        assert!(text.contains(r#"grad_worker_gpu_utilization_ratio{kind="train"} 0.4"#));
         assert!(text.contains("grad_sources_paused{provider=\"test\"} 1"));
         assert!(text.contains("grad_source_sync_lag_seconds{provider=\"test\"} 12"));
     }

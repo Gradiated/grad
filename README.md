@@ -310,7 +310,7 @@ Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interprete
 
 ### Run a local queue and dashboard
 
-The release archives and Homebrew formula install `grad` and `grad-server` together. Start the server in a terminal as a regular user. The first launch downloads a checksum-verified PostgreSQL 17 distribution on supported Linux and macOS systems. The database uses a private Unix socket. Ctrl-C stops the server and its managed database, keeping the data for the next launch.
+The release archives and Homebrew formula include `grad`, `grad-server` and a private Valkey server. You can run the CLI and dashboard without Docker or Node.js. Start the server in a terminal as a regular user. The first launch downloads a checksum-verified PostgreSQL 17 distribution on supported Linux and macOS systems. PostgreSQL and Valkey use private Unix sockets. Ctrl-C stops all three processes and preserves their data.
 
 ```bash
 grad local --device cpu    # omit --device to detect hardware
@@ -326,34 +326,28 @@ grad ui
 grad artifacts export demo@latest --format peft_dir --output ./adapter
 ```
 
-The Rust server serves the prebuilt dashboard at the API origin. It stores runs and datasets locally, starts a trainer on demand, and supports queued training, interactive sessions, evaluations, metrics, cancellation and artifact downloads. Some evaluations need an inference endpoint. Direct runs stay in the current project. Use Compose to run services in separate containers with S3-compatible storage.
+The Rust server serves the prebuilt dashboard at the API origin. It stores runs and datasets locally, starts a trainer on demand, and supports queued training, interactive sessions, evaluations, metrics, cancellation and artifact downloads. Some evaluations need an inference endpoint. Direct runs stay in the current project.
 
 Set `GRAD_DATABASE_URL` to use your own dedicated PostgreSQL database. Grad applies migrations there and leaves the database running on shutdown. Keep the local data directory (`$XDG_DATA_HOME/gradiated/local/native`, default `~/.local/share/gradiated/local/native`) with the database since it holds dataset and artifact files. Use a separate database from other Grad installations.
 
-To build from source, run `cargo build --bin grad --bin grad-server`. To include the dashboard, first build `server/ui` with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`. Only the UI build needs Node.js for this path. A CLI-only Cargo installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for `grad local`.
+For a source build, run `cargo build --bin grad --bin grad-server` and `scripts/build-valkey target/debug` (Linux needs musl-tools). You can also use `valkey-server` on PATH or set `GRAD_VALKEY_BIN`. To include the dashboard, first build `server/ui` with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`. Only the UI build needs Node.js for this path. A CLI-only Cargo installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for `grad local`.
+
+To leave the server running in the background, use these commands.
+
+```bash
+grad local up -d
+grad local status
+grad local logs --tail 50
+grad local down
+```
 
 ## Self-hosting
 
 Self-hosted `grad` keeps all prompts, traces, checkpoints, and weights inside your own infrastructure.
 
-The self-hosted server uses PostgreSQL and S3-compatible storage. The trainer runs in Python.
+The self-hosted server uses PostgreSQL and S3-compatible storage. Configure shared Valkey for multiple API replicas. The trainer runs in Python.
 
 Read through the [self-hosting guide](https://gradiated.com/docs/training/self-hosting/) to get `grad` set up in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
-
-### Local development with Docker Compose
-
-```bash
-grad local up                    # start the stack in mprocs (one pane per service)
-grad local up -d                 # start core services in the background (for CI, scripts or agents)
-export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
-grad doctor                      # verify the local stack and auth
-```
-
-Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. The same device options apply to the worker, for example `grad local up --native-trainer --device cuda:1`. Queued plans show automatic placement because the worker claims each job after planning. Compose handles imports and dataset jobs and keeps a CPU worker available for unsupported jobs. The host worker accepts batch recipes and interactive sessions on the selected device. The model and training settings must fit the available memory. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to drain the host worker and stop the stack.
-
-Core services (API, CPU trainer, eval worker, Postgres, S3) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
-
-Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a Web UI and Playground (`grad ui`). To run the [quickstart](#quickstart) locally without a GPU, run `grad local up` instead of `grad login`, pass `--model test/tiny-qwen3` to `grad train`, and download the adapter with `grad artifacts download` (larger models also run on CPU when no GPU is available, but will be slow).
 
 ## SDKs and CLI
 
@@ -379,7 +373,7 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 | [Integrations](https://gradiated.com/docs/training/integrations/) | Sync traces and feedback from Langfuse, LangSmith, Braintrust, and PostHog |
 | [Deploying](https://gradiated.com/docs/training/deploying/) | Deploy to Gradiated Cloud or download weights for vLLM and SGLang |
 | [Trainer API](https://gradiated.com/docs/training/trainer-api/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
-| [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
+| [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` natively or on Kubernetes with Helm |
 | [Paper library](https://gradiated.com/papers/) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
 | [CLI reference](https://gradiated.com/docs/reference/cli/) | Commands for datasets, runs, trainers, integrations, and artifacts |
 

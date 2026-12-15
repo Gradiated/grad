@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- The Rust CLI and server ship with the dashboard and Valkey. Local training uses Python. No Docker or Node.js installation is needed.
+- `grad local` runs natively and installs PostgreSQL on first use. Use `grad local up -d` for background mode. Existing Compose volumes stay separate. See the [upgrade notes](docs/SELF_HOSTING.md#local-stack).
+- Configure shared Valkey for multi-replica stream replay and worker presence. PostgreSQL retains sessions and final results.
+- The internal TypeScript auth package has been retired. Services using it as a Git dependency should keep their previous pin until they migrate.
+
 ## [0.4.2] - 2026-12-14
 
 - **Interactive `grad deploy` playground:** deploying a chat-capable model in an interactive terminal now opens a live streaming chat playground (with TTFT/tok/s telemetry, starter prompts, slash commands, and a quick-use inspector); press `Esc` to exit and print copyable `curl` and Python snippets. Works out of the box with `grad login` sessions via `POST /v1/deployments/playground-credential`. [#164](https://github.com/Gradiated/grad/pull/164)

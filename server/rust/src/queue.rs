@@ -100,7 +100,7 @@ async fn claim(
     if !claim.capabilities.interactive {
         allowed.retain(|kind| kind != "trainer");
     }
-    s.store.observe_accelerator(&claim, &allowed);
+    s.store.observe_worker(&claim, &allowed).await;
     // A retry must recover its held lease even if an earlier kind now has work.
     if allowed.len() > 1 {
         if let Some(kind) = s.store.held_kind(claim.worker, claim.key, &allowed).await? {
@@ -177,9 +177,7 @@ async fn heartbeat(
         "import" => s.store.import_heartbeat(&id, &req).await?,
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
-    if let Some(worker) = req["worker_id"].as_str() {
-        s.store.touch_accelerator(worker, &w.key);
-    }
+    s.store.record_heartbeat(&id, &req).await;
     if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
         let ws = s.store.billing_workspace(&id).await?;
         if !s.billing.can_continue(&ws).await {
@@ -354,7 +352,17 @@ async fn complete(
         }
         _ => (),
     }
-    let lease = s.store.training_lease(&id, &req).await?;
+    let lease = match s.store.training_lease(&id, &req).await {
+        Ok(lease) => lease,
+        Err(grad_store::StoreError::Conflict) => {
+            let run = s.store.acknowledge_cancel(&id, &req).await?;
+            return Ok(Json(
+                json!({"job_id":id,"kind":"train","status":"cancelled",
+                "run":run,"artifact":null,"import":null,"eval":null,"trainer":null}),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let status = req["status"]
         .as_str()
         .ok_or_else(|| Problem::invalid("Expected a completion status."))?;

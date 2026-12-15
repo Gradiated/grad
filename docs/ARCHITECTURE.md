@@ -6,9 +6,9 @@
 
 The Rust CLI and native HTTP server share `grad-core` for validation, model selection and planning. `grad-runtime` packages Python sources and backend dependency locks. A direct run consumes an immutable local record snapshot and writes its plan, metrics and canonical bundle to the project. Its last complete optimizer checkpoint is retained until publication. Conversion happens only when exporting or serving.
 
-`grad local` starts the Rust server on loopback with a private PostgreSQL cluster or a dedicated database specified by `GRAD_DATABASE_URL`. Local files hold dataset parts and bundles. A Python worker starts on demand for the selected device and uses the same HTTP lease protocol as hosted workers. The server embeds the dashboard and runs the evaluation loop locally.
+`grad local` starts the Rust server on loopback with a private PostgreSQL cluster or a dedicated database specified by `GRAD_DATABASE_URL`. It also starts a private Valkey server unless `REDIS_URL` is set. Local files hold dataset parts and bundles. A Python worker starts on demand for the selected device and uses the same HTTP lease protocol as hosted workers. The server embeds the dashboard and runs the evaluation loop locally.
 
-The CLI and server ship as native binaries. Compose and Helm run the same Rust server with S3-compatible storage, a separate `grad-server worker --kinds eval` process and Python trainers. The TypeScript dashboard is compiled before distribution. The OpenAPI generator and the prior API implementation in `server/api` remain development dependencies for SDK generation and regression tests.
+The CLI and server ship as native binaries. Compose and Helm run the same Rust server with S3-compatible storage, a separate `grad-server worker --kinds eval` process and Python trainers. The TypeScript dashboard is compiled before distribution. The Rust server embeds the published OpenAPI contract. The SDK generator and the Rust record schema generator read the same document.
 
 ## System overview
 
@@ -16,6 +16,7 @@ The CLI and server ship as native binaries. Compose and Helm run the same Rust s
 flowchart TB
     Clients["SDKs (Python · TS · Go · Rust)<br/>CLI · Web UI & Playground"] -->|HTTPS / SSE| API["grad-server (stateless replicas)"]
     API --> PG[("PostgreSQL 17<br/>metadata · queue · usage")]
+    API --> VK[("Valkey<br/>sample streams · worker presence · notifications")]
     API --> S3[("S3-compatible storage<br/>datasets · checkpoints · artifacts")]
 
     Trainers["grad-trainer (GPU workers)<br/>recipes · interactive trainers"] -->|poll / heartbeat| API
@@ -37,7 +38,8 @@ flowchart TB
 ### Storage and state
 - **PostgreSQL 17** is the single source of truth for metadata, the job queue, run event streams, trainer op ordering, and the usage ledger. No ClickHouse, Temporal, or separate broker is required.
 - **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2) stores immutable, content-addressed objects: dataset versions as Parquet segments (`ws/.../datasets/`, [DATASET_STORAGE.md](DATASET_STORAGE.md)), checkpoints (`ws/.../jobs/`), staged uploads (`uploads/`), and released artifact bundles (`artifacts/<workspace>/<sha256>`).
-- **Trainer sessions and stream replay** share PostgreSQL tables across replicas. Short-lived endpoint grants store only a token hash. Each conversation has a renewable lease, and ordered chunks can be read by a different API replica.
+- **Interactive sessions** keep endpoint grant hashes, conversation state, leases and final results in PostgreSQL.
+- **Valkey** shares worker presence, notifications and ordered sample chunks between replicas. Chunk streams expire after 15 minutes of inactivity. Clients can recover the final result from PostgreSQL after expiry. Notifications wake readers early and a timeout triggers a fresh read even if a notification is lost. A single self-hosted API can run without Valkey using bounded process memory.
 
 ### Workers and fair scheduling
 Workers never connect to Postgres or hold S3 credentials - they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.

@@ -302,61 +302,56 @@ async fn run(
     body: Value,
 ) -> Result<Response> {
     let (grant, trainer) = authorize(&state, headers, &path, "runs:write").await?;
+    let session = ["x-grad-session", "x-grad-session-id", "x-session-id"]
+        .iter()
+        .find_map(|k| headers.get(*k).and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // A caller opts into shared history with an explicit session header.
+    // Headerless requests still emit retrievable, independent trajectories.
+    let name = session
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("request_{}", Uuid::new_v4().simple()));
+    if name.len() > 200 {
+        return Err(Problem::invalid("Session name too long."));
+    }
+    let mut turn = Turn::new(protocol, &trainer, &grant, &body, &name, path.seq)?;
+    let busy = || {
+        Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "busy",
+            "Busy",
+            "Sampling capacity reached or this session already has an active turn.",
+        )
+    };
+    // Never queue behind a long-running generation, or consume a sampling
+    // slot while another replica owns the same conversation.
+    let (mut lease, rows) = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.store.conversation(&grant.ws, &path.id, &name),
+    )
+    .await
+    .map_err(|_| busy())??
+    .ok_or_else(busy)?;
     let permit = state
         .trainer_cache
         .endpoint
         .slots
         .clone()
         .try_acquire_owned()
-        .map_err(|_| {
-            Problem::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "busy",
-                "Busy",
-                "Sampling capacity reached.",
-            )
-        })?;
-    let session = ["x-grad-session", "x-grad-session-id", "x-session-id"]
-        .iter()
-        .find_map(|k| headers.get(*k).and_then(|v| v.to_str().ok()))
-        .filter(|s| !s.is_empty());
-    let name = session.unwrap_or("default");
-    if name.len() > 200 {
-        return Err(Problem::invalid("Session name too long."));
-    }
-    let mut turn = Turn::new(protocol, &trainer, &grant, &body, name, path.seq)?;
-    let (mut lease, rows) = loop {
-        if let Some(session) = state.store.conversation(&grant.ws, &path.id, name).await? {
-            break session;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+        .map_err(|_| busy())?;
     let mut history = History::from_rows(rows);
-    let mut request = history.prepare(&turn, session.is_some());
-    let mut attempts = 0;
-    let op_id = loop {
-        if path.seq.is_some() {
-            request["request_key"] = Uuid::new_v4().to_string().into();
-        } else {
-            request["seq"] = load(&state, &grant.ws, &path.id).await?["next_seq"].clone();
-        }
-        match operation::enqueue(
-            &state,
-            &grant.ws,
-            &path.id,
-            "sample",
-            path.seq,
-            request.clone(),
-        )
-        .await
-        {
-            Ok((_, Json(op))) => break op["id"].as_str().ok_or_else(Problem::internal)?.to_owned(),
-            Err(e) if path.seq.is_none() && e.status == StatusCode::CONFLICT && attempts < 5 => {
-                attempts += 1
-            }
-            Err(e) => return Err(e),
-        }
-    };
+    let request = history.prepare(&turn, session.is_some());
+    let (_, Json(op)) = operation::enqueue(
+        &state,
+        &grant.ws,
+        &path.id,
+        operation::Submission::Endpoint,
+        path.seq,
+        request,
+    )
+    .await?;
+    let op_id = op["id"].as_str().ok_or_else(Problem::internal)?.to_owned();
     if !turn.streaming() {
         let _slot = permit;
         loop {
@@ -370,29 +365,27 @@ async fn run(
         }
     }
     let stream = async_stream::stream! {
-        let _slot=permit;
-        let mut offset=0;
-        for event in turn.start(){yield Ok::<_,Infallible>(event);}
+        let _slot = permit;
+        let mut replay = worker::Replay::new(op);
+        let mut offset = 0;
+        for event in turn.start() { yield Ok::<_, Infallible>(event); }
         loop {
-            if lease.renew().await.is_err(){yield Ok(protocol.stream_error());break}
-            let op=state.store.trainer_op(&grant.ws,&path.id,&op_id).await;
-            let Ok(op)=op else {yield Ok(protocol.stream_error());break};
-            let Ok(entries)=state.store.trainer_chunks(&grant.ws,&path.id,&op_id,offset).await else{yield Ok(protocol.stream_error());break};
-            let count=entries.len();
+            if lease.renew().await.is_err() { yield Ok(protocol.stream_error()); break }
+            let Ok((entries, terminal)) = replay.poll(&state, &grant.ws, &path.id, &op_id, offset).await else {
+                yield Ok(protocol.stream_error());
+                break;
+            };
             for entry in entries {
-                offset+=1;
-                for event in turn.delta(&entry){yield Ok(event);}
+                offset += 1;
+                for event in turn.delta(&entry) { yield Ok(event); }
             }
-            if count==128 {continue}
-            if operation::finished(&op){
-                let finished=finish(&state,&op,&mut turn,&mut history,&mut lease).await;
-                match finished {
-                    Ok(reply)=> for event in turn.end(&reply){yield Ok(event);},
-                    Err(_)=>yield Ok(protocol.stream_error()),
+            if let Some(op) = terminal {
+                match finish(&state, &op, &mut turn, &mut history, &mut lease).await {
+                    Ok(reply) => for event in turn.end(&reply) { yield Ok(event); },
+                    Err(_) => yield Ok(protocol.stream_error()),
                 }
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
         }
     };
     Ok((

@@ -1,4 +1,4 @@
-"""A tiny OpenAI-compatible inference service for the ``grad-dev-inference`` pane of ``grad local up`` (CPU, try-it-out only).
+"""A tiny OpenAI-compatible inference service for the development models (CPU, try-it-out only).
 
 It serves ``POST /v1/chat/completions`` to the eval worker under the names grad's evals use
 (docs/SELF_HOSTING.md, "Eval workers"):
@@ -156,7 +156,7 @@ def _need_chat_model(model_id: str, what: str, *, allow_legacy: bool = False) ->
             "model_not_found",
             f"{what} is not served here: the dev inference service serves {', '.join(allowed)}, {JUDGE_ID} and "
             "LoRA or merged artifacts trained on them. For larger or other models, point GRAD_INFERENCE_BASE_URL at "
-            "your own OpenAI-compatible server (vLLM, SGLang) before `grad local up`.",
+            "your own OpenAI-compatible server (vLLM, SGLang) before starting the eval worker.",
         )
 
 

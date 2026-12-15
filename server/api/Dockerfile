@@ -25,6 +25,7 @@ COPY sdks/rust sdks/rust
 COPY sdks/python/grad/validators.py sdks/python/grad/_errors.py sdks/python/grad/
 COPY cli cli
 COPY core core
+COPY tests/harness tests/harness
 COPY server/api/migrations server/api/migrations
 COPY server/store server/store
 COPY server/trainer/Cargo.toml server/trainer/build.rs server/trainer/requirements-*.lock server/trainer/
@@ -33,7 +34,7 @@ COPY server/trainer/src server/trainer/src
 COPY server/rust server/rust
 COPY --from=ui /src/server/ui/dist server/ui/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    GRAD_UI_ASSETS=/src/server/ui/dist cargo build --locked --release --bin grad-server
+    GRAD_UI_ASSETS=/src/server/ui/dist cargo build --locked --release --bin grad-server --features grad-server/kms
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

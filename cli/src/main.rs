@@ -56,7 +56,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor { project_name } => doctor::doctor(ctx, &project_name).await,
+        Command::Doctor => doctor::doctor(ctx).await,
         Command::Local {
             action: Some(action),
             ..
@@ -168,14 +168,16 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
             }
             if json_requested {
                 let msg = e.render().to_string();
-                let first = msg
-                    .lines()
-                    .next()
-                    .unwrap_or("")
+                // Clap puts missing argument names on the following lines.
+                let detail = msg
                     .trim_start_matches("error: ")
-                    .to_string();
+                    .lines()
+                    .take_while(|line| !line.trim().is_empty())
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 print_error(
-                    &CliError::usage(first).hint("Run with --help for usage."),
+                    &CliError::usage(detail).hint("Run with --help for usage."),
                     true,
                 );
                 return ExitCode::from(output::EXIT_USAGE as u8);

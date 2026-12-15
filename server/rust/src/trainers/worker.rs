@@ -124,6 +124,7 @@ async fn next(
 ) -> Result<Json<Value>> {
     bind(worker, &mut body)?;
     let end = operation::deadline(body["wait_s"].as_f64().unwrap_or(20.))?;
+    let mut updates = state.store.updates(&id);
     loop {
         let mut reply = state
             .store
@@ -138,7 +139,12 @@ async fn next(
             hydrate(&state, &id, &body, &mut reply["op"]).await?;
             return Ok(Json(reply));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        updates
+            .wait(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500)),
+            )
+            .await;
     }
 }
 
@@ -267,6 +273,55 @@ async fn chunks(
     Ok(Json(json!({"accepted":accepted})))
 }
 
+/// Poll the replay buffer independently of the durable operation. The final
+/// read must happen *after* observing completion so the last delta isn't lost.
+pub(super) struct Replay {
+    row: Value,
+    check_at: Instant,
+    delay: Duration,
+}
+
+impl Replay {
+    pub(super) fn new(row: Value) -> Self {
+        Self {
+            row,
+            check_at: Instant::now() + Duration::from_millis(250),
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub(super) async fn poll(
+        &mut self,
+        state: &AppState,
+        ws: &str,
+        id: &str,
+        op: &str,
+        after: i32,
+    ) -> Result<(Vec<Value>, Option<Value>)> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        if Instant::now() >= self.check_at && !operation::finished(&self.row) {
+            self.row = state.store.trainer_op(ws, id, op).await?;
+            self.check_at = Instant::now() + Duration::from_millis(250);
+        }
+        let entries = match state.store.trainer_chunks(ws, id, op, after).await {
+            Ok(entries) => entries,
+            // A cache outage can interrupt deltas, but the client must still
+            // receive the complete sample stored by the worker.
+            Err(StoreError::Valkey) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if !entries.is_empty() {
+            self.delay = Duration::ZERO;
+            return Ok((entries, None));
+        }
+        let terminal = operation::finished(&self.row).then(|| self.row.take());
+        self.delay = (self.delay * 2).clamp(Duration::from_millis(30), Duration::from_millis(150));
+        Ok((entries, terminal))
+    }
+}
+
 pub(super) async fn stream(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
@@ -274,7 +329,7 @@ pub(super) async fn stream(
     headers: HeaderMap,
 ) -> Result<Response> {
     let ws = user.require("runs:read")?.to_owned();
-    let mut row = state.store.trainer_op(&ws, &id, &op).await?;
+    let row = state.store.trainer_op(&ws, &id, &op).await?;
     if row["type"] != "sample" {
         return Err(Problem::invalid(
             "Only sample operations support streaming.",
@@ -287,25 +342,22 @@ pub(super) async fn stream(
         .filter(|n| (0..=32768).contains(n))
         .unwrap_or(0);
     let events = async_stream::stream! {
-        loop{
-            let Ok(entries)=state.store.trainer_chunks(&ws,&id,&op,index).await else {break};
-            let count=entries.len();
+        let mut replay = Replay::new(row);
+        while let Ok((entries, terminal)) = replay.poll(&state, &ws, &id, &op, index).await {
             for entry in entries {
-                index+=1;
-                yield Ok::<_,Infallible>(Event::default().event("delta").id(format!("{index}-0")).data(entry.to_string()));
+                index += 1;
+                yield Ok::<_, Infallible>(Event::default().event("delta").id(format!("{index}-0")).data(entry.to_string()));
             }
-            if count==128 {continue}
-            if operation::finished(&row){
-                let frame=if row["status"]=="failed" {Event::default().event("error").data(row["error"].to_string())}else{
-                    if operation::resolve(&state,&mut row).await.is_err(){break}
+            if let Some(mut row) = terminal {
+                let frame = if row["status"] == "failed" {
+                    Event::default().event("error").data(row["error"].to_string())
+                } else {
+                    if operation::resolve(&state, &mut row).await.is_err() { break }
                     Event::default().event("done").data(row.to_string())
                 };
                 yield Ok(frame);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let Ok(next)=state.store.trainer_op(&ws,&id,&op).await else {break};
-            row=next;
         }
     };
     Ok((

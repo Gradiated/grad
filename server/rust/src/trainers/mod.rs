@@ -98,13 +98,19 @@ fn number(input: &Value, key: &str, min: i32, max: i32, default: Option<i32>) ->
 }
 
 fn fields(input: &Value, allowed: &[&str]) -> Result<()> {
-    if !input
+    let object = input
         .as_object()
-        .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
-    {
-        return Err(Problem::invalid(
-            "Expected an object with supported trainer fields.",
-        ));
+        .ok_or_else(|| Problem::invalid("Expected a JSON object."))?;
+    if let Some(key) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        let field: String = key.chars().take(80).collect();
+        let hint = if allowed.is_empty() {
+            "This operation accepts no additional fields.".to_owned()
+        } else {
+            format!("Supported fields are {}.", allowed.join(", "))
+        };
+        return Err(Problem::invalid(format!(
+            "Unknown trainer field {field:?}. {hint}"
+        )));
     }
     Ok(())
 }
@@ -117,7 +123,7 @@ fn enrich(state: &AppState, mut trainer: Value) -> Value {
             }
         }
     }
-    trainer
+    crate::console::Resource::Trainer.decorate(trainer)
 }
 
 async fn load(state: &AppState, ws: &str, id: &str) -> Result<Value> {
@@ -408,25 +414,4 @@ async fn release(
             .trainer_snapshots(user.require("runs:write")?, &id, Some(seq))
             .await?,
     ))
-}
-
-pub(crate) struct Maintenance(tokio::task::JoinHandle<()>);
-
-impl Drop for Maintenance {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-pub(crate) fn start_maintenance(store: grad_store::Store) -> Maintenance {
-    Maintenance(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if let Err(e) = store.maintain_trainers().await {
-                eprintln!("Trainer maintenance failed: {e}");
-            }
-        }
-    }))
 }

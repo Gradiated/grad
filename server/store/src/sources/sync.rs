@@ -1,7 +1,13 @@
 use super::*;
 use deadpool_postgres::tokio_postgres::Transaction;
 
-async fn enqueue(tx: &Transaction<'_>, ws: &str, id: &str, mut spec: Value) -> Result<String> {
+async fn enqueue(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+    mut spec: Value,
+    max_attempts: i32,
+) -> Result<String> {
     let source=tx.query_one("SELECT j.provider,j.dataset_id,d.name,j.pending_full FROM grad_sources j JOIN grad_datasets d ON d.id=j.dataset_id
         WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE OF j",&[&ws,&id]).await?;
     let explicit =
@@ -14,7 +20,7 @@ async fn enqueue(tx: &Transaction<'_>, ws: &str, id: &str, mut spec: Value) -> R
     let payload = json!({"dataset_id":source.try_get::<_,&str>(1)?,"dataset":source.try_get::<_,&str>(2)?,"source":spec,"connector":"auto"});
     let job = new_id("imp");
     tx.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
-        VALUES($1,$2,'import','queued',3,$3,now(),now())",&[&job,&ws,&payload]).await?;
+        VALUES($1,$2,'import','queued',$4,$3,now(),now())",&[&job,&ws,&payload,&max_attempts]).await?;
     tx.execute("UPDATE grad_sources SET sync_job_id=$2,pending_full=pending_full AND NOT $3,updated_at=now() WHERE id=$1",&[&id,&job,&full]).await?;
     Ok(job)
 }
@@ -80,7 +86,14 @@ impl Store {
                 .await?
                 .is_some_and(|job| job.active)
             {
-                enqueue(&tx, row.try_get(1)?, id, json!({"scheduled":true})).await?;
+                enqueue(
+                    &tx,
+                    row.try_get(1)?,
+                    id,
+                    json!({"scheduled":true}),
+                    self.policy.max_attempts,
+                )
+                .await?;
             }
             tx.execute("UPDATE grad_sources SET next_sync_at=$2::text::timestamptz,updated_at=now() WHERE id=$1",&[&id,&next]).await?;
         }
@@ -133,7 +146,11 @@ impl Store {
                     .transpose()?;
                 tx.execute("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,next_sync_at=$2::text::timestamptz WHERE id=$1",&[&id,&next]).await?;
             }
-            (enqueue(&tx, ws, id, options).await?, "queued", None)
+            (
+                enqueue(&tx, ws, id, options, self.policy.max_attempts).await?,
+                "queued",
+                None,
+            )
         };
         tx.commit().await?;
         drop(client);
@@ -186,6 +203,7 @@ pub(crate) async fn finish_sync(
     payload: &Value,
     req: &Value,
     status: &str,
+    max_attempts: i32,
 ) -> Result<()> {
     let source = &payload["source"];
     if source["kind"] != "provider" || status == "queued" {
@@ -211,7 +229,7 @@ pub(crate) async fn finish_sync(
              next_sync_at=CASE WHEN consecutive_failures>0 THEN $4::text::timestamptz ELSE next_sync_at END,
              consecutive_failures=0,updated_at=now() WHERE id=$1",&[&id,&watermark,&traces,&schedule]).await?;
         if summary["sync"]["has_more"] == true && summary["sync"]["capped_rows"] == 0 {
-            enqueue(tx, ws, id, source.clone()).await?;
+            enqueue(tx, ws, id, source.clone(), max_attempts).await?;
             return Ok(());
         }
     } else if req["status"] == "abandoned" && req["error_code"] == "source_dataset_busy" {
@@ -236,7 +254,7 @@ pub(crate) async fn finish_sync(
         }
     }
     if row.try_get::<_, bool>(0)? {
-        enqueue(tx, ws, id, json!({"full":true})).await?;
+        enqueue(tx, ws, id, json!({"full":true}), max_attempts).await?;
     }
     Ok(())
 }

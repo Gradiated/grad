@@ -90,7 +90,9 @@ impl Store {
     ) -> Result<(String, bool)> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let created = Self::insert_eval(&tx, workspace, config, key, digest).await?;
+        let created = self
+            .insert_eval(&tx, workspace, config, key, digest)
+            .await?;
         if !created.1 && config["mode"] != "env" {
             self.check_admission(&tx, workspace, "eval").await?;
         }
@@ -99,6 +101,7 @@ impl Store {
     }
 
     pub(crate) async fn insert_eval(
+        &self,
         tx: &Transaction<'_>,
         workspace: &str,
         config: &Value,
@@ -112,8 +115,8 @@ impl Store {
             "queued"
         };
         let inserted=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,payload)
-            VALUES($1,$2,'eval',$3,3,$4,$5,now(),now(),coalesce($6,'{}'::jsonb)) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
-            &[&id,&workspace,&status,&key,&digest,&config.get("billing")]).await?;
+            VALUES($1,$2,'eval',$3,$7,$4,$5,now(),now(),coalesce($6,'{}'::jsonb)) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
+            &[&id,&workspace,&status,&key,&digest,&config.get("billing"),&self.policy.max_attempts]).await?;
         if inserted == 0 {
             let row=tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='eval' AND request_hash=$3",
                 &[&workspace,&key,&digest]).await?.ok_or(StoreError::Conflict)?;

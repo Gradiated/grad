@@ -3,7 +3,7 @@
 Prerequisites:
   1. Docker running locally.
   2. For registry push/load/eval (omit --dry-run):
-       grad local up
+       grad local up -d
        export GRADIATED_PROFILE=local
        export INFERENCE_URL=http://127.0.0.1:8000/v1
 

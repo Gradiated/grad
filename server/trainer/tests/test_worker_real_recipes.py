@@ -1,4 +1,4 @@
-"""End to end on real code paths: server/api process + TrainerWorker + the torch recipes.
+"""End to end on real code paths: grad-server process + TrainerWorker + the torch recipes.
 
 Imports a JSONL upload through the connectors, trains SFT on a tiny local Qwen3, downloads the
 artifact through the public API, verifies its checksum and loads it with peft.
