@@ -7,7 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.5.0] - 2026-12-15
+
 - The Rust CLI and server ship with the dashboard and Valkey. Local training uses Python. No Docker or Node.js installation is needed.
+- Train directly from a file with `grad train --local`. Preview the plan, choose a device, resume from a checkpoint and export the result without a server or login.
+- Local workers can use Apple Metal, NVIDIA CUDA or AMD ROCm for training and interactive sessions.
 - `grad local` runs natively and installs PostgreSQL on first use. Use `grad local up -d` for background mode. Existing Compose volumes stay separate. See the [upgrade notes](docs/SELF_HOSTING.md#local-stack).
 - Configure shared Valkey for multi-replica stream replay and worker presence. PostgreSQL retains sessions and final results.
 - The internal TypeScript auth package has been retired. Services using it as a Git dependency should keep their previous pin until they migrate.

@@ -251,9 +251,10 @@ jobs:
         continue-on-error: ${{ env.BOOTSTRAP_TOKEN != '' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # The CLI depends on the exact grad-sdk version, so grad-sdk goes first. cargo waits for
-      # each crate to reach the index before returning. --allow-dirty is for the copied LICENSE.
+      # The CLI depends on the other three crates at this exact version.
+      # --allow-dirty is for the copied LICENSE.
       - name: Publish
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.BOOTSTRAP_TOKEN }}
         run: |
@@ -261,10 +262,49 @@ jobs:
           cp LICENSE cli/
           cp LICENSE core/
           cp LICENSE server/trainer/
-          cargo publish --locked --allow-dirty -p grad-sdk
-          cargo publish --locked --allow-dirty -p grad-core
-          cargo publish --locked --allow-dirty -p grad-runtime
-          cargo publish --locked --allow-dirty -p grad-cli
+          # A new crate needs its first publish before Trusted Publishing can
+          # take over. On bootstrap or retry, verify any existing archive.
+          version="${GITHUB_REF_NAME#v}"
+          index="$RUNNER_TEMP/crate-index"
+          # Only temporary lookup errors (exit 75) can be retried after a failed upload.
+          published_checksum() {
+            local status
+            status=$(curl -sS --retry 3 --max-time 15 --retry-max-time 30 -H 'Cache-Control: no-cache' \
+              -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 75
+            case "$status" in
+              404) return 0 ;;
+              408|429|5??) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 75 ;;
+              200) jq -r --arg version "$version" '
+                select(.vers == $version) |
+                if .yanked then error("crate version was yanked") else .cksum end
+              ' "$index" ;;
+              *) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 1 ;;
+            esac
+          }
+
+          for crate in grad-sdk grad-core grad-runtime grad-cli; do
+            checksum=$(published_checksum "$crate")
+            if [[ -z "$checksum" ]]; then
+              if cargo publish --locked --allow-dirty -p "$crate"; then
+                continue
+              fi
+              # Allow time for a concurrent upload to reach the sparse index.
+              for delay in 2 4 8 16 32; do
+                sleep "$delay"
+                if checksum=$(published_checksum "$crate"); then
+                  if [[ -n "$checksum" ]]; then break; fi
+                elif [[ $? -ne 75 ]]; then
+                  exit 1
+                fi
+              done
+              if [[ -z "$checksum" ]]; then
+                echo "Publish failed and $crate $version could not be confirmed in the crates.io index." >&2
+                exit 1
+              fi
+            fi
+            cargo package --locked --allow-dirty --no-verify -p "$crate"
+            echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
+          done
 
   go:
     name: Tag the Go module

@@ -322,7 +322,7 @@ jobs:
 
   rust:
     name: Rust server, SDK and CLI (coverage gate)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Match the Linux release toolchain for musl and Valkey.
     permissions:
       contents: read
       id-token: write # Codecov OIDC upload
