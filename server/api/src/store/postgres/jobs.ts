@@ -498,12 +498,14 @@ export const createJobRepository = (
               portable: w.capabilities?.includes("portable_sft_v1"),
             }))
         : [];
-    const interactive =
-      fallback && kinds.includes("trainer")
-        ? (await workers.listOnline("trainer", now)).filter(
-            (w) => !w.capabilities?.includes("portable_sft_v1"),
-          )
-        : [];
+    let interactiveMemory = -1;
+    if (fallback && kinds.includes("trainer")) {
+      const leased = await listLeasedWorkerIds(db, now);
+      for (const w of await workers.listOnline("trainer", now)) {
+        if (!leased.has(w.id) && !w.capabilities?.includes("portable_sft_v1"))
+          interactiveMemory = Math.max(interactiveMemory, w.gpuMemoryGb ?? -1);
+      }
+    }
 
     const params = [
       [...kinds],
@@ -514,7 +516,7 @@ export const createJobRepository = (
       [...(capabilities ?? [])],
       now.toISOString(),
       JSON.stringify(training),
-      Math.max(-1, ...interactive.map((w) => w.gpuMemoryGb ?? -1)),
+      interactiveMemory,
       portableModels(),
     ];
     const kindsKey = [...kinds].sort().join(",");
@@ -782,7 +784,7 @@ export const createJobRepository = (
     ).map((r) => toJob(r)),
   seeWorker: (worker) => workers.seeWorker(worker),
   touchWorker: (id, now) => workers.touchWorker(id, now),
-  queueSnapshot: async (kind, ids, now) => {
+  queueSnapshot: async (kind, ids, now, sftModel) => {
     const shares = await db.query(
       `SELECT workspace_id,
               count(*) FILTER (WHERE status = 'queued' AND waiting_on IS NULL)::int AS queued,
@@ -792,21 +794,25 @@ export const createJobRepository = (
        GROUP BY workspace_id`,
       [kind],
     );
+    const leasedWorkerIds = await listLeasedWorkerIds(db, now);
+    const online = await workers.listOnline(kind, now, leasedWorkerIds);
+    const portable = online
+      .filter((w) => w.capabilities?.includes("portable_sft_v1"))
+      .map((w) => w.gpuMemoryGb);
+    const models = portable.length ? portableModels() : [];
     const ranks =
       ids.length === 0
         ? []
         : await db.query(
-            `SELECT j.id, (
+            `SELECT j.id, ${models.length ? portableRun("j", "$2") : "false"} AS portable, (
                SELECT count(*)::int FROM grad_jobs o
                WHERE o.kind = j.kind AND o.status = 'queued' AND o.waiting_on IS NULL
                  AND o.workspace_id = j.workspace_id
                  AND (o.created_at, o.id COLLATE "C") < (j.created_at, j.id COLLATE "C")
              ) AS rank
              FROM grad_jobs j WHERE j.id = ANY($1::text[])`,
-            [[...ids]],
+            models.length ? [[...ids], models] : [[...ids]],
           );
-    const leasedWorkerIds = await listLeasedWorkerIds(db, now);
-    const online = await workers.listOnline(kind, now, leasedWorkerIds);
 
     return {
       shares: shares.map((r) => ({
@@ -821,8 +827,15 @@ export const createJobRepository = (
       ranks: Object.fromEntries(
         ranks.map((r) => [String(r.id), Number(r.rank)]),
       ),
+      portableGpusByJob: Object.fromEntries(
+        ranks.filter((r) => r.portable).map((r) => [String(r.id), portable]),
+      ),
       workerGpus: online
-        .filter((w) => !w.capabilities?.includes("portable_sft_v1"))
+        .filter(
+          (w) =>
+            !w.capabilities?.includes("portable_sft_v1") ||
+            (sftModel && models.includes(sftModel)),
+        )
         .map((w) => w.gpuMemoryGb),
       cpuWorkers: online.filter((w) => w.device === "cpu").length,
     };

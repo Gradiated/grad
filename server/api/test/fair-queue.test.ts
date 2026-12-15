@@ -143,6 +143,23 @@ describe("fair claims (store)", () => {
       capabilities: ["dataset_provider_snapshots", "portable_sft_v1"],
       now: clock.now(),
     });
+    const snapshot = await store.jobs.queueSnapshot(
+      "train",
+      [tiny.id, other.id],
+      clock.now(),
+    );
+    expect(snapshot.workerGpus).toEqual([]);
+    expect(snapshot.portableGpusByJob).toEqual({ [tiny.id]: [8] });
+    expect(
+      (
+        await store.jobs.queueSnapshot(
+          "train",
+          [],
+          clock.now(),
+          "test/tiny-qwen3",
+        )
+      ).workerGpus,
+    ).toEqual([8]);
     expect((await claim("cpu", cpu))?.id).toBe(other.id);
     expect(await demand()).toBe(1);
     expect(await claim("cpu", cpu)).toBeNull();

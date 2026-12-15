@@ -5135,6 +5135,7 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
     assert!(std::fs::read_to_string(sb.path("docker.log"))
         .unwrap()
         .contains("stop grad-trainer-gpu"));
+    expect(&up("cuda:2"), 0);
     for (stage, message) in [
         ("grad_trainer.devices", "probe failed"),
         ("up -d --no-deps grad-trainer-gpu", "failed to start"),
@@ -5147,7 +5148,8 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         let failed = up("rocm");
         assert_ne!(failed.code, 0);
         assert!(failed.stderr.contains(message), "{}", failed.stderr);
-        assert!(!overlay.exists());
+        assert_eq!(std::fs::read_to_string(&overlay).unwrap(), cuda);
+        assert!(!dir.join("device.next.yaml").exists());
     }
     expect(&up("cuda:-2"), 2);
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {

@@ -2077,10 +2077,10 @@ def main() -> None:
     active = None
     if marker:
         generation = os.environ["GRAD_LOCAL_WORKER_GENERATION"]
-        active = Path(marker).with_name("active")
-        active.write_text(str(os.getpid()))
+        active = Path(marker).with_name("active").open("a")
+        fcntl.flock(active, fcntl.LOCK_EX)
         if not Path(marker).exists() or Path(marker).read_text() != generation:
-            active.unlink(missing_ok=True)
+            active.close()
             return
 
         parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
@@ -2105,7 +2105,7 @@ def main() -> None:
         sys.exit(worker.serve_forever())
     finally:
         if active:
-            active.unlink(missing_ok=True)
+            active.close()
 
 
 if __name__ == "__main__":

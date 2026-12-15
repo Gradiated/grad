@@ -47,6 +47,11 @@ docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
 
 With the AMD Kubernetes device plugin, set `workers.train.gpuResource=amd.com/gpu`,
 `workers.train.image.tag=<your-version>-rocm` and `workers.train.kinds=[train]`.
+If the runtime preserves host device ownership, set
+`workers.train.supplementalGroups` to the numeric group IDs for `/dev/kfd`
+and the allocated render nodes. Run `stat -c %g /dev/kfd /dev/dri/renderD* | sort -u`
+on the worker nodes and use the distinct device GIDs, for example `[44, 108]`.
+Use nodes with consistent device groups in each pool.
 Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
 submitting work. Keep a general worker for other recipes or interactive sessions.
 The server matches workers locally. Neither path requires a cloud autoscaler.

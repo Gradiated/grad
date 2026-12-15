@@ -667,6 +667,7 @@ dependencies = [
  "ratatui",
  "reqwest",
  "rpassword",
+ "rustix",
  "serde",
  "serde_json",
  "serde_norway",

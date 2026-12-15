@@ -128,7 +128,7 @@ export const createRunPlanner = (
       20,
     );
     if (active.length > 0) plan.warnings.unshift(sameNameWarning(active));
-    const cpuOnly = await cpuOnlyWarning(plan);
+    const cpuOnly = await cpuOnlyWarning(plan, request.recipe.kind === "sft");
     if (cpuOnly) plan.warnings.push(cpuOnly);
     if (request.recipe.loggers) {
       plan.resolved_config.loggers = await resolveLoggers(workspaceId, request);
@@ -220,6 +220,7 @@ export const createRunPlanner = (
    */
   const cpuOnlyWarning = async (
     plan: PlanRunResponse,
+    sft: boolean,
   ): Promise<string | null> => {
     const need = plan.min_gpu_memory_gb;
     if (need === null || need <= CPU_TRAINABLE_GB) return null;
@@ -227,6 +228,7 @@ export const createRunPlanner = (
       "train",
       [],
       clock.now(),
+      sft ? plan.resolved_config.model : undefined,
     );
     if (workerGpus.length === 0 || cpuWorkers < workerGpus.length) return null;
     const model = plan.resolved_config.model;

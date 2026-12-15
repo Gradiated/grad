@@ -51,6 +51,9 @@ spec:
       terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
       securityContext:
         {{- include "grad.podSecurity" (list 10001) | nindent 8 }}
+        {{- with $w.supplementalGroups }}
+        supplementalGroups: {{ toJson . }}
+        {{- end }}
       {{- with $w.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

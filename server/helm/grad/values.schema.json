@@ -872,6 +872,11 @@
             "tag"
           ]
         },
+        "supplementalGroups": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+        },
         "gpuResource": {
           "type": "string",
           "enum": ["nvidia.com/gpu", "amd.com/gpu"],

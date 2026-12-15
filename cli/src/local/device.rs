@@ -38,18 +38,19 @@ fn directory(args: &ComposeArgs) -> CliResult<PathBuf> {
     )))
 }
 
+// A process-held lock disappears on every exit, including watchdog exits.
+#[cfg(unix)]
 fn alive(dir: &Path) -> bool {
-    let Ok(pid) = fs::read_to_string(dir.join("active")) else {
+    use rustix::fs::{flock, FlockOperation};
+    let Ok(file) = fs::File::open(dir.join("active")) else {
         return false;
     };
-    pid.parse::<u32>().is_ok_and(|id| {
-        id > 1
-            && std::process::Command::new("/bin/kill")
-                .args(["-0", &id.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-    })
+    flock(file, FlockOperation::NonBlockingLockShared) == Err(rustix::io::Errno::WOULDBLOCK)
+}
+
+#[cfg(not(unix))]
+fn alive(_: &Path) -> bool {
+    false
 }
 
 pub(super) fn native_running(args: &ComposeArgs) -> CliResult<bool> {
@@ -157,6 +158,11 @@ pub(super) async fn metal(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    if attached {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
     Ok(())
 }
 
@@ -262,8 +268,9 @@ pub(super) async fn docker(
     } else {
         "train,trainer"
     };
-    fs::write(&path, format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n"))?;
-    files.push(path.clone());
+    let staged = dir.join("device.next.yaml");
+    fs::write(&staged, format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n"))?;
+    files.push(staged.clone());
     let mut probe = compose(args, files);
     probe
         .envs(env.iter().cloned())
@@ -280,7 +287,7 @@ pub(super) async fn docker(
     ]);
     if !probe.stdout(Stdio::null()).status().await?.success() {
         files.pop();
-        fs::remove_file(&path)?;
+        fs::remove_file(&staged)?;
         return Err(CliError::general("gpu_probe", "GPU container probe failed"));
     }
     let mut up = compose(args, files);
@@ -288,12 +295,15 @@ pub(super) async fn docker(
         .args(["up", "-d", "--no-deps", "grad-trainer-gpu"]);
     if !up.stdout(Stdio::null()).status().await?.success() {
         files.pop();
-        fs::remove_file(&path)?;
+        fs::remove_file(&staged)?;
         return Err(CliError::general(
             "gpu_start",
             "GPU trainer failed to start",
         ));
     }
+    fs::rename(staged, &path)?;
+    files.pop();
+    files.push(path);
     Ok(())
 }
 
@@ -345,12 +355,15 @@ fi
     fs::write(&marker, "active").unwrap();
     let active = dir.join("active");
     fs::write(&active, std::process::id().to_string()).unwrap();
+    assert!(!alive(&dir));
+    let lock = fs::File::open(&active).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     assert!(alive(&dir));
     let finished = tokio::spawn(async move {
         while marker.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        fs::remove_file(active).unwrap();
+        drop(lock);
     });
     drain(&dir).await.unwrap();
     assert!(!alive(&dir));
@@ -392,13 +405,16 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
             test "$GRAD_WORKER_KINDS" = train
             test "$GRAD_LOCAL_STORAGE_PORT" = 18786
             test "$(cat "$GRAD_LOCAL_WORKER_MARKER")" = "$GRAD_LOCAL_WORKER_GENERATION"
-            active="$(dirname "$GRAD_LOCAL_WORKER_MARKER")/active"
-            printf %s $$ > "$active"
-            for i in $(seq 1 200); do
-              [ -f "$GRAD_LOCAL_WORKER_MARKER" ] || break
-              sleep 0.05
-            done
-            rm "$active""#,
+            exec python3 -c '
+import fcntl, os, pathlib, time
+marker = pathlib.Path(os.environ["GRAD_LOCAL_WORKER_MARKER"])
+with marker.with_name("active").open("w") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    print(os.getpid(), file=f, flush=True)
+    for _ in range(200):
+        if not marker.exists(): break
+        time.sleep(0.05)
+' "#,
             ),
         ] {
             let path = root.join(name);
@@ -425,13 +441,9 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
     };
     let keys = ensure_keys("local", "http://localhost").unwrap();
     let pid = directory(&args).unwrap().join("active");
-    metal(&args, &[], DEFAULT_PORTS, &keys, false)
-        .await
-        .unwrap();
+    metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     let first = fs::read_to_string(&pid).unwrap();
-    metal(&args, &[], DEFAULT_PORTS, &keys, false)
-        .await
-        .unwrap();
+    metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     assert_eq!(fs::read_to_string(&pid).unwrap(), first);
     assert!(native_running(&args).unwrap());
     stop_native(&args).await.unwrap();
