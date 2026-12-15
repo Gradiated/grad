@@ -4,11 +4,20 @@ use crate::{Store, StoreError};
 use serde_json::Value;
 use std::future::Future;
 
+// Fetch one extra row to distinguish an exact count from a lower bound.
+const SAMPLE_LIMIT: i64 = 10_000;
+
 #[derive(Clone, Copy)]
 pub struct UsageBacklog {
     pub oldest_seconds: f64,
     pub pending: i64,
     pub parked: i64,
+}
+
+impl UsageBacklog {
+    pub fn complete(self) -> bool {
+        self.pending <= SAMPLE_LIMIT && self.parked <= SAMPLE_LIMIT
+    }
 }
 
 impl Store {
@@ -21,11 +30,18 @@ impl Store {
             .await?;
         let row = tx
             .query_one(
-                "SELECT greatest(0,extract(epoch FROM now()-min(u.created_at)))::float8,
-                    count(*), (SELECT count(*) FROM grad_usage WHERE parked_at IS NOT NULL)
-             FROM grad_usage_export c JOIN grad_usage u ON (u.txid,u.seq)>(c.txid,c.seq)
-             WHERE c.name='cloud' AND u.billed_by='grad'",
-                &[],
+                "WITH pending AS (
+                    SELECT created_at FROM grad_usage
+                    WHERE billed_by='grad' AND (txid,seq) > (
+                        SELECT txid,seq FROM grad_usage_export WHERE name='cloud'
+                    )
+                    ORDER BY txid,seq LIMIT $1
+                 ), parked AS (
+                    SELECT 1 FROM grad_usage WHERE parked_at IS NOT NULL LIMIT $1
+                 )
+                 SELECT greatest(0,extract(epoch FROM now()-min(created_at)))::float8,
+                        count(*), (SELECT count(*) FROM parked) FROM pending",
+                &[&(SAMPLE_LIMIT + 1)],
             )
             .await?;
         tx.commit().await?;

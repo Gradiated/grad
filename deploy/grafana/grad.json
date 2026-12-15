@@ -580,7 +580,7 @@
       "type": "stat",
       "id": 9,
       "title": "Last tick",
-      "description": "Seconds since the maintenance loop (lease expiry, gauges, usage, syncs) last finished a tick; it runs every 15 s.",
+      "description": "Seconds since both job and trainer maintenance last succeeded in one tick.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3180,7 +3180,7 @@
       "type": "timeseries",
       "id": 56,
       "title": "Usage push lag and backlog",
-      "description": "Cloud: age of the oldest ledger row not yet pushed to billing, and the rows waiting.",
+      "description": "Age of the oldest sampled event and the number of pending rows. At 10,001 rows both values are lower bounds.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3466,7 +3466,7 @@
       "type": "timeseries",
       "id": 61,
       "title": "Price list age",
-      "description": "The oldest price confirmation across replicas. An infinite age means at least one replica has never loaded prices. New work requires prices confirmed within 24 hours.",
+      "description": "The oldest successful price confirmation and the number of replicas still waiting for their first one. New work requires prices confirmed within 24 hours.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3484,8 +3484,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "refId": "A",
-          "expr": "max(grad_price_list_age_seconds{namespace=~\"$namespace\"})",
-          "legendFormat": "oldest replica (s)",
+          "expr": "max(grad_price_list_age_seconds{namespace=~\"$namespace\"} < +Inf)",
+          "legendFormat": "oldest replica",
           "range": true,
           "instant": false
         },
@@ -3503,7 +3503,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "s",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
@@ -3514,7 +3514,20 @@
             }
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "unconfirmed replicas"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {

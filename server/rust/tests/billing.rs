@@ -100,6 +100,7 @@ async fn exercise(url: String) {
     .unwrap();
     let store = grad_store::Store::connect_lazy(&url).unwrap();
     let backlog = store.usage_backlog().await.unwrap();
+    assert!(backlog.complete());
     assert_eq!(backlog.pending, 2);
     assert!(backlog.oldest_seconds >= 7200.);
     let temp = tempfile::tempdir().unwrap();
@@ -260,7 +261,7 @@ async fn exercise(url: String) {
     assert!(degraded.contains("grad_jobs_open{"));
     assert!(degraded.contains("grad_price_list_confirmed 1"));
     assert!(!degraded.contains("grad_usage_export_lag_seconds"));
-    assert!(degraded.contains("grad_usage_backlog_sample_up 0"));
+    assert!(degraded.contains("grad_usage_backlog_sample_complete 0"));
     db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
         .await
         .unwrap();
@@ -282,8 +283,7 @@ async fn exercise(url: String) {
             .parse::<f64>()
             .unwrap()
     };
-    db.batch_execute("ROLLBACK").await.unwrap();
-    assert_eq!(metric("grad_usage_backlog_sample_up "), 1.);
+    assert_eq!(metric("grad_usage_backlog_sample_complete "), 1.);
     assert_eq!(metric("grad_price_list_confirmed "), 1.);
     assert!(metric("grad_price_list_age_seconds ").is_finite());
     assert!(metric("grad_price_list_age_seconds ") > 0.);
@@ -291,6 +291,18 @@ async fn exercise(url: String) {
     assert_eq!(metric("grad_usage_export_pending_rows "), 2.);
     assert_eq!(metric("grad_usage_parked_rows "), 1.);
     assert!(metric("grad_usage_export_lag_seconds ") >= 0.);
+    // Bound a large backlog without dropping its lag signal. The row with
+    // the oldest timestamp is in the first export batch.
+    store.client().await.unwrap().batch_execute("INSERT INTO grad_usage (workspace_id,kind,idempotency_key,ref_id,attempt,tokens,tokens_from,tokens_through,cost_usd,
+        price_version,created_at,amount_nano_usd,billed_by)
+        SELECT 'local','run','bulk-'||n,'bulk',1,1,0,1,0.000001,'fixture-0',
+        CASE WHEN n=1 THEN now()-interval '3 hours' ELSE now() END,1000,'grad'
+        FROM generate_series(1,10002) n").await.unwrap();
+    let large = store.usage_backlog().await.unwrap();
+    assert_eq!(large.pending, 10001);
+    assert!(!large.complete());
+    assert!(large.oldest_seconds >= 10800.);
+    db.batch_execute("ROLLBACK").await.unwrap();
     let events = fixture.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event_id"], "training:ok");

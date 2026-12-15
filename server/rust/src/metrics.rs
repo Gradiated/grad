@@ -480,8 +480,8 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         );
         gauge(
             &mut body,
-            "grad_usage_backlog_sample_up",
-            u8::from(backlog.is_some()),
+            "grad_usage_backlog_sample_complete",
+            u8::from(backlog.is_some_and(UsageBacklog::complete)),
         );
         if let Some(usage) = backlog {
             gauge(

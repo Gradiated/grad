@@ -380,8 +380,8 @@ Jobs have queued for 15 minutes without a lease of that kind. Source syncs use i
 #### GradJobFailureRateHigh
 More than 25% of jobs failed over 30 min (≥ 3 failures). Break down `grad_job_failures_total` by `error_code`: `attempts_exhausted` (check worker logs by `job_id`, often OOM), `preemptions_exhausted` (tune `GRAD_RECLAIM_GRACE_SECONDS` or checkpoint cadence), `invalid_artifact`, `source_unavailable`, or `job_error`.
 
-#### GradUsageBacklogUnavailable
-A Cloud API replica has been missing more than 10% of billing samples over ten minutes. Check PostgreSQL pool saturation, locks on `grad_usage_export` and the size of the pending ledger. A failed sample reports `grad_usage_backlog_sample_up 0` and omits the backlog gauges. Queue metrics continue independently.
+#### GradUsageBacklogIncomplete
+A Cloud replica reported incomplete billing samples more than 10% of the time over ten minutes. Grad reads up to 10,001 pending rows in export order and up to 10,001 parked rows. A count of 10,001 is a lower bound. If pending rows exceed 10,000, lag measures the oldest event in the sample and may understate the age of a requeued event outside it. Check the export cursor and billing ingest. If gauges are missing, check PostgreSQL pool saturation and locks on `grad_usage_export`. Both truncated and failed samples report `grad_usage_backlog_sample_complete 0`. Queue metrics continue independently.
 
 #### GradUsagePushLagging
 Cloud mode: usage export lagged > 30 min. Rows stay safely in Postgres. Check `grad_usage_export_failures_total`, API logs for `"usage export"`, and `pg_stat_activity` for long-running open transactions holding back the export cursor.
@@ -406,7 +406,7 @@ Object storage requests are failing repeatedly. Check bucket health, IRSA/Pod Id
 A dataset version has been pending for more than 15 minutes. New versions become readable only after a fold job (job kind `dataset`, run by the CPU workers of the import pool) merges them; until then reads, runs and evals use the dataset's last ready version ([DATASET_STORAGE.md](DATASET_STORAGE.md#folds)). Check that the import pool has workers (`grad_workers_online{kind="dataset"}`) and look for failed `dataset` jobs in the worker logs. A dataset over 4M records folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120).
 
 #### GradMaintenanceStalled
-No API replica finished a maintenance tick for 5 min (affecting lease expiry, retention, and KEDA gauges). Usually caused by Postgres issues ([GradDatabaseErrors](#graddatabaseerrors)); otherwise roll API pods one at a time.
+No API replica has completed both job and trainer maintenance successfully for five minutes. Check `grad_maintenance_step_errors_total` by step and inspect the API logs. Job maintenance can still expire leases when trainer maintenance fails.
 
 #### GradSourcePaused
 A trace source paused after 10 consecutive sync failures. Run `grad sources list` to view the error, rotate its integration's credentials with `grad integrations update NAME` (which resumes every source using it), or trigger `grad sources sync ID`.

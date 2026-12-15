@@ -121,7 +121,7 @@ impl Store {
     async fn check_valkey(&self) -> Result<(), StoreError> {
         if let Some(mut connection) = self.redis() {
             if connection.ping().await.map_err(valkey_error)? != "PONG" {
-                return Err(StoreError::ValkeyConfiguration);
+                return Err(StoreError::Valkey);
             }
         }
         Ok(())
