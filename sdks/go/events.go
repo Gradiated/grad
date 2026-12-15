@@ -140,13 +140,13 @@ func (r *Run) Events(ctx context.Context, opts EventsOptions) iter.Seq2[RunEvent
 						return
 					}
 					if ev.Type != EventCompleted {
-						if sse.ID != "" {
-							lastID = sse.ID
-						}
 						if ev.Seq <= lastSeq {
 							continue
 						}
 						lastSeq = ev.Seq
+						if sse.ID != "" {
+							lastID = sse.ID
+						}
 					}
 					r.observe(ev)
 					if !yield(ev, nil) || ev.Type == EventCompleted {
