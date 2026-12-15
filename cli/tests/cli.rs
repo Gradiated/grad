@@ -5163,6 +5163,33 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         assert_eq!(std::fs::read_to_string(&overlay).unwrap(), cuda);
         assert!(!dir.join("device.next.yaml").exists());
     }
+    // A nonzero Compose exit may leave either the original or a new worker.
+    for replacement in ["old", "new"] {
+        let marker = sb.path("up-attempted");
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"label=com.docker.compose.oneoff=False --filter status=running --filter status=restarting"*)
+    if test -f "{marker}"; then echo {replacement}; else echo old; fi ;;
+  *"up -d --no-deps grad-trainer-gpu"*) touch "{marker}"; exit 1 ;;
+esac
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        let failed = up("rocm:1");
+        assert_ne!(failed.code, 0);
+        let saved = std::fs::read_to_string(&overlay).unwrap();
+        assert_eq!(
+            saved,
+            if replacement == "old" { &cuda } else { &rocm }.as_str()
+        );
+        assert!(!dir.join("device.next.yaml").exists());
+    }
     expect(&up("cuda:-2"), 2);
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         assert!(up("mps").stderr.contains("Apple Silicon"));

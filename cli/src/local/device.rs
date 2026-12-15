@@ -109,7 +109,7 @@ async fn drain(dir: &Path) -> CliResult {
     let deadline = Instant::now() + Duration::from_secs(40);
     while alive(dir) || legacy_worker(dir).await {
         if Instant::now() >= deadline {
-            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Stack left running. If upgrading, let the previous worker finish and retry. Check {} for progress.", dir.join("trainer.log").display())));
+            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. If upgrading, let the previous worker finish and retry. Check {} for progress.", dir.join("trainer.log").display())));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -269,6 +269,32 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
     Ok(())
 }
 
+// Compose ps also returns temporary probes. Only manage the project service.
+pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<String> {
+    let output = tokio::process::Command::new(docker_bin())
+        .args([
+            "ps",
+            "-q",
+            "--filter",
+            &format!("label=com.docker.compose.project={}", args.project_name),
+            "--filter",
+            "label=com.docker.compose.service=grad-trainer-gpu",
+            "--filter",
+            "label=com.docker.compose.oneoff=False",
+            "--filter",
+            "status=running",
+            "--filter",
+            "status=restarting",
+        ])
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 pub(super) async fn docker(
     args: &ComposeArgs,
     files: &[PathBuf],
@@ -348,14 +374,24 @@ pub(super) async fn docker(
         if !probe.stdout(Stdio::null()).status().await?.success() {
             return Err(CliError::general("gpu_probe", "GPU container probe failed"));
         }
+        let previous = gpu_container(args).await;
         let mut up = compose(args, &candidate);
         up.envs(env.iter().cloned())
             .args(["up", "-d", "--no-deps", "grad-trainer-gpu"]);
-        if !up.stdout(Stdio::null()).status().await?.success() {
-            return Err(CliError::general(
-                "gpu_start",
-                "GPU trainer failed to start",
-            ));
+        let started = up.stdout(Stdio::null()).status().await?.success();
+        if !started {
+            // Compose can fail after replacing the service. Only publish the
+            // candidate if a new container actually survived that failure.
+            let current = gpu_container(args).await;
+            if previous.is_none()
+                || current == previous
+                || current.as_deref().unwrap_or_default().is_empty()
+            {
+                return Err(CliError::general(
+                    "gpu_start",
+                    "GPU trainer failed to start",
+                ));
+            }
         }
         if let Err(error) = fs::rename(&staged, &path) {
             // Do not leave an untracked worker after a successful Compose up.
@@ -365,6 +401,12 @@ pub(super) async fn docker(
                 .status()
                 .await;
             return Err(error.into());
+        }
+        if !started {
+            return Err(CliError::general(
+                "gpu_start",
+                "Compose reported an error after replacing the GPU container",
+            ));
         }
         Ok(())
     }

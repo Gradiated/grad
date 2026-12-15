@@ -496,6 +496,7 @@ fn stack_env(keys: &LocalKeys, ports: Ports) -> Vec<(&'static str, String)> {
 
 enum TrainerPane {
     Cpu,
+    FailedDocker,
     Metal,
     Docker(PathBuf),
     ExistingDocker,
@@ -543,6 +544,9 @@ fn mprocs_config(
     for (pane, services, autostart) in PANES {
         let mut cmd = compose.clone();
         let gpu = pane == "grad-trainer-gpu";
+        if gpu && matches!(trainer, TrainerPane::FailedDocker) {
+            continue;
+        }
         if gpu {
             if let TrainerPane::Docker(path) = trainer {
                 cmd.extend(["-f".into(), path.display().to_string()]);
@@ -1081,18 +1085,18 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         ));
                         TrainerPane::Metal
                     } else if matches!(device, Device::Docker { .. })
-                        && compose_all(&args, &files)
-                            .envs(env.iter().cloned())
-                            .args(["ps", "--status", "running", "-q", "grad-trainer-gpu"])
-                            .output()
+                        && device::gpu_container(&args)
                             .await
-                            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+                            .is_some_and(|id| !id.is_empty())
                     {
                         out.note(format!(
                             "{}; existing GPU container is still running",
                             e.message
                         ));
                         TrainerPane::ExistingDocker
+                    } else if matches!(device, Device::Docker { .. }) {
+                        out.note(format!("{}; CPU training remains available. Run grad local up again to retry GPU detection.", e.message));
+                        TrainerPane::FailedDocker
                     } else {
                         out.note(format!("{}; CPU training remains available", e.message));
                         TrainerPane::Cpu
@@ -1114,6 +1118,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;
             }
+            let existing_gpu = matches!(running, TrainerPane::ExistingDocker);
             if let TrainerPane::Docker(overlay) = running {
                 files.push(overlay);
             }
@@ -1172,6 +1177,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 "ports": ports,
                 "profile": profile,
                 "compose_files": files,
+                "existing_gpu_container": existing_gpu,
                 "project": args.project_name,
                 "keys_created": keys.created,
                 "built": build,
@@ -1507,6 +1513,14 @@ mod tests {
                 "  {off}:\n    cmd: [{compose}, \"{off}\"]\n    autostart: false\n"
             )));
         }
+        let failed = mprocs_config(
+            Path::new("/bin/grad"),
+            &args,
+            &files,
+            &TrainerPane::FailedDocker,
+        );
+        assert!(!failed.contains("grad-trainer-gpu"));
+        assert!(failed.contains("grad-server"));
         for (trainer, overlay, existing) in [
             (TrainerPane::Docker("/d/device.yaml".into()), true, false),
             (TrainerPane::ExistingDocker, false, true),
