@@ -125,10 +125,27 @@ async fn exercise(url: String) {
             201,
         )
         .await;
-    let put = api
-        .client
-        .put(format!("{}{}", api.url, ticket["url"].as_str().unwrap()));
-    assert_eq!(put.body(content).send().await.unwrap().status(), 200);
+    let upload_url = format!("{}{}", api.url, ticket["url"].as_str().unwrap());
+    for invalid in ["x".repeat(content.len()), content[1..].to_owned()] {
+        let response = api
+            .client
+            .put(&upload_url)
+            .body(invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+    }
+    for _ in 0..2 {
+        let response = api
+            .client
+            .put(&upload_url)
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
     let source = json!({"source":{"kind":"upload","upload_id":sha}});
     let import = api.post("/v1/datasets/demo/imports", &source, 202).await;
     assert_eq!(import["imported_count"], 1);

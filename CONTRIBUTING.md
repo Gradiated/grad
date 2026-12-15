@@ -63,6 +63,12 @@ cargo build --locked --bin grad --bin grad-server
 pnpm -C server/api openapi:check
 ```
 
+To test presigned uploads against a disposable SeaweedFS bucket after building the server, run the following from the repository root with the Python SDK dependencies installed. The test checks the checksum and length, retries a valid PUT and imports the uploaded dataset through the worker.
+
+```bash
+PYTHONPATH=sdks/python:sdks/python/tests python3 -m unittest test_live.SelfHostedLiveTests.test_presigned_put_binds_length_and_checksum
+```
+
 ### Web UI
 
 ```bash

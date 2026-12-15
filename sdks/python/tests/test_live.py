@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -24,6 +25,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
+
+import httpx
 
 from _stack import Stack, live_skip_reason
 
@@ -177,6 +180,43 @@ class SelfHostedLiveTests(_LiveCase):
         with self.assertLogs("grad.router", "WARNING"):
             pick = client.router("support-router", fallback="openai/gpt-5.5").select([{"role": "user", "content": "hi"}], timeout=5)
         self.assertTrue(pick.fallback)
+
+    def test_presigned_put_binds_length_and_checksum(self) -> None:
+        payload = json.dumps(SQL_RECORDS[0]).encode() + b"\n"
+        digest = hashlib.sha256(payload)
+        with Grad() as client, httpx.Client() as storage:
+            ticket = client.wire.create_upload({
+                "purpose": "dataset_import",
+                "filename": "records.jsonl",
+                "size_bytes": len(payload),
+                "sha256": digest.hexdigest(),
+            })
+            url, headers = ticket["url"], ticket["headers"]
+            # Exercise the actual S3 endpoint without sending it Grad credentials.
+            self.assertTrue(url.startswith(self.stack.info["s3"]["endpoint"] + "/"))
+            self.assertIn("X-Amz-Signature", httpx.URL(url).params)
+            self.assertEqual(headers["content-length"], str(len(payload)))
+            checksum = base64.b64encode(digest.digest()).decode()
+            self.assertEqual(headers["x-amz-checksum-sha256"], checksum)
+            changed = payload[:-1] + b"!"
+            changed_checksum = base64.b64encode(hashlib.sha256(changed).digest()).decode()
+            for reason, body, sent in [
+                ("wrong bytes", changed, headers),
+                ("changed checksum", changed, {"x-amz-checksum-sha256": changed_checksum}),
+                ("missing checksum", payload, {}),
+                ("wrong length", payload[:-1], {"x-amz-checksum-sha256": checksum}),
+            ]:
+                with self.subTest(reason=reason):
+                    self.assertTrue(storage.put(url, content=body, headers=sent).is_client_error)
+
+            # A client can safely retry the same PUT after losing a response.
+            for _ in range(2):
+                self.assertEqual(storage.put(url, content=payload, headers=headers).status_code, 200)
+            dataset = client.datasets.create("signed-upload")
+            source = {"kind": "upload", "upload_id": ticket["upload_id"], "format": "jsonl"}
+            job = client.wire.create_dataset_import(dataset.name, {"source": source, "connector": "auto"})
+            self.assertEqual(client.imports.get(job["id"]).wait(timeout=60).status, "completed")
+            self.assertEqual(client.datasets.get(dataset.name).count(), 1)
 
     def test_import_file_render_and_records(self) -> None:
         # docs: training/index.mdx "import your traces", trajectories.mdx render
