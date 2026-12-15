@@ -1046,28 +1046,135 @@ fn global_flags_work_after_the_subcommand() {
 
 // ---------------------------------------------------------------- train & runs
 
+/// Exercise the managed runtime boundary without installing trainer dependencies.
+#[cfg(unix)]
+fn native_command(sb: &Sandbox, url: Option<&str>) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let uv = sb.path("uv");
+    if !uv.exists() {
+        std::fs::write(
+            &uv,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+assert sys.argv[1:4] == ["run", "--no-project", "--no-config"]
+req = json.load(sys.stdin)
+assert req["action"] == sys.argv[-2]
+if failure := os.environ.get("TEST_RUNTIME_FAILURE"):
+    sys.exit(1 if failure == "runtime_failed" else 0)
+if req["action"] in ("train", "probe", "worker"):
+    assert req["device"] == os.environ["GRAD_TRAINER_DEVICE"]
+    if req["device"] != "cuda:1":
+        sys.exit("device unavailable")
+if req["action"] == "train":
+    assert req["plan"] and sys.argv[-1] == "preview"
+    print(json.dumps({
+        "resolved_config": {"name": "demo", "model": "tiny", "lr": 0.001, "batch_size": 1,
+                            "split": {"train_records": 5, "eval_records": 1}},
+        "estimated_steps": 5, "min_gpu_memory_gb": 16,
+        "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
+    }))
+elif req["action"] in ("probe", "worker"):
+    if req["action"] == "probe":
+        print(json.dumps({"device": {"id": "cuda:1"}}))
+    else:
+        assert req["key"].startswith("grad_trainer_") and req["s3_port"] > 0
+        print("worker on", req["url"])
+elif req["action"] == "serve":
+    assert req["port"] == 9001
+    print("serving", req["bundle"])
+else:
+    assert req["action"] == "export"
+    assert pathlib.Path(req["bundle"]).is_file()
+    assert req["format"] == "peft_dir"
+    print(json.dumps({"export": req["output"]}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cmd = sb.grad(url);
+    cmd.env_remove("GRAD_TRAINER_PYTHON").env(
+        "PATH",
+        format!("{}:{}", sb.dir.display(), std::env::var("PATH").unwrap()),
+    );
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn native_worker_gets_the_selected_device_and_local_stack_settings() {
+    let srv = api();
+    let port = srv.url.rsplit(':').next().unwrap();
+    let sb = Sandbox::new("worker");
+    std::fs::write(
+        sb.path("docker-ps.txt"),
+        format!("127.0.0.1:{port}->8787/tcp\n"),
+    )
+    .unwrap();
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_DOCKER", docker_shim(&sb, 0));
+    let r = run(
+        cmd,
+        &[
+            "local",
+            "up",
+            "--native-trainer",
+            "--device",
+            "cuda:1",
+            "--port",
+            port,
+        ],
+    );
+    expect(&r, 0);
+    assert!(r
+        .stdout
+        .contains(&format!("worker on http://127.0.0.1:{port}")));
+    assert!(!r.stdout.contains("grad_trainer_"));
+    let overrides =
+        std::fs::read_to_string(sb.path("data/gradiated/local/native-trainer.yml")).unwrap();
+    assert!(overrides.contains("GRAD_WORKER_KINDS: import,dataset"));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
+    let sb = Sandbox::new("native-bundle");
+    let args = [
+        "artifacts",
+        "export",
+        "demo.grad.tar.gz",
+        "--format",
+        "peft_dir",
+        "--output",
+        "out",
+    ];
+    expect(&run(sb.grad(None), &args), 2);
+    std::fs::write(sb.path("demo.grad.tar.gz"), b"fixture").unwrap();
+    let r = run(
+        native_command(&sb, None),
+        &["serve", "demo.grad.tar.gz", "--port", "9001"],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("serving demo.grad.tar.gz"));
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("absent"));
+    let r = run(cmd, &args);
+    expect(&r, 2);
+    assert!(r.stderr.contains("GRAD_TRAINER_PYTHON"));
+    for code in ["runtime_failed", "runtime_output"] {
+        let mut cmd = native_command(&sb, None);
+        cmd.env("TEST_RUNTIME_FAILURE", code).arg("--json");
+        let r = run(cmd, &args);
+        assert!(r.stderr.contains(code), "{}", r.stderr);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose() {
-    use std::os::unix::fs::PermissionsExt;
     let sb = Sandbox::new("direct-gpu");
-    let runtime = sb.path("trainer");
-    std::fs::write(
-        &runtime,
-        r#"#!/bin/sh
-cat >/dev/null
-case "$GRAD_TRAINER_DEVICE" in
-  cuda:1) echo '{"resolved_config":{"name":"demo","model":"tiny","split":{"train_records":5,"eval_records":1},"lr":0.001,"batch_size":1},"estimated_steps":5,"min_gpu_memory_gb":16,"device":{"id":"cuda:1","name":"Example GPU","memory_gib":24}}' ;;
-  *) echo "device unavailable" >&2; exit 1 ;;
-esac
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cmd = sb.grad(None);
-    cmd.env("GRAD_TRAINER_PYTHON", &runtime);
     let r = run(
-        cmd,
+        native_command(&sb, None),
         &[
             "train",
             "--direct",
@@ -1089,9 +1196,8 @@ esac
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
 
-    let mut cmd = sb.grad(None);
-    cmd.env("GRAD_TRAINER_PYTHON", &runtime)
-        .env("GRAD_DOCKER", docker_shim(&sb, 1));
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_DOCKER", docker_shim(&sb, 1));
     let r = run(
         cmd,
         &["local", "up", "--native-trainer", "--device", "cuda:9"],
@@ -3537,6 +3643,23 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
     assert!(sb
         .path("fast-diff-merge/adapter_model.safetensors")
         .is_file());
+    #[cfg(unix)]
+    {
+        let exported = run(
+            native_command(&sb, u),
+            &[
+                "artifacts",
+                "export",
+                "fast-diff-merge@latest",
+                "--format",
+                "peft_dir",
+                "--output",
+                "adapter",
+            ],
+        );
+        expect(&exported, 0);
+        assert!(exported.stdout.contains("export  adapter"));
+    }
     // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
     assert!(
         r.stdout
