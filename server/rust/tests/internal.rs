@@ -144,6 +144,19 @@ async fn exercise(url: String) {
         2
     );
     request(send().json(&body), 401).await;
+    // A revoked grant can still have an authenticated claim in flight.
+    // The training-only retirement endpoint must never release this host.
+    assert_eq!(
+        request(
+            client
+                .post(format!("{revoke}/retire"))
+                .bearer_auth(&orchestrator)
+                .json(&json!({"host_id":"eval-node"})),
+            200
+        )
+        .await["retired"],
+        false
+    );
     let gpu = json!({"host_id":"gpu-a","lease_id":"gpu:1","kinds":["train","trainer"],"gpu_memory_gb":80,"expires_at":expires});
     let issue_gpu = || client.post(&worker_tokens).bearer_auth(&other).json(&gpu);
     let gpu_key = request(issue_gpu(), 201).await;
@@ -219,12 +232,19 @@ async fn exercise(url: String) {
     .await;
     db.batch_execute("UPDATE grad_worker_tokens SET expires_at=now()-interval '1 second' WHERE lease_id='gpu:1' AND 'trainer'=ANY(kinds)").await.unwrap();
     assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
-    request(issue_gpu(), 201).await;
+    let renewed = request(issue_gpu(), 201).await;
     assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
+    request(client.post(&claim).bearer_auth(renewed["token"].as_str().unwrap())
+        .json(&json!({"worker_id":"gpu-a-123","kinds":["train","trainer"],"device":"gpu","gpu":{"memory_gb":79}})),200).await;
+    assert_eq!(
+        request(fleet(), 200).await["ready_lease_ids"],
+        json!(["gpu:1"])
+    );
     let mut moved = gpu.clone();
     moved["host_id"] = json!("gpu-b");
     let issue_moved = || client.post(&worker_tokens).bearer_auth(&other).json(&moved);
     request(issue_moved(), 201).await;
+    assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
     db.batch_execute("DELETE FROM grad_jobs WHERE id='active'")
         .await
         .unwrap();

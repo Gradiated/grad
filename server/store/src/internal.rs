@@ -87,9 +87,11 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         lock_grants(&tx, issuer, lease).await?;
+        // Even a revoked or expired grant may have authenticated a claim
+        // before retirement began. Only the two training paths lock grants.
         let grants = tx
             .query(
-                "SELECT revoked_at IS NOT NULL OR expires_at<=now() OR kinds <@ ARRAY['train','trainer']::text[]
+                "SELECT kinds <@ ARRAY['train','trainer']::text[]
             FROM grad_worker_tokens WHERE created_by=$1 AND lease_id=$2 AND host_id=$3 FOR UPDATE",
                 &[&issuer, &lease, &host],
             )
@@ -102,7 +104,7 @@ impl Store {
         let key = worker_key(issuer, host, lease);
         if tx
             .query_opt(
-                "SELECT 1 FROM grad_jobs WHERE worker_key=$1 AND status IN ('running','cancelled') LIMIT 1",
+                "SELECT 1 FROM grad_jobs WHERE worker_key=$1 AND worker_id IS NOT NULL AND status IN ('running','cancelled') LIMIT 1",
                 &[&key],
             )
             .await?

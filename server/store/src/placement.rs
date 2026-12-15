@@ -243,8 +243,14 @@ impl Store {
             .client()
             .await?
             .query(
-                "SELECT token_sha256,lease_id FROM grad_worker_tokens
-            WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now() ORDER BY lease_id",
+                // The response identifies leases, not hosts. A shared ID
+                // cannot identify which live host reported its GPU.
+                "WITH live AS (
+                    SELECT token_sha256,lease_id,host_id FROM grad_worker_tokens
+                    WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now()
+                 )
+                 SELECT token_sha256,lease_id FROM live
+                 WHERE lease_id IN (SELECT lease_id FROM live GROUP BY lease_id HAVING min(host_id)=max(host_id))",
                 &[&issuer],
             )
             .await?;
