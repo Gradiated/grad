@@ -25,6 +25,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
         "Training",
         &[
             "train",
+            "serve",
             "runs",
             "models",
             "artifacts",
@@ -398,6 +399,14 @@ Examples:
 -f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
 --wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
+    /// Serve a local Grad bundle on loopback at /v1/chat/completions
+    Serve {
+        /// Local .grad.tar.gz artifact
+        bundle: PathBuf,
+        /// Listen on this loopback port
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+    },
 
     /// Manage training runs and interactive trainers
     #[command(
@@ -1285,6 +1294,15 @@ pub struct RunSpecArgs {
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
+    /// Train synchronously on a local JSONL file or hf:// dataset without a server
+    #[arg(long, conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout"])]
+    pub direct: bool,
+    /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
+    #[arg(long, requires = "direct")]
+    pub device: Option<String>,
+    /// Also export the completed direct run into its run directory
+    #[arg(long, requires = "direct", conflicts_with = "plan", value_enum)]
+    pub export: Option<ExportFormat>,
     #[command(flatten)]
     pub spec: RunSpecArgs,
     /// Idempotency-Key: rerunning with the same key returns the run it created
@@ -2100,8 +2118,35 @@ impl From<LegacyEvalCmd> for EvalsCmd {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum ExportFormat {
+    PeftDir,
+    MergedHf,
+    Gguf,
+    Ollama,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ArtifactsCmd {
+    /// Convert a Grad bundle (file or registry reference) into a new directory
+    Export {
+        /// Path to a local archive or a registry artifact reference
+        reference: String,
+        /// Output model format
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        /// New directory for the exported files
+        #[arg(long, short)]
+        output: PathBuf,
+        /// llama.cpp quantization for GGUF or Ollama
+        #[arg(long)]
+        quant: Option<String>,
+        /// Also publish the exported files to a new private Hugging Face model repo
+        #[arg(long, value_name = "OWNER/REPO")]
+        push_to: Option<String>,
+    },
     /// List artifacts (newest first)
     #[command(alias = "ls")]
     List {
@@ -2551,6 +2596,12 @@ profile follows it. `grad local status` prints the real URLs.")]
     Up {
         #[command(flatten)]
         compose: ComposeArgs,
+        /// Run the training worker on this host in the foreground, keeping the API in Compose
+        #[arg(long, conflicts_with_all = ["detach", "no_wait", "json"])]
+        native_trainer: bool,
+        /// Training device for the host worker (auto, cpu, mps, cuda[:N] or rocm[:N])
+        #[arg(long, requires = "native_trainer")]
+        device: Option<String>,
         /// Start the core services in the background instead of opening mprocs
         #[arg(long, short = 'd')]
         detach: bool,

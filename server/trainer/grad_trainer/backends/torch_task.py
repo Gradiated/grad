@@ -15,6 +15,7 @@ from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..templates import RenderedChat, TokenizedExample, render_chat, tokenize_rendered, tokenize_rendered_batch
 from . import torch_common as tc
+from .runtime import TorchRuntime
 
 
 class TorchTask:
@@ -28,7 +29,8 @@ class TorchTask:
         self.workdir = workdir
         self.warnings: list[str] = []
         tc.setup_torch(spec.seed)
-        self.device = tc.pick_device()
+        self.runtime = TorchRuntime.for_device()
+        self.device = self.runtime.backend.device
         self.params: dict[str, torch.nn.Parameter] = {}
         self.optimizer: torch.optim.Optimizer | None = None
         # Tokens per forward/backward chunk; load_lm sizes it to the trained model.
@@ -47,7 +49,7 @@ class TorchTask:
     def load_lm(self, resolved: ResolvedModel, *, packed: bool = False) -> Any:
         """Load the causal LM this task trains, and size micro-batches for it."""
         with setup_step("model_load"):
-            model = tc.load_causal_lm(resolved, self.device, packed=packed)
+            model = self.runtime.adapter.load(resolved, self.runtime.backend, packed=packed)
         if self.spec.micro_batch_tokens is None:
             self.micro_batch_tokens = tc.default_micro_batch_tokens(model)
         return model
@@ -56,7 +58,7 @@ class TorchTask:
         self.params = tc.trainable_named(module)
         if not self.params:
             raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
-        self.optimizer = tc.make_optimizer(self.params.values(), self.spec)
+        self.optimizer = self.runtime.adapter.optimizer(self.params.values(), self.spec.lr, self.spec.optimizer)
 
     def lora_model(
         self, base_lm: Any, resolved: ResolvedModel, base: BaseArtifact | None
@@ -65,10 +67,9 @@ class TorchTask:
         torch.manual_seed(self.spec.seed)
         checkpointing = tc.use_gradient_checkpointing(self.spec, self.device)
         with setup_step("adapter"):
-            if base is None:
-                peft_model = tc.apply_lora(base_lm, self.spec.adapter, checkpointing)
-                return peft_model, tc.applied_lora_settings(peft_model, self.spec.adapter)
-            return tc.load_lora(base_lm, base.directory, self.spec.adapter, resolved, checkpointing)
+            return self.runtime.adapter.attach(
+                base_lm, resolved, self.spec.adapter, base.directory if base else None, checkpointing
+            )
 
     def template_revision(self, resolved: ResolvedModel) -> str:
         return str(self.spec.template_revision or resolved.template_revision)
@@ -113,8 +114,8 @@ class TorchTask:
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
         assert self.optimizer is not None
         stats = self.accumulate(indices)
-        stats["grad_norm"] = tc.optimizer_step(
-            self.optimizer, list(self.params.values()), lr, self.spec.optimizer.grad_clip
+        stats["grad_norm"] = self.runtime.distribution.step(
+            self.optimizer, self.params, lr, self.spec.optimizer.grad_clip
         )
         return stats
 
@@ -139,11 +140,7 @@ class TorchTask:
         on the loop's checkpoint thread.
         """
         assert self.optimizer is not None
-        return {
-            "params": {n: p.detach().to("cpu", copy=True) for n, p in self.params.items()},
-            "optimizer": tc.to_cpu(self.optimizer.state_dict()),
-            "rng": tc.rng_state(),
-        }
+        return self.runtime.distribution.snapshot(self.params, self.optimizer)
 
     def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
         """The checkpoint files from ``snapshot``: the artifact export, weights and optimizer state."""

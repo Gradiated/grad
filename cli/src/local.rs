@@ -954,6 +954,8 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             compose: args,
             detach,
             mut build,
+            native_trainer,
+            device: host_device,
             image_tag,
             port,
             no_wait,
@@ -979,8 +981,9 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "auto".into());
-            let device = if requested == "auto"
-                && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some())
+            let device = if native_trainer
+                || (requested == "auto"
+                    && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some()))
             {
                 Device::Cpu
             } else {
@@ -991,13 +994,20 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     "--dev-models is the default now; the flag does nothing and will be removed",
                 );
             }
-            let mprocs = if detach || out.json || !interactive(ctx) {
+            let mprocs = if native_trainer || detach || out.json || !interactive(ctx) {
                 None
             } else {
                 find_or_install_mprocs(ctx).await?
             };
             let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
-            let overrides = vec![write_dev_models_override()?];
+            let mut overrides = vec![write_dev_models_override()?];
+            if native_trainer {
+                // Check the requested device before changing the container worker's job kinds.
+                crate::direct::run(out, json!({"action":"probe", "device":host_device}))?;
+                let path = data_dir()?.join("native-trainer.yml");
+                std::fs::write(&path, "services:\n  grad-trainer:\n    environment:\n      GRAD_WORKER_KINDS: import,dataset\n")?;
+                overrides.push(path);
+            }
             let mut files = compose_files(&args, build, tag)?;
             files.extend(overrides.iter().cloned());
             let profile = local_profile(ctx)?;
@@ -1144,6 +1154,13 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 }
             };
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
+            if native_trainer {
+                out.note(format!("Grad is running at {base_url}. Ctrl-C stops the host trainer. Use grad local down to stop the stack."));
+                return crate::direct::run(
+                    &ctx.out,
+                    json!({"action":"worker", "device":host_device, "url":base_url, "key":keys.trainer, "s3_port":ports.s3}),
+                );
+            }
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;
             }

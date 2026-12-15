@@ -1755,7 +1755,7 @@ fn plan_readout_matches_the_other_sdks() {
         "Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]",
         "Labeling    1,200 model · 3 judge calls, ~$0.0040",
         "Teacher     big: ~25.0M tokens, ~$1,234.50",
-        "Duration    ~14 min on one GPU · needs 36 GB of GPU memory",
+        "Duration    ~14 min\nDevice      Automatic",
     ] {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }

@@ -20,3 +20,4 @@ build/
 coverage.xml
 cover.out
 lcov.info
+.grad/runs/
