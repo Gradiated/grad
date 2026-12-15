@@ -23,7 +23,21 @@ pub fn run(out: &Out, request: serde_json::Value) -> CliResult {
         "-c",
         include_str!("../assets/direct.py"),
         env!("CARGO_PKG_VERSION"),
+        request["action"].as_str().unwrap_or_default(),
+        if request["plan"] == true
+            && !request["request"]["dataset"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("hf://")
+        {
+            "preview"
+        } else {
+            "runtime"
+        },
     ]);
+    if let Some(device) = request["device"].as_str() {
+        cmd.env("GRAD_TRAINER_DEVICE", device);
+    }
     if cfg!(debug_assertions) && std::env::var_os("GRAD_DIRECT_SOURCE").is_none() {
         cmd.env(
             "GRAD_DIRECT_SOURCE",
@@ -71,7 +85,16 @@ pub fn run(out: &Out, request: serde_json::Value) -> CliResult {
             config["name"].as_str().unwrap_or_default(),
             config["model"].as_str().unwrap_or_default()
         ));
-        out.kv(&[
+        let device = &data["device"];
+        let mut rows = vec![
+            (
+                "device",
+                format!(
+                    "{} · {}",
+                    device["id"].as_str().unwrap_or_default(),
+                    device["name"].as_str().unwrap_or_default()
+                ),
+            ),
             (
                 "records",
                 format!(
@@ -82,14 +105,14 @@ pub fn run(out: &Out, request: serde_json::Value) -> CliResult {
             ("steps", data["estimated_steps"].to_string()),
             ("batch size", config["batch_size"].to_string()),
             ("learning rate", config["lr"].to_string()),
-            (
-                "estimated GPU memory (GB)",
-                data["min_gpu_memory_gb"]
-                    .as_f64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
-            ),
-        ]);
+        ];
+        if let Some(memory) = device["memory_gib"].as_f64() {
+            rows.push(("GPU memory", format!("{memory:.1} GiB total")));
+            if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
+                rows.push(("estimated minimum", format!("{needed} GiB")));
+            }
+        }
+        out.kv(&rows);
         if let Some(warnings) = data["warnings"].as_array() {
             for warning in warnings.iter().filter_map(|w| w.as_str()) {
                 out.line(warning);

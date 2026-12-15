@@ -294,20 +294,9 @@ fn print_plan(
         ),
         (
             "duration",
-            format!(
-                "~{}{}",
-                fmt_duration(plan.estimated_duration_s),
-                // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-                plan.min_gpu_memory_gb
-                    .map(|gb| {
-                        format!(
-                            " {}",
-                            paint.dim(format!("on one GPU (needs {} GB of GPU memory)", num(gb)))
-                        )
-                    })
-                    .unwrap_or_default()
-            ),
+            format!("~{}", fmt_duration(plan.estimated_duration_s)),
         ),
+        ("device", "Automatic".into()),
     ];
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
         rows.push(("adapter", compact_json(&adapter)));
@@ -441,7 +430,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         }
         return crate::direct::run(
             &ctx.out,
-            json!({"action":"train","request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","device":a.device,"request":request,"plan":a.plan,"export":a.export}),
         );
     }
     if a.plan {

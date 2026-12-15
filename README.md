@@ -254,7 +254,9 @@ See more in the [paper library](https://gradiated.com/papers).
 
 ## Train directly on Linux
 
-For a single CPU or NVIDIA GPU, `grad train --direct` runs in the foreground without Docker, login or a Grad server. Install Git, uv, Node.js and pnpm first. Release builds cache the matching Grad source tag on first use. Grad runs the same TypeScript planner as the API and uses uv to cache the pinned trainer dependencies. Set `GRAD_TRAINER_DEVICE=cpu` to force the CPU lock on a GPU host.
+For a single CPU or NVIDIA GPU, `grad train --direct` runs in the foreground without Docker, login or a Grad server. Install Git, uv, Node.js and pnpm first. Release builds cache the matching Grad source tag on first use. Grad runs the same TypeScript planner as the API and uses uv to cache the pinned trainer dependencies. The plan shows the selected device and its model, plus total memory for a GPU. Use `--plan --json` to read `data.device`.
+
+Grad defaults to `--device auto`, which picks the first available CUDA device or falls back to CPU. Pass `--device cpu`, `--device cuda` or `--device cuda:1` to pin a device. CUDA indices start at zero and follow the order in `CUDA_VISIBLE_DEVICES`. An explicit selection overrides `GRAD_TRAINER_DEVICE` and fails if unavailable. Use the same flag for planning and training to keep the selection fixed. Cloud selects hardware automatically and shows estimated time and cost.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 
@@ -296,7 +298,7 @@ export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profi
 grad doctor                      # verify the local stack and auth
 ```
 
-Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. Compose still handles imports and dataset jobs. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to stop the stack or `grad local up -d` to restore containerized training.
+Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. The same device options apply to the worker, for example `grad local up --native-trainer --device cuda:1`. Queued plans show automatic placement because the worker claims each job after planning. Compose still handles imports and dataset jobs. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to stop the stack or `grad local up -d` to restore containerized training.
 
 Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 

@@ -24,3 +24,13 @@ printf '%s\n' '{"id":"RUN_ID","max_points":200}' |
 ```
 
 Use `grad runs view RUN_ID --no-open` to print the console URL. To publish a version without promoting it, run `grad deploy RUN_ID --no-promote`. Use `grad deploy --help` for the version, smoke state, wait and promotion options.
+
+## Choose a local training device
+
+On Linux, preview a direct run with a local JSONL file. The plan shows the CPU or GPU model and reports total GPU memory when available. Run the same command without `--plan` to train.
+
+```sh
+grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --device auto --plan
+```
+
+Use `--device cpu` or pin a visible GPU with `--device cuda:0`. The default `auto` picks the first available CUDA device and falls back to CPU. For a local queue, select the host worker's device at startup with `grad local up --native-trainer --device cuda:0`. Cloud placement is automatic.

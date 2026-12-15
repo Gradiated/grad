@@ -485,7 +485,7 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("thinking=", emb_text)
         self.assertNotIn("train_on=", emb_text)
         sized = grad.Plan.from_api({**fixture("python-plan.json"), "estimated_duration_s": 1700, "min_gpu_memory_gb": 44}, client)
-        self.assertIn("Duration    ~28 min on one GPU · needs 44 GB of GPU memory", str(sized))
+        self.assertIn("Duration    ~28 min\nDevice      Automatic", str(sized))
         long = grad.Plan.from_api({**fixture("python-plan.json"), "estimated_duration_s": 9000}, client)
         self.assertIn("Duration    ~2.5 h\n", str(long))
         self.assertIs(plan.resolved_recipe, plan.resolved_config)

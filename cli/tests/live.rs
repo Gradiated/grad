@@ -1093,7 +1093,9 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     let Some(python) = torch_python() else { return };
     let home = Home::new("direct");
     write_sft(&home.dir.join("train.jsonl"), 4);
+    let checkout = repo();
     let env = [
+        ("GRAD_DIRECT_SOURCE", checkout.to_str().unwrap()),
         ("GRAD_TRAINER_PYTHON", python.as_str()),
         ("GRAD_TRAINER_DEVICE", "cpu"),
         ("GRAD_TORCH_THREADS", "2"),
@@ -1103,6 +1105,8 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     let mut args = vec![
         "train",
         "--direct",
+        "--device",
+        "cpu",
         "--json",
         "--dataset",
         "train.jsonl",
@@ -1120,6 +1124,7 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     ok(&plan);
     assert!(!home.dir.join(".grad/runs").exists());
     assert_eq!(plan.json()["data"]["resolved_config"]["batch_size"], 2);
+    assert_eq!(plan.json()["data"]["device"]["id"], "cpu");
     args.pop();
     args.extend(["--export", "peft_dir"]);
     let run = grad(&home, &args, &env);
@@ -1149,4 +1154,48 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
     assert!(home.dir.join("merged/model.safetensors").exists());
     assert_ne!(grad(&home, &export, &env).code, 0);
     assert!(path.exists());
+}
+
+#[test]
+fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1")
+        || !repo().join("server/api/node_modules/tsx").exists()
+    {
+        return;
+    }
+    let home = Home::new("cpu-plan");
+    let checkout = repo();
+    write_sft(&home.dir.join("train.jsonl"), 4);
+    let env = [
+        ("GRAD_DIRECT_SOURCE", checkout.to_str().unwrap()),
+        ("GRAD_TRAINER_PYTHON", "python3"),
+        ("GRAD_TRAINER_DEVICE", "cuda:999"),
+    ];
+    let args = [
+        "train",
+        "--plan",
+        "--recipe",
+        "sft",
+        "--model",
+        "test/tiny-qwen3",
+        "--name",
+        "demo",
+        "--dataset",
+        "train.jsonl",
+        "--device",
+        "cpu",
+    ];
+    let remote = grad(&home, &args, &env);
+    assert_ne!(remote.code, 0);
+    assert!(remote.stderr.contains("--direct"));
+    let mut local = args.to_vec();
+    local.push("--direct");
+    let plan = grad(&home, &local, &env);
+    ok(&plan);
+    assert!(plan.stdout.contains("cpu · "));
+    assert!(!plan.stdout.contains("GPU memory"));
+    local[11] = "unknown";
+    let invalid = grad(&home, &local, &env);
+    assert_ne!(invalid.code, 0);
+    assert!(invalid.stderr.contains("Unknown device"));
 }

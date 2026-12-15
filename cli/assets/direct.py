@@ -1,6 +1,5 @@
 """Embedded CLI bootstrap. No imports from the user's working directory."""
 
-import json
 import os
 from pathlib import Path
 import shutil
@@ -30,6 +29,7 @@ def source(version):
                     repo,
                 ],
                 check=True,
+                stdin=subprocess.DEVNULL,
             )
             if not root.exists():
                 repo.rename(root)
@@ -37,15 +37,16 @@ def source(version):
 
 
 def launch():
-    args = json.load(sys.stdin)
-    root = source(sys.argv[1])
+    _, version, action, mode = sys.argv
+    root = source(version)
     trainer = root / "server/trainer"
-    if args["action"] == "train":
+    if action == "train":
         api = root / "server/api"
         if not (api / "node_modules/tsx").exists():
             subprocess.run(
                 ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--prod=false"],
                 cwd=api,
+                stdin=subprocess.DEVNULL,
                 check=True,
                 stdout=sys.stderr,
             )
@@ -57,12 +58,15 @@ def launch():
         "import sys; sys.path.insert(0,sys.argv[1]); from grad_trainer.direct import main; main()",
         str(trainer),
     ]
-    dataset = args.get("request", {}).get("dataset", "")
-    if os.environ.get("GRAD_TRAINER_PYTHON") or (args.get("plan") and not dataset.startswith("hf://")):
+    device = os.environ.get("GRAD_TRAINER_DEVICE") or "auto"
+    custom = os.environ.get("GRAD_TRAINER_PYTHON")
+    if device == "auto" and not custom and not shutil.which("nvidia-smi"):
+        device = "cpu"
+    os.environ["GRAD_TRAINER_DEVICE"] = device
+    if custom or (mode == "preview" and device == "cpu"):
         cmd = [sys.executable, *python[1:]]
     else:
-        device = os.environ.get("GRAD_TRAINER_DEVICE") or ("cuda" if shutil.which("nvidia-smi") else "cpu")
-        lock = "gpu" if device.startswith("cuda") else "cpu"
+        lock = "gpu" if device != "cpu" and shutil.which("nvidia-smi") else "cpu"
         cmd = [
             "uv",
             "run",
@@ -74,7 +78,8 @@ def launch():
             str(trainer / f"requirements-{lock}.lock"),
             *python,
         ]
-    return subprocess.run(cmd, input=json.dumps(args), text=True).returncode
+    # Preserve stdin for the actual runtime and let it finish graceful worker hand-back on SIGINT.
+    os.execvp(cmd[0], cmd)
 
 
 try:

@@ -901,6 +901,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             detach,
             mut build,
             native_trainer,
+            device,
             image_tag,
             port,
             no_wait,
@@ -935,6 +936,8 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
             let mut overrides = vec![write_dev_models_override()?];
             if native_trainer {
+                // Check the requested device before changing the container worker's job kinds.
+                crate::direct::run(out, json!({"action":"probe", "device":device}))?;
                 let path = data_dir()?.join("native-trainer.yml");
                 std::fs::write(&path, "services:\n  grad-trainer:\n    environment:\n      GRAD_WORKER_KINDS: import,dataset\n")?;
                 overrides.push(path);
@@ -1020,7 +1023,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 out.note(format!("Grad is running at {base_url}. Ctrl-C stops the host trainer. Use grad local down to stop the stack."));
                 return crate::direct::run(
                     &ctx.out,
-                    json!({"action":"worker", "url":base_url, "key":keys.trainer, "s3_port":ports.s3}),
+                    json!({"action":"worker", "device":device, "url":base_url, "key":keys.trainer, "s3_port":ports.s3}),
                 );
             }
             if let Some(mprocs) = mprocs {

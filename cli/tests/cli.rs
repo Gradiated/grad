@@ -1046,6 +1046,61 @@ fn global_flags_work_after_the_subcommand() {
 
 // ---------------------------------------------------------------- train & runs
 
+#[cfg(unix)]
+#[test]
+fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("direct-gpu");
+    let runtime = sb.path("trainer");
+    std::fs::write(
+        &runtime,
+        r#"#!/bin/sh
+cat >/dev/null
+case "$GRAD_TRAINER_DEVICE" in
+  cuda:1) echo '{"resolved_config":{"name":"demo","model":"tiny","split":{"train_records":5,"eval_records":1},"lr":0.001,"batch_size":1},"estimated_steps":5,"min_gpu_memory_gb":16,"device":{"id":"cuda:1","name":"Example GPU","memory_gib":24}}' ;;
+  *) echo "device unavailable" >&2; exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_TRAINER_PYTHON", &runtime);
+    let r = run(
+        cmd,
+        &[
+            "train",
+            "--direct",
+            "--device",
+            "cuda:1",
+            "--dataset",
+            "demo.jsonl",
+            "--recipe",
+            "sft",
+            "--name",
+            "demo",
+            "--model",
+            "tiny",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    for text in ["cuda:1 · Example GPU", "24.0 GiB total", "16 GiB"] {
+        assert!(r.stdout.contains(text), "{}", r.stdout);
+    }
+
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_TRAINER_PYTHON", &runtime)
+        .env("GRAD_DOCKER", docker_shim(&sb, 1));
+    let r = run(
+        cmd,
+        &["local", "up", "--native-trainer", "--device", "cuda:9"],
+    );
+    expect(&r, 1);
+    assert!(r.stderr.contains("device unavailable"), "{}", r.stderr);
+    assert!(!sb.path("docker.log").exists());
+}
+
 #[test]
 fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
     let srv = api();
@@ -1071,7 +1126,8 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
         "4,097 train / 723 eval",
         "~1.1M",
         "$0.17",
-        "~2m20s on one GPU (needs 24 GB of GPU memory)",
+        "~2m20s",
+        "Automatic",
         "breakdown  train $0.15 · teacher $0.00 · evals $0.02 (held-out evals during training aren't billed)",
         "3 records have no scores",
     ] {
@@ -1082,6 +1138,7 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
             r.stdout
         );
     }
+    assert!(!r.stdout.contains("on one GPU"));
     let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
     assert_eq!(
         body,

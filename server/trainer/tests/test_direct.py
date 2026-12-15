@@ -1,5 +1,6 @@
 """Contract checks for the CLI's direct runtime and artifact exports."""
 
+import os
 import io
 import json
 import sys
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 from helpers import TempDirCase
 
 from grad_trainer.bundles import bundle_run, read_artifact_bundle
-from grad_trainer import direct
+from grad_trainer import direct, placement
 from grad_trainer.exporter import export
 from grad_trainer.runner_types import RunOutput
 from grad_trainer.worker import ProtocolClient
@@ -100,6 +101,7 @@ class DirectTests(TempDirCase):
         }
         hub = types.SimpleNamespace(HfApi=lambda: api)
         with (
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "cpu"}),
             patch.dict(sys.modules, {"huggingface_hub": hub}),
             patch("sys.stdin", io.StringIO(json.dumps(request))),
             patch("sys.stdout", io.StringIO()),
@@ -110,17 +112,14 @@ class DirectTests(TempDirCase):
         self.assertFalse((out / "eval_report.json").exists())
 
     def test_pinned_hf_train_split_is_passed_to_the_planner(self):
-        dataset = Mock()
-
-        def write_rows(path):
-            Path(path).write_text('{"prompt":"test"}\n')
-
-        dataset.to_json.side_effect = write_rows
-        load = Mock(return_value=dataset)
+        rows = [{"prompt": "test", "id": None, "messages": [{"role": "user", "tool_calls": None}]}]
+        load = Mock(return_value=rows)
 
         def run(cmd, **kwargs):
             payload = json.loads(kwargs["input"])
-            self.assertEqual(json.loads(Path(payload["input"]).read_text()), {"prompt": "test"})
+            self.assertEqual(
+                json.loads(Path(payload["input"]).read_text()), {"prompt": "test", "messages": [{"role": "user"}]}
+            )
             self.assertIsNone(payload["snapshot"])
             return types.SimpleNamespace(returncode=0, stdout='{"warnings":[]}')
 
@@ -128,7 +127,8 @@ class DirectTests(TempDirCase):
             patch.dict(sys.modules, {"datasets": types.SimpleNamespace(load_dataset=load)}),
             patch("subprocess.run", side_effect=run),
         ):
-            direct.plan({"dataset": "hf://owner/data@rev"}, self.root, True)
+            plan = direct.plan({"dataset": "hf://owner/data@rev"}, self.root, True, placement.Device("cpu", "test"))
+            self.assertEqual(plan["device"]["id"], "cpu")
         load.assert_called_once_with("owner/data", revision="rev", split="train")
 
     def test_host_worker_uses_published_storage_port(self):
@@ -140,3 +140,52 @@ class DirectTests(TempDirCase):
             self.assertEqual(request.full_url, "http://127.0.0.1:18786/grad/sample")
             self.assertEqual(request.get_header("Host"), "seaweedfs:8333")
             self.assertIsNone(request.get_header("Authorization"))
+
+
+class PlacementTests(TempDirCase):
+    def test_cpu_disables_worker_auto_probe(self):
+        with patch.dict(os.environ, {"GRAD_WORKER_GPU": "stale"}):
+            cpu = placement.resolve_device("cpu")
+            cpu.activate()
+            self.assertTrue(cpu.name)
+            self.assertEqual(os.environ["GRAD_WORKER_GPU"], "none")
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_cuda_uses_logical_device_for_training_and_worker_claim(self):
+        cuda = Mock()
+        cuda.device_count.return_value = 2
+        cuda.get_device_properties.return_value = types.SimpleNamespace(name="fixture GPU", total_memory=24 * 2**30)
+        with (
+            patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=cuda)}),
+            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,2"}),
+        ):
+            device = placement.resolve_device("cuda:1")
+            device.activate()
+            cuda.set_device.assert_called_once_with(1)
+            cuda.get_device_properties.assert_called_once_with(1)
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3,2")
+            self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cuda:1")
+            self.assertEqual(json.loads(os.environ["GRAD_WORKER_GPU"]), {"name": "fixture GPU", "memory_gb": 24})
+            self.assertEqual(placement.resolve_device("auto").id, "cuda:0")
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                placement.resolve_device("cuda:2")
+
+    def test_plan_warns_when_selected_gpu_is_too_small(self):
+        gpu = placement.Device("cuda:1", "fixture GPU", 12)
+        response = types.SimpleNamespace(returncode=0, stdout='{"warnings":[],"min_gpu_memory_gb":16}')
+        tmp = self.tmpdir()
+        dataset = tmp / "example.jsonl"
+        dataset.touch()
+        with patch("subprocess.run", return_value=response):
+            plan = direct.plan({"dataset": str(dataset)}, tmp, True, gpu)
+        self.assertEqual(plan["device"]["memory_gib"], 12)
+        self.assertIn("cuda:1 has 12 GiB", plan["warnings"][-1])
+
+    def test_only_auto_falls_back_to_cpu(self):
+        cuda = Mock()
+        cuda.is_available.return_value = False
+        with patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=cuda)}):
+            self.assertEqual(placement.resolve_device("auto").id, "cpu")
+            for name in ("cuda", "cuda:-1", "unknown"):
+                with self.assertRaises(ValueError):
+                    placement.resolve_device(name)
