@@ -10,6 +10,7 @@ import {
   MIN_CHECKPOINT_TTL_S,
   ModalitySchema,
   ModelIdSchema,
+  ReasoningEffortSchema,
   nullable,
 } from "./common.js";
 import { MediaIdSchema } from "./media.js";
@@ -499,6 +500,7 @@ export const MessagesDatumSchema = z
         "Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.",
     }),
     thinking: z.enum(["auto", "on", "off"]).default("auto"),
+    reasoning_effort: ReasoningEffortSchema.optional(),
   })
   .openapi({
     description:
@@ -768,6 +770,7 @@ export const ContinuationSchema = z
       description:
         "Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it.",
     }),
+    reasoning_effort: ReasoningEffortSchema.optional(),
   })
   .openapi("SampleContinuation", {
     description:
@@ -789,6 +792,7 @@ export const SamplePromptSchema = z
       messages: z.array(ChatMessageSchema).min(1),
       tools: ToolsSchema.optional(),
       thinking: z.enum(["auto", "on", "off"]).default("auto"),
+      reasoning_effort: ReasoningEffortSchema.optional(),
     }),
     z.strictObject({ continue: ContinuationSchema }),
   ])
@@ -1508,6 +1512,7 @@ export const CreateTrainerEndpointTokenRequestSchema = z
       description:
         "Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.",
     }),
+    reasoning_effort: ReasoningEffortSchema.optional(),
   })
   .openapi("CreateTrainerEndpointTokenRequest");
 export type CreateTrainerEndpointTokenRequest = z.infer<

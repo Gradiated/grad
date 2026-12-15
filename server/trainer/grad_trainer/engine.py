@@ -207,6 +207,7 @@ class LoraEngine:
         train_on: str = "last",
         thinking: str = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: str | None = None,
         record_id: str = "datum",
     ) -> tuple[Datum, bool]:
         """``messages`` in the pinned chat template: tokens with weight 1.0 on the trained
@@ -218,6 +219,7 @@ class LoraEngine:
             train_on=train_on,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
             template_revision=self.template_revision,
         )
         tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=self.max_len)
@@ -226,13 +228,19 @@ class LoraEngine:
         return Datum(tokens=tok.input_ids, weights=weights, media=tok.media), tok.truncated
 
     def prompt_tokens(
-        self, messages: Sequence[dict[str, Any]], *, tools: Sequence[dict[str, Any]] | None = None, thinking: str = "auto"
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        thinking: str = "auto",
+        reasoning_effort: str | None = None,
     ) -> list[int]:
         """``messages`` and the assistant generation header: what ``sample`` continues."""
         rendered = render_chat(
             [{**m, "train": False} if isinstance(m, dict) else m for m in messages],
             tools=tools,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
             add_generation_prompt=True,
             enable_thinking=thinking != "off",
             template_revision=self.template_revision,

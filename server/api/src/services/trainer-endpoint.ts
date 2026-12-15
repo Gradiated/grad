@@ -11,6 +11,7 @@ import { addSeconds } from "../clock.js";
 import type {
   CreateTrainerEndpointTokenRequest,
   MediaItem,
+  ReasoningEffort,
   Tensor,
   Trainer,
   TrainerEndpointTokenResponse,
@@ -787,6 +788,7 @@ export interface SampleTurnInput {
   seed: number | null;
   thinking: "auto" | "on" | "off";
   preserveThinking: boolean;
+  reasoningEffort?: ReasoningEffort | undefined;
   idPrefix: "call_" | "toolu_";
   stopSequences?: readonly string[] | undefined;
   stream: boolean;
@@ -868,6 +870,7 @@ const CachedTokenSchema = z.object({
   snapshotSeq: z.number().int().min(1).nullable(),
   thinking: z.enum(["auto", "on", "off"]),
   preserveThinking: z.boolean(),
+  reasoningEffort: z.enum(["low", "medium", "xhigh"]).optional(),
   expiresAt: z.string().min(1),
 });
 type CachedToken = z.infer<typeof CachedTokenSchema>;
@@ -1326,6 +1329,9 @@ export const createTrainerEndpointService = (
         snapshotSeq,
         thinking: body.thinking,
         preserveThinking: body.preserve_thinking,
+        ...(body.reasoning_effort !== undefined
+          ? { reasoningEffort: body.reasoning_effort }
+          : {}),
         expiresAt,
       };
       await tokenCache.set(sha256(token), record, body.ttl_s * 1_000);
@@ -1380,6 +1386,7 @@ export const createTrainerEndpointService = (
         snapshotSeq: record.snapshotSeq,
         thinking: record.thinking,
         preserveThinking: record.preserveThinking,
+        reasoningEffort: record.reasoningEffort,
       };
 
       return {
@@ -1438,6 +1445,9 @@ export const createTrainerEndpointService = (
         const freshPrompt: Record<string, unknown> = {
           messages: input.messages,
           thinking: input.thinking,
+          ...(input.reasoningEffort !== undefined
+            ? { reasoning_effort: input.reasoningEffort }
+            : {}),
           ...(input.tools ? { tools: input.tools } : {}),
         };
 
@@ -1484,6 +1494,9 @@ export const createTrainerEndpointService = (
                 messages: input.messages,
                 thinking: input.thinking,
                 preserve_thinking: input.preserveThinking,
+                ...(input.reasoningEffort !== undefined
+                  ? { reasoning_effort: input.reasoningEffort }
+                  : {}),
                 ...(input.tools ? { tools: input.tools } : {}),
               },
             };

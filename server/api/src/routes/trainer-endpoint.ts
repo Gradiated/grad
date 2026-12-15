@@ -10,6 +10,7 @@ import {
   MAX_TRAINER_SEQ,
   TrainerEndpointTokenResponseSchema,
   TrainerSessionsResponseSchema,
+  type ReasoningEffort,
 } from "../contracts.js";
 import type { AppDependencies } from "../deps.js";
 import type { Services } from "../services/index.js";
@@ -174,6 +175,18 @@ const parseAnthropicThinking = (
   }
 
   return parseOpenAIThinking(raw, fallback);
+};
+
+const parseReasoningEffort = (
+  raw: unknown,
+  fallback: ReasoningEffort | undefined,
+): ReasoningEffort | undefined => {
+  if (raw === undefined || raw === null) return fallback;
+  if (raw === "low" || raw === "medium" || raw === "xhigh") return raw;
+  throw new EndpointHttpError(
+    400,
+    `Unsupported reasoning_effort '${String(raw)}'; expected 'low', 'medium', or 'xhigh'.`,
+  );
 };
 
 const openaiErrorResponse = (err: EndpointHttpError): Response =>
@@ -357,6 +370,7 @@ const authorizeEndpoint = (
   workspaceId: string;
   defaultThinking: "auto" | "on" | "off";
   defaultPreserveThinking: boolean;
+  defaultReasoningEffort: ReasoningEffort | undefined;
 } => {
   const principal = c.get("principal");
   if (principal.endpointToken) {
@@ -382,6 +396,7 @@ const authorizeEndpoint = (
       workspaceId: principal.workspaceId,
       defaultThinking: claim.thinking,
       defaultPreserveThinking: claim.preserveThinking,
+      defaultReasoningEffort: claim.reasoningEffort,
     };
   }
 
@@ -399,6 +414,7 @@ const authorizeEndpoint = (
     workspaceId: principal.workspaceId,
     defaultThinking: "auto",
     defaultPreserveThinking: false,
+    defaultReasoningEffort: undefined,
   };
 };
 
@@ -718,6 +734,10 @@ export const registerTrainerEndpointRoutes = (
         "preserve_thinking",
         auth.defaultPreserveThinking,
       );
+      const reasoningEffort = parseReasoningEffort(
+        body.reasoning_effort,
+        auth.defaultReasoningEffort,
+      );
       const { sessionId, explicitSession } = parseSessionHeader(c);
 
       const trainer = await services.trainerEndpoint.getTrainerInfo(
@@ -749,6 +769,7 @@ export const registerTrainerEndpointRoutes = (
           seed,
           thinking,
           preserveThinking,
+          reasoningEffort,
           idPrefix: "call_",
           stream: false,
           signal: c.req.raw.signal,
@@ -914,6 +935,7 @@ export const registerTrainerEndpointRoutes = (
             seed,
             thinking,
             preserveThinking,
+            reasoningEffort,
             idPrefix: "call_",
             stream: true,
             signal: abort.signal,
@@ -1085,6 +1107,10 @@ export const registerTrainerEndpointRoutes = (
         "preserve_thinking",
         auth.defaultPreserveThinking,
       );
+      const reasoningEffort = parseReasoningEffort(
+        body.reasoning_effort,
+        auth.defaultReasoningEffort,
+      );
       const stream = parseBool(body.stream, "stream", false);
       const { sessionId, explicitSession } = parseSessionHeader(c);
 
@@ -1116,6 +1142,7 @@ export const registerTrainerEndpointRoutes = (
           seed: null,
           thinking,
           preserveThinking,
+          reasoningEffort,
           idPrefix: "toolu_",
           stopSequences: stopSequences ?? undefined,
           stream: false,
@@ -1410,6 +1437,7 @@ export const registerTrainerEndpointRoutes = (
             seed: null,
             thinking,
             preserveThinking,
+            reasoningEffort,
             idPrefix: "toolu_",
             stopSequences: stopSequences ?? undefined,
             stream: true,

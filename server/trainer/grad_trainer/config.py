@@ -43,6 +43,7 @@ DEFAULT_MODEL: dict[str, str] = {
 
 _SCHEDULES = ("linear", "cosine", "constant")
 _SPLITS = ("by_session", "by_group", "random")
+_REASONING_EFFORTS = ("low", "medium", "xhigh")
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class TrainSpec:
     params: dict[str, Any]
     template_revision: str | None
     rule_version: str
+    reasoning_effort: str | None = None
     base_artifact_id: str | None = None
     max_steps: int | None = None
     raw: dict[str, Any] = field(repr=False, default_factory=dict)
@@ -213,6 +215,10 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
     max_seq_len = config.get("max_seq_len")
     raw_max_steps = config.get("max_steps", params.get("max_steps"))
     max_steps = None if raw_max_steps is None else _int(raw_max_steps, "max_steps")
+    raw_effort = config.get("reasoning_effort")
+    reasoning_effort = (
+        None if raw_effort is None else _choice(raw_effort, "reasoning_effort", _REASONING_EFFORTS)
+    )
 
     return TrainSpec(
         kind=kind,
@@ -233,6 +239,7 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
         train_on=_choice(config.get("train_on", "last"), "train_on", ("last", "all_assistant")),
         thinking=str(config.get("thinking", "auto")),
         preserve_thinking=bool(config.get("preserve_thinking", False)),
+        reasoning_effort=reasoning_effort,
         reduction=_choice(
             config.get("reduction", "per_example"), "reduction", ("per_example", "per_token")
         ),

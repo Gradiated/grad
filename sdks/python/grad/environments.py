@@ -217,6 +217,7 @@ class Environment(Generic[H]):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> list[list[Trajectory]]:
         """Run ``group_size`` rollouts of every task with ``policy`` and return the groups in task
         order. See :meth:`iter_rollout_groups` for the options."""
@@ -234,6 +235,7 @@ class Environment(Generic[H]):
                 seed=seed,
                 thinking=thinking,
                 preserve_thinking=preserve_thinking,
+                reasoning_effort=reasoning_effort,
             )
         )
         return sorted(groups, key=lambda g: g[0].task_index or 0)
@@ -256,6 +258,7 @@ class Environment(Generic[H]):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> list[list[Trajectory]]:
         """DAPO-style dynamic sampling: keep rolling out task chunks until ``target_groups``
         non-zero-variance groups (at least 2 non-failed rollouts with reward ``std >= min_std``)
@@ -297,6 +300,7 @@ class Environment(Generic[H]):
                     seed=chunk_seed,
                     thinking=thinking,
                     preserve_thinking=preserve_thinking,
+                    reasoning_effort=reasoning_effort,
                 )
                 try:
                     for group in it:
@@ -331,6 +335,7 @@ class Environment(Generic[H]):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Iterator[list[Trajectory]]:
         """Run the rollouts and yield each task's group as soon as all its rollouts finished,
         so training can start on the first groups while the rest still run.
@@ -358,6 +363,7 @@ class Environment(Generic[H]):
             seed=seed,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
 

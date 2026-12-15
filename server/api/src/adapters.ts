@@ -1,6 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import type { ApiKeyScope, JobKind, Scope } from "./contracts.js";
+import type {
+  ApiKeyScope,
+  JobKind,
+  ReasoningEffort,
+  Scope,
+} from "./contracts.js";
 import { JOB_KINDS, PLATFORM_SCOPES } from "./contracts.js";
 import type { KeyLookupResult } from "./store/types.js";
 import {
@@ -16,6 +21,7 @@ export interface TrainerEndpointTokenClaim {
   snapshotSeq: number | null;
   thinking: "auto" | "on" | "off";
   preserveThinking: boolean;
+  reasoningEffort?: ReasoningEffort | undefined;
 }
 
 export interface AuthPrincipal {

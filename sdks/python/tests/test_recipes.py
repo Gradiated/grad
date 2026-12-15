@@ -48,6 +48,12 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(SFTRecipe(thinking="on").to_spec()["thinking"], "on")
         self.assertEqual(SFTRecipe(thinking=True).to_spec()["thinking"], "on")  # the server takes only auto/on/off
         self.assertEqual(SFTRecipe(thinking="auto").to_spec()["thinking"], "auto")
+        for effort in ("low", "medium", "xhigh"):
+            spec_eff = SFTRecipe(reasoning_effort=effort).to_spec()
+            self.assert_contract(spec_eff)
+            self.assertEqual(spec_eff["reasoning_effort"], effort)
+        with self.assertRaises(ValueError):
+            SFTRecipe(reasoning_effort="high")  # type: ignore[arg-type]
 
     def test_sft_merge_on_export_and_adapter(self) -> None:
         spec = SFTRecipe(merge_on_export=True).to_spec()

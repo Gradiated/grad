@@ -55,7 +55,11 @@ def upstream_text(case, enable_thinking):
     revision = case["options"]["template_revision"]
     template = (TEMPLATES / UPSTREAM[revision]).read_text()
     messages = _canonical(case["messages"])
-    opts = {"preserve_thinking": True} if case["options"].get("preserve_thinking") else {}
+    opts: dict = {}
+    if case["options"].get("preserve_thinking"):
+        opts["preserve_thinking"] = True
+    if case["options"].get("reasoning_effort") is not None:
+        opts["reasoning_effort"] = case["options"]["reasoning_effort"]
 
     def render(msgs, **kw):
         return render_jinja_template(
@@ -172,6 +176,37 @@ for name, messages, opts in chats:
 for revision in (*QWEN35_REVISIONS, *GEMMA4_REVISIONS):
     for name, messages, opts in QWEN35_CHATS:
         add_case(name, messages, opts, revision)
+for effort in ("low", "medium", "xhigh"):
+    add_case(
+        f"reasoning_effort={effort} with system prompt",
+        [SYS, U, a("4", reasoning_content="2 and 2")],
+        {**AUTO, "thinking": "on", "reasoning_effort": effort},
+        "qwen3.8@1",
+    )
+    add_case(
+        f"reasoning_effort={effort} without system prompt",
+        [U, a("4", reasoning_content="2 and 2")],
+        {**AUTO, "thinking": "on", "reasoning_effort": effort},
+        "qwen3.8@1",
+    )
+    add_case(
+        f"reasoning_effort={effort} with tools",
+        [SYS, U, a("Let me add.", reasoning_content="call add", tool_calls=[CALL]), TOOL, a("4", reasoning_content="done")],
+        {**AUTO, "thinking": "on", "reasoning_effort": effort, "tools": TOOLS},
+        "qwen3.8@1",
+    )
+    add_case(
+        f"reasoning_effort={effort} generation prompt",
+        [SYS, U],
+        {**AUTO, "add_generation_prompt": True, "enable_thinking": True, "reasoning_effort": effort},
+        "qwen3.8@1",
+    )
+add_case(
+    "reasoning_effort=low with thinking off",
+    [U, a("4")],
+    {**AUTO, "thinking": "off", "reasoning_effort": "low"},
+    "qwen3.8@1",
+)
 
 records = [
     ("chat messages", {"messages": [U, a("4")]}),

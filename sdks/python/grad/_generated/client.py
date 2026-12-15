@@ -404,6 +404,7 @@ CreateTrainerEndpointTokenRequest = TypedDict(
         "ttl_s": "NotRequired[int]",
         "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
         "preserve_thinking": "NotRequired[bool]",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
     },
 )
 
@@ -1561,6 +1562,8 @@ PushDatasetRequest = TypedDict(
     },
 )
 
+ReasoningEffort: TypeAlias = "Literal['low', 'medium', 'xhigh']"
+
 RecipeEval = TypedDict(
     "RecipeEval",
     {
@@ -1589,6 +1592,7 @@ RecipeSpec = TypedDict(
         "train_on": "NotRequired[Literal['last', 'all_assistant']]",
         "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
         "preserve_thinking": "NotRequired[bool]",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
         "reduction": "NotRequired[Literal['per_example', 'per_token']]",
         "select": "NotRequired[Literal['best', 'last']]",
         "checkpoint_ttl_days": "NotRequired[int]",
@@ -1678,6 +1682,7 @@ RenderDatasetRequest = TypedDict(
         "train_on": "NotRequired[Literal['last', 'all_assistant']]",
         "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
         "preserve_thinking": "NotRequired[bool]",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
         "limit": "NotRequired[int]",
     },
 )
@@ -1752,6 +1757,7 @@ ResolvedRunConfig = TypedDict(
         "train_on": "Literal['last', 'all_assistant']",
         "thinking": "Literal['auto', 'on', 'off']",
         "preserve_thinking": "bool",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
         "reduction": "Literal['per_example', 'per_token']",
         "select": "Literal['best', 'last']",
         "checkpoint_every_steps": "int",
@@ -2036,6 +2042,7 @@ SampleContinuation = TypedDict(
         "tools": "NotRequired[list[dict[str, Any]]]",
         "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
         "preserve_thinking": "NotRequired[bool]",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
     },
 )
 
@@ -3285,7 +3292,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateIntegrationRequest": frozenset({"credentials", "host", "name", "provider"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
-    "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "snapshot_seq", "thinking", "ttl_s"}),
+    "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "reasoning_effort", "snapshot_seq", "thinking", "ttl_s"}),
     "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
@@ -3372,17 +3379,17 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PublishModelVersion": frozenset({"artifact", "name"}),
     "PushDatasetRequest": frozenset({"format", "metadata", "records", "upload_id"}),
     "RecipeEval": frozenset({"dataset", "limit", "name", "rubric", "version"}),
-    "RecipeSpec": frozenset({"adapter", "advantage", "batch_size", "beta", "candidates", "checkpoint_ttl_days", "clip_high", "clip_low", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "group_size", "kind", "kl_coef", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "max_steps", "max_tokens", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "questions", "reduction", "rollout", "rubric", "schedule", "score_range", "select", "skip_zero_var", "slot_token", "system_prompt", "teacher", "temp", "temperature", "thinking", "train_on", "validator", "validator_pattern", "warmup"}),
+    "RecipeSpec": frozenset({"adapter", "advantage", "batch_size", "beta", "candidates", "checkpoint_ttl_days", "clip_high", "clip_low", "context_text", "doc_prefix", "epochs", "eval_every", "evals", "fallback", "group_size", "kind", "kl_coef", "loggers", "loss", "lr", "lr_scale", "matryoshka_dims", "max_new_tokens", "max_quality_drop", "max_seq_len", "max_steps", "max_tokens", "model", "models", "num_tokens", "optimizer", "pool", "preserve_thinking", "pricing", "query_prefix", "questions", "reasoning_effort", "reduction", "rollout", "rubric", "schedule", "score_range", "select", "skip_zero_var", "slot_token", "system_prompt", "teacher", "temp", "temperature", "thinking", "train_on", "validator", "validator_pattern", "warmup"}),
     "RegisterImportPartRequest": frozenset({"attempt", "count", "detected_scores", "max_ts", "min_ts", "records", "resets", "score_updates", "seq", "sha256", "upload_id", "worker_id"}),
     "RegisterImportPartResponse": frozenset({"staged"}),
     "RegisterTrainerCheckpointRequest": frozenset({"attempt", "eval_score", "format", "metadata", "step", "upload_id", "worker_id"}),
-    "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "thinking", "train_on"}),
+    "RenderDatasetRequest": frozenset({"limit", "model", "preserve_thinking", "reasoning_effort", "thinking", "train_on"}),
     "RenderDatasetResponse": frozenset({"dataset", "examples", "model", "template_revision", "token_counts"}),
     "RenderResult": frozenset({"data", "type"}),
     "RenderedDatum": frozenset({"media", "tokens", "truncated", "weights"}),
     "ReportTrainerProgressRequest": frozenset({"attempt", "metric", "worker_id"}),
     "ReportTrainerProgressResponse": frozenset({"cost_usd", "should_stop", "status", "stop_reason"}),
-    "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "max_seq_len", "model", "name", "optimizer", "preserve_thinking", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
+    "ResolvedRunConfig": frozenset({"adapter", "base_artifact", "batch_size", "checkpoint_evals", "checkpoint_every_steps", "checkpoint_ttl_days", "dataset", "dataset_version", "epochs", "eval_every_steps", "label_eval_id", "loggers", "lr", "lr_source", "max_seq_len", "model", "name", "optimizer", "preserve_thinking", "reasoning_effort", "recipe_kind", "recipe_params", "reduction", "rule_version", "schedule", "select", "split", "template_revision", "thinking", "train_on", "warmup"}),
     "ResumeRunRequest": frozenset({"max_cost_usd"}),
     "RetrievalMetrics": frozenset({"mrr", "ndcg_at_10", "recall_at_1", "recall_at_10", "recall_at_5"}),
     "RouterCandidateBreakdown": frozenset({"ece", "mean_cost_usd", "mean_predicted_prob", "mean_quality", "routed_count", "routed_quality", "routed_share", "temperature"}),
@@ -3402,7 +3409,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "RunExamplesPage": frozenset({"available", "data", "next_cursor", "run_id", "total"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
     "SampleChunk": frozenset({"delta_logprobs", "delta_text", "delta_tokens", "done", "index"}),
-    "SampleContinuation": frozenset({"messages", "preserve_thinking", "thinking", "tokens", "tools"}),
+    "SampleContinuation": frozenset({"messages", "preserve_thinking", "reasoning_effort", "thinking", "tokens", "tools"}),
     "SampleRequest": frozenset({"max_tokens", "num_samples", "prompt_logprobs", "prompts", "seed", "seq", "stop", "stream", "temperature", "top_k", "top_logprobs", "top_p", "weights"}),
     "SampleResult": frozenset({"results", "type"}),
     "SampledAssistantMessage": frozenset({"content", "reasoning_content", "role", "tool_calls"}),
@@ -3513,6 +3520,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "Modality": ("text", "image", "audio",),
     "OptimStepObjective": ("sft", "rl", "dpo",),
     "PushDatasetFormat": ("jsonl", "jsonl.gz",),
+    "ReasoningEffort": ("low", "medium", "xhigh",),
     "RecipeKind": ("sft", "dpo", "router", "decision", "cartridge", "embedding", "distill", "reward", "grpo", "rl", "trainer",),
     "RunPhase": ("queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping",),
     "RunStatus": ("queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance",),

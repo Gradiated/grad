@@ -8,6 +8,7 @@ import {
   ModelIdSchema,
   NextCursorSchema,
   nullable,
+  ReasoningEffortSchema,
   Sha256HexSchema,
   SlugSchema,
 } from "./common.js";
@@ -250,6 +251,7 @@ export const RecipeSpecSchema = z
       description:
         "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).",
     }),
+    reasoning_effort: ReasoningEffortSchema.optional(),
     reduction: z.enum(["per_example", "per_token"]).optional().openapi({
       description: "Default per_example (LLM recipes only).",
     }),
@@ -540,6 +542,7 @@ export const ResolvedRunConfigSchema = z
       description:
         "Whether earlier assistant turns keep their reasoning in the prompt.",
     }),
+    reasoning_effort: ReasoningEffortSchema.optional(),
     reduction: z.enum(["per_example", "per_token"]).openapi({
       description:
         "How the loss averages: per example, then across the batch, or per token.",

@@ -674,9 +674,12 @@ class Datasets(_Resource):
         train_on: str | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
         limit: int | None = None,
     ) -> RenderPreview:
         """Preview chat-template rendering and which tokens are trained (``print()`` it)."""
+        from .recipes import _reasoning_effort
+
         body: dict[str, Any] = {}
         if model is not None:
             body["model"] = model_ref(model)
@@ -686,6 +689,8 @@ class Datasets(_Resource):
             body["thinking"] = _thinking(thinking)
         if preserve_thinking is not None:
             body["preserve_thinking"] = preserve_thinking
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = _reasoning_effort(reasoning_effort)
         if limit is not None:
             body["limit"] = limit
         return RenderPreview.from_api(self._wire.render_dataset(h.dataset_name(dataset), body), self._client)

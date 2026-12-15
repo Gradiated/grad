@@ -2,6 +2,7 @@ import {
   messageText,
   type ChatMessage,
   type DatasetRecord,
+  type ReasoningEffort,
 } from "./contracts.js";
 import { DEFAULT_CHARS_PER_TOKEN } from "./catalog.js";
 import { invalid } from "./errors.js";
@@ -39,6 +40,7 @@ export interface RenderOptions {
   train_on: "last" | "all_assistant";
   thinking: "auto" | "on" | "off";
   preserve_thinking: boolean;
+  reasoning_effort?: ReasoningEffort | undefined;
   /** The base tokenizer's characters per token (catalog; default 4). */
   charsPerToken?: number;
 }
@@ -261,6 +263,13 @@ const QWEN35_TOOLS =
 const QWEN38_REASONING =
   "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider " +
   "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+const QWEN38_REASONING_EFFORTS: Record<ReasoningEffort, string> = {
+  xhigh: QWEN38_REASONING,
+  medium: "",
+  low:
+    "Reasoning effort is set to low. Keep your thinking brief and focused, " +
+    "moving directly to the conclusion without unnecessary elaboration.",
+};
 
 const isToolResponse = (text: string): boolean =>
   text.startsWith("<tool_response>") && text.endsWith("</tool_response>");
@@ -333,8 +342,11 @@ const renderQwen35 = (
 ): void => {
   const turns = assistantTurns(recordId, messages, options);
   const text = messages.map((m) => renderQwen35Content(m));
+  const effort: ReasoningEffort = options.reasoning_effort ?? "xhigh";
   const instructions =
-    version >= 38 && enableThinking(turns, options) ? QWEN38_REASONING : "";
+    version >= 38 && enableThinking(turns, options)
+      ? QWEN38_REASONING_EFFORTS[effort]
+      : "";
   const firstIsSystem = messages[0]?.role === "system";
   const system = firstIsSystem ? (text[0] as string) : "";
   if (tools && tools.length > 0) {

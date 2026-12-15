@@ -53,6 +53,7 @@ class TurnRequest:
     deadline_s: float = 900.0
     thinking: str | None = None
     preserve_thinking: bool | None = None
+    reasoning_effort: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
 
@@ -186,6 +187,8 @@ class OpenAI:
             body["tools"] = request.tools
         if request.seed is not None:
             body["seed"] = request.seed
+        if request.reasoning_effort is not None:
+            body["reasoning_effort"] = request.reasoning_effort
         headers = {}
         if request.metadata.get("workspace_id"):
             headers["X-Grad-Workspace"] = request.metadata["workspace_id"]

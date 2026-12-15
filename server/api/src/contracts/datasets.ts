@@ -12,6 +12,7 @@ import {
   ModelIdSchema,
   NextCursorSchema,
   nullable,
+  ReasoningEffortSchema,
   Sha256HexSchema,
   SlugSchema,
 } from "./common.js";
@@ -266,6 +267,7 @@ export const RenderDatasetRequestSchema = z
     train_on: z.enum(["last", "all_assistant"]).default("last"),
     thinking: z.enum(["auto", "on", "off"]).default("auto"),
     preserve_thinking: z.boolean().default(false),
+    reasoning_effort: ReasoningEffortSchema.optional(),
     limit: z.number().int().min(1).max(20).default(3),
   })
   .openapi("RenderDatasetRequest");

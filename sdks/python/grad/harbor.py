@@ -598,6 +598,7 @@ class HarborEnvironment(SandboxEnvironment):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Iterator[list[Trajectory]]:
         if self._harness_cmd is not None:
             runner = self._build_harness_runner()
@@ -614,6 +615,7 @@ class HarborEnvironment(SandboxEnvironment):
                 seed=seed,
                 thinking=thinking,
                 preserve_thinking=preserve_thinking,
+                reasoning_effort=reasoning_effort,
             )
             return
         yield from super().iter_rollout_groups(
@@ -629,6 +631,7 @@ class HarborEnvironment(SandboxEnvironment):
             seed=seed,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def verify_oracle(

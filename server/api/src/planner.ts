@@ -1055,12 +1055,14 @@ export const planRun = (
   const trainOn = recipe.train_on ?? "last";
   const thinking = recipe.thinking ?? "auto";
   const preserveThinking = recipe.preserve_thinking ?? false;
+  const reasoningEffort = recipe.reasoning_effort;
   const reduction = resolvedParams.reduction;
   const renderOptions: RenderOptions = {
     templateRevision: model.template_revision,
     train_on: trainOn,
     thinking,
     preserve_thinking: preserveThinking,
+    reasoning_effort: reasoningEffort,
     charsPerToken: context.catalog.charsPerToken(model.id),
   };
 
@@ -1274,6 +1276,9 @@ export const planRun = (
     train_on: trainOn,
     thinking,
     preserve_thinking: preserveThinking,
+    ...(reasoningEffort !== undefined
+      ? { reasoning_effort: reasoningEffort }
+      : {}),
     reduction,
     select: recipe.select,
     checkpoint_every_steps: checkpointEvery,

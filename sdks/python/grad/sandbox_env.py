@@ -789,6 +789,7 @@ class HarnessEnvironment(SandboxEnvironment):
         timeout_s: float | None = None,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: Any = None,
         task_index: int | None = None,
         sample_index: int | None = None,
         metadata: Mapping[str, str] | None = None,
@@ -805,6 +806,7 @@ class HarnessEnvironment(SandboxEnvironment):
                 endpoint = scoped_policy.endpoint(
                     thinking=thinking,
                     preserve_thinking=preserve_thinking,
+                    reasoning_effort=reasoning_effort,
                 )
                 api_key = str(endpoint.api_key)
                 model_id = str(getattr(scoped_policy.trainer, "model", "") or f"snapshot:{scoped_policy.seq}")
@@ -936,6 +938,7 @@ class HarnessEnvironment(SandboxEnvironment):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Iterator[list[Trajectory]]:
         del max_turns, seed
         if isinstance(group_size, bool) or group_size < 1 or isinstance(max_concurrency, bool) or max_concurrency < 1:
@@ -968,6 +971,7 @@ class HarnessEnvironment(SandboxEnvironment):
                         timeout_s=timeout_s,
                         thinking=thinking_arg,
                         preserve_thinking=preserve_arg,
+                        reasoning_effort=reasoning_effort,
                         task_index=t_idx,
                         sample_index=s_idx,
                     )

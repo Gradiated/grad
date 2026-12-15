@@ -49,6 +49,7 @@ const LLM_ONLY_FIELDS = [
   "thinking",
   "train_on",
   "preserve_thinking",
+  "reasoning_effort",
   "reduction",
 ] as const;
 

@@ -79,6 +79,17 @@ export const ModalitySchema = z.enum(MODALITIES).openapi("Modality", {
 
 export type Modality = z.infer<typeof ModalitySchema>;
 
+export const REASONING_EFFORTS = ["low", "medium", "xhigh"] as const;
+
+export const ReasoningEffortSchema = z
+  .enum(REASONING_EFFORTS)
+  .openapi("ReasoningEffort", {
+    description:
+      "Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted).",
+  });
+
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const SlugSchema = z
   .string()
   .min(1)

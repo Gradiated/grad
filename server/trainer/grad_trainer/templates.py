@@ -49,6 +49,7 @@ QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
 TEMPLATE_REVISIONS = (*CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
+REASONING_EFFORTS = ("low", "medium", "xhigh")
 
 
 @dataclass(frozen=True)
@@ -271,6 +272,7 @@ def render_chat(
     train_on: str = "last",
     thinking: str = "auto",
     preserve_thinking: bool = False,
+    reasoning_effort: str | None = None,
     add_generation_prompt: bool = False,
     enable_thinking: bool = True,
     template_revision: str = "qwen3@3",
@@ -282,6 +284,10 @@ def render_chat(
         raise RecipeConfigError(
             f"thinking='{thinking}' is not supported by {template_revision}; use one of {list(THINKING_MODES)}."
         )
+    if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
+        raise RecipeConfigError(
+            f"reasoning_effort='{reasoning_effort}' is not supported; use one of {list(REASONING_EFFORTS)}."
+        )
     if not messages:
         raise RecipeDataError(f"Record '{record_id}' has no messages.")
     for msg in messages:
@@ -292,7 +298,8 @@ def render_chat(
     if template_revision in QWEN35_REVISIONS:
         segs = _render_qwen35(
             messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
-            preserve_thinking=preserve_thinking, add_generation_prompt=add_generation_prompt,
+            preserve_thinking=preserve_thinking, reasoning_effort=reasoning_effort,
+            add_generation_prompt=add_generation_prompt,
             enable_thinking=_enable_thinking(turns, thinking, add_generation_prompt, enable_thinking),
             template_revision=template_revision, media_out=media_out, media_resolver=media_resolver,
         )
@@ -492,6 +499,14 @@ QWEN38_REASONING = (
     "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider "
     "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
 )
+QWEN38_REASONING_EFFORTS: dict[str, str] = {
+    "xhigh": QWEN38_REASONING,
+    "medium": "",
+    "low": (
+        "Reasoning effort is set to low. Keep your thinking brief and focused, "
+        "moving directly to the conclusion without unnecessary elaboration."
+    ),
+}
 
 
 def _jinja_string(value: Any) -> str:
@@ -519,6 +534,7 @@ def _render_qwen35(
     tools: Sequence[dict[str, Any]] | None,
     version: int,
     preserve_thinking: bool,
+    reasoning_effort: str | None = None,
     add_generation_prompt: bool,
     enable_thinking: bool,
     template_revision: str = "qwen3.5@1",
@@ -545,7 +561,8 @@ def _render_qwen35(
         ).strip()
         for m in messages
     ]
-    instructions = QWEN38_REASONING if version >= 38 and enable_thinking else ""
+    effort = "xhigh" if reasoning_effort is None else reasoning_effort
+    instructions = QWEN38_REASONING_EFFORTS[effort] if version >= 38 and enable_thinking else ""
     first_is_system = messages[0]["role"] == "system"
     system = text[0] if first_is_system else ""
     if tools:
@@ -1399,6 +1416,7 @@ def render_continuation_with_media(
     tools: Sequence[dict[str, Any]] | None = None,
     thinking: str = "auto",
     preserve_thinking: bool = False,
+    reasoning_effort: str | None = None,
     processor: Any = None,
     media_resolver: MediaResolver | None = None,
 ) -> tuple[list[int], bool, tuple[MediaItem, ...]]:
@@ -1427,6 +1445,7 @@ def render_continuation_with_media(
         tools=tools,
         thinking=thinking,
         preserve_thinking=preserve_thinking,
+        reasoning_effort=reasoning_effort,
         add_generation_prompt=True,
         enable_thinking=thinking != "off",
         template_revision=template_revision,
@@ -1461,6 +1480,7 @@ def render_continuation(
     tools: Sequence[dict[str, Any]] | None = None,
     thinking: str = "auto",
     preserve_thinking: bool = False,
+    reasoning_effort: str | None = None,
     processor: Any = None,
     media_resolver: MediaResolver | None = None,
 ) -> tuple[list[int], bool]:
@@ -1475,6 +1495,7 @@ def render_continuation(
         tools=tools,
         thinking=thinking,
         preserve_thinking=preserve_thinking,
+        reasoning_effort=reasoning_effort,
         processor=processor,
         media_resolver=media_resolver,
     )

@@ -940,4 +940,114 @@ describe("Server-side OpenAI + Anthropic trainer endpoint", () => {
     expect(bad.body.openai_base_url).not.toContain("evil.com");
     expect(bad.body.openai_base_url).not.toContain("javascript");
   });
+
+  it("forwards reasoning_effort from endpoint token default and per-request override, rejecting invalid values", async () => {
+    const { trainerId, job } = await startTrainer();
+    const snapSeq = await createLiveSnapshot(trainerId, job, 1);
+
+    const tokRes = await t.json<{ token: string }>(
+      `/v1/trainers/${trainerId}/endpoint-tokens`,
+      {
+        method: "POST",
+        body: {
+          snapshot_seq: snapSeq,
+          ttl_s: 300,
+          thinking: "on",
+          reasoning_effort: "low",
+        },
+      },
+    );
+    expect(tokRes.status).toBe(201);
+    const token = tokRes.body.token;
+    const url = `/v1/trainers/${trainerId}/snapshots/${snapSeq}/openai/v1/chat/completions`;
+
+    // Invalid reasoning_effort returns 400 before submitting a sample op.
+    const invalidRes = await t.request(url, {
+      method: "POST",
+      token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "hi" }],
+        reasoning_effort: "high",
+      }),
+    });
+    expect(invalidRes.status).toBe(400);
+
+    // Token default ('low') flows into the worker sample prompt.
+    const p1 = t.request(url, {
+      method: "POST",
+      token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 16,
+      }),
+    });
+    const op1 = await waitClaimSample(job);
+    const prompts1 = op1.request.prompts as Array<Record<string, unknown>>;
+    expect(prompts1[0]!.reasoning_effort).toBe("low");
+    await worker.call(`/v1/trainer-jobs/${job.id}/samples/${op1.id}/result`, {
+      ...worker.ref(job),
+      status: "done",
+      tokens: 8,
+      compute_ms: 2,
+      result: {
+        results: [
+          {
+            prompt_tokens: encodeInt32Tensor([10, 11]),
+            samples: [
+              {
+                tokens: encodeInt32Tensor([12]),
+                logprobs: encodeFloat32Tensor([-0.1]),
+                text: "ok",
+                finish_reason: "stop",
+                message: { role: "assistant", content: "ok" },
+                parsed: true,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect((await p1).status).toBe(200);
+
+    // Per-request override ('medium') overrides the token default.
+    const p2 = t.request(url, {
+      method: "POST",
+      token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "hi again" }],
+        max_tokens: 16,
+        reasoning_effort: "medium",
+      }),
+    });
+    const op2 = await waitClaimSample(job);
+    const prompts2 = op2.request.prompts as Array<Record<string, unknown>>;
+    expect(prompts2[0]!.reasoning_effort).toBe("medium");
+    await worker.call(`/v1/trainer-jobs/${job.id}/samples/${op2.id}/result`, {
+      ...worker.ref(job),
+      status: "done",
+      tokens: 8,
+      compute_ms: 2,
+      result: {
+        results: [
+          {
+            prompt_tokens: encodeInt32Tensor([10, 11]),
+            samples: [
+              {
+                tokens: encodeInt32Tensor([12]),
+                logprobs: encodeFloat32Tensor([-0.1]),
+                text: "ok",
+                finish_reason: "stop",
+                message: { role: "assistant", content: "ok" },
+                parsed: true,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect((await p2).status).toBe(200);
+  });
 });
