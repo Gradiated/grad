@@ -86,12 +86,13 @@ async fn clear(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
     Path(path): Path<Route>,
+    Query(q): Query<Filter>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:write")?;
     load(&state, ws, &path.id).await?;
     let cleared = state
         .store
-        .clear_trajectories(ws, &path.id, path.session.as_deref())
+        .clear_trajectories(ws, &path.id, path.session.or(q.session).as_deref())
         .await?;
     Ok(Json(json!({"cleared":cleared})))
 }
@@ -324,15 +325,7 @@ async fn run(
             "Sampling capacity reached or this session already has an active turn.",
         )
     };
-    // Never queue behind a long-running generation, or consume a sampling
-    // slot while another replica owns the same conversation.
-    let (mut lease, rows) = tokio::time::timeout(
-        Duration::from_secs(3),
-        state.store.conversation(&grant.ws, &path.id, &name),
-    )
-    .await
-    .map_err(|_| busy())??
-    .ok_or_else(busy)?;
+    // Reject overload before creating or touching a session.
     let permit = state
         .trainer_cache
         .endpoint
@@ -340,6 +333,13 @@ async fn run(
         .clone()
         .try_acquire_owned()
         .map_err(|_| busy())?;
+    let (mut lease, rows) = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.store.conversation(&grant.ws, &path.id, &name),
+    )
+    .await
+    .map_err(|_| busy())??
+    .ok_or_else(busy)?;
     let mut history = History::from_rows(rows);
     let request = history.prepare(&turn, session.is_some());
     let (_, Json(op)) = operation::enqueue(
