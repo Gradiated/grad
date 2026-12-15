@@ -5123,7 +5123,19 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
     let overlay = dir.join("device.yaml");
     let cuda = std::fs::read_to_string(&overlay).unwrap();
     assert!(cuda.contains("train,trainer") && cuda.contains("device_ids: ['2']"));
-    expect(&up("cuda:2"), 0);
+    let mut repeat = sb.grad(None);
+    repeat
+        .env("GRAD_DOCKER", &shim)
+        .env("GRAD_TRAINER_DEVICE", "cuda:2");
+    let result = run(repeat, &["--json", "local", "up", "--no-wait", "-d"]);
+    expect(&result, 0);
+    assert_eq!(
+        result.json()["data"]["compose_files"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&serde_json::json!(overlay))
+    );
     let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
     assert!(!log.contains("stop grad-trainer-gpu"));
     assert!(log.contains("grad_trainer.devices cuda"));

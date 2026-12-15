@@ -109,7 +109,7 @@ async fn drain(dir: &Path) -> CliResult {
     let deadline = Instant::now() + Duration::from_secs(40);
     while alive(dir) || legacy_worker(dir).await {
         if Instant::now() >= deadline {
-            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Check {} before stopping the stack.", dir.join("trainer.log").display())));
+            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Stack left running. If upgrading, let the previous worker finish and retry. Check {} for progress.", dir.join("trainer.log").display())));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
