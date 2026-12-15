@@ -19,22 +19,67 @@ async fn enqueue(tx: &Transaction<'_>, ws: &str, id: &str, mut spec: Value) -> R
     Ok(job)
 }
 
+struct SyncJob {
+    id: String,
+    active: bool,
+    full: bool,
+    retry_after: Option<i32>,
+}
+
+// Read the job in a separate statement after locking the source. A join in
+// the locking statement can see the updated source but miss a job inserted
+// by the transaction we just waited for.
+async fn current_sync(
+    tx: &Transaction<'_>,
+    job_id: Option<&str>,
+    cooldown: i32,
+) -> Result<Option<SyncJob>> {
+    let Some(id) = job_id else {
+        return Ok(None);
+    };
+    let row = tx
+        .query_opt(
+            "SELECT status IN ('queued','running'), payload->'source'->>'full',
+                ceil(extract(epoch FROM created_at + make_interval(secs=>$2::int) - now()))::int
+             FROM grad_jobs WHERE id=$1",
+            &[&id, &cooldown],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let active = row.try_get(0)?;
+    let seconds: i32 = row.try_get(2)?;
+    Ok(Some(SyncJob {
+        id: id.into(),
+        active,
+        full: row.try_get::<_, Option<&str>>(1)? == Some("true"),
+        retry_after: (!active && seconds > 0).then_some(seconds),
+    }))
+}
+
 impl Store {
     pub async fn schedule_sources(&self) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let due=tx.query("SELECT s.id,s.workspace_id,s.schedule,l.status FROM grad_sources s LEFT JOIN grad_jobs l ON l.id=s.sync_job_id
-            WHERE s.status='active' AND s.schedule IS NOT NULL AND s.next_sync_at<=now() ORDER BY s.next_sync_at LIMIT 50 FOR UPDATE OF s SKIP LOCKED",&[]).await?;
+        let due = tx
+            .query(
+                "SELECT id, workspace_id, schedule, sync_job_id FROM grad_sources
+             WHERE status='active' AND schedule IS NOT NULL AND next_sync_at<=now()
+             ORDER BY next_sync_at LIMIT 50 FOR UPDATE SKIP LOCKED",
+                &[],
+            )
+            .await?;
         for row in due {
             let id: &str = row.try_get(0)?;
             let Ok(next) = next_fire(row.try_get(2)?) else {
                 tx.execute("UPDATE grad_sources SET status='paused',paused_reason='Invalid schedule',next_sync_at=NULL WHERE id=$1",&[&id]).await?;
                 continue;
             };
-            if !matches!(
-                row.try_get::<_, Option<&str>>(3)?,
-                Some("queued" | "running")
-            ) {
+            if !current_sync(&tx, row.try_get(3)?, 0)
+                .await?
+                .is_some_and(|job| job.active)
+            {
                 enqueue(&tx, row.try_get(1)?, id, json!({"scheduled":true})).await?;
             }
             tx.execute("UPDATE grad_sources SET next_sync_at=$2::text::timestamptz,updated_at=now() WHERE id=$1",&[&id,&next]).await?;
@@ -50,43 +95,45 @@ impl Store {
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|n| (0..=3600).contains(n))
             .unwrap_or(60);
-        let source=tx.query_opt("SELECT s.sync_job_id,l.status,ceil(extract(epoch FROM l.created_at+make_interval(secs=>$3::int)-now()))::int,
-            l.payload->'source'->>'full',s.status,s.schedule FROM grad_sources s LEFT JOIN grad_jobs l ON l.id=s.sync_job_id
-            WHERE s.workspace_id=$1 AND s.id=$2 FOR UPDATE OF s",&[&ws,&id,&cooldown]).await?.ok_or(StoreError::NotFound)?;
-        let active = matches!(
-            source.try_get::<_, Option<&str>>(1)?,
-            Some("queued" | "running")
-        );
-        let retry = source
-            .try_get::<_, Option<i32>>(2)?
-            .filter(|s| *s > 0 && !active);
+        let source = tx
+            .query_opt(
+                "SELECT sync_job_id, status, schedule FROM grad_sources
+                 WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
+                &[&ws, &id],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let current = current_sync(&tx, source.try_get(0)?, cooldown).await?;
         let explicit = options.get("from").is_some()
             || options["replay"] == true
             || options.get("manifest").is_some();
-        let (job, disposition) = if active || retry.is_some() {
+        let (job, disposition, retry) = if let Some(job) =
+            current.filter(|job| job.active || job.retry_after.is_some())
+        {
             if explicit {
                 return Err(StoreError::Conflict);
             }
-            if active
-                && options["full"] == true
-                && source.try_get::<_, Option<&str>>(3)? != Some("true")
-            {
+            if job.active && options["full"] == true && !job.full {
                 tx.execute(
                     "UPDATE grad_sources SET pending_full=true,updated_at=now() WHERE id=$1",
                     &[&id],
                 )
                 .await?;
             }
-            (source.try_get(0)?, if active { "active" } else { "reused" })
+            (
+                job.id,
+                if job.active { "active" } else { "reused" },
+                job.retry_after,
+            )
         } else {
-            if source.try_get::<_, &str>(4)? == "paused" {
+            if source.try_get::<_, &str>(1)? == "paused" {
                 let next = source
-                    .try_get::<_, Option<&str>>(5)?
+                    .try_get::<_, Option<&str>>(2)?
                     .map(next_fire)
                     .transpose()?;
                 tx.execute("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,next_sync_at=$2::text::timestamptz WHERE id=$1",&[&id,&next]).await?;
             }
-            (enqueue(&tx, ws, id, options).await?, "queued")
+            (enqueue(&tx, ws, id, options).await?, "queued", None)
         };
         tx.commit().await?;
         drop(client);

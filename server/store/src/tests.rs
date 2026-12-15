@@ -872,13 +872,57 @@ async fn source_sync_queue_is_serialized_and_checkpoints_stay_private() {
         store.patch_source(ws, id, &patch).await.unwrap()["provider"]["filters"],
         patch["filters"]
     );
-    let (a, b) = tokio::join!(
+    // Make both requests wait for the same row before either can enqueue.
+    // A cold connection pool otherwise tends to serialize them by accident.
+    let mut blocker = store.client().await.unwrap();
+    let lock = blocker.transaction().await.unwrap();
+    lock.query_one("SELECT id FROM grad_sources WHERE id=$1 FOR UPDATE", &[&id])
+        .await
+        .unwrap();
+    let release = async {
+        const WAITERS: &str = "SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE relation='grad_sources'::regclass AND cardinality(pg_blocking_pids(pid))>0";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while lock.query_one(WAITERS, &[]).await.unwrap().get::<_, i64>(0) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both sync requests must contend for the source");
+        lock.commit().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(
         store.sync_source(ws, id, json!({})),
-        store.sync_source(ws, id, json!({}))
+        store.sync_source(ws, id, json!({})),
+        release
     );
     let first = a.unwrap();
-    assert_eq!(first["id"], b.unwrap()["id"]);
+    let second = b.unwrap();
+    assert_eq!(first["id"], second["id"]);
+    let mut dispositions =
+        [&first, &second].map(|r| r["sync_request"]["disposition"].as_str().unwrap());
+    dispositions.sort();
+    assert_eq!(dispositions, ["active", "queued"]);
     let job = first["id"].as_str().unwrap();
+    // A scheduled tick must also respect the active manual sync.
+    blocker
+        .execute(
+            "UPDATE grad_sources SET next_sync_at=now() WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    store.schedule_sources().await.unwrap();
+    let jobs: i64 = blocker
+        .query_one(
+            "SELECT count(*) FROM grad_jobs WHERE payload->'source'->>'source_id'=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(jobs, 1);
+    drop(blocker);
     store
         .sync_source(ws, id, json!({"full":true}))
         .await
