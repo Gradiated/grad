@@ -48,6 +48,15 @@ fn standard_help_is_the_discovery_entry_point() {
 }
 
 #[test]
+fn piped_docs_list_has_only_the_table() {
+    let output = grad().args(["docs", "list"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(output.stdout.starts_with(b"TOPIC"));
+    assert!(output.stdout.ends_with(b"\n"));
+}
+
+#[test]
 fn lists_and_opens_guides_reference_and_website_articles() {
     let index = json(&["docs", "list"]);
     assert_eq!(json(&["docs"]), index);

@@ -157,6 +157,24 @@ pub(super) async fn reset() -> CliResult {
             "The database may still be running. Start and stop Grad normally before resetting.",
         ));
     }
+    // 0.5.0 installed PostgreSQL alongside the cluster. Keep only complete
+    // versioned packages when resetting a pre-upgrade installation.
+    let database = root.join("database");
+    if database.is_dir() && !database.is_symlink() {
+        let cache = data_dir()?.join("postgres");
+        for entry in fs::read_dir(database)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("pg-17.")
+                && entry.file_type()?.is_dir()
+                && entry.path().join("bin/pg_ctl").is_file()
+                && !cache.join(&name).try_exists()?
+            {
+                fs::create_dir_all(&cache)?;
+                fs::rename(entry.path(), cache.join(name))?;
+            }
+        }
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -180,6 +198,41 @@ impl Drop for Starting {
 
 fn log_path() -> CliResult<PathBuf> {
     Ok(root()?.join("grad-server.log"))
+}
+
+// Open a separate reader before spawning the child. Old log records never
+// belong to this startup, and the server keeps its own log after we exit.
+pub(super) fn startup_log() -> Option<BufReader<File>> {
+    let mut file = File::open(log_path().ok()?).ok()?;
+    file.seek(SeekFrom::End(0)).ok()?;
+    Some(BufReader::new(file))
+}
+
+fn show_progress(ctx: &Ctx, reader: &mut BufReader<File>) {
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            // A write may be split across polls.
+            let _ = reader.seek_relative(-(n as i64));
+            break;
+        }
+        let status = line.trim_end();
+        if status.starts_with("Downloading PostgreSQL 17 ")
+            || status.starts_with("Downloading PostgreSQL 17: ")
+            || matches!(
+                status,
+                "PostgreSQL 17 verified. Installing…"
+                    | "Initializing PostgreSQL 17"
+                    | "Starting PostgreSQL 17"
+            )
+        {
+            ctx.out.note(status);
+        }
+        line.clear();
+    }
 }
 
 pub(super) async fn launch(
@@ -206,11 +259,12 @@ pub(super) async fn launch(
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        let progress = startup_log();
         let mut pending = Starting(Some(cmd.spawn()?));
         let child = pending.0.as_mut().unwrap();
         let result = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Err(CliError::silent_exit(130)),
-            result = wait_for_start(ctx, child.id(), Some(child), no_wait, timeout) => result,
+            result = wait_for_start(ctx, child.id(), Some(child), no_wait, timeout, progress) => result,
         };
         result?;
         pending.0.take();
@@ -226,9 +280,13 @@ pub(super) async fn wait_for_start(
     mut child: Option<&mut Child>,
     no_wait: bool,
     timeout: Duration,
+    mut progress: Option<BufReader<File>>,
 ) -> CliResult {
     let wait = async {
         loop {
+            if let Some(reader) = progress.as_mut().filter(|_| !ctx.out.json && !no_wait) {
+                show_progress(ctx, reader);
+            }
             if let Some(process) = child.as_mut() {
                 if let Some(code) = process.try_wait()? {
                     return Err(CliError::general(

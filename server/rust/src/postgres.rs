@@ -52,7 +52,16 @@ fn restore_links(root: &Path) -> Result<()> {
 
 async fn install(dir: &Path) -> Result<PathBuf> {
     let (platform, digest) = package(std::env::consts::OS, std::env::consts::ARCH)?;
-    let dest = dir.join(format!("pg-{VERSION}-{platform}"));
+    let package = format!("pg-{VERSION}-{platform}");
+    let legacy = dir.join(&package).join("bin");
+    if legacy.join("pg_ctl").is_file() {
+        return Ok(legacy);
+    }
+    let cache = std::env::var_os("GRAD_LOCAL_POSTGRES_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_owned());
+    fs::create_dir_all(&cache)?;
+    let dest = cache.join(package);
     if dest.join("bin/pg_ctl").is_file() {
         return Ok(dest.join("bin"));
     }
@@ -60,7 +69,7 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     let url = format!(
         "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
     );
-    let temp = tempfile::tempdir_in(dir)?;
+    let temp = tempfile::tempdir_in(&cache)?;
     let archive = temp.path().join("postgres.tgz");
     let mut file = File::create_new(&archive)?;
     let mut hash = Sha512::new();
@@ -197,6 +206,7 @@ impl Cluster {
         let bin = install(&root).await?;
         let data = root.join("pgdata-17");
         if !data.exists() {
+            eprintln!("Initializing PostgreSQL 17");
             let tmp = tempfile::tempdir_in(&root)?;
             let ok = Command::new(bin.join("initdb"))
                 .arg("-D")
@@ -230,6 +240,7 @@ impl Cluster {
         let ctl = bin.join("pg_ctl");
         #[cfg(unix)]
         recover(&ctl, &data, &log)?;
+        eprintln!("Starting PostgreSQL 17");
         let options = format!("-h '' -k {} -p 5432", socket.path().display());
         let status = Command::new(&ctl)
             .arg("-D")

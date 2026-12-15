@@ -7,7 +7,7 @@ from pathlib import Path
 import platform
 from dataclasses import dataclass
 
-from .devices import select
+from .devices import metal_device, select
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,41 @@ def cpu_name() -> str:
     except OSError:
         pass
     return platform.processor() or platform.machine() or "CPU"
+
+
+def _metal_working_set() -> int | None:
+    """Query MTLDevice without provisioning a Python training environment."""
+    from ctypes import CDLL, c_char_p, c_uint64, c_void_p
+
+    metal = CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+    create = metal.MTLCreateSystemDefaultDevice
+    create.argtypes = []
+    create.restype = c_void_p
+    objc = CDLL("/usr/lib/libobjc.A.dylib")
+    selector = objc.sel_registerName
+    selector.argtypes = [c_char_p]
+    selector.restype = c_void_p
+    send = objc.objc_msgSend
+    send.argtypes = [c_void_p, c_void_p]
+    device = create()
+    if not device:
+        return None
+    try:
+        send.restype = c_uint64
+        return send(device, selector(b"recommendedMaxWorkingSetSize"))
+    finally:
+        send.restype = None
+        send(device, selector(b"release"))
+
+
+def preview_metal(selector: str) -> Device:
+    recommended = _metal_working_set()
+    if recommended is None:
+        if selector == "auto":
+            return Device("cpu", cpu_name())
+        raise RuntimeError("No Metal device available. Use --device cpu.")
+    device = metal_device(recommended)
+    return Device(device.target, device.name, device.memory_gib)
 
 
 def resolve_device(selector: str) -> Device:

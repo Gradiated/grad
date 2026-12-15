@@ -265,6 +265,27 @@ class PlacementTests(TempDirCase):
         self.assertEqual(device.memory_gib, 15.9)
         self.assertEqual(device.memory_gib, gpu.gpu()["memory_gb"])
 
+    def test_managed_metal_preview_uses_the_same_budget_without_torch(self):
+        request = {"action": "train", "plan": True, "resolved": {"warnings": []}}
+        with (
+            patch("sys.argv", ["-c", "/trainer", "--metal-preview"]),
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "auto"}),
+            patch.object(placement, "_metal_working_set", return_value=32 * 2**30 - 1),
+            patch.object(placement, "select", side_effect=AssertionError("unexpected PyTorch probe")),
+        ):
+            output = io.StringIO()
+            direct._run(output)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["device"], {"id": "mps", "name": "Apple Metal", "memory_gib": 15.9})
+        self.assertIn("macOS", plan["warnings"][-1])
+
+    def test_metal_preview_only_falls_back_to_cpu_for_auto(self):
+        with patch.object(placement, "_metal_working_set", return_value=None):
+            self.assertEqual(placement.preview_metal("auto").id, "cpu")
+            with self.assertRaisesRegex(RuntimeError, "No Metal device"):
+                placement.preview_metal("mps")
+
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
         plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16}, gpu)

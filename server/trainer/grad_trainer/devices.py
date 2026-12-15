@@ -60,6 +60,10 @@ class Device:
         return {"name": self.name[:200], "memory_gb": self.memory_gib}
 
 
+def metal_device(recommended_bytes: int) -> Device:
+    return Device("mps", "mps", "Apple Metal", recommended_bytes // 2)
+
+
 def resolve(torch: Any, requested: str) -> Device:
     kind, sep, index = requested.partition(":")
     if sep and (kind not in ("cuda", "rocm", "xpu") or not index.isdecimal()):
@@ -76,7 +80,7 @@ def resolve(torch: Any, requested: str) -> Device:
     if kind == "mps":
         if runtime is None:
             raise RuntimeError("MPS unavailable. Use native arm64 Python and a Metal-capable PyTorch build.")
-        return Device(kind, kind, "Apple Metal", runtime.recommended_max_memory() // 2)
+        return metal_device(runtime.recommended_max_memory())
     api = _torch_api(kind)
     if runtime is None or (api == "cuda" and bool(torch.version.hip) != (kind == "rocm")):
         raise RuntimeError(f"No {kind} device available in this PyTorch build")

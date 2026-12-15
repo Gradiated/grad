@@ -15,7 +15,7 @@ from uuid import uuid4
 import warnings
 
 from .gpu import ALLOC_CONF
-from .placement import Device, resolve_device
+from .placement import Device, preview_metal, resolve_device
 
 
 def _omit_missing(value):
@@ -159,7 +159,15 @@ def _run(stdout):
                 fetch(args["dataset"], Path(args["path"]))
                 print("{}", file=stdout)
                 return
-            device = resolve_device(os.environ.get("GRAD_TRAINER_DEVICE") or "auto")
+            selector = os.environ.get("GRAD_TRAINER_DEVICE") or "auto"
+            if args["action"] == "train" and args.get("plan") and "--metal-preview" in sys.argv[2:]:
+                device = preview_metal(selector)
+                if device.id == "mps":
+                    args["resolved"]["warnings"].append(
+                        "Memory is estimated from macOS. Training verifies PyTorch support before the first step."
+                    )
+            else:
+                device = resolve_device(selector)
             device.activate()
             if args["action"] == "device":
                 print(json.dumps(asdict(device)), file=stdout)

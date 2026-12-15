@@ -55,6 +55,8 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
+    } else if request["action"] == "device" {
+        Runtime::Probe
     } else if request["plan"] == true {
         Runtime::Preview
     } else {
@@ -164,13 +166,10 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
 }
 
 pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
-    invoke(
-        ctx,
-        &json!({"action":"device", "device":selector, "plan":true}),
-    )
-    .await?
-    .filter(|value| value["id"].is_string() && value["name"].is_string())
-    .ok_or_else(|| CliError::general("runtime_output", "Missing device information"))
+    invoke(ctx, &json!({"action":"device", "device":selector}))
+        .await?
+        .filter(|value| value["id"].is_string() && value["name"].is_string())
+        .ok_or_else(|| CliError::general("runtime_output", "Missing device information"))
 }
 
 pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {

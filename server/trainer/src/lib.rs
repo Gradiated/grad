@@ -27,6 +27,7 @@ fn install(cache: &Path) -> io::Result<PathBuf> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
     Preview,
+    Probe,
     Standard,
     Nf4,
 }
@@ -126,7 +127,7 @@ impl Backend {
                 return Err("Set GRAD_TRAINER_PYTHON to a Python with XPU-enabled PyTorch.");
             }
             // The Darwin arm64 wheel supports both CPU and Metal execution.
-            Self::Cpu if apple && runtime != Runtime::Preview => "mps",
+            Self::Cpu if apple && !matches!(runtime, Runtime::Preview | Runtime::Probe) => "mps",
             Self::Cpu => "cpu",
             Self::Mps => "mps",
             Self::Cuda => "gpu",
@@ -145,7 +146,7 @@ impl Backend {
         if runtime == Runtime::Nf4 && lock != "gpu" {
             return Err("QLoRA needs a CUDA GPU. Use --device cuda or omit --qlora.");
         }
-        if os == "macos" && !apple && runtime != Runtime::Preview {
+        if os == "macos" && !apple && !matches!(runtime, Runtime::Preview | Runtime::Probe) {
             return Err("Managed training requires Apple silicon on macOS. Use Cloud training or set GRAD_TRAINER_PYTHON to a compatible environment.");
         }
         Ok(lock)
@@ -167,6 +168,7 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
     let backend = Backend::parse(device)?;
     // A caller-supplied PyTorch build owns accelerator discovery. Only managed
     // environments need a dependency lock for this host.
+    let mut metal_preview = false;
     let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         (Command::new(python), install(cache)?)
     } else {
@@ -189,7 +191,11 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         };
         let mut uv = Command::new(uv::resolve(cache)?);
         uv.args(["run", "--no-project", "--no-config", "--python", python]);
-        if !(runtime == Runtime::Preview && device == "cpu") {
+        // Preview can ask Metal directly. A worker probe still needs to
+        // exercise PyTorch and its optimizer before advertising GPU support.
+        metal_preview = runtime == Runtime::Preview && lock == "mps";
+        let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
+        if !metal_preview && !cpu_probe {
             uv.arg("--with-requirements")
                 .arg(trainer.join(format!("requirements-{lock}.lock")));
         }
@@ -206,6 +212,9 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         .env("GRAD_TRAINER_DEVICE", device)
         .args(["-I", "-B", "-c", ENTRY_POINT])
         .arg(trainer);
+    if metal_preview {
+        cmd.arg("--metal-preview");
+    }
     Ok(cmd)
 }
 
@@ -252,7 +261,12 @@ mod tests {
     fn managed_locks_match_the_host_before_uv_is_needed() {
         for selector in ["cuda", "cuda:99", "rocm", "rocm:0", "xpu:0"] {
             let backend = Backend::parse(selector).unwrap();
-            for runtime in [Runtime::Preview, Runtime::Standard, Runtime::Nf4] {
+            for runtime in [
+                Runtime::Preview,
+                Runtime::Probe,
+                Runtime::Standard,
+                Runtime::Nf4,
+            ] {
                 for arch in ["aarch64", "x86_64"] {
                     assert!(
                         backend.managed_lock("macos", arch, runtime).is_err(),
@@ -264,6 +278,8 @@ mod tests {
         let mac =
             |device: Backend, runtime| device.managed_lock("macos", "aarch64", runtime).unwrap();
         assert_eq!(mac(Backend::Cpu, Runtime::Preview), "cpu");
+        assert_eq!(mac(Backend::Cpu, Runtime::Probe), "cpu");
+        assert_eq!(mac(Backend::Auto, Runtime::Probe), "mps");
         assert_eq!(mac(Backend::Cpu, Runtime::Standard), "mps");
         assert_eq!(mac(Backend::Mps, Runtime::Preview), "mps");
         assert_eq!(mac(Backend::Auto, Runtime::Standard), "mps");

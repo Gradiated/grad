@@ -167,7 +167,15 @@ async fn start(
                 active.url(), active.device
             )));
         }
-        return control::wait_for_start(ctx, active.pid, None, no_wait, timeout).await;
+        return control::wait_for_start(
+            ctx,
+            active.pid,
+            None,
+            no_wait,
+            timeout,
+            control::startup_log(),
+        )
+        .await;
     }
     let executable = server_binary()?;
     let port = available_port(requested)?;
@@ -207,6 +215,7 @@ async fn start(
         .env("AUTH_MODE", "api_key")
         .env("ADMIN_API_KEY_HASH", admin)
         .env("GRAD_STORAGE_DIR", root)
+        .env("GRAD_LOCAL_POSTGRES_CACHE", dir.join("postgres"))
         .env("GRAD_LOCAL_WORKER", "1")
         .env("GRAD_SECRETS_KEY", secrets)
         .env("GRAD_DEV_MODELS", "1")

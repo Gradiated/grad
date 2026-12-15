@@ -80,7 +80,9 @@ fn list(out: &Out) -> CliResult {
             .map(|doc| vec![doc.topic.clone(), doc.title.clone()])
             .collect(),
     );
-    out.note("Use grad docs show TOPIC or grad docs search WORDS.");
+    if out.tty {
+        out.note("Use grad docs show TOPIC or grad docs search WORDS.");
+    }
     out.done(
         &articles
             .iter()

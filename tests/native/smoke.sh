@@ -83,8 +83,25 @@ stop_server() {
   test ! -S "$native/valkey/valkey.sock"
 }
 
+if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+  echo "Plan on Apple silicon without installing the trainer"
+  for i in {1..12}; do
+    echo '{"messages":[{"role":"user","content":"Say hello '"$i"'"},{"role":"assistant","content":"Hello"}]}'
+  done > preview.jsonl
+  grad_cli --json train --local --plan --dataset ./preview.jsonl --model test/tiny-qwen3 --recipe sft --name preview > plan.json
+  python3 - <<'PY'
+import json
+from pathlib import Path
+plan = json.loads(Path("plan.json").read_text())["data"]
+device = plan["device"]
+assert device["id"] == "cpu" or (device["id"] == "mps" and device["memory_gib"] > 0)
+assert not any(Path.home().rglob("site-packages/torch")), "Preview installed PyTorch"
+PY
+fi
+
 echo "Start with managed PostgreSQL and Valkey, then verify the saved profile"
-grad_cli local up -d --device cpu --port "$port" --timeout 180
+grad_cli local up -d --device cpu --port "$port" --timeout 180 2> startup.log || { cat startup.log >&2; exit 1; }
+grep -q 'Downloading PostgreSQL 17' startup.log
 check_ready
 test -f "$native/database/pgdata-17/postmaster.pid"
 test -S "$native/valkey/valkey.sock"
@@ -134,5 +151,17 @@ grad_cli local up -d --device cpu --timeout 180
 check_ready
 grad_cli --json datasets records native-smoke > recovered.json
 python3 -c 'import json; assert json.load(open("before.json"))["data"] == json.load(open("recovered.json"))["data"]'
+stop_server
+echo "Reset data without losing the cached PostgreSQL distribution"
+grad_cli local reset --yes
+test ! -e "$native"
+test -x "$XDG_DATA_HOME"/gradiated/local/postgres/pg-17.*/bin/pg_ctl
+grad_cli local up -d --device cpu --port "$port" --timeout 60
+check_ready
+grad_cli local logs --tail 200 > warm.log
+if grep -q 'Downloading PostgreSQL' warm.log; then
+  echo "Reset lost the PostgreSQL cache" >&2
+  exit 1
+fi
 stop_server
 echo "Native lifecycle smoke test passed"
