@@ -8,6 +8,7 @@ use axum::{
 };
 use std::{
     future::Future,
+    io::Write,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -62,12 +63,16 @@ pub(crate) async fn serve(
     for (name, listener) in auxiliary {
         if let Some((port, routes)) = listener {
             let private = TcpListener::bind((addr.ip(), port)).await?;
-            eprintln!("grad-server {name} listener at {}", private.local_addr()?);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "grad-server {name} listener at {}",
+                private.local_addr()?
+            );
             launch(private, routes);
         }
     }
     launch(public.0, public.1);
-    eprintln!("grad-server listening at {addr}");
+    let _ = writeln!(std::io::stderr().lock(), "grad-server listening at {addr}");
     tokio::select! {
         result=listeners.join_next()=>{
             if let Some(result)=result{result.map_err(std::io::Error::other)??;}

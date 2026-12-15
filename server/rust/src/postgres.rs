@@ -56,15 +56,25 @@ fn installed(bin: &Path) -> bool {
         .all(|exe| bin.join(exe).is_file())
 }
 
+// Foreground launches inherit stderr, whose reader can exit during startup.
+fn report(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 async fn lock_package(cache: &Path, package: &str) -> std::io::Result<File> {
     let path = cache.join(format!(".{package}.lock"));
     let lock = File::options().create(true).append(true).open(path)?;
+    let mut waiting = false;
     // Startup owns cancellation. Several downloads may queue behind this lock,
     // so a single download timeout cannot bound the wait for the cache.
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
             Err(fs::TryLockError::WouldBlock) => {
+                if !waiting {
+                    report("Waiting for another PostgreSQL 17 installer");
+                    waiting = true;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(fs::TryLockError::Error(err)) => return Err(err),
@@ -93,17 +103,23 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     if installed(&dest.join("bin")) {
         return Ok(dest.join("bin"));
     }
-    eprintln!("Downloading PostgreSQL 17 for {platform} (once per version)");
+    report(format_args!(
+        "Downloading PostgreSQL 17 for {platform} (once per version)"
+    ));
     let url = format!(
         "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
     );
     // Publish by same-filesystem rename. Only this package's lock holder may
     // clean up staging directories left by an interrupted download.
     let prefix = format!(".{package}.partial-");
-    for entry in fs::read_dir(&cache)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) && entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
+    // A read-only partial from a previous install need not block a new one.
+    if let Ok(entries) = fs::read_dir(&cache) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
     let temp = tempfile::Builder::new()
@@ -135,10 +151,10 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         hash.update(&bytes);
         file.write_all(&bytes)?;
         if progress.elapsed() >= Duration::from_secs(5) {
-            eprintln!(
+            report(format_args!(
                 "Downloading PostgreSQL 17: {} MiB{total}",
                 size as u64 / mib
-            );
+            ));
             progress = std::time::Instant::now();
         }
     }
@@ -146,7 +162,7 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     if STANDARD.encode(hash.finalize()) != digest {
         return Err("PostgreSQL archive checksum mismatch".into());
     }
-    eprintln!("PostgreSQL 17 verified. Installing…");
+    report("PostgreSQL 17 verified. Installing…");
     let mut tar = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     tar.unpack(temp.path())?;
     let native = temp.path().join("package/native");
@@ -254,7 +270,7 @@ impl Cluster {
         let bin = install(&root).await?;
         let data = root.join("pgdata-17");
         if !data.exists() {
-            eprintln!("Initializing PostgreSQL 17");
+            report("Initializing PostgreSQL 17");
             let tmp = tempfile::tempdir_in(&root)?;
             let ok = Command::new(bin.join("initdb"))
                 .arg("-D")
@@ -288,7 +304,7 @@ impl Cluster {
         let ctl = bin.join("pg_ctl");
         #[cfg(unix)]
         recover(&ctl, &data, &log)?;
-        eprintln!("Starting PostgreSQL 17");
+        report("Starting PostgreSQL 17");
         let options = format!("-h '' -k {} -p 5432", socket.path().display());
         let status = Command::new(&ctl)
             .arg("-D")
@@ -319,7 +335,7 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         if let Err(error) = stop(&self.ctl, &self.data, &self.log) {
-            eprintln!("{error}");
+            report(error);
         }
     }
 }

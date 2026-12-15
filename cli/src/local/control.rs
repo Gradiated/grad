@@ -228,7 +228,8 @@ fn show_progress(ctx: &Ctx, reader: &mut BufReader<File>) {
             || status.starts_with("Downloading PostgreSQL 17: ")
             || matches!(
                 status,
-                "PostgreSQL 17 verified. Installing…"
+                "Waiting for another PostgreSQL 17 installer"
+                    | "PostgreSQL 17 verified. Installing…"
                     | "Initializing PostgreSQL 17"
                     | "Starting PostgreSQL 17"
             )

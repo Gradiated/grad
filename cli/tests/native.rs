@@ -458,6 +458,15 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         .unwrap();
     assert!(status.status.success());
     let up = run_local(&home, &["status"]);
+    let output = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        output.contains(&format!(
+            "Grad ready at {} on cpu (PID {},",
+            up["url"].as_str().unwrap(),
+            up["pid"]
+        )),
+        "{output}"
+    );
     assert_eq!(up["healthy"], true);
     assert_eq!(up["device"], "cpu");
     assert_ne!(up["url"], saved);
@@ -550,6 +559,7 @@ fn detached_startup_only_reports_current_progress_to_humans() {
         &server,
         r#"#!/bin/sh
 echo "unrelated log"
+echo "Waiting for another PostgreSQL 17 installer" >&2
 echo "Downloading PostgreSQL 17: 7 MiB of 114 MiB" >&2
 echo "PostgreSQL 17 verified. Installing…" >&2
 echo "Initializing PostgreSQL 17" >&2
@@ -581,7 +591,9 @@ exit 1
             );
         } else {
             assert!(
-                err.contains("7 MiB of 114 MiB") && err.contains("Initializing PostgreSQL 17"),
+                err.contains("Waiting for another PostgreSQL 17 installer")
+                    && err.contains("7 MiB of 114 MiB")
+                    && err.contains("Initializing PostgreSQL 17"),
                 "{err}"
             );
         }
@@ -599,7 +611,8 @@ fn closed_stderr_preserves_the_error_exit_code() {
             cli.arg("--json");
         }
         let status = cli
-            .args(["local", "up", "--port", "invalid"])
+            .env("GRAD_PORT", "invalid")
+            .args(["local", "up"])
             .stderr(std::os::fd::OwnedFd::from(writer))
             .status()
             .unwrap();
