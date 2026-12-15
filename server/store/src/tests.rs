@@ -1918,8 +1918,19 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     let foreign = "ws/w/datasets/parts/data.parquet".to_owned();
     let exported = queue::job_blob("w", "export", 2, &"6".repeat(64));
     let unlisted = queue::job_blob("w", "export", 2, &"7".repeat(64));
+    let nested = queue::job_blob("w", "nested", 2, &"8".repeat(64));
+    let wrong_workspace = queue::job_blob("w", "cross", 2, &"9".repeat(64));
     for key in [
-        &expired, &shared, &current, &staged, &orphan, &foreign, &exported, &unlisted,
+        &expired,
+        &shared,
+        &current,
+        &staged,
+        &orphan,
+        &foreign,
+        &exported,
+        &unlisted,
+        &nested,
+        &wrong_workspace,
     ] {
         objects.put(key, vec![1]).await.unwrap();
         if key != &current {
@@ -1938,19 +1949,46 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
         VALUES ('pinned','w','release','model','sft',$1,repeat('2',64),1,'release','1','peft_lora',now())",
         &[&shared]).await.unwrap();
-    // Only the files explicitly listed in a completed export remain downloadable.
-    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
-        VALUES ('export','w','dataset','completed',2,3,$1,now(),now(),now())",
-        &[&json!({"op":"export","result":{"files":[{"key":exported,"rows":1,"bytes":1}]}})]).await.unwrap();
+    // Listed export files are reachable only through their original dataset.
+    let ds = s.create_dataset("w", "train", &json!({})).await.unwrap();
+    let other = s
+        .create_dataset("other", "train", &json!({}))
+        .await
+        .unwrap();
+    for (id, key, mut payload) in [
+        ("export", &exported, json!({"dataset_id":ds["id"]})),
+        (
+            "nested",
+            &nested,
+            json!({"params":{"source_dataset_id":ds["id"]}}),
+        ),
+        ("cross", &wrong_workspace, json!({"dataset_id":other["id"]})),
+    ] {
+        payload["op"] = json!("export");
+        payload["result"] = json!({"files":[{"key":key,"rows":1,"bytes":1}]});
+        client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+            VALUES ($1,'w','dataset','completed',2,3,$2,now(),now(),now())",
+            &[&id,&payload]).await.unwrap();
+    }
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
-    for key in [&expired, &staged, &orphan, &unlisted] {
+    for key in [&expired, &staged, &orphan, &unlisted, &wrong_workspace] {
         assert!(
             matches!(objects.head(key).await, Err(StoreError::NotFound)),
             "{key}"
         );
     }
-    for key in [&shared, &current, &foreign, &exported] {
+    for key in [&shared, &current, &foreign, &exported, &nested] {
         assert_eq!(objects.get(key).await.unwrap(), vec![1]);
+    }
+    assert!(s.delete_dataset("w", "train").await.unwrap());
+    let replacement = s.create_dataset("w", "train", &json!({})).await.unwrap();
+    assert_ne!(replacement["id"], ds["id"]);
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    for key in [&exported, &nested] {
+        assert!(
+            matches!(objects.head(key).await, Err(StoreError::NotFound)),
+            "{key}"
+        );
     }
     drop(client);
     db.cleanup().await;

@@ -542,19 +542,48 @@ impl Delivery<'_> {
 struct Batch {
     rows: Vec<Value>,
     outage: Option<Problem>,
+    capacity_expired: bool,
 }
 
 impl Batch {
     fn push(&mut self, cell: Result<Value>) -> Result<()> {
         match cell {
             Ok(row) => self.rows.push(row),
-            Err(error) if super::scoring::capacity_expired(&error) => {
-                self.outage = Some(error);
+            Err(error)
+                if super::scoring::capacity_expired(&error) || error.code() == "rate_limited" =>
+            {
+                // Stop even if a different call already had a transient outage.
+                // The first failure still decides whether to retry this attempt.
+                self.capacity_expired = true;
+                self.outage.get_or_insert(error);
             }
             Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
                 self.outage.get_or_insert(error);
             }
             Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    // Own the stream so returning drops both in-flight calls and any queued
+    // judgments before the caller persists the final partial batch.
+    async fn drain(
+        &mut self,
+        pending: impl futures_util::Stream<Item = Result<Value>>,
+        stop: &CancellationToken,
+        outputs: Option<(&Delivery<'_>, &Value, usize)>,
+    ) -> Result<()> {
+        let pending = pending.take_until(inference_cutoff(stop));
+        tokio::pin!(pending);
+        while !self.capacity_expired {
+            let Some(row) = pending.next().await else {
+                break;
+            };
+            let completed = row.is_ok();
+            self.push(row)?;
+            if let Some((delivery, spec, size)) = outputs.filter(|_| completed) {
+                self.flush(delivery, spec, size).await?;
+            }
         }
         Ok(())
     }
@@ -664,14 +693,9 @@ pub(super) async fn perform(
         }
         index += 1;
     }
-    // Give only already admitted calls a chance to finish. A slow call must
-    // not prevent delivery of the completed part of a scoring batch.
-    let pending = pending.take_until(inference_cutoff(stop));
-    tokio::pin!(pending);
-    while let Some(row) = pending.next().await {
-        batch.push(row)?;
-        batch.flush(&delivery, spec, batch_size).await?;
-    }
+    batch
+        .drain(pending, stop, Some((&delivery, spec, batch_size)))
+        .await?;
     batch.flush(&delivery, spec, 1).await?;
     batch.outage.map_or(Ok(()), Err)
 }
@@ -722,13 +746,9 @@ async fn judge_env(
                 }
                 Ok::<Value, Problem>(entry)
             })
-            .buffer_unordered(concurrency)
-            .take_until(inference_cutoff(stop));
-        tokio::pin!(pending);
+            .buffer_unordered(concurrency);
         let mut batch = Batch::default();
-        while let Some(row) = pending.next().await {
-            batch.push(row)?;
-        }
+        batch.drain(pending, stop, None).await?;
         if batch.rows.is_empty() {
             return batch.outage.map_or(Ok(()), Err);
         }
@@ -751,5 +771,72 @@ async fn judge_env(
         if let Some(error) = batch.outage {
             return Err(error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    use super::super::scoring::{capacity_expired, capacity_timeout};
+
+    #[test]
+    fn expired_rate_limit_stops_admission_and_retries_the_lease() {
+        let mut batch = Batch::default();
+        batch.push(Err(capacity_timeout("rate_limited"))).unwrap();
+        assert!(batch.capacity_expired);
+        let failure = batch.outage.unwrap();
+        assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!capacity_expired(&failure));
+    }
+
+    #[tokio::test]
+    async fn generation_timeout_drops_pending_calls_before_the_final_flush() {
+        let mut batch = Batch::default();
+        batch.push(Ok(json!({"task_id":"completed"}))).unwrap();
+        batch
+            .push(Err(capacity_timeout("capacity_unavailable")))
+            .unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<Value>();
+        let pending = stream::once(async move { Ok(receiver.await.unwrap()) });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            batch.drain(pending, &CancellationToken::new(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(sender.is_closed());
+        assert_eq!(batch.rows, [json!({"task_id":"completed"})]);
+        assert_eq!(batch.outage.unwrap().code(), "capacity_unavailable");
+    }
+
+    #[tokio::test]
+    async fn expired_judge_stops_admission_without_overwriting_an_earlier_outage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = &AtomicUsize::new(0);
+        let mut batch = Batch::default();
+        let calls = stream::iter(0..32)
+            .map(|i| async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                match i {
+                    0 => Ok(json!({"output_id":"completed"})),
+                    1 => Err(Problem::unavailable()),
+                    2 => Err(capacity_timeout("capacity_unavailable")),
+                    _ => panic!("admitted more judgments after capacity expired"),
+                }
+            })
+            .buffer_unordered(1);
+        batch
+            .drain(calls, &CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), 3);
+        assert_eq!(batch.rows, [json!({"output_id":"completed"})]);
+        assert_eq!(
+            batch.outage.unwrap().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

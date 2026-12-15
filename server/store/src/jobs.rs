@@ -98,21 +98,51 @@ impl Store {
         hash(json!(identity).to_string())
     }
 
-    /// A legacy native retry must plan against the original dataset snapshot.
-    /// This is only a hint to the caller. replay_run must still verify the hash.
+    /// Unmarked native jobs can have either hash format. JSONB loses the
+    /// original config's key order, so its serialization cannot prove which.
+    /// Reject mismatched immutable fields before loading any dataset records.
+    /// The caller still verifies the complete resolved hash, including the
+    /// original request budget (the stored cap can change on resume).
     pub async fn legacy_run_version(
         &self,
         workspace: &str,
         key: &str,
+        request: &Value,
     ) -> Result<Option<u64>, StoreError> {
+        let recipe = &request["recipe"];
+        let mut pinned = json!({
+            "name": request["name"],
+            "dataset": request["dataset"],
+            "recipe_kind": recipe["kind"],
+        });
+        // Only compare options copied verbatim by the planner. Defaults and
+        // inferred settings still need the exact original plan.
+        for field in [
+            "epochs",
+            "schedule",
+            "train_on",
+            "thinking",
+            "preserve_thinking",
+            "select",
+            "checkpoint_ttl_days",
+        ] {
+            if let Some(value) = recipe.get(field) {
+                pinned[field] = value.clone();
+            }
+        }
+        // Continuations resolve an artifact reference to its base model.
+        if let Some(model) = recipe["model"].as_str().filter(|id| !id.contains('@')) {
+            pinned["model"] = json!(model);
+        }
         let row = self
             .client()
             .await?
             .query_opt(
                 "SELECT r.dataset_version FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
              WHERE j.workspace_id=$1 AND j.idempotency_key=$2 AND j.kind='train'
-               AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')",
-                &[&workspace, &key],
+               AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')
+               AND r.resolved_config @> $3",
+                &[&workspace, &key, &pinned],
             )
             .await?;
         row.map(|r| Ok(r.try_get::<_, i32>(0)? as u64)).transpose()

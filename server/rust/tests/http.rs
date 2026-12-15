@@ -370,10 +370,56 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         assert_eq!(data(changed, 422).await["code"], "idempotency_key_reused");
     }
 
+    // Before the format marker, both HTTP and resolved hashes used the
+    // same local payload. Changed immutable fields must not read the parts.
+    db.execute(
+        "UPDATE grad_jobs SET payload=payload-'request_hash_format' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    db.batch_execute("BEGIN; LOCK TABLE grad_dataset_parts IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    for altered in [
+        body.replace("retry", "different"),
+        body.replace(r#""kind":"#, r#""epochs":2, "kind":"#),
+    ] {
+        let changed = request(path, &altered)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect("mismatch tried to read the locked dataset");
+        assert_eq!(changed.status(), 422);
+        assert_eq!(
+            changed.json::<Value>().await.unwrap()["code"],
+            "idempotency_key_reused"
+        );
+    }
+    db.batch_execute("ROLLBACK").await.unwrap();
+
+    // A changed request with matching identity fields may still need the old
+    // planner. Simulate an unreadable Parquet object in this private schema.
+    let dataset_id = dataset["id"].as_str().unwrap();
+    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
+    assert_eq!(db.execute(part, &[&dataset_id, &"jsonl"]).await.unwrap(), 1);
+    api.post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 500)
+        .await;
+    let altered = body.replace(r#""name":"#, r#""max_cost_usd":2, "name":"#);
+    assert_eq!(
+        data(request(path, &altered), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    db.execute(part, &[&dataset_id, &"parquet"]).await.unwrap();
+
+    // A resumed job's current cap need not equal its original request budget.
+    db.execute("UPDATE grad_runs SET max_cost_usd=2 WHERE id=$1", &[&id])
+        .await
+        .unwrap();
     let digest = hex::encode(Sha256::digest(format!("POST {path}\n{body}")));
     assert_eq!(
         db.execute(
-            "UPDATE grad_jobs SET request_hash=$3,payload=jsonb_build_object('executor','local') WHERE id=$1 AND request_hash=$2",
+            "UPDATE grad_jobs SET request_hash=$3 WHERE id=$1 AND request_hash=$2",
             &[&id, &digest, &native_hash]
         )
         .await

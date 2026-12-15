@@ -142,7 +142,7 @@ async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    version: Option<u64>,
+    legacy_version: Option<u64>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
@@ -151,7 +151,7 @@ async fn resolve(
     check_slug(name)?;
     let dataset = state
         .store
-        .dataset_records(ws, name, version)
+        .dataset_records(ws, name, legacy_version)
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     let budget = request["max_cost_usd"].as_f64();
@@ -190,9 +190,12 @@ async fn resolve(
             "This model is unavailable on this server.",
         ));
     }
-    state.billing.prices().await?.training(&mut plan, budget)?;
-    if let Some(labels) = &labels {
-        labels.add_cost(&mut plan)?;
+    // Billing estimates are not part of a legacy run's resolved identity.
+    if legacy_version.is_none() {
+        state.billing.prices().await?.training(&mut plan, budget)?;
+        if let Some(labels) = &labels {
+            labels.add_cost(&mut plan)?;
+        }
     }
     if let Some(base) = base {
         plan["resolved_config"]["base_artifact"] = base;
@@ -301,23 +304,18 @@ async fn replay(
     // Older native servers hashed the resolved plan. Reconstruct only that
     // identity, without admitting another job or publishing label artifacts.
     let conflict = || Problem::from(StoreError::IdempotencyReused);
+    let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
     let version = state
         .store
-        .legacy_run_version(ws, key)
+        .legacy_run_version(ws, key, &request)
         .await?
         .ok_or_else(conflict)?;
-    let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) =
-        resolve(state, ws, request, Some(version))
-            .await
-            .map_err(|error| {
-                if error.status.is_client_error() {
-                    conflict()
-                } else {
-                    error
-                }
-            })?;
+    // An HTTP digest mismatch is already a conflict unless the legacy
+    // identity can be proven, even if a planning dependency is unavailable.
+    let (dataset, plan, labels) = resolve(state, ws, request, Some(version))
+        .await
+        .map_err(|_| conflict())?;
     let legacy =
         Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
     Ok(state.store.replay_run(ws, key, &legacy).await?)

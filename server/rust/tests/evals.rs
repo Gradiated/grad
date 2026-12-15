@@ -90,6 +90,7 @@ struct Calls {
     judge: AtomicUsize,
     stable: AtomicUsize,
     capacity: AtomicUsize,
+    rate_limited: AtomicUsize,
 }
 
 async fn completion(
@@ -116,6 +117,10 @@ async fn completion(
                 return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response()
             }
             _ => {}
+        }
+    } else if prompt.contains("transient-rate-limit") {
+        if calls.rate_limited.fetch_add(1, Ordering::SeqCst) == 0 {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
     } else if prompt.contains("blocked-pool") {
         return (
@@ -272,6 +277,8 @@ async fn exercise(url: String) {
     });
     inference_eval(&api).await;
     assert_eq!(calls.max.load(Ordering::SeqCst), 2);
+    capacity_wait(&api, &url, "transient-rate-limit", "completed").await;
+    assert_eq!(calls.rate_limited.load(Ordering::SeqCst), 2);
     capacity_wait(&api, &url, "blocked-pool", "failed").await;
     retry_judge_and_bill(&api, &calls).await;
     judge_environment(&api).await;

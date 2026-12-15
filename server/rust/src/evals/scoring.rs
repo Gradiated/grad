@@ -334,7 +334,7 @@ enum InferenceFailure {
 }
 
 pub(super) fn capacity_expired(problem: &Problem) -> bool {
-    matches!(problem.code(), "capacity_unavailable" | "rate_limited")
+    problem.code() == "capacity_unavailable"
 }
 
 pub(super) fn capacity_message(problem: &Problem, wait: Duration) -> String {
@@ -345,13 +345,28 @@ pub(super) fn capacity_message(problem: &Problem, wait: Duration) -> String {
     )
 }
 
-fn capacity_timeout(reason: &'static str) -> Problem {
+pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
+    // Both timeouts stop the batch. A rate limit remains retryable on a new lease.
+    let status = if reason == "rate_limited" {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    };
     Problem::new(
-        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        status,
         reason,
         "Evaluation capacity wait expired",
         "The endpoint did not have capacity for this evaluation.",
     )
+}
+
+// Reserve time for one last probe when we choose the backoff ourselves.
+// A server-specified Retry-After always takes precedence over that probe.
+fn capacity_delay(backoff: Duration, retry: Option<Duration>, left: Duration) -> Option<Duration> {
+    let minimum = Duration::from_millis(100);
+    let delay = retry.unwrap_or_else(|| backoff.min(left.saturating_sub(minimum)));
+    let delay = delay.max(minimum);
+    (delay < left).then_some(delay)
 }
 
 // A cold pool can return either a gateway problem or an OpenAI error envelope.
@@ -513,22 +528,22 @@ impl Scorers {
                     408 | 425 | 429 | 500 | 502 | 503 | 504
                 ) {
                     return Err(Rejected("Inference request rejected"));
-                } else if let Some(reason) = capacity_error(response).await {
-                    // Both workers keep heartbeating independently of this future.
-                    // Capacity pressure never consumes ordinary HTTP or lease retries.
-                    let deadline = *capacity_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + self.capacity_wait);
-                    let delay = retry
-                        .unwrap_or(backoff)
-                        .clamp(Duration::from_millis(100), Duration::from_secs(300));
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if delay >= left {
+                } else if response.status().as_u16() != 429 || !self.capacity_wait.is_zero() {
+                    // With no capacity wait, a 429 follows the ordinary transient
+                    // error policy, including retries and handoff to a new lease.
+                    if let Some(reason) = capacity_error(response).await {
+                        let deadline = *capacity_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + self.capacity_wait
+                        });
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if let Some(delay) = capacity_delay(backoff, retry, left) {
+                            tokio::time::sleep(delay).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                            continue;
+                        }
                         tokio::time::sleep_until(deadline).await;
                         return Err(InferenceFailure::Capacity(reason));
                     }
-                    tokio::time::sleep(delay).await;
-                    continue;
                 }
             }
             attempt += 1;
@@ -674,6 +689,18 @@ impl Scorers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_leaves_one_final_probe_but_respects_retry_after() {
+        let backoff = Duration::from_secs(8);
+        let left = Duration::from_secs(4);
+        let delay = capacity_delay(backoff, None, left).unwrap();
+        assert!(delay > Duration::from_secs(2) && delay < left);
+        assert_eq!(capacity_delay(backoff, None, left - delay), None);
+        assert_eq!(capacity_delay(backoff, Some(left), left), None);
+        assert_eq!(capacity_delay(backoff, Some(backoff), left), None);
+        assert_eq!(capacity_delay(backoff, None, Duration::ZERO), None);
+    }
 
     #[tokio::test]
     async fn grader_reports_a_bad_row_and_keeps_the_next_reply_aligned() {
