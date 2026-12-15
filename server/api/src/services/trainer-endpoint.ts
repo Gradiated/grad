@@ -1029,30 +1029,32 @@ export const createTrainerEndpointService = (
     trainerId: string,
     state: SessionState,
   ): Promise<void> => {
-    const key = sessionKey(workspaceId, trainerId, state.sessionId);
-    localSessions.set(key, state);
-    await sessionStateCache.set(key, state, SESSION_CACHE_TTL_MS);
-
     const idxKey = indexKey(workspaceId, trainerId);
-    let ids = localIndex.get(idxKey);
-    if (!ids) {
-      const existing = await sessionIndexCache.getOrNull(idxKey);
-      ids = new Set(existing ?? []);
-      localIndex.set(idxKey, ids);
-    }
-    if (!ids.has(state.sessionId)) {
-      if (ids.size >= MAX_SESSIONS_PER_TRAINER) {
-        const oldest = ids.values().next().value;
-        if (oldest !== undefined) {
-          ids.delete(oldest);
-          const oldKey = sessionKey(workspaceId, trainerId, oldest);
-          localSessions.delete(oldKey);
-          await sessionStateCache.invalidate(oldKey);
-        }
+    await withSessionLock(idxKey, async () => {
+      const key = sessionKey(workspaceId, trainerId, state.sessionId);
+      localSessions.set(key, state);
+      await sessionStateCache.set(key, state, SESSION_CACHE_TTL_MS);
+
+      let ids = localIndex.get(idxKey);
+      if (!ids) {
+        const existing = await sessionIndexCache.getOrNull(idxKey);
+        ids = new Set(existing ?? []);
+        localIndex.set(idxKey, ids);
       }
-      ids.add(state.sessionId);
-      await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
-    }
+      if (!ids.has(state.sessionId)) {
+        if (ids.size >= MAX_SESSIONS_PER_TRAINER) {
+          const oldest = ids.values().next().value;
+          if (oldest !== undefined) {
+            ids.delete(oldest);
+            const oldKey = sessionKey(workspaceId, trainerId, oldest);
+            localSessions.delete(oldKey);
+            await sessionStateCache.invalidate(oldKey);
+          }
+        }
+        ids.add(state.sessionId);
+        await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
+      }
+    });
   };
 
   const resolveSampleResultPayload = async (
@@ -1742,36 +1744,38 @@ export const createTrainerEndpointService = (
     clearSessions: async (workspaceId, trainerId, sessionId) => {
       await trainers.get(workspaceId, trainerId);
       const idxKey = indexKey(workspaceId, trainerId);
-      const cachedIds = await sessionIndexCache.getOrNull(idxKey);
-      const ids = new Set<string>([
-        ...(localIndex.get(idxKey) ?? []),
-        ...(cachedIds ?? []),
-      ]);
-      if (sessionId !== undefined) {
-        const key = sessionKey(workspaceId, trainerId, sessionId);
-        const existed =
-          ids.delete(sessionId) ||
-          localSessions.has(key) ||
-          (await sessionStateCache.getOrNull(key)) !== null;
-        localSessions.delete(key);
-        await sessionStateCache.invalidate(key);
-        localIndex.set(idxKey, ids);
-        await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
+      return withSessionLock(idxKey, async () => {
+        const cachedIds = await sessionIndexCache.getOrNull(idxKey);
+        const ids = new Set<string>([
+          ...(localIndex.get(idxKey) ?? []),
+          ...(cachedIds ?? []),
+        ]);
+        if (sessionId !== undefined) {
+          const key = sessionKey(workspaceId, trainerId, sessionId);
+          const existed =
+            ids.delete(sessionId) ||
+            localSessions.has(key) ||
+            (await sessionStateCache.getOrNull(key)) !== null;
+          localSessions.delete(key);
+          await sessionStateCache.invalidate(key);
+          localIndex.set(idxKey, ids);
+          await sessionIndexCache.set(idxKey, [...ids], SESSION_CACHE_TTL_MS);
 
-        return { cleared: existed ? 1 : 0 };
-      }
+          return { cleared: existed ? 1 : 0 };
+        }
 
-      let cleared = 0;
-      for (const sid of ids) {
-        const key = sessionKey(workspaceId, trainerId, sid);
-        localSessions.delete(key);
-        await sessionStateCache.invalidate(key);
-        cleared += 1;
-      }
-      localIndex.delete(idxKey);
-      await sessionIndexCache.invalidate(idxKey);
+        let cleared = 0;
+        for (const sid of ids) {
+          const key = sessionKey(workspaceId, trainerId, sid);
+          localSessions.delete(key);
+          await sessionStateCache.invalidate(key);
+          cleared += 1;
+        }
+        localIndex.delete(idxKey);
+        await sessionIndexCache.invalidate(idxKey);
 
-      return { cleared };
+        return { cleared };
+      });
     },
   };
 };
