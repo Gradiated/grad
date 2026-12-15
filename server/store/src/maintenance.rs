@@ -30,7 +30,12 @@ impl Store {
     }
 
     pub async fn maintain_jobs(&self) -> Result<(), StoreError> {
-        let client = self.client().await?;
+        let mut client = self.client().await?;
+        // A crashed GPU may be the last worker in its pool. Recover even
+        // when there is no peer to poll for the next job.
+        let tx = client.transaction().await?;
+        self.recover_training_leases(&tx).await?;
+        tx.commit().await?;
         client
             .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (

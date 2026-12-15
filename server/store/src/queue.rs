@@ -71,13 +71,10 @@ impl Store {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    pub async fn claim_training(
+    pub(crate) async fn recover_training_leases(
         &self,
-        request: &crate::WorkerClaim<'_>,
-    ) -> Result<Option<Value>, StoreError> {
-        let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
-        let tx = client.transaction().await?;
+        tx: &Transaction<'_>,
+    ) -> Result<(), StoreError> {
         // A dead worker cannot hand its lease back. Use the same fenced transition
         // as a voluntary handoff so retries and terminal failures have a history.
         for row in tx
@@ -89,13 +86,27 @@ impl Store {
             .await?
         {
             interrupt(
-                &tx,
+                tx,
                 self.policy.max_preemptions,
                 row.try_get(0)?,
                 Interruption::LeaseLost,
             )
             .await?;
         }
+        Ok(())
+    }
+
+    pub async fn claim_training(
+        &self,
+        request: &crate::WorkerClaim<'_>,
+    ) -> Result<Option<Value>, StoreError> {
+        let (worker, key, seconds) = (request.worker, request.key, request.seconds);
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        if !crate::internal::lock_claim(&tx, key).await? {
+            return Ok(None);
+        }
+        self.recover_training_leases(&tx).await?;
         let pool = crate::limits::Pool::Train(&request.capabilities);
         let held = held_job(&tx, "train", worker, key).await?;
         let replay = held.is_some();

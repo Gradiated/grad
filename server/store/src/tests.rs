@@ -1360,6 +1360,136 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
 }
 
 #[tokio::test]
+async fn maintenance_recovers_a_crashed_trainer_without_a_peer_claim() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "train", &json!({})).await.unwrap();
+    s.append_records("a", "train", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "train", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = s
+        .create_run("a", &ds, &plan("crash"), None, None)
+        .await
+        .unwrap();
+    let id = run["id"].as_str().unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
+        VALUES(repeat('c',64),'orchestrator:pool','host','lease',ARRAY['train','trainer'],now()+interval '1 hour',now())").await.unwrap();
+    let key = internal::worker_key("orchestrator:pool", "host", "lease");
+    let req = json!({"worker_id":"host-abc","worker_key":key,"lease_seconds":120});
+    let claim = s.worker_claim(&req).unwrap();
+    assert_eq!(s.claim_training(&claim).await.unwrap().unwrap()["id"], id);
+    let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
+    client
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(!retire().await.unwrap());
+    s.maintain_jobs().await.unwrap();
+    assert!(retire().await.unwrap());
+    let row = client
+        .query_one(
+            "SELECT status,failed_attempts,worker_id IS NULL AND worker_key IS NULL
+         FROM grad_jobs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "queued");
+    assert_eq!(row.get::<_, i32>(1), 1);
+    assert!(row.get::<_, bool>(2));
+    assert_eq!(
+        s.run("a", id).await.unwrap().unwrap()["last_interruption"]["reason"],
+        "lease_lost"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retirement_waits_for_inflight_claims_and_blocks_stale_requests() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.client().await.unwrap();
+    client.batch_execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
+        VALUES(repeat('a',64),'orchestrator:pool','host','lease',ARRAY['train','trainer'],now()+interval '1 hour',now())").await.unwrap();
+    // DELETE must see a grant that was being issued when it arrived.
+    let issuing = client.transaction().await.unwrap();
+    issuing
+        .query_one(
+            "SELECT pg_advisory_xact_lock(72419034,hashtext('orchestrator:pool/rotate'))",
+            &[],
+        )
+        .await
+        .unwrap();
+    issuing.execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
+        VALUES(repeat('b',64),'orchestrator:pool','host','rotate',ARRAY['train'],now()+interval '1 hour',now())",&[]).await.unwrap();
+    let mut revoking = Box::pin(s.revoke_worker_tokens("orchestrator:pool", "rotate"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut revoking)
+            .await
+            .is_err()
+    );
+    issuing.commit().await.unwrap();
+    assert_eq!(revoking.await.unwrap(), 1);
+    let key = internal::worker_key("orchestrator:pool", "host", "lease");
+    let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
+    let tx = client.transaction().await.unwrap();
+    assert!(internal::lock_claim(&tx, &key).await.unwrap());
+    let mut waiting = Box::pin(retire());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at,lease_expires_at)
+        VALUES ('job','example','train','running',$1,'host-abc',3,now(),now(),now()+interval '1 minute')",&[&key]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(!waiting.await.unwrap());
+    client
+        .batch_execute(
+            "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id='job'",
+        )
+        .await
+        .unwrap();
+    let renewal = client.transaction().await.unwrap();
+    renewal
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now()+interval '60 seconds' WHERE id='job'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!retire().await.unwrap());
+    renewal.commit().await.unwrap();
+    assert!(!retire().await.unwrap());
+    client
+        .batch_execute("DELETE FROM grad_jobs WHERE id='job'")
+        .await
+        .unwrap();
+    assert!(retire().await.unwrap());
+    let tx = client.transaction().await.unwrap();
+    assert!(!internal::lock_claim(&tx, &key).await.unwrap());
+    tx.rollback().await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn valkey_shares_worker_presence_across_replicas() {
     let Ok(url) = std::env::var("GRAD_TEST_REDIS_URL") else {
         return;

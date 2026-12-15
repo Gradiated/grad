@@ -40,6 +40,7 @@ pub struct WorkerCapabilities {
 }
 
 pub struct WorkerClaim<'a> {
+    pub gpu_grant: Option<String>,
     pub worker: &'a str,
     pub key: &'a str,
     pub seconds: i32,
@@ -49,6 +50,8 @@ pub struct WorkerClaim<'a> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Sighting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu_grant: Option<String>,
     owner: String,
     worker: String,
     kinds: Vec<String>,
@@ -104,6 +107,7 @@ impl Store {
         }
         let gpu = &request["gpu"];
         Ok(WorkerClaim {
+            gpu_grant: None,
             worker,
             key,
             seconds,
@@ -126,6 +130,7 @@ impl Store {
             Update::Withdraw
         } else {
             Update::Observe(Sighting {
+                gpu_grant: claim.gpu_grant.clone(),
                 owner: owner.clone(),
                 worker: claim.worker.to_owned(),
                 kinds: kinds.to_owned(),
@@ -188,13 +193,13 @@ impl Store {
         }
     }
 
-    async fn online_workers(&self) -> Vec<Sighting> {
+    async fn online_workers(&self, window: Duration) -> Vec<Sighting> {
         if let Some(mut connection) = self.redis() {
             let records = best_effort(
                 redis::Script::new(include_str!("placement/online.lua"))
                     .key(INFO)
                     .key(SEEN)
-                    .arg(ONLINE.as_secs())
+                    .arg(window.as_secs())
                     .invoke_async::<Vec<String>>(&mut connection),
             )
             .await;
@@ -210,7 +215,7 @@ impl Store {
                     local
                         .workers
                         .values()
-                        .filter(|(seen, _)| seen.elapsed() < ONLINE)
+                        .filter(|(seen, _)| seen.elapsed() < window)
                         .map(|(_, record)| record.clone())
                         .collect()
                 })
@@ -218,8 +223,52 @@ impl Store {
         }
     }
 
+    pub async fn ready_trainer_leases(&self, issuer: &str) -> Result<Vec<String>, StoreError> {
+        let grants: std::collections::HashSet<_> = self
+            .online_workers(Duration::from_secs(15))
+            .await
+            .into_iter()
+            .filter(|s| {
+                s.memory.is_some()
+                    && ["train", "trainer"]
+                        .iter()
+                        .all(|kind| s.kinds.iter().any(|k| k == kind))
+            })
+            .filter_map(|s| s.gpu_grant)
+            .collect();
+        if grants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .client()
+            .await?
+            .query(
+                // The response identifies leases, not hosts. A shared ID
+                // cannot identify which live host reported its GPU.
+                "WITH live AS (
+                    SELECT token_sha256,lease_id,host_id FROM grad_worker_tokens
+                    WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now()
+                 )
+                 SELECT token_sha256,lease_id FROM live
+                 WHERE lease_id IN (SELECT lease_id FROM live GROUP BY lease_id HAVING min(host_id)=max(host_id))",
+                &[&issuer],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let lease: String = row.get(1);
+                grants
+                    .contains(&hash(row.get::<_, &str>(0)))
+                    .then_some(lease)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
     pub(crate) async fn compatible_gpus(&self, kind: &str) -> Value {
-        let devices = self.online_workers().await.into_iter()
+        let devices = self.online_workers(ONLINE).await.into_iter()
             .filter(|gpu| gpu.memory.is_some() && gpu.kinds.iter().any(|k| k == kind))
             .map(|gpu| json!({"worker":gpu.worker, "memory":gpu.memory, "recipes":gpu.recipes, "models":gpu.models}))
             .collect();

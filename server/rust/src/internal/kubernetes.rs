@@ -100,6 +100,7 @@ impl Reviewer {
             key.push_str(pod);
         }
         Some(Worker {
+            grant_fingerprint: None,
             key,
             kinds,
             host: None,

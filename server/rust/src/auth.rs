@@ -139,6 +139,7 @@ pub(crate) struct WorkerKey {
 
 #[derive(Clone)]
 pub(crate) struct Worker {
+    pub grant_fingerprint: Option<String>,
     pub host: Option<String>,
     pub gpu_memory_gb: Option<f64>,
     pub key: String,

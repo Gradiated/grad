@@ -24,6 +24,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/internal/v1/worker-tokens", post(issue))
         .route("/internal/v1/worker-tokens/{lease}", delete(revoke))
+        .route("/internal/v1/worker-tokens/{lease}/retire", post(retire))
         .route("/internal/v1/workers/active", get(active))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
 }
@@ -123,8 +124,32 @@ async fn revoke(
     let revoked = state.store.revoke_worker_tokens(&issuer.0, &lease).await?;
     Ok(Json(json!({"lease_id":lease,"revoked":revoked})))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retire {
+    host_id: String,
+}
+
+async fn retire(
+    State(state): State<AppState>,
+    Extension(issuer): Extension<Issuer>,
+    Path(lease): Path<String>,
+    Json(req): Json<Retire>,
+) -> Result<Json<Value>> {
+    if !valid_id(&lease, true) || !valid_id(&req.host_id, false) {
+        return Err(Problem::invalid("Invalid worker host or lease."));
+    }
+    let retired = state
+        .store
+        .retire_idle_trainer(&issuer.0, &req.host_id, &lease)
+        .await?;
+    Ok(Json(json!({"retired":retired})))
+}
+
 async fn active(
     State(state): State<AppState>,
+    Extension(issuer): Extension<Issuer>,
     Extension(mut kinds): Extension<Vec<String>>,
 ) -> Result<impl axum::response::IntoResponse> {
     for (from, to) in [("train", "trainer"), ("import", "dataset")] {
@@ -133,8 +158,18 @@ async fn active(
         }
     }
     let ids = state.store.active_worker_ids(&kinds).await?;
+    // Keep active job ownership available when the optional readiness
+    // lookup fails. An empty set pauses replacement and retirement.
+    let ready = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        state.store.ready_trainer_leases(&issuer.0),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_default();
     Ok((
         [(CACHE_CONTROL, "no-store")],
-        Json(json!({"worker_ids":ids})),
+        Json(json!({"worker_ids":ids,"ready_lease_ids":ready})),
     ))
 }
