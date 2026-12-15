@@ -108,20 +108,21 @@ pub(super) async fn metal(
         ));
     }
     let parent = if attached { std::process::id() } else { 0 };
-    let generation = format!(
-        "{}-{}-{}-{parent}",
+    let identity = format!(
+        "{}-{}-{}-{parent}:",
         grad_sdk::sha256_hex(&output.stdout),
         ports.api,
         ports.s3
     );
     let marker = dir.join("generation");
-    if alive(&dir) && fs::read_to_string(&marker).is_ok_and(|value| value == generation) {
+    if alive(&dir) && fs::read_to_string(&marker).is_ok_and(|value| value.starts_with(&identity)) {
         return Ok(());
     }
     drain(&dir).await?;
     let mut copy = compose(args, files);
     copy.args(["cp", "grad-trainer:/app/."]);
     prepare_metal(&dir, copy, &uv).await?;
+    let generation = new_key(&identity);
     fs::write(&marker, &generation)?;
     let log = fs::File::create(dir.join("trainer.log"))?;
     let mut child = std::process::Command::new(dir.join("venv/bin/python"))
@@ -139,15 +140,23 @@ pub(super) async fn metal(
         .env("GRAD_DEV_MODELS", "1")
         .env("GRAD_WORKER_KINDS", "train")
         .env("GRAD_LOCAL_WORKER_MARKER", &marker)
-        .env("GRAD_LOCAL_WORKER_GENERATION", generation)
+        .env("GRAD_LOCAL_WORKER_GENERATION", &generation)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(40);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !alive(&dir) {
-        if child.try_wait()?.is_some() || Instant::now() >= deadline {
-            stop_native(args).await?;
+        let exited = child.try_wait()?.is_some();
+        if exited || Instant::now() >= deadline {
+            if !exited {
+                // Only this unready child belongs to this startup attempt.
+                let _ = child.kill();
+                child.wait()?;
+            }
+            if fs::read_to_string(&marker).is_ok_and(|value| value == generation) {
+                fs::remove_file(&marker)?;
+            }
             return Err(CliError::general(
                 "mps_start",
                 format!(

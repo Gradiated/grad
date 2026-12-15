@@ -66,7 +66,7 @@ In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew i
 | `grad-trainer-gpu`   | Linux GPU trainer (automatic when detected)                            |
 | `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
 
-Stopping a pane stops only its containers; quitting mprocs stops the stack. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
+Stopping a pane stops its containers. With Metal, core panes only follow logs so the services stay available while the native trainer drains. Quitting mprocs stops the stack. The native worker gets 30 seconds to hand back its job and exits after 35 seconds if still stuck. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
 
 On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
 

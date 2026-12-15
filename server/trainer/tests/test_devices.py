@@ -26,9 +26,29 @@ class Devices(unittest.TestCase):
             if backend == "cuda":
                 self.assertIn("trainer", worker.kinds)
             else:
-                self.assertEqual(worker.kinds, ["train"])
+                self.assertEqual(worker.kinds, ["train", "import", "dataset"])
                 self.assertEqual(worker.recipes, ["sft"])
                 self.assertIn("portable_sft_v1", worker.device_caps)
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("grad_trainer.devices.select")
+    def test_auto_interactive_uses_cpu_on_portable_hosts(self, select):
+        select.side_effect = [Device("mps", "mps", "Metal", 8 * 2**30), Device("cpu", "cpu", "CPU", 0)]
+        worker = worker_from_env({"GRAD_WORKER_KINDS": "trainer"})
+        configure_device(worker)
+        self.assertEqual(worker.kinds, ["trainer"])
+        self.assertIsNone(worker._gpu_info())
+        self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cpu")
+
+    def test_cuda_fp32_memory(self):
+        cuda = self.torch.cuda
+        cuda.is_available.return_value = True
+        cuda.device_count.return_value = 1
+        self.torch.version.hip = None
+        cuda.is_bf16_supported.return_value = False
+        cuda.get_device_properties.return_value.name = "CUDA"
+        cuda.get_device_properties.return_value.total_memory = 8 * 2**30
+        self.assertEqual(resolve(self.torch, "cuda").gpu()["memory_gb"], 4)
 
     def test_real_optimizer(self):
         probe(resolve(self.torch, "cpu"))

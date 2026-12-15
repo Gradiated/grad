@@ -496,6 +496,7 @@ fn stack_env(keys: &LocalKeys, ports: Ports) -> Vec<(&'static str, String)> {
 
 /// The mprocs config: a `status` pane, then one per service running
 /// `docker compose up --no-deps`, so stopping a pane stops only its containers.
+/// With Metal, core panes follow logs so dependencies survive the native drain.
 /// In a terminal compose stops on a Ctrl-C keypress, not on a SIGINT sent to it.
 /// Keys stay out of the file: the panes inherit them from mprocs's environment.
 fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: bool) -> String {
@@ -1048,16 +1049,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             };
             match started {
                 Err(e) if requested == "auto" => {
-                    out.note(format!("{}; continuing on CPU", e.message))
+                    out.note(format!("{}; CPU training remains available", e.message))
                 }
                 Err(e) => return Err(e),
                 Ok(()) => out.note(format!("Training device: {device:?}")),
             }
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
-                let result = run_mprocs(ctx, &mprocs, &args, &files, &env).await;
-                device::stop_native(&args).await?;
-                return result;
+                return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
             }
             out.line(format!(
                 "✓ grad is running at {} (profile '{}')",

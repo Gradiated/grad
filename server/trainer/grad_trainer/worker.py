@@ -2052,12 +2052,19 @@ def configure_device(worker: TrainerWorker) -> None:
         from .devices import select
 
         device = select(requested or "auto")
+        portable = {"mps", "rocm", "xpu"}
+        if device.backend in portable and "train" not in worker.kinds and not requested:
+            _log("Interactive sessions require CUDA or CPU. Using CPU.", "warn")
+            os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
+            device = select("cpu")
         if worker._gpu is True:
             worker._gpu = device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
-        if device.backend in {"mps", "rocm", "xpu"}:
-            worker.kinds = ["train"] if "train" in worker.kinds else []
-            if not worker.kinds:
+        if device.backend in portable:
+            if "trainer" in worker.kinds:
+                _log("Portable GPUs support SFT only. Use a CPU or CUDA worker for interactive sessions.", "warn")
+            worker.kinds = [kind for kind in worker.kinds if kind != "trainer"]
+            if "train" not in worker.kinds:
                 raise ValueError("Portable accelerator workers require train jobs")
             worker.recipes = ["sft"]
             worker.device_caps.append("portable_sft_v1")
@@ -2093,6 +2100,11 @@ def main() -> None:
                 except OSError:
                     break
                 time.sleep(1)
+            # Bound even a stalled upload. Only the supervised local process
+            # exits, so no PID lookup or signal to another process is needed.
+            deadline = threading.Timer(35, os._exit, args=(70,))
+            deadline.daemon = True
+            deadline.start()
             worker.request_shutdown(grace_s=30)
 
         threading.Thread(target=supervise, daemon=True).start()

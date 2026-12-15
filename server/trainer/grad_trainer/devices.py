@@ -52,7 +52,7 @@ def resolve(torch: Any, requested: str) -> Device:
     props = runtime.get_device_properties(ordinal)
     # The catalog models BF16 weights. Reserve twice the space on FP32-only builds.
     memory = props.total_memory
-    if kind == "xpu" or (kind == "rocm" and not runtime.is_bf16_supported()):
+    if kind == "xpu" or (api == "cuda" and not runtime.is_bf16_supported()):
         memory //= 2
     return Device(kind, f"{api}:{ordinal}", props.name, memory)
 

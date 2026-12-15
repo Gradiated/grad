@@ -332,7 +332,7 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  */
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
-  `('portable_sft_v1' <> ALL(${caps}::text[]) OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
+  `('portable_sft_v1' <> ALL(${caps}::text[]) OR ${j}.kind IN ('import', 'dataset') OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
    AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) > $9::float8)
    AND (${j}.kind <> 'train' OR NOT EXISTS (
       SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean)
