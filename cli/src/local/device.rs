@@ -53,11 +53,6 @@ fn alive(_: &Path) -> bool {
     false
 }
 
-pub(super) async fn native_running(args: &ComposeArgs) -> CliResult<bool> {
-    let dir = directory(args)?;
-    Ok(alive(&dir) || legacy_worker(&dir).await)
-}
-
 pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
     drain(&directory(args)?).await
 }
@@ -142,9 +137,7 @@ pub(super) async fn metal(
         ports.s3
     );
     let marker = dir.join("generation");
-    if native_running(args).await?
-        && fs::read_to_string(&marker).is_ok_and(|value| value.starts_with(&identity))
-    {
+    if alive(&dir) && fs::read_to_string(&marker).is_ok_and(|value| value.starts_with(&identity)) {
         return Ok(());
     }
     drain(&dir).await?;
@@ -361,16 +354,9 @@ pub(super) async fn docker(
     if result.is_err() {
         let _ = fs::remove_file(staged);
     }
-    // Only attach a previous overlay if the previous worker is still up.
-    if result.is_ok()
-        || (path.is_file()
-            && compose_all(args, files)
-                .envs(env.iter().cloned())
-                .args(["ps", "--status", "running", "-q", "grad-trainer-gpu"])
-                .output()
-                .await
-                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty()))
-    {
+    // A manual pane start still needs the last successful reservation.
+    // Only a successful startup enables autostart in mprocs.
+    if path.is_file() {
         files.push(path);
     }
     result
@@ -534,7 +520,7 @@ with marker.with_name("active").open("w") as f:
     let first = fs::read_to_string(&pid).unwrap();
     metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     assert_eq!(fs::read_to_string(&pid).unwrap(), first);
-    assert!(native_running(&args).await.unwrap());
+    assert!(alive(&directory(&args).unwrap()));
     stop_native(&args).await.unwrap();
-    assert!(!native_running(&args).await.unwrap());
+    assert!(!alive(&directory(&args).unwrap()));
 }

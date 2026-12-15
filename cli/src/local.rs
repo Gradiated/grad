@@ -499,7 +499,7 @@ fn stack_env(keys: &LocalKeys, ports: Ports) -> Vec<(&'static str, String)> {
 /// With Metal, core panes follow logs so dependencies survive the native drain.
 /// In a terminal compose stops on a Ctrl-C keypress, not on a SIGINT sent to it.
 /// Keys stay out of the file: the panes inherit them from mprocs's environment.
-fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: bool) -> String {
+fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], device: &Device) -> String {
     let list = |items: &[String]| {
         let quoted: Vec<String> = items
             .iter()
@@ -531,7 +531,7 @@ fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: boo
     for (pane, services, autostart) in PANES {
         let mut cmd = compose.clone();
         // Keep dependencies alive while the native trainer hands back its lease on quit.
-        if native && autostart {
+        if *device == Device::Metal && autostart {
             cmd.extend(["logs".into(), "--follow".into()]);
         } else {
             cmd.extend(["up".into(), "--no-deps".into()]);
@@ -541,8 +541,7 @@ fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: boo
             "  {}:\n    cmd: {}\n    autostart: {}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
             pane,
             list(&cmd),
-            autostart
-                || (pane == "grad-trainer-gpu" && files.iter().any(|f| f.ends_with("device.yaml")))
+            autostart || (pane == "grad-trainer-gpu" && matches!(device, Device::Docker { .. }))
         ));
     }
     yaml
@@ -552,17 +551,15 @@ fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: boo
 async fn run_mprocs(
     ctx: &Ctx,
     mprocs: &Path,
+    device: &Device,
     args: &ComposeArgs,
     files: &[PathBuf],
     env: &[(&'static str, String)],
 ) -> CliResult {
     let grad = std::env::current_exe()?;
     let config = data_dir()?.join(format!("mprocs-{}.yaml", args.project_name));
-    std::fs::write(
-        &config,
-        mprocs_config(&grad, args, files, device::native_running(args).await?),
-    )
-    .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
+    std::fs::write(&config, mprocs_config(&grad, args, files, device))
+        .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
     let status = tokio::process::Command::new(mprocs)
         .arg("--config")
         .arg(&config)
@@ -1047,16 +1044,20 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     device::docker(&args, &mut files, &env, backend, index, build, tag).await
                 }
             };
-            match started {
+            let running = match started {
                 Err(e) if requested == "auto" => {
-                    out.note(format!("{}; CPU training remains available", e.message))
+                    out.note(format!("{}; CPU training remains available", e.message));
+                    Device::Cpu
                 }
                 Err(e) => return Err(e),
-                Ok(()) => out.note(format!("Training device: {device:?}")),
-            }
+                Ok(()) => {
+                    out.note(format!("Training device: {device:?}"));
+                    device
+                }
+            };
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
-                return run_mprocs(ctx, &mprocs, &args, &files, &env).await;
+                return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;
             }
             out.line(format!(
                 "✓ grad is running at {} (profile '{}')",
@@ -1427,8 +1428,8 @@ mod tests {
             PathBuf::from("/d/docker-compose.yml"),
             PathBuf::from("/d/dev-models.yml"),
         ];
-        let yaml = mprocs_config(Path::new("/bin/grad"), &args, &files, false);
-        let native = mprocs_config(Path::new("/bin/grad"), &args, &files, true);
+        let yaml = mprocs_config(Path::new("/bin/grad"), &args, &files, &Device::Cpu);
+        let native = mprocs_config(Path::new("/bin/grad"), &args, &files, &Device::Metal);
         assert!(native.contains(r#""logs", "--follow", "grad-server""#));
         let docker = serde_json::to_string(&docker_bin()).unwrap();
         let compose = format!(
@@ -1447,6 +1448,20 @@ mod tests {
             assert!(yaml.contains(&format!(
                 "  {off}:\n    cmd: [{compose}, \"{off}\"]\n    autostart: false\n"
             )));
+        }
+        let mut previous = files.to_vec();
+        previous.push(PathBuf::from("/d/device.yaml"));
+        for (device, start) in [
+            (Device::Cpu, false),
+            (Device::requested("cuda:1").unwrap(), true),
+        ] {
+            let config = mprocs_config(Path::new("/bin/grad"), &args, &previous, &device);
+            let pane = config.split("  grad-trainer-gpu:\n").nth(1).unwrap();
+            assert!(pane.lines().next().unwrap().contains("/d/device.yaml"));
+            assert_eq!(
+                pane.lines().nth(1).unwrap().trim(),
+                format!("autostart: {start}")
+            );
         }
         // The core panes are exactly the services `up -d` starts: those without a profile.
         for (pane, services, autostart) in PANES {
