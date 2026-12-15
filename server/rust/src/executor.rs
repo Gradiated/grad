@@ -115,12 +115,11 @@ async fn launch(
 ) -> io::Result<()> {
     let workdir = storage.join("worker");
     let runtime = tokio::task::spawn_blocking(move || {
-        let mode = if device.as_deref().is_some_and(|id| id.starts_with("cuda")) {
-            grad_runtime::Runtime::Nf4
-        } else {
-            grad_runtime::Runtime::Standard
-        };
-        grad_runtime::command(&storage.join("runtime"), device.as_deref(), mode)
+        grad_runtime::command(
+            &storage.join("runtime"),
+            device.as_deref(),
+            grad_runtime::Runtime::Standard,
+        )
     })
     .await??;
     if shutdown.is_cancelled() {

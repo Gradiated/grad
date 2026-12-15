@@ -48,10 +48,16 @@ class Device:
     memory_bytes: int
     cuda_uuid: str | None = None
 
+    @property
+    def memory_gib(self) -> float:
+        # The worker protocol calls this memory_gb. Keep plans and claims
+        # on the same conservative tenth of a GiB.
+        return (self.memory_bytes * 10 // 2**30) / 10
+
     def gpu(self) -> dict[str, Any] | None:
         if self.backend == "cpu":
             return None
-        return {"name": self.name[:200], "memory_gb": int(self.memory_bytes / 2**30 * 10) / 10}
+        return {"name": self.name[:200], "memory_gb": self.memory_gib}
 
 
 def resolve(torch: Any, requested: str) -> Device:

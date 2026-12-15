@@ -20,6 +20,14 @@ CHECKS = {
     "ifeval": ifeval_score,
 }
 
+if "--ready" in sys.argv[2:]:
+    print("ready", flush=True)
+
 for line in sys.stdin:
-    name, output, reference = json.loads(line)
-    print(float(CHECKS[name](output, reference)), flush=True)
+    try:
+        name, output, reference = json.loads(line)
+        reply = json.dumps(float(CHECKS[name](output, reference)), allow_nan=False)
+    except Exception:
+        # Keep the protocol aligned without echoing the row or exception.
+        reply = "null"
+    print(reply, flush=True)

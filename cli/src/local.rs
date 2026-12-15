@@ -31,9 +31,7 @@ use crate::commands::auth::{save_profile, set_default_profile_if_unset};
 use crate::commands::{on_interrupt, Ctx};
 use crate::output::{CliError, CliResult, EXIT_AUTH, EXIT_USAGE};
 
-pub(crate) fn metal_running(project: &str) -> bool {
-    device::project_directory(project).is_ok_and(|dir| device::alive(&dir))
-}
+pub(crate) use device::{native_trainer, NativeTrainer};
 
 fn remove_native_env(ctx: &Ctx, args: &ComposeArgs) -> CliResult {
     let venv = device::directory(args)?.join("venv");
@@ -1092,10 +1090,11 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             };
             let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
             let overrides = vec![write_dev_models_override()?];
-            if native_trainer {
-                // Keep the Compose CPU fallback online for unsupported recipes and host exits.
-                crate::direct::run(ctx, json!({"action":"probe", "device":host_device})).await?;
-            }
+            let foreground = if native_trainer {
+                Some(crate::direct::probe_worker(ctx, host_device.as_deref()).await?)
+            } else {
+                None
+            };
             let mut files = compose_files(&args, build, tag)?;
             files.extend(overrides.iter().cloned());
             let profile = local_profile(ctx)?;
@@ -1199,7 +1198,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             };
             let running = match started {
                 Err(e) if requested == "auto" => {
-                    if device == Device::Metal && device::native_running(&args).await? {
+                    if device == Device::Metal
+                        && device::native_trainer(&args.project_name).await?
+                            == Some(NativeTrainer::Metal)
+                    {
                         out.note(format!(
                             "{}; existing Metal worker is still running",
                             e.message
@@ -1234,7 +1236,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     return Err(e);
                 }
                 Ok(()) => {
-                    out.note(format!("Training device: {}", device.label()));
+                    out.note(format!(
+                        "Training device: {}",
+                        foreground.as_deref().unwrap_or(&device.label())
+                    ));
                     match device {
                         Device::Cpu => TrainerPane::Cpu,
                         Device::Metal => TrainerPane::Metal,
@@ -1245,15 +1250,15 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 }
             };
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
-            if native_trainer {
+            if let Some(host_device) = foreground {
                 out.note(format!("Grad is running at {base_url}. Ctrl-C stops the host trainer. Use grad local down to stop the stack."));
                 let dir = device::directory(&args)?;
                 std::fs::create_dir_all(&dir)?;
                 let marker = dir.join("generation");
-                let generation = new_key("foreground-");
+                let generation = new_key(&format!("foreground-{host_device}/"));
                 std::fs::write(&marker, &generation)?;
                 // The worker holds the same active lock as the managed Metal worker.
-                // A concurrent local down removes the marker and waits for the lease handoff.
+                // A concurrent local down changes the marker and waits for the lease handoff.
                 let result = crate::direct::run(
                     ctx,
                     json!({"action":"worker", "device":host_device, "url":base_url, "key":keys.trainer,
@@ -1370,14 +1375,24 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             cmd.arg("ps");
             run(ctx, cmd, "ps").await?;
             let dir = device::directory(&args)?;
-            let native = device::native_running(&args).await?.then(|| {
+            let native = native_trainer(&args.project_name).await?.map(|worker| {
                 let pid = std::fs::read_to_string(dir.join("active"))
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok());
-                let log = dir.join("trainer.log");
                 let detail = pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
-                out.line(format!("Metal:      running{detail} · {}", log.display()));
-                json!({"device":"mps", "running":true, "pid":pid, "log_path":log})
+                match worker {
+                    NativeTrainer::Metal => {
+                        let log = dir.join("trainer.log");
+                        out.line(format!("Metal:      running{detail} · {}", log.display()));
+                        json!({"device":"mps", "running":true, "pid":pid, "log_path":log})
+                    }
+                    NativeTrainer::Foreground(id) => {
+                        out.line(format!(
+                            "Trainer:    running{detail} on {id} · logs in the foreground terminal"
+                        ));
+                        json!({"device":id, "running":true, "pid":pid, "log_path":null})
+                    }
+                }
             });
             // The ports the last `up` chose; else the local profile's URL; else the defaults.
             let saved = saved_ports(&args.project_name);
@@ -1433,11 +1448,17 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             follow,
             tail,
         } => {
-            if service.as_deref() == Some("metal")
-                || (service.as_deref() == Some("grad-trainer-gpu")
-                    && args.file.is_empty()
-                    && device::native_running(&args).await?)
-            {
+            let metal = service.as_deref() == Some("metal");
+            let gpu = service.as_deref() == Some("grad-trainer-gpu") && args.file.is_empty();
+            let native = if metal || gpu {
+                native_trainer(&args.project_name).await?
+            } else {
+                None
+            };
+            if matches!(native, Some(NativeTrainer::Foreground(_))) {
+                return Err(CliError::usage("The host trainer writes logs to the terminal running `grad local up --native-trainer`."));
+            }
+            if metal || native == Some(NativeTrainer::Metal) {
                 let log = device::directory(&args)?.join("trainer.log");
                 if !log.is_file() {
                     return Err(CliError::usage("No Metal trainer log for this project"));

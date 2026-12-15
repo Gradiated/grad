@@ -163,6 +163,10 @@ async fn exercise(url: String) {
         .await;
     // Current accelerator workers must be able to open the very same session
     // as CPU workers. A legacy worker should leave it queued.
+    let goodbye = api
+        .worker("/trainer-jobs/claim", json!({"kinds":[]}), 200)
+        .await;
+    assert!(goodbye["job"].is_null());
     let restricted = api
         .worker(
             "/trainer-jobs/claim",

@@ -77,9 +77,33 @@ pub(super) fn alive(_: &Path) -> bool {
     false
 }
 
-pub(super) async fn native_running(args: &ComposeArgs) -> CliResult<bool> {
-    let dir = directory(args)?;
-    Ok(alive(&dir) || legacy_worker(&dir).await)
+#[derive(Debug, PartialEq)]
+pub(crate) enum NativeTrainer {
+    Metal,
+    Foreground(String),
+}
+
+impl NativeTrainer {
+    fn from_marker(marker: &str) -> Self {
+        match marker.strip_prefix("foreground-") {
+            // Previous foreground generations did not record the device.
+            Some(rest) => Self::Foreground(
+                rest.split_once('/')
+                    .map_or("unknown", |(id, _)| id)
+                    .to_owned(),
+            ),
+            None => Self::Metal,
+        }
+    }
+}
+
+pub(crate) async fn native_trainer(project: &str) -> CliResult<Option<NativeTrainer>> {
+    let dir = project_directory(project)?;
+    if alive(&dir) || legacy_worker(&dir).await {
+        let marker = fs::read_to_string(dir.join("generation")).unwrap_or_default();
+        return Ok(Some(NativeTrainer::from_marker(&marker)));
+    }
+    Ok(None)
 }
 
 pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
@@ -127,15 +151,35 @@ async fn legacy_worker(dir: &Path) -> bool {
 
 async fn drain(dir: &Path) -> CliResult {
     let path = dir.join("generation");
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
+    // A changed generation stops a worker. Keep foreground ownership visible
+    // until it releases the lock, so concurrent status and logs stay accurate.
+    let retiring = match fs::read_to_string(&path) {
+        Ok(value) if value.starts_with("foreground-") => {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(b"-stopping")?;
+            Some(format!("{value}-stopping"))
+        }
+        Ok(_) => {
+            fs::remove_file(&path)?;
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let deadline = Instant::now() + Duration::from_secs(40);
     while alive(dir) || legacy_worker(dir).await {
         if Instant::now() >= deadline {
-            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Grad did not stop the stack. Let the worker finish before retrying. Check {} for progress.", dir.join("trainer.log").display())));
+            return Err(CliError::general("trainer_drain", "Native trainer did not drain within 40 seconds. Grad did not stop the stack. Let the worker finish before retrying."));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Some(value) = retiring {
+        if fs::read_to_string(&path).is_ok_and(|v| v == value) {
+            fs::remove_file(path)?;
+        }
     }
     Ok(())
 }
@@ -852,7 +896,10 @@ with marker.with_name("active").open("w") as f:
     // A failed second lookup must still leave the first worker visible to mprocs.
     fs::remove_file(std::env::var_os("GRAD_DOCKER").unwrap()).unwrap();
     assert!(metal(&args, &[], DEFAULT_PORTS, &keys, true).await.is_err());
-    assert!(native_running(&args).await.unwrap());
+    assert_eq!(
+        native_trainer(&args.project_name).await.unwrap(),
+        Some(NativeTrainer::Metal)
+    );
     stop_native(&args).await.unwrap();
-    assert!(!native_running(&args).await.unwrap());
+    assert!(native_trainer(&args.project_name).await.unwrap().is_none());
 }

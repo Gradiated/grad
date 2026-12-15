@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{auth, Ctx};
+use crate::local::NativeTrainer;
 use crate::oauth;
 use crate::output::{mask, CliError, CliResult, EXIT_ERROR};
 
@@ -479,15 +480,26 @@ async fn check_host(project: &str) -> Check {
     .unwrap_or_default();
 
     let nvidia = !gpus.is_empty();
-    if crate::local::metal_running(project) {
-        gpus.push("Apple Metal (native trainer running)".into());
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        gpus.push("Apple Silicon (native Metal trainer stopped)".into());
+    let native = crate::local::native_trainer(project).await.ok().flatten();
+    let mut trainer_note = "";
+    match native {
+        Some(NativeTrainer::Metal) => gpus.push("Apple Metal (native trainer running)".into()),
+        Some(NativeTrainer::Foreground(id)) => match id.as_str() {
+            "cpu" => trainer_note = " · Native trainer running on CPU",
+            "unknown" => trainer_note = " · Native trainer running",
+            _ => gpus.push(format!("{id} (native trainer running)")),
+        },
+        None if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+            gpus.push("Apple Silicon (native Metal trainer stopped)".into());
+        }
+        _ => {}
     }
     if std::path::Path::new("/dev/kfd").exists() {
         gpus.push("AMD /dev/kfd detected (ROCm requires CDI)".into());
     }
-    evaluate_host(disk, shm, &gpus, nvidia)
+    let mut check = evaluate_host(disk, shm, &gpus, nvidia);
+    check.detail.push_str(trainer_note);
+    check
 }
 
 fn evaluate_python_sdk(found_version: Option<&str>, cli_version: &str) -> Check {

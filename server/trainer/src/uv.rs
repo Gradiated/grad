@@ -45,7 +45,7 @@ pub(super) fn resolve(cache: &Path) -> io::Result<PathBuf> {
         return Ok(path);
     }
     let (platform, digest) = release(std::env::consts::OS, std::env::consts::ARCH)?;
-    let dest = cache.join(format!("uv-{VERSION}-{platform}"));
+    let dest = install_path(cache, platform)?;
     if !dest.is_file() {
         if std::env::var("UV_OFFLINE").as_deref() == Ok("1") {
             return Err(io::Error::other(
@@ -60,6 +60,12 @@ pub(super) fn resolve(cache: &Path) -> io::Result<PathBuf> {
         extract(&archive, digest, platform, &dest)?;
     }
     dest.canonicalize()
+}
+
+fn install_path(cache: &Path, platform: &str) -> io::Result<PathBuf> {
+    // The evaluation-only Python path does not install trainer sources first.
+    std::fs::create_dir_all(cache)?;
+    Ok(cache.join(format!("uv-{VERSION}-{platform}")))
 }
 
 fn download(platform: &str) -> io::Result<Vec<u8>> {
@@ -130,7 +136,7 @@ mod tests {
         let bytes = archive.into_inner().unwrap().finish().unwrap();
         let digest = hex::encode(Sha256::digest(&bytes));
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("uv");
+        let dest = install_path(&tmp.path().join("storage/runtime"), "test").unwrap();
         assert!(extract(&bytes, "invalid", "test", &dest).is_err());
         assert!(extract(&bytes, &digest, "other", &dest).is_err());
         assert!(!dest.exists());

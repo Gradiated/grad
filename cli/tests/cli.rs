@@ -1061,7 +1061,7 @@ req = json.load(sys.stdin)
 assert "-I" in sys.argv and "--no-project" in sys.argv
 if failure := os.environ.get("TEST_RUNTIME_FAILURE"):
     sys.exit(1 if failure == "runtime_failed" else 0)
-if req["action"] in ("train", "probe", "worker"):
+if req["action"] in ("train", "probe", "worker") and not (req["action"] == "probe" and req["device"] == "auto"):
     assert req["device"] == os.environ["GRAD_TRAINER_DEVICE"]
     if req["device"] != "cuda:1":
         sys.exit("device unavailable")
@@ -1079,6 +1079,8 @@ elif req["action"] in ("probe", "worker"):
     else:
         assert req["key"].startswith("grad_trainer_") and req["s3_port"] > 0
         assert pathlib.Path(req["marker"]).read_text() == req["generation"]
+        assert req["generation"].startswith("foreground-cuda:1/")
+        assert req["device"] == "cuda:1"
         print("worker on", req["url"])
 elif req["action"] == "serve":
     assert req["port"] == 9001
@@ -1112,25 +1114,29 @@ fn native_worker_gets_the_selected_device_and_local_stack_settings() {
         format!("127.0.0.1:{port}->8787/tcp\n"),
     )
     .unwrap();
-    let mut cmd = native_command(&sb, None);
-    cmd.env("GRAD_DOCKER", docker_shim(&sb, 0));
-    let r = run(
-        cmd,
-        &[
-            "local",
-            "up",
-            "--native-trainer",
-            "--device",
-            "cuda:1",
-            "--port",
-            port,
-        ],
-    );
-    expect(&r, 0);
-    assert!(r
-        .stdout
-        .contains(&format!("worker on http://127.0.0.1:{port}")));
-    assert!(!r.stdout.contains("grad_trainer_"));
+    for selector in ["cuda:1", "auto"] {
+        let mut cmd = native_command(&sb, None);
+        cmd.env("GRAD_DOCKER", docker_shim(&sb, 0));
+        let r = run(
+            cmd,
+            &[
+                "local",
+                "up",
+                "--native-trainer",
+                "--device",
+                selector,
+                "--port",
+                port,
+            ],
+        );
+        expect(&r, 0);
+        assert!(r
+            .stdout
+            .contains(&format!("worker on http://127.0.0.1:{port}")));
+        assert!(!r.stdout.contains("grad_trainer_"));
+        assert!(r.stderr.contains("Training device: cuda:1"), "{}", r.stderr);
+        assert!(!r.stderr.contains("Training device: CPU"));
+    }
     // The CPU trainer remains eligible after an unsupported job or a host exit.
     assert!(!sb.path("data/gradiated/local/native-trainer.yml").exists());
     for entry in std::fs::read_dir(sb.path("data/gradiated/local")).unwrap() {
@@ -1200,7 +1206,11 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose
         ],
     );
     expect(&r, 0);
-    for text in ["cuda:1 · Example GPU", "24.0 GiB capacity", "16 GiB"] {
+    for text in [
+        "cuda:1 · Example GPU",
+        "24.0 GiB scheduling budget",
+        "16 GiB",
+    ] {
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
 
@@ -5466,9 +5476,37 @@ esac
         "first\nsecond\n"
     );
     expect(&grad(&["local", "logs", "metal", "--tail", "bad"]), 2);
+    // A previous Metal log can still exist while a foreground worker is running.
+    let marker = dir.join("generation");
+    for id in ["cpu", "cuda:1", "mps", "rocm:2", "xpu:0"] {
+        std::fs::write(&marker, format!("foreground-{id}/nonce")).unwrap();
+        let data = grad(&["--json", "local", "status"]).json();
+        let worker = &data["data"]["native_trainer"];
+        assert_eq!(worker["device"], id);
+        assert!(worker["log_path"].is_null());
+        let status = grad(&["local", "status"]);
+        assert!(status
+            .stdout
+            .contains(&format!("running (PID 1234) on {id}")));
+        assert!(!status.stdout.contains("trainer.log"));
+    }
+    let doctor = grad(&["doctor"]);
+    assert!(doctor.stdout.contains("xpu:0 (native trainer running)"));
+    assert!(!doctor.stdout.contains("Apple Metal"));
+    for service in ["metal", "grad-trainer-gpu"] {
+        let logs = grad(&["local", "logs", service]);
+        expect(&logs, 2);
+        assert!(logs.stderr.contains("--native-trainer"));
+        assert!(!logs.stdout.contains("second"));
+    }
+    std::fs::write(&marker, "foreground-legacy").unwrap();
+    let data = grad(&["--json", "local", "status"]).json();
+    assert_eq!(data["data"]["native_trainer"]["device"], "unknown");
+    assert!(data["data"]["native_trainer"]["log_path"].is_null());
     drop(lock);
     assert!(grad(&["--json", "local", "status"]).json()["data"]["native_trainer"].is_null());
     expect(&grad(&["local", "down"]), 0);
+    assert!(!marker.exists());
     assert!(dir.join("venv").exists());
     expect(&grad(&["local", "down", "--volumes"]), 0);
     assert!(!dir.join("venv").exists());

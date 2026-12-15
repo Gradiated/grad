@@ -123,6 +123,17 @@ pub(super) async fn cancel(
     ))
 }
 
+// Managed workers do not advertise the CUDA extension needed for NF4.
+// The shared planner still supports it for direct execution.
+pub(super) fn check_managed_adapter(adapter: &Value) -> Result<()> {
+    if !adapter["quantization"].is_null() {
+        return Err(Problem::invalid(
+            "Managed runs do not support quantized adapters. For NF4 QLoRA, use `grad train --qlora` directly on a CUDA device.",
+        ));
+    }
+    Ok(())
+}
+
 // Plan outside the HTTP reactor. Creation must pin this exact dataset version,
 // even when another upload finishes while the CPU-bound planner is running.
 async fn resolve(
@@ -130,6 +141,7 @@ async fn resolve(
     ws: &str,
     mut request: Value,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;

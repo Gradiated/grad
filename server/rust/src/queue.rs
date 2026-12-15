@@ -86,8 +86,9 @@ async fn claim(
             .unwrap_or(json!(["train", "import"])),
     )
     .map_err(|_| Problem::invalid("Invalid worker kinds."))?;
+    let withdrawing = kinds.is_empty();
     let mut allowed: Vec<_> = kinds.into_iter().filter(|k| w.kinds.contains(k)).collect();
-    if allowed.is_empty() {
+    if !withdrawing && allowed.is_empty() {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
             "job_kind_forbidden",
@@ -181,7 +182,7 @@ async fn heartbeat(
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
     if let Some(worker) = req["worker_id"].as_str() {
-        s.store.touch_accelerator(worker);
+        s.store.touch_accelerator(worker, &w.key);
     }
     if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
         let ws = s.store.billing_workspace(&id).await?;

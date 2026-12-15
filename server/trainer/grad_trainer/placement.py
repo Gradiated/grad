@@ -45,4 +45,4 @@ def resolve_device(selector: str) -> Device:
         return Device("cpu", cpu_name())
     # PyTorch spells ROCm devices cuda:N. Preserve the requested backend on re-entry.
     name = device.target.replace("cuda", device.backend, 1)
-    return Device(name, device.name, round(device.memory_bytes / 2**30, 1))
+    return Device(name, device.name, device.memory_gib)

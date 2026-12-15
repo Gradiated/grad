@@ -151,6 +151,16 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     Ok(Some(data))
 }
 
+/// Probe the full worker runtime before starting Compose, then use the same
+/// resolved device for the foreground worker, even when the selector was auto.
+pub async fn probe_worker(ctx: &Ctx, selector: Option<&str>) -> CliResult<String> {
+    invoke(ctx, &json!({"action":"probe", "device":selector}))
+        .await?
+        .and_then(|data| data["device"]["id"].as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CliError::general("runtime_output", "Missing worker device"))
+}
+
 pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
     invoke(
         ctx,
@@ -199,7 +209,7 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
             ("learning rate", config["lr"].to_string()),
         ];
         if let Some(memory) = device["memory_gib"].as_f64() {
-            rows.push(("GPU memory", format!("{memory:.1} GiB capacity")));
+            rows.push(("GPU memory", format!("{memory:.1} GiB scheduling budget")));
             if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
                 rows.push(("estimated minimum", format!("{needed} GiB")));
             }

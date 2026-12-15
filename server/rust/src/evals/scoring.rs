@@ -95,7 +95,7 @@ use super::array;
 use serde_json::json;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
@@ -103,7 +103,7 @@ struct Graders {
     _directory: tempfile::TempDir,
     _process: Child,
     input: ChildStdin,
-    output: Lines<BufReader<ChildStdout>>,
+    output: BufReader<ChildStdout>,
 }
 
 impl Graders {
@@ -141,13 +141,14 @@ impl Graders {
                 .args(["-I", "-S", "-B"])
                 .arg(root.join("grade.py"))
                 .arg(directory.path())
+                .arg("--ready")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
         };
-        let mut process = if std::env::var_os("GRAD_TRAINER_PYTHON").is_some() {
+        let process = if std::env::var_os("GRAD_TRAINER_PYTHON").is_some() {
             spawn(Self::runtime().await?)?
         } else {
             let mut command = Command::new("python3");
@@ -161,15 +162,30 @@ impl Graders {
                 result => result?,
             }
         };
-        let input = process.stdin.take().unwrap();
-        let output = BufReader::new(process.stdout.take().unwrap()).lines();
-        Ok(Self {
-            _directory: directory,
-            _process: process,
-            input,
-            output,
-        })
+        // The managed launcher may need to download Python on first use.
+        // Start the per-row deadline only after the interpreter is ready.
+        let mut grader = Self::from_process(directory, process);
+        let mut ready = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            grader.output.read_line(&mut ready),
+        )
+        .await??;
+        if !matches!(ready.as_str(), "ready\n" | "ready\r\n") {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(grader)
     }
+
+    fn from_process(directory: tempfile::TempDir, mut process: Child) -> Self {
+        Self {
+            _directory: directory,
+            input: process.stdin.take().unwrap(),
+            output: BufReader::new(process.stdout.take().unwrap()),
+            _process: process,
+        }
+    }
+
     async fn runtime() -> std::io::Result<Command> {
         let path = std::path::PathBuf::from(
             std::env::var_os("GRAD_STORAGE_DIR").unwrap_or_else(|| ".grad-data".into()),
@@ -184,16 +200,21 @@ impl Graders {
         validator: &str,
         output: &str,
         reference: Option<&str>,
-    ) -> Option<f64> {
+    ) -> std::io::Result<Option<f64>> {
         let request = format!("{}\n", json!([validator, output, reference]));
-        self.input.write_all(request.as_bytes()).await.ok()?;
-        self.output
-            .next_line()
-            .await
-            .ok()??
-            .parse::<f64>()
-            .ok()
-            .filter(|n| (0.0..=1.0).contains(n))
+        self.input.write_all(request.as_bytes()).await?;
+        let mut line = String::new();
+        self.output.read_line(&mut line).await?;
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        // A JSON null reports a single failed check. Anything else outside
+        // the score range is a protocol failure and invalidates the process.
+        let score: Option<f64> = serde_json::from_str(&line)?;
+        if score.is_some_and(|n| !(0.0..=1.0).contains(&n)) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(score)
     }
 }
 
@@ -429,6 +450,29 @@ impl Scorers {
         }
     }
 
+    async fn python_score(
+        &self,
+        name: &str,
+        response: &str,
+        reference: Option<&str>,
+        timeout: Duration,
+    ) -> Result<f64> {
+        // Keep the process out of the cache until a complete reply arrives.
+        // On cancellation, timeout or protocol failure, kill_on_drop discards
+        // the outstanding request so its reply cannot score a later row.
+        let mut slot = self.python.lock().await;
+        let mut grader = match slot.take() {
+            Some(grader) => grader,
+            None => Graders::start().await.map_err(|_| Problem::internal())?,
+        };
+        let score = tokio::time::timeout(timeout, grader.evaluate(name, response, reference))
+            .await
+            .map_err(|_| Problem::internal())?
+            .map_err(|_| Problem::internal())?;
+        *slot = Some(grader);
+        score.ok_or_else(Problem::internal)
+    }
+
     async fn validator(&self, name: &str, response: &str, reference: Option<&str>) -> Result<f64> {
         let stripped = if reference.is_some_and(|s| s.contains("<think>")) {
             response
@@ -440,18 +484,9 @@ impl Scorers {
             "json" => serde_json::from_str::<Value>(strip_think(response)).is_ok(),
             "exact_match" => reference.is_some_and(|want| stripped.trim() == want.trim()),
             _ => {
-                // Only this line-oriented subprocess needs serialization. Model and
-                // judge HTTP requests share the connection pool and can overlap.
-                let mut python = self.python.lock().await;
-                if python.is_none() {
-                    *python = Some(Graders::start().await.map_err(|_| Problem::internal())?);
-                }
-                let call = python.as_mut().unwrap().evaluate(name, stripped, reference);
-                return tokio::time::timeout(Duration::from_secs(10), call)
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(Problem::internal);
+                return self
+                    .python_score(name, stripped, reference, Duration::from_secs(10))
+                    .await;
             }
         };
         Ok(if check { 1. } else { 0. })
@@ -529,6 +564,76 @@ impl Scorers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grader_reports_a_bad_row_and_keeps_the_next_reply_aligned() {
+        let scorers = Scorers::new(&[]).unwrap();
+        assert!(scorers.validator("unknown", "bad row", None).await.is_err());
+        let pid = scorers.python.lock().await.as_ref().unwrap()._process.id();
+        assert_eq!(
+            scorers
+                .validator("final_number", "42", Some("42"))
+                .await
+                .unwrap(),
+            1.
+        );
+        assert_eq!(
+            scorers
+                .validator("choice", "Answer: B", Some("A"))
+                .await
+                .unwrap(),
+            0.
+        );
+        assert_eq!(
+            scorers.python.lock().await.as_ref().unwrap()._process.id(),
+            pid
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_grader_cannot_score_later_rows() {
+        let scorers = Scorers::new(&[]).unwrap();
+        for (script, timeout) in [
+            (
+                "import time; input(); time.sleep(2); print(0)",
+                Duration::from_millis(50),
+            ),
+            ("input()", Duration::from_secs(5)),
+            ("input(); print('1', end='')", Duration::from_secs(5)),
+            ("input(); print('malformed')", Duration::from_secs(5)),
+            ("input(); print('1.5')", Duration::from_secs(5)),
+            ("", Duration::from_secs(5)),
+        ] {
+            let process = Command::new("python3")
+                .args(["-I", "-S", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut grader = Graders::from_process(tempfile::tempdir().unwrap(), process);
+            if script.is_empty() {
+                // A definite write failure, distinct from EOF after a successful write.
+                grader._process.wait().await.unwrap();
+            }
+            *scorers.python.lock().await = Some(grader);
+            assert!(
+                scorers
+                    .python_score("final_number", "3", Some("2"), timeout)
+                    .await
+                    .is_err(),
+                "{script}"
+            );
+            assert!(scorers.python.lock().await.is_none());
+            assert_eq!(
+                scorers
+                    .validator("final_number", "4", Some("4"))
+                    .await
+                    .unwrap(),
+                1.
+            );
+        }
+    }
 
     #[test]
     fn judge_filters_unsupported_media_and_preserves_tool_calls() {

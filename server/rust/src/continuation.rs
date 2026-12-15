@@ -40,6 +40,7 @@ fn apply(recipe: &mut Map<String, Value>, artifact: &Value) -> Result<Value> {
             Some("sft" | "dpo" | "grpo" | "rl" | "trainer"),
         ) => {
             let adapter = &artifact["manifest"]["adapter"];
+            crate::runs::check_managed_adapter(adapter)?;
             if adapter["kind"] != "lora"
                 || !adapter["rank"].is_u64()
                 || !adapter["alpha"].is_u64()

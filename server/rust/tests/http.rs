@@ -155,6 +155,9 @@ async fn exercise(url: String) {
     assert_eq!(api.get("/v1/imports?dataset=dem").await["data"], json!([]));
     let request =
         json!({"dataset":"demo","name":"smoke","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let mut quantized = request.clone();
+    quantized["recipe"]["adapter"] = json!({"kind":"lora","quantization":"nf4"});
+    reject_managed_nf4(&api, &quantized).await;
     let plan = api.post("/v1/runs/plan", &request, 200).await;
     let run = api.post("/v1/runs", &request, 202).await;
     assert_eq!(run["resolved_config"], plan["resolved_config"]);
@@ -263,6 +266,19 @@ async fn dashboard(api: &Api) {
     assert_eq!(totals["by_status"]["running"], 0);
 }
 
+async fn reject_managed_nf4(api: &Api, request: &Value) {
+    let count = api.get("/v1/runs/counts").await["total"].clone();
+    for path in ["/v1/runs/plan", "/v1/runs"] {
+        let error = api.post(path, request, 422).await;
+        assert_eq!(error["code"], "validation_error");
+        assert!(error["detail"]
+            .as_str()
+            .unwrap()
+            .contains("grad train --qlora"));
+    }
+    assert_eq!(api.get("/v1/runs/counts").await["total"], count);
+}
+
 // Simulate the worker side of the HTTP contract in the isolated schema.
 async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, request: &Value) {
     let run = api.post("/v1/runs", request, 202).await;
@@ -284,8 +300,12 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
         422,
     )
     .await;
-    let manifest =
-        json!({"provenance":{"source":"run","run_id":claim.id},"format":"peft_lora"}).to_string();
+    let manifest = json!({
+        "provenance":{"source":"run","run_id":claim.id},
+        "format":"peft_lora",
+        "adapter":{"kind":"lora","rank":4,"alpha":8,"quantization":"nf4"}
+    })
+    .to_string();
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     let mut header = tar::Header::new_gnu();
     header.set_size(manifest.len() as u64);
@@ -298,6 +318,9 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
     store.complete(&claim, Ok(&file)).await.unwrap();
     assert_eq!(api.get(&path).await["status"], "completed");
     let artifact = api.get("/v1/artifacts/smoke@latest").await;
+    let mut continuation = request.clone();
+    continuation["recipe"]["model"] = "smoke@latest".into();
+    reject_managed_nf4(api, &continuation).await;
     assert_eq!(
         api.get("/v1/artifacts?name=smoke").await["data"][0],
         artifact

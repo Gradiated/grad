@@ -252,6 +252,13 @@ class PlacementTests(TempDirCase):
             self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "rocm:1")
             self.assertEqual(device.memory_gib, 24)
 
+    def test_direct_and_queued_memory_budgets_round_down_together(self):
+        gpu = Hardware("mps", "mps", "fixture GPU", 16 * 2**30 - 1)
+        with patch("grad_trainer.placement.select", return_value=gpu):
+            device = placement.resolve_device("mps")
+        self.assertEqual(device.memory_gib, 15.9)
+        self.assertEqual(device.memory_gib, gpu.gpu()["memory_gb"])
+
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
         plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16}, gpu)

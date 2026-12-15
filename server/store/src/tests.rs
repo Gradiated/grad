@@ -1160,11 +1160,18 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
     let claim_cpu = s.worker_claim(&cpu).unwrap();
     let claim_gpu = s.worker_claim(&gpu).unwrap();
     s.observe_accelerator(&claim_gpu, &["train".into()]);
-    s.touch_accelerator("gpu");
+    s.touch_accelerator("gpu", "key");
     let mut small = plan("eligible");
     small["min_gpu_memory_gb"] = json!(4);
     let first = s.create_run("a", &ds, &small, None, None).await.unwrap();
     assert!(s.claim_training(&claim_cpu).await.unwrap().is_none());
+    let mut withdrawal = json!({"worker_id":"gpu","worker_key":"other-key","kinds":[]});
+    s.observe_accelerator(&s.worker_claim(&withdrawal).unwrap(), &[]);
+    assert_eq!(s.compatible_gpus("train").as_array().unwrap().len(), 1);
+    withdrawal["worker_key"] = json!("key");
+    s.observe_accelerator(&s.worker_claim(&withdrawal).unwrap(), &[]);
+    assert_eq!(s.compatible_gpus("train"), json!([]));
+    s.observe_accelerator(&claim_gpu, &["train".into()]);
     let mut restricted = small.clone();
     restricted["resolved_config"]["model"] = json!("unsupported");
     let other = s

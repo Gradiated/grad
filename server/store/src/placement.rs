@@ -34,6 +34,7 @@ pub struct WorkerClaim<'a> {
 }
 
 struct Accelerator {
+    key: String,
     seen: Instant,
     train: bool,
     trainer: bool,
@@ -85,21 +86,32 @@ impl Store {
     }
 
     pub fn observe_accelerator(&self, claim: &WorkerClaim<'_>, kinds: &[String]) {
-        let Some(memory) = claim.capabilities.memory_gb else {
-            return;
-        };
         let train = kinds.iter().any(|kind| kind == "train");
         let trainer = claim.capabilities.interactive && kinds.iter().any(|kind| kind == "trainer");
-        if !(train || trainer) || memory <= 0.0 {
-            return;
-        }
         let Ok(mut online) = self.accelerators.0.lock() else {
             return;
         };
+        // An empty poll withdraws the worker before it releases the local
+        // process lock. A different credential cannot retire its sighting.
+        if !(train || trainer)
+            || claim
+                .capabilities
+                .memory_gb
+                .is_none_or(|memory| memory <= 0.)
+        {
+            if online
+                .get(claim.worker)
+                .is_some_and(|gpu| gpu.key == claim.key)
+            {
+                online.remove(claim.worker);
+            }
+            return;
+        }
         online.retain(|_, gpu| gpu.seen.elapsed() < ONLINE);
         online.insert(
             claim.worker.to_owned(),
             Accelerator {
+                key: claim.key.to_owned(),
                 seen: Instant::now(),
                 train,
                 trainer,
@@ -108,9 +120,9 @@ impl Store {
         );
     }
 
-    pub fn touch_accelerator(&self, worker: &str) {
+    pub fn touch_accelerator(&self, worker: &str, key: &str) {
         if let Ok(mut online) = self.accelerators.0.lock() {
-            if let Some(gpu) = online.get_mut(worker) {
+            if let Some(gpu) = online.get_mut(worker).filter(|gpu| gpu.key == key) {
                 gpu.seen = Instant::now();
             }
         }
