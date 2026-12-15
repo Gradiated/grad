@@ -499,7 +499,7 @@ enum TrainerPane {
     FailedDocker,
     Metal,
     Docker(PathBuf),
-    ExistingDocker(String),
+    ExistingDocker(Vec<String>),
 }
 
 /// The mprocs config: a `status` pane, then one per service running
@@ -541,6 +541,12 @@ fn mprocs_config(
         status.extend(["--file".into(), f.display().to_string()]);
     }
     let mut yaml = format!("procs:\n  status:\n    cmd: {}\n", list(&status));
+    let mut add_pane = |name: &str, cmd: &[String], start: bool| {
+        yaml.push_str(&format!(
+            "  {name}:\n    cmd: {}\n    autostart: {start}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
+            list(cmd)
+        ));
+    };
     for (pane, services, autostart) in PANES {
         let mut cmd = compose.clone();
         let gpu = pane == "grad-trainer-gpu";
@@ -560,26 +566,26 @@ fn mprocs_config(
             cmd.extend(["up".into(), "--no-deps".into()]);
         }
         cmd.extend(services.iter().map(|s| s.to_string()));
-        if gpu {
-            if let TrainerPane::ExistingDocker(id) = trainer {
-                // Compose up can create a replacement even with --no-recreate.
-                // Keep both controls bound to this container. Arguments are positional.
-                cmd = vec!["/bin/sh".into(), "-c".into(),
+        if let (true, TrainerPane::ExistingDocker(ids)) = (gpu, trainer) {
+            // Bind controls to each survivor. Compose up could create a replacement.
+            for (index, id) in ids.iter().enumerate() {
+                let name = if index == 0 {
+                    pane.to_string()
+                } else {
+                    format!("{pane}-{}", index + 1)
+                };
+                let cmd = ["/bin/sh".into(), "-c".into(),
                     r#"trap '"$1" stop --time 120 "$2"; exit' INT TERM; "$1" start "$2" && "$1" logs --tail 100 --follow "$2""#.into(),
                     "grad-gpu".into(), docker_bin(), id.clone()];
+                add_pane(&name, &cmd, true);
             }
+        } else {
+            add_pane(
+                pane,
+                &cmd,
+                autostart || (gpu && matches!(trainer, TrainerPane::Docker(_))),
+            );
         }
-        yaml.push_str(&format!(
-            "  {}:\n    cmd: {}\n    autostart: {}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
-            pane,
-            list(&cmd),
-            autostart
-                || (gpu
-                    && matches!(
-                        trainer,
-                        TrainerPane::Docker(_) | TrainerPane::ExistingDocker(_)
-                    ))
-        ));
     }
     yaml
 }
@@ -1099,15 +1105,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         ));
                         TrainerPane::Metal
                     } else if matches!(device, Device::Docker { .. }) {
-                        if let Some((id, _)) = device::gpu_container(&args)
-                            .await
-                            .filter(|(id, _)| !id.is_empty())
-                        {
-                            out.note(format!(
-                                "{}; existing GPU container is still running",
-                                e.message
-                            ));
-                            TrainerPane::ExistingDocker(id)
+                        let workers = device::gpu_containers(&args).await.unwrap_or_default();
+                        if !workers.is_empty() {
+                            out.note(format!("{}; GPU containers still present: {}", e.message, workers.len()));
+                            TrainerPane::ExistingDocker(workers.into_iter().map(|(id, _)| id).collect())
                         } else {
                             out.note(format!("{}; CPU training remains available. Run grad local up again to retry GPU detection.", e.message));
                             TrainerPane::FailedDocker
@@ -1541,7 +1542,11 @@ mod tests {
         assert!(failed.contains("grad-server"));
         for (trainer, overlay, existing) in [
             (TrainerPane::Docker("/d/device.yaml".into()), true, false),
-            (TrainerPane::ExistingDocker("abc123".into()), false, true),
+            (
+                TrainerPane::ExistingDocker(vec!["abc123".into(), "def456".into()]),
+                false,
+                true,
+            ),
         ] {
             let config = mprocs_config(Path::new("/bin/grad"), &args, &files, &trainer);
             assert_eq!(
@@ -1553,6 +1558,8 @@ mod tests {
             assert_eq!(cmd.contains("/d/device.yaml"), overlay);
             assert_eq!(cmd.contains(r#""up", "--no-deps""#), !existing);
             assert_eq!(cmd.contains("abc123"), existing);
+            assert_eq!(config.contains("grad-trainer-gpu-2:"), existing);
+            assert_eq!(config.contains("def456"), existing);
             assert_eq!(cmd.contains("stop --time 120"), existing);
             assert_eq!(pane.lines().nth(1).unwrap().trim(), "autostart: true");
         }

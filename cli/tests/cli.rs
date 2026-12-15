@@ -5169,19 +5169,11 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         assert!(!dir.join("device.next.yaml").exists());
     }
     // A nonzero Compose exit may leave either the original or a new worker.
-    let reservation = rocm
-        .lines()
-        .find(|line| line.contains("com.gradiated.reservation:"))
-        .unwrap()
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .trim_matches('\'');
     for (before, after, adopted) in [
         ("old", "old", false),
         ("old\nother", "old", false),
         ("old", "new unrelated", false),
-        ("old", &format!("new {reservation}"), true),
+        ("old", "new requested", true),
     ] {
         let marker = sb.path("up-attempted");
         let _ = std::fs::remove_file(&marker);
@@ -5190,6 +5182,7 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
             format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"config --hash grad-trainer-gpu") echo grad-trainer-gpu requested ;;
   *"label=com.docker.compose.oneoff=False --filter status=running --filter status=restarting"*)
     if test -f "{marker}"; then echo "{after}"; else echo "{before}"; fi ;;
   *"up -d --no-deps grad-trainer-gpu"*) touch "{marker}"; exit 1 ;;

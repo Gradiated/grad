@@ -270,12 +270,12 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
 }
 
 // Compose ps also returns temporary probes. Only manage the project service.
-pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<(String, String)> {
+pub(super) async fn gpu_containers(args: &ComposeArgs) -> Option<Vec<(String, String)>> {
     let output = tokio::process::Command::new(docker_bin())
         .args([
             "ps",
             "--format",
-            r#"{{.ID}} {{.Label "com.gradiated.reservation"}}"#,
+            r#"{{.ID}} {{.Label "com.docker.compose.config-hash"}}"#,
             "--filter",
             &format!("label=com.docker.compose.project={}", args.project_name),
             "--filter",
@@ -290,17 +290,21 @@ pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<(String, String)
         .output()
         .await
         .ok()?;
-    // No rows means no service. Multiple replicas or a failed query leave
-    // ownership ambiguous, so do not adopt any one container or its settings.
-    let rows = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || rows.lines().count() > 1 {
+    if !output.status.success() {
         return None;
     }
-    let mut fields = rows.split_whitespace();
-    Some((
-        fields.next().unwrap_or_default().into(),
-        fields.next().unwrap_or_default().into(),
-    ))
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|row| {
+                let mut fields = row.split_whitespace();
+                Some((
+                    fields.next()?.to_owned(),
+                    fields.next().unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect(),
+    )
 }
 
 // Exercise Docker's allocation with the already-local CPU trainer before
@@ -408,23 +412,26 @@ pub(super) async fn docker(
     };
     let staged = dir.join("device.next.yaml");
     let overlay = format!("# trainer {tag}\nservices:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
-    let reservation = grad_sdk::sha256_hex(overlay.as_bytes());
-    let overlay =
-        format!("{overlay}    labels:\n      com.gradiated.reservation: '{reservation}'\n");
-    let previous = gpu_container(args).await;
-    let reuse = auto
-        && !build
-        && previous
-            .as_ref()
-            .is_some_and(|(id, label)| !id.is_empty() && label == &reservation)
-        && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay);
-    if auto && !reuse {
-        check_runtime(args, files, env, backend, index).await?;
-    }
+    let previous = gpu_containers(args).await;
     let result = async {
-        fs::write(&staged, overlay)?;
+        fs::write(&staged, &overlay)?;
         let mut candidate = files.to_vec();
         candidate.push(staged.clone());
+        // Compose hashes the resolved service, including image overrides.
+        // An unavailable hash must never authorize reuse or partial recovery.
+        let config = compose_all(args, &candidate)
+            .envs(env.iter().cloned())
+            .args(["config", "--hash", "grad-trainer-gpu"])
+            .output().await?;
+        let hash = String::from_utf8_lossy(&config.stdout);
+        let expected = hash.lines().find_map(|line| line.strip_prefix("grad-trainer-gpu "))
+            .filter(|value| config.status.success() && !value.is_empty());
+        let reuse = auto && !build
+            && matches!(previous.as_deref(), Some([(_, label)]) if Some(label.as_str()) == expected)
+            && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay);
+        if auto && !reuse {
+            check_runtime(args, files, env, backend, index).await?;
+        }
         if !reuse {
             let mut probe = compose(args, &candidate);
             probe
@@ -451,9 +458,9 @@ pub(super) async fn docker(
         if !started {
             // Compose can fail after replacing the service. Only publish the
             // candidate if a new container actually survived that failure.
-            let current = gpu_container(args).await;
-            if !matches!((previous, current),
-                (Some((old, _)), Some((id, label))) if !id.is_empty() && id != old && label == reservation)
+            let current = gpu_containers(args).await;
+            if !matches!((previous.as_deref(), current.as_deref()),
+                (Some(old), Some([(id, label)])) if old.len() <= 1 && !old.iter().any(|(before, _)| before == id) && Some(label.as_str()) == expected)
             {
                 return Err(CliError::general(
                     "gpu_start",
@@ -590,12 +597,12 @@ async fn auto_checks_runtime_before_probe_and_reuses_running_gpu() {
             &shim,
             r#"#!/bin/sh
 case "$*" in
-  "ps --format"*) if test -f "$HOME/running"; then
-    echo abc123 "$(awk '/com.gradiated.reservation:/ {print $2}' "$HOME"/gradiated/local/trainer-*/device.yaml | tr -d "'")"
-    fi ;;
+  "ps --format"*) if test -f "$HOME/running"; then echo abc123 original; fi ;;
+  *"config --hash grad-trainer-gpu") echo grad-trainer-gpu "${GRAD_TRAINER_GPU_IMAGE:-original}" ;;
   *"images -q grad-trainer") echo cpu-image ;;
   "run --rm --pull=never"*"--device amd.com/gpu=0 cpu-image -V") test -f "$HOME/ready" ;;
-  *"grad_trainer.devices rocm") echo probe >> "$HOME/probes" ;;
+  "run --rm --pull=never"*"--gpus device=0 cpu-image -V") test -f "$HOME/ready" ;;
+  *"grad_trainer.devices cuda") echo probe >> "$HOME/probes" ;;
   *"up -d --no-deps grad-trainer-gpu") touch "$HOME/running" ;;
   *) exit 1 ;;
 esac
@@ -606,6 +613,7 @@ esac
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("auto_checks_runtime_before_probe_and_reuses_running_gpu")
             .env("GRAD_TEST_GPU_CHILD", "1")
+            .env_remove("GRAD_TRAINER_GPU_IMAGE")
             .env("HOME", &root)
             .env("XDG_DATA_HOME", &root)
             .env("GRAD_DOCKER", shim)
@@ -620,14 +628,31 @@ esac
         project_name: "test".into(),
         file: vec![],
     };
-    let up = || docker(&args, &[], &[], ("rocm", 0), true, false, "main");
-    assert!(up().await.is_err());
+    assert!(docker(&args, &[], &[], ("rocm", 0), true, false, "main")
+        .await
+        .is_err());
+    let up = || docker(&args, &[], &[], ("cuda", 0), true, false, "main");
     assert!(!root.join("probes").exists());
     fs::write(root.join("ready"), "").unwrap();
     up().await.unwrap();
     fs::remove_file(root.join("ready")).unwrap();
     up().await.unwrap();
-    assert_eq!(fs::read_to_string(root.join("probes")).unwrap(), "probe\n");
+    fs::write(root.join("ready"), "").unwrap();
+    docker(
+        &args,
+        &[],
+        &[("GRAD_TRAINER_GPU_IMAGE", "changed".into())],
+        ("cuda", 0),
+        true,
+        false,
+        "main",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("probes")).unwrap(),
+        "probe\nprobe\n"
+    );
 }
 
 #[cfg(unix)]
