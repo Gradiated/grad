@@ -559,7 +559,7 @@ pub(crate) fn event_line(ev: &RunEvent) -> Option<String> {
     match ev {
         RunEvent::Phase(p) => match p.phase {
             RunPhase::Starting => Some(match &p.gpu {
-                Some(g) => format!("  ▸ Starting on {} ({:.0} GB)", g.name, g.memory_gb),
+                Some(g) => format!("  ▸ {}", tui::gpu_starting_label(&g.name, g.memory_gb)),
                 None => "  ▸ Starting".to_string(),
             }),
             RunPhase::LoadingModel => Some("  ▸ Loading the model".into()),
@@ -813,7 +813,7 @@ async fn follow_lines(
         ));
     }
     let mut live = Live {
-        tty: out.tty,
+        tty: out.tty && !ctx.global.plain,
         json: out.json || progress_jsonl,
         progress_jsonl,
         last_print: None,

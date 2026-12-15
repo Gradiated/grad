@@ -2595,11 +2595,11 @@ profile follows it. `grad local status` prints the real URLs.")]
         #[command(flatten)]
         compose: ComposeArgs,
     },
-    /// Print container logs
+    /// Print container or native Metal trainer logs
     Logs {
         #[command(flatten)]
         compose: ComposeArgs,
-        /// Only this service (grad-server, grad-eval-worker, grad-trainer, postgres)
+        /// Only this service (metal, grad-server, grad-eval-worker, grad-trainer, postgres)
         service: Option<String>,
         /// Follow log output
         #[arg(long)]

@@ -496,6 +496,9 @@ export const createJobQueue = (
         now: clock.now(),
       });
 
+      // An explicit empty poll replaces the previous sighting with no available kinds.
+      if (input.kinds.length === 0) return null;
+
       // A worker retrying a claim whose response was lost gets its job back:
       // only under the same key and kinds as a fresh claim.
       const workerKey = workerKeyOf(principal);

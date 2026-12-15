@@ -6381,10 +6381,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/JobKind"
-          minItems: 1
           default:
             - train
             - import
+          description: Job kinds to claim. Send an empty array after draining to withdraw worker availability without claiming or
+            releasing any job.
         recipes:
           type: array
           items:

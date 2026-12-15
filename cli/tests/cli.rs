@@ -5206,6 +5206,74 @@ esac
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn local_metal_status_logs_and_cleanup_are_project_scoped() {
+    let sb = Sandbox::new("metal");
+    let shim = docker_shim(&sb, 0);
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+case "$1" in
+  info|compose) echo 1.0 ;;
+  ps) echo "$@" | grep -q 'project=qa ' && echo qa-server ;;
+esac
+"#,
+    )
+    .unwrap();
+    let srv = api();
+    let dir = sb
+        .path("data/gradiated/local")
+        .join(format!("trainer-{}", mock::sha256_hex(b"qa")));
+    std::fs::create_dir_all(dir.join("venv")).unwrap();
+    let grad = |args: &[&str]| {
+        let mut c = sb.grad(Some(&srv.url));
+        c.env("GRAD_DOCKER", &shim)
+            .env("COMPOSE_PROJECT_NAME", "qa");
+        run(c, args)
+    };
+    expect(&grad(&["local", "logs", "metal"]), 2);
+    std::fs::write(dir.join("trainer.log"), "first\nsecond\n").unwrap();
+    let active = dir.join("active");
+    std::fs::write(&active, "1234").unwrap();
+    let lock = std::fs::File::open(&active).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let doctor = grad(&["doctor"]);
+    assert!(
+        doctor
+            .stdout
+            .contains("Apple Metal (native trainer running)"),
+        "{}",
+        doctor.stdout
+    );
+    assert!(
+        doctor.stdout.contains("1 qa container running"),
+        "{}",
+        doctor.stdout
+    );
+    let status = grad(&["--json", "local", "status"]);
+    expect(&status, 0);
+    assert_eq!(status.json()["data"]["native_trainer"]["pid"], 1234);
+    assert!(grad(&["local", "status"])
+        .stdout
+        .contains("Metal:      running (PID 1234)"));
+    assert_eq!(
+        grad(&["local", "logs", "grad-trainer-gpu", "--tail", "1"]).stdout,
+        "second\n"
+    );
+    assert_eq!(
+        grad(&["local", "logs", "metal", "--tail", "all"]).stdout,
+        "first\nsecond\n"
+    );
+    expect(&grad(&["local", "logs", "metal", "--tail", "bad"]), 2);
+    drop(lock);
+    assert!(grad(&["--json", "local", "status"]).json()["data"]["native_trainer"].is_null());
+    expect(&grad(&["local", "down"]), 0);
+    assert!(dir.join("venv").exists());
+    expect(&grad(&["local", "down", "--volumes"]), 0);
+    assert!(!dir.join("venv").exists());
+}
+
 #[test]
 fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let srv = api();
