@@ -57,7 +57,7 @@ async fn exercise(url: String) {
     let worker = fixture();
     let keys = json!([
         {"sha256":digest(&orchestrator),"label":"fleet","kinds":["eval"]},
-        {"sha256":digest(&other),"label":"other","kinds":["train"]}
+        {"sha256":digest(&other),"label":"other","kinds":["train","trainer"]}
     ]);
     for key in [
         "TRAINER_API_KEY",
@@ -72,7 +72,7 @@ async fn exercise(url: String) {
     std::env::set_var("GRAD_WORKER_AUTH", "lease");
     std::env::set_var("INTERNAL_PORT", private_addr.port().to_string());
     std::env::set_var("GRAD_ORCHESTRATOR_KEYS_JSON", keys.to_string());
-    let config = Config::local_from_env(url)
+    let config = Config::local_from_env(url.clone())
         .unwrap()
         .with_worker(false)
         .with_storage_dir(temp.path().to_owned());
@@ -144,5 +144,59 @@ async fn exercise(url: String) {
         2
     );
     request(send().json(&body), 401).await;
+    let gpu = json!({"host_id":"gpu-a","lease_id":"gpu:1","kinds":["train","trainer"],"gpu_memory_gb":80,"expires_at":expires});
+    let issue_gpu = || client.post(&worker_tokens).bearer_auth(&other).json(&gpu);
+    let gpu_key = request(issue_gpu(), 201).await;
+    let gpu_claim = || {
+        client.post(&claim).bearer_auth(gpu_key["token"].as_str().unwrap())
+        .json(&json!({"worker_id":"gpu-a-123","kinds":["train","trainer"],"device":"gpu","gpu":{"memory_gb":79}}))
+    };
+    request(gpu_claim(), 200).await;
+    let fleet = || client.get(&active).bearer_auth(&other);
+    assert_eq!(
+        request(fleet(), 200).await["ready_lease_ids"],
+        json!(["gpu:1"])
+    );
+    assert_eq!(
+        request(client.get(&active).bearer_auth(&orchestrator), 200).await["ready_lease_ids"],
+        json!([])
+    );
+    let retire = |who: &str, host: &str| {
+        client
+            .post(format!("{worker_tokens}/gpu:1/retire"))
+            .bearer_auth(who)
+            .json(&json!({"host_id":host}))
+    };
+    assert_eq!(
+        request(retire(&orchestrator, "gpu-a"), 200).await["retired"],
+        false
+    );
+    assert_eq!(
+        request(retire(&other, "gpu-b"), 200).await["retired"],
+        false
+    );
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at,lease_expires_at)
+    VALUES ('active','example','trainer','running','lease:other/gpu-a/gpu:1','gpu-a-123',3,now(),now(),now()+interval '60 seconds')").await.unwrap();
+    assert_eq!(
+        request(retire(&other, "gpu-a"), 200).await["retired"],
+        false
+    );
+    assert_eq!(
+        request(fleet(), 200).await["ready_lease_ids"],
+        json!(["gpu:1"])
+    );
+    db.batch_execute("DELETE FROM grad_jobs WHERE id='active'")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(request(retire(&other, "gpu-a"), 200).await["retired"], true);
+    }
+    assert_eq!(request(fleet(), 200).await["ready_lease_ids"], json!([]));
+    request(gpu_claim(), 401).await;
+    request(issue_gpu(), 409).await;
     serve.abort();
 }

@@ -1360,6 +1360,42 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
 }
 
 #[tokio::test]
+async fn retirement_waits_for_inflight_claims_and_blocks_stale_requests() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.client().await.unwrap();
+    client.batch_execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
+        VALUES(repeat('a',64),'orchestrator:pool','host','lease',ARRAY['train','trainer'],now()+interval '1 hour',now())").await.unwrap();
+    let key = internal::worker_key("orchestrator:pool", "host", "lease");
+    let retire = || s.retire_idle_trainer("orchestrator:pool", "host", "lease");
+    let tx = client.transaction().await.unwrap();
+    assert!(internal::lock_claim(&tx, &key).await.unwrap());
+    let mut waiting = Box::pin(retire());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err()
+    );
+    tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,worker_key,worker_id,max_attempts,created_at,updated_at,lease_expires_at)
+        VALUES ('job','example','train','running',$1,'host-abc',3,now(),now(),now()+interval '1 minute')",&[&key]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(!waiting.await.unwrap());
+    client
+        .batch_execute("DELETE FROM grad_jobs WHERE id='job'")
+        .await
+        .unwrap();
+    assert!(retire().await.unwrap());
+    let tx = client.transaction().await.unwrap();
+    assert!(!internal::lock_claim(&tx, &key).await.unwrap());
+    tx.rollback().await.unwrap();
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn valkey_shares_worker_presence_across_replicas() {
     let Ok(url) = std::env::var("GRAD_TEST_REDIS_URL") else {
         return;

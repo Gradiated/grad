@@ -36,6 +36,9 @@ impl Store {
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        if !crate::internal::lock_claim(&tx, key).await? {
+            return Ok(None);
+        }
         maintenance::expire_leases(&tx).await?;
         let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.

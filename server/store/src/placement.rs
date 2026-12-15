@@ -188,13 +188,13 @@ impl Store {
         }
     }
 
-    async fn online_workers(&self) -> Vec<Sighting> {
+    async fn online_workers(&self, window: Duration) -> Vec<Sighting> {
         if let Some(mut connection) = self.redis() {
             let records = best_effort(
                 redis::Script::new(include_str!("placement/online.lua"))
                     .key(INFO)
                     .key(SEEN)
-                    .arg(ONLINE.as_secs())
+                    .arg(window.as_secs())
                     .invoke_async::<Vec<String>>(&mut connection),
             )
             .await;
@@ -210,7 +210,7 @@ impl Store {
                     local
                         .workers
                         .values()
-                        .filter(|(seen, _)| seen.elapsed() < ONLINE)
+                        .filter(|(seen, _)| seen.elapsed() < window)
                         .map(|(_, record)| record.clone())
                         .collect()
                 })
@@ -218,8 +218,36 @@ impl Store {
         }
     }
 
+    pub async fn ready_trainer_leases(&self, issuer: &str) -> Result<Vec<String>, StoreError> {
+        let owners: std::collections::HashSet<_> = self
+            .online_workers(Duration::from_secs(15))
+            .await
+            .into_iter()
+            .filter(|s| {
+                s.memory.is_some()
+                    && ["train", "trainer"]
+                        .iter()
+                        .all(|kind| s.kinds.iter().any(|k| k == kind))
+            })
+            .map(|s| s.owner)
+            .collect();
+        if owners.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self.client().await?.query("SELECT DISTINCT host_id,lease_id FROM grad_worker_tokens
+            WHERE created_by=$1 AND revoked_at IS NULL AND expires_at>now() ORDER BY host_id,lease_id", &[&issuer]).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let lease: String = row.get(1);
+                let key = crate::internal::worker_key(issuer, row.get(0), &lease);
+                owners.contains(&hash(key)).then_some(lease)
+            })
+            .collect())
+    }
+
     pub(crate) async fn compatible_gpus(&self, kind: &str) -> Value {
-        let devices = self.online_workers().await.into_iter()
+        let devices = self.online_workers(ONLINE).await.into_iter()
             .filter(|gpu| gpu.memory.is_some() && gpu.kinds.iter().any(|k| k == kind))
             .map(|gpu| json!({"worker":gpu.worker, "memory":gpu.memory, "recipes":gpu.recipes, "models":gpu.models}))
             .collect();

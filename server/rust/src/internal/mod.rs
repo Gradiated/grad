@@ -173,9 +173,8 @@ impl WorkerAuth {
 
 impl From<Grant> for Worker {
     fn from(g: Grant) -> Self {
-        let issuer = g.issuer.strip_prefix("orchestrator:").unwrap_or(&g.issuer);
         Self {
-            key: format!("lease:{issuer}/{}/{}", g.host, g.lease),
+            key: grad_store::internal::worker_key(&g.issuer, &g.host, &g.lease),
             kinds: g.kinds,
             host: Some(g.host),
             gpu_memory_gb: g.gpu_memory_gb,

@@ -221,6 +221,10 @@ Authorization: Bearer <orchestrator key>
 DELETE /internal/v1/worker-tokens/lease-8c1f
 ```
 
+For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
+
+To retire an idle training worker, send `POST /internal/v1/worker-tokens/{lease_id}/retire` with `{"host_id":"gpu-host-17"}`. Only release the host after `{"retired":true}`. A busy, mismatched or unknown lease returns `false`. A successful retirement prevents new claims, revokes all grants for the lease and can be retried after a lost response. Use a new lease ID for each replacement. A revoked lease ID cannot be issued again while the revoked grant is retained.
+
 Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker with SIGTERM before revoking its token so active jobs hand back as preemptions rather than failed attempts.
 
 ### Postgres TLS
