@@ -111,6 +111,25 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_sharegpt_turns_keep_content_when_exporters_mix_field_names(self) -> None:
+        row = {
+            "conversations": [
+                {"from": "human", "content": "What happens next?"},
+                {"role": "assistant", "value": "Review the report."},
+                {"role": "user", "content": "Do I need another run?"},
+                {"from": "gpt", "value": "Use the existing report."},
+            ],
+        }
+        self.assertEqual(
+            normalize_traces([row])[0]["messages"],
+            [
+                {"role": "user", "content": "What happens next?"},
+                {"role": "assistant", "content": "Review the report."},
+                {"role": "user", "content": "Do I need another run?"},
+                {"role": "assistant", "content": "Use the existing report."},
+            ],
+        )
+
     def test_openinference_and_otlp_list_attributes(self) -> None:
         openinference = {
             "span_id": "s",
