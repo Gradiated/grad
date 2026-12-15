@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Source syncs apply a minimum score of zero, just like other numeric thresholds.
+
 ## [0.4.2] - 2026-12-14
 
 - **Interactive `grad deploy` playground:** deploying a chat-capable model in an interactive terminal now opens a live streaming chat playground (with TTFT/tok/s telemetry, starter prompts, slash commands, and a quick-use inspector); press `Esc` to exit and print copyable `curl` and Python snippets. Works out of the box with `grad login` sessions via `POST /v1/deployments/playground-credential`. [#164](https://github.com/Gradiated/grad/pull/164)
