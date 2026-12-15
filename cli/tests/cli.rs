@@ -1316,23 +1316,25 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
 #[test]
 fn router_fold_resolution_warnings_are_visible_in_wait_and_get() {
     let warnings = json!([
-        "Selection fold has 16 fully scored prompts with binary scores: one net extra failure changes quality by 6.25 percentage points, above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement.",
-        "Report fold has 6 fully scored prompts with binary scores: one net extra failure changes quality by 16.7 percentage points, above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement."
+        "Selection fold has 16 fully scored prompts with binary scores: one net extra failure changes quality by 1/16 (about 6.25 percentage points), above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement.",
+        "Report fold has 6 fully scored prompts with binary scores: one net extra failure changes quality by 1/6 (about 16.7 percentage points), above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement."
     ]);
     let mut completed = run_obj("run_1", "support-router", "completed");
     completed["eval_report"]["warnings"] = warnings.clone();
-    let srv = MockServer::start(move |request| match (request.method.as_str(), request.path()) {
-        ("GET", "/v1/runs/run_1") => Reply::json(200, completed.clone()),
-        ("GET", "/v1/runs/run_1/events") => Reply::Stream {
-            status: 200,
-            headers: vec![("content-type".into(), "text/event-stream".into())],
-            chunks: vec![(
-                Duration::ZERO,
-                sse_body(&[completed_ev("run_1", 1, completed.clone())]),
-            )],
+    let srv = MockServer::start(
+        move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/v1/runs/run_1") => Reply::json(200, completed.clone()),
+            ("GET", "/v1/runs/run_1/events") => Reply::Stream {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                chunks: vec![(
+                    Duration::ZERO,
+                    sse_body(&[completed_ev("run_1", 1, completed.clone())]),
+                )],
+            },
+            _ => handler(request),
         },
-        _ => handler(request),
-    });
+    );
     let sb = Sandbox::new("router-fold-resolution");
     for (args, warning_path) in [
         (

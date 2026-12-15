@@ -938,7 +938,7 @@ def quality_resolution_warning(
         return None
     return (
         f"{fold} fold has {len(scores)} fully scored prompts with binary scores: one net extra failure "
-        f"changes quality by {100 * resolution:.3g} percentage points, above "
+        f"changes quality by 1/{len(scores)} (about {100 * resolution:.3g} percentage points), above "
         f"max_quality_drop={max_quality_drop:g} ({100 * max_quality_drop:g} percentage points). "
         "Add more fully scored prompts for finer measurement."
     )

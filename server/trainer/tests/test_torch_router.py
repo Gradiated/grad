@@ -45,9 +45,19 @@ class RoutingMathTests(TorchCase):
                 rows = [row] * n + [({}, {"cheap": 0.5})] * 50
                 warning = quality_resolution_warning(fold, rows, candidates, 0.02)
                 self.assertIn(f"{fold} fold has {n} fully scored prompts with binary scores", warning)
-                self.assertIn(f"one net extra failure changes quality by {points} percentage points", warning)
+                self.assertIn(f"one net extra failure changes quality by 1/{n} (about {points} percentage points)", warning)
                 self.assertIn("max_quality_drop=0.02 (2 percentage points)", warning)
                 self.assertIn("Add more fully scored prompts", warning)
+
+    def test_quality_resolution_warning_preserves_exact_increment(self) -> None:
+        from grad_trainer.recipes.router import quality_resolution_warning
+
+        candidates = ["cheap", "strong"]
+        rows = [({}, {"cheap": 0.0, "strong": 1.0})] * 12
+        warning = quality_resolution_warning("Selection", rows, candidates, 0.08332)
+        self.assertIn("one net extra failure changes quality by 1/12 (about 8.33 percentage points)", warning)
+        self.assertIn("max_quality_drop=0.08332 (8.332 percentage points)", warning)
+        self.assertIsNone(quality_resolution_warning("Selection", rows, candidates, 0.08334))
 
     def test_quality_resolution_warning_boundaries(self) -> None:
         from grad_trainer.recipes.router import quality_resolution_warning
