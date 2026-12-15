@@ -9,7 +9,7 @@ use axum::{
     },
     Extension, Json,
 };
-use grad_store::{DatasetRecords, Store};
+use grad_store::{DatasetRecords, Store, StoreError};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -142,6 +142,7 @@ async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
+    version: Option<u64>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
@@ -150,7 +151,7 @@ async fn resolve(
     check_slug(name)?;
     let dataset = state
         .store
-        .dataset_records(ws, name, None)
+        .dataset_records(ws, name, version)
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     let budget = request["max_cost_usd"].as_f64();
@@ -217,7 +218,7 @@ pub(super) async fn plan(
     Extension(user): Extension<Principal>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
-    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request).await?;
+    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request, None).await?;
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -266,18 +267,18 @@ pub(super) async fn create(
         (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
     };
     if let Some(key) = key {
-        if let Some(run) = state.store.replay_run(ws, key, &digest).await? {
+        if let Some(run) = replay(&state, ws, key, &digest, &raw).await? {
             return Ok(accepted(run, true));
         }
     }
     let Json(request) = Json::<Value>::from_bytes(&raw)
         .map_err(|_| Problem::invalid("Expected a JSON run request."))?;
-    match submit(&state, ws, request, (key, &digest)).await {
+    match submit(&state, ws, request, (key, Some(&digest))).await {
         Ok((run, replayed)) => Ok(accepted(run, replayed)),
         Err(error) => {
             // Another replica may have committed while we were planning or checking balance.
             if let Some(key) = key {
-                if let Some(run) = state.store.replay_run(ws, key, &digest).await? {
+                if let Some(run) = replay(&state, ws, key, &digest, &raw).await? {
                     return Ok(accepted(run, true));
                 }
             }
@@ -286,14 +287,50 @@ pub(super) async fn create(
     }
 }
 
+async fn replay(
+    state: &AppState,
+    ws: &str,
+    key: &str,
+    digest: &str,
+    raw: &[u8],
+) -> Result<Option<Value>> {
+    match state.store.replay_run(ws, key, digest).await {
+        Err(StoreError::IdempotencyReused) => (),
+        other => return Ok(other?),
+    }
+    // Older native servers hashed the resolved plan. Reconstruct only that
+    // identity, without admitting another job or publishing label artifacts.
+    let conflict = || Problem::from(StoreError::IdempotencyReused);
+    let version = state
+        .store
+        .legacy_run_version(ws, key)
+        .await?
+        .ok_or_else(conflict)?;
+    let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
+    let budget = request["max_cost_usd"].as_f64();
+    let (dataset, plan, labels) =
+        resolve(state, ws, request, Some(version))
+            .await
+            .map_err(|error| {
+                if error.status.is_client_error() {
+                    conflict()
+                } else {
+                    error
+                }
+            })?;
+    let legacy =
+        Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
+    Ok(state.store.replay_run(ws, key, &legacy).await?)
+}
+
 async fn submit(
     state: &AppState,
     ws: &str,
     request: Value,
-    identity: (Option<&str>, &str),
+    identity: (Option<&str>, Option<&str>),
 ) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) = resolve(state, ws, request).await?;
+    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();

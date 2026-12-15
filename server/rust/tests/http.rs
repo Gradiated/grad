@@ -340,6 +340,15 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let id = first["id"].as_str().unwrap();
     assert_eq!(b.json::<Value>().await.unwrap()["id"], id);
     let version = first["dataset_version"].as_i64().unwrap();
+    // Capture the original native server's resolved identity before advancing
+    // the dataset. Its hash included the pinned dataset ID and version.
+    let plan = api
+        .post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 200)
+        .await;
+    let dataset = api.get("/v1/datasets/train").await;
+    let native_hash = hex::encode(Sha256::digest(
+        json!([dataset["id"], version, plan["resolved_config"], null]).to_string(),
+    ));
     let next = api
         .post(
             "/v1/datasets/train/records",
@@ -361,18 +370,45 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         assert_eq!(data(changed, 422).await["code"], "idempotency_key_reused");
     }
 
-    // Existing jobs have the original HTTP request digest and no executor field.
     let digest = hex::encode(Sha256::digest(format!("POST {path}\n{body}")));
     assert_eq!(
         db.execute(
-            "UPDATE grad_jobs SET payload='{}' WHERE id=$1 AND request_hash=$2",
-            &[&id, &digest]
+            "UPDATE grad_jobs SET request_hash=$3,payload=jsonb_build_object('executor','local') WHERE id=$1 AND request_hash=$2",
+            &[&id, &digest, &native_hash]
         )
         .await
         .unwrap(),
         1
     );
+    let native = request(path, body).send().await.unwrap();
+    assert_eq!(native.status(), 202);
+    assert_eq!(native.headers()["idempotent-replayed"], "true");
+    let native = native.json::<Value>().await.unwrap();
+    assert_eq!(native["id"], id);
+    assert_eq!(native["dataset_version"], version);
+    for changed in [
+        body.replace("retry", "different"),
+        body.replace(r#""name":"#, r#""max_cost_usd":2, "name":"#),
+        body.replace("train", "missing"),
+    ] {
+        assert_eq!(
+            data(request(path, &changed), 422).await["code"],
+            "idempotency_key_reused"
+        );
+    }
+
+    // The previous HTTP server used the original request digest and no executor.
+    db.execute(
+        "UPDATE grad_jobs SET payload='{}',request_hash=$2 WHERE id=$1",
+        &[&id, &digest],
+    )
+    .await
+    .unwrap();
     assert_eq!(data(request(path, body), 202).await["id"], id);
+    assert_eq!(
+        data(request("/v1/runs?request=two", body), 422).await["code"],
+        "idempotency_key_reused"
+    );
     let cancelled = data(
         api.request(Method::POST, &format!("/v1/runs/{id}/cancel")),
         200,

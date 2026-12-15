@@ -80,6 +80,10 @@ impl Labeling {
         Ok(())
     }
 
+    pub(crate) fn spec(&self) -> &Value {
+        &self.spec
+    }
+
     pub(crate) async fn publish(mut self, ws: &str) -> Result<Value> {
         if scoring::gateway().is_some() {
             scoring::resolve_artifacts(ws, &mut self.spec).await?;

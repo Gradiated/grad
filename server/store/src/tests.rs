@@ -1858,6 +1858,32 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
         .unwrap()
         .get(0);
     assert_eq!(billed, 30);
+    let counters = "SELECT billed_tokens, attempt_tokens FROM grad_runs WHERE id=$1";
+    let row = client.query_one(counters, &[&id]).await.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (30, 0));
+
+    // If the worker disappears after cancellation, settle its last reported
+    // usage when the lease expires, without charging the previous attempt again.
+    s.resume_training("a", id, None).await.unwrap();
+    let job = s
+        .claim_training(&s.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = job["attempt"].clone();
+    let lease = s.training_lease(id, &req).await.unwrap();
+    s.flush_training_usage(&lease, 7).await.unwrap();
+    s.cancel_run("a", id).await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now() WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    s.maintain_jobs().await.unwrap();
+    let row = client.query_one(counters, &[&id]).await.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (37, 0));
     client
         .execute(
             "UPDATE grad_job_events SET created_at=now()-interval '3 days' WHERE job_id=$1",
@@ -1890,7 +1916,11 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     let current = format!("uploads/w/{}", "4".repeat(64));
     let orphan = format!("artifacts/w/{}", "5".repeat(64));
     let foreign = "ws/w/datasets/parts/data.parquet".to_owned();
-    for key in [&expired, &shared, &current, &staged, &orphan, &foreign] {
+    let exported = queue::job_blob("w", "export", 2, &"6".repeat(64));
+    let unlisted = queue::job_blob("w", "export", 2, &"7".repeat(64));
+    for key in [
+        &expired, &shared, &current, &staged, &orphan, &foreign, &exported, &unlisted,
+    ] {
         objects.put(key, vec![1]).await.unwrap();
         if key != &current {
             std::fs::File::open(db.blobs.path().join(key))
@@ -1908,14 +1938,18 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
         VALUES ('pinned','w','release','model','sft',$1,repeat('2',64),1,'release','1','peft_lora',now())",
         &[&shared]).await.unwrap();
+    // Only the files explicitly listed in a completed export remain downloadable.
+    client.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+        VALUES ('export','w','dataset','completed',2,3,$1,now(),now(),now())",
+        &[&json!({"op":"export","result":{"files":[{"key":exported,"rows":1,"bytes":1}]}})]).await.unwrap();
     s.sweep_objects(&mut Sweep::default()).await.unwrap();
-    for key in [&expired, &staged, &orphan] {
+    for key in [&expired, &staged, &orphan, &unlisted] {
         assert!(
             matches!(objects.head(key).await, Err(StoreError::NotFound)),
             "{key}"
         );
     }
-    for key in [&shared, &current, &foreign] {
+    for key in [&shared, &current, &foreign, &exported] {
         assert_eq!(objects.get(key).await.unwrap(), vec![1]);
     }
     drop(client);

@@ -524,7 +524,8 @@ jobs:
               echo "Expected startup failure threshold $expected"; exit 1
             }
           }
-          check_startup_probe 60
+          check_startup_probe 60 --set api.replicaCount=1
+          check_startup_probe 100
           check_startup_probe 100 --set-string api.env.REDIS_REQUIRED_AT_STARTUP=true
           check_startup_probe 100 --set api.env.REDIS_REQUIRED_AT_STARTUP=1
           check_startup_probe 150 --set api.env.REDIS_REQUIRED_AT_STARTUP=true --set api.startupFailureThreshold=150
@@ -533,6 +534,10 @@ jobs:
             if out=$(helm template grad "$chart" "$@" 2>&1); then echo "the chart must refuse to render $why"; exit 1; fi
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
+          base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          refuses "multiple replicas without Valkey" "${base[@]}" --set api.replicaCount=2
+          refuses "an API HPA without Valkey" "${base[@]}" --set api.autoscaling.enabled=true
+          helm template grad "$chart" "${base[@]}" --set api.replicaCount=2 --set secrets.redisUrl=redis://valkey:6379 >/dev/null
           refuses "without storage.s3Bucket" --set secrets.databaseUrl="$db"
           refuses "without secrets.databaseUrl" --set storage.s3Bucket=artifacts
           refuses "without secrets.existingSecret" --set storage.s3Bucket=artifacts --set secrets.create=false
@@ -566,7 +571,7 @@ jobs:
           refuses "a PDB minAvailable that is neither a count nor a percentage" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set-string api.podDisruptionBudget.minAvailable=half
           refuses "api.authMode=none with ingress.enabled=true" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.authMode=none --set ingress.enabled=true
           refuses "api.authMode=none with LoadBalancer service" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.authMode=none --set api.service.type=LoadBalancer
-          helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.replicaCount=3 --set-string api.podDisruptionBudget.minAvailable=50% | grep -qxF '  minAvailable: 50%' || { echo "the API PDB must take a percentage"; exit 1; }
+          helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set api.replicaCount=3 --set redis.url=redis://valkey:6379 --set-string api.podDisruptionBudget.minAvailable=50% | grep -qxF '  minAvailable: 50%' || { echo "the API PDB must take a percentage"; exit 1; }
           helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set evals.tmpSizeGb=50 | grep -qxF '            sizeLimit: 51Gi' || { echo "the eval worker's /tmp must be size-limited (evals.tmpSizeGb)"; exit 1; }
           # The train pool's SIGTERM checkpoint window follows its grace, unless env sets it (spot).
           workers=(--set storage.s3Bucket=a --set secrets.databaseUrl="$db" --show-only templates/worker-deployments.yaml)
@@ -657,7 +662,7 @@ jobs:
               --set 'workers.auth={kubernetes,lease}' --set api.internalPort=8788 \
               --set-file secrets.orchestratorKeysJson="$RUNNER_TEMP/orchestrator-keys.json" \
               --set networkPolicy.enabled=true --set 'networkPolicy.internalIngressFrom[0].ipBlock.cidr=10.20.0.0/16' \
-              --set api.autoscaling.enabled=true
+              --set api.autoscaling.enabled=true --set redis.existingSecret=valkey
             echo ---
             # An inline Postgres CA bundle (kind-values.yaml names a ConfigMap).
             helm template grad "$chart" --set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db" --set-file database.caBundle.pem=/etc/ssl/certs/ca-certificates.crt

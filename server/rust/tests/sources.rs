@@ -19,6 +19,19 @@ async fn response(request: RequestBuilder, code: u16) -> Value {
 
 #[tokio::test]
 async fn source_credentials_are_bound_only_to_eligible_workers() {
+    with_key(
+        STANDARD.encode(Sha256::digest(Uuid::new_v4().as_bytes())),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_encryption_key_disables_credentials_but_keeps_api_available() {
+    with_key("invalid-placeholder".into(), false).await;
+}
+
+async fn with_key(key: String, valid: bool) {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
@@ -32,9 +45,11 @@ async fn source_credentials_are_bound_only_to_eligible_workers() {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let outcome = tokio::spawn(exercise(format!(
-        "{url}{sep}options=-csearch_path%3D{schema}"
-    )))
+    let outcome = tokio::spawn(exercise(
+        format!("{url}{sep}options=-csearch_path%3D{schema}"),
+        key,
+        valid,
+    ))
     .await;
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -43,11 +58,10 @@ async fn source_credentials_are_bound_only_to_eligible_workers() {
     outcome.unwrap();
 }
 
-async fn exercise(url: String) {
+async fn exercise(url: String, key: String, valid: bool) {
     let directory = tempfile::tempdir().unwrap();
     let worker = Uuid::new_v4().to_string();
     let admin = Uuid::new_v4().to_string();
-    let key = STANDARD.encode(Sha256::digest(Uuid::new_v4().as_bytes()));
     let port = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
@@ -105,6 +119,13 @@ async fn exercise(url: String) {
             .bearer_auth(&worker)
     };
     let spec = json!({"provider":"langfuse","credentials":{"public_key":"example","secret_key":"original-test-value"}});
+    if !valid {
+        let error = response(post("integrations").json(&spec), 503).await;
+        assert_eq!(error["code"], "secrets_unavailable");
+        response(get("datasets"), 200).await;
+        child.kill().await.unwrap();
+        return;
+    }
     let created = response(post("integrations").json(&spec), 201).await;
     assert!(!created.to_string().contains("original-test-value"));
     assert_eq!(created["name"], "langfuse");

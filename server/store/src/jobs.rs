@@ -57,8 +57,30 @@ impl Store {
         idempotency_key: Option<&str>,
         labels: Option<&Value>,
     ) -> Result<Value, StoreError> {
-        // In-process callers already supply a pinned plan. Keep their original identity
-        // and conflict semantics, independent of the HTTP request fingerprint.
+        self.create_run_once(
+            workspace,
+            dataset,
+            plan,
+            max_cost_usd,
+            (idempotency_key, None),
+            labels,
+        )
+        .await
+        .map(|(run, _)| run)
+        .map_err(|error| match error {
+            StoreError::IdempotencyReused => StoreError::Conflict,
+            other => other,
+        })
+    }
+
+    /// The original native server and in-process callers identify a run by
+    /// its pinned plan. Do not include generated label eval IDs in this hash.
+    pub fn resolved_run_hash(
+        dataset: &DatasetRecords,
+        plan: &Value,
+        max_cost_usd: Option<f64>,
+        labels: Option<&Value>,
+    ) -> String {
         let config = &plan["resolved_config"];
         let mut identity = vec![
             json!(dataset.id),
@@ -73,21 +95,27 @@ impl Store {
                 labels["max_tokens"]
             ]));
         }
-        let fingerprint = hash(json!(identity).to_string());
-        self.create_run_once(
-            workspace,
-            dataset,
-            plan,
-            max_cost_usd,
-            (idempotency_key, &fingerprint),
-            labels,
-        )
-        .await
-        .map(|(run, _)| run)
-        .map_err(|error| match error {
-            StoreError::IdempotencyReused => StoreError::Conflict,
-            other => other,
-        })
+        hash(json!(identity).to_string())
+    }
+
+    /// A legacy native retry must plan against the original dataset snapshot.
+    /// This is only a hint to the caller. replay_run must still verify the hash.
+    pub async fn legacy_run_version(
+        &self,
+        workspace: &str,
+        key: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT r.dataset_version FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
+             WHERE j.workspace_id=$1 AND j.idempotency_key=$2 AND j.kind='train'
+               AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')",
+                &[&workspace, &key],
+            )
+            .await?;
+        row.map(|r| Ok(r.try_get::<_, i32>(0)? as u64)).transpose()
     }
 
     /// Check the shared job namespace before resolving mutable dataset or pricing state.
@@ -119,9 +147,19 @@ impl Store {
         dataset: &DatasetRecords,
         plan: &Value,
         max_cost_usd: Option<f64>,
-        (idempotency_key, fingerprint): (Option<&str>, &str),
+        (idempotency_key, http_hash): (Option<&str>, Option<&str>),
         labels: Option<&Value>,
     ) -> Result<(Value, bool), StoreError> {
+        // A body mismatch on new HTTP jobs is final. Do not fetch a mutable
+        // dataset, resolve integrations, or call billing just to reject it.
+        let mut payload = json!({"executor":"local"});
+        let fingerprint = match http_hash {
+            Some(digest) => {
+                payload["request_hash_format"] = json!("http");
+                digest.to_owned()
+            }
+            None => Self::resolved_run_hash(dataset, plan, max_cost_usd, labels),
+        };
         let config = &plan["resolved_config"];
         let name = text(config, "name")?;
         let kind = text(config, "recipe_kind")?;
@@ -138,15 +176,15 @@ impl Store {
         let id = new_id("run");
         let inserted = tx.execute(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'train','queued',$6,jsonb_build_object('executor','local'),$3,$4,now(),now(),$5)
+            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5)
             ON CONFLICT (workspace_id, idempotency_key) DO NOTHING",
-            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts]).await?;
+            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload]).await?;
         if inserted == 0 {
             tx.rollback().await?;
             drop(client);
             let key = idempotency_key.ok_or(StoreError::InvalidRecord)?;
             let run = self
-                .replay_run(workspace, key, fingerprint)
+                .replay_run(workspace, key, &fingerprint)
                 .await?
                 .ok_or(StoreError::NotFound)?;
             return Ok((run, true));
@@ -155,7 +193,7 @@ impl Store {
             let mut config = config.clone();
             if let Some(spec) = labels {
                 let (label_id, _) = self
-                    .insert_eval(&tx, workspace, spec, None, fingerprint)
+                    .insert_eval(&tx, workspace, spec, None, &fingerprint)
                     .await?;
                 tx.execute(
                     "UPDATE grad_jobs SET waiting_on=$2 WHERE id=$1",

@@ -6311,7 +6311,7 @@ components:
               url:
                 type: string
                 minLength: 1
-                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
+                description: Temporary GET URL for the Parquet segment. If it expires, request the read plan again under the same lease.
               bytes:
                 type: integer
                 minimum: 0
@@ -6334,7 +6334,7 @@ components:
               url:
                 type: string
                 minLength: 1
-                description: Presigned GET URL of the Parquet segment (range requests allowed; valid for 24 hours).
+                description: Temporary GET URL for the Parquet segment. If it expires, request the read plan again under the same lease.
               bytes:
                 type: integer
                 minimum: 0

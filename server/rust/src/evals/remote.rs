@@ -12,20 +12,31 @@ use tokio_util::sync::CancellationToken;
 
 type Records<'a> = BoxStream<'a, Result<Value>>;
 
+#[derive(Clone, Copy)]
+struct Segment {
+    group: &'static str,
+    index: usize,
+}
+
+impl Segment {
+    fn get(self, plan: &Value) -> &Value {
+        &plan[self.group][self.index]
+    }
+}
+
 #[derive(Default)]
 struct Bucket {
-    base: Vec<Value>,
-    delta: Option<Value>,
+    base: Vec<Segment>,
+    delta: Option<Segment>,
 }
 
 /// The task index used to resume a partial eval depends on this order:
 /// bucket, unreplaced base rows in file order, then delta content in file order.
 /// Load a bucket's delta once and only one base file at a time.
-fn plan_records<'a, F, Fut>(mut plan: Value, load: F) -> Result<Records<'a>>
-where
-    F: Fn(Value) -> Fut + Send + 'a,
-    Fut: Future<Output = Result<Vec<Value>>> + Send + 'a,
-{
+fn plan_records(
+    mut plan: Value,
+    mut load: impl AsyncFnMut(&mut Value, Segment) -> Result<Vec<Value>>,
+) -> Result<impl futures_util::Stream<Item = Result<Value>>> {
     let invalid = || Problem::invalid("Invalid dataset read plan.");
     if plan["format"] != "grad.dataset/2" {
         return Err(invalid());
@@ -39,13 +50,17 @@ where
     let exact = array(&plan["base"]).is_empty() || array(&plan["deltas"]).is_empty();
     let mut buckets = BTreeMap::<u64, Bucket>::new();
     for field in ["base", "deltas"] {
-        let segments = plan[field].as_array_mut().ok_or_else(invalid)?;
-        for segment in segments.drain(..) {
+        let segments = plan[field].as_array().ok_or_else(invalid)?;
+        for (index, segment) in segments.iter().enumerate() {
             let number = segment["bucket"]
                 .as_u64()
                 .filter(|n| *n < 1 << bits)
                 .ok_or_else(invalid)?;
             let bucket = buckets.entry(number).or_default();
+            let segment = Segment {
+                group: field,
+                index,
+            };
             if field == "base" {
                 bucket.base.push(segment);
             } else if bucket.delta.replace(segment).is_some() {
@@ -57,11 +72,11 @@ where
         let mut seen=0_u64;
         for bucket in buckets.into_values(){
             let overlay=match bucket.delta {
-                Some(delta)=>FoldOverlay::new(load(delta).await?)?,
+                Some(delta)=>FoldOverlay::new(load(&mut plan, delta).await?)?,
                 None=>FoldOverlay::default(),
             };
             for segment in bucket.base {
-                for row in load(segment).await? {
+                for row in load(&mut plan, segment).await? {
                     if let Some(record)=overlay.base(row){
                         seen+=1;
                         yield record;
@@ -74,8 +89,7 @@ where
             }
         }
         if exact && seen!=count {Err(Problem::invalid("Dataset record count mismatch."))?;}
-    }
-    .boxed())
+    })
 }
 
 async fn decode(segment: &Value, bytes: Vec<u8>) -> Result<Vec<Value>> {
@@ -104,11 +118,13 @@ pub(super) async fn snapshot_records<'a>(
 ) -> Result<Records<'a>> {
     if let Some(version) = version {
         if let Some(plan) = store.folded_plan(ws, id, version).await? {
-            let objects = store.objects()?;
-            return plan_records(plan, move |segment| async move {
-                let bytes = objects.get(text(&segment, "key")).await?;
-                decode(&segment, bytes).await
-            });
+            let objects = store.objects()?.clone();
+            return Ok(plan_records(plan, async move |plan, file| {
+                let segment = file.get(plan);
+                let bytes = objects.get(text(segment, "key")).await?;
+                decode(segment, bytes).await
+            })?
+            .boxed());
         }
     }
     let ds = store
@@ -118,6 +134,7 @@ pub(super) async fn snapshot_records<'a>(
     Ok(futures_util::stream::iter(ds.records.into_iter().map(Ok)).boxed())
 }
 
+#[derive(Clone)]
 pub(super) struct Remote {
     http: Client,
     base: String,
@@ -135,6 +152,25 @@ async fn credential() -> Option<String> {
     };
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+// A resumed task index is only meaningful for the same ordered set of
+// segments. Signing may change the URL, never the pinned snapshot or layout.
+fn refresh_urls(plan: &mut Value, refreshed: Value) -> Result<()> {
+    let invalid = || Problem::invalid("Dataset snapshot changed during evaluation.");
+    for group in ["base", "deltas"] {
+        let files = plan[group].as_array_mut().ok_or_else(invalid)?;
+        for (index, file) in files.iter_mut().enumerate() {
+            let url = refreshed[group][index]["url"]
+                .as_str()
+                .ok_or_else(invalid)?;
+            file["url"] = Value::from(url);
+        }
+    }
+    if *plan != refreshed {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl Remote {
@@ -187,28 +223,57 @@ impl Remote {
         if plan["version"] != job["dataset"]["version"] {
             return Err(Problem::invalid("Dataset snapshot version mismatch."));
         }
-        plan_records(plan, move |segment| async move {
-            let address = text(&segment, "url");
-            let url = if address.starts_with('/') {
-                format!("{}{address}", self.base)
-            } else {
-                address.to_owned()
-            };
-            let response = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|_| Problem::unavailable())?;
-            let bytes = response.bytes().await.map_err(|_| Problem::unavailable())?;
-            decode(&segment, bytes.to_vec()).await
-        })
+        let path = path.to_owned();
+        let client = self.clone();
+        Ok(plan_records(plan, async move |plan, file| {
+            let bytes = client
+                .segment_bytes(plan, file, client.request(&path, None))
+                .await?;
+            decode(file.get(plan), bytes).await
+        })?
+        .boxed())
+    }
+
+    async fn segment_bytes(
+        &self,
+        plan: &mut Value,
+        file: Segment,
+        refresh: impl Future<Output = Result<Value>>,
+    ) -> Result<Vec<u8>> {
+        let mut response = self.download(file.get(plan)).await?;
+        // Temporary signing credentials can expire before the URL's own TTL.
+        // Re-authorize the original attempt, and replace every remaining URL
+        // together so a long eval only refreshes once per expiration.
+        if matches!(response.status().as_u16(), 400 | 401 | 403 | 410) {
+            refresh_urls(plan, refresh.await?)?;
+            response = self.download(file.get(plan)).await?;
+        }
+        let bytes = response
+            .error_for_status()
+            .map_err(|_| Problem::unavailable())?
+            .bytes()
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        Ok(bytes.to_vec())
+    }
+
+    async fn download(&self, segment: &Value) -> Result<reqwest::Response> {
+        let address = text(segment, "url");
+        let url = if address.starts_with('/') {
+            format!("{}{address}", self.base)
+        } else {
+            address.to_owned()
+        };
+        self.http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| Problem::unavailable())
     }
 
     async fn execute(&self, job: &Value, stop: &CancellationToken) -> Result<()> {
         let spec = &job["eval"];
-        let scorers = Scorers::new(array(&spec["rubric"]))?;
+        let scorers = Scorers::new(array(&spec["rubric"]), self.settings.capacity_wait)?;
         let mut renewal = tokio::time::interval(self.settings.renew());
         let execution = worker::perform(
             worker::Delivery::Remote(self, job),
@@ -243,6 +308,9 @@ impl Remote {
         let final_state = match worker::attempt(stop, self.execute(job, stop)).await {
             None => json!({"status":"abandoned","reason":"compute_reclaimed"}),
             Some(Ok(())) => json!({"status":"completed"}),
+            Some(Err(e)) if super::scoring::capacity_expired(&e) => {
+                json!({"status":"failed","error":super::scoring::capacity_message(&e,self.settings.capacity_wait)})
+            }
             Some(Err(_)) => {
                 json!({"status":"abandoned","reason":"worker_error","error":"Evaluation worker could not finish this attempt."})
             }
@@ -317,6 +385,92 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn expired_grants_refresh_once_for_all_remaining_segments() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+        let expired = json!({"version":3,"base":[{"bucket":0,"url":"/expired"}],
+            "deltas":[{"bucket":1,"url":"/expired"}]});
+        let refreshed = json!({"version":3,"base":[{"bucket":0,"url":"/base"}],
+            "deltas":[{"bucket":1,"url":"/delta"}]});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = Remote {
+            http: Client::new(),
+            base,
+            worker: "test".into(),
+            settings: worker::Settings {
+                lease: 30,
+                poll: Duration::from_secs(1),
+                concurrency: 1,
+                capacity_wait: Duration::ZERO,
+            },
+        };
+        let app = Router::new()
+            .route("/expired", get(|| async { StatusCode::FORBIDDEN }))
+            .route(
+                "/base",
+                get(|headers: HeaderMap| async move {
+                    assert!(!headers.contains_key("authorization"));
+                    "base"
+                }),
+            )
+            .route("/delta", get(|| async { "delta" }))
+            .route("/manifest", get(move || async move { Json(refreshed) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut plan = expired.clone();
+        let file = Segment {
+            group: "base",
+            index: 0,
+        };
+        let manifest = async {
+            Ok(client
+                .http
+                .get(format!("{}/manifest", client.base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap())
+        };
+        let bytes = client
+            .segment_bytes(&mut plan, file, manifest)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"base");
+        let delta = Segment {
+            group: "deltas",
+            index: 0,
+        };
+        let bytes = client
+            .segment_bytes(&mut plan, delta, async {
+                panic!("unexpected second refresh")
+            })
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"delta");
+        for (field, value) in [("version", json!(4)), ("deltas", json!([]))] {
+            let mut changed = plan.clone();
+            changed[field] = value;
+            let response = client
+                .segment_bytes(&mut expired.clone(), file, async { Ok(changed) })
+                .await;
+            assert_eq!(response.unwrap_err().code(), "validation_error");
+        }
+        let response = client
+            .segment_bytes(&mut expired.clone(), file, async { Ok(expired.clone()) })
+            .await;
+        assert_eq!(
+            response.unwrap_err().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn folded_snapshot_matches_python_bucket_and_delta_fixtures() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../trainer/tests/fixtures/segments");
@@ -340,11 +494,12 @@ mod tests {
                     .push(json!({"bucket":bucket,"key":file}));
             }
         }
-        let mut stream = plan_records(plan, |file| {
-            let path = root.join(file["key"].as_str().unwrap());
-            async move { Ok(grad_store::decode_fold_segment(std::fs::read(path).unwrap()).await?) }
+        let stream = plan_records(plan, async |plan, file| {
+            let path = root.join(file.get(plan)["key"].as_str().unwrap());
+            Ok(grad_store::decode_fold_segment(std::fs::read(path).unwrap()).await?)
         })
         .unwrap();
+        tokio::pin!(stream);
         for row in expected {
             assert_eq!(stream.next().await.unwrap().unwrap(), row);
         }
@@ -364,11 +519,12 @@ mod tests {
             "deltas":[{"bucket":0,"data":[{"id":"b","metadata":{"score_update":true},"scores":{"new":2}},
                 {"id":"a","scores":{"replacement":1}},{"id":"hidden","metadata":{"score_filter":{"provider_pending":true}}}]}]
         });
-        let mut stream = plan_records(plan, |mut file| {
+        let stream = plan_records(plan, async |plan, file| {
             loaded.fetch_add(1, Ordering::Relaxed);
-            std::future::ready(Ok(std::mem::take(file["data"].as_array_mut().unwrap())))
+            Ok(array(&file.get(plan)["data"]).to_owned())
         })
         .unwrap();
+        tokio::pin!(stream);
         let first = stream.next().await.unwrap().unwrap();
         assert_eq!(first, json!({"id":"b","scores":{"base":1,"new":2}}));
         assert_eq!(loaded.load(Ordering::Relaxed), 2);

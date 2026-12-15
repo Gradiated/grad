@@ -89,20 +89,41 @@ struct Calls {
     generation: AtomicUsize,
     judge: AtomicUsize,
     stable: AtomicUsize,
+    capacity: AtomicUsize,
 }
 
 async fn completion(
     axum::extract::State(calls): axum::extract::State<Arc<Calls>>,
     Json(body): Json<Value>,
-) -> (axum::http::StatusCode, Json<Value>) {
-    use axum::http::StatusCode;
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
     let n = calls.current.fetch_add(1, Ordering::SeqCst) + 1;
     calls.max.fetch_max(n, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(50)).await;
     calls.current.fetch_sub(1, Ordering::SeqCst);
     let judge = body["max_tokens"] == 256;
     let prompt = body["messages"].to_string();
-    if prompt.contains("retry-cell") {
+    if prompt.contains("cold-pool") {
+        match calls.capacity.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":{"code":"capacity_unavailable"}})),
+                )
+                    .into_response()
+            }
+            1..=6 => {
+                return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response()
+            }
+            _ => {}
+        }
+    } else if prompt.contains("blocked-pool") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"code":"capacity_unavailable"})),
+        )
+            .into_response();
+    } else if prompt.contains("retry-cell") {
         // Exhaust the three HTTP retries once, then recover on the next lease.
         let requests = if judge {
             &calls.judge
@@ -110,7 +131,7 @@ async fn completion(
             &calls.generation
         };
         if requests.fetch_add(1, Ordering::SeqCst) < 3 {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
         }
     } else if prompt.contains("stable-cell") {
         calls.stable.fetch_add(1, Ordering::SeqCst);
@@ -123,6 +144,7 @@ async fn completion(
             "usage": {"prompt_tokens": 12, "completion_tokens": 2},
         })),
     )
+        .into_response()
 }
 
 async fn exercise(url: String) {
@@ -156,6 +178,7 @@ async fn exercise(url: String) {
     ] {
         std::env::remove_var(key);
     }
+    std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "30");
     std::env::set_var("GRAD_LEASE_SECONDS", "45");
     std::env::set_var("GRAD_POLL_INTERVAL_S", "0.1");
     std::env::set_var("EVAL_CONCURRENCY", "2");
@@ -235,10 +258,13 @@ async fn exercise(url: String) {
     assert_eq!(page["data"][1]["task_id"], "q2");
     assert_eq!(page["data"][1]["output"], "42");
     retry_generation(&api, &calls).await;
+    capacity_wait(&api, &url, "cold-pool", "completed").await;
+    assert_eq!(calls.capacity.load(Ordering::SeqCst), 8);
     score_dataset(&api).await;
     inference_eval(&api).await;
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
-    drop(evaluator);
+    evaluator.drain().await;
+    std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "0");
     let remote = tokio::spawn(async {
         grad_server::evals::remote_worker(std::future::pending())
             .await
@@ -246,6 +272,7 @@ async fn exercise(url: String) {
     });
     inference_eval(&api).await;
     assert_eq!(calls.max.load(Ordering::SeqCst), 2);
+    capacity_wait(&api, &url, "blocked-pool", "failed").await;
     retry_judge_and_bill(&api, &calls).await;
     judge_environment(&api).await;
     label_training(&api, &store, &worker).await;
@@ -462,6 +489,58 @@ async fn legacy_worker(api: &Api, worker: &Api, store: &Store, url: &str) -> Str
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), 0);
     id.into()
+}
+
+async fn capacity_wait(api: &Api, url: &str, name: &str, status: &str) {
+    check(
+        api.post(
+            &format!("/datasets/{name}/records"),
+            &json!({"records":[
+                {"id":"task","prompt":name,"completion":"42"}
+            ]}),
+        ),
+        200,
+    )
+    .await;
+    let job = check(
+        api.post(
+            "/evals",
+            &json!({
+                "name":name,"dataset":name,"models":["test/tiny-qwen3"],
+                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+            }),
+        ),
+        202,
+    )
+    .await;
+    let id = job["id"].as_str().unwrap();
+    let result = api.wait(id, status).await;
+    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let row = db
+        .query_one(
+            "SELECT attempt,failed_attempts FROM grad_jobs WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    assert_eq!(row.get::<_, i32>(1), 0);
+    if status == "failed" {
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("capacity_unavailable for 0 s"),
+            "{result}"
+        );
+        assert_eq!(result["progress"]["generated"], 0);
+    } else {
+        assert_eq!(result["progress"]["generated"], 1);
+        assert!(result["error"].is_null());
+    }
 }
 
 async fn retry_generation(api: &Api, calls: &Calls) {

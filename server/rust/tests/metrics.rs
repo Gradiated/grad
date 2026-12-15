@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     process::Command,
     time::{sleep, timeout},
 };
@@ -33,6 +33,31 @@ async fn metrics_listener() {
         .await
         .unwrap();
     task.unwrap();
+}
+
+// Cut only this server's Valkey connection, leaving the shared test service up.
+async fn valkey_proxy(command: &mut Command) -> Option<tokio::task::JoinHandle<()>> {
+    let mut url = reqwest::Url::parse(&std::env::var("GRAD_TEST_REDIS_URL").ok()?).unwrap();
+    if url.scheme() != "redis" {
+        return None;
+    }
+    let upstream = (
+        url.host_str().unwrap().to_owned(),
+        url.port().unwrap_or(6379),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    command
+        .env("REDIS_URL", url.as_str())
+        .env("REDIS_REQUIRED_AT_STARTUP", "1");
+    Some(tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut server = TcpStream::connect(upstream).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    }))
 }
 
 async fn exercise(url: String) {
@@ -84,6 +109,11 @@ async fn exercise(url: String) {
         } else if mode == "disabled" {
             command.env("METRICS_ENABLED", "0");
         }
+        let proxy = if mode == "public" {
+            valkey_proxy(&mut command).await
+        } else {
+            None
+        };
         drop((public, private));
         let mut worker = command.spawn().unwrap();
         timeout(Duration::from_secs(12), async {
@@ -174,6 +204,22 @@ async fn exercise(url: String) {
             .unwrap()
             .contains("text/plain"));
         let text = res.text().await.unwrap();
+        if let Some(proxy) = proxy {
+            assert!(text.contains("grad_valkey_up 1"));
+            proxy.abort();
+            let _ = proxy.await;
+            let degraded = get("").send().await.unwrap();
+            assert_eq!(degraded.status(), 200);
+            assert!(degraded.text().await.unwrap().contains("grad_valkey_up 0"));
+            let ready = http
+                .get(format!("http://{addr}/health/ready"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ready.status(), 200);
+        } else {
+            assert!(!text.contains("grad_valkey_up"));
+        }
         for line in [
             "grad_queue_limit_rejections_total{kind=\"import\"} 1",
             "grad_jobs_open{kind=\"train\"} 2",

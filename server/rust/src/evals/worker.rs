@@ -294,10 +294,12 @@ use futures_util::{
     StreamExt,
 };
 
+#[derive(Clone)]
 pub(super) struct Settings {
     pub lease: i32,
     pub poll: Duration,
     pub concurrency: usize,
+    pub capacity_wait: Duration,
 }
 impl Settings {
     pub fn from_env() -> std::result::Result<Self, &'static str> {
@@ -317,8 +319,14 @@ impl Settings {
             .ok()
             .filter(|n| (1..=256).contains(n))
             .ok_or("EVAL_CONCURRENCY must be between 1 and 256")?;
+        let capacity = get("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "720")
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n <= 86_400)
+            .ok_or("GRAD_EVAL_CAPACITY_WAIT_SECONDS must be between 0 and 86400")?;
         Ok(Self {
             lease,
+            capacity_wait: Duration::from_secs(capacity),
             poll: Duration::from_secs_f64(poll),
             concurrency,
         })
@@ -378,6 +386,7 @@ pub fn start(store: Store) -> Evaluator {
             lease: 180,
             poll: Duration::from_secs(1),
             concurrency: 8,
+            capacity_wait: Duration::from_secs(720),
         }
     });
     let worker = format!("eval-{}", uuid::Uuid::new_v4());
@@ -397,6 +406,23 @@ pub fn start(store: Store) -> Evaluator {
                     let work = execute(&store, &lease, &spec, &settings, &shutdown);
                     match attempt(&shutdown, work).await {
                         Some(Ok(())) => {}
+                        Some(Err(e)) if super::scoring::capacity_expired(&e) => {
+                            let message =
+                                super::scoring::capacity_message(&e, settings.capacity_wait);
+                            if store
+                                .transition_eval(
+                                    id,
+                                    &Guard::Worker(&lease),
+                                    "failed",
+                                    Some(&message),
+                                    None,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                eprintln!("Could not finish an evaluation after its capacity wait expired.");
+                            }
+                        }
                         Some(Err(e)) if e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
                             // Match the standalone worker: retry the uncommitted cells
                             // under a fresh lease, bounded by the job's failure budget.
@@ -452,7 +478,7 @@ async fn execute(
     let id = text(spec, "id");
     let mut renew = tokio::time::interval(settings.renew());
     let run = async {
-        let scorers = Scorers::new(array(&spec["rubric"]))?;
+        let scorers = Scorers::new(array(&spec["rubric"]), settings.capacity_wait)?;
         perform(
             Delivery::Embedded(store, lease),
             spec,
@@ -522,8 +548,11 @@ impl Batch {
     fn push(&mut self, cell: Result<Value>) -> Result<()> {
         match cell {
             Ok(row) => self.rows.push(row),
-            Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+            Err(error) if super::scoring::capacity_expired(&error) => {
                 self.outage = Some(error);
+            }
+            Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                self.outage.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }

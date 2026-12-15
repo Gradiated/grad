@@ -38,6 +38,10 @@ impl Problem {
         }
     }
 
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
     pub fn invalid(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

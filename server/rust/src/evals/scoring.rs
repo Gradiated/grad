@@ -220,6 +220,7 @@ impl Graders {
 
 pub(super) struct Scorers {
     http: reqwest::Client,
+    capacity_wait: Duration,
     patterns: BTreeMap<String, regex::Regex>,
     python: tokio::sync::Mutex<Option<Graders>>,
 }
@@ -328,7 +329,53 @@ fn judge_messages(item: &Value, row: &Value, reference: Option<&str>, target: &V
 // the response and must never become a stored evaluation cell.
 enum InferenceFailure {
     Outage,
+    Capacity(&'static str),
     Rejected(&'static str),
+}
+
+pub(super) fn capacity_expired(problem: &Problem) -> bool {
+    matches!(problem.code(), "capacity_unavailable" | "rate_limited")
+}
+
+pub(super) fn capacity_message(problem: &Problem, wait: Duration) -> String {
+    format!(
+        "{} for {} s: evaluation capacity wait expired.",
+        problem.code(),
+        wait.as_secs()
+    )
+}
+
+fn capacity_timeout(reason: &'static str) -> Problem {
+    Problem::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        reason,
+        "Evaluation capacity wait expired",
+        "The endpoint did not have capacity for this evaluation.",
+    )
+}
+
+// A cold pool can return either a gateway problem or an OpenAI error envelope.
+// Do not retain or propagate untrusted endpoint error text.
+async fn capacity_error(mut reply: reqwest::Response) -> Option<&'static str> {
+    match reply.status().as_u16() {
+        429 => Some("rate_limited"),
+        503 => {
+            let mut bytes = Vec::new();
+            while let Ok(Some(chunk)) = reply.chunk().await {
+                let length = chunk.len().min(16_384 - bytes.len());
+                bytes.extend_from_slice(&chunk[..length]);
+                if bytes.len() == 16_384 {
+                    break;
+                }
+            }
+            let problem = serde_json::from_slice::<Value>(&bytes).ok()?;
+            (problem["code"] == "capacity_unavailable"
+                || problem["error"]["code"] == "capacity_unavailable"
+                || problem["error"]["type"] == "capacity_unavailable")
+                .then_some("capacity_unavailable")
+        }
+        _ => None,
+    }
 }
 
 fn inference_outage() -> Problem {
@@ -386,7 +433,7 @@ fn generation_request(spec: &Value, row: &Value) -> Value {
 }
 
 impl Scorers {
-    pub fn new(rubric: &[Value]) -> Result<Self> {
+    pub fn new(rubric: &[Value], capacity_wait: Duration) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
@@ -398,6 +445,7 @@ impl Scorers {
         }
         Ok(Self {
             http,
+            capacity_wait,
             patterns,
             python: Default::default(),
         })
@@ -426,7 +474,10 @@ impl Scorers {
             return Err(Outage);
         }
         let attempts = if cloud { 6 } else { 3 };
-        for attempt in 0..attempts {
+        let mut attempt = 0;
+        let mut backoff = Duration::from_secs(2);
+        let mut capacity_deadline = None;
+        loop {
             let mut request = self
                 .http
                 .post(format!("{}/chat/completions", url.trim_end_matches('/')))
@@ -448,7 +499,7 @@ impl Scorers {
                 .and_then(|r| r.headers().get(reqwest::header::RETRY_AFTER))
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .map(|n| Duration::from_secs(n.min(120)));
+                .map(Duration::from_secs);
             if let Ok(response) = reply {
                 if response.status().is_success() {
                     // A reset while reading a response is as retryable as
@@ -462,15 +513,32 @@ impl Scorers {
                     408 | 425 | 429 | 500 | 502 | 503 | 504
                 ) {
                     return Err(Rejected("Inference request rejected"));
+                } else if let Some(reason) = capacity_error(response).await {
+                    // Both workers keep heartbeating independently of this future.
+                    // Capacity pressure never consumes ordinary HTTP or lease retries.
+                    let deadline = *capacity_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + self.capacity_wait);
+                    let delay = retry
+                        .unwrap_or(backoff)
+                        .clamp(Duration::from_millis(100), Duration::from_secs(300));
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if delay >= left {
+                        tokio::time::sleep_until(deadline).await;
+                        return Err(InferenceFailure::Capacity(reason));
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
             }
-            if attempt + 1 < attempts {
-                let base = if cloud { 1000 } else { 200 };
-                tokio::time::sleep(retry.unwrap_or_else(|| Duration::from_millis(base << attempt)))
-                    .await;
+            attempt += 1;
+            if attempt == attempts {
+                return Err(Outage);
             }
+            let base = if cloud { 1000 } else { 200 };
+            let delay = retry.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
+            tokio::time::sleep(delay.min(Duration::from_secs(120))).await;
         }
-        Err(Outage)
     }
 
     pub async fn generate(&self, spec: &Value, row: &mut Value) -> Result<()> {
@@ -482,6 +550,7 @@ impl Scorers {
                 row["completion_tokens"] = json!(completion);
             }
             Err(InferenceFailure::Rejected(error)) => row["error"] = json!(error),
+            Err(InferenceFailure::Capacity(reason)) => return Err(capacity_timeout(reason)),
             Err(InferenceFailure::Outage) => return Err(inference_outage()),
         }
         Ok(())
@@ -573,6 +642,9 @@ impl Scorers {
                             score_reply(&reply).ok_or("Invalid judge score")
                         }
                         Err(InferenceFailure::Rejected(e)) => Err(e),
+                        Err(InferenceFailure::Capacity(reason)) => {
+                            return Err(capacity_timeout(reason))
+                        }
                         Err(InferenceFailure::Outage) => return Err(inference_outage()),
                     };
                     match result {
@@ -605,7 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn grader_reports_a_bad_row_and_keeps_the_next_reply_aligned() {
-        let scorers = Scorers::new(&[]).unwrap();
+        let scorers = Scorers::new(&[], Duration::ZERO).unwrap();
         assert!(scorers.validator("unknown", "bad row", None).await.is_err());
         let pid = scorers.python.lock().await.as_ref().unwrap()._process.id();
         assert_eq!(
@@ -630,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_broken_grader_cannot_score_later_rows() {
-        let scorers = Scorers::new(&[]).unwrap();
+        let scorers = Scorers::new(&[], Duration::ZERO).unwrap();
         for (script, timeout) in [
             (
                 "import time; input(); time.sleep(2); print(0)",

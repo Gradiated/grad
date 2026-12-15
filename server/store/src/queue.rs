@@ -268,6 +268,11 @@ impl Store {
                 .await?;
         }
         tx.execute(
+            "UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+        tx.execute(
             "UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL,lease_expires_at=NULL
                      WHERE id=$1",
             &[&id],

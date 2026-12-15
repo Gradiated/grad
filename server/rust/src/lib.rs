@@ -98,7 +98,6 @@ async fn serve_until(
     config: Config,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), ServerError> {
-    let secrets = sources::credentials::Keys::read()?;
     let store = Store::connect_lazy(&config.database_url)?
         .with_job_policy(config.policy)
         .with_queue_limits(config.limits)
@@ -116,7 +115,14 @@ async fn serve_until(
         store.migrate().await?;
     }
     store.ready().await?;
-    let _rotation = secrets.start_rotation(store.clone());
+    // Credential reads and writes fail closed independently of the rest of the API.
+    let _rotation = match sources::credentials::Keys::read() {
+        Ok(keys) => keys.start_rotation(store.clone()),
+        Err(error) => {
+            eprintln!("Integration credential storage unavailable: {error}");
+            None
+        }
+    };
     let _dataset_recovery = datasets::start_recovery(store.clone());
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);

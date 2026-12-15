@@ -149,9 +149,11 @@ impl Store {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
 
+    /// Readiness follows durable storage. A Valkey outage degrades live
+    /// streams and notifications, but PostgreSQL-backed routes can still serve.
     pub async fn health(&self) -> Result<(), StoreError> {
         self.client().await?.simple_query("SELECT 1").await?;
-        self.check_valkey().await
+        Ok(())
     }
 
     pub async fn ready(&self) -> Result<(), StoreError> {

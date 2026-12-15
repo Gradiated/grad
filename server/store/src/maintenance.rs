@@ -42,9 +42,14 @@ impl Store {
             .await?;
         client
             .execute(
-                "UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL,lease_expires_at=NULL
-             WHERE id IN (SELECT id FROM grad_jobs WHERE kind='train' AND status='cancelled'
-                AND lease_expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)",
+                "WITH expired AS (
+                    UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL,lease_expires_at=NULL
+                    WHERE id IN (SELECT id FROM grad_jobs WHERE kind='train' AND status='cancelled'
+                        AND lease_expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)
+                    RETURNING id
+                )
+                UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0
+                WHERE id IN (SELECT id FROM expired)",
                 &[],
             )
             .await?;

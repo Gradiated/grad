@@ -156,7 +156,7 @@ the compatibility, template and drain checks on rollback.
 | `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
 | `REDIS_URL` | none | Shared Valkey or Redis for trainer stream replay, worker presence and notifications. Set the same URL on all replicas (Helm `redis.url` or `redis.existingSecret`). Without a URL, a standalone self-hosted server keeps this state in process memory. |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. The server checks connectivity when a URL is configured. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. The server checks connectivity at startup when a URL is configured. |
 | `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
 | `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
@@ -170,7 +170,7 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_EXTRA_MODELS_JSON` | none | JSON array adding or overriding catalog models and prices. |
 | `GRAD_JUDGE_MODELS_JSON` | none | JSON array of additional judge models with prices (required for external judge models). |
 | `DEFAULT_WORKSPACE_ID` | `local` | Default workspace ID for the bootstrap admin key and `AUTH_MODE=none` (Helm sets `default`). |
-| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting integration credentials at rest (keep old keys in `_OLD` during rotation). Without it (or `GRAD_SECRETS_KMS_KEY_ID`), the integration endpoints answer `501`. See [INTEGRATIONS.md](INTEGRATIONS.md). |
+| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting integration credentials at rest (keep old keys in `_OLD` during rotation). Missing or invalid key settings make operations that store or read credentials return `503 secrets_unavailable`. Other API operations remain available. See [INTEGRATIONS.md](INTEGRATIONS.md). |
 | `MAX_ATTEMPTS` | `10` | Max failed/lost attempts before a job fails permanently. |
 | `MAX_PREEMPTIONS` | `20` | Max consecutive preemptions without progress (checkpoint/outputs) before failing. |
 | `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN`, `GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT`, `GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL`, `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER` | `8` each | Max concurrent running jobs per workspace for each kind (parked trainers do not count). |
@@ -291,6 +291,7 @@ kubectl -n grad create secret generic grad \
 | `database-url` | API, migrations | PostgreSQL 17 connection string (required) |
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
+| `redis-url` | API | Shared Valkey/Redis URL, required for multiple replicas unless supplied through `redis.url` or `redis.existingSecret` |
 | `inference-api-key`, `judge-api-key` | Eval workers | API keys for `evals.inferenceBaseUrl` / `evals.judgeBaseUrl` |
 | `metrics-token` | API, Prometheus, KEDA | Bearer token when `metrics.requireToken=true` |
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |
@@ -311,6 +312,7 @@ helm upgrade --install grad server/helm/grad --namespace grad \
 
 ### Key production Helm options
 
+- **API scaling** defaults to one replica. Before increasing `api.replicaCount` or allowing the HPA to scale above one, configure shared Valkey/Redis for stream replay, worker presence and notifications. Set `redis.url`, point `redis.existingSecret` at a Secret containing `redis-url`, or supply the URL in the main Secret (`secrets.redisUrl` when Helm creates it).
 - **Postgres sizing:** each API replica opens up to 11 connections (10 pooled + 1 LISTEN); size `max_connections` for `11 × maxReplicas` plus upgrade headroom. Enable API HPA with `api.autoscaling.enabled=true`.
 - **GPU pool & concurrency:** each `workers.train` pod claims 1 GPU (`nvidia.com/gpu: 1`) and trains one run at a time; raise `workers.train.replicaCount` (or enable KEDA) to match your GPUs, and raise `api.queue.maxRunningPerWorkspace.train` (default `8`) if you run more than 8 GPUs.
 - **Model cache & air-gapped mirrors:** mount a node-local `models.cache` (`hostPath`, writable by UID `10001`) so GPU pods don't re-download multi-GB base weights on every restart or KEDA scale-up. For air-gapped environments, set `models.mirror` (`s3://...` or path) and `GRAD_OFFLINE: "1"` in each worker pool's `env`.
@@ -332,6 +334,8 @@ metrics:
   prometheusRule: { enabled: true, labels: { release: kube-prometheus-stack } }
   grafanaDashboards: { enabled: true }
 ```
+
+With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
 
 Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance. Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 

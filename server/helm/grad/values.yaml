@@ -17,7 +17,7 @@ secrets:
   # become unreadable). There, use create: false and a Secret you manage.
   create: true
   # With create: false, the name of a Secret you manage (kubectl, External
-  # Secrets, sealed-secrets). Every key except database-url is optional:
+  # Secrets, sealed-secrets). Include database-url and the keys your deployment needs.
   #   database-url          Postgres URL (API, migrations Job)
   #   admin-api-key-hash    sha256 hex of the bootstrap admin key (AUTH_MODE=api_key)
   #   trainer-api-key       workers.auth=static: one worker key for every pool (the API hashes it)
@@ -30,7 +30,7 @@ secrets:
   #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth lookup functions
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
-  #   redis-url             Redis/Valkey URL for worker presence, notifications and trainer SSE (`REDIS_URL`)
+  #   redis-url             required for multiple API replicas unless redis.url or redis.existingSecret is set
   #   orchestrator-keys-json  workers.auth with lease: GRAD_ORCHESTRATOR_KEYS_JSON, who may mint lease tokens
   #                         [{"label": "gpu-fleet", "sha256": "<hex of the key>", "kinds": ["train"]}]
   #   aws-access-key-id / aws-secret-access-key   static S3 keys (SeaweedFS, MinIO, R2); omit them with Pod Identity or IRSA
@@ -78,8 +78,8 @@ database:
     # the chart puts it in the ConfigMap <release>-grad-postgres-ca.
     pem: ""
 
-# Configure a shared Valkey for multiple API replicas. Without a URL, stream
-# replay and worker presence stay in the memory of a single server.
+# Multiple API replicas (including HPA) require shared Valkey or Redis.
+# Without a URL, stream replay and worker presence stay in one server's memory.
 redis:
   # Plain URL (e.g. redis://valkey.training.svc:6379). For URLs with a password,
   # prefer redis.existingSecret or secrets.redisUrl instead.
@@ -91,7 +91,7 @@ redis:
 api:
   # Trusted HTTP(S) origin for interactive endpoints and transfer links behind a proxy.
   publicUrl: ""
-  replicaCount: 2
+  replicaCount: 1
   image:
     repository: docker.io/gradiated/grad-server
     tag: "0.4.2"
@@ -143,7 +143,7 @@ api:
   # use its deregistration delay. The pod's termination grace is this + 25 s.
   shutdownDrainSeconds: 5
   # The startup probe runs every 2 seconds. Leave unset for 60 failures
-  # (100 when api.env.REDIS_REQUIRED_AT_STARTUP is true or 1).
+  # (100 for multiple replicas or when api.env.REDIS_REQUIRED_AT_STARTUP is true or 1).
   # Increase for slow boot migrations.
   startupFailureThreshold: null
   # Keeps one replica up through node drains when replicaCount > 1. A

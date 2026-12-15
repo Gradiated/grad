@@ -356,13 +356,22 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
 }
 
 async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCode> {
-    let snapshot = state.sample().await?;
+    let (snapshot, valkey) = tokio::join!(state.sample(), state.store.valkey_healthy());
+    let snapshot = snapshot?;
+    let mut body = format_metrics(&snapshot, &state.requests);
+    if let Some(up) = valkey {
+        let _ = writeln!(
+            body,
+            "# TYPE grad_valkey_up gauge\ngrad_valkey_up {}",
+            u8::from(up)
+        );
+    }
     Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        format_metrics(&snapshot, &state.requests),
+        body,
     )
         .into_response())
 }

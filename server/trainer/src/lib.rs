@@ -152,12 +152,18 @@ impl Backend {
     }
 }
 
+fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -> &'a str {
+    requested
+        .into_iter()
+        .chain(inherited)
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("auto")
+}
+
 /// Start Python isolated from the working directory. Credentials and data travel on stdin.
 pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Result<Command> {
     let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
-    let mut device = device
-        .or(inherited.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or("auto");
+    let mut device = device_selector(device, inherited.as_deref());
     let backend = Backend::parse(device)?;
     // A caller-supplied PyTorch build owns accelerator discovery. Only managed
     // environments need a dependency lock for this host.
@@ -206,6 +212,14 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blank_device_selectors_use_the_next_default() {
+        assert_eq!(device_selector(Some(""), None), "auto");
+        assert_eq!(device_selector(Some(" "), Some("cpu")), "cpu");
+        assert_eq!(device_selector(Some("cuda:1"), Some("cpu")), "cuda:1");
+        assert_eq!(device_selector(None, Some(" ")), "auto");
+    }
+
     #[test]
     fn device_ordinals_are_only_valid_on_indexed_backends() {
         for selector in [

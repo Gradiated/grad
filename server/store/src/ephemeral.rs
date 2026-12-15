@@ -88,7 +88,16 @@ impl Store {
         self.redis.clone()
     }
 
-    pub(crate) async fn check_valkey(&self) -> Result<(), StoreError> {
+    /// Bound a scrape even while the connection manager is reconnecting.
+    pub async fn valkey_healthy(&self) -> Option<bool> {
+        self.redis.as_ref()?;
+        Some(matches!(
+            tokio::time::timeout(Duration::from_millis(500), self.check_valkey()).await,
+            Ok(Ok(()))
+        ))
+    }
+
+    async fn check_valkey(&self) -> Result<(), StoreError> {
         if let Some(mut connection) = self.redis() {
             connection.ping().await.map_err(|_| StoreError::Valkey)?;
         }
