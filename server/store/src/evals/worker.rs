@@ -120,7 +120,12 @@ impl Store {
             .ok_or(StoreError::InvalidRecord)?;
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        Guard::Worker(lease).lock(&tx, id).await?;
+        if let Err(error) = Guard::Worker(lease).lock(&tx, id).await {
+            // A duplicate handoff can lock the already requeued row. Finish
+            // rollback before returning so an immediate SKIP LOCKED claim sees it.
+            tx.rollback().await?;
+            return Err(error);
+        }
         // A validator can commit useful work without spending tokens. Only
         // cells first written or judged by this lease reset the restart budget.
         let row = tx

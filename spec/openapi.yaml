@@ -7585,7 +7585,7 @@ components:
           type: integer
           minimum: 0
           maximum: 86400
-          description: For an abandoned eval with reason worker_error, delay reclaim after an inference rate limit.
+          description: For an abandoned eval with reason worker_error or compute_reclaimed, delay reclaim after an inference rate limit.
         reason:
           type: string
           enum:

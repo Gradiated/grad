@@ -306,12 +306,18 @@ impl Remote {
             return Err(Problem::internal());
         }
         let final_state = match worker::attempt(stop, self.execute(job, stop)).await {
-            None => json!({"status":"abandoned","reason":"compute_reclaimed"}),
-            Some(Ok(())) => json!({"status":"completed"}),
-            Some(Err(e)) if super::scoring::capacity_expired(&e) => {
+            worker::Attempt::Reclaimed { retry_after } => {
+                let mut body = json!({"status":"abandoned","reason":"compute_reclaimed"});
+                if let Some(delay) = retry_after {
+                    body["retry_after_seconds"] = json!(delay);
+                }
+                body
+            }
+            worker::Attempt::Finished(Ok(())) => json!({"status":"completed"}),
+            worker::Attempt::Finished(Err(e)) if super::scoring::capacity_expired(&e) => {
                 json!({"status":"failed","error":super::scoring::capacity_message(&e,self.settings.capacity_wait)})
             }
-            Some(Err(error)) => {
+            worker::Attempt::Finished(Err(error)) => {
                 let mut body = json!({"status":"abandoned","reason":"worker_error","error":super::scoring::retry_message(&error)});
                 if let Some(delay) = error.retry_after_seconds() {
                     body["retry_after_seconds"] = json!(delay);

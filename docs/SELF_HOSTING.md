@@ -268,7 +268,7 @@ grad-server worker --kinds eval
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for models under eval (receives `X-Grad-Workspace` header). |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
-| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Seconds to wait for a cold pool or rate limit. At zero, a cold pool fails immediately and HTTP 429 still gets ordinary retries for delays up to 120 seconds each. A rate limit beyond the retry window requeues the eval for up to one day and counts toward `MAX_ATTEMPTS`. |
+| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Window for starting retries on a cold pool or rate limit. A probe started in time gets up to five extra seconds for response headers. At zero, a cold pool fails immediately and HTTP 429 still gets ordinary retries for delays up to 120 seconds each. Longer rate limits requeue the eval for up to one day and count toward `MAX_ATTEMPTS`. Shutdown preserves the delay and uses the preemption budget. |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
 

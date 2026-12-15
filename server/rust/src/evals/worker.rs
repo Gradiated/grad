@@ -131,8 +131,9 @@ pub(crate) async fn complete_worker(
             "abandoned" => {
                 let delay = match body.get("retry_after_seconds") {
                     None => 0,
-                    Some(value) => value.as_u64().filter(|s| *s <= 86_400 && body["reason"] == "worker_error")
-                        .ok_or_else(|| Problem::invalid("Expected retry_after_seconds between 0 and 86400 for worker_error."))?,
+                    Some(value) => value.as_u64().filter(|s| {
+                        *s <= 86_400 && matches!(text(body, "reason"), "worker_error" | "compute_reclaimed")
+                    }).ok_or_else(|| Problem::invalid("Expected retry_after_seconds between 0 and 86400 for worker_error or compute_reclaimed."))?,
                 };
                 store
                     .abandon_eval_after(
@@ -348,30 +349,40 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 // hand back the lease, even if a model endpoint or the API stops responding.
 pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(25);
 
-async fn inference_cutoff(stop: &CancellationToken) {
-    stop.cancelled().await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+const GENERATION_GRACE: Duration = Duration::from_secs(5);
+const JUDGE_GRACE: Duration = Duration::from_secs(120);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+async fn cutoff(signal: &CancellationToken, grace: Duration) {
+    signal.cancelled().await;
+    tokio::time::sleep(grace).await;
+}
+
+pub(super) enum Attempt {
+    Finished(Result<()>),
+    Reclaimed { retry_after: Option<u64> },
 }
 
 pub(super) async fn attempt(
     stop: &CancellationToken,
     work: impl Future<Output = Result<()>>,
-) -> Option<Result<()>> {
+) -> Attempt {
     if stop.is_cancelled() {
-        return None;
+        return Attempt::Reclaimed { retry_after: None };
     }
     tokio::pin!(work);
     tokio::select! {
         biased;
         _ = stop.cancelled() => {
-            // The drained attempt may already know when the endpoint will
-            // accept work again. Preserve that delay across a rolling restart.
-            match tokio::time::timeout(Duration::from_secs(15), work).await {
-                Ok(Err(e)) if e.code() == "rate_limited" && e.retry_after_seconds().is_some() => Some(Err(e)),
+            // A restart spends the preemption budget even if the last
+            // in-flight response also establishes a quota reset.
+            let retry_after = match tokio::time::timeout(Duration::from_secs(15), work).await {
+                Ok(Err(e)) if e.code() == "rate_limited" => e.retry_after_seconds(),
                 _ => None,
-            }
+            };
+            Attempt::Reclaimed { retry_after }
         }
-        result = &mut work => Some(result),
+        result = &mut work => Attempt::Finished(result),
     }
 }
 
@@ -415,8 +426,8 @@ pub fn start(store: Store) -> Evaluator {
                     };
                     let work = execute(&store, &lease, &spec, &settings, &shutdown);
                     match attempt(&shutdown, work).await {
-                        Some(Ok(())) => {}
-                        Some(Err(e)) if super::scoring::capacity_expired(&e) => {
+                        Attempt::Finished(Ok(())) => {}
+                        Attempt::Finished(Err(e)) if super::scoring::capacity_expired(&e) => {
                             let message =
                                 super::scoring::capacity_message(&e, settings.capacity_wait);
                             if store
@@ -433,7 +444,9 @@ pub fn start(store: Store) -> Evaluator {
                                 eprintln!("Could not finish an evaluation after its capacity wait expired.");
                             }
                         }
-                        Some(Err(e)) if e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                        Attempt::Finished(Err(e))
+                            if e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE =>
+                        {
                             // Match the standalone worker: retry the uncommitted cells
                             // under a fresh lease, bounded by the job's failure budget.
                             if store
@@ -452,11 +465,21 @@ pub fn start(store: Store) -> Evaluator {
                                 );
                             }
                         }
-                        Some(Err(_)) => {
+                        Attempt::Finished(Err(_)) => {
                             let _=store.transition_eval(id,&Guard::Worker(&lease),"failed",Some("Evaluation worker failed to read inputs, score outputs or commit the evaluation."),None).await;
                         }
-                        None => {
-                            if store.abandon_eval(id, &lease, true, None).await.is_err() {
+                        Attempt::Reclaimed { retry_after } => {
+                            if store
+                                .abandon_eval_after(
+                                    id,
+                                    &lease,
+                                    true,
+                                    None,
+                                    retry_after.unwrap_or_default(),
+                                )
+                                .await
+                                .is_err()
+                            {
                                 eprintln!(
                                     "Could not release the local evaluation lease during shutdown."
                                 );
@@ -553,7 +576,11 @@ impl Delivery<'_> {
 struct Batch {
     rows: Vec<Value>,
     outage: Option<Problem>,
+    // Closing admission stops new rows and generation retries. Only an
+    // actual quota reset should bar a shared judge from finishing a row.
     admission: CancellationToken,
+    quota: CancellationToken,
+    shutdown: CancellationToken,
     capacity_expired: bool,
 }
 
@@ -561,6 +588,7 @@ impl Batch {
     fn new(stop: &CancellationToken) -> Self {
         Self {
             admission: stop.child_token(),
+            shutdown: stop.clone(),
             ..Self::default()
         }
     }
@@ -572,6 +600,7 @@ impl Batch {
                 // Stop pulling new judgments, but let accepted requests finish.
                 // Parallel endpoints can report different quota reset times.
                 self.admission.cancel();
+                self.quota.cancel();
                 if self.outage.is_none()
                     || error.retry_after_seconds()
                         > self.outage.as_ref().and_then(Problem::retry_after_seconds)
@@ -600,7 +629,21 @@ impl Batch {
         outputs: Option<(&Delivery<'_>, &Value, usize)>,
     ) -> Result<()> {
         let admission = self.admission.clone();
-        let pending = pending.take_until(inference_cutoff(&admission));
+        let shutdown = self.shutdown.clone();
+        // Keep renewing the lease while accepted generations are being
+        // graded. On SIGTERM leave five seconds for the final output flush.
+        let grace = if outputs.is_some_and(|(_, spec, _)| {
+            array(&spec["rubric"])
+                .iter()
+                .any(|item| item["kind"] == "judge")
+        }) {
+            GENERATION_GRACE + JUDGE_GRACE
+        } else {
+            GENERATION_GRACE
+        };
+        let pending = pending
+            .take_until(cutoff(&admission, grace))
+            .take_until(cutoff(&shutdown, SHUTDOWN_GRACE));
         tokio::pin!(pending);
         while !self.capacity_expired {
             let Some(row) = pending.next().await else {
@@ -657,10 +700,13 @@ pub(super) async fn perform(
     // pending work immediately when the worker loses its lease.
     let mut batch = Batch::new(stop);
     let admission = &batch.admission.clone();
-    let judge_admission = &if super::scoring::separate_judge() {
-        stop.child_token()
-    } else {
+    let judge_admission = &if score {
+        // Dataset scoring has no generation to preserve.
         admission.clone()
+    } else if super::scoring::separate_judge() {
+        CancellationToken::new()
+    } else {
+        batch.quota.clone()
     };
     let mut pending = FuturesUnordered::new();
     let batch_size = if score { 32 } else { 1 };
@@ -702,7 +748,10 @@ pub(super) async fn perform(
                 }
                 pending.push(async move {
                     if !score {
-                        scorers.generate(spec, &mut row, admission).await?;
+                        tokio::select! {
+                            result = scorers.generate(spec, &mut row, admission) => result?,
+                            _ = cutoff(admission, GENERATION_GRACE) => return Err(Problem::unavailable()),
+                        }
                     }
                     scorers
                         .score(spec, &mut row, reference.as_deref(), judge_admission)
@@ -828,11 +877,10 @@ mod tests {
                 tokio::task::yield_now().await;
                 Err(capacity_timeout("rate_limited").retry_after(delay))
             };
-            let result = attempt(&stop, work).await;
-            assert_eq!(result.is_some(), delay.is_some());
-            if let Some(result) = result {
-                assert_eq!(result.unwrap_err().retry_after_seconds(), delay);
-            }
+            let Attempt::Reclaimed { retry_after } = attempt(&stop, work).await else {
+                panic!("shutdown charged as a failed attempt");
+            };
+            assert_eq!(retry_after, delay);
         }
     }
 

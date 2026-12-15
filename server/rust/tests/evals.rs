@@ -93,6 +93,7 @@ struct Calls {
     rate_limited: AtomicUsize,
     cooldown: AtomicUsize,
     slow_probe: AtomicUsize,
+    warm_probe: AtomicUsize,
     slow_body: AtomicUsize,
     cooldown_judge: AtomicUsize,
 }
@@ -136,6 +137,16 @@ async fn completion(
             Ok::<_, std::io::Error>(r#"{"choices":[{"message":{"content":"42"}}]}"#)
         });
         return axum::body::Body::from_stream(chunks).into_response();
+    } else if prompt.contains("warm-probe") {
+        if calls.warm_probe.fetch_add(1, Ordering::SeqCst) == 0 {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"capacity_unavailable"})),
+            )
+                .into_response();
+        }
+        // A non-streaming endpoint sends its headers only after generation.
+        tokio::time::sleep(Duration::from_millis(350)).await;
     } else if prompt.contains("slow-probe") {
         match calls.slow_probe.fetch_add(1, Ordering::SeqCst) {
             0 => {
@@ -150,7 +161,9 @@ async fn completion(
             _ => {}
         }
     } else if judge && prompt.contains("cooldown") {
-        calls.cooldown_judge.fetch_add(1, Ordering::SeqCst);
+        if calls.cooldown_judge.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
     } else if prompt.contains("cooldown") {
         // A request already in flight can finish. A sleeping retry cannot start.
         match calls.cooldown.fetch_add(1, Ordering::SeqCst) {
@@ -317,23 +330,14 @@ async fn exercise(url: String) {
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
     evaluator.drain().await;
 
-    // A stalled final probe must release the lease within the capacity
-    // window, without spending a full HTTP timeout or retrying in place.
+    // A final probe may finish after the window, but a stalled endpoint
+    // must not spend another lease waiting for the same cold pool.
     std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "2");
     let evaluator = grad_server::evals::start(store.clone());
-    let probe = capacity_job(&api, "slow-probe", 1).await;
-    api.wait(&probe, "completed").await;
-    assert_eq!(calls.slow_probe.load(Ordering::SeqCst), 3);
-    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(conn);
-    let attempt: i32 = db
-        .query_one("SELECT attempt FROM grad_jobs WHERE id=$1", &[&probe])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(attempt, 2);
+    capacity_wait(&api, &url, "warm-probe", "completed").await;
+    assert_eq!(calls.warm_probe.load(Ordering::SeqCst), 2);
+    capacity_wait(&api, &url, "slow-probe", "failed").await;
+    assert_eq!(calls.slow_probe.load(Ordering::SeqCst), 2);
     capacity_wait(&api, &url, "slow-body", "completed").await;
     assert_eq!(calls.slow_body.load(Ordering::SeqCst), 2);
     rate_limit_handoff(&api, &url, &store, &calls, "backoff-cooldown").await;
@@ -374,12 +378,20 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let started = Arc::new(Notify::new());
     let signal = started.clone();
+    let judgments = Arc::new(AtomicUsize::new(0));
+    let judged = judgments.clone();
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(move || async move {
-            signal.notify_one();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            Json(json!({"choices":[{"message":{"content":"42"}}],
+        post(move |Json(body): Json<Value>| async move {
+            let answer = if body["max_tokens"] == 256 {
+                judged.fetch_add(1, Ordering::SeqCst);
+                r#"{"score":0.8}"#
+            } else {
+                signal.notify_one();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                "42"
+            };
+            Json(json!({"choices":[{"message":{"content":answer}}],
             "usage":{"prompt_tokens":12,"completion_tokens":2}}))
         }),
     );
@@ -389,7 +401,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
             "/evals",
             &json!({
                 "name":"handoff","dataset":"quiz","models":["test/tiny-qwen3"],"samples":3,
-                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+                "rubric":[{"kind":"judge","name":"quality","model":"test/tiny-qwen3"}]
             }),
         ),
         202,
@@ -401,6 +413,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
         let mut process = Command::new(env!("CARGO_BIN_EXE_grad-server"))
             .args(["worker", "--kinds", "eval"])
             .env("GRAD_INFERENCE_BASE_URL", &url)
+            .env("GRAD_JUDGE_BASE_URL", &url)
             .env("EVAL_CONCURRENCY", "1")
             .env("GRAD_LEASE_SECONDS", "180")
             .kill_on_drop(true)
@@ -422,12 +435,13 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
         let handed_back = api.get(&format!("/evals/{id}")).await;
         assert_eq!(handed_back["status"], "queued", "{handed_back}");
         assert_eq!(handed_back["progress"]["generated"], expected);
+        assert_eq!(judgments.load(Ordering::SeqCst), expected);
     }
     mock.abort();
     let replacement = grad_server::evals::start(store.clone());
     let result = api.wait(id, "completed").await;
     assert_eq!(result["progress"]["generated"], 6);
-    assert_eq!(result["summary"][0]["overall"], 0.5);
+    assert_eq!(result["summary"][0]["overall"], 0.8);
     replacement.drain().await;
 }
 
@@ -562,14 +576,28 @@ async fn legacy_worker(api: &Api, worker: &Api, store: &Store, url: &str) -> Str
     .await;
     assert_eq!(accepted["accepted"], 1);
     let stopped = check(worker.post(&format!("/trainer-jobs/{id}/complete"), &json!({
-        "worker_id":"legacy", "attempt":job["attempt"], "status":"abandoned", "reason":"compute_reclaimed"
+        "worker_id":"legacy", "attempt":job["attempt"], "status":"abandoned", "reason":"compute_reclaimed",
+        "retry_after_seconds":180
     })), 200).await;
     assert_eq!(stopped["status"], "queued");
     let row = db
-        .query_one("SELECT preemptions FROM grad_jobs WHERE id=$1", &[&id])
+        .query_one(
+            "SELECT preemptions,failed_attempts,(payload->>'eval_retry_at')::timestamptz>now()
+            FROM grad_jobs WHERE id=$1",
+            &[&id],
+        )
         .await
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), 0);
+    assert_eq!(row.get::<_, i32>(1), 0);
+    assert!(row.get::<_, bool>(2));
+    assert!(store.claim_eval("peer", "key", 60).await.unwrap().is_none());
+    db.execute(
+        "UPDATE grad_jobs SET payload=payload-'eval_retry_at' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
     id.into()
 }
 
@@ -610,7 +638,7 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
         .await
         .unwrap();
     tokio::spawn(conn);
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let deferred: bool = db.query_one(
                 "SELECT status='queued' AND failed_attempts=1 AND last_error LIKE '%rate limited%'
@@ -675,10 +703,10 @@ async fn capacity_wait(api: &Api, url: &str, name: &str, status: &str) {
     assert_eq!(row.get::<_, i32>(1), 0);
     if status == "failed" {
         assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .starts_with("capacity_unavailable for 0 s"),
+            result["error"].as_str().unwrap().starts_with(&format!(
+                "capacity_unavailable for {} s",
+                if name == "slow-probe" { 2 } else { 0 }
+            )),
             "{result}"
         );
         assert_eq!(result["progress"]["generated"], 0);

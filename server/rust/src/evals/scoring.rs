@@ -383,6 +383,30 @@ pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
 
 const HTTP_RETRY_LIMIT: Duration = Duration::from_secs(120);
 
+// A capacity window limits when another request may start. Non-streaming
+// providers can spend the first few seconds generating before sending headers.
+#[derive(Clone, Copy)]
+struct CapacityWindow {
+    end: tokio::time::Instant,
+    reason: &'static str,
+}
+
+impl CapacityWindow {
+    fn expired(self) -> InferenceFailure {
+        InferenceFailure::Capacity(capacity_timeout(self.reason))
+    }
+
+    async fn probe<T>(
+        self,
+        work: impl std::future::Future<Output = T>,
+    ) -> std::result::Result<T, InferenceFailure> {
+        const HEADER_GRACE: Duration = Duration::from_secs(5);
+        tokio::time::timeout_at(self.end + HEADER_GRACE, work)
+            .await
+            .map_err(|_| self.expired())
+    }
+}
+
 fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
     let seconds = if let Ok(seconds) = value.parse::<u64>() {
         seconds
@@ -535,7 +559,7 @@ impl Scorers {
         let attempts = if cloud { 6 } else { 3 };
         let mut attempt = 0;
         let mut backoff = Duration::from_secs(2);
-        let mut capacity_deadline: Option<tokio::time::Instant> = None;
+        let mut capacity: Option<CapacityWindow> = None;
         loop {
             let mut request = self
                 .http
@@ -558,11 +582,11 @@ impl Scorers {
             // The capacity deadline bounds admission. Once the endpoint
             // accepts a probe, allow the normal timeout for its response body.
             let request = request.timeout(Duration::from_secs(if cloud { 120 } else { 90 }));
-            let reply = match capacity_deadline {
-                Some(end) if end <= tokio::time::Instant::now() => return Err(Outage),
-                Some(end) => tokio::time::timeout_at(end, request.send())
-                    .await
-                    .map_err(|_| Outage)?,
+            let reply = match capacity {
+                Some(window) if window.end <= tokio::time::Instant::now() => {
+                    return Err(window.expired())
+                }
+                Some(window) => window.probe(request.send()).await?,
                 None => request.send().await,
             };
             let retry = reply
@@ -584,14 +608,12 @@ impl Scorers {
                     408 | 425 | 429 | 500 | 502 | 503 | 504
                 ) {
                     return Err(Rejected("Inference request rejected"));
-                } else if let Some(reason) = match capacity_deadline {
-                    Some(end) => tokio::time::timeout_at(end, capacity_error(response))
-                        .await
-                        .map_err(|_| Outage)?,
+                } else if let Some(reason) = match capacity {
+                    Some(window) => window.probe(capacity_error(response)).await?,
                     None => capacity_error(response).await,
                 } {
                     let now = tokio::time::Instant::now();
-                    let deadline = capacity_deadline.unwrap_or(now + self.capacity_wait);
+                    let deadline = capacity.map_or(now + self.capacity_wait, |window| window.end);
                     let left = deadline.saturating_duration_since(now);
                     let rate_limited = reason == "rate_limited";
                     // The five-minute cap on cold-pool estimates never applies to quota resets.
@@ -614,7 +636,10 @@ impl Scorers {
                         }
                     }
                     if !rate_limited || !self.capacity_wait.is_zero() {
-                        capacity_deadline = Some(deadline);
+                        capacity = Some(CapacityWindow {
+                            end: deadline,
+                            reason,
+                        });
                         let delay = if rate_limited && retry.is_some() {
                             retry
                                 .map(|d| d.max(Duration::from_millis(100)))
@@ -633,15 +658,16 @@ impl Scorers {
                 }
             }
             attempt += 1;
-            if attempt == attempts {
-                return Err(Outage);
-            }
             let base = if cloud { 1000 } else { 200 };
             let delay = retry.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
             let delay = delay.min(HTTP_RETRY_LIMIT);
-            // A transport failure after a cold-pool response is retryable,
-            // but must not start a fresh wait window.
-            if capacity_deadline.is_some_and(|end| tokio::time::Instant::now() + delay >= end) {
+            if let Some(window) = capacity {
+                if tokio::time::Instant::now() + delay >= window.end {
+                    tokio::time::sleep_until(window.end).await;
+                    return Err(window.expired());
+                }
+            }
+            if attempt == attempts {
                 return Err(Outage);
             }
             tokio::time::sleep(delay).await;
