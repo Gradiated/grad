@@ -550,13 +550,14 @@ fn mprocs_config(
         }
         cmd.extend(["--profile".into(), "*".into()]);
         // Keep dependencies alive while the native trainer hands back its lease on quit.
-        // Observe a surviving container without recreating it from stale settings.
-        if (matches!(trainer, TrainerPane::Metal) && autostart)
-            || (gpu && matches!(trainer, TrainerPane::ExistingDocker))
-        {
+        if matches!(trainer, TrainerPane::Metal) && autostart {
             cmd.extend(["logs".into(), "--follow".into()]);
         } else {
             cmd.extend(["up".into(), "--no-deps".into()]);
+            if gpu && matches!(trainer, TrainerPane::ExistingDocker) {
+                // Keep Ctrl-C stop control without replacing the surviving worker.
+                cmd.extend(["--no-recreate", "--no-build", "--pull", "never"].map(String::from));
+            }
         }
         cmd.extend(services.iter().map(|s| s.to_string()));
         yaml.push_str(&format!(
@@ -1506,7 +1507,7 @@ mod tests {
                 "  {off}:\n    cmd: [{compose}, \"{off}\"]\n    autostart: false\n"
             )));
         }
-        for (trainer, overlay, follow) in [
+        for (trainer, overlay, existing) in [
             (TrainerPane::Docker("/d/device.yaml".into()), true, false),
             (TrainerPane::ExistingDocker, false, true),
         ] {
@@ -1518,7 +1519,11 @@ mod tests {
             let pane = config.split("  grad-trainer-gpu:\n").nth(1).unwrap();
             let cmd = pane.lines().next().unwrap();
             assert_eq!(cmd.contains("/d/device.yaml"), overlay);
-            assert_eq!(cmd.contains("--follow"), follow);
+            assert!(cmd.contains(r#""up", "--no-deps""#));
+            assert_eq!(
+                cmd.contains(r#""--no-recreate", "--no-build", "--pull", "never""#),
+                existing
+            );
             assert_eq!(pane.lines().nth(1).unwrap().trim(), "autostart: true");
         }
         // The core panes are exactly the services `up -d` starts: those without a profile.
