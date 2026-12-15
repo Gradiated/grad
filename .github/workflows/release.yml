@@ -265,15 +265,32 @@ jobs:
           # A new crate needs its first publish before Trusted Publishing can
           # take over. On bootstrap or retry, verify any existing archive.
           version="${GITHUB_REF_NAME#v}"
+          index="$RUNNER_TEMP/crate-index"
+          published_checksum() {
+            local status
+            status=$(curl -sS --retry 3 -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 1
+            case "$status" in
+              404) return 0 ;;
+              200) jq -r --arg version "$version" '
+                select(.vers == $version) |
+                if .yanked then error("crate version was yanked") else .cksum end
+              ' "$index" ;;
+              *) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 1 ;;
+            esac
+          }
+
           for crate in grad-sdk grad-core grad-runtime grad-cli; do
-            checksum=$(curl --fail --silent --show-error --retry 3 "https://index.crates.io/gr/ad/$crate" |
-              jq -r --arg version "$version" 'select(.vers == $version and .yanked == false) | .cksum')
+            checksum=$(published_checksum "$crate")
             if [[ -z "$checksum" ]]; then
-              cargo publish --locked --allow-dirty -p "$crate"
-            else
-              cargo package --locked --allow-dirty --no-verify -p "$crate"
-              echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
+              if cargo publish --locked --allow-dirty -p "$crate"; then
+                continue
+              fi
+              # A concurrent upload or a stale index can race the first check.
+              checksum=$(published_checksum "$crate")
+              [[ -n "$checksum" ]] || exit 1
             fi
+            cargo package --locked --allow-dirty --no-verify -p "$crate"
+            echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
           done
 
   go:

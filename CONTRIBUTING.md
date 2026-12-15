@@ -201,7 +201,9 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
    Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
-2. For a crate's first release, publish it from the merged commit before tagging. Use the pinned Rust toolchain, copy `LICENSE` into the crate directory as the workflow does, and run `cargo publish --locked --allow-dirty -p <crate>` with a temporary `publish-new` token. Configure Trusted Publishing for subsequent versions. The release job verifies the checksum of each already published crate against the tagged source.
+2. For a crate's first release, publish it before tagging. Use a fresh Linux clone with LF line endings (`git clone -c core.autocrlf=false https://github.com/Gradiated/grad.git`) at the exact merged commit you will tag. Use the Rust toolchain pinned in `mise.toml` and check that `git status --porcelain` is empty. The only local change should be the copy of `LICENSE` in the crate directory, as in the release workflow.
+
+   Run `cargo publish --locked --allow-dirty -p <crate> --dry-run` and inspect the generated `.crate` under `target/package/tmp-crate/`. Then repeat without `--dry-run` using a temporary `publish-new` token. Wait for the version to appear in the crates.io index before tagging. The release job verifies the checksum of each already published crate against the tagged source. Configure Trusted Publishing for subsequent versions.
 
 3. Fetch `main`, then tag the commit that landed for the release PR and push the tag:
 
