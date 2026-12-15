@@ -72,18 +72,20 @@ async fn legacy_worker(dir: &Path) -> bool {
     else {
         return false;
     };
-    // Framework Python may re-exec under a different interpreter path.
-    // The PID is only used to wait, never to signal a process.
-    tokio::process::Command::new("/bin/ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+    // Framework Python can change its executable path. The launch cwd
+    // identifies the project even after a re-exec. Never signal this PID.
+    let source = dir.join("source");
+    #[cfg(target_os = "macos")]
+    return tokio::process::Command::new("/usr/sbin/lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-t", "--"])
+        .arg(source)
         .output()
         .await
-        .is_ok_and(|out| {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .ends_with(" -m grad_trainer.worker")
-        })
+        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
+
+    #[cfg(not(target_os = "macos"))]
+    fs::canonicalize(source)
+        .is_ok_and(|cwd| fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|path| path == cwd))
 }
 
 async fn drain(dir: &Path) -> CliResult {
@@ -149,8 +151,6 @@ pub(super) async fn metal(
     let mut copy = compose(args, files);
     copy.args(["cp", "grad-trainer:/app/."]);
     prepare_metal(&dir, copy, &uv).await?;
-    // A stale PID from a previous boot must not satisfy the new handshake.
-    fs::write(dir.join("active"), "")?;
     let generation = new_key(&identity);
     fs::write(&marker, &generation)?;
     let log = fs::File::create(dir.join("trainer.log"))?;
@@ -175,12 +175,7 @@ pub(super) async fn metal(
         .stderr(log)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    // Accept either a held readiness lock or this child's PID, including
-    // locally built images from before the lock was introduced.
-    while !alive(&dir)
-        && !fs::read_to_string(dir.join("active"))
-            .is_ok_and(|raw| raw.trim() == child.id().to_string())
-    {
+    while !alive(&dir) {
         let exited = child.try_wait()?.is_some();
         if exited || Instant::now() >= deadline {
             if !exited {
@@ -225,6 +220,13 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
             "mps_source",
             "Trainer image lacks native Metal support",
         ));
+    }
+    // Protocol 1 requires both a readiness lock and bounded shutdown.
+    if !fs::read_to_string(source.join("grad_trainer/LOCAL_WORKER_PROTOCOL"))
+        .is_ok_and(|version| version.trim() == "1")
+    {
+        return Err(CliError::general("mps_protocol",
+            "Incompatible Metal worker. Use a trainer image matching this CLI (local worker protocol 1)."));
     }
     let python = dir.join("venv/bin/python");
     let mut setup = Vec::new();
@@ -417,22 +419,29 @@ fi
     assert!(prepare_metal(&dir, old, &uv).await.is_err());
     let mut copy = tokio::process::Command::new("sh");
     copy.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py""#, "copy"]);
-    prepare_metal(&dir, copy, &uv).await.unwrap();
+    assert!(prepare_metal(&dir, copy, &uv).await.is_err());
+    assert!(!dir.join("venv").exists());
+    let mut compatible = tokio::process::Command::new("sh");
+    compatible.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py" && echo 1 > "$1/grad_trainer/LOCAL_WORKER_PROTOCOL""#, "copy"]);
+    prepare_metal(&dir, compatible, &uv).await.unwrap();
     let marker = dir.join("generation");
     fs::write(&marker, "active").unwrap();
     let active = dir.join("active");
     fs::write(&active, std::process::id().to_string()).unwrap();
     assert!(!alive(&dir));
     assert!(!legacy_worker(&dir).await);
-    // Simulate the command line left by a PID-only build.
-    use std::os::unix::process::CommandExt;
+    // Even an identical command in another project's directory must not block shutdown.
     let mut old = std::process::Command::new("/bin/cat")
-        .arg0("/Python.app/Contents/MacOS/Python -m grad_trainer.worker")
+        .current_dir(&source)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     fs::write(&active, old.id().to_string()).unwrap();
     assert!(legacy_worker(&dir).await);
+    let other = dir.join("other");
+    fs::create_dir_all(other.join("source")).unwrap();
+    fs::copy(&active, other.join("active")).unwrap();
+    assert!(!legacy_worker(&other).await);
     old.wait().unwrap();
     assert!(!legacy_worker(&dir).await);
     let lock = fs::File::open(&active).unwrap();
@@ -465,7 +474,8 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
               *"ps -q"*) echo container ;;
               *"cp "*) for dest do :; done
                 mkdir -p "$dest/grad_trainer"
-                touch "$dest/requirements-mps.lock" "$dest/grad_trainer/devices.py" ;;
+                touch "$dest/requirements-mps.lock" "$dest/grad_trainer/devices.py"
+                echo 1 > "$dest/grad_trainer/LOCAL_WORKER_PROTOCOL" ;;
               *) exit 1 ;;
             esac"#,
             ),

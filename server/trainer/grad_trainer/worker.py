@@ -2073,9 +2073,12 @@ def configure_device(worker: TrainerWorker) -> None:
         worker.device_caps.append("local_cpu_fallback")
 
 
+# LOCAL_WORKER_PROTOCOL 1: hold the readiness lock while serving and exit
+# within the CLI drain timeout when the generation or parent disappears.
 def lock_local_worker(marker: str) -> BinaryIO:
     active = Path(marker).with_name("active").open("ab")
     fcntl.flock(active, fcntl.LOCK_EX)
+    active.truncate(0)  # Clear any stale pre-lock PID only after taking ownership.
     return active
 
 
