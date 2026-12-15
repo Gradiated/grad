@@ -33,10 +33,12 @@ RUN useradd --create-home --uid 10001 grad \
 WORKDIR /app
 COPY requirements-rocm.lock ./
 RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements-rocm.lock
+RUN apt-get update -qq && apt-get install -y --no-install-recommends libatomic1 libnuma1 libdrm2 libgomp1 && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
 RUN pip install --no-cache-dir --no-deps .
 USER 10001:10001
+RUN python -c "import torch, grad_trainer.worker, transformers, peft; assert torch.version.hip"
 CMD ["grad-trainer"]
 
 FROM nvidia/cuda:13.4.3-runtime-ubuntu24.04@sha256:f58bd7a0701fae3a2160f22e1d451b77b349bd9ef83dad76f5529aa413c149a8 AS gpu
