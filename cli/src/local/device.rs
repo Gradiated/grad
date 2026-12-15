@@ -53,8 +53,9 @@ fn alive(_: &Path) -> bool {
     false
 }
 
-pub(super) fn native_running(args: &ComposeArgs) -> CliResult<bool> {
-    Ok(alive(&directory(args)?))
+pub(super) async fn native_running(args: &ComposeArgs) -> CliResult<bool> {
+    let dir = directory(args)?;
+    Ok(alive(&dir) || legacy_worker(&dir).await)
 }
 
 pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
@@ -63,7 +64,7 @@ pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
 
 // Pre-lock builds wrote a PID. Only wait for this project's worker,
 // since a stale PID can belong to a different process after a reboot.
-fn legacy_worker(dir: &Path) -> bool {
+async fn legacy_worker(dir: &Path) -> bool {
     let Some(pid) = fs::read_to_string(dir.join("active"))
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -71,15 +72,17 @@ fn legacy_worker(dir: &Path) -> bool {
     else {
         return false;
     };
-    let expected = format!(
-        "{} -m grad_trainer.worker",
-        dir.join("venv/bin/python").display()
-    );
-    std::process::Command::new("/bin/ps")
+    // Framework Python may re-exec under a different interpreter path.
+    // The PID is only used to wait, never to signal a process.
+    tokio::process::Command::new("/bin/ps")
         .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .output()
+        .await
         .is_ok_and(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == expected
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .ends_with(" -m grad_trainer.worker")
         })
 }
 
@@ -89,7 +92,7 @@ async fn drain(dir: &Path) -> CliResult {
         fs::remove_file(path)?;
     }
     let deadline = Instant::now() + Duration::from_secs(40);
-    while alive(dir) || legacy_worker(dir) {
+    while alive(dir) || legacy_worker(dir).await {
         if Instant::now() >= deadline {
             return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Check {} before stopping the stack.", dir.join("trainer.log").display())));
         }
@@ -137,13 +140,17 @@ pub(super) async fn metal(
         ports.s3
     );
     let marker = dir.join("generation");
-    if alive(&dir) && fs::read_to_string(&marker).is_ok_and(|value| value.starts_with(&identity)) {
+    if native_running(args).await?
+        && fs::read_to_string(&marker).is_ok_and(|value| value.starts_with(&identity))
+    {
         return Ok(());
     }
     drain(&dir).await?;
     let mut copy = compose(args, files);
     copy.args(["cp", "grad-trainer:/app/."]);
     prepare_metal(&dir, copy, &uv).await?;
+    // A stale PID from a previous boot must not satisfy the new handshake.
+    fs::write(dir.join("active"), "")?;
     let generation = new_key(&identity);
     fs::write(&marker, &generation)?;
     let log = fs::File::create(dir.join("trainer.log"))?;
@@ -168,7 +175,12 @@ pub(super) async fn metal(
         .stderr(log)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !alive(&dir) {
+    // Accept either a held readiness lock or this child's PID, including
+    // locally built images from before the lock was introduced.
+    while !alive(&dir)
+        && !fs::read_to_string(dir.join("active"))
+            .is_ok_and(|raw| raw.trim() == child.id().to_string())
+    {
         let exited = child.try_wait()?.is_some();
         if exited || Instant::now() >= deadline {
             if !exited {
@@ -230,9 +242,8 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
     let mut probe = tokio::process::Command::new(&python);
     probe
         .current_dir(&source)
-        // Older images wrote a PID instead of holding the readiness lock.
         .env_remove("PYTHONPATH")
-        .args(["-c", "from grad_trainer.worker import lock_local_worker; from grad_trainer.devices import select; select('mps')"]);
+        .args(["-m", "grad_trainer.devices", "mps"]);
     setup.push(probe);
     for mut cmd in setup {
         if !cmd.stdout(Stdio::null()).status().await?.success() {
@@ -348,7 +359,16 @@ pub(super) async fn docker(
     if result.is_err() {
         let _ = fs::remove_file(staged);
     }
-    if path.is_file() {
+    // Only attach a previous overlay if the previous worker is still up.
+    if result.is_ok()
+        || (path.is_file()
+            && compose_all(args, files)
+                .envs(env.iter().cloned())
+                .args(["ps", "--status", "running", "-q", "grad-trainer-gpu"])
+                .output()
+                .await
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty()))
+    {
         files.push(path);
     }
     result
@@ -403,21 +423,18 @@ fi
     let active = dir.join("active");
     fs::write(&active, std::process::id().to_string()).unwrap();
     assert!(!alive(&dir));
-    assert!(!legacy_worker(&dir));
+    assert!(!legacy_worker(&dir).await);
     // Simulate the command line left by a PID-only build.
     use std::os::unix::process::CommandExt;
     let mut old = std::process::Command::new("/bin/cat")
-        .arg0(format!(
-            "{} -m grad_trainer.worker",
-            dir.join("venv/bin/python").display()
-        ))
+        .arg0("/Python.app/Contents/MacOS/Python -m grad_trainer.worker")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     fs::write(&active, old.id().to_string()).unwrap();
-    assert!(legacy_worker(&dir));
+    assert!(legacy_worker(&dir).await);
     old.wait().unwrap();
-    assert!(!legacy_worker(&dir));
+    assert!(!legacy_worker(&dir).await);
     let lock = fs::File::open(&active).unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     assert!(alive(&dir));
@@ -461,9 +478,7 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
             ),
             (
                 "worker",
-                r#"if [ "$1" = -c ]; then
-              case "$2" in *lock_local_worker*) exit 0 ;; *) exit 1 ;; esac
-            fi
+                r#"[ "$2" = grad_trainer.devices ] && exit 0
             test "$2" = grad_trainer.worker
             test "$GRAD_TRAINER_DEVICE" = mps
             test "$GRAD_WORKER_KINDS" = train
@@ -473,8 +488,8 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
 import fcntl, os, pathlib, time
 marker = pathlib.Path(os.environ["GRAD_LOCAL_WORKER_MARKER"])
 with marker.with_name("active").open("w") as f:
+    marker.with_name("test-pid").write_text(str(os.getpid()))
     fcntl.flock(f, fcntl.LOCK_EX)
-    print(os.getpid(), file=f, flush=True)
     for _ in range(200):
         if not marker.exists(): break
         time.sleep(0.05)
@@ -504,12 +519,12 @@ with marker.with_name("active").open("w") as f:
         project_name: "test".into(),
     };
     let keys = ensure_keys("local", "http://localhost").unwrap();
-    let pid = directory(&args).unwrap().join("active");
+    let pid = directory(&args).unwrap().join("test-pid");
     metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     let first = fs::read_to_string(&pid).unwrap();
     metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     assert_eq!(fs::read_to_string(&pid).unwrap(), first);
-    assert!(native_running(&args).unwrap());
+    assert!(native_running(&args).await.unwrap());
     stop_native(&args).await.unwrap();
-    assert!(!native_running(&args).unwrap());
+    assert!(!native_running(&args).await.unwrap());
 }

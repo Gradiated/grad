@@ -560,7 +560,7 @@ async fn run_mprocs(
     let config = data_dir()?.join(format!("mprocs-{}.yaml", args.project_name));
     std::fs::write(
         &config,
-        mprocs_config(&grad, args, files, device::native_running(args)?),
+        mprocs_config(&grad, args, files, device::native_running(args).await?),
     )
     .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
     let status = tokio::process::Command::new(mprocs)
