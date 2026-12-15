@@ -267,7 +267,8 @@ export class Dataset {
   }
 }
 
-const jsonSize = (value: unknown): number => JSON.stringify(value).length;
+const jsonEncoder = new TextEncoder();
+const jsonSize = (value: unknown): number => jsonEncoder.encode(JSON.stringify(value)).byteLength;
 
 async function* iterate<T>(source: Iterable<T> | AsyncIterable<T>): AsyncGenerator<T> {
   yield* source as AsyncIterable<T>;
