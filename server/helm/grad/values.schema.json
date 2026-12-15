@@ -872,6 +872,16 @@
             "tag"
           ]
         },
+        "supplementalGroups": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+        },
+        "gpuResource": {
+          "type": "string",
+          "enum": ["nvidia.com/gpu", "amd.com/gpu"],
+          "description": "GPU device plugin resource for requests and limits. Match the trainer image to this resource."
+        },
         "gpuCount": {
           "type": "integer",
           "minimum": 0,

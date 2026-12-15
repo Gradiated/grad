@@ -100,6 +100,7 @@ export const createTelemetrySampler = (
       metrics.fairShareWait.set({ kind }, q?.fair_share_wait_seconds ?? 0);
     }
     metrics.jobsUnfit.set(snap.unfit);
+    metrics.portableSftGb.set(snap.portableSftGb ?? 0);
 
     if (options.workspaceLabel) {
       metrics.workspaceJobs.reset();

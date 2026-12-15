@@ -107,7 +107,7 @@ pub fn run(out: &Out, request: serde_json::Value) -> CliResult {
             ("learning rate", config["lr"].to_string()),
         ];
         if let Some(memory) = device["memory_gib"].as_f64() {
-            rows.push(("GPU memory", format!("{memory:.1} GiB total")));
+            rows.push(("GPU memory", format!("{memory:.1} GiB capacity")));
             if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
                 rows.push(("estimated minimum", format!("{needed} GiB")));
             }

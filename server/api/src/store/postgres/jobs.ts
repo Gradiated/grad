@@ -1,3 +1,4 @@
+import { portableModels, portableRun } from "./portable.js";
 import type { NotifyBus, WorkerPresence } from "../../cache/index.js";
 import { addSeconds, type Clock } from "../../clock.js";
 import { queueLimit, workspaceInactive } from "../../errors.js";
@@ -7,7 +8,10 @@ import {
   metrics,
   PREEMPTION_LIMIT_MARK,
 } from "../../telemetry/metrics.js";
-import { WORKER_CAPABILITIES as CAPABILITIES } from "../../contracts.js";
+import {
+  CPU_TRAINABLE_GB,
+  WORKER_CAPABILITIES as CAPABILITIES,
+} from "../../contracts.js";
 import { currentTraceparent } from "../../telemetry/tracing.js";
 import type {
   IdempotencyInput,
@@ -331,7 +335,16 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
  */
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
-  `(${j}.kind NOT IN ('train', 'eval', 'dataset')
+  `('portable_sft_v1' <> ALL(${caps}::text[]) OR ${j}.kind IN ('import', 'dataset') OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
+   AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) >
+        CASE WHEN ${j}.min_gpu_memory_gb <= ${CPU_TRAINABLE_GB}
+          THEN ($9::float8[])[1] ELSE ($9::float8[])[2] END)
+   AND (${j}.kind <> 'train' OR NOT EXISTS (
+      SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean, busy boolean)
+      WHERE (NOT gpu.busy OR ${j}.min_gpu_memory_gb IS NULL OR ${j}.min_gpu_memory_gb > ${CPU_TRAINABLE_GB})
+        AND ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
+        AND (NOT gpu.portable OR ${portableRun(j, "$10")})))
+   AND (${j}.kind NOT IN ('train', 'eval', 'dataset')
      OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
    AND (${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
      OR ('${CAPABILITIES.sourceMergeSync}' = ANY(${caps}::text[])
@@ -476,6 +489,41 @@ export const createJobRepository = (
           )
         : null;
 
+    const fallback = capabilities?.includes("local_cpu_fallback");
+    // Only a known CPU-sized job can bypass a busy compatible GPU.
+    const leased =
+      fallback && (kinds.includes("train") || kinds.includes("trainer"))
+        ? await listLeasedWorkerIds(db, now)
+        : new Set<string>();
+    const training =
+      fallback && kinds.includes("train")
+        ? (await workers.listOnline("train", now))
+            .filter(
+              (w) =>
+                w.gpuMemoryGb !== null &&
+                w.capabilities?.includes(CAPABILITIES.datasetProviderSnapshots),
+            )
+            .map((w) => ({
+              memory: w.gpuMemoryGb,
+              busy: leased.has(w.id),
+              recipes: w.recipes,
+              portable: w.capabilities?.includes("portable_sft_v1"),
+            }))
+        : [];
+    let idleMemory = -1;
+    let onlineMemory = -1;
+    if (fallback && kinds.includes("trainer")) {
+      for (const w of await workers.listOnline("trainer", now)) {
+        if (
+          w.capabilities?.includes("portable_sft_v1") ||
+          w.gpuMemoryGb === null
+        )
+          continue;
+        onlineMemory = Math.max(onlineMemory, w.gpuMemoryGb);
+        if (!leased.has(w.id)) idleMemory = Math.max(idleMemory, w.gpuMemoryGb);
+      }
+    }
+
     const params = [
       [...kinds],
       recipes ? [...recipes] : null,
@@ -484,6 +532,9 @@ export const createJobRepository = (
       smallestOnlineGpuGb,
       [...(capabilities ?? [])],
       now.toISOString(),
+      JSON.stringify(training),
+      [idleMemory, onlineMemory],
+      portableModels(),
     ];
     const kindsKey = [...kinds].sort().join(",");
     // A poll that would claim nothing (an empty queue, or every queued job
@@ -515,8 +566,8 @@ export const createJobRepository = (
                FOR UPDATE SKIP LOCKED
              )
              UPDATE grad_jobs
-             SET status = 'running', attempt = attempt + 1, worker_id = $8, worker_key = $9,
-                 lease_expires_at = $10::timestamptz, lease_seconds = $11, updated_at = $7::timestamptz,
+             SET status = 'running', attempt = attempt + 1, worker_id = $11, worker_key = $12,
+                 lease_expires_at = $13::timestamptz, lease_seconds = $14, updated_at = $7::timestamptz,
                  billed_through = 0, billed_cost = 0, billed_at = $7::timestamptz,
                  payload = payload - '${WAITING_MARK}'
              WHERE id = (SELECT id FROM locked)
@@ -750,7 +801,7 @@ export const createJobRepository = (
     ).map((r) => toJob(r)),
   seeWorker: (worker) => workers.seeWorker(worker),
   touchWorker: (id, now) => workers.touchWorker(id, now),
-  queueSnapshot: async (kind, ids, now) => {
+  queueSnapshot: async (kind, ids, now, sftModel) => {
     const shares = await db.query(
       `SELECT workspace_id,
               count(*) FILTER (WHERE status = 'queued' AND waiting_on IS NULL)::int AS queued,
@@ -760,21 +811,25 @@ export const createJobRepository = (
        GROUP BY workspace_id`,
       [kind],
     );
+    const leasedWorkerIds = await listLeasedWorkerIds(db, now);
+    const online = await workers.listOnline(kind, now, leasedWorkerIds);
+    const portable = online
+      .filter((w) => w.capabilities?.includes("portable_sft_v1"))
+      .map((w) => w.gpuMemoryGb);
+    const models = portable.length ? portableModels() : [];
     const ranks =
       ids.length === 0
         ? []
         : await db.query(
-            `SELECT j.id, (
+            `SELECT j.id, ${models.length ? portableRun("j", "$2") : "false"} AS portable, (
                SELECT count(*)::int FROM grad_jobs o
                WHERE o.kind = j.kind AND o.status = 'queued' AND o.waiting_on IS NULL
                  AND o.workspace_id = j.workspace_id
                  AND (o.created_at, o.id COLLATE "C") < (j.created_at, j.id COLLATE "C")
              ) AS rank
              FROM grad_jobs j WHERE j.id = ANY($1::text[])`,
-            [[...ids]],
+            models.length ? [[...ids], models] : [[...ids]],
           );
-    const leasedWorkerIds = await listLeasedWorkerIds(db, now);
-    const online = await workers.listOnline(kind, now, leasedWorkerIds);
 
     return {
       shares: shares.map((r) => ({
@@ -789,7 +844,16 @@ export const createJobRepository = (
       ranks: Object.fromEntries(
         ranks.map((r) => [String(r.id), Number(r.rank)]),
       ),
-      workerGpus: online.map((w) => w.gpuMemoryGb),
+      portableGpusByJob: Object.fromEntries(
+        ranks.filter((r) => r.portable).map((r) => [String(r.id), portable]),
+      ),
+      workerGpus: online
+        .filter(
+          (w) =>
+            !w.capabilities?.includes("portable_sft_v1") ||
+            (sftModel && models.includes(sftModel)),
+        )
+        .map((w) => w.gpuMemoryGb),
       cpuWorkers: online.filter((w) => w.device === "cpu").length,
     };
   },

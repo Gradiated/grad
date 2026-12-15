@@ -41,6 +41,7 @@ export const TINY_MODELS_JSON = JSON.stringify([
   },
   {
     id: "test/tiny-qwen3-teacher",
+    min_gpu_memory_gb: 1,
     hf_repo: null,
     family: "llm",
     adapters: ["lora", "prefix_kv"],

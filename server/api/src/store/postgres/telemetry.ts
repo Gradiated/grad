@@ -1,3 +1,4 @@
+import { portableModels, portableRun } from "./portable.js";
 import type { WorkerPresence } from "../../cache/index.js";
 import type { TelemetryRepository, TelemetrySnapshot } from "../types.js";
 import type { Db } from "./db.js";
@@ -158,12 +159,18 @@ export const createTelemetryRepository = (
       [at, caps],
     );
 
-    const leasedWorkers = new Set(leased.map((r) => r.worker_id));
-    const onlineTrain = await workerPresence.listOnline(
-      "train",
-      now,
-      leasedWorkers,
+    // A mixed queue cannot safely trigger a portable-only overflow worker.
+    const [portable] = await db.query(
+      `SELECT CASE WHEN bool_and(j.kind = 'train' AND ${portableRun("j", "$1")})
+         THEN greatest(1, max(j.min_gpu_memory_gb)) ELSE 0 END AS required
+       FROM grad_jobs j WHERE j.kind IN ('train','trainer') AND j.status = 'queued' AND j.waiting_on IS NULL`,
+      [portableModels()],
     );
+
+    const leasedWorkers = new Set(leased.map((r) => r.worker_id));
+    const onlineTrain = (
+      await workerPresence.listOnline("train", now, leasedWorkers)
+    ).filter((w) => !w.capabilities?.includes("portable_sft_v1"));
     let unfit = 0;
     if (
       onlineTrain.length > 0 &&
@@ -226,6 +233,7 @@ export const createTelemetryRepository = (
         fair_share_wait_seconds: r.wait === null ? null : num(r.wait),
       })),
       unfit,
+      portableSftGb: num(portable?.required),
     };
   },
 });

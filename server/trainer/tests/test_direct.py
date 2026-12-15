@@ -15,7 +15,7 @@ from grad_trainer.bundles import bundle_run, read_artifact_bundle
 from grad_trainer import direct, placement
 from grad_trainer.exporter import export
 from grad_trainer.runner_types import RunOutput
-from grad_trainer.worker import ProtocolClient
+from grad_trainer.devices import Device as Hardware
 
 
 class DirectTests(TempDirCase):
@@ -131,16 +131,6 @@ class DirectTests(TempDirCase):
             self.assertEqual(plan["device"]["id"], "cpu")
         load.assert_called_once_with("owner/data", revision="rev", split="train")
 
-    def test_host_worker_uses_published_storage_port(self):
-        client = ProtocolClient("http://127.0.0.1:18787", None)
-        client.local_s3_port = 18786
-        with patch.object(client._opener, "open") as send:
-            client._open("GET", "http://seaweedfs:8333/grad/sample")
-            request = send.call_args.args[0]
-            self.assertEqual(request.full_url, "http://127.0.0.1:18786/grad/sample")
-            self.assertEqual(request.get_header("Host"), "seaweedfs:8333")
-            self.assertIsNone(request.get_header("Authorization"))
-
 
 class PlacementTests(TempDirCase):
     def test_cpu_disables_worker_auto_probe(self):
@@ -148,27 +138,17 @@ class PlacementTests(TempDirCase):
             cpu = placement.resolve_device("cpu")
             cpu.activate()
             self.assertTrue(cpu.name)
-            self.assertEqual(os.environ["GRAD_WORKER_GPU"], "none")
+            self.assertNotIn("GRAD_WORKER_GPU", os.environ)
             self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "")
 
-    def test_cuda_uses_logical_device_for_training_and_worker_claim(self):
-        cuda = Mock()
-        cuda.device_count.return_value = 2
-        cuda.get_device_properties.return_value = types.SimpleNamespace(name="fixture GPU", total_memory=24 * 2**30)
-        with (
-            patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=cuda)}),
-            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,2"}),
-        ):
-            device = placement.resolve_device("cuda:1")
+    def test_portable_device_preserves_backend_and_logical_index(self):
+        gpu = Hardware("rocm", "cuda:1", "fixture GPU", 24 * 2**30)
+        with patch("grad_trainer.placement.select", return_value=gpu), patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,2"}):
+            device = placement.resolve_device("rocm:1")
             device.activate()
-            cuda.set_device.assert_called_once_with(1)
-            cuda.get_device_properties.assert_called_once_with(1)
             self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3,2")
-            self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cuda:1")
-            self.assertEqual(json.loads(os.environ["GRAD_WORKER_GPU"]), {"name": "fixture GPU", "memory_gb": 24})
-            self.assertEqual(placement.resolve_device("auto").id, "cuda:0")
-            with self.assertRaisesRegex(ValueError, "unavailable"):
-                placement.resolve_device("cuda:2")
+            self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "rocm:1")
+            self.assertEqual(device.memory_gib, 24)
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
@@ -182,10 +162,10 @@ class PlacementTests(TempDirCase):
         self.assertIn("cuda:1 has 12 GiB", plan["warnings"][-1])
 
     def test_only_auto_falls_back_to_cpu(self):
-        cuda = Mock()
-        cuda.is_available.return_value = False
-        with patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=cuda)}):
+        with patch("grad_trainer.placement.select", return_value=Hardware("cpu", "cpu", "CPU", 0)):
             self.assertEqual(placement.resolve_device("auto").id, "cpu")
-            for name in ("cuda", "cuda:-1", "unknown"):
-                with self.assertRaises(ValueError):
-                    placement.resolve_device(name)
+        with patch("grad_trainer.placement.select", side_effect=RuntimeError("unavailable")):
+            with self.assertRaises(RuntimeError):
+                placement.resolve_device("cuda")
+        with self.assertRaises(ValueError):
+            placement.resolve_device("unknown")

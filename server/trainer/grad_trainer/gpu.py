@@ -54,3 +54,5 @@ def release_gpu_memory() -> None:
     if torch is not None and _cuda_ready(torch):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
+    elif torch is not None and getattr(torch, "mps", None) and torch.backends.mps.is_available():
+        torch.mps.empty_cache()

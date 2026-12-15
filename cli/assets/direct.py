@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -60,20 +61,28 @@ def launch():
     ]
     device = os.environ.get("GRAD_TRAINER_DEVICE") or "auto"
     custom = os.environ.get("GRAD_TRAINER_PYTHON")
-    if device == "auto" and not custom and not shutil.which("nvidia-smi"):
-        device = "cpu"
+    backend = device.partition(":")[0]
+    if backend == "auto" and not custom:
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            backend = "mps"
+        elif shutil.which("nvidia-smi"):
+            backend = "cuda"
+        elif Path("/dev/kfd").exists():
+            backend = "rocm"
+        else:
+            device = backend = "cpu"
     os.environ["GRAD_TRAINER_DEVICE"] = device
     if custom or (mode == "preview" and device == "cpu"):
         cmd = [sys.executable, *python[1:]]
     else:
-        lock = "gpu" if device != "cpu" and shutil.which("nvidia-smi") else "cpu"
+        lock = {"mps": "mps", "rocm": "rocm", "cuda": "gpu"}.get(backend, "cpu")
         cmd = [
             "uv",
             "run",
             "--no-config",
             "--no-project",
             "--python",
-            "3.12" if lock == "gpu" else "3.13",
+            "3.12" if lock in ("gpu", "rocm") else "3.13",
             "--with-requirements",
             str(trainer / f"requirements-{lock}.lock"),
             *python,

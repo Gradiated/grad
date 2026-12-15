@@ -1297,7 +1297,7 @@ pub struct TrainArgs {
     /// Train synchronously on a local JSONL file or hf:// dataset without a server
     #[arg(long, conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout"])]
     pub direct: bool,
-    /// Training device on this host (auto, cpu, cuda or cuda:N)
+    /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
     #[arg(long, requires = "direct")]
     pub device: Option<String>,
     /// Also export the completed direct run into its run directory
@@ -2599,7 +2599,7 @@ profile follows it. `grad local status` prints the real URLs.")]
         /// Run the training worker on this host in the foreground, keeping the API in Compose
         #[arg(long, conflicts_with_all = ["detach", "no_wait", "json"])]
         native_trainer: bool,
-        /// Training device for the host worker (auto, cpu, cuda or cuda:N)
+        /// Training device for the host worker (auto, cpu, mps, cuda[:N] or rocm[:N])
         #[arg(long, requires = "native_trainer")]
         device: Option<String>,
         /// Start the core services in the background instead of opening mprocs

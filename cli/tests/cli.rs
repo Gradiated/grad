@@ -1192,7 +1192,7 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose
         ],
     );
     expect(&r, 0);
-    for text in ["cuda:1 · Example GPU", "24.0 GiB total", "16 GiB"] {
+    for text in ["cuda:1 · Example GPU", "24.0 GiB capacity", "16 GiB"] {
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
 
@@ -5282,6 +5282,111 @@ fn local_up_moves_off_a_busy_default_port_and_refuses_a_busy_pinned_one() {
 }
 
 #[test]
+fn local_training_devices_preserve_running_containers_and_session_support() {
+    let sb = Sandbox::new("local-devices");
+    let shim = docker_shim(&sb, 0);
+    let up = |device: &str| {
+        let mut cmd = sb.grad(None);
+        cmd.env("GRAD_DOCKER", &shim)
+            .env("GRAD_TRAINER_DEVICE", device);
+        run(cmd, &["local", "up", "--no-wait", "-d"])
+    };
+    expect(&up("cuda:all"), 2);
+    assert!(!sb.path("docker.log").exists());
+    let cuda_up = up("cuda:2");
+    expect(&cuda_up, 0);
+    assert!(cuda_up.stdout.contains("running in the background"));
+    let dir = std::fs::read_dir(sb.path("data/gradiated/local"))
+        .unwrap()
+        .flatten()
+        .map(|item| item.path())
+        .find(|path| path.join("device.yaml").exists())
+        .unwrap();
+    let overlay = dir.join("device.yaml");
+    let cuda = std::fs::read_to_string(&overlay).unwrap();
+    assert!(cuda.contains("train,trainer") && cuda.contains("device_ids: ['2']"));
+    let mut repeat = sb.grad(None);
+    repeat
+        .env("GRAD_DOCKER", &shim)
+        .env("GRAD_TRAINER_DEVICE", "cuda:2");
+    let result = run(repeat, &["--json", "local", "up", "--no-wait", "-d"]);
+    expect(&result, 0);
+    assert_eq!(
+        result.json()["data"]["compose_files"]
+            .as_array()
+            .unwrap()
+            .last(),
+        Some(&serde_json::json!(overlay))
+    );
+    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
+    assert!(!log.contains("stop grad-trainer-gpu"));
+    assert!(log.contains("grad_trainer.devices cuda"));
+    expect(&up("rocm:1"), 0);
+    let rocm = std::fs::read_to_string(&overlay).unwrap();
+    assert!(rocm.contains("amd.com/gpu=1") && !rocm.contains("train,trainer"));
+    expect(&up("cpu"), 0);
+    assert!(!overlay.exists());
+    assert!(std::fs::read_to_string(sb.path("docker.log"))
+        .unwrap()
+        .contains("stop grad-trainer-gpu"));
+    expect(&up("cuda:2"), 0);
+    for (stage, message) in [
+        ("grad_trainer.devices", "probe failed"),
+        ("up -d --no-deps grad-trainer-gpu", "failed to start"),
+    ] {
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\ncase \"$*\" in *'{stage}'*) exit 1 ;; esac\n"),
+        )
+        .unwrap();
+        let failed = up("rocm");
+        assert_ne!(failed.code, 0);
+        assert!(failed.stderr.contains(message), "{}", failed.stderr);
+        assert!(failed
+            .stderr
+            .contains("Core services started in the background"));
+        assert!(failed.stderr.contains("same --project-name and --file"));
+        assert_eq!(std::fs::read_to_string(&overlay).unwrap(), cuda);
+        assert!(!dir.join("device.next.yaml").exists());
+    }
+    // A nonzero Compose exit may leave either the original or a new worker.
+    for (before, after, adopted) in [
+        ("old", "old", false),
+        ("old\nother", "old", false),
+        ("old", "new running unrelated", false),
+        ("old", "new restarting requested", false),
+        ("old", "new running requested", true),
+    ] {
+        let marker = sb.path("up-attempted");
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"config --hash grad-trainer-gpu") echo grad-trainer-gpu requested ;;
+  *"label=com.docker.compose.oneoff=False --filter status=running --filter status=restarting"*)
+    if test -f "{marker}"; then echo "{after}"; else echo "{before}"; fi ;;
+  *"up -d --no-deps grad-trainer-gpu"*) touch "{marker}"; exit 1 ;;
+esac
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        let failed = up("rocm:1");
+        assert_ne!(failed.code, 0);
+        let saved = std::fs::read_to_string(&overlay).unwrap();
+        assert_eq!(saved, if adopted { &rocm } else { &cuda }.as_str());
+        assert!(!dir.join("device.next.yaml").exists());
+    }
+    expect(&up("cuda:-2"), 2);
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(up("mps").stderr.contains("Apple Silicon"));
+    }
+}
+
+#[test]
 fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let srv = api();
     let port = srv.url.rsplit(':').next().unwrap().to_string();
@@ -5294,7 +5399,9 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     )
     .unwrap();
     let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).current_dir("/");
+    c.env("GRAD_DOCKER", &shim)
+        .env("GRAD_TRAINER_DEVICE", "")
+        .current_dir("/");
     let r = run(c, &["local", "up", "--port", &port, "--timeout", "10"]);
     expect(&r, 0);
     assert!(

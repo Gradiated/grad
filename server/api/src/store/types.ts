@@ -513,12 +513,15 @@ export interface QueueSnapshot {
   ranks: Record<string, number>;
   /** GPU memory (GB) of each online worker of the kind (null: a CPU or unreporting worker). */
   workerGpus: (number | null)[];
+  portableGpusByJob?: Record<string, (number | null)[]>;
   /** How many of those workers said they have no GPU (device "cpu"). */
   cpuWorkers: number;
 }
 
 /** What a claiming worker said about itself (grad_workers). */
 interface WorkerSighting {
+  capabilities?: readonly string[] | undefined;
+  recipes?: readonly string[] | undefined;
   id: string;
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
@@ -671,6 +674,7 @@ export interface JobRepository {
     kind: JobKind,
     ids: readonly string[],
     now: Date,
+    sftModel?: string,
   ): Promise<QueueSnapshot>;
   /** Retention: deletes up to `limit` events created before `before`. */
   deleteEventsBefore(before: Date, limit: number): Promise<number>;
@@ -2192,6 +2196,7 @@ export interface TelemetrySnapshot {
   }>;
   /** Queued train jobs no online train worker has the GPU memory for. */
   unfit: number;
+  portableSftGb?: number;
   sources: Array<{
     provider: string;
     count: number;

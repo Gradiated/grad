@@ -6,6 +6,7 @@ import {
 } from "../cloud/gateway.js";
 import { isArtifactRef } from "../continued-training.js";
 import {
+  CPU_TRAINABLE_GB,
   PlanEvalRequestSchema,
   type CheckpointEvalSpec,
   type LoggerSpec,
@@ -64,9 +65,6 @@ const assertFitsTrainer = (
     `Dataset '${name}' is ${(bytes / 1e9).toFixed(1)} GB stored, over the ${maxGb} GB a trainer copies locally (GRAD_TRAIN_MAX_DATASET_GB). Train on a filtered or sampled view: dataset.filter(..., sample={"size": N}) or POST /v1/datasets/${name}/filter.`,
   );
 };
-
-/** Base models up to this much GPU memory (an encoder) train fine on a CPU worker. */
-const CPU_TRAINABLE_GB = 4;
 
 /**
  * A plan reads at most this many records (spread over the version) and
@@ -128,7 +126,7 @@ export const createRunPlanner = (
       20,
     );
     if (active.length > 0) plan.warnings.unshift(sameNameWarning(active));
-    const cpuOnly = await cpuOnlyWarning(plan);
+    const cpuOnly = await cpuOnlyWarning(plan, request.recipe.kind === "sft");
     if (cpuOnly) plan.warnings.push(cpuOnly);
     if (request.recipe.loggers) {
       plan.resolved_config.loggers = await resolveLoggers(workspaceId, request);
@@ -220,6 +218,7 @@ export const createRunPlanner = (
    */
   const cpuOnlyWarning = async (
     plan: PlanRunResponse,
+    sft: boolean,
   ): Promise<string | null> => {
     const need = plan.min_gpu_memory_gb;
     if (need === null || need <= CPU_TRAINABLE_GB) return null;
@@ -227,6 +226,7 @@ export const createRunPlanner = (
       "train",
       [],
       clock.now(),
+      sft ? plan.resolved_config.model : undefined,
     );
     if (workerGpus.length === 0 || cpuWorkers < workerGpus.length) return null;
     const model = plan.resolved_config.model;

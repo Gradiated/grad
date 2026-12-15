@@ -11,6 +11,7 @@ when it is installed and a GPU is present, else from torch's allocator.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -98,6 +99,8 @@ def _nvml() -> Any | None:
 def gpu_stats() -> list[dict[str, float]]:
     """Per-GPU ``{"utilization", "memory_used_bytes"}`` (utilization 0-1, or -1
     when unknown); empty without a GPU."""
+    if os.environ.get("GRAD_TRAINER_DEVICE") == "cpu":
+        return []
     nvml = _nvml()
     if nvml is not None:
         try:
@@ -115,6 +118,8 @@ def gpu_stats() -> list[dict[str, float]]:
     try:
         import torch
 
+        if torch.backends.mps.is_available():
+            return [{"utilization": -1.0, "memory_used_bytes": float(torch.mps.current_allocated_memory())}]
         if not torch.cuda.is_available():
             return []
         return [

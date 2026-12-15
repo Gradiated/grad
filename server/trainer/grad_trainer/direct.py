@@ -121,10 +121,11 @@ def main():
                     print(json.dumps({"device": asdict(device)}), file=stdout)
                     return
                 os.environ.update(
-                    GRAD_SERVER_URL=args["url"], GRAD_WORKER_TOKEN=args.pop("key"), GRAD_WORKER_KINDS="train,trainer"
+                    GRAD_SERVER_URL=args["url"], GRAD_WORKER_TOKEN=args.pop("key"), GRAD_WORKER_KINDS="train,trainer",
+                    GRAD_LOCAL_STORAGE_PORT=str(args["s3_port"]),
                 )
                 print(f"Host trainer on {device.id} · {device.name}", file=sys.stderr)
-                return worker.main(local_s3_port=args["s3_port"])
+                return worker.main()
             if args["action"] == "train":
                 result = train(args, device)
             elif args["action"] == "serve":

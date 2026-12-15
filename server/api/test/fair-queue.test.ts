@@ -42,7 +42,11 @@ describe("fair claims (store)", () => {
   const datasets = new Map<string, string>();
   const queueRun = async (
     ws: string,
-    extra: { minGpuMemoryGb?: number; maxQueued?: number } = {},
+    extra: {
+      minGpuMemoryGb?: number;
+      maxQueued?: number;
+      resolvedConfig?: ResolvedRunConfig;
+    } = {},
   ) => {
     let datasetId = datasets.get(ws);
     if (!datasetId || !(await store.datasets.getById(ws, datasetId))) {
@@ -88,6 +92,112 @@ describe("fair claims (store)", () => {
       maxRunning: caps(8),
       ...extra,
     });
+
+  it("keeps CPU eligible when GPU claims lack dataset or recipe support", async () => {
+    const cpu = {
+      capabilities: ["dataset_provider_snapshots", "local_cpu_fallback"],
+    };
+    const worker = {
+      id: "gpu",
+      kinds: ["train"] as const,
+      device: "gpu" as const,
+      gpuMemoryGb: 24,
+      now: clock.now(),
+    };
+    for (const extra of [
+      {},
+      { capabilities: ["dataset_provider_snapshots"], recipes: ["dpo"] },
+    ]) {
+      await store.jobs.seeWorker({ ...worker, ...extra });
+      const run = await queueRun("ws");
+      expect((await claim("cpu", cpu))?.id).toBe(run.id);
+    }
+    await store.jobs.seeWorker({
+      ...worker,
+      capabilities: ["dataset_provider_snapshots"],
+      recipes: ["sft"],
+    });
+    await queueRun("ws");
+    expect(await claim("cpu", cpu)).toBeNull();
+    const big = await queueRun("ws", { minGpuMemoryGb: 48 });
+    expect((await claim("cpu", cpu))?.id).toBe(big.id);
+  });
+
+  it("allows small local training jobs on CPU while the fitting GPU is leased", async () => {
+    const cpu = {
+      capabilities: ["dataset_provider_snapshots", "local_cpu_fallback"],
+    };
+    await store.jobs.seeWorker({
+      id: "gpu",
+      kinds: ["train"],
+      device: "gpu",
+      gpuMemoryGb: 24,
+      capabilities: ["dataset_provider_snapshots"],
+      now: clock.now(),
+    });
+    const first = await queueRun("ws", { minGpuMemoryGb: 16 });
+    expect((await claim("gpu", { gpuMemoryGb: 24 }))?.id).toBe(first.id);
+    await queueRun("ws", { minGpuMemoryGb: 8 });
+    await queueRun("ws"); // Unknown memory must also wait for the GPU.
+    const small = await queueRun("ws", { minGpuMemoryGb: 4 });
+    expect((await claim("cpu", cpu))?.id).toBe(small.id);
+    expect(await claim("cpu", cpu)).toBeNull();
+  });
+
+  it("reserves only compatible SFT for a live portable worker", async () => {
+    const other = await queueRun("ws");
+    const tiny = await queueRun("ws", {
+      resolvedConfig: { ...config, model: "test/tiny-qwen3" },
+    });
+    const demand = async () =>
+      (await store.telemetry.snapshot(clock.now(), { byWorkspace: false }))
+        .portableSftGb;
+    expect(await demand()).toBe(0);
+    const cpu = {
+      capabilities: ["dataset_provider_snapshots", "local_cpu_fallback"],
+    };
+    await store.jobs.seeWorker({
+      id: "metal",
+      kinds: ["train"],
+      device: "gpu",
+      gpuMemoryGb: 8,
+      capabilities: ["dataset_provider_snapshots", "portable_sft_v1"],
+      now: clock.now(),
+    });
+    const snapshot = await store.jobs.queueSnapshot(
+      "train",
+      [tiny.id, other.id],
+      clock.now(),
+    );
+    expect(snapshot.workerGpus).toEqual([]);
+    expect(snapshot.portableGpusByJob).toEqual({ [tiny.id]: [8] });
+    expect(
+      (
+        await store.jobs.queueSnapshot(
+          "train",
+          [],
+          clock.now(),
+          "test/tiny-qwen3",
+        )
+      ).workerGpus,
+    ).toEqual([8]);
+    expect((await claim("cpu", cpu))?.id).toBe(other.id);
+    expect(await demand()).toBe(1);
+    expect(await claim("cpu", cpu)).toBeNull();
+    expect(
+      (
+        await claim("metal", {
+          gpuMemoryGb: 8,
+          capabilities: ["dataset_provider_snapshots", "portable_sft_v1"],
+        })
+      )?.id,
+    ).toBe(tiny.id);
+    const retry = await queueRun("ws", {
+      resolvedConfig: { ...config, model: "test/tiny-qwen3" },
+    });
+    clock.advanceSeconds(61);
+    expect((await claim("cpu", cpu))?.id).toBe(retry.id);
+  });
 
   const finish = (job: JobRow) =>
     store.jobs.update(job.id, {

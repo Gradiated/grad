@@ -55,10 +55,13 @@ def setup_torch(seed: int) -> None:
 
 
 def pick_device() -> torch.device:
-    forced = os.environ.get("GRAD_TRAINER_DEVICE")
-    if forced:
-        return torch.device(forced)
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from ..devices import select
+
+    return torch.device(select(os.environ.get("GRAD_TRAINER_DEVICE") or "auto").target)
+
+
+def nvidia(device: torch.device) -> bool:
+    return device.type == "cuda" and not torch.version.hip
 
 
 def pick_dtype(device: torch.device) -> torch.dtype:
@@ -201,7 +204,7 @@ VARLEN_ATTENTION = "grad_varlen"
 def use_varlen(device: torch.device) -> bool:
     """Packed batches use varlen flash attention on CUDA; CPU (and ``GRAD_TRAINER_VARLEN=0``)
     trains padded rows."""
-    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or device.type != "cuda":
+    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not nvidia(device):
         return False
     try:
         from torch.nn.attention.varlen import varlen_attn  # noqa: F401
@@ -237,7 +240,7 @@ def varlen_attention(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, sliding_window=sliding_window, **kwargs
         )
     q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [T, H, D]
-    if q.is_cuda and q.shape[-1] <= 256:
+    if q.is_cuda and not torch.version.hip and q.shape[-1] <= 256:
         from torch.nn.attention.varlen import varlen_attn
 
         cu = cu_seq_lens_q.to(device=q.device, dtype=torch.int32)
@@ -458,7 +461,7 @@ def load_lora(
 def use_gradient_checkpointing(spec: TrainSpec, device: torch.device) -> bool:
     value = spec.raw.get("gradient_checkpointing", "auto")
     if value == "auto":
-        return device.type == "cuda"
+        return nvidia(device)
     return bool(value)
 
 
@@ -514,6 +517,10 @@ def rng_state() -> dict[str, Any]:
     state: dict[str, Any] = {"torch": torch.get_rng_state(), "python": random.getstate()}
     if torch.cuda.is_available():
         state["cuda"] = torch.cuda.get_rng_state_all()
+    elif torch.backends.mps.is_available():
+        state["mps"] = torch.mps.get_rng_state()
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        state["xpu"] = torch.xpu.get_rng_state_all()
     return state
 
 
@@ -522,6 +529,10 @@ def set_rng_state(state: dict[str, Any]) -> None:
     random.setstate(state["python"])
     if "cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(state["cuda"])
+    if "mps" in state and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(state["mps"])
+    if "xpu" in state and hasattr(torch, "xpu") and torch.xpu.is_available():
+        torch.xpu.set_rng_state_all(state["xpu"])
 
 
 def to_cpu(value: Any) -> Any:
