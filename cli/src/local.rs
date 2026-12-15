@@ -1641,20 +1641,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A port the OS just handed out, now free again.
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     #[test]
     fn a_busy_port_falls_back_unless_pinned_or_ours() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let taken_port = listener.local_addr().unwrap().port();
-        let spare = free_port();
+        // Each bind to port zero asks the OS for an available port. Reusing
+        // a released port number races other tests binding loopback sockets.
+        let spare = 0;
         assert!(port_free(spare) && !port_free(taken_port));
         // Free: kept. Busy: the first usable fallback.
         assert_eq!(pick_port("API", spare, None, [], &[], &[]).unwrap(), spare);
