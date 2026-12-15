@@ -138,6 +138,7 @@ describe("fair claims (store)", () => {
     const first = await queueRun("ws", { minGpuMemoryGb: 16 });
     expect((await claim("gpu", { gpuMemoryGb: 24 }))?.id).toBe(first.id);
     await queueRun("ws", { minGpuMemoryGb: 8 });
+    await queueRun("ws"); // Unknown memory must also wait for the GPU.
     const small = await queueRun("ws", { minGpuMemoryGb: 4 });
     expect((await claim("cpu", cpu))?.id).toBe(small.id);
     expect(await claim("cpu", cpu)).toBeNull();

@@ -337,11 +337,11 @@ const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
   `('portable_sft_v1' <> ALL(${caps}::text[]) OR ${j}.kind IN ('import', 'dataset') OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
    AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) >
-        CASE WHEN coalesce(${j}.min_gpu_memory_gb, 0) <= ${CPU_TRAINABLE_GB}
+        CASE WHEN ${j}.min_gpu_memory_gb <= ${CPU_TRAINABLE_GB}
           THEN ($9::float8[])[1] ELSE ($9::float8[])[2] END)
    AND (${j}.kind <> 'train' OR NOT EXISTS (
       SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean, busy boolean)
-      WHERE (NOT gpu.busy OR coalesce(${j}.min_gpu_memory_gb, 0) > ${CPU_TRAINABLE_GB})
+      WHERE (NOT gpu.busy OR ${j}.min_gpu_memory_gb IS NULL OR ${j}.min_gpu_memory_gb > ${CPU_TRAINABLE_GB})
         AND ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
         AND (NOT gpu.portable OR ${portableRun(j, "$10")})))
    AND (${j}.kind NOT IN ('train', 'eval', 'dataset')
@@ -490,7 +490,7 @@ export const createJobRepository = (
         : null;
 
     const fallback = capabilities?.includes("local_cpu_fallback");
-    // A busy GPU only reserves jobs larger than the local CPU threshold.
+    // Only a known CPU-sized job can bypass a busy compatible GPU.
     const leased =
       fallback && (kinds.includes("train") || kinds.includes("trainer"))
         ? await listLeasedWorkerIds(db, now)

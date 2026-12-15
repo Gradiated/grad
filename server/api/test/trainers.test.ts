@@ -106,7 +106,9 @@ describe("trainers", () => {
     expect(await worker.claim(gpu)).not.toBeNull();
     await create({ model: "qwen/qwen3.5-9b" });
     expect(await cpu.claim(fallback)).toBeNull();
-    await create();
+    await create(); // No memory estimate in the test catalog.
+    expect(await cpu.claim(fallback)).toBeNull();
+    await create({ model: "test/tiny-qwen3-teacher" });
     expect(await cpu.claim(fallback)).not.toBeNull();
   });
 
