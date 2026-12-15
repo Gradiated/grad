@@ -59,6 +59,17 @@ class Devices(unittest.TestCase):
             detect.assert_called_once_with(uuid="GPU-selected")
             self.assertEqual(worker._gpu_info()["memory_gb"], 40)
 
+    @patch.dict(os.environ, GRAD_TRAINER_DEVICE="cuda")
+    @patch("grad_trainer.worker.detect_gpu", return_value={"name": "A100", "memory_gb": 80})
+    def test_mig_claim_never_uses_parent_memory(self, detect):
+        for uuid in ("MIG-slice", "unprefixed"):
+            device = Device("cuda", "cuda:0", "A100 slice", 10 * 2**30, uuid)
+            with patch("grad_trainer.devices.select", return_value=device):
+                worker = worker_from_env({})
+                configure_device(worker)
+                self.assertEqual(worker._gpu_info()["memory_gb"], 10)
+        detect.assert_called_once_with(uuid="unprefixed")
+
     @patch.dict(os.environ, GRAD_TRAINER_DEVICE="rocm")
     @patch("grad_trainer.devices.select", return_value=Device("rocm", "cuda:0", "AMD", 8 * 2**30))
     def test_portable_worker_respects_recipe_restrictions(self, _select):

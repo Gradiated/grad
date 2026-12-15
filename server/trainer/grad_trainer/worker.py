@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import random
 import secrets
@@ -2063,7 +2064,11 @@ def configure_device(worker: TrainerWorker) -> None:
         if worker._gpu is True:
             # Preserve CUDA catalog thresholds using driver capacity. The torch
             # allocator can see less memory than the device's reported total.
-            driver = detect_gpu(uuid=device.cuda_uuid) if device.cuda_uuid else None
+            uuid = device.cuda_uuid
+            driver = detect_gpu(uuid=uuid) if uuid and not uuid.startswith("MIG-") else None
+            # A driver query can return the parent card for an unprefixed slice UUID.
+            if driver and driver["memory_gb"] > math.ceil(device.memory_bytes / 2**30):
+                driver = None
             worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
         if device.backend in portable:

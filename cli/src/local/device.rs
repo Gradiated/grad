@@ -275,7 +275,7 @@ pub(super) async fn gpu_containers(args: &ComposeArgs) -> Option<Vec<(String, St
         .args([
             "ps",
             "--format",
-            r#"{{.ID}} {{.Label "com.docker.compose.config-hash"}}"#,
+            r#"{{.ID}} {{.State}} {{.Label "com.docker.compose.config-hash"}}"#,
             "--filter",
             &format!("label=com.docker.compose.project={}", args.project_name),
             "--filter",
@@ -298,13 +298,49 @@ pub(super) async fn gpu_containers(args: &ComposeArgs) -> Option<Vec<(String, St
             .lines()
             .filter_map(|row| {
                 let mut fields = row.split_whitespace();
-                Some((
-                    fields.next()?.to_owned(),
-                    fields.next().unwrap_or_default().to_owned(),
-                ))
+                let id = fields.next()?;
+                // Restarting containers still need stop controls, but cannot
+                // prove that a reservation works.
+                let hash = match fields.next() {
+                    Some("running") => fields.next().unwrap_or_default(),
+                    _ => "",
+                };
+                Some((id.to_owned(), hash.to_owned()))
             })
             .collect(),
     )
+}
+
+// A mutable tag can point at new local bytes without changing the Compose hash.
+async fn same_local_image(id: &str) -> bool {
+    let inspect = async |args: &[&str]| {
+        let out = tokio::process::Command::new(docker_bin())
+            .args(args)
+            .output()
+            .await
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let Some(container) = inspect(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{.Image}} {{.Config.Image}}",
+        id,
+    ])
+    .await
+    else {
+        return false;
+    };
+    let Some((digest, image)) = container.split_once(' ') else {
+        return false;
+    };
+    inspect(&["image", "inspect", "--format", "{{.Id}}", image])
+        .await
+        .as_deref()
+        == Some(digest)
 }
 
 // Exercise Docker's allocation with the already-local CPU trainer before
@@ -426,9 +462,11 @@ pub(super) async fn docker(
         let hash = String::from_utf8_lossy(&config.stdout);
         let expected = hash.lines().find_map(|line| line.strip_prefix("grad-trainer-gpu "))
             .filter(|value| config.status.success() && !value.is_empty());
-        let reuse = auto && !build
-            && matches!(previous.as_deref(), Some([(_, label)]) if Some(label.as_str()) == expected)
-            && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay);
+        let reuse = match previous.as_deref() {
+            Some([(id, label)]) if auto && !build && Some(label.as_str()) == expected
+                && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay) => same_local_image(id).await,
+            _ => false,
+        };
         if auto && !reuse {
             check_runtime(args, files, env, backend, index).await?;
         }
@@ -597,13 +635,15 @@ async fn auto_checks_runtime_before_probe_and_reuses_running_gpu() {
             &shim,
             r#"#!/bin/sh
 case "$*" in
-  "ps --format"*) if test -f "$HOME/running"; then echo abc123 original; fi ;;
+  "ps --format"*) if test -f "$HOME/running"; then echo abc123 "$(cat "$HOME/running")" original; fi ;;
+  "container inspect "*) echo "sha256:old trainer:main" ;;
+  "image inspect "*) if test -f "$HOME/updated"; then echo sha256:new; else echo sha256:old; fi ;;
   *"config --hash grad-trainer-gpu") echo grad-trainer-gpu "${GRAD_TRAINER_GPU_IMAGE:-original}" ;;
   *"images -q grad-trainer") echo cpu-image ;;
   "run --rm --pull=never"*"--device amd.com/gpu=0 cpu-image -V") test -f "$HOME/ready" ;;
   "run --rm --pull=never"*"--gpus device=0 cpu-image -V") test -f "$HOME/ready" ;;
   *"grad_trainer.devices cuda") echo probe >> "$HOME/probes" ;;
-  *"up -d --no-deps grad-trainer-gpu") touch "$HOME/running" ;;
+  *"up -d --no-deps grad-trainer-gpu") echo running > "$HOME/running" ;;
   *) exit 1 ;;
 esac
 "#,
@@ -637,6 +677,12 @@ esac
     up().await.unwrap();
     fs::remove_file(root.join("ready")).unwrap();
     up().await.unwrap();
+    fs::write(root.join("running"), "restarting").unwrap();
+    assert!(up().await.is_err());
+    fs::write(root.join("running"), "running").unwrap();
+    fs::write(root.join("updated"), "").unwrap();
+    assert!(up().await.is_err());
+    fs::remove_file(root.join("updated")).unwrap();
     fs::write(root.join("ready"), "").unwrap();
     docker(
         &args,

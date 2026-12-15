@@ -5172,8 +5172,9 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
     for (before, after, adopted) in [
         ("old", "old", false),
         ("old\nother", "old", false),
-        ("old", "new unrelated", false),
-        ("old", "new requested", true),
+        ("old", "new running unrelated", false),
+        ("old", "new restarting requested", false),
+        ("old", "new running requested", true),
     ] {
         let marker = sb.path("up-attempted");
         let _ = std::fs::remove_file(&marker);
