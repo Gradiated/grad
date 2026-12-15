@@ -287,7 +287,7 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), text))
 }
 
-async fn check_docker(targeting_local: bool) -> Check {
+async fn check_docker(targeting_local: bool, project: &str) -> Check {
     let docker = std::env::var("GRAD_DOCKER")
         .ok()
         .filter(|s| !s.is_empty())
@@ -327,7 +327,7 @@ async fn check_docker(targeting_local: bool) -> Check {
         &[
             "ps",
             "--filter",
-            "label=com.docker.compose.project=grad-local",
+            &format!("label=com.docker.compose.project={project}"),
             "--format",
             "{{.Names}}",
         ],
@@ -342,7 +342,7 @@ async fn check_docker(targeting_local: bool) -> Check {
         Check::pass(
             "docker",
             format!(
-                "Docker {} · Compose {} · {} grad-local container{} running",
+                "Docker {} · Compose {} · {} {project} container{} running",
                 server_ver,
                 compose_ver,
                 running,
@@ -403,6 +403,7 @@ fn evaluate_host(
     disk_avail_kib: Option<u64>,
     shm_total_kib: Option<u64>,
     gpus: &[String],
+    nvidia: bool,
 ) -> Check {
     let mut parts = Vec::new();
     let mut hints = Vec::new();
@@ -427,7 +428,7 @@ fn evaluate_host(
     if let Some(kib) = shm_total_kib {
         let gib = kib as f64 / (1024.0 * 1024.0);
         parts.push(format!("/dev/shm {:.1} GiB", gib));
-        if !gpus.is_empty() && gib < MIN_GPU_SHM_GIB {
+        if nvidia && gib < MIN_GPU_SHM_GIB {
             hints.push(
                 "Colocated VLLMSampler needs >= 2 GiB /dev/shm; set `GRAD_TRAINER_SHM_SIZE=2g` (or `--shm-size=2g`).".into(),
             );
@@ -447,7 +448,7 @@ fn evaluate_host(
     }
 }
 
-async fn check_host() -> Check {
+async fn check_host(project: &str) -> Check {
     let disk = run_cmd("df", &["-Pk", "."])
         .await
         .filter(|(ok, _)| *ok)
@@ -468,7 +469,7 @@ async fn check_host() -> Check {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "nvidia-smi".into());
-    let gpus = run_cmd(
+    let mut gpus = run_cmd(
         &nvidia_bin,
         &["--query-gpu=name,memory.total", "--format=csv,noheader"],
     )
@@ -477,7 +478,16 @@ async fn check_host() -> Check {
     .map(|(_, out)| parse_nvidia_smi(&out))
     .unwrap_or_default();
 
-    evaluate_host(disk, shm, &gpus)
+    let nvidia = !gpus.is_empty();
+    if crate::local::metal_running(project) {
+        gpus.push("Apple Metal (native trainer running)".into());
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        gpus.push("Apple Silicon (native Metal trainer stopped)".into());
+    }
+    if std::path::Path::new("/dev/kfd").exists() {
+        gpus.push("AMD /dev/kfd detected (ROCm requires CDI)".into());
+    }
+    evaluate_host(disk, shm, &gpus, nvidia)
 }
 
 fn evaluate_python_sdk(found_version: Option<&str>, cli_version: &str) -> Check {
@@ -510,7 +520,7 @@ async fn check_python_sdk() -> Check {
     evaluate_python_sdk(ver.as_deref(), CLI_VERSION)
 }
 
-pub async fn doctor(ctx: &Ctx) -> CliResult {
+pub async fn doctor(ctx: &Ctx, project: &str) -> CliResult {
     let refresh_res = oauth::ensure_fresh_token(ctx).await;
     let client_res = build_doctor_client(ctx);
     let targeting_local = client_res
@@ -520,8 +530,8 @@ pub async fn doctor(ctx: &Ctx) -> CliResult {
     let cfg_check = check_config(&client_res, &refresh_res);
     let (srv_check, docker_check, host_check, py_check) = tokio::join!(
         check_server(&client_res),
-        check_docker(targeting_local),
-        check_host(),
+        check_docker(targeting_local, project),
+        check_host(project),
         check_python_sdk(),
     );
     let checks = vec![cfg_check, srv_check, docker_check, host_check, py_check];
@@ -594,7 +604,7 @@ mod tests {
 
     #[test]
     fn host_warns_on_small_shm_with_gpu_and_low_disk() {
-        let ok = evaluate_host(Some(20 * 1024 * 1024), Some(64 * 1024), &[]);
+        let ok = evaluate_host(Some(20 * 1024 * 1024), Some(64 * 1024), &[], false);
         assert_eq!(ok.status, Status::Pass);
         assert!(ok.detail.contains("CPU-only mode"));
 
@@ -602,6 +612,7 @@ mod tests {
             Some(20 * 1024 * 1024),
             Some(512 * 1024),
             &["NVIDIA L4 (23034 MiB)".into()],
+            true,
         );
         assert_eq!(small_shm.status, Status::Warn);
         assert!(small_shm
@@ -610,7 +621,7 @@ mod tests {
             .unwrap()
             .contains("GRAD_TRAINER_SHM_SIZE=2g"));
 
-        let low_disk = evaluate_host(Some(2 * 1024 * 1024), Some(4 * 1024 * 1024), &[]);
+        let low_disk = evaluate_host(Some(2 * 1024 * 1024), Some(4 * 1024 * 1024), &[], false);
         assert_eq!(low_disk.status, Status::Warn);
         assert!(low_disk
             .hint

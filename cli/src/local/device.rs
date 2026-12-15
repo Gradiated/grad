@@ -9,6 +9,18 @@ pub(super) enum Device {
 }
 
 impl Device {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Cpu => "CPU".into(),
+            Self::Metal => "Metal".into(),
+            Self::Docker {
+                backend: "rocm",
+                index,
+            } => format!("ROCm:{index}"),
+            Self::Docker { index, .. } => format!("CUDA:{index}"),
+        }
+    }
+
     pub(super) fn requested(value: &str) -> CliResult<Self> {
         let (kind, index) = value.split_once(':').unwrap_or((value, "0"));
         match value {
@@ -32,15 +44,19 @@ impl Device {
 }
 
 pub(super) fn directory(args: &ComposeArgs) -> CliResult<PathBuf> {
+    project_directory(&args.project_name)
+}
+
+pub(super) fn project_directory(project: &str) -> CliResult<PathBuf> {
     Ok(data_dir()?.join(format!(
         "trainer-{}",
-        grad_sdk::sha256_hex(args.project_name.as_bytes())
+        grad_sdk::sha256_hex(project.as_bytes())
     )))
 }
 
 // A process-held lock disappears on every exit, including watchdog exits.
 #[cfg(unix)]
-fn alive(dir: &Path) -> bool {
+pub(super) fn alive(dir: &Path) -> bool {
     use rustix::fs::{flock, FlockOperation};
     let Ok(file) = fs::File::open(dir.join("active")) else {
         return false;
@@ -49,7 +65,7 @@ fn alive(dir: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn alive(_: &Path) -> bool {
+pub(super) fn alive(_: &Path) -> bool {
     false
 }
 
@@ -247,11 +263,20 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
             .arg(dir.join("venv"));
         setup.push(venv);
     }
-    let mut sync = tokio::process::Command::new(uv);
-    sync.args(["pip", "sync", "--require-hashes", "--python"])
-        .arg(&python)
-        .arg(source.join("requirements-mps.lock"));
-    setup.push(sync);
+    let lock = source.join("requirements-mps.lock");
+    let digest = grad_sdk::sha256_hex(&fs::read(&lock)?);
+    let stamp = dir.join("venv/.grad-mps-lock");
+    let install = !python.exists() || fs::read_to_string(&stamp).ok().as_ref() != Some(&digest);
+    if install {
+        if stamp.exists() {
+            fs::remove_file(&stamp)?;
+        }
+        let mut sync = tokio::process::Command::new(uv);
+        sync.args(["pip", "sync", "--require-hashes", "--python"])
+            .arg(&python)
+            .arg(lock);
+        setup.push(sync);
+    }
     let mut probe = tokio::process::Command::new(&python);
     probe
         .current_dir(&source)
@@ -259,12 +284,20 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
         .args(["-m", "grad_trainer.devices", "mps"]);
     setup.push(probe);
     for mut cmd in setup {
-        if !cmd.stdout(Stdio::null()).status().await?.success() {
+        let output = cmd.output().await?;
+        if !output.status.success() {
+            let _ = fs::remove_file(&stamp);
             return Err(CliError::general(
                 "mps_setup",
-                "Native trainer setup or Metal probe failed",
+                format!(
+                    "Native trainer setup or Metal probe failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
             ));
         }
+    }
+    if install {
+        fs::write(stamp, digest)?;
     }
     Ok(())
 }
@@ -536,6 +569,10 @@ pub(super) async fn docker(
 
 #[test]
 fn explicit_devices() {
+    for (name, label) in [("cpu", "CPU"), ("cuda", "CUDA:0"), ("rocm:2", "ROCm:2")] {
+        assert_eq!(Device::requested(name).unwrap().label(), label);
+    }
+    assert_eq!(Device::Metal.label(), "Metal");
     assert_eq!(Device::requested("cpu").unwrap(), Device::Cpu);
     assert_eq!(
         Device::requested("rocm:2").unwrap(),
@@ -579,9 +616,21 @@ fi
     copy.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py""#, "copy"]);
     assert!(prepare_metal(&dir, copy, &uv).await.is_err());
     assert!(!dir.join("venv").exists());
-    let mut compatible = tokio::process::Command::new("sh");
-    compatible.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py" && echo 1 > "$1/grad_trainer/LOCAL_WORKER_PROTOCOL""#, "copy"]);
-    prepare_metal(&dir, compatible, &uv).await.unwrap();
+    let compatible = || {
+        let mut compatible = tokio::process::Command::new("sh");
+        compatible.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py" && echo 1 > "$1/grad_trainer/LOCAL_WORKER_PROTOCOL""#, "copy"]);
+        compatible
+    };
+    prepare_metal(&dir, compatible(), &uv).await.unwrap();
+    // A cached install still runs the probe, without invoking uv.
+    prepare_metal(&dir, compatible(), Path::new("/bin/false"))
+        .await
+        .unwrap();
+    fs::write(dir.join("venv/.grad-mps-lock"), "outdated").unwrap();
+    assert!(prepare_metal(&dir, compatible(), Path::new("/bin/false"))
+        .await
+        .is_err());
+    assert!(!dir.join("venv/.grad-mps-lock").exists());
     let marker = dir.join("generation");
     fs::write(&marker, "active").unwrap();
     let active = dir.join("active");

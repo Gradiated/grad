@@ -87,7 +87,10 @@ export const ClaimJobRequestSchema = z
   .object({
     worker_id: WorkerIdSchema,
     lease_seconds: LeaseSecondsSchema.default(180),
-    kinds: z.array(JobKindSchema).min(1).default(["train", "import"]),
+    kinds: z.array(JobKindSchema).default(["train", "import"]).openapi({
+      description:
+        "Job kinds to claim. Send an empty array after draining to withdraw worker availability without claiming or releasing any job.",
+    }),
     recipes: z.array(RecipeKindSchema).min(1).optional().openapi({
       description:
         "Recipe kinds this worker can run; train jobs for other recipes are left queued.",

@@ -198,6 +198,27 @@ describe("lease tokens over HTTP: mint, claim, revoke", () => {
     expect(claim.status).toBe(401);
   });
 
+  it("withdraws a drained GPU immediately without claiming queued work", async () => {
+    const gpu = new FakeWorker(t, "metal");
+    await gpu.claim({
+      kinds: ["train"],
+      gpu: { name: "Metal", memory_gb: 26 },
+    });
+    const online = async () =>
+      (await t.deps.store.jobs.queueSnapshot("train", [], clock.now()))
+        .workerGpus;
+    expect(await online()).toEqual([26]);
+    const run = await createSftRun(t);
+    const result = await t.json("/v1/trainer-jobs/claim", {
+      token: TRAINER_KEY,
+      body: { worker_id: "metal", kinds: [] },
+    });
+    expect(result.body).toMatchObject({ job: null });
+    expect(await online()).toEqual([]);
+    const cpu = new FakeWorker(t, "cpu");
+    expect((await cpu.claim({ kinds: ["train"] }))?.run?.id).toBe(run.id);
+  });
+
   it("enforces the token's kinds, host binding, GPU bound and expiry", async () => {
     const token = (await mint()).body.token as string;
     const claim = (body: Record<string, unknown>) =>

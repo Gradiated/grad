@@ -607,7 +607,11 @@ Examples:
   grad doctor
   grad --profile local doctor
   grad doctor --json")]
-    Doctor,
+    Doctor {
+        /// Compose project to inspect for Docker and native workers
+        #[arg(long, env = "COMPOSE_PROJECT_NAME", default_value = "grad-local")]
+        project_name: String,
+    },
 
     /// Generate shell completions
     #[command(
@@ -2595,11 +2599,11 @@ profile follows it. `grad local status` prints the real URLs.")]
         #[command(flatten)]
         compose: ComposeArgs,
     },
-    /// Print container logs
+    /// Print container or native Metal trainer logs
     Logs {
         #[command(flatten)]
         compose: ComposeArgs,
-        /// Only this service (grad-server, grad-eval-worker, grad-trainer, postgres)
+        /// Only this service (metal, grad-server, grad-eval-worker, grad-trainer, postgres)
         service: Option<String>,
         /// Follow log output
         #[arg(long)]

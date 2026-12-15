@@ -995,11 +995,16 @@ fn waiting_label(workers: Option<i64>, autoscaling: Option<bool>) -> String {
 }
 
 fn starting_label(gpu: Option<&Gpu>) -> String {
-    match gpu {
-        Some(g) if g.memory_gb > 0.0 => format!("Starting on {} ({:.0} GB)", g.name, g.memory_gb),
-        Some(g) => format!("Starting on {}", g.name),
-        None => "Starting".into(),
+    gpu.map(|g| gpu_starting_label(&g.name, g.memory_gb))
+        .unwrap_or_else(|| "Starting".into())
+}
+
+pub(crate) fn gpu_starting_label(name: &str, memory_gb: f64) -> String {
+    if memory_gb <= 0.0 {
+        return format!("Starting on {name}");
     }
+    let suffix = if name == "Apple Metal" { " budget" } else { "" };
+    format!("Starting on {name} ({memory_gb:.0} GB{suffix})")
 }
 
 /// Capitalise a server message for the log.

@@ -1577,7 +1577,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "ui",
             ..Default::default()
         },
-        Command::Doctor => CommandMeta {
+        Command::Doctor { .. } => CommandMeta {
             command: "doctor",
             command_group: "local",
             ..Default::default()

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 
 import { Redis } from "ioredis";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { hashApiKey } from "../src/adapters.js";
 import {
@@ -485,6 +485,30 @@ describe("Redis/Valkey EphemeralRuntime (live Valkey 8 + Postgres)", () => {
       expect(
         (await presB.listOnline("train", clock.now())).map((w) => w.id).sort(),
       ).toEqual(["gpu-a", "gpu-b"]);
+
+      clock.advanceSeconds(1);
+      await presA.touchWorker("gpu-a", clock.now());
+      expect(
+        (await presB.listOnline("train", clock.now())).find(
+          (w) => w.id === "gpu-a",
+        )?.lastSeenAtMs,
+      ).toBe(clock.now().getTime());
+
+      // Simulate a heartbeat whose read finished before another replica withdrew.
+      const stale = await clientA.hget(prefix + "workers:info", "gpu-b");
+      expect(stale).toBeTruthy();
+      await presB.seeWorker({
+        id: "gpu-b",
+        kinds: [],
+        device: null,
+        gpuMemoryGb: null,
+        now: clock.now(),
+      });
+      vi.spyOn(clientA, "hget").mockResolvedValueOnce(stale);
+      await presA.touchWorker("gpu-b", clock.now());
+      expect(
+        (await presB.listOnline("train", clock.now())).map((w) => w.id),
+      ).toEqual(["gpu-a"]);
 
       // A worker reconnecting after >24h idle must NOT be pruned by its own seeWorker call.
       clock.advanceSeconds(90_000);

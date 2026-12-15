@@ -2111,6 +2111,8 @@ def main() -> None:
             active.close()
             return
 
+        active.write(str(os.getpid()).encode())
+        active.flush()
         parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
 
         def supervise() -> None:
@@ -2138,7 +2140,19 @@ def main() -> None:
         sys.exit(worker.serve_forever())
     finally:
         if active:
-            active.close()
+            _log("Native trainer shutting down")
+            try:
+                # A final empty poll releases CPU fallback immediately. Older
+                # servers reject it and expire the last sighting normally.
+                worker.client.timeout_s = 2
+                worker.client.post_json(
+                    "/v1/trainer-jobs/claim", {"worker_id": worker.worker_id, "kinds": []}, attempts=1
+                )
+            except Exception:
+                _log("Could not withdraw worker availability; waiting for presence expiry", "warn")
+            finally:
+                active.truncate(0)
+                active.close()
 
 
 if __name__ == "__main__":

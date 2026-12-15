@@ -21,7 +21,12 @@ require explicit accelerator selection.
 
 - Apple Silicon with macOS 14+ and `uv` runs the matching trainer natively
   using the CPU image's Python source and hashed dependencies. Only use
-  trusted images. `grad local down` also stops the native worker.
+  trusted images. Check the native worker with `grad local status` and
+  follow its output with `grad local logs metal --follow`. The reported
+  memory budget is the amount reserved for scheduling, not total system RAM.
+  The first job may take longer to initialize. `grad local down` stops the
+  worker and keeps its Python environment for reuse. Add `--volumes` to
+  delete the stack data and that project's environment.
 - Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
   2.24.4+. The GPU image downloads on first use. Select an attached device
   by its host index. Each worker sees one allocation.
