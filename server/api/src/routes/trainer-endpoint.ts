@@ -917,6 +917,7 @@ export const registerTrainerEndpointRoutes = (
             idPrefix: "call_",
             stream: true,
             signal: abort.signal,
+            streamedCalls: (idx) => emittedCalls.get(idx),
             onDelta: async (chunk) => {
               let parser = parsers.get(chunk.index);
               if (!parser) {
@@ -980,15 +981,6 @@ export const registerTrainerEndpointRoutes = (
             }
 
             const alreadyCalls = emittedCalls.get(idx) ?? [];
-            if (alreadyCalls.length > 0) {
-              await services.trainerEndpoint.reconcileStreamedToolIds(
-                auth.workspaceId,
-                trainerId,
-                sessionId,
-                idx,
-                alreadyCalls,
-              );
-            }
             const finalCalls = Array.isArray(smp.message.tool_calls)
               ? (smp.message.tool_calls as ParsedToolCall[])
               : [];
@@ -1414,6 +1406,7 @@ export const registerTrainerEndpointRoutes = (
             stopSequences: stopSequences ?? undefined,
             stream: true,
             signal: abort.signal,
+            streamedCalls: () => emittedCalls,
             onDelta: async (chunk) => {
               if (chunk.index !== 0 || !chunk.delta_text) return;
               await emitEvents(parser.feed(chunk.delta_text), 1);
@@ -1454,16 +1447,6 @@ export const registerTrainerEndpointRoutes = (
 
           await closeOpenBlock();
           await ensureMessageStart(inputTokens);
-
-          if (emittedCalls.length > 0) {
-            await services.trainerEndpoint.reconcileStreamedToolIds(
-              auth.workspaceId,
-              trainerId,
-              sessionId,
-              0,
-              emittedCalls,
-            );
-          }
 
           if (!emittedAnyBlock) {
             await emitBlocks(blocks);

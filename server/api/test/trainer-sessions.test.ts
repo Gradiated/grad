@@ -13,6 +13,7 @@ import { ManualClock } from "./fixtures/clock.js";
 const sessions = (
   clock = new ManualClock(),
   cacheBackend = new MemoryCacheBackend({ clock }),
+  onSample?: () => Promise<void>,
 ) => {
   const result = {
     results: [
@@ -32,7 +33,11 @@ const sessions = (
   const trainers = {
     get: async () => ({ id: "tr", model: "test", step: 0, next_seq: 1 }),
     submit: async () => ({ op: { id: "op" } }),
-    getOp: async () => ({ status: "done", result }),
+    getOp: async () => {
+      await onSample?.();
+
+      return { status: "done", result };
+    },
   } as unknown as TrainerService;
 
   const service = createTrainerEndpointService(
@@ -114,3 +119,34 @@ it("preserves sequential and overlapping turns across replicas", async () => {
   expect(trajectory?.turns).toBe(5);
   expect(trajectory?.segments).toHaveLength(5);
 });
+
+it.each(["one", "all"])(
+  "does not restore cleared history after deleting %s",
+  async (scope) => {
+    const clock = new ManualClock();
+    const backend = new MemoryCacheBackend({ clock });
+    const a = sessions(clock, backend);
+    const b = sessions(clock, backend);
+    await a.turn("s");
+    const [original] = await a.list("s");
+
+    const pending = sessions(clock, backend, async () => {
+      expect(await b.clear(scope === "one" ? "s" : undefined)).toEqual({
+        cleared: 1,
+      });
+      expect(await a.list("s")).toEqual([]);
+      if (scope === "one") await a.turn("s");
+    });
+    await pending.turn("s");
+    if (scope === "all") {
+      expect(await a.list()).toEqual([]);
+      await a.turn("s");
+    }
+
+    const [fresh] = await b.list("s");
+    expect(fresh?.rollout_id).not.toBe(original?.rollout_id);
+    expect(fresh?.turns).toBe(1);
+    expect(await b.clear("s")).toEqual({ cleared: 1 });
+    expect(await a.clear("s")).toEqual({ cleared: 0 });
+  },
+);

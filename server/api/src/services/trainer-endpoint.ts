@@ -792,6 +792,7 @@ export interface SampleTurnInput {
   idPrefix: "call_" | "toolu_";
   stopSequences?: readonly string[] | undefined;
   stream: boolean;
+  streamedCalls?: (sampleIdx: number) => readonly ParsedToolCall[] | undefined;
   onDelta?: ((chunk: StreamChunk) => void | Promise<void>) | undefined;
   signal?: AbortSignal | undefined;
 }
@@ -911,13 +912,6 @@ export interface TrainerEndpointService {
   getTrainerInfo(workspaceId: string, trainerId: string): Promise<Trainer>;
   startsInThink(trainer: Trainer, thinking: "auto" | "on" | "off"): boolean;
   sampleTurn(input: SampleTurnInput): Promise<SampleTurnResult>;
-  reconcileStreamedToolIds(
-    workspaceId: string,
-    trainerId: string,
-    sessionId: string,
-    sampleIdx: number,
-    streamedCalls: readonly ParsedToolCall[],
-  ): Promise<void>;
   listTrajectories(
     workspaceId: string,
     trainerId: string,
@@ -1015,12 +1009,14 @@ export const createTrainerEndpointService = (
 
   const updateIndex = async (
     key: string,
-    edit: (ids: Set<string>, retry: boolean) => Promise<CacheChange[]>,
+    edit: (ids: Set<string>, retry: boolean) => Promise<CacheChange[] | null>,
   ) =>
     withSessionLock(key, async () => {
       for (let attempt = 0; attempt < MAX_SESSION_RETRIES; attempt++) {
         const { raw, ids } = await readIndex(key);
         const changes = await edit(ids, attempt > 0);
+        if (!changes) return;
+
         const value = ids.size ? JSON.stringify({ v: [...ids] }) : null;
         changes.push({ key, expected: raw, value });
         if (await backend.compareAndSet(changes, SESSION_CACHE_TTL_MS)) {
@@ -1044,12 +1040,18 @@ export const createTrainerEndpointService = (
 
       return JSON.stringify({ v: state });
     };
+    const firstRollout = snapshot.state.trajectories[0]?.rollout_id;
     let expected = snapshot.raw;
     let value = encode(snapshot.state);
 
     await updateIndex(indexKey(workspaceId, trainerId), async (ids, retry) => {
       if (retry) {
         const latest = await loadSession(workspaceId, trainerId, sessionId);
+        if (
+          firstRollout &&
+          latest.state.trajectories[0]?.rollout_id !== firstRollout
+        )
+          return null;
         if (latest.raw !== expected) {
           expected = latest.raw;
           value = encode(latest.state);
@@ -1237,6 +1239,7 @@ export const createTrainerEndpointService = (
     startInThink: boolean,
     idPrefix: "call_" | "toolu_",
     stopSequences?: readonly string[] | undefined,
+    streamedCalls?: readonly ParsedToolCall[],
   ): NormalizedSample => {
     const tokens = decodeInt32Tensor(entry.tokens);
     const logprobs = decodeFloat32Tensor(entry.logprobs);
@@ -1286,6 +1289,13 @@ export const createTrainerEndpointService = (
       }
       if (clean.toolCalls.length > 0) {
         msg.tool_calls = clean.toolCalls;
+      }
+    }
+
+    if (streamedCalls && Array.isArray(msg.tool_calls)) {
+      for (const [i, call] of streamedCalls.entries()) {
+        const saved = msg.tool_calls[i];
+        if (isRecord(saved)) saved.id = call.id;
       }
     }
 
@@ -1545,12 +1555,13 @@ export const createTrainerEndpointService = (
           trainer.template_revision,
           input.thinking,
         );
-        const normalizedSamples = group.samples.map((entry) =>
+        const normalizedSamples = group.samples.map((entry, idx) =>
           normalizeSampleEntry(
             entry,
             startInThink,
             input.idPrefix,
             input.stopSequences,
+            input.streamedCalls?.(idx),
           ),
         );
 
@@ -1701,38 +1712,6 @@ export const createTrainerEndpointService = (
           promptTokens,
           samples: normalizedSamples,
         };
-      });
-    },
-
-    reconcileStreamedToolIds: async (
-      workspaceId,
-      trainerId,
-      sessionId,
-      sampleIdx,
-      streamedCalls,
-    ) => {
-      if (streamedCalls.length === 0) return;
-      const key = sessionKey(workspaceId, trainerId, sessionId);
-      await withSessionLock(key, async () => {
-        const snapshot = await loadSession(workspaceId, trainerId, sessionId);
-        if (!snapshot.state.heads[sampleIdx]) return;
-        await saveSession(workspaceId, trainerId, snapshot, (state) => {
-          const head = state.heads[sampleIdx];
-          if (!head) return;
-          const traj = state.trajectories[head.trajIndex];
-          for (const msgs of [head.lastMessages, traj?.messages]) {
-            if (!msgs || msgs.length === 0) continue;
-            const last = msgs[msgs.length - 1];
-            if (!last || !Array.isArray(last.tool_calls)) continue;
-            for (let i = 0; i < streamedCalls.length; i += 1) {
-              const existing = last.tool_calls[i];
-              const streamed = streamedCalls[i];
-              if (isRecord(existing) && streamed) {
-                existing.id = streamed.id;
-              }
-            }
-          }
-        });
       });
     },
 

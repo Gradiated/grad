@@ -407,6 +407,25 @@ describe("Redis/Valkey EphemeralRuntime (live Valkey 8 + Postgres)", () => {
     }
   });
 
+  it("rejects a late session write without restoring the cleared index", async () => {
+    const prefix = `test-session-${randomBytes(4).toString("hex")}:`;
+    const cache = new RedisCacheBackend(adminRedis, prefix);
+    const write = (expected: string | null, value: string | null) =>
+      cache.compareAndSet(
+        [
+          { key: "index", value: value === null ? null : "s" },
+          { key: "s", expected, value },
+        ],
+        30_000,
+      );
+
+    expect(await write(null, "first")).toBe(true);
+    expect(await write("first", null)).toBe(true);
+    expect(await write("first", "late")).toBe(false);
+    expect(await cache.get("index")).toBeNull();
+    expect(await cache.get("s")).toBeNull();
+  });
+
   it("shares ReadThroughCache across two replicas and invalidates immediately", async () => {
     const clock = new ManualClock();
     const clientA = createRedisClient({ url: valkeyUrl });
