@@ -34,7 +34,7 @@ A small model (100M-27B parameters) trained on the right context outperforms Ast
 
 `grad` makes training and deploying these models easy. It does that by providing a CLI to manage training jobs, and recipes you can apply to your production data to turn them into useful models.
 
-You can run it locally (`grad local up`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
+You can run it locally (`grad local`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
 
 > **Beta:** `grad` is in active development and currently in beta. APIs, CLI flags, and recipes may change between releases. If you hit a bug or have feedback, please [open an issue](https://github.com/Gradiated/grad/issues).
 
@@ -252,21 +252,28 @@ We've implemented popular training methods for you using the Trainer API:
 
 See more in the [paper library](https://gradiated.com/papers).
 
-## Train directly on Linux
+## Train locally
 
-For a single CPU or NVIDIA GPU, `grad train --direct` runs in the foreground without Docker, login or a Grad server. Install Git, uv, Node.js and pnpm first. Release builds cache the matching Grad source tag on first use. Grad runs the same TypeScript planner as the API and uses uv to cache the pinned trainer dependencies. The plan shows the selected device and its model, plus total memory for a GPU. Use `--plan --json` to read `data.device`.
+Install the Grad release and [uv](https://docs.astral.sh/uv/). The Rust CLI includes the training planner and Python trainer sources. Grad uses uv to cache Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
 
-Grad defaults to `--device auto`, which picks the first available CUDA device or falls back to CPU. Pass `--device cpu`, `--device cuda` or `--device cuda:1` to pin a device. CUDA indices start at zero and follow the order in `CUDA_VISIBLE_DEVICES`. An explicit selection overrides `GRAD_TRAINER_DEVICE` and fails if unavailable. Use the same flag for planning and training to keep the selection fixed. Cloud selects hardware automatically and shows estimated time and cost.
+Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
+
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. Grad omits uncalibrated memory estimates for this mode. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
 
 ```bash
 echo '{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}' > demo.jsonl
-grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --plan
-grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
+grad datasets inspect demo.jsonl
+grad datasets validate demo.jsonl --recipe sft --model test/tiny-qwen3
+grad datasets preview demo.jsonl --model test/tiny-qwen3 --limit 1
+grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --plan
+grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
 ```
 
 Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
+
+The trainer prints the run directory before starting. After an interruption, repeat the same command with `--resume .grad/runs/<run-id>`. Grad checks the resolved configuration and ordered records, then starts a new run from the latest complete checkpoint. The original run stays intact. A successful export of the canonical bundle releases the new run's optimizer checkpoint.
 
 Every completed run writes `plan.json`, `metrics.jsonl` and a canonical `artifact.grad.tar.gz` under `.grad/runs/<run-id>/`. Copy the printed archive path into `BUNDLE`. For a LoRA bundle, merging or serving also needs access to its base weights.
 
@@ -279,7 +286,31 @@ grad artifacts export "$BUNDLE" --format ollama --quant q4_k_m --output ./ollama
 
 The development server accepts non-streaming text requests on port 8000 by default. It uses a 512-token context and generates up to 64 tokens. Exports read a local bundle or a registry reference and write a new directory. `gguf` and `ollama` need llama.cpp's executable `convert_hf_to_gguf.py` and `llama-quantize` on PATH. Ollama exports include a Modelfile. To publish an export, add `--push-to owner/new-repo` with Hugging Face authentication configured. This creates a new private repo and uploads the exported files.
 
-For a development checkout, set `GRAD_DIRECT_SOURCE` to its absolute path (automatic in debug builds). Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interpreter to bypass uv.
+Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interpreter to bypass uv.
+
+### Run a local queue and dashboard
+
+The release archives and Homebrew formula install `grad` and `grad-server` together. Start the server in a terminal as a regular user. The first launch downloads a checksum-verified PostgreSQL 17 distribution on supported Linux and macOS systems. The database uses a private Unix socket. Ctrl-C stops the server and its managed database, keeping the data for the next launch.
+
+```bash
+grad local --device cpu    # omit --device to detect hardware
+```
+
+From a second terminal in the directory containing `demo.jsonl`, run
+
+```bash
+export GRADIATED_PROFILE=local
+grad import ./demo.jsonl --dataset mini
+grad train --dataset mini --recipe sft --model test/tiny-qwen3 --name demo --wait
+grad ui
+grad artifacts export demo@latest --format peft_dir --output ./adapter
+```
+
+Rust serves the prebuilt dashboard at the API origin. The native server supports local JSONL imports, queued training, metrics, cancellation and artifact downloads. Direct runs stay in the current project. Use the Compose stack below for interactive trainers, remote connectors, evaluation jobs and other services still being ported.
+
+Set `GRAD_DATABASE_URL` to use your own dedicated PostgreSQL database. Grad applies migrations there and leaves the database running on shutdown. Keep the local data directory (`$XDG_DATA_HOME/gradiated/local/native`, default `~/.local/share/gradiated/local/native`) with the database since it holds dataset and artifact files. Use a separate database from other Grad installations.
+
+To build from source, run `cargo build --bin grad --bin grad-server`. To include the dashboard, first build `server/ui` with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`. Only the UI build needs Node.js for this path. A CLI-only Cargo installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for `grad local`.
 
 ## Self-hosting
 
@@ -289,7 +320,7 @@ We try to keep the external infrastructure dependencies to a minimum to keep thi
 
 Read through the [self-hosting guide](https://gradiated.com/docs/training/self-hosting/) to get `grad` set up in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
 
-### Local development
+### Local development with Docker Compose
 
 ```bash
 grad local up                    # start the stack in mprocs (one pane per service)

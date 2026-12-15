@@ -1,0 +1,128 @@
+use std::time::Duration;
+
+use deadpool_postgres::{
+    tokio_postgres::{config::SslMode, Config},
+    Manager, Pool, Runtime,
+};
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    ClientConfig, RootCertStore,
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
+use url::Url;
+
+use crate::StoreError;
+
+pub(crate) fn pool(url: &str) -> Result<Pool, StoreError> {
+    let ca = std::env::var("PGSSLROOTCERT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let (config, tls) = settings(url, ca)?;
+    let timeout = Some(Duration::from_secs(10));
+    Pool::builder(Manager::new(config, tls))
+        .runtime(Runtime::Tokio1)
+        .max_size(10)
+        .wait_timeout(timeout)
+        .recycle_timeout(timeout)
+        .create_timeout(timeout)
+        .build()
+        .map_err(|_| StoreError::Configuration)
+}
+
+fn settings(url: &str, ca: Option<String>) -> Result<(Config, MakeRustlsConnect), StoreError> {
+    let mut url = Url::parse(url).map_err(|_| StoreError::Configuration)?;
+    if !matches!(url.scheme(), "postgres" | "postgresql") || url.fragment().is_some() {
+        return Err(StoreError::Configuration);
+    }
+    let mut mode = None;
+    let mut root = None;
+    let mut cert = None;
+    let mut key = None;
+    let params: Vec<_> = url.query_pairs().into_owned().collect();
+    url.set_query(None);
+    for (name, value) in params {
+        match name.as_str() {
+            "sslrootcert" => root = Some(value),
+            "sslcert" => cert = Some(value),
+            "sslkey" => key = Some(value),
+            "sslmode" => mode = Some(value),
+            _ => {
+                url.query_pairs_mut().append_pair(&name, &value);
+            }
+        }
+    }
+    let mut config: Config = url
+        .as_str()
+        .parse()
+        .map_err(|_| StoreError::Configuration)?;
+    // PGSSLROOTCERT must win even over an old "sslmode=disable" in a deployment URL.
+    let mode = if ca.is_some() || root.is_some() || cert.is_some() {
+        SslMode::Require
+    } else {
+        match mode.as_deref() {
+            Some("disable") => SslMode::Disable,
+            Some("require" | "verify-ca" | "verify-full") => SslMode::Require,
+            Some("prefer") | None => SslMode::Prefer,
+            _ => return Err(StoreError::Configuration),
+        }
+    };
+    config
+        .ssl_mode(mode)
+        .connect_timeout(Duration::from_secs(10));
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = ca.or(root) {
+        for entry in CertificateDer::pem_file_iter(path.trim()).map_err(|_| StoreError::Tls)? {
+            roots
+                .add(entry.map_err(|_| StoreError::Tls)?)
+                .map_err(|_| StoreError::Tls)?;
+        }
+        if roots.is_empty() {
+            return Err(StoreError::Tls);
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let builder =
+        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| StoreError::Tls)?
+            .with_root_certificates(roots);
+    let tls = match (cert, key) {
+        (None, None) => builder.with_no_client_auth(),
+        (Some(cert), Some(key)) => {
+            let certs = CertificateDer::pem_file_iter(cert)
+                .map_err(|_| StoreError::Tls)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| StoreError::Tls)?;
+            let key = PrivateKeyDer::from_pem_file(key).map_err(|_| StoreError::Tls)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|_| StoreError::Tls)?
+        }
+        _ => return Err(StoreError::Tls),
+    };
+    Ok((config, MakeRustlsConnect::new(tls)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_invalid_and_downgraded_settings() {
+        for bad in [
+            "bad",
+            "https://example.com",
+            "postgres://db?sslmode=no-verify",
+            "postgres://db?sslkey=x",
+            "postgres://db?unknown=z",
+        ] {
+            assert!(settings(bad, None).is_err());
+        }
+        assert!(matches!(
+            settings("postgres://db?sslmode=disable", Some("/missing".into())),
+            Err(StoreError::Tls)
+        ));
+        let (config, _) = settings("postgres://db/grad?sslmode=verify-full", None).unwrap();
+        assert_eq!(config.get_ssl_mode(), SslMode::Require);
+    }
+}

@@ -29,7 +29,7 @@ class TorchTask:
         self.workdir = workdir
         self.warnings: list[str] = []
         tc.setup_torch(spec.seed)
-        self.runtime = TorchRuntime.for_device()
+        self.runtime = TorchRuntime.for_device(quantization=spec.adapter.get("quantization"))
         self.device = self.runtime.backend.device
         self.params: dict[str, torch.nn.Parameter] = {}
         self.optimizer: torch.optim.Optimizer | None = None

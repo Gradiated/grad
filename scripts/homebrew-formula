@@ -57,7 +57,7 @@ def formula(version: str, directory: pathlib.Path) -> str:
     lines += [
         "",
         "  def install",
-        '    bin.install "grad"',
+        '    bin.install "grad", "grad-server"',
         '    generate_completions_from_executable(bin/"grad", "completion")',
         "  end",
         "",

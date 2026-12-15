@@ -7,7 +7,6 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from uuid import uuid4
@@ -24,35 +23,21 @@ def _omit_missing(value):
     return value
 
 
-def plan(request: dict, tmp: Path, dry_run: bool, device: Device) -> dict:
-    dataset = request["dataset"]
-    if dataset.startswith("hf://"):
-        from datasets import load_dataset
+def fetch(dataset: str, path: Path) -> None:
+    from datasets import load_dataset
 
-        repo, _, revision = dataset[5:].partition("@")
-        rows = load_dataset(repo, revision=revision or None, split="train")
-        dataset = str(tmp / "dataset.jsonl")
-        with open(dataset, "w", encoding="utf-8") as stream:
-            for row in rows:
-                print(json.dumps(_omit_missing(row), allow_nan=False), file=stream)
-    api = Path(__file__).resolve().parents[2] / "api"
-    payload = {
-        "request": request,
-        "input": str(Path(dataset).resolve(strict=True)),
-        "snapshot": None if dry_run else str(tmp / "records.json"),
-    }
-    result = subprocess.run(
-        ["node", "--import", "tsx", "scripts/direct-plan.ts"],
-        cwd=api,
-        input=json.dumps(payload),
-        text=True,
-        stdout=subprocess.PIPE,
-    )
-    if result.returncode:
-        raise SystemExit(result.returncode)
-    resolved = json.loads(result.stdout)
+    repo, _, revision = dataset.removeprefix("hf://").partition("@")
+    rows = load_dataset(repo, revision=revision or None, split="train")
+    with path.open("x", encoding="utf-8") as stream:
+        for row in rows:
+            print(json.dumps(_omit_missing(row), allow_nan=False), file=stream)
+
+
+def plan(resolved: dict, device: Device) -> dict:
     resolved["execution"] = "direct"
     resolved["device"] = asdict(device)
+    if resolved.get("resolved_config", {}).get("adapter", {}).get("quantization") == "nf4" and not device.id.startswith("cuda:"):
+        raise ValueError("QLoRA requires a CUDA device. Omit --qlora to train with a full-precision base.")
     minimum = resolved.get("min_gpu_memory_gb")
     if minimum and device.memory_gib is not None and device.memory_gib < minimum:
         resolved["warnings"].append(
@@ -62,25 +47,31 @@ def plan(request: dict, tmp: Path, dry_run: bool, device: Device) -> dict:
     return resolved
 
 
-def train(args: dict, device: Device) -> dict:
-    with tempfile.TemporaryDirectory() as work:
-        tmp = Path(work)
-        resolved = plan(args["request"], tmp, args["plan"], device)
+def train(args: dict, device: Device, stdout) -> dict:
+    queued = args["action"] == "execute"
+    if queued:
+        config = args["config"]
+        run_id = args["run_id"]
+        directory = Path(args["directory"])
+    else:
+        resolved = plan(args["resolved"], device)
         if args["plan"]:
             return resolved
-        records = json.loads((tmp / "records.json").read_text())
+        config = resolved["resolved_config"]
+        run_id = "run_" + uuid4().hex
+        directory = Path(".grad/runs") / run_id
+        from .local_state import LocalRun
+
+        local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        print(f"Run directory: {directory}", file=sys.stderr)
 
     from .bundles import bundle_run
     from .recipes import get_recipe_runner
     from .runner_types import Budget, RunCallbacks
 
     print(f"Training on {device.id} · {device.name}", file=sys.stderr)
-    config = resolved["resolved_config"]
     runner = get_recipe_runner(config["recipe_kind"])
-    run_id = "run_" + uuid4().hex
-    directory = Path(".grad/runs") / run_id
-    directory.mkdir(mode=0o700, parents=True)
-    (directory / "plan.json").write_text(json.dumps(resolved, indent=2))
+    records = json.loads(Path(args["records_path"]).read_text())
     bundle = directory / "artifact.grad.tar.gz"
 
     with tempfile.TemporaryDirectory(dir=directory) as work, (directory / "metrics.jsonl").open("w") as metrics:
@@ -88,16 +79,22 @@ def train(args: dict, device: Device) -> dict:
         def log(metric):
             line = json.dumps(metric)
             print(line, file=metrics, flush=True)
-            print(line, file=sys.stderr, flush=True)
+            print(line, file=stdout if queued else sys.stderr, flush=True)
             return False
 
         output = runner.run(
-            config, records, budget=Budget(None, 0), callbacks=RunCallbacks(on_step=log), workdir=Path(work)
+            config, records, budget=Budget(args.get("max_cost_usd"), args.get("price", 0)),
+            callbacks=RunCallbacks(on_step=log, on_checkpoint=None if queued else local.save),
+            workdir=Path(work), resume=None if queued else local.resume,
         )
+        if queued and output.status == "stopped_budget":
+            raise SystemExit(42)
         if output.status != "completed":
             raise ValueError(f"Training ended with status {output.status}")
         info = bundle_run(output, Path(work) / bundle.name, run_id)
         info.path.rename(bundle)
+        if not queued:
+            local.finish()
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
     if fmt := args.get("export"):
         from .exporter import export
@@ -112,8 +109,15 @@ def main():
     stdout = sys.stdout
     try:
         with contextlib.redirect_stdout(sys.stderr):
+            if args["action"] == "fetch":
+                fetch(args["dataset"], Path(args["path"]))
+                print("{}", file=stdout)
+                return
             device = resolve_device(os.environ.get("GRAD_TRAINER_DEVICE") or "auto")
             device.activate()
+            if args["action"] == "device":
+                print(json.dumps(asdict(device)), file=stdout)
+                return
             if args["action"] in ("probe", "worker"):
                 from . import worker  # Check the host dependencies before changing Compose.
 
@@ -126,8 +130,10 @@ def main():
                 )
                 print(f"Host trainer on {device.id} · {device.name}", file=sys.stderr)
                 return worker.main()
-            if args["action"] == "train":
-                result = train(args, device)
+            if args["action"] in ("train", "execute"):
+                result = train(args, device, stdout)
+                if args["action"] == "execute":
+                    return
             elif args["action"] == "serve":
                 from .exporter import serve
 

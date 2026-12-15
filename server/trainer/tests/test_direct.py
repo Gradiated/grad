@@ -115,20 +115,10 @@ class DirectTests(TempDirCase):
         rows = [{"prompt": "test", "id": None, "messages": [{"role": "user", "tool_calls": None}]}]
         load = Mock(return_value=rows)
 
-        def run(cmd, **kwargs):
-            payload = json.loads(kwargs["input"])
-            self.assertEqual(
-                json.loads(Path(payload["input"]).read_text()), {"prompt": "test", "messages": [{"role": "user"}]}
-            )
-            self.assertIsNone(payload["snapshot"])
-            return types.SimpleNamespace(returncode=0, stdout='{"warnings":[]}')
-
-        with (
-            patch.dict(sys.modules, {"datasets": types.SimpleNamespace(load_dataset=load)}),
-            patch("subprocess.run", side_effect=run),
-        ):
-            plan = direct.plan({"dataset": "hf://owner/data@rev"}, self.root, True, placement.Device("cpu", "test"))
-            self.assertEqual(plan["device"]["id"], "cpu")
+        path = self.root / "records.jsonl"
+        with patch.dict(sys.modules, {"datasets": types.SimpleNamespace(load_dataset=load)}):
+            direct.fetch("hf://owner/data@rev", path)
+            self.assertEqual(json.loads(path.read_text()), {"prompt": "test", "messages": [{"role": "user"}]})
         load.assert_called_once_with("owner/data", revision="rev", split="train")
 
 
@@ -152,12 +142,7 @@ class PlacementTests(TempDirCase):
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
-        response = types.SimpleNamespace(returncode=0, stdout='{"warnings":[],"min_gpu_memory_gb":16}')
-        tmp = self.tmpdir()
-        dataset = tmp / "example.jsonl"
-        dataset.touch()
-        with patch("subprocess.run", return_value=response):
-            plan = direct.plan({"dataset": str(dataset)}, tmp, True, gpu)
+        plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16}, gpu)
         self.assertEqual(plan["device"]["memory_gib"], 12)
         self.assertIn("cuda:1 has 12 GiB", plan["warnings"][-1])
 

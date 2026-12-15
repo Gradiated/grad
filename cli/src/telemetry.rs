@@ -1107,6 +1107,23 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "data",
                 ..Default::default()
             },
+            DatasetsCmd::Inspect { .. } => CommandMeta {
+                command: "datasets inspect",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Validate { recipe, .. } => CommandMeta {
+                command: "datasets validate",
+                command_group: "data",
+                recipe: normalize_recipe(recipe.as_deref()),
+                ..Default::default()
+            },
+            DatasetsCmd::Preview { recipe, .. } => CommandMeta {
+                command: "datasets preview",
+                command_group: "data",
+                recipe: normalize_recipe(Some(recipe)),
+                ..Default::default()
+            },
             DatasetsCmd::Get { .. } => CommandMeta {
                 command: "datasets get",
                 command_group: "data",
@@ -1599,7 +1616,16 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: Some("none"),
             ..Default::default()
         },
-        Command::Local { action } => match action {
+        Command::Local { action: None, .. } => CommandMeta {
+            command: "local up",
+            command_group: "local",
+            target_mode_override: Some("local"),
+            ..Default::default()
+        },
+        Command::Local {
+            action: Some(action),
+            ..
+        } => match action {
             LocalCmd::Up {
                 detach,
                 build,

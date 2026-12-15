@@ -27,10 +27,14 @@ Use `grad runs view RUN_ID --no-open` to print the console URL. To publish a ver
 
 ## Choose a local training device
 
-On Linux, preview a direct run with a local JSONL file. The plan shows the CPU or GPU model and reports total GPU memory when available. Run the same command without `--plan` to train.
+Preview a direct run with a local JSONL file. The plan shows the CPU or GPU model and reports total GPU memory when available. Run the same command without `--plan` to train.
 
 ```sh
-grad train --direct --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --device auto --plan
+grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --device auto --plan
 ```
 
-Use `--device cpu` or pin a visible GPU with `--device cuda:0`. The default `auto` picks the first available CUDA device and falls back to CPU. For a local queue, select the host worker's device at startup with `grad local up --native-trainer --device cuda:0`. Cloud placement is automatic.
+Choose `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0` to override automatic placement. Add `--qlora` for direct SFT with a frozen NF4 base on CUDA. After an interruption, repeat the original command with `--resume .grad/runs/<run-id>` to restore the most recent complete checkpoint into a new run. The records and resolved configuration must match.
+
+Run `grad local` for a persistent queue and a browser dashboard. Use `grad local --device cuda:0` to pin the worker. From another terminal, select the local profile and run `grad ui`. The release includes the built dashboard. Install uv for the Python trainer. Grad installs PostgreSQL on first use unless you set `GRAD_DATABASE_URL` to your own dedicated database.
+
+Use `grad train --cloud` with a registered Cloud dataset for automatic placement and time and cost estimates. Import local files separately before switching to Cloud.

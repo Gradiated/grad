@@ -1,0 +1,108 @@
+use deadpool_postgres::tokio_postgres::Transaction;
+use serde_json::Value;
+use std::path::PathBuf;
+
+use crate::{blobs::Blob, text, Claim, RunQuery, Store, StoreError};
+
+const RELEASE: &str = "SELECT jsonb_build_object(
+    'id', id, 'name', name, 'workspace_id', workspace_id, 'version', version, 'run_id',run_id,
+    'checkpoint_id',source_id, 'base_model',base_model, 'recipe_kind',recipe_kind, 'format',format,
+    'sha256',sha256,'size_bytes',size_bytes,'manifest',manifest,'eval_report',eval_report,
+    'provenance', jsonb_build_object('source',coalesce(manifest->'provenance'->>'source','run'),
+        'run_id',run_id, 'trainer_id',manifest->'provenance'->>'trainer_id',
+        'uploader',manifest->'provenance'->>'uploader', 'uri',manifest->'provenance'->>'uri'),
+    'created_at',created_at
+),storage_key FROM grad_artifacts j WHERE kind='release'";
+
+impl Store {
+    pub async fn artifacts(&self, workspace: &str, query: &RunQuery) -> Result<Value, StoreError> {
+        self.artifacts_named(workspace, query, None).await
+    }
+
+    pub async fn artifacts_named(
+        &self,
+        workspace: &str,
+        query: &RunQuery,
+        name: Option<&str>,
+    ) -> Result<Value, StoreError> {
+        self.page(workspace, query, RELEASE, crate::page::Filter::Name(name))
+            .await
+    }
+
+    async fn release(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<(Value, String)>, StoreError> {
+        let sql = format!("{RELEASE} AND workspace_id=$1 AND (id=$2 OR name=$3) ORDER BY version_day DESC, version_seq DESC LIMIT 1");
+        let latest = reference
+            .strip_suffix("@latest")
+            .or_else(|| (!reference.contains('@')).then_some(reference));
+        self.client()
+            .await?
+            .query_opt(&sql, &[&workspace, &reference, &latest])
+            .await?
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .transpose()
+    }
+
+    pub async fn artifact(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        Ok(self
+            .release(workspace, reference)
+            .await?
+            .map(|(value, _)| value))
+    }
+
+    pub async fn artifact_path(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        self.release(workspace, reference)
+            .await?
+            .map(|(value, key)| {
+                self.object_path(workspace, text(&value, "sha256")?, &key, "grad.tar.gz")
+            })
+            .transpose()
+    }
+}
+
+pub(crate) async fn register(
+    tx: &Transaction<'_>,
+    claim: &Claim,
+    blob: &Blob,
+    manifest: &Value,
+    report: &Option<Value>,
+) -> Result<String, StoreError> {
+    let name = text(&claim.config, "name")?;
+    let model = text(&claim.config, "model")?;
+    let recipe = text(&claim.config, "recipe_kind")?;
+    let format = text(manifest, "format")?;
+    let workspace = &claim.workspace_id;
+    if manifest["provenance"]["run_id"] != claim.id || manifest["provenance"]["source"] != "run" {
+        return Err(StoreError::InvalidRecord);
+    }
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&format!("artifact:{workspace}:{name}")],
+    )
+    .await?;
+    let row = tx.query_one("SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD'), coalesce(max(version_seq),0)+1
+        FROM grad_artifacts WHERE workspace_id=$1 AND name=$2 AND kind='release' AND version_day=to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD')",
+        &[workspace,&name]).await?;
+    let day: &str = row.try_get(0)?;
+    let seq: i32 = row.try_get(1)?;
+    let version = format!("{day}-{seq}");
+    let id = format!("{name}@{version}");
+    tx.execute("INSERT INTO grad_artifacts
+        (id,workspace_id,kind,name,version,version_day,version_seq,run_id,base_model,recipe_kind,format,
+            storage_key,sha256,size_bytes,manifest,eval_report,created_at)
+        VALUES ($1,$2,'release',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())",
+        &[&id,workspace,&name,&version,&day,&seq,&claim.id,&model,&recipe,&format,
+            &blob.key,&blob.sha256,&blob.bytes,manifest,report]).await?;
+    Ok(id)
+}

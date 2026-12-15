@@ -323,6 +323,22 @@ jobs:
       contents: read
       id-token: write # Codecov OIDC upload
     timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: grad
+          POSTGRES_PASSWORD: grad_ci_only
+          POSTGRES_DB: grad
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U grad -d grad"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      GRAD_TEST_DATABASE_URL: postgres://grad:grad_ci_only@127.0.0.1:5432/grad?sslmode=disable
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -337,6 +353,17 @@ jobs:
       - name: Install server/api dependencies for the live CLI tests
         run: pnpm -C server/api install --frozen-lockfile
 
+      - name: Build the dashboard for the native server
+        run: |
+          pnpm -C server/ui install --frozen-lockfile
+          pnpm -C server/ui exec vite build
+          echo "GRAD_UI_ASSETS=$PWD/server/ui/dist" >> "$GITHUB_ENV"
+
+      - name: Verify the Rust planner inputs
+        run: |
+          cmp core/data/record.schema.json server/trainer/grad_trainer/record.schema.json
+          pnpm -C server/api exec tsx scripts/emit-rust-catalog.ts --check
+
       - name: Install the reference worker's one dependency
         run: scripts/install-jsonschema.sh
 
@@ -346,7 +373,7 @@ jobs:
       - name: Lint Rust workspace (gradiated-auth + grad-sdk + grad CLI)
         run: |
           rustup component add rustfmt clippy
-          cargo fmt --check --package grad-cli --package gradiated-auth
+          cargo fmt --check -p grad-cli -p gradiated-auth -p grad-runtime -p grad-server -p grad-store -p grad-core
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --all-features -- -D warnings
           cargo clippy --locked -p gradiated-auth --all-targets --no-default-features -- -D warnings

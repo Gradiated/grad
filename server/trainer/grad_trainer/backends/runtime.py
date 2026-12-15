@@ -13,6 +13,7 @@ from typing import Any, Iterable
 import torch
 
 from ..config import OptimizerSpec
+from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 from . import torch_common as tc
 
@@ -58,6 +59,34 @@ class LoraStrategy:
         return tc.adamw(params, lr, opt)
 
 
+class Nf4Strategy(LoraStrategy):
+    """Keep the base frozen in 4-bit NF4. Optimizer and exported adapters stay standard LoRA."""
+
+    def __init__(self, backend: DeviceBackend) -> None:
+        if not tc.nvidia(backend.device):
+            raise RecipeConfigError("QLoRA requires an NVIDIA CUDA device. Remove --qlora to train with standard LoRA.")
+        try:
+            import bitsandbytes  # noqa: F401
+        except (ImportError, OSError) as exc:
+            raise RecipeConfigError("QLoRA requires bitsandbytes. Install requirements-nf4.lock on the CUDA runtime.") from exc
+
+    def load(self, resolved: ResolvedModel, backend: DeviceBackend, *, packed: bool) -> Any:
+        from peft import prepare_model_for_kbit_training
+        from transformers import BitsAndBytesConfig
+
+        config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=tc.pick_dtype(backend.device),
+        )
+        model = tc.load_causal_lm(resolved, backend.device, packed=packed, quantization_config=config)
+        if not getattr(model, "is_loaded_in_4bit", False):
+            raise RecipeConfigError("QLoRA requires a 4-bit base, but this model did not load in 4-bit mode.")
+        # apply_lora owns the checkpointing policy, including non-reentrant checkpointing.
+        return prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+
+
 class SingleDevice:
     """One local parameter set participates in each step and checkpoint."""
 
@@ -79,5 +108,10 @@ class TorchRuntime:
     distribution: SingleDevice = SingleDevice()
 
     @classmethod
-    def for_device(cls, device: torch.device | None = None) -> TorchRuntime:
-        return cls(DeviceBackend(device or tc.pick_device()))
+    def for_device(cls, device: torch.device | None = None, *, quantization: str | None = None) -> TorchRuntime:
+        backend = DeviceBackend(device or tc.pick_device())
+        if quantization == "nf4":
+            return cls(backend, Nf4Strategy(backend))
+        if quantization is not None:
+            raise RecipeConfigError("adapter.quantization must be 'nf4'.")
+        return cls(backend)

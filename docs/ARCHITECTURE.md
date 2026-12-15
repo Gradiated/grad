@@ -2,6 +2,14 @@
 
 `grad` is a self-hostable training and evaluation platform built around one OpenAPI 3.1 contract (`spec/openapi.yaml`), stateless API replicas, and pull-based workers. Self-hosted and Gradiated Cloud run the exact same codebase - Cloud attaches auth, billing, and gateway adapters without forking.
 
+## Native execution
+
+The Rust CLI and native HTTP server share `grad-core` for validation, model selection and planning. `grad-runtime` packages Python sources and backend dependency locks. A direct run consumes an immutable local record snapshot and writes its plan, metrics and canonical bundle to the project. Its last complete optimizer checkpoint is retained until publication. Conversion happens only when exporting or serving.
+
+`grad local` starts the Rust server on loopback. `grad-store` uses PostgreSQL and the shared SQL migrations for dataset metadata, runs, leases, metrics and artifact references. Local file storage holds the corresponding blobs. The local executor owns one device and one lease at a time. It stages the pinned records, streams Python metrics and publishes the completed bundle. The embedded dashboard uses the same HTTP origin. PostgreSQL is downloaded separately or supplied by the user.
+
+The native API currently covers the local training loop. The Compose and Kubernetes deployments below still use the existing server for the full worker protocol, evaluations, integrations and Cloud adapters. Use independent databases and storage roots for the two deployments.
+
 ## System overview
 
 ```mermaid

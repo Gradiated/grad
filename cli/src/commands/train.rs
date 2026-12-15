@@ -423,6 +423,13 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.cloud
+        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+    {
+        return Err(CliError::usage(
+            "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
+        ));
+    }
     if a.direct {
         let request = build_request(&a.spec)?;
         if request.max_cost_usd.is_some() {
@@ -430,7 +437,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         }
         return crate::direct::run(
             &ctx.out,
-            json!({"action":"train","device":a.device,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         );
     }
     if a.plan {

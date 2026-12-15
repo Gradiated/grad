@@ -1,0 +1,473 @@
+//! Exercise the real HTTP listener against a private, disposable PostgreSQL schema.
+//! GRAD_TEST_DATABASE_URL must point to a local test cluster permitting CREATE SCHEMA.
+use std::time::Duration;
+
+use flate2::{write::GzEncoder, Compression};
+use grad_server::{migrate, serve_on, Config};
+use grad_store::Store;
+use reqwest::{Client, Method, RequestBuilder};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+struct Api {
+    url: String,
+    key: String,
+    client: Client,
+}
+
+impl Api {
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.url))
+            .bearer_auth(&self.key)
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        data(self.request(Method::GET, path), 200).await
+    }
+
+    async fn post(&self, path: &str, body: &Value, code: u16) -> Value {
+        data(self.request(Method::POST, path).json(body), code).await
+    }
+}
+
+async fn data(req: RequestBuilder, code: u16) -> Value {
+    let response = req.send().await.unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status.as_u16(), code, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn api_exercises_workspace_scoped_data_and_lifecycle() {
+    with_database(exercise).await;
+}
+
+async fn with_database<F: std::future::Future<Output = ()> + Send + 'static>(
+    test: impl FnOnce(String) -> F,
+) {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        conn.await.unwrap();
+    });
+    let schema = format!("grad_http_{}", Uuid::new_v4().simple());
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let delimiter = if url.contains('?') { '&' } else { '?' };
+    let isolated = format!("{url}{delimiter}options=-csearch_path%3D{schema}");
+    let outcome = tokio::spawn(test(isolated)).await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    outcome.unwrap();
+}
+
+async fn exercise(url: String) {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(!migrate(&url).await.unwrap().is_empty());
+    assert!(migrate(&url).await.unwrap().is_empty());
+    let key = Uuid::new_v4().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = Config::new(url.clone(), &hex::encode(Sha256::digest(&key)))
+        .unwrap()
+        .with_dev_models(true)
+        .with_storage_dir(tmp.path().to_owned());
+    let server = tokio::spawn(serve_on(listener, config));
+    let api = Api {
+        url: base,
+        key,
+        client: Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap(),
+    };
+    dashboard(&api).await;
+    api.post("/v1/datasets", &json!({"name":"train"}), 201)
+        .await;
+    let example = json!({"messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"Hi"}],"raw":{"private":true}});
+    let records = json!({"records":[example,{"prompt":"q","completion":"a"}]});
+    let pushed = api.post("/v1/datasets/train/records", &records, 200).await;
+    assert_eq!(pushed["record_count"], 2);
+    assert_eq!(api.get("/v1/datasets/train").await["version"], 1);
+    let first = api.get("/v1/datasets/train/records?limit=1").await;
+    assert!(first["data"][0].get("raw").is_none());
+    let second = api
+        .get(&format!(
+            "/v1/datasets/train/records?cursor={}",
+            first["next_cursor"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(second["data"].as_array().unwrap().len(), 1);
+    let content = example.to_string();
+    let sha = hex::encode(Sha256::digest(&content));
+    let ticket = api
+        .post(
+            "/v1/uploads",
+            &json!({
+                "purpose":"dataset_import",
+                "filename":"x.jsonl",
+                "size_bytes":content.len(),
+                "sha256":sha
+            }),
+            201,
+        )
+        .await;
+    let put = api
+        .client
+        .put(format!("{}{}", api.url, ticket["url"].as_str().unwrap()));
+    assert_eq!(put.body(content).send().await.unwrap().status(), 200);
+    let source = json!({"source":{"kind":"upload","upload_id":sha}});
+    let import = api.post("/v1/datasets/demo/imports", &source, 202).await;
+    assert_eq!(import["imported_count"], 1);
+    assert_eq!(
+        api.post("/v1/datasets/demo/imports", &source, 202).await["id"],
+        import["id"]
+    );
+    assert_eq!(
+        api.get(&format!("/v1/imports/{}", import["id"].as_str().unwrap()))
+            .await["status"],
+        "completed"
+    );
+    assert_eq!(
+        api.get("/v1/datasets").await["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        api.get("/v1/imports?dataset=demo").await["data"][0]["id"],
+        import["id"]
+    );
+    assert_eq!(api.get("/v1/imports?dataset=dem").await["data"], json!([]));
+    let request =
+        json!({"dataset":"demo","name":"smoke","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let plan = api.post("/v1/runs/plan", &request, 200).await;
+    let run = api.post("/v1/runs", &request, 202).await;
+    assert_eq!(run["resolved_config"], plan["resolved_config"]);
+    let path = format!("/v1/runs/{}", run["id"].as_str().unwrap());
+    assert_eq!(api.get(&path).await["status"], "queued");
+    assert_eq!(
+        api.get(&format!("{path}/checkpoints?limit=50")).await["data"],
+        json!([])
+    );
+    assert_eq!(
+        api.get("/v1/imports?status=completed").await["data"][0]["id"],
+        import["id"]
+    );
+    assert_eq!(
+        api.get("/v1/runs/counts?q=smoke").await["by_status"]["queued"],
+        1
+    );
+    assert_eq!(
+        api.get("/v1/runs?status=queued,running").await["data"][0]["id"],
+        run["id"]
+    );
+    assert_eq!(api.get("/v1/runs/counts").await["total"], 1);
+    assert_eq!(api.get(&format!("{path}/metrics")).await["data"], json!([]));
+    let cancelled = data(api.request(Method::POST, &format!("{path}/cancel")), 200).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    let events = api.get(&format!("{path}/events")).await;
+    assert_eq!(
+        events["data"].as_array().unwrap().last().unwrap()["type"],
+        "completed"
+    );
+    let stream = api
+        .request(Method::GET, &format!("{path}/events"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(stream.matches("event: completed").count(), 1);
+    assert_eq!(api.get("/v1/artifacts").await["data"], json!([]));
+    assert_eq!(api.get("/v1/trainers").await["data"], json!([]));
+    let store = Store::connect(&url)
+        .await
+        .unwrap()
+        .with_blob_dir(tmp.path());
+    publish_and_download(&api, &store, tmp.path(), &request).await;
+
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        conn.await.unwrap();
+    });
+    let reader = Uuid::new_v4().to_string();
+    client
+        .execute(
+            "INSERT INTO grad_api_keys(id,workspace_id,name,prefix,key_hash,scopes,created_at)
+        VALUES ('k','other','reader','test',$1,'[\"runs:read\"]',now())",
+            &[&hex::encode(Sha256::digest(&reader))],
+        )
+        .await
+        .unwrap();
+    let other = Api {
+        url: api.url,
+        key: reader,
+        client: api.client,
+    };
+    assert_eq!(other.get("/v1/runs").await["data"], json!([]));
+    data(other.request(Method::GET, &path), 404).await;
+    data(other.request(Method::POST, &format!("{path}/cancel")), 403).await;
+    client
+        .execute(
+            "UPDATE grad_api_keys SET revoked_at=now() WHERE id='k'",
+            &[],
+        )
+        .await
+        .unwrap();
+    data(other.request(Method::GET, "/v1/runs"), 401).await;
+    server.abort();
+    let _ = server.await;
+}
+
+// The CLI resolves whoami before navigating. The dashboard authenticates with
+// listRuns(limit=1), then loads these pages and filters on the same origin.
+async fn dashboard(api: &Api) {
+    let identity = api.get("/v1/whoami").await;
+    assert_eq!(identity["workspace_id"], "local");
+    assert_eq!(identity["deployment_mode"], "self-hosted");
+    assert!(identity["console_url"].is_null());
+    assert_eq!(api.get("/health/ready").await["status"], "ready");
+    for path in [
+        "/v1/runs?limit=1",
+        "/v1/runs?limit=50",
+        "/v1/trainers?limit=50",
+        "/v1/runs?limit=50&status=cancelled,stopped_budget,stopped_balance",
+        "/v1/imports?limit=100&status=queued,running",
+        "/v1/evals?limit=100&status=queued,running,awaiting_scores",
+    ] {
+        let page = api.get(path).await;
+        assert_eq!(page["data"], json!([]), "{path}");
+        assert_eq!(page.get("next_cursor"), Some(&Value::Null), "{path}");
+    }
+    let totals = api.get("/v1/runs/counts").await;
+    assert_eq!(totals["by_status"]["queued"], 0);
+    assert_eq!(totals["by_status"]["running"], 0);
+}
+
+// Simulate the worker side of the HTTP contract in the isolated schema.
+async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, request: &Value) {
+    let run = api.post("/v1/runs", request, 202).await;
+    let claim = store.claim_run("http-test").await.unwrap().unwrap();
+    assert_eq!(run["id"], claim.id);
+    let path = format!("/v1/runs/{}", claim.id);
+    for step in 1..=5 {
+        store
+            .metric(&claim, &json!({"step":step,"loss":1.0 / f64::from(step)}))
+            .await
+            .unwrap();
+    }
+    let curve = api.get(&format!("{path}/metrics?max_points=2")).await;
+    assert_eq!(curve["data"].as_array().unwrap().len(), 2);
+    assert_eq!(curve["data"][1]["step"], 5);
+    assert!(curve["next_cursor"].is_null());
+    data(
+        api.request(Method::GET, &format!("{path}/metrics?max_points=1")),
+        422,
+    )
+    .await;
+    let manifest =
+        json!({"provenance":{"source":"run","run_id":claim.id},"format":"peft_lora"}).to_string();
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_cksum();
+    tar.append_data(&mut header, "manifest.json", manifest.as_bytes())
+        .unwrap();
+    let bundle = tar.into_inner().unwrap().finish().unwrap();
+    let file = dir.join("bundle.tar.gz");
+    std::fs::write(&file, &bundle).unwrap();
+    store.complete(&claim, Ok(&file)).await.unwrap();
+    assert_eq!(api.get(&path).await["status"], "completed");
+    let artifact = api.get("/v1/artifacts/smoke@latest").await;
+    assert_eq!(
+        api.get("/v1/artifacts?name=smoke").await["data"][0],
+        artifact
+    );
+    assert_eq!(api.get("/v1/artifacts?name=other").await["data"], json!([]));
+    let downloaded = api
+        .request(Method::GET, "/v1/artifacts/smoke@latest/download")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), 200);
+    assert_eq!(
+        downloaded.headers()["x-artifact-sha256"],
+        hex::encode(Sha256::digest(&bundle))
+    );
+    assert_eq!(downloaded.bytes().await.unwrap(), bundle);
+    let link = api
+        .request(Method::GET, "/v1/artifacts/smoke@latest/download-url")
+        .header("host", "unused.invalid")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let url = link["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{}/downloads/", api.url)));
+    assert_eq!(link["sha256"], artifact["sha256"]);
+    let file = api.client.get(url).send().await.unwrap();
+    assert_eq!(file.status(), 200);
+    assert_eq!(
+        file.headers()["content-disposition"],
+        format!(
+            "attachment; filename=\"{}\"",
+            link["filename"].as_str().unwrap()
+        )
+    );
+    assert_eq!(file.bytes().await.unwrap(), bundle);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_worker_processes_and_fences_jobs() {
+    with_database(worker).await;
+}
+
+// Run the real server binary so that interpreter overrides stay in the child
+// environment. The fixture executable uses only the Python standard library.
+#[cfg(unix)]
+async fn worker(url: String) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::{
+        process::Command,
+        time::{sleep, timeout},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let trainer = tmp.path().join("trainer");
+    fs::write(&trainer, include_bytes!("fixtures/trainer.py")).unwrap();
+    fs::set_permissions(&trainer, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api = Api {
+        url: format!("http://{addr}"),
+        key: Uuid::new_v4().to_string(),
+        client: Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap(),
+    };
+    drop(listener);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_grad-server"))
+        .arg("local")
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PORT", addr.port().to_string())
+        .env("GRAD_DATABASE_URL", url)
+        .env("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&api.key)))
+        .env("GRAD_STORAGE_DIR", tmp.path())
+        .env("GRAD_LOCAL_WORKER", "1")
+        .env("GRAD_DEV_MODELS", "1")
+        .env("GRAD_TRAINER_PYTHON", &trainer)
+        .env("GRAD_TRAINER_DEVICE", "cpu")
+        .env(
+            "GRAD_LOCAL_DEVICE_INFO",
+            r#"{"id":"cpu","name":"Fixture CPU"}"#,
+        )
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                server.try_wait().unwrap().is_none(),
+                "server exited during startup"
+            );
+            if api
+                .client
+                .get(format!("{}/health/ready", api.url))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("server startup timed out");
+
+    api.post(
+        "/v1/datasets/demo/records",
+        &json!({"records":[{"prompt":"hello","completion":"world"}]}),
+        200,
+    )
+    .await;
+    let request = |name: &str| json!({"dataset":"demo","name":name,"recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let plan = api.post("/v1/runs/plan", &request("success"), 200).await;
+    assert!(plan["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("Fixture CPU (cpu)"));
+
+    // A stuck trainer must release its slot after cancellation. A subsequent
+    // job completing before its 20s sleep expires demonstrates lease fencing.
+    for (name, expected) in [
+        ("cancel", "cancelled"),
+        ("success", "completed"),
+        ("budget", "stopped_budget"),
+        ("malformed", "failed"),
+    ] {
+        let run = api.post("/v1/runs", &request(name), 202).await;
+        let path = format!("/v1/runs/{}", run["id"].as_str().unwrap());
+        let final_run = timeout(Duration::from_secs(12), async {
+            loop {
+                let current = api.get(&path).await;
+                if !matches!(current["status"].as_str(), Some("running" | "queued")) {
+                    break current;
+                }
+                if name == "cancel" && current["current_step"] == 1 {
+                    break data(api.request(Method::POST, &format!("{path}/cancel")), 200).await;
+                }
+                sleep(Duration::from_millis(80)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("worker timed out processing {name}"));
+        assert_eq!(final_run["status"], expected, "{name}");
+        let points = api.get(&format!("{path}/metrics")).await;
+        if name == "malformed" {
+            assert_eq!(points["data"], json!([]));
+        } else {
+            assert_eq!(points["data"][0]["loss"], 0.125);
+        }
+        if name == "success" {
+            let artifact = api.get("/v1/artifacts/success@latest").await;
+            assert_eq!(artifact["run_id"], run["id"]);
+            assert_eq!(artifact["id"], final_run["artifact_id"]);
+        } else {
+            assert!(final_run["artifact_id"].is_null());
+        }
+    }
+    // Give the server its normal shutdown path, including coverage output.
+    assert!(!tmp.path().join("database").exists());
+    let pid = rustix::process::Pid::from_raw(server.id().unwrap() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let status = timeout(Duration::from_secs(5), server.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+}

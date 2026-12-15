@@ -94,7 +94,8 @@ def load_tokenizer(resolved: ResolvedModel) -> Any:
 
 
 def load_causal_lm(
-    resolved: ResolvedModel, device: torch.device, *, packed: bool = False, safetensors_only: bool = False
+    resolved: ResolvedModel, device: torch.device, *, packed: bool = False, safetensors_only: bool = False,
+    quantization_config: Any | None = None,
 ) -> Any:
     """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)
     when every layer is softmax attention (``packable``); the rest train on padded rows.
@@ -111,15 +112,20 @@ def load_causal_lm(
     arch = next(iter(getattr(config, "architectures", None) or []), "")
     cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
     impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
+    placement = {} if quantization_config is None else {
+        "quantization_config": quantization_config,
+        "device_map": {"": device},
+    }
     model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
         use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
+        **placement,
     )
     model.config.use_cache = False
-    return model.to(device)
+    return model.to(device) if quantization_config is None else model
 
 
 def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int) -> Any:

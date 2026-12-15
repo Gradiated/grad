@@ -1,0 +1,223 @@
+//! A user-owned PostgreSQL 17 cluster, reachable only through a private socket.
+//! PostgreSQL packages are fetched as archives, without running package scripts.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use sha2::{Digest, Sha512};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const VERSION: &str = "17.12.0-beta.19";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// SHA-512 digests from the exact platform package's dist.integrity.
+fn package(os: &str, arch: &str) -> Result<(&'static str, &'static str)> {
+    match (os,arch) {
+        ("linux","x86_64") => Ok(("linux-x64","8N6O9R9fadbb8Fnab2DUwhjVr4zKck8+Z1kTuEKiMdPvlzySv1vVNZLCttsv3ErkIkDwvHq0eWBNi9kAmfrPcw==")),
+        ("linux","aarch64") => Ok(("linux-arm64","bPk8zsRrSSTxWR8Hd2UMeurcEHVmebpA870mbHBkFLN8VoxRURrj3sZ0ab/KksI6AsBa0QTedHxjensGjyBokQ==")),
+        ("macos","aarch64") => Ok(("darwin-arm64","9JObUQ/ocZG31vGTi6dRppA98Y5SaYFs2xfyEtioMTs2V79aO+kb5l2U7ElnVNcmKr+/uXLzsVkAiNEwD81BMw==")),
+        ("macos","x86_64") => Ok(("darwin-x64","zHseOdcPUfHkbUfvqSzsblUZYucSdPGUxDLOHUX4yGVpyD5r4UcWceQNaRd66URZYjhPGguL2FBRLLIQbT4C2g==")),
+        _ => Err("Set GRAD_DATABASE_URL to use an existing PostgreSQL database on this platform".into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Link {
+    source: PathBuf,
+    target: PathBuf,
+}
+
+fn restore_links(root: &Path) -> Result<()> {
+    for Link { source, target } in
+        serde_json::from_reader::<_, Vec<Link>>(File::open(root.join("pg-symlinks.json"))?)?
+    {
+        // The native distributions only need aliases within the lib directory.
+        if [source.as_path(), target.as_path()]
+            .iter()
+            .any(|p| p.parent() != Some(Path::new("native/lib")))
+        {
+            return Err("Invalid library link in the PostgreSQL package".into());
+        }
+        let lib = root.join("lib");
+        fs::hard_link(
+            lib.join(source.file_name().unwrap()),
+            lib.join(target.file_name().unwrap()),
+        )?;
+    }
+    Ok(())
+}
+
+async fn install(dir: &Path) -> Result<PathBuf> {
+    let (platform, digest) = package(std::env::consts::OS, std::env::consts::ARCH)?;
+    let dest = dir.join(format!("pg-{VERSION}-{platform}"));
+    if dest.join("bin/pg_ctl").is_file() {
+        return Ok(dest.join("bin"));
+    }
+    eprintln!("Downloading PostgreSQL 17 for {platform} (once per version)");
+    let url = format!(
+        "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
+    );
+    let temp = tempfile::tempdir_in(dir)?;
+    let archive = temp.path().join("postgres.tgz");
+    let mut file = File::create_new(&archive)?;
+    let mut hash = Sha512::new();
+    let mut size = 0;
+    let mut response = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(300))
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
+    while let Some(bytes) = response.chunk().await? {
+        size += bytes.len();
+        if size > 256 * 1024 * 1024 {
+            return Err("PostgreSQL download exceeded size limit".into());
+        }
+        hash.update(&bytes);
+        file.write_all(&bytes)?;
+    }
+    drop(file);
+    if STANDARD.encode(hash.finalize()) != digest {
+        return Err("PostgreSQL archive checksum mismatch".into());
+    }
+    let mut tar = tar::Archive::new(GzDecoder::new(File::open(archive)?));
+    tar.unpack(temp.path())?;
+    let native = temp.path().join("package/native");
+    restore_links(&native)?;
+    fs::rename(native, &dest)?;
+    Ok(dest.join("bin"))
+}
+
+pub struct Cluster {
+    ctl: PathBuf,
+    data: PathBuf,
+    socket: tempfile::TempDir,
+    log: PathBuf,
+    _lock: File,
+}
+
+impl Cluster {
+    pub async fn start(root: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        if rustix::process::geteuid().is_root() {
+            return Err("PostgreSQL needs a non-root user. Run Grad as your normal user or set GRAD_DATABASE_URL.".into());
+        }
+        fs::create_dir_all(root)?;
+        let root = root.canonicalize()?;
+        let lock = File::create(root.join("postgres.lock"))?;
+        #[cfg(unix)]
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| "Another Grad process owns this local database")?;
+        let bin = install(&root).await?;
+        let data = root.join("pgdata-17");
+        if !data.exists() {
+            let tmp = tempfile::tempdir_in(&root)?;
+            let ok = Command::new(bin.join("initdb"))
+                .arg("-D")
+                .arg(tmp.path())
+                .args([
+                    "-U",
+                    "postgres",
+                    "--locale=C",
+                    "-E",
+                    "UTF8",
+                    "--auth-local=trust",
+                    "--auth-host=reject",
+                ])
+                .stdout(Stdio::null())
+                .status()?;
+            if !ok.success() {
+                return Err("PostgreSQL initialization failed".into());
+            }
+            fs::rename(tmp.path(), &data)?;
+        }
+        // Short, private, shell-safe socket path even if the user's home contains spaces.
+        let socket = tempfile::Builder::new()
+            .prefix("grad-pg-")
+            .tempdir_in("/tmp")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(socket.path(), fs::Permissions::from_mode(0o700))?;
+        }
+        let log = root.join("postgres.log");
+        let ctl = bin.join("pg_ctl");
+        let options = format!("-h '' -k {} -p 5432", socket.path().display());
+        let status = Command::new(&ctl)
+            .arg("-D")
+            .arg(&data)
+            .arg("-l")
+            .arg(&log)
+            .args(["-o", &options, "-w", "start"])
+            .stdout(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(format!("PostgreSQL startup failed. See {}", log.display()).into());
+        }
+        Ok(Self {
+            ctl,
+            data,
+            socket,
+            log,
+            _lock: lock,
+        })
+    }
+    pub fn url(&self) -> String {
+        format!(
+            "postgresql:///postgres?host={}&user=postgres&port=5432&sslmode=disable",
+            self.socket.path().display().to_string().replace('/', "%2F")
+        )
+    }
+}
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if !Command::new(&self.ctl)
+            .arg("-D")
+            .arg(&self.data)
+            .args(["-m", "fast", "-w", "stop"])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("Could not stop PostgreSQL. See {}", self.log.display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pinned_packages_and_library_links() {
+        for os in ["linux", "macos"] {
+            for arch in ["x86_64", "aarch64"] {
+                let (_, hash) = package(os, arch).unwrap();
+                assert_eq!(STANDARD.decode(hash).unwrap().len(), 64);
+            }
+        }
+        assert!(package("other", "arm").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::write(root.join("lib/a"), "data").unwrap();
+        let path = root.join("pg-symlinks.json");
+        fs::write(
+            &path,
+            r#"[{"source":"native/lib/a","target":"native/lib/b"}]"#,
+        )
+        .unwrap();
+        restore_links(root).unwrap();
+        assert_eq!(fs::read(root.join("lib/b")).unwrap(), b"data");
+        fs::write(
+            path,
+            r#"[{"source":"native/lib/a","target":"native/../outside"}]"#,
+        )
+        .unwrap();
+        assert!(restore_links(root).is_err());
+    }
+}

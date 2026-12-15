@@ -1,0 +1,40 @@
+[package]
+name = "grad-server"
+version = "0.4.2"
+edition = "2021"
+license = "MIT"
+rust-version = "1.88"
+publish = false
+description = "Native Grad HTTP server and PostgreSQL migration command"
+
+[dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+tar = "0.4"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+grad-core = { path = "../../core" }
+grad-runtime = { path = "../trainer" }
+async-stream = "0.3"
+base64 = "0.22"
+flate2 = "1"
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+tokio-util = {version = "0.7", features = ["io"]}
+grad-store = { path = "../store" }
+gradiated-auth = { path = "../../auth/rust", default-features = false }
+hex = "0.4"
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "process", "fs", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio-postgres = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "fs"] }

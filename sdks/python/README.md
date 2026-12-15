@@ -8,11 +8,51 @@ Python SDK for `grad`: push datasets, plan and launch managed fine-tuning runs, 
 
 ```bash
 pip install grad-sdk
-grad local up                     # local stack with tiny CPU test models (brew install gradiated/tap/grad)
-export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
 
-## Quickstart
+## Train on this machine
+
+Install the Grad CLI on your `PATH` and `uv` for the Python training runtime. The CLI
+sets up its dependencies on first use. Direct training needs no server, profile or
+Grad API key. Try the tiny test model to check the workflow on a CPU.
+
+```python
+from grad import Record, local
+from grad.recipes import SFTRecipe
+
+rows = [
+    Record(prompt="What is two plus two?", completion="Four."),
+    Record(prompt="What is three plus three?", completion="Six."),
+]
+recipe = SFTRecipe(model="test/tiny-qwen3")
+plan = local.plan(rows, name="arithmetic", recipe=recipe, device="cpu")
+print(plan.device.name, plan.estimated_steps, plan.warnings)
+
+run = local.train(rows, name="arithmetic", recipe=recipe, device="cpu", export="peft_dir")
+print(run.artifact, run.sha256, run.export)
+```
+
+For real training, choose a trainable model or use `SFTRecipe()` for the default.
+Omit `device` for automatic selection, or choose a device such as `"mps"`,
+`"cuda:0"` or `"rocm:0"`. On CUDA, pass `qlora=True` to both calls to train an
+SFT adapter against a frozen NF4 base. The duration and price estimates refer to
+Cloud. Local runs incur no Grad charges.
+
+Both functions accept a local dataset path, an `hf://` URI or an iterable of records.
+Iterables are consumed once per call and written to a private temporary directory.
+Local training runs synchronously and saves artifacts and metrics under
+`.grad/runs/` in the current directory. If interrupted after a checkpoint, repeat
+the call with the original inputs and `resume=".grad/runs/run_..."` using the
+directory printed by the CLI. The resumed run writes to a new directory.
+
+## Managed runs
+
+Use your Cloud credentials or start the local server for the managed API.
+
+```bash
+grad local up
+export GRADIATED_PROFILE=local
+```
 
 ```python
 from grad import Grad

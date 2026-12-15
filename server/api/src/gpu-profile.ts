@@ -183,7 +183,8 @@ const RECIPE_SPEED: Partial<Record<RecipeKind, number>> = {
   embedding: 1,
 };
 
-const profile = (modelId: string): GpuProfile => PROFILES[modelId] ?? FALLBACK;
+export const gpuProfile = (modelId: string): GpuProfile =>
+  PROFILES[modelId] ?? FALLBACK;
 
 /**
  * GPU memory a run needs: the base's measured requirement at the defaults, plus
@@ -195,7 +196,9 @@ export const requiredGpuMemoryGb = (
 ): number | null => {
   if (model.min_gpu_memory_gb === null) return null;
   const extra =
-    teacher && teacher.id !== model.id ? profile(teacher.id).weights_gb + 2 : 0;
+    teacher && teacher.id !== model.id
+      ? gpuProfile(teacher.id).weights_gb + 2
+      : 0;
 
   return Math.ceil(model.min_gpu_memory_gb + extra);
 };
@@ -259,7 +262,7 @@ export const estimateDurationS = (input: {
   /** Step-cadence checkpoints; the trainer adds one every CHECKPOINT_MINUTES. */
   stepCheckpoints: number;
 }): number => {
-  const p = profile(input.model.id);
+  const p = gpuProfile(input.model.id);
   const rate = p.train_tokens_per_s * (RECIPE_SPEED[input.kind] ?? 1);
   const train = input.trainTokens / rate;
   const evaluate = (input.evals * input.evalTokens) / (3 * rate);

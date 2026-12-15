@@ -1058,7 +1058,7 @@ fn native_command(sb: &Sandbox, url: Option<&str>) -> Command {
 import json, os, pathlib, sys
 assert sys.argv[1:4] == ["run", "--no-project", "--no-config"]
 req = json.load(sys.stdin)
-assert req["action"] == sys.argv[-2]
+assert "-I" in sys.argv and "--no-project" in sys.argv
 if failure := os.environ.get("TEST_RUNTIME_FAILURE"):
     sys.exit(1 if failure == "runtime_failed" else 0)
 if req["action"] in ("train", "probe", "worker"):
@@ -1066,7 +1066,7 @@ if req["action"] in ("train", "probe", "worker"):
     if req["device"] != "cuda:1":
         sys.exit("device unavailable")
 if req["action"] == "train":
-    assert req["plan"] and sys.argv[-1] == "preview"
+    assert req["plan"] and req["resolved"]["resolved_config"]["recipe_kind"] == "sft"
     print(json.dumps({
         "resolved_config": {"name": "demo", "model": "tiny", "lr": 0.001, "batch_size": 1,
                             "split": {"train_records": 5, "eval_records": 1}},
@@ -1173,6 +1173,11 @@ fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
 #[test]
 fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose() {
     let sb = Sandbox::new("direct-gpu");
+    std::fs::write(
+        sb.path("demo.jsonl"),
+        r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
+    )
+    .unwrap();
     let r = run(
         native_command(&sb, None),
         &[
@@ -1187,7 +1192,7 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_compose
             "--name",
             "demo",
             "--model",
-            "tiny",
+            "test/tiny-qwen3",
             "--plan",
         ],
     );

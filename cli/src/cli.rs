@@ -632,10 +632,17 @@ Examples:
         shell: clap_complete::Shell,
     },
 
-    /// Run a local grad stack with Docker Compose
+    /// Start the native local server, or manage the Docker Compose stack
+    #[command(args_conflicts_with_subcommands = true)]
     Local {
+        /// Training device for this server (auto, cpu, mps, cuda[:N] or rocm[:N])
+        #[arg(long)]
+        device: Option<String>,
+        /// Port for this server (default 18787)
+        #[arg(long)]
+        port: Option<u16>,
         #[command(subcommand)]
-        action: LocalCmd,
+        action: Option<LocalCmd>,
     },
 
     /// Start a local OpenAI/Anthropic proxy for BYO evals
@@ -828,10 +835,40 @@ pub enum DatasetsCmd {
         page: PageArgs,
     },
     /// Get one dataset
-    #[command(aliases = ["show", "inspect"])]
+    #[command(alias = "show")]
     Get {
         /// Dataset name
         name: String,
+    },
+    /// Inspect a local JSONL file offline, or get a registered dataset by name
+    Inspect {
+        /// Local path (./data.jsonl) or registered dataset name
+        input: String,
+    },
+    /// Validate local JSONL offline, optionally checking recipe compatibility
+    Validate {
+        /// Path to a local JSONL file
+        file: PathBuf,
+        /// Run the training planner for this recipe after schema validation
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Check against this model instead of the recipe default
+        #[arg(long, requires = "recipe")]
+        model: Option<String>,
+    },
+    /// Preview local JSONL examples and estimated training tokens offline
+    Preview {
+        /// Path to a local JSONL file
+        file: PathBuf,
+        /// Recipe used to estimate tokens
+        #[arg(long, default_value = "sft")]
+        recipe: String,
+        /// Model for the training template and token estimate
+        #[arg(long)]
+        model: Option<String>,
+        /// Number of examples to read (1–100)
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
     },
     /// List dataset versions, their readiness and the changes that produced them
     Versions {
@@ -1295,8 +1332,22 @@ pub struct RunSpecArgs {
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
     /// Train synchronously on a local JSONL file or hf:// dataset without a server
-    #[arg(long, conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout"])]
+    #[arg(long, visible_alias = "local", conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout", "cloud"])]
     pub direct: bool,
+    /// Use the Cloud profile and refuse a non-Cloud endpoint
+    #[arg(long)]
+    pub cloud: bool,
+    /// Train an SFT adapter with a frozen 4-bit NF4 base on CUDA
+    #[arg(long, requires = "direct")]
+    pub qlora: bool,
+    /// Continue a direct run from its last checkpoint in a new run directory
+    #[arg(
+        long,
+        requires = "direct",
+        conflicts_with = "plan",
+        value_name = "RUN_DIR"
+    )]
+    pub resume: Option<PathBuf>,
     /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
     #[arg(long, requires = "direct")]
     pub device: Option<String>,
@@ -2596,11 +2647,14 @@ profile follows it. `grad local status` prints the real URLs.")]
     Up {
         #[command(flatten)]
         compose: ComposeArgs,
+        /// Run the local Rust server and Python trainer in the foreground without Docker
+        #[arg(long, conflicts_with_all = ["native_trainer", "detach", "build", "image_tag", "no_wait", "json"])]
+        native: bool,
         /// Run the training worker on this host in the foreground, keeping the API in Compose
         #[arg(long, conflicts_with_all = ["detach", "no_wait", "json"])]
         native_trainer: bool,
         /// Training device for the host worker (auto, cpu, mps, cuda[:N] or rocm[:N])
-        #[arg(long, requires = "native_trainer")]
+        #[arg(long)]
         device: Option<String>,
         /// Start the core services in the background instead of opening mprocs
         #[arg(long, short = 'd')]

@@ -54,7 +54,15 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
         Command::Doctor => doctor::doctor(ctx).await,
-        Command::Local { action } => local::local(ctx, action).await,
+        Command::Local {
+            action: Some(action),
+            ..
+        } => local::local(ctx, action).await,
+        Command::Local {
+            action: None,
+            port,
+            device,
+        } => local::native(ctx, port, device),
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::InternalTelemetrySend => {
@@ -201,7 +209,18 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     }
 
     let plain = cli.global.plain;
-    let ctx = Ctx::new(cli.global.clone(), Out::new(json));
+    let mut global = cli.global.clone();
+    if matches!(&cli.command, Command::Train(args) if args.cloud) && global.profile.is_none() {
+        // Preserve environment-only authentication on machines without a saved login.
+        let default = grad_sdk::config::DEFAULT_PROFILE;
+        if grad_sdk::ConfigFile::default_path()
+            .and_then(|path| grad_sdk::ConfigFile::load(&path).ok())
+            .is_some_and(|file| file.profiles.contains_key(default))
+        {
+            global.profile = Some(default.into());
+        }
+    }
+    let ctx = Ctx::new(global, Out::new(json));
     let started = std::time::Instant::now();
     let telemetry_session =
         telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain || json_errors);

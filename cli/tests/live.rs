@@ -1085,17 +1085,13 @@ fn live_router_quickstart_with_torch_worker() {
 
 #[test]
 fn direct_plan_and_train_share_a_config_without_a_profile() {
-    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1")
-        || !repo().join("server/api/node_modules/tsx").exists()
-    {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
         return;
     }
     let Some(python) = torch_python() else { return };
     let home = Home::new("direct");
     write_sft(&home.dir.join("train.jsonl"), 4);
-    let checkout = repo();
     let env = [
-        ("GRAD_DIRECT_SOURCE", checkout.to_str().unwrap()),
         ("GRAD_TRAINER_PYTHON", python.as_str()),
         ("GRAD_TRAINER_DEVICE", "cpu"),
         ("GRAD_TORCH_THREADS", "2"),
@@ -1158,16 +1154,12 @@ fn direct_plan_and_train_share_a_config_without_a_profile() {
 
 #[test]
 fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
-    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1")
-        || !repo().join("server/api/node_modules/tsx").exists()
-    {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
         return;
     }
     let home = Home::new("cpu-plan");
-    let checkout = repo();
     write_sft(&home.dir.join("train.jsonl"), 4);
     let env = [
-        ("GRAD_DIRECT_SOURCE", checkout.to_str().unwrap()),
         ("GRAD_TRAINER_PYTHON", "python3"),
         ("GRAD_TRAINER_DEVICE", "cuda:999"),
     ];

@@ -60,7 +60,7 @@ const PANES: [(&str, &[&str], bool); 9] = [
     ("grafana", &["prometheus", "grafana"], false),
 ];
 
-fn data_dir() -> CliResult<PathBuf> {
+pub(crate) fn data_dir() -> CliResult<PathBuf> {
     if let Some(x) = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -947,6 +947,66 @@ async fn wait_healthy(ctx: &Ctx, base_url: &str, timeout: Duration) -> CliResult
     }
 }
 
+/// Replace the CLI process so the foreground server owns shutdown and database cleanup.
+pub fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult {
+    if ctx.out.json {
+        return Err(CliError::usage(
+            "The foreground server does not support --json",
+        ));
+    }
+    let profile = local_profile(ctx)?;
+    let server = std::env::var_os("GRAD_SERVER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or(
+            std::env::current_exe()?
+                .with_file_name(format!("grad-server{}", std::env::consts::EXE_SUFFIX)),
+        );
+    if !server.is_file() {
+        return Err(CliError::usage("Install grad-server alongside grad or set GRAD_SERVER_BIN. From a checkout run cargo build -p grad-server."));
+    }
+    let port = port.or(env_port("GRAD_PORT")?).unwrap_or(DEFAULT_PORTS.api);
+    if port == 0 || !port_free(port) {
+        return Err(CliError::usage(
+            "The local server needs a free port. Set GRAD_PORT.",
+        ));
+    }
+    let info = crate::direct::device_info(&ctx.out, device.as_deref())?;
+    let base = url(port);
+    let keys = ensure_keys(profile, &base)?;
+    set_default_profile_if_unset(profile)?;
+    let mut cmd = std::process::Command::new(server);
+    cmd.arg("local")
+        .env("HOST", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env_remove("DATABASE_URL")
+        .env("AUTH_MODE", "api_key")
+        .env(
+            "ADMIN_API_KEY_HASH",
+            grad_sdk::sha256_hex(keys.admin.as_bytes()),
+        )
+        .env("GRAD_STORAGE_DIR", data_dir()?.join("native"))
+        .env("GRAD_LOCAL_WORKER", "1")
+        .env("GRAD_DEV_MODELS", "1")
+        .env("MIGRATE_ON_BOOT", "true")
+        .env("DEFAULT_WORKSPACE_ID", "local");
+    cmd.env("GRAD_TRAINER_DEVICE", info["id"].as_str().unwrap())
+        .env("GRAD_LOCAL_DEVICE_INFO", info.to_string());
+    ctx.out.note(format!(
+        "Starting Grad at {base} (profile local). Ctrl-C stops the server."
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec().into())
+    }
+    #[cfg(not(unix))]
+    if cmd.status()?.success() {
+        Ok(())
+    } else {
+        Err(CliError::silent_exit(1))
+    }
+}
+
 pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
     let out = &ctx.out;
     match action {
@@ -954,6 +1014,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             compose: args,
             detach,
             mut build,
+            native,
             native_trainer,
             device: host_device,
             image_tag,
@@ -964,6 +1025,19 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             observability,
             dev_models,
         } => {
+            if native {
+                if !args.file.is_empty() || gpu || observability {
+                    return Err(CliError::usage(
+                        "Compose options cannot be used with --native",
+                    ));
+                }
+                return self::native(ctx, port, host_device);
+            }
+            if host_device.is_some() && !native_trainer {
+                return Err(CliError::usage(
+                    "--device requires --native or --native-trainer",
+                ));
+            }
             if gpu || observability {
                 return Err(CliError::usage(format!(
                     "--{} is gone: `grad local up` starts the core services, and the optional ones are mprocs panes",
