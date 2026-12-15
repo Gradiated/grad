@@ -127,6 +127,18 @@ mod tests {
             assert_eq!(response.text().await.unwrap(), "true");
         }
         server.await.unwrap().unwrap();
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        // A concurrent fork can briefly retain the listening socket until
+        // exec closes inherited descriptors. Still require connection refusal.
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    Err(e) => panic!("unexpected connection error: {e}"),
+                    Ok(_) => sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("listener still accepts connections after shutdown");
     }
 }
