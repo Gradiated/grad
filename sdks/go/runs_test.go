@@ -474,3 +474,25 @@ func TestRunExamplesSendTheirFilters(t *testing.T) {
 		t.Fatalf("query %q", q)
 	}
 }
+
+func TestRunWaitTimeoutCancelsAnInFlightPoll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	running := runFixture(t, "running")
+	id := running["id"].(string)
+	stalled := func(_ http.ResponseWriter, r *http.Request, _ []byte) {
+		<-r.Context().Done()
+	}
+	f := newFake(t, map[string]route{
+		"GET /v1/runs/" + id: sequence(jsonValue(200, running), jsonValue(200, running), stalled),
+	})
+	c, _ := f.client()
+	_, err := c.Runs.Wait(ctx, id, grad.WithWaitTimeout(300*time.Millisecond), grad.WithPollInterval(time.Millisecond, time.Millisecond))
+	var timeout *grad.WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {
+		t.Fatalf("want WaitTimeoutError with last status running, got %v", err)
+	}
+	if n := f.count("GET", "/v1/runs/"+id); n != 3 {
+		t.Fatalf("expected initial lookup, observed status, and one interrupted poll, got %d requests", n)
+	}
+}
