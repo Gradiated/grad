@@ -155,7 +155,7 @@ A 401 from a channel drops grad's cached token and retries once with a new one.
 With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD_GATEWAY_URL}/chat/completions` with `Authorization: Bearer <GRAD_CLOUD_GATEWAY_TOKEN>`, `X-Gradiated-Workspace`, `X-Gradiated-Source: eval`, and `X-Gradiated-Eval-Id`.
 
 - **Artifact targets:** creating an eval against an artifact calls `POST {CLOUD_INTERNAL_API_URL}/api/internal/v1/training/eval-versions` to publish an eval-only version (up to 10 min timeout for first-time bundle copy; idempotent per workspace and artifact).
-- **Cold pools and rate limits:** workers sleep `Retry-After` and wait in place up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (default 720 s), surfacing `waiting_reason` (`capacity_unavailable`, `rate_limited`, or `inference_unavailable`) without storing error outputs or burning attempts.
+- **Cold pools and rate limits:** workers retry in place for up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (default 720 s). When an HTTP 429 specifies a longer wait, the worker releases its lease. The queued eval reports `waiting_reason: rate_limited` until the retry time (up to 24 hours). This handoff counts toward the attempt limit. Failed calls do not become scored outputs.
 - **Checkpoint evals:** `recipe.evals` during training is unsupported in Cloud mode (`422 checkpoint_evals_unsupported_on_cloud`); evaluate the final or promoted artifact instead.
 - **Billing:** gateway-billed eval rows appear in `/v1/usage` with `billed_by: "gateway"` and are not re-exported by `grad`.
 

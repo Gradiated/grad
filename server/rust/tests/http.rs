@@ -321,7 +321,7 @@ async fn dataset_push_retries(api: &Api, storage: &std::path::Path, sha: &str) {
 async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     let path = "/v1/runs?request=one";
     let key = "run-retry";
-    let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"test/tiny-qwen3" } }"#;
+    let body = r#"{ "dataset": "train", "name": "retry", "recipe": { "kind":"sft", "model":"  Test/Tiny-Qwen3  " } }"#;
     let request = |path: &str, body: &str| {
         api.request(Method::POST, path)
             .header("idempotency-key", key)
@@ -383,6 +383,7 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         .unwrap();
     for altered in [
         body.replace("retry", "different"),
+        body.replace("Test/Tiny-Qwen3", "Other/Model"),
         body.replace(r#""kind":"#, r#""epochs":2, "kind":"#),
     ] {
         let changed = request(path, &altered)
@@ -398,20 +399,6 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     }
     db.batch_execute("ROLLBACK").await.unwrap();
 
-    // A changed request with matching identity fields may still need the old
-    // planner. Simulate an unreadable Parquet object in this private schema.
-    let dataset_id = dataset["id"].as_str().unwrap();
-    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
-    assert_eq!(db.execute(part, &[&dataset_id, &"jsonl"]).await.unwrap(), 1);
-    api.post("/v1/runs/plan", &serde_json::from_str(body).unwrap(), 500)
-        .await;
-    let altered = body.replace(r#""name":"#, r#""max_cost_usd":2, "name":"#);
-    assert_eq!(
-        data(request(path, &altered), 422).await["code"],
-        "idempotency_key_reused"
-    );
-    db.execute(part, &[&dataset_id, &"parquet"]).await.unwrap();
-
     // A resumed job's current cap need not equal its original request budget.
     db.execute("UPDATE grad_runs SET max_cost_usd=2 WHERE id=$1", &[&id])
         .await
@@ -426,6 +413,22 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         .unwrap(),
         1
     );
+    // A matching legacy request needs the original dataset to verify its hash.
+    // An unavailable part is retryable. A known mismatch is still a conflict.
+    let dataset_id = dataset["id"].as_str().unwrap();
+    let part = "UPDATE grad_dataset_parts SET format=$2 WHERE dataset_id=$1 AND version=1";
+    assert_eq!(db.execute(part, &[&dataset_id, &"jsonl"]).await.unwrap(), 1);
+    assert_eq!(
+        data(request(path, body), 500).await["code"],
+        "internal_error"
+    );
+    let altered = body.replace("retry", "different");
+    assert_eq!(
+        data(request(path, &altered), 422).await["code"],
+        "idempotency_key_reused"
+    );
+    db.execute(part, &[&dataset_id, &"parquet"]).await.unwrap();
+
     let native = request(path, body).send().await.unwrap();
     assert_eq!(native.status(), 202);
     assert_eq!(native.headers()["idempotent-replayed"], "true");

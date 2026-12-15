@@ -266,7 +266,7 @@ grad-server worker --kinds eval
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for models under eval (receives `X-Grad-Workspace` header). |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
-| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429` before failing the eval. |
+| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429`. Workers probe cold pools at least every five minutes within that window. A longer rate limit requeues the eval with a delay of up to one day and counts toward `MAX_ATTEMPTS`. |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
 

@@ -132,7 +132,7 @@ impl Store {
         }
         // Continuations resolve an artifact reference to its base model.
         if let Some(model) = recipe["model"].as_str().filter(|id| !id.contains('@')) {
-            pinned["model"] = json!(model);
+            pinned["model"] = json!(model.trim().to_lowercase());
         }
         let row = self
             .client()

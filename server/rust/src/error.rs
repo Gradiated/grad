@@ -87,6 +87,10 @@ impl Problem {
         )
     }
 
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.retry_after
+    }
+
     pub fn retry_after(mut self, seconds: Option<u64>) -> Self {
         self.retry_after = seconds.filter(|s| *s > 0);
         self

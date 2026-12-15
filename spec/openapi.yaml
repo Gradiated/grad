@@ -967,9 +967,8 @@ components:
             - rate_limited
             - inference_unavailable
             - null
-          description: "While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken
-            yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its
-            lease and retries; this is not counted as a failed attempt. null otherwise."
+          description: "Reason model calls are delayed, or null. A queued eval waiting for an endpoint's Retry-After
+            interval reports rate_limited until it becomes eligible for another attempt."
         last_output_at:
           type:
             - string
@@ -7581,7 +7580,12 @@ components:
             import attempt as completed, failed or abandoned. Any other status is refused (422 unsupported_completion)
             and changes nothing, except for a job the user cancelled, which closes as cancelled whatever its worker
             reports. `abandoned` hands the attempt back (shutdown, reclaimed compute, a worker error): the job requeues
-            at once and resumes from its latest checkpoint."
+            and resumes from its latest checkpoint."
+        retry_after_seconds:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          description: For an abandoned eval with reason worker_error, delay reclaim after an inference rate limit.
         reason:
           type: string
           enum:

@@ -1025,7 +1025,7 @@ export interface EvalRun {
   scoredDatasetVersion: number | null;
   /** Why the eval failed; null otherwise. */
   error: string | null;
-  /** While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise. */
+  /** Reason model calls are delayed, or null. A queued eval waiting for an endpoint's Retry-After interval reports rate_limited until it becomes eligible for another attempt. */
   waitingReason: ("capacity_unavailable" | "rate_limited" | "inference_unavailable") | null;
   /** When the last client output was received in `env` mode; null otherwise. */
   lastOutputAt: string | null;

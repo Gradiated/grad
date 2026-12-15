@@ -329,12 +329,20 @@ fn judge_messages(item: &Value, row: &Value, reference: Option<&str>, target: &V
 // the response and must never become a stored evaluation cell.
 enum InferenceFailure {
     Outage,
-    Capacity(&'static str),
+    Capacity(Problem),
     Rejected(&'static str),
 }
 
 pub(super) fn capacity_expired(problem: &Problem) -> bool {
     problem.code() == "capacity_unavailable"
+}
+
+pub(super) fn retry_message(problem: &Problem) -> &'static str {
+    if problem.code() == "rate_limited" {
+        "Evaluation endpoint rate limited"
+    } else {
+        "Evaluation service unavailable"
+    }
 }
 
 pub(super) fn capacity_message(problem: &Problem, wait: Duration) -> String {
@@ -361,11 +369,11 @@ pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
 }
 
 // Reserve time for one last probe when we choose the backoff ourselves.
-// A server-specified Retry-After always takes precedence over that probe.
+// Cap cold-pool hints at five minutes so a long hint cannot consume the whole wait.
 fn capacity_delay(backoff: Duration, retry: Option<Duration>, left: Duration) -> Option<Duration> {
     let minimum = Duration::from_millis(100);
     let delay = retry.unwrap_or_else(|| backoff.min(left.saturating_sub(minimum)));
-    let delay = delay.max(minimum);
+    let delay = delay.clamp(minimum, Duration::from_secs(300));
     (delay < left).then_some(delay)
 }
 
@@ -528,21 +536,38 @@ impl Scorers {
                     408 | 425 | 429 | 500 | 502 | 503 | 504
                 ) {
                     return Err(Rejected("Inference request rejected"));
-                } else if response.status().as_u16() != 429 || !self.capacity_wait.is_zero() {
-                    // With no capacity wait, a 429 follows the ordinary transient
-                    // error policy, including retries and handoff to a new lease.
-                    if let Some(reason) = capacity_error(response).await {
-                        let deadline = *capacity_deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + self.capacity_wait
-                        });
-                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if let Some(delay) = capacity_delay(backoff, retry, left) {
+                } else if let Some(reason) = capacity_error(response).await {
+                    let deadline = *capacity_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + self.capacity_wait);
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let rate_limited = reason == "rate_limited";
+                    // A quota reset is a lower bound, unlike a cold-pool estimate.
+                    // Give the worker other work if this lease cannot wait that long.
+                    if rate_limited {
+                        if let Some(hint) = retry.filter(|d| !d.is_zero() && *d >= left) {
+                            return Err(InferenceFailure::Capacity(
+                                capacity_timeout(reason)
+                                    .retry_after(Some(hint.as_secs().min(86_400))),
+                            ));
+                        }
+                    }
+                    // With zero in-place wait, a 429 without a hint still gets
+                    // ordinary HTTP retries before handing the attempt back.
+                    if !rate_limited || !self.capacity_wait.is_zero() {
+                        let delay = if rate_limited && retry.is_some() {
+                            retry
+                                .map(|d| d.max(Duration::from_millis(100)))
+                                .filter(|d| *d < left)
+                        } else {
+                            capacity_delay(backoff, retry, left)
+                        };
+                        if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;
                             backoff = (backoff * 2).min(Duration::from_secs(30));
                             continue;
                         }
                         tokio::time::sleep_until(deadline).await;
-                        return Err(InferenceFailure::Capacity(reason));
+                        return Err(InferenceFailure::Capacity(capacity_timeout(reason)));
                     }
                 }
             }
@@ -565,7 +590,7 @@ impl Scorers {
                 row["completion_tokens"] = json!(completion);
             }
             Err(InferenceFailure::Rejected(error)) => row["error"] = json!(error),
-            Err(InferenceFailure::Capacity(reason)) => return Err(capacity_timeout(reason)),
+            Err(InferenceFailure::Capacity(error)) => return Err(error),
             Err(InferenceFailure::Outage) => return Err(inference_outage()),
         }
         Ok(())
@@ -657,9 +682,7 @@ impl Scorers {
                             score_reply(&reply).ok_or("Invalid judge score")
                         }
                         Err(InferenceFailure::Rejected(e)) => Err(e),
-                        Err(InferenceFailure::Capacity(reason)) => {
-                            return Err(capacity_timeout(reason))
-                        }
+                        Err(InferenceFailure::Capacity(error)) => return Err(error),
                         Err(InferenceFailure::Outage) => return Err(inference_outage()),
                     };
                     match result {
@@ -700,6 +723,14 @@ mod tests {
         assert_eq!(capacity_delay(backoff, Some(left), left), None);
         assert_eq!(capacity_delay(backoff, Some(backoff), left), None);
         assert_eq!(capacity_delay(backoff, None, Duration::ZERO), None);
+        assert_eq!(
+            capacity_delay(
+                backoff,
+                Some(Duration::from_secs(900)),
+                Duration::from_secs(720)
+            ),
+            Some(Duration::from_secs(300))
+        );
     }
 
     #[tokio::test]

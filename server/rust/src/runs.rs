@@ -311,11 +311,18 @@ async fn replay(
         .await?
         .ok_or_else(conflict)?;
     let budget = request["max_cost_usd"].as_f64();
-    // An HTTP digest mismatch is already a conflict unless the legacy
-    // identity can be proven, even if a planning dependency is unavailable.
-    let (dataset, plan, labels) = resolve(state, ws, request, Some(version))
-        .await
-        .map_err(|_| conflict())?;
+    // The pinned fields match. A server outage during verification does not
+    // establish a conflict, and the caller must be able to retry the same key.
+    let (dataset, plan, labels) =
+        resolve(state, ws, request, Some(version))
+            .await
+            .map_err(|error| {
+                if error.status.is_client_error() {
+                    conflict()
+                } else {
+                    error
+                }
+            })?;
     let legacy =
         Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
     Ok(state.store.replay_run(ws, key, &legacy).await?)

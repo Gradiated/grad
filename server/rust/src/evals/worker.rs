@@ -129,12 +129,18 @@ pub(crate) async fn complete_worker(
         match text(body, "status") {
             "completed" => aggregate::finish(store, ws, id, &guard).await?,
             "abandoned" => {
+                let delay = match body.get("retry_after_seconds") {
+                    None => 0,
+                    Some(value) => value.as_u64().filter(|s| *s <= 86_400 && body["reason"] == "worker_error")
+                        .ok_or_else(|| Problem::invalid("Expected retry_after_seconds between 0 and 86400 for worker_error."))?,
+                };
                 store
-                    .abandon_eval(
+                    .abandon_eval_after(
                         id,
                         &lease,
                         body["reason"] == "compute_reclaimed",
                         body["error"].as_str(),
+                        delay,
                     )
                     .await?
             }
@@ -427,11 +433,12 @@ pub fn start(store: Store) -> Evaluator {
                             // Match the standalone worker: retry the uncommitted cells
                             // under a fresh lease, bounded by the job's failure budget.
                             if store
-                                .abandon_eval(
+                                .abandon_eval_after(
                                     id,
                                     &lease,
                                     false,
-                                    Some("Evaluation service unavailable"),
+                                    Some(super::scoring::retry_message(&e)),
+                                    e.retry_after_seconds().unwrap_or_default(),
                                 )
                                 .await
                                 .is_err()
@@ -552,10 +559,11 @@ impl Batch {
             Err(error)
                 if super::scoring::capacity_expired(&error) || error.code() == "rate_limited" =>
             {
-                // Stop even if a different call already had a transient outage.
-                // The first failure still decides whether to retry this attempt.
+                // Preserve an explicit cooldown even after another call failed.
                 self.capacity_expired = true;
-                self.outage.get_or_insert(error);
+                if error.retry_after_seconds().is_some() || self.outage.is_none() {
+                    self.outage = Some(error);
+                }
             }
             Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
                 self.outage.get_or_insert(error);

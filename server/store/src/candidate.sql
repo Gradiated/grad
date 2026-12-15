@@ -11,6 +11,8 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'
       AND (j.kind<>'train' OR $5::bool)
       AND CASE WHEN j.kind='eval' THEN j.failed_attempts+1 ELSE j.attempt END < j.max_attempts))
+  AND (j.kind<>'eval' OR j.payload->>'eval_retry_at' IS NULL
+      OR (j.payload->>'eval_retry_at')::timestamptz<=now())
   AND (NOT $5 OR j.payload->>'executor'='local')
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (

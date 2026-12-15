@@ -52,7 +52,7 @@ impl Store {
         // A running candidate lost its lease. Account for it once, as part
         // of the new claim. Queued handoffs have already spent their budget.
         let row=tx.query_one("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
-            failed_attempts=failed_attempts+(status='running')::int,payload=payload-'abandoned_by',
+            failed_attempts=failed_attempts+(status='running')::int,payload=payload-'abandoned_by'-'eval_retry_at',
             lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
             WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
         let attempt = row.try_get(0)?;
@@ -102,6 +102,22 @@ impl Store {
         preempted: bool,
         error: Option<&str>,
     ) -> Result<()> {
+        self.abandon_eval_after(id, lease, preempted, error, 0)
+            .await
+    }
+
+    pub async fn abandon_eval_after(
+        &self,
+        id: &str,
+        lease: &Lease,
+        preempted: bool,
+        error: Option<&str>,
+        retry_after_seconds: u64,
+    ) -> Result<()> {
+        let delay = i32::try_from(retry_after_seconds)
+            .ok()
+            .filter(|n| *n <= 86_400)
+            .ok_or(StoreError::InvalidRecord)?;
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         Guard::Worker(lease).lock(&tx, id).await?;
@@ -144,10 +160,14 @@ impl Store {
         tx.execute(
             "UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
                 failed_attempts=$3,preemptions=$4,last_error=$5,updated_at=now(),
-                finished_at=CASE WHEN $2 THEN now() END,payload=payload||jsonb_build_object('abandoned_by',worker_id),
+                finished_at=CASE WHEN $2 THEN now() END,
+                payload=payload||jsonb_build_object('abandoned_by',worker_id)||
+                    CASE WHEN NOT $2 AND $6::int>0 THEN jsonb_build_object(
+                        'eval_retry_at',now()+make_interval(secs=>$6::int)) ELSE '{}'::jsonb END,
                 worker_id=NULL,lease_expires_at=NULL WHERE id=$1",
-            &[&id,&failed,&failures,&preemptions,&message],
-        ).await?;
+            &[&id, &failed, &failures, &preemptions, &message, &delay],
+        )
+        .await?;
         if failed {
             super::labels::settle(&tx, id).await?;
         }

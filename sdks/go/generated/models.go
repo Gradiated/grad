@@ -2009,7 +2009,7 @@ type EvalRun struct {
 	ScoredDatasetVersion *int `json:"scored_dataset_version"`
 	// Error Why the eval failed; null otherwise.
 	Error *string `json:"error"`
-	// WaitingReason While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise.
+	// WaitingReason Reason model calls are delayed, or null. A queued eval waiting for an endpoint's Retry-After interval reports rate_limited until it becomes eligible for another attempt.
 	WaitingReason *EvalRunWaitingReason `json:"waiting_reason"`
 	// LastOutputAt When the last client output was received in `env` mode; null otherwise.
 	LastOutputAt *string `json:"last_output_at"`

@@ -11,7 +11,9 @@ SELECT jsonb_build_object(
             AND NOT (o.scores ?& ARRAY(SELECT jsonb_array_elements_text(e.local_scorers)))
         ) ELSE 0 END),
     'summary',e.summary, 'total_cost_usd',e.total_cost_usd, 'scored_dataset_version',e.scored_dataset_version,
-    'error',j.last_error, 'waiting_reason',NULL, 'last_output_at',e.last_output_at,
+    'error',j.last_error, 'waiting_reason',CASE WHEN j.status='queued'
+        AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited' END,
+    'last_output_at',e.last_output_at,
     'created_at',j.created_at, 'updated_at',j.updated_at, 'completed_at',j.finished_at
 )
 FROM grad_jobs j JOIN grad_evals e USING (id)

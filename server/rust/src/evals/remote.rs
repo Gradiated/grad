@@ -311,8 +311,12 @@ impl Remote {
             Some(Err(e)) if super::scoring::capacity_expired(&e) => {
                 json!({"status":"failed","error":super::scoring::capacity_message(&e,self.settings.capacity_wait)})
             }
-            Some(Err(_)) => {
-                json!({"status":"abandoned","reason":"worker_error","error":"Evaluation worker could not finish this attempt."})
+            Some(Err(error)) => {
+                let mut body = json!({"status":"abandoned","reason":"worker_error","error":super::scoring::retry_message(&error)});
+                if let Some(delay) = error.retry_after_seconds() {
+                    body["retry_after_seconds"] = json!(delay);
+                }
+                body
             }
         };
         self.post(job, "complete", final_state).await?;
