@@ -598,29 +598,34 @@ class Datasets(_Resource):
                 return str(files[0]["url"])
             return str(self._wire.get_dataset_export(ds, export_id)["files"][i]["url"])
 
-        if format == "parquet":
-            if len(files) == 1:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _fetch_to(url_of(0), target, fetch_timeout)
-            else:
-                target.mkdir(parents=True, exist_ok=True)
-                names = {f"part-{i:05d}.parquet" for i in range(len(files))}
-                for i in range(len(files)):
-                    _fetch_to(url_of(i), target / f"part-{i:05d}.parquet", fetch_timeout)
-                for stale in target.glob("part-*.parquet"):  # left by an earlier, bigger download
-                    if stale.name not in names:
-                        stale.unlink()
-            return target
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.part")
-        opener = gzip.open if target.suffix == ".gz" else open
-        with opener(tmp, "wb") as out:
-            for i in range(len(files)):
-                with httpx.stream("GET", url_of(i), timeout=fetch_timeout, follow_redirects=True) as resp:
-                    resp.raise_for_status()
-                    decompress = gzip.GzipFile(fileobj=_Chunks(resp.iter_bytes()), mode="rb")
-                    shutil.copyfileobj(decompress, out, 1024 * 1024)
-        tmp.replace(target)
+        with tempfile.TemporaryDirectory(prefix=".grad-export-", dir=target.parent) as staging:
+            stage = Path(staging)
+            if format == "parquet":
+                if len(files) == 1:
+                    _fetch_to(url_of(0), stage / "export", fetch_timeout)
+                    (stage / "export").replace(target)
+                else:
+                    names = [f"part-{i:05d}.parquet" for i in range(len(files))]
+                    for i, name in enumerate(names):
+                        _fetch_to(url_of(i), stage / name, fetch_timeout)
+                    target.mkdir(parents=True, exist_ok=True)
+                    for name in names:
+                        (stage / name).replace(target / name)
+                    wanted = set(names)
+                    for stale in target.glob("part-*.parquet"):
+                        if stale.name not in wanted:
+                            stale.unlink()
+            else:
+                tmp = stage / target.name
+                opener = gzip.open if target.suffix == ".gz" else open
+                with opener(tmp, "wb") as out:
+                    for i in range(len(files)):
+                        with httpx.stream("GET", url_of(i), timeout=fetch_timeout, follow_redirects=True) as resp:
+                            resp.raise_for_status()
+                            with gzip.GzipFile(fileobj=_Chunks(resp.iter_bytes()), mode="rb") as decompress:
+                                shutil.copyfileobj(decompress, out, 1024 * 1024)
+                tmp.replace(target)
         return target
 
     def records(
@@ -2325,10 +2330,8 @@ class _Chunks(io.RawIOBase):
 
 
 def _fetch_to(url: str, target: Path, timeout: float) -> None:
-    """Streams a presigned URL to ``target`` (atomically)."""
-    tmp = target.with_name(f".{target.name}.part")
-    with httpx.stream("GET", url, timeout=timeout, follow_redirects=True) as resp, tmp.open("wb") as out:
+    """Stream a presigned URL into a file in the export staging directory."""
+    with httpx.stream("GET", url, timeout=timeout, follow_redirects=True) as resp, target.open("wb") as out:
         resp.raise_for_status()
         for chunk in resp.iter_bytes():
             out.write(chunk)
-    tmp.replace(target)
