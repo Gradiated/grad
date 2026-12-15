@@ -158,7 +158,7 @@ the compatibility, template and drain checks on rollback.
 | `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
 | `REDIS_URL` | none | Shared Valkey or Redis for trainer stream replay, worker presence and notifications. Set the same URL on all replicas (Helm `redis.url` or `redis.existingSecret`). Without a URL, a standalone self-hosted server keeps this state in process memory. |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. The server checks connectivity at startup when a URL is configured. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. With a URL configured, startup always checks connectivity. When required, Grad starts retries for up to 75 seconds. A hard 77-second deadline covers connection, subscription and PING, including any attempt still in flight. |
 | `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
 | `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
@@ -276,6 +276,8 @@ grad-server worker --kinds eval
 
 The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
 
+Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
+
 ### 1. Create the Secret
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
@@ -339,6 +341,10 @@ metrics:
 
 With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
 
+Every 30 seconds each API replica also opens a fresh connection and checks for PONG within three seconds. Confirm that `grad_redis_probe_last_success_timestamp_seconds` advances and `grad_redis_probe_failures_total` stays flat after networking changes. The existing connection can keep working when new connections fail.
+
+In Cloud mode, `grad_price_list_age_seconds` measures time since the last successful price refresh. Until the first confirmation, age is `+Inf` and `grad_price_list_confirmed` is zero. Monitor `grad_usage_export_lag_seconds` and `grad_usage_export_pending_rows` for delayed exports, `grad_usage_export_failures_total` for failed attempts and `grad_usage_parked_rows` for permanent rejections. If the billing ledger cannot be sampled within half a second, Grad omits its backlog gauges and still publishes queue metrics.
+
 Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance. Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 
 ### KEDA
@@ -374,6 +380,9 @@ Jobs have queued for 15 minutes without a lease of that kind. Source syncs use i
 #### GradJobFailureRateHigh
 More than 25% of jobs failed over 30 min (≥ 3 failures). Break down `grad_job_failures_total` by `error_code`: `attempts_exhausted` (check worker logs by `job_id`, often OOM), `preemptions_exhausted` (tune `GRAD_RECLAIM_GRACE_SECONDS` or checkpoint cadence), `invalid_artifact`, `source_unavailable`, or `job_error`.
 
+#### GradUsageBacklogIncomplete
+A Cloud replica reported incomplete billing samples more than 10% of the time over ten minutes. Grad reads up to 10,001 pending rows in export order and up to 10,001 parked rows. A count of 10,001 is a lower bound. If pending rows exceed 10,000, lag measures the oldest event in the sample and may understate the age of a requeued event outside it. Check the export cursor and billing ingest. If gauges are missing, check PostgreSQL pool saturation and locks on `grad_usage_export`. Both truncated and failed samples report `grad_usage_backlog_sample_complete 0`. Queue metrics continue independently.
+
 #### GradUsagePushLagging
 Cloud mode: usage export lagged > 30 min. Rows stay safely in Postgres. Check `grad_usage_export_failures_total`, API logs for `"usage export"`, and `pg_stat_activity` for long-running open transactions holding back the export cursor.
 
@@ -397,7 +406,7 @@ Object storage requests are failing repeatedly. Check bucket health, IRSA/Pod Id
 A dataset version has been pending for more than 15 minutes. New versions become readable only after a fold job (job kind `dataset`, run by the CPU workers of the import pool) merges them; until then reads, runs and evals use the dataset's last ready version ([DATASET_STORAGE.md](DATASET_STORAGE.md#folds)). Check that the import pool has workers (`grad_workers_online{kind="dataset"}`) and look for failed `dataset` jobs in the worker logs. A dataset over 4M records folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120).
 
 #### GradMaintenanceStalled
-No API replica finished a maintenance tick for 5 min (affecting lease expiry, retention, and KEDA gauges). Usually caused by Postgres issues ([GradDatabaseErrors](#graddatabaseerrors)); otherwise roll API pods one at a time.
+No API replica has completed both job and trainer maintenance successfully for five minutes. Check `grad_maintenance_step_errors_total` by step and inspect the API logs. Job maintenance can still expire leases when trainer maintenance fails.
 
 #### GradSourcePaused
 A trace source paused after 10 consecutive sync failures. Run `grad sources list` to view the error, rotate its integration's credentials with `grad integrations update NAME` (which resumes every source using it), or trigger `grad sources sync ID`.

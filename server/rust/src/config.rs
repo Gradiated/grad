@@ -24,6 +24,7 @@ pub struct Config {
     pub(crate) draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) database_url: String,
     pub redis_url: Option<String>,
+    pub(crate) redis_required: bool,
     pub(crate) policy: grad_store::JobPolicy,
     pub(crate) maintenance_interval: std::time::Duration,
     pub(crate) limits: grad_store::QueueLimits,
@@ -58,6 +59,7 @@ impl Config {
             draining: Default::default(),
             database_url,
             redis_url: None,
+            redis_required: false,
             policy: grad_store::JobPolicy::default(),
             maintenance_interval: std::time::Duration::from_secs(15),
             limits: grad_store::QueueLimits::default(),
@@ -129,11 +131,18 @@ impl Config {
 
     /// Use a provisioned database without exporting its URL to child processes.
     pub fn local_from_env(database_url: String) -> Result<Self, ServerError> {
+        Self::local_settings(database_url, |key| env::var(key).ok())
+    }
+
+    fn local_settings(
+        database_url: String,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ServerError> {
+        let external = get("REDIS_URL").is_some_and(|url| !url.trim().is_empty());
         Self::read(|key| match key {
             "DATABASE_URL" => Some(database_url.clone()),
-            // Native startup provisions a private server when no URL is supplied.
-            "REDIS_REQUIRED_AT_STARTUP" => None,
-            _ => env::var(key).ok(),
+            "REDIS_REQUIRED_AT_STARTUP" if !external => None,
+            _ => get(key),
         })
     }
 
@@ -157,7 +166,8 @@ impl Config {
         };
         let mut config = Self::new(value("DATABASE_URL").unwrap_or_default(), &admin)?;
         config.redis_url = value("REDIS_URL").filter(|url| !url.trim().is_empty());
-        if config.redis_url.is_none() && flag("REDIS_REQUIRED_AT_STARTUP", false)? {
+        config.redis_required = flag("REDIS_REQUIRED_AT_STARTUP", false)?;
+        if config.redis_url.is_none() && config.redis_required {
             return Err(Invalid(
                 "REDIS_URL is required when REDIS_REQUIRED_AT_STARTUP is enabled",
             ));
@@ -296,6 +306,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_retry_policy_applies_only_to_an_external_valkey() {
+        for url in [None, Some(" "), Some("redis://valkey")] {
+            let config =
+                Config::local_settings("postgres://localhost/grad".into(), |key| match key {
+                    "ADMIN_API_KEY_HASH" => Some("11".repeat(32)),
+                    "REDIS_URL" => url.map(str::to_owned),
+                    "REDIS_REQUIRED_AT_STARTUP" => Some("true".into()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(config.redis_required, url == Some("redis://valkey"));
+        }
+    }
+
     #[test]
     fn only_a_local_worker_displays_the_probed_device() {
         let read = |worker: &str, raw: &str| {

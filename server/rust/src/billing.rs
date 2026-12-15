@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -20,6 +23,7 @@ const POLL: Duration = Duration::from_secs(300);
 const MAX_STALE: Duration = Duration::from_secs(86400);
 const BATCH: i64 = 500;
 
+#[derive(Default)]
 pub(crate) struct Billing {
     cloud: Option<Arc<Cloud>>,
     task: Option<JoinHandle<()>>,
@@ -36,6 +40,9 @@ struct Cloud {
     base: String,
     prices_url: String,
     prices: Mutex<Cache>,
+    // Scrapes must never wait for the in-flight HTTP request holding prices.
+    confirmed: tokio::sync::watch::Sender<Option<Instant>>,
+    export_failures: AtomicU64,
     balances: Mutex<HashMap<String, (Instant, bool)>>,
 }
 #[derive(Default)]
@@ -168,7 +175,9 @@ impl Cloud {
                 .and_then(Prices::parse)
             {
                 Ok(prices) => {
-                    cache.current = Some((Instant::now(), Arc::new(prices)));
+                    let now = Instant::now();
+                    cache.current = Some((now, Arc::new(prices)));
+                    self.confirmed.send_replace(Some(now));
                     cache.retry = Some(Instant::now() + POLL);
                     cache.failures = 0;
                 }
@@ -274,12 +283,7 @@ impl Cloud {
 impl Billing {
     pub(crate) fn start(store: Store) -> std::result::Result<Self, ServerError> {
         match std::env::var("BILLING_MODE").as_deref() {
-            Ok("noop") | Err(std::env::VarError::NotPresent) => {
-                return Ok(Self {
-                    cloud: None,
-                    task: None,
-                })
-            }
+            Ok("noop") | Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
             Ok("cloud") => {}
             _ => {
                 return Err(ServerError::Configuration(
@@ -310,6 +314,8 @@ impl Billing {
             base: url("GRAD_CLOUD_BILLING_URL")?.trim_end_matches('/').into(),
             prices_url: url("GRAD_CLOUD_PRICES_URL")?,
             prices: Default::default(),
+            confirmed: tokio::sync::watch::Sender::new(None),
+            export_failures: AtomicU64::default(),
             balances: Default::default(),
         });
         let worker = Arc::clone(&cloud);
@@ -321,6 +327,7 @@ impl Billing {
                     failures = 0;
                     15
                 } else {
+                    worker.export_failures.fetch_add(1, Ordering::Relaxed);
                     let seconds = (15u64 << failures.min(5)).min(300);
                     failures = failures.saturating_add(1);
                     eprintln!("Cloud usage export failed. Retrying in {seconds}s.");
@@ -333,6 +340,20 @@ impl Billing {
             cloud: Some(cloud),
             task: Some(task),
         })
+    }
+
+    pub(crate) fn price_age(&self) -> Option<Duration> {
+        self.cloud
+            .as_ref()?
+            .confirmed
+            .borrow()
+            .map(|at| at.elapsed())
+    }
+
+    pub(crate) fn export_failures(&self) -> u64 {
+        self.cloud
+            .as_ref()
+            .map_or(0, |cloud| cloud.export_failures.load(Ordering::Relaxed))
     }
 
     pub(crate) fn enabled(&self) -> bool {

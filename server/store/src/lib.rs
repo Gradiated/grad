@@ -104,7 +104,7 @@ pub struct Store {
     rejections: limits::Rejections,
     presence: placement::WorkerPresence,
     chunks: trainers::Chunks,
-    redis: Option<redis::aio::ConnectionManager>,
+    redis: Option<(redis::Client, redis::aio::ConnectionManager)>,
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,

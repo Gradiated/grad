@@ -40,7 +40,7 @@ impl Fixture {
             .unwrap()
             .with_blob_dir(tmp.path());
         config.ui_dir = Some(ui);
-        let (app, _) = router(store, config, origins).unwrap();
+        let (app, _) = router(store, config, origins, Default::default()).unwrap();
         Self { app, tmp }
     }
 
@@ -305,6 +305,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
         Store::connect_lazy(&config.database_url).unwrap(),
         config,
         "",
+        Default::default(),
     )
     .unwrap();
     let dist = std::path::Path::new(dist);

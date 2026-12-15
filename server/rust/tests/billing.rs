@@ -91,6 +91,18 @@ async fn exercise(url: String) {
           price_version,created_at,amount_nano_usd,billed_by)
           SELECT 'local','run',id,id,1,1,0,1,0.000001,'fixture-0',now(),1000,CASE WHEN id='third' THEN 'gateway' ELSE 'grad' END
           FROM unnest(ARRAY['ok','bad','third']) id").await.unwrap();
+    // A requeued event can have a newer transaction ID and an older creation time.
+    db.batch_execute(
+        "UPDATE grad_usage SET created_at=now()-interval '2 hours',
+        txid=pg_current_xact_id() WHERE ref_id='bad'",
+    )
+    .await
+    .unwrap();
+    let store = grad_store::Store::connect_lazy(&url).unwrap();
+    let backlog = store.usage_backlog().await.unwrap();
+    assert!(backlog.complete());
+    assert_eq!(backlog.pending, 2);
+    assert!(backlog.oldest_seconds >= 7200.);
     let temp = tempfile::tempdir().unwrap();
     let fixture = Arc::new(Fixture::default());
     let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,6 +114,9 @@ async fn exercise(url: String) {
     let key = synthetic();
     let worker = synthetic();
     for var in [
+        "METRICS_TOKEN",
+        "METRICS_PORT",
+        "METRICS_ENABLED",
         "GRAD_INFERENCE_BASE_URL",
         "GRAD_JUDGE_BASE_URL",
         "GRAD_CLOUD_GATEWAY_URL",
@@ -161,6 +176,26 @@ async fn exercise(url: String) {
         response(send("runs", &input), 403).await["code"],
         "billing_denied"
     );
+    // Wait for the seed batch, then hold the cursor so the exporter skips
+    // this fixture's new events throughout the cache recovery assertion.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while db
+            .query_opt(
+                "SELECT 1 FROM grad_usage WHERE ref_id='bad' AND parked_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    db.batch_execute("BEGIN; SELECT 1 FROM grad_usage_export WHERE name='cloud' FOR UPDATE")
+        .await
+        .unwrap();
     fixture.allowed.store(true, Ordering::SeqCst);
     let run = response(send("runs", &input), 202).await;
     let id = run["id"].as_str().unwrap();
@@ -208,6 +243,66 @@ async fn exercise(url: String) {
         .await
         .unwrap();
     assert_eq!(parked.get::<_, Option<&str>>(0), Some("invalid_price"));
+    let metrics_url = format!("{}/metrics", root.trim_end_matches("/v1"));
+    db.batch_execute("SAVEPOINT sampling; LOCK grad_usage_export IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let degraded = client
+        .get(&metrics_url)
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(degraded.contains("grad_jobs_open{"));
+    assert!(degraded.contains("grad_price_list_confirmed 1"));
+    assert!(!degraded.contains("grad_usage_export_lag_seconds"));
+    assert!(degraded.contains("grad_usage_backlog_sample_complete 0"));
+    db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
+        .await
+        .unwrap();
+    // The failed sample must expire, even when the queue sample succeeded.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let metrics = client
+        .get(&metrics_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let metric = |prefix| {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert_eq!(metric("grad_usage_backlog_sample_complete "), 1.);
+    assert_eq!(metric("grad_price_list_confirmed "), 1.);
+    assert!(metric("grad_price_list_age_seconds ").is_finite());
+    assert!(metric("grad_price_list_age_seconds ") > 0.);
+    assert_eq!(metric("grad_usage_export_failures_total "), 0.);
+    assert_eq!(metric("grad_usage_export_pending_rows "), 2.);
+    assert_eq!(metric("grad_usage_parked_rows "), 1.);
+    assert!(metric("grad_usage_export_lag_seconds ") >= 0.);
+    // Bound a large backlog without dropping its lag signal. The row with
+    // the oldest timestamp is in the first export batch.
+    store.client().await.unwrap().batch_execute("INSERT INTO grad_usage (workspace_id,kind,idempotency_key,ref_id,attempt,tokens,tokens_from,tokens_through,cost_usd,
+        price_version,created_at,amount_nano_usd,billed_by)
+        SELECT 'local','run','bulk-'||n,'bulk',1,1,0,1,0.000001,'fixture-0',
+        CASE WHEN n=1 THEN now()-interval '3 hours' ELSE now() END,1000,'grad'
+        FROM generate_series(1,10002) n").await.unwrap();
+    let large = store.usage_backlog().await.unwrap();
+    assert_eq!(large.pending, 10001);
+    assert!(!large.complete());
+    assert!(large.oldest_seconds >= 10800.);
+    db.batch_execute("ROLLBACK").await.unwrap();
     let events = fixture.events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event_id"], "training:ok");

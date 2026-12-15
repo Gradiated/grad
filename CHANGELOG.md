@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Cloud replicas report `grad_price_list_confirmed 0` and a price age of `+Inf` until the first successful refresh. Billing backlog samples now flag missing data and counts above 10,000.
+
 ## [0.5.0] - 2026-12-15
 
 - The Rust CLI and server ship with the dashboard and Valkey. Local training uses Python. No Docker or Node.js installation is needed.

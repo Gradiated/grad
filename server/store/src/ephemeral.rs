@@ -28,6 +28,16 @@ impl Updates {
     }
 }
 
+fn valkey_error(error: redis::RedisError) -> StoreError {
+    if error.kind() == redis::ErrorKind::AuthenticationFailed
+        || matches!(error.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM"))
+    {
+        StoreError::ValkeyConfiguration
+    } else {
+        StoreError::Valkey
+    }
+}
+
 impl Store {
     /// Never expose the URL or server-supplied errors in diagnostics.
     pub async fn with_redis(mut self, url: &str) -> Result<Self, StoreError> {
@@ -74,18 +84,29 @@ impl Store {
         let mut connection = client
             .get_connection_manager_with_config(config)
             .await
-            .map_err(|_| StoreError::Valkey)?;
-        connection
-            .subscribe(CHANNEL)
-            .await
-            .map_err(|_| StoreError::Valkey)?;
-        self.redis = Some(connection);
+            .map_err(valkey_error)?;
+        connection.subscribe(CHANNEL).await.map_err(valkey_error)?;
+        self.redis = Some((client, connection));
         self.check_valkey().await?;
         Ok(self)
     }
 
     pub(crate) fn redis(&self) -> Option<redis::aio::ConnectionManager> {
-        self.redis.clone()
+        self.redis.as_ref().map(|(_, manager)| manager.clone())
+    }
+
+    /// Test the path a replacement pod would use. An established connection
+    /// can survive a policy change that blocks every new handshake.
+    pub async fn probe_valkey(&self) -> Option<bool> {
+        let (client, _) = self.redis.as_ref()?;
+        let probe = async {
+            let mut connection = client.get_multiplexed_async_connection().await?;
+            connection.ping().await
+        };
+        Some(matches!(
+            tokio::time::timeout(Duration::from_secs(3), probe).await,
+            Ok(Ok(reply)) if reply == "PONG"
+        ))
     }
 
     /// Bound a scrape even while the connection manager is reconnecting.
@@ -99,7 +120,9 @@ impl Store {
 
     async fn check_valkey(&self) -> Result<(), StoreError> {
         if let Some(mut connection) = self.redis() {
-            connection.ping().await.map_err(|_| StoreError::Valkey)?;
+            if connection.ping().await.map_err(valkey_error)? != "PONG" {
+                return Err(StoreError::Valkey);
+            }
         }
         Ok(())
     }
@@ -135,6 +158,7 @@ mod tests {
         let store = || Store::connect_lazy("postgres://localhost/unused").unwrap();
         let reader = store().with_redis(&url).await.unwrap();
         let writer = store().with_redis(&url).await.unwrap();
+        assert_eq!(reader.probe_valkey().await, Some(true));
         let id = crate::new_id("run");
         let mut updates = reader.updates(&id);
         writer.notify("other").await;

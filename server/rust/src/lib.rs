@@ -93,6 +93,28 @@ pub async fn serve_on(listener: TcpListener, config: Config) -> Result<(), Serve
     serve_until(listener, config, std::future::pending()).await
 }
 
+// During a rolling update a replacement pod can acquire its network policy
+// after it starts. Allow 75s for retries, plus 2s for the final reply.
+async fn connect_valkey(store: Store, url: &str, required: bool) -> Result<Store, StoreError> {
+    if !required {
+        return store.with_redis(url).await;
+    }
+    use tokio::time::{sleep, timeout, Duration, Instant};
+    let retries_until = Instant::now() + Duration::from_secs(75);
+    timeout(Duration::from_secs(77), async {
+        loop {
+            match store.clone().with_redis(url).await {
+                Err(StoreError::Valkey) if Instant::now() < retries_until => {
+                    sleep(Duration::from_secs(1)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(StoreError::Valkey))
+}
+
 async fn serve_until(
     listener: TcpListener,
     config: Config,
@@ -104,7 +126,7 @@ async fn serve_until(
         .with_blob_dir(&config.storage_dir)
         .with_object_env()?;
     let store = match config.redis_url.as_deref() {
-        Some(url) => store.with_redis(url).await?,
+        Some(url) => connect_valkey(store, url, config.redis_required).await?,
         None => store,
     };
     let store = match std::env::var("GRAD_PORTABLE_SFT_MODELS") {
@@ -126,7 +148,9 @@ async fn serve_until(
     let _dataset_recovery = datasets::start_recovery(store.clone());
     let scheduler = sources::scheduler(store.clone());
     let _scheduler = tokio_util::task::AbortOnDropHandle::new(scheduler);
-    let _maintenance = maintenance::start(store.clone(), config.maintenance_interval);
+    let health = Arc::new(maintenance::Health::default());
+    let _maintenance =
+        maintenance::start(store.clone(), config.maintenance_interval, health.clone());
     let evaluator = config.worker.then(|| evals::start(store.clone()));
     // Use the effective address of a pre-bound listener; never trust a request
     // header for links that carry a scoped transfer capability.
@@ -142,8 +166,9 @@ async fn serve_until(
     let draining = config.draining.clone();
     let grace = config.drain;
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
-    let (app, internal) = router(store.clone(), config, &origins)?;
-    let (app, metrics) = metrics::attach(app, store)?;
+    let billing = Arc::new(billing::Billing::start(store.clone())?);
+    let (app, internal) = router(store.clone(), config, &origins, billing.clone())?;
+    let (app, metrics) = metrics::attach(app, store, billing, health)?;
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
     let retiring = draining.clone();
@@ -166,14 +191,19 @@ async fn serve_until(
 
 type Listeners = (Router, Option<(u16, Router)>);
 
-fn router(store: Store, config: Config, origins: &str) -> Result<Listeners, ServerError> {
+fn router(
+    store: Store,
+    config: Config,
+    origins: &str,
+    billing: Arc<billing::Billing>,
+) -> Result<Listeners, ServerError> {
     let catalog = grad_core::Catalog::configured(
         config.include_dev,
         std::env::var("GRAD_EXTRA_MODELS_JSON").ok().as_deref(),
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
     let state = AppState {
-        billing: Arc::new(billing::Billing::start(store.clone())?),
+        billing,
         local_notice: config.local_notice().map(Into::into),
         store,
         local_unauthed: config.local_unauthed,
