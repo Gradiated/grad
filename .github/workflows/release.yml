@@ -266,12 +266,14 @@ jobs:
           # take over. On bootstrap or retry, verify any existing archive.
           version="${GITHUB_REF_NAME#v}"
           index="$RUNNER_TEMP/crate-index"
+          # Only temporary lookup errors (exit 75) can be retried after a failed upload.
           published_checksum() {
             local status
             status=$(curl -sS --retry 3 --max-time 15 --retry-max-time 30 -H 'Cache-Control: no-cache' \
-              -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 1
+              -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 75
             case "$status" in
               404) return 0 ;;
+              408|429|5??) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 75 ;;
               200) jq -r --arg version "$version" '
                 select(.vers == $version) |
                 if .yanked then error("crate version was yanked") else .cksum end
@@ -287,13 +289,16 @@ jobs:
                 continue
               fi
               # Allow time for a concurrent upload to reach the sparse index.
-              for delay in 2 4 8 16; do
+              for delay in 2 4 8 16 32; do
                 sleep "$delay"
-                checksum=$(published_checksum "$crate")
-                if [[ -n "$checksum" ]]; then break; fi
+                if checksum=$(published_checksum "$crate"); then
+                  if [[ -n "$checksum" ]]; then break; fi
+                elif [[ $? -ne 75 ]]; then
+                  exit 1
+                fi
               done
               if [[ -z "$checksum" ]]; then
-                echo "Publish failed and $crate $version is still absent from the crates.io index." >&2
+                echo "Publish failed and $crate $version could not be confirmed in the crates.io index." >&2
                 exit 1
               fi
             fi
