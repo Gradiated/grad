@@ -50,11 +50,17 @@ fn restore_links(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn installed(bin: &Path) -> bool {
+    ["pg_ctl", "postgres", "initdb"]
+        .iter()
+        .all(|exe| bin.join(exe).is_file())
+}
+
 async fn install(dir: &Path) -> Result<PathBuf> {
     let (platform, digest) = package(std::env::consts::OS, std::env::consts::ARCH)?;
     let package = format!("pg-{VERSION}-{platform}");
     let legacy = dir.join(&package).join("bin");
-    if legacy.join("pg_ctl").is_file() {
+    if installed(&legacy) {
         return Ok(legacy);
     }
     let cache = std::env::var_os("GRAD_LOCAL_POSTGRES_CACHE")
@@ -62,14 +68,15 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         .unwrap_or_else(|| dir.to_owned());
     fs::create_dir_all(&cache)?;
     let dest = cache.join(package);
-    if dest.join("bin/pg_ctl").is_file() {
+    if installed(&dest.join("bin")) {
         return Ok(dest.join("bin"));
     }
     eprintln!("Downloading PostgreSQL 17 for {platform} (once per version)");
     let url = format!(
         "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
     );
-    let temp = tempfile::tempdir_in(&cache)?;
+    // Reset also discards interrupted downloads. Only publish verified binaries.
+    let temp = tempfile::tempdir_in(dir)?;
     let archive = temp.path().join("postgres.tgz");
     let mut file = File::create_new(&archive)?;
     let mut hash = Sha512::new();
@@ -112,6 +119,12 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     tar.unpack(temp.path())?;
     let native = temp.path().join("package/native");
     restore_links(&native)?;
+    if !installed(&native.join("bin")) {
+        return Err("Incomplete PostgreSQL package".into());
+    }
+    if dest.try_exists()? {
+        fs::rename(&dest, temp.path().join("incomplete"))?;
+    }
     fs::rename(native, &dest)?;
     Ok(dest.join("bin"))
 }

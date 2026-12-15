@@ -157,11 +157,15 @@ pub(super) async fn reset() -> CliResult {
             "The database may still be running. Start and stop Grad normally before resetting.",
         ));
     }
-    // 0.5.0 installed PostgreSQL alongside the cluster. Keep only complete
-    // versioned packages when resetting a pre-upgrade installation.
+    // Cache migration is best effort. A failed move must not prevent reset.
+    let _ = preserve_postgres(&root, &data_dir()?.join("postgres"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn preserve_postgres(root: &std::path::Path, cache: &std::path::Path) -> std::io::Result<()> {
     let database = root.join("database");
     if database.is_dir() && !database.is_symlink() {
-        let cache = data_dir()?.join("postgres");
         for entry in fs::read_dir(database)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -170,12 +174,11 @@ pub(super) async fn reset() -> CliResult {
                 && entry.path().join("bin/pg_ctl").is_file()
                 && !cache.join(&name).try_exists()?
             {
-                fs::create_dir_all(&cache)?;
+                fs::create_dir_all(cache)?;
                 fs::rename(entry.path(), cache.join(name))?;
             }
         }
     }
-    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -209,17 +212,18 @@ pub(super) fn startup_log() -> Option<BufReader<File>> {
 }
 
 fn show_progress(ctx: &Ctx, reader: &mut BufReader<File>) {
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line) {
+    let mut line = Vec::new();
+    while let Ok(n) = reader.read_until(b'\n', &mut line) {
         if n == 0 {
             break;
         }
-        if !line.ends_with('\n') {
+        if !line.ends_with(b"\n") {
             // A write may be split across polls.
             let _ = reader.seek_relative(-(n as i64));
             break;
         }
-        let status = line.trim_end();
+        let decoded = String::from_utf8_lossy(&line);
+        let status = decoded.trim_end();
         if status.starts_with("Downloading PostgreSQL 17 ")
             || status.starts_with("Downloading PostgreSQL 17: ")
             || matches!(
@@ -282,11 +286,13 @@ pub(super) async fn wait_for_start(
     timeout: Duration,
     mut progress: Option<BufReader<File>>,
 ) -> CliResult {
+    let mut flush_progress = || {
+        if let Some(reader) = progress.as_mut().filter(|_| !ctx.out.json && !no_wait) {
+            show_progress(ctx, reader);
+        }
+    };
     let wait = async {
         loop {
-            if let Some(reader) = progress.as_mut().filter(|_| !ctx.out.json && !no_wait) {
-                show_progress(ctx, reader);
-            }
             if let Some(process) = child.as_mut() {
                 if let Some(code) = process.try_wait()? {
                     return Err(CliError::general(
@@ -298,7 +304,7 @@ pub(super) async fn wait_for_start(
             match running() {
                 Ok(Some(server)) if server.pid == pid => {
                     if no_wait || server.ready().await {
-                        return show_status(ctx, server, !no_wait);
+                        return Ok(server);
                     }
                 }
                 // During startup the server lock can precede its metadata.
@@ -310,15 +316,19 @@ pub(super) async fn wait_for_start(
                     ))
                 }
             }
+            flush_progress();
             sleep(Duration::from_millis(100)).await;
         }
     };
-    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+    let result = tokio::time::timeout(timeout, wait).await;
+    flush_progress();
+    let server = result.map_err(|_| {
         CliError::general(
             "local_not_ready",
             "Local server startup timed out. Check `grad local logs`.",
         )
-    })?
+    })??;
+    show_status(ctx, server, !no_wait)
 }
 
 pub(super) async fn logs(ctx: &Ctx, follow: bool, tail: usize) -> CliResult {

@@ -286,6 +286,12 @@ class PlacementTests(TempDirCase):
             with self.assertRaisesRegex(RuntimeError, "No Metal device"):
                 placement.preview_metal("mps")
 
+    def test_metal_probe_error_only_falls_back_for_auto(self):
+        with patch.object(placement, "_metal_working_set", side_effect=OSError("missing framework")):
+            self.assertEqual(placement.preview_metal("auto").id, "cpu")
+            with self.assertRaisesRegex(RuntimeError, "missing framework"):
+                placement.preview_metal("mps")
+
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)
         plan = direct.plan({"warnings": [], "min_gpu_memory_gb": 16}, gpu)

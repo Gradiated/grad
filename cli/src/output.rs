@@ -501,7 +501,7 @@ impl Out {
     /// Print a progress/status note on stderr (suppressed in JSON mode).
     pub fn note(&self, s: impl AsRef<str>) {
         if !self.json {
-            eprintln!("{}", s.as_ref());
+            let _ = writeln!(std::io::stderr().lock(), "{}", s.as_ref());
         }
     }
 

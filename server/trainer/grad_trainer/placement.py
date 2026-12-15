@@ -61,7 +61,12 @@ def _metal_working_set() -> int | None:
 
 
 def preview_metal(selector: str) -> Device:
-    recommended = _metal_working_set()
+    try:
+        recommended = _metal_working_set()
+    except (OSError, AttributeError) as error:
+        if selector != "auto":
+            raise RuntimeError(f"Unable to query Metal: {error}") from error
+        recommended = None
     if recommended is None:
         if selector == "auto":
             return Device("cpu", cpu_name())

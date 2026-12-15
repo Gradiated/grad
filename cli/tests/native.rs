@@ -209,7 +209,7 @@ fn serve_reports_missing_bundle_before_starting_python() {
     assert_preflight_error(&home, &["serve", "."], "bundle file");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn direct_hf_fetch_reuses_the_training_locks_even_for_previews() {
     let home = tempfile::tempdir().unwrap();
@@ -242,12 +242,16 @@ else:
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    for (device, locks) in [
+    #[cfg(target_os = "macos")]
+    let cases = [("cpu", "mps"), ("mps", "mps"), ("auto", "mps")];
+    #[cfg(target_os = "linux")]
+    let cases = [
         ("cpu", "cpu"),
         ("cuda:1", "gpu"),
         ("rocm:0", "rocm"),
         ("cuda:0", "gpu,nf4"),
-    ] {
+    ];
+    for (device, locks) in cases {
         let mut cli = grad(&home);
         cli.env_remove("GRAD_TRAINER_PYTHON")
             .env("PATH", &path)
@@ -435,6 +439,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         "pid":os.getpid(), "port":port, "socket":path,
         "device":os.environ["GRAD_TRAINER_DEVICE"], "detached":True, "managed_database":True
     }))
+    print("Starting PostgreSQL 17", flush=True)
     print("first line", flush=True)
     print("ready", flush=True)
     assert control.accept()[0].recv(8) == b"shutdown"
@@ -443,7 +448,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     )
     .unwrap();
     fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
-    let up = run_local(&home, &["up", "-d", "--device", "cpu", "--timeout", "10"]);
+    // A diagnostic reader can exit before startup completes.
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let status = grad(&home)
+        .args(["local", "up", "-d", "--device", "cpu", "--timeout", "10"])
+        .stderr(std::os::fd::OwnedFd::from(writer))
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let up = run_local(&home, &["status"]);
     assert_eq!(up["healthy"], true);
     assert_eq!(up["device"], "cpu");
     assert_ne!(up["url"], saved);
