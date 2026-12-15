@@ -376,6 +376,7 @@ async fn exercise(url: String) {
     .await;
     endpoint(&api, &session, &w, &format!("{peer}{t}")).await;
     session_fencing(&url, id).await;
+    session_retention(&url, id).await;
     second.kill().await.unwrap();
     api.user(&format!("{t}/close"), json!({}), 200).await;
     assert_eq!(
@@ -456,6 +457,75 @@ async fn start_server(
     .await
     .unwrap();
     server
+}
+
+async fn session_retention(url: &str, id: &str) {
+    let a = grad_store::Store::connect(url).await.unwrap();
+    let b = grad_store::Store::connect(url).await.unwrap();
+    let db = a.client().await.unwrap();
+    db.execute(
+        "INSERT INTO grad_endpoint_sessions (trainer_id,name,trajectories,expires_at)
+         SELECT $1,'saved-'||i,json_build_array(i),now()+i*interval '1 minute'
+         FROM generate_series(1,1024) i",
+        &[&id],
+    )
+    .await
+    .unwrap();
+
+    let open = |name| a.conversation("local", id, name);
+    let (active, _) = open("saved-1").await.unwrap().unwrap();
+    let (mut first, _) = open("first").await.unwrap().unwrap();
+    let (mut second, _) = b
+        .conversation("local", id, "second")
+        .await
+        .unwrap()
+        .unwrap();
+    drop(open("abandoned").await.unwrap().unwrap());
+    assert_eq!(b.trajectories("local", id, None).await.unwrap().len(), 1024);
+    timeout(Duration::from_secs(3), async {
+        while db
+            .query_opt(
+                "SELECT 1 FROM grad_endpoint_sessions WHERE trainer_id=$1 AND name='abandoned'",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .is_some()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("abandoned first turn should release its placeholder");
+
+    tokio::try_join!(
+        first.save(vec![json!("one")]),
+        second.save(vec![json!("two")])
+    )
+    .unwrap();
+    let rows = b.trajectories("local", id, None).await.unwrap();
+    assert_eq!(rows.len(), 1024);
+    assert!(rows.contains(&json!("one")) && rows.contains(&json!("two")));
+    assert!(rows.contains(&json!(1)));
+    assert!(!rows.contains(&json!(2)) && !rows.contains(&json!(3)));
+    drop(active);
+
+    let (mut stale, _) = open("first").await.unwrap().unwrap();
+    assert_eq!(
+        b.clear_trajectories("local", id, Some("first"))
+            .await
+            .unwrap(),
+        1
+    );
+    let (mut replacement, rows) = open("first").await.unwrap().unwrap();
+    assert!(rows.is_empty());
+    replacement.save(vec![json!("new")]).await.unwrap();
+    assert!(stale.save(vec![json!("old")]).await.is_err());
+    assert_eq!(
+        b.trajectories("local", id, Some("first")).await.unwrap(),
+        vec![json!("new")]
+    );
+    assert_eq!(b.clear_trajectories("local", id, None).await.unwrap(), 1024);
 }
 
 async fn session_fencing(url: &str, id: &str) {
@@ -625,7 +695,20 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
     assert_eq!(trajectories.len(), 2);
     assert_ne!(trajectories[0].session_id, trajectories[1].session_id);
     assert!(trajectories.iter().all(|t| t.turns == 1));
-    assert_eq!(session.clear_sessions(None).await.unwrap(), 2);
+    let cleared = api
+        .request(
+            Method::DELETE,
+            &format!("{route}/sessions?session={}", trajectories[0].session_id),
+            &api.user,
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(cleared["cleared"], 1);
+    let remaining = session.trajectories(None).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].session_id, trajectories[1].session_id);
+    assert_eq!(session.clear_sessions(None).await.unwrap(), 1);
     assert!(session.trajectories(None).await.unwrap().is_empty());
 }
 
