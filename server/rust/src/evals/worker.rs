@@ -295,7 +295,10 @@ pub(super) async fn scores(
     Ok(Json(json!({"accepted":accepted,"should_stop":false})))
 }
 
-use super::{plan, scoring::Scorers};
+use super::{
+    plan,
+    scoring::{Admission, Scorers},
+};
 use futures_util::{
     stream::{self, FuturesUnordered},
     StreamExt,
@@ -352,6 +355,18 @@ pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(25);
 const GENERATION_GRACE: Duration = Duration::from_secs(5);
 const JUDGE_GRACE: Duration = Duration::from_secs(120);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+fn drain_grace(spec: &Value) -> Duration {
+    if spec["mode"] != "score"
+        && array(&spec["rubric"])
+            .iter()
+            .any(|item| item["kind"] == "judge")
+    {
+        GENERATION_GRACE + JUDGE_GRACE
+    } else {
+        GENERATION_GRACE
+    }
+}
 
 async fn cutoff(signal: &CancellationToken, grace: Duration) {
     signal.cancelled().await;
@@ -632,15 +647,7 @@ impl Batch {
         let shutdown = self.shutdown.clone();
         // Keep renewing the lease while accepted generations are being
         // graded. On SIGTERM leave five seconds for the final output flush.
-        let grace = if outputs.is_some_and(|(_, spec, _)| {
-            array(&spec["rubric"])
-                .iter()
-                .any(|item| item["kind"] == "judge")
-        }) {
-            GENERATION_GRACE + JUDGE_GRACE
-        } else {
-            GENERATION_GRACE
-        };
+        let grace = outputs.map_or(GENERATION_GRACE, |(_, spec, _)| drain_grace(spec));
         let pending = pending
             .take_until(cutoff(&admission, grace))
             .take_until(cutoff(&shutdown, SHUTDOWN_GRACE));
@@ -700,13 +707,20 @@ pub(super) async fn perform(
     // pending work immediately when the worker loses its lease.
     let mut batch = Batch::new(stop);
     let admission = &batch.admission.clone();
-    let judge_admission = &if score {
-        // Dataset scoring has no generation to preserve.
-        admission.clone()
+    let quota = batch.quota.clone();
+    let dedicated = CancellationToken::new();
+    let judge_admission = if score {
+        Admission::new(admission)
     } else if super::scoring::separate_judge() {
-        CancellationToken::new()
+        Admission {
+            start: &dedicated,
+            retry: stop,
+        }
     } else {
-        batch.quota.clone()
+        Admission {
+            start: &quota,
+            retry: admission,
+        }
     };
     let mut pending = FuturesUnordered::new();
     let batch_size = if score { 32 } else { 1 };
@@ -750,7 +764,7 @@ pub(super) async fn perform(
                     if !score {
                         tokio::select! {
                             result = scorers.generate(spec, &mut row, admission) => result?,
-                            _ = cutoff(admission, GENERATION_GRACE) => return Err(Problem::unavailable()),
+                            _ = cutoff(admission, GENERATION_GRACE) => return Err(super::scoring::inference_outage()),
                         }
                     }
                     scorers
@@ -821,7 +835,12 @@ async fn judge_env(
                         .map_or_else(|| target.to_string(), str::to_owned)
                 });
                 scorers
-                    .score(spec, &mut row, reference.as_deref(), admission)
+                    .score(
+                        spec,
+                        &mut row,
+                        reference.as_deref(),
+                        Admission::new(admission),
+                    )
                     .await?;
                 let mut entry = json!({
                     "output_id": row["id"], "scores": row["scores"],
@@ -867,6 +886,14 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::super::scoring::{capacity_expired, capacity_timeout};
+
+    #[test]
+    fn only_generated_rows_get_extra_grading_time() {
+        let mut spec = json!({"mode":"score","rubric":[{"kind":"judge"}]});
+        assert_eq!(drain_grace(&spec), GENERATION_GRACE);
+        spec["mode"] = json!("eval");
+        assert_eq!(drain_grace(&spec), GENERATION_GRACE + JUDGE_GRACE);
+    }
 
     #[tokio::test]
     async fn shutdown_preserves_a_quota_reset_reported_during_drain() {

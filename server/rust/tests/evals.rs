@@ -92,7 +92,8 @@ struct Calls {
     capacity: AtomicUsize,
     rate_limited: AtomicUsize,
     cooldown: AtomicUsize,
-    slow_probe: AtomicUsize,
+    cold_probe: AtomicUsize,
+    transient_probe: AtomicUsize,
     warm_probe: AtomicUsize,
     slow_body: AtomicUsize,
     cooldown_judge: AtomicUsize,
@@ -146,18 +147,25 @@ async fn completion(
                 .into_response();
         }
         // A non-streaming endpoint sends its headers only after generation.
-        tokio::time::sleep(Duration::from_millis(350)).await;
-    } else if prompt.contains("slow-probe") {
-        match calls.slow_probe.fetch_add(1, Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    } else if prompt.contains("cold-probe") {
+        calls.cold_probe.fetch_add(1, Ordering::SeqCst);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "900")],
+            Json(json!({"code":"capacity_unavailable"})),
+        )
+            .into_response();
+    } else if prompt.contains("transient-probe") {
+        match calls.transient_probe.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    [("retry-after", "900")],
                     Json(json!({"code":"capacity_unavailable"})),
                 )
                     .into_response()
             }
-            1 => tokio::time::sleep(Duration::from_secs(30)).await,
+            1 => return (StatusCode::BAD_GATEWAY, [("retry-after", "120")]).into_response(),
             _ => {}
         }
     } else if judge && prompt.contains("cooldown") {
@@ -330,14 +338,16 @@ async fn exercise(url: String) {
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
     evaluator.drain().await;
 
-    // A final probe may finish after the window, but a stalled endpoint
-    // must not spend another lease waiting for the same cold pool.
+    // A final probe can succeed, confirm the pool is still cold, or hit an
+    // unrelated gateway outage. Only the outage should cost another lease.
     std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "2");
     let evaluator = grad_server::evals::start(store.clone());
     capacity_wait(&api, &url, "warm-probe", "completed").await;
     assert_eq!(calls.warm_probe.load(Ordering::SeqCst), 2);
-    capacity_wait(&api, &url, "slow-probe", "failed").await;
-    assert_eq!(calls.slow_probe.load(Ordering::SeqCst), 2);
+    capacity_wait(&api, &url, "cold-probe", "failed").await;
+    assert_eq!(calls.cold_probe.load(Ordering::SeqCst), 2);
+    capacity_wait(&api, &url, "transient-probe", "completed").await;
+    assert_eq!(calls.transient_probe.load(Ordering::SeqCst), 3);
     capacity_wait(&api, &url, "slow-body", "completed").await;
     assert_eq!(calls.slow_body.load(Ordering::SeqCst), 2);
     rate_limit_handoff(&api, &url, &store, &calls, "backoff-cooldown").await;
@@ -699,13 +709,14 @@ async fn capacity_wait(api: &Api, url: &str, name: &str, status: &str) {
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, i32>(0), 1);
-    assert_eq!(row.get::<_, i32>(1), 0);
+    let failures = i32::from(name == "transient-probe");
+    assert_eq!(row.get::<_, i32>(0), 1 + failures);
+    assert_eq!(row.get::<_, i32>(1), failures);
     if status == "failed" {
         assert!(
             result["error"].as_str().unwrap().starts_with(&format!(
                 "capacity_unavailable for {} s",
-                if name == "slow-probe" { 2 } else { 0 }
+                if name == "cold-probe" { 2 } else { 0 }
             )),
             "{result}"
         );
