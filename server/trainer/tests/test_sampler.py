@@ -21,7 +21,7 @@ from typing import Any
 from unittest import mock
 
 from helpers import TorchCase
-from test_engine import RECORDS, engine
+from test_engine import ADAPTER, QWEN_ID, RECORDS, engine
 
 _FAKE_WORKER_CODE = r"""
 import argparse, json, os, select, socket, struct, sys, time
@@ -1816,6 +1816,161 @@ class VLLMWorkerUnitTests(unittest.TestCase):
                     self.assertIn("trust_remote_code", kw, f"{py_path}:{node.lineno} missing trust_remote_code=False")
                     self.assertIsInstance(kw["trust_remote_code"], ast.Constant)
                     self.assertIs(kw["trust_remote_code"].value, False, f"{py_path}:{node.lineno} must pass trust_remote_code=False")
+
+
+class SampleOnlyLazyTorchTests(TorchCase):
+    """mode='sample' on CUDA skips loading a duplicate in-process PyTorch model when vLLM can serve."""
+
+    def test_select_memory_mode_non_resident_sample_only_fits_27b_on_80g_h100(self) -> None:
+        from grad_trainer.sampler import _GiB, _select_memory_mode
+
+        # With PyTorch resident on an 80 GiB H100, a 27B model (~54 GiB) cannot fit a second vLLM copy.
+        mode_res, _, reason = _select_memory_mode(
+            total_vram=80 * _GiB,
+            free_vram=24 * _GiB,
+            base_bytes=54 * _GiB,
+            kv_per_tok=131_072,
+            avail_host_ram=200 * _GiB,
+            sample_only=True,
+            model_resident=True,
+        )
+        self.assertIsNone(mode_res)
+        self.assertIn("VRAM", reason)
+
+        # Without a resident PyTorch copy, the same 27B model fits comfortably at up to 0.90 util.
+        mode_lazy, util_lazy, reason_lazy = _select_memory_mode(
+            total_vram=80 * _GiB,
+            free_vram=78 * _GiB,
+            base_bytes=54 * _GiB,
+            kv_per_tok=131_072,
+            avail_host_ram=200 * _GiB,
+            sample_only=True,
+            model_resident=False,
+        )
+        self.assertEqual(mode_lazy, "coresident")
+        self.assertEqual(reason_lazy, "")
+        self.assertEqual(util_lazy, 0.9)
+
+    def test_estimate_base_bytes_from_path_reads_index_and_safetensors(self) -> None:
+        from types import SimpleNamespace
+
+        from grad_trainer.sampler import _estimate_base_bytes_from_path
+
+        d = self.tmpdir() / "m1"
+        d.mkdir()
+        (d / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 1000}}))
+        self.assertEqual(_estimate_base_bytes_from_path(d, SimpleNamespace(dtype="bfloat16")), 1000)
+        self.assertEqual(_estimate_base_bytes_from_path(d, SimpleNamespace(dtype="float32")), 500)
+
+        d2 = self.tmpdir() / "m2"
+        d2.mkdir()
+        (d2 / "part1.safetensors").write_bytes(b"\x00" * 128)
+        (d2 / "part2.safetensors").write_bytes(b"\x00" * 256)
+        self.assertEqual(_estimate_base_bytes_from_path(d2), 384)
+
+    def test_sample_only_cuda_skips_torch_load_and_loads_lazily_on_forward(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import HFSampler, VLLMSampler, _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        fake_props = SimpleNamespace(total_memory=80 * _GiB)
+
+        def fake_load_causal_lm(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        real_load = tc.load_causal_lm
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=fake_props
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=200 * _GiB), mock.patch(
+            "grad_trainer.backends.torch_common.load_causal_lm", side_effect=fake_load_causal_lm
+        ) as mock_load:
+            eng = LoraEngine.load(
+                QWEN_ID,
+                ADAPTER,
+                device=torch.device("cuda", 0),
+                seed=3,
+                resolved=resolved,
+                sample_only=True,
+            )
+            # Duplicate PyTorch weights were NOT loaded on GPU.
+            self.assertEqual(mock_load.call_count, 0)
+            self.assertIsNone(eng.model)
+            self.assertIsNone(eng.lm)
+            self.assertIsInstance(eng._sampler, VLLMSampler)
+            assert isinstance(eng._sampler, VLLMSampler)
+            self.assertEqual(eng._sampler.memory_mode, "coresident")
+            self.assertEqual(eng._sampler.gpu_memory_utilization, 0.9)
+
+            # Metadata, token validation, stop ids, snapshots, and adapter resolution work without PyTorch.
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+            eng.check_tokens([prompt], "prompts")
+            self.assertTrue(eng.stop_ids())
+            eng.take_snapshot(1)
+            self.assertIsNone(eng._sampler._resolve_lora("current"))
+            self.assertIsNone(eng._sampler._resolve_lora("base"))
+            self.assertIsNone(eng._sampler._resolve_lora("snapshot:1"))
+
+            ext_dir = self.tmpdir() / "ext_adapter"
+            ext_dir.mkdir()
+            eng.register_external_adapter("artifact:demo", ext_dir)
+            ext_spec = eng._sampler._resolve_lora("artifact:demo")
+            self.assertIsNotNone(ext_spec)
+            assert ext_spec is not None
+            self.assertEqual(ext_spec["path"], str(ext_dir))
+
+            # Calling forward() lazily loads the PyTorch model and works cleanly.
+            eng.device = torch.device("cpu")
+            lps, _ = eng.forward([Datum(tokens=np.array(prompt))], weights="snapshot:1")
+            self.assertEqual(mock_load.call_count, 1)
+            self.assertIsNotNone(eng.model)
+            self.assertEqual(len(lps[0]), len(prompt))
+            self.assertIsInstance(eng._sampler, HFSampler)
+            eng.close()
+
+        # Starting sample_only from an adapter directory resolves directly without loading PyTorch.
+        trained_eng = engine()
+        art_dir = self.tmpdir() / "init_art"
+        trained_eng.export_peft(art_dir)
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=fake_props
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=200 * _GiB), mock.patch(
+            "grad_trainer.backends.torch_common.load_causal_lm", side_effect=fake_load_causal_lm
+        ) as mock_load:
+            adapted = LoraEngine.load(
+                QWEN_ID,
+                ADAPTER,
+                device=torch.device("cuda", 0),
+                seed=3,
+                adapter_dir=art_dir,
+                resolved=resolved,
+                sample_only=True,
+            )
+            self.assertEqual(mock_load.call_count, 0)
+            self.assertIsNone(adapted.model)
+            assert isinstance(adapted._sampler, VLLMSampler)
+            adapted.take_snapshot(2)
+            cur = adapted._sampler._resolve_lora("current")
+            ini = adapted._sampler._resolve_lora("initial")
+            snp = adapted._sampler._resolve_lora("snapshot:2")
+            self.assertIsNotNone(cur)
+            assert cur is not None and ini is not None and snp is not None
+            self.assertEqual(cur["path"], str(art_dir))
+            self.assertEqual(cur["id"], ini["id"])
+            self.assertEqual(cur["id"], snp["id"])
+            self.assertIsNone(adapted._sampler._resolve_lora("base"))
+            adapted.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

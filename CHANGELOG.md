@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Faster `mode="sample"` sessions on 80 GB GPUs:** sampling-only trainers on CUDA now skip loading a duplicate in-process PyTorch copy when colocated vLLM can serve the session (loading PyTorch lazily only if `forward` or HF fallback is invoked), allowing 27B-class models to run on vLLM at up to `0.90` GPU utilization instead of falling back to `HFSampler`.
+
 ## [0.4.2] - 2026-12-14
 
 - **Interactive `grad deploy` playground:** deploying a chat-capable model in an interactive terminal now opens a live streaming chat playground (with TTFT/tok/s telemetry, starter prompts, slash commands, and a quick-use inspector); press `Esc` to exit and print copyable `curl` and Python snippets. Works out of the box with `grad login` sessions via `POST /v1/deployments/playground-credential`. [#164](https://github.com/Gradiated/grad/pull/164)
