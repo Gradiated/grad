@@ -223,4 +223,6 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
 
+The Images workflow compiles the ARM64 server layers on a native runner before publishing the multi-platform image. If an older release timed out compiling the server under emulation, run Images on `main` with `cache_release` set to the merged tag (for example `v0.5.0`). This only populates the legacy server build cache. Once it succeeds, rerun the failed release jobs on the original tag.
+
 The registry jobs (PyPI, npm, crates.io, Go) don't block each other or the GitHub Release and Homebrew jobs. If one registry rejects an upload, fix the cause and re-run just the failed job. Registries won't accept the same version twice, so if a published release is broken, cut a new patch version instead of moving the tag.
