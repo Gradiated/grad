@@ -96,11 +96,16 @@ const tarHeader = (name: string, size: number): Buffer => {
   let prefix = "";
   let base = name;
   if (Buffer.byteLength(base) > 100) {
-    const cut = name.lastIndexOf("/", 155);
-    prefix = cut > 0 ? name.slice(0, cut) : "";
-    base = cut > 0 ? name.slice(cut + 1) : name;
-    if (!prefix || Buffer.byteLength(base) > 100 || Buffer.byteLength(prefix) > 155) {
-      throw new GradUsageError(`Path ${name} is too long to upload (255 bytes at most).`, "path_too_long");
+    let cut = name.lastIndexOf("/");
+    while (cut > 0) {
+      prefix = name.slice(0, cut);
+      base = name.slice(cut + 1);
+      if (Buffer.byteLength(base) > 100) break;
+      if (Buffer.byteLength(prefix) <= 155) break;
+      cut = name.lastIndexOf("/", cut - 1);
+    }
+    if (cut <= 0 || Buffer.byteLength(base) > 100) {
+      throw new GradUsageError(`Path ${name} cannot fit in a ustar archive (100-byte name, 155-byte prefix).`, "path_too_long");
     }
   }
   const field = (value: string, offset: number, width: number) => header.write(value, offset, width, "utf8");
@@ -166,8 +171,14 @@ export const packArtifact = async (target: string): Promise<{ path: string; clea
   }
   const dir = await mkdtemp(path.join(tmpdir(), "grad-upload-"));
   const out = path.join(dir, "upload.tar.gz");
-  await pipeline(Readable.from(tarStream(root, names)), createGzip(), createWriteStream(out));
-  return { path: out, cleanup: () => rm(dir, { recursive: true, force: true }) };
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  try {
+    await pipeline(Readable.from(tarStream(root, names)), createGzip(), createWriteStream(out));
+    return { path: out, cleanup };
+  } catch (error) {
+    await cleanup().catch(() => undefined);
+    throw error;
+  }
 };
 
 export const packJsonlGz = async (
