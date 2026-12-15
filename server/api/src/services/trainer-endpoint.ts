@@ -35,6 +35,7 @@ import type { TrainerService } from "./trainers.js";
 const ENDPOINT_TOKEN_PREFIX = "grad_ep_";
 const SESSION_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_SESSION_HEADS = 32;
+const MAX_SESSION_RETRIES = 128;
 const MAX_SESSIONS_PER_TRAINER = 1_024;
 const OP_POLL_WAIT_S = 20;
 const OP_STREAM_POLL_MS = 2_000;
@@ -954,7 +955,6 @@ export const createTrainerEndpointService = (
     },
   });
 
-  const localSessions = new Map<string, SessionState>();
   const sessionLocks = new Map<string, Promise<void>>();
 
   const sessionKey = (
@@ -993,18 +993,16 @@ export const createTrainerEndpointService = (
     workspaceId: string,
     trainerId: string,
     sessionId: string,
-  ): Promise<SessionState> => {
-    const key = sessionKey(workspaceId, trainerId, sessionId);
-    const local = localSessions.get(key);
-    if (local) return local;
-    const raw = await backend.get(key);
-    const state =
+  ) => {
+    const raw = await backend.get(
+      sessionKey(workspaceId, trainerId, sessionId),
+    );
+    const state: SessionState =
       raw === null
         ? { sessionId, trajectories: [], heads: [] }
         : CachedSessionSchema.parse(JSON.parse(raw)).v;
-    localSessions.set(key, state);
 
-    return state;
+    return { raw, state };
   };
 
   const readIndex = async (key: string) => {
@@ -1017,19 +1015,15 @@ export const createTrainerEndpointService = (
 
   const updateIndex = async (
     key: string,
-    edit: (ids: Set<string>) => CacheChange[],
+    edit: (ids: Set<string>, retry: boolean) => Promise<CacheChange[]>,
   ) =>
     withSessionLock(key, async () => {
-      for (let attempt = 0; attempt < 128; attempt++) {
+      for (let attempt = 0; attempt < MAX_SESSION_RETRIES; attempt++) {
         const { raw, ids } = await readIndex(key);
-        const changes = edit(ids);
+        const changes = await edit(ids, attempt > 0);
         const value = ids.size ? JSON.stringify({ v: [...ids] }) : null;
         changes.push({ key, expected: raw, value });
         if (await backend.compareAndSet(changes, SESSION_CACHE_TTL_MS)) {
-          for (const change of changes) {
-            if (change.value === null) localSessions.delete(change.key);
-          }
-
           return;
         }
       }
@@ -1040,14 +1034,30 @@ export const createTrainerEndpointService = (
   const saveSession = async (
     workspaceId: string,
     trainerId: string,
-    state: SessionState,
+    snapshot: Awaited<ReturnType<typeof loadSession>>,
+    apply: (state: SessionState) => void,
   ): Promise<void> => {
-    const key = sessionKey(workspaceId, trainerId, state.sessionId);
-    const value = JSON.stringify({ v: state });
+    const { sessionId } = snapshot.state;
+    const key = sessionKey(workspaceId, trainerId, sessionId);
+    const encode = (state: SessionState) => {
+      apply(state);
 
-    await updateIndex(indexKey(workspaceId, trainerId), (ids) => {
-      const changes: CacheChange[] = [{ key, value }];
-      ids.add(state.sessionId);
+      return JSON.stringify({ v: state });
+    };
+    let expected = snapshot.raw;
+    let value = encode(snapshot.state);
+
+    await updateIndex(indexKey(workspaceId, trainerId), async (ids, retry) => {
+      if (retry) {
+        const latest = await loadSession(workspaceId, trainerId, sessionId);
+        if (latest.raw !== expected) {
+          expected = latest.raw;
+          value = encode(latest.state);
+        }
+      }
+
+      const changes: CacheChange[] = [{ key, expected, value }];
+      ids.add(sessionId);
       if (ids.size > MAX_SESSIONS_PER_TRAINER) {
         const oldest = ids.values().next().value!;
         ids.delete(oldest);
@@ -1059,7 +1069,6 @@ export const createTrainerEndpointService = (
 
       return changes;
     });
-    localSessions.set(key, state);
   };
 
   const resolveSampleResultPayload = async (
@@ -1414,14 +1423,14 @@ export const createTrainerEndpointService = (
 
       return withSessionLock(key, async () => {
         const trainer = await trainers.get(input.workspaceId, input.trainerId);
-        const state = await loadSession(
+        const snapshot = await loadSession(
           input.workspaceId,
           input.trainerId,
           input.sessionId,
         );
 
         let matched: BranchHead | null = null;
-        for (const head of state.heads) {
+        for (const head of snapshot.state.heads) {
           if (
             deepEqual(head.lastTools, input.tools) &&
             messagesExtend(head.lastMessages, input.messages)
@@ -1433,13 +1442,6 @@ export const createTrainerEndpointService = (
               matched = head;
             }
           }
-        }
-
-        // Explicit session rewrite/compaction: keep 1 Trajectory per explicit session
-        // by reusing the active head and recording a compaction reset segment.
-        let compactionHead: BranchHead | null = null;
-        if (!matched && input.explicitSession && state.heads.length > 0) {
-          compactionHead = state.heads[0] ?? null;
         }
 
         const freshPrompt: Record<string, unknown> = {
@@ -1482,7 +1484,7 @@ export const createTrainerEndpointService = (
         let forceTemplateReset = false;
         let finishedOp: TrainerOp;
         if (matched && matched.continuable) {
-          const matchedTraj = state.trajectories[matched.trajIndex];
+          const matchedTraj = snapshot.state.trajectories[matched.trajIndex];
           const lastSeg = matchedTraj?.segments.at(-1);
           if (lastSeg && lastSeg.tokens.length > 0) {
             const contPrompt: Record<string, unknown> = {
@@ -1552,10 +1554,6 @@ export const createTrainerEndpointService = (
           ),
         );
 
-        const isCompactionReset = compactionHead !== null;
-        const didTemplateReset = Boolean(group.reset) || forceTemplateReset;
-        const didReset = isCompactionReset || didTemplateReset;
-        const activeHead = matched ?? compactionHead;
         const perSampleCost =
           (finishedOp.usage?.cost_usd ?? 0) /
           Math.max(1, normalizedSamples.length);
@@ -1578,111 +1576,125 @@ export const createTrainerEndpointService = (
           ...(input.topK !== null ? { top_k: input.topK } : {}),
         };
 
-        const baseTrajCopy =
-          activeHead && normalizedSamples.length > 1
-            ? structuredClone(state.trajectories[activeHead.trajIndex]!)
-            : null;
-        const newHeads: BranchHead[] = [];
+        const appendTurn = (state: SessionState) => {
+          const continuation = state === snapshot.state ? matched : null;
+          const activeHead =
+            continuation ?? (input.explicitSession ? state.heads[0] : null);
+          const isCompactionReset = !continuation && !!activeHead;
+          const didReset =
+            isCompactionReset || group.reset || forceTemplateReset;
+          const baseTrajCopy =
+            activeHead && normalizedSamples.length > 1
+              ? structuredClone(state.trajectories[activeHead.trajIndex]!)
+              : null;
+          const newHeads: BranchHead[] = [];
 
-        for (let idx = 0; idx < normalizedSamples.length; idx += 1) {
-          const smp = normalizedSamples[idx]!;
-          let trajIndex: number;
-          let traj: InternalTrajectory;
-          let seg: InternalSegment | null;
+          for (let idx = 0; idx < normalizedSamples.length; idx += 1) {
+            const smp = normalizedSamples[idx]!;
+            let trajIndex: number;
+            let traj: InternalTrajectory;
+            let seg: InternalSegment | null;
 
-          if (activeHead && idx === 0) {
-            trajIndex = activeHead.trajIndex;
-            traj = state.trajectories[trajIndex]!;
-            seg = traj.segments.at(-1) ?? null;
-          } else if (baseTrajCopy) {
-            traj = structuredClone(baseTrajCopy);
-            traj.rollout_id = `ep_${randomBytes(8).toString("hex")}`;
-            trajIndex = state.trajectories.length;
-            state.trajectories.push(traj);
-            seg = traj.segments.at(-1) ?? null;
-          } else {
-            traj = {
-              rollout_id: `ep_${randomBytes(8).toString("hex")}`,
-              session_id: input.sessionId,
-              messages: structuredClone(input.messages),
-              tools: input.tools ? structuredClone(input.tools) : null,
-              segments: [],
-              turns: 0,
-              finish_reason: "done",
-              policy: { ...policyInfo },
-              sampling: { ...samplingInfo },
-              usage: {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                cost_usd: 0,
-              },
-              metrics: {},
-            };
-            trajIndex = state.trajectories.length;
-            state.trajectories.push(traj);
-            seg = null;
-          }
-
-          if (!smp.parsed) {
-            traj.metrics.parse_failures =
-              (traj.metrics.parse_failures ?? 0) + 1;
-          }
-          traj.usage.prompt_tokens += promptTokens.length;
-          traj.usage.completion_tokens += smp.tokens.length;
-          traj.usage.cost_usd += perSampleCost;
-
-          const turnIdx = traj.turns;
-          if (!seg || didReset) {
-            if (seg) {
-              traj.metrics.resets = (traj.metrics.resets ?? 0) + 1;
-              if (isCompactionReset) {
-                traj.metrics.compaction_resets =
-                  (traj.metrics.compaction_resets ?? 0) + 1;
-              } else {
-                traj.metrics.template_resets =
-                  (traj.metrics.template_resets ?? 0) + 1;
-              }
+            if (activeHead && idx === 0) {
+              trajIndex = activeHead.trajIndex;
+              traj = state.trajectories[trajIndex]!;
+              seg = traj.segments.at(-1) ?? null;
+            } else if (baseTrajCopy) {
+              traj = structuredClone(baseTrajCopy);
+              traj.rollout_id = `ep_${randomBytes(8).toString("hex")}`;
+              trajIndex = state.trajectories.length;
+              state.trajectories.push(traj);
+              seg = traj.segments.at(-1) ?? null;
+            } else {
+              traj = {
+                rollout_id: `ep_${randomBytes(8).toString("hex")}`,
+                session_id: input.sessionId,
+                messages: structuredClone(input.messages),
+                tools: input.tools ? structuredClone(input.tools) : null,
+                segments: [],
+                turns: 0,
+                finish_reason: "done",
+                policy: { ...policyInfo },
+                sampling: { ...samplingInfo },
+                usage: {
+                  prompt_tokens: 0,
+                  completion_tokens: 0,
+                  cost_usd: 0,
+                },
+                metrics: {},
+              };
+              trajIndex = state.trajectories.length;
+              state.trajectories.push(traj);
+              seg = null;
             }
-            seg = {
-              tokens: [],
-              weights: [],
-              sampling_logprobs: [],
-              turn_ids: [],
-              media: [],
-            };
-            appendPromptTokens(seg, promptTokens);
-            traj.segments.push(seg);
-          } else {
-            appendPromptTokens(seg, promptTokens.slice(seg.tokens.length));
-          }
-          appendSampledTokens(seg, smp.tokens, smp.logprobs, turnIdx);
 
-          if (input.topP !== 1 && Number(traj.sampling.top_p ?? 1) === 1) {
-            traj.sampling.top_p = input.topP;
-          }
-          if (input.topK !== null && traj.sampling.top_k === undefined) {
-            traj.sampling.top_k = input.topK;
-          }
-          traj.messages = [
-            ...structuredClone(input.messages),
-            structuredClone(smp.message),
-          ];
-          traj.turns = turnIdx + 1;
-          traj.finish_reason =
-            smp.finishReason === "stop" ? "done" : smp.finishReason;
-          traj.policy = { ...policyInfo };
+            if (!smp.parsed) {
+              traj.metrics.parse_failures =
+                (traj.metrics.parse_failures ?? 0) + 1;
+            }
+            traj.usage.prompt_tokens += promptTokens.length;
+            traj.usage.completion_tokens += smp.tokens.length;
+            traj.usage.cost_usd += perSampleCost;
 
-          newHeads.push({
-            trajIndex,
-            lastMessages: structuredClone(traj.messages),
-            lastTools: input.tools ? structuredClone(input.tools) : null,
-            continuable: smp.finishReason === "stop" && smp.tokens.length > 0,
-          });
-        }
+            const turnIdx = traj.turns;
+            if (!seg || didReset) {
+              if (seg) {
+                traj.metrics.resets = (traj.metrics.resets ?? 0) + 1;
+                if (isCompactionReset) {
+                  traj.metrics.compaction_resets =
+                    (traj.metrics.compaction_resets ?? 0) + 1;
+                } else {
+                  traj.metrics.template_resets =
+                    (traj.metrics.template_resets ?? 0) + 1;
+                }
+              }
+              seg = {
+                tokens: [],
+                weights: [],
+                sampling_logprobs: [],
+                turn_ids: [],
+                media: [],
+              };
+              appendPromptTokens(seg, promptTokens);
+              traj.segments.push(seg);
+            } else {
+              appendPromptTokens(seg, promptTokens.slice(seg.tokens.length));
+            }
+            appendSampledTokens(seg, smp.tokens, smp.logprobs, turnIdx);
 
-        const remaining = state.heads.filter((h) => h !== activeHead);
-        state.heads = [...newHeads, ...remaining].slice(0, MAX_SESSION_HEADS);
-        await saveSession(input.workspaceId, input.trainerId, state);
+            if (input.topP !== 1 && Number(traj.sampling.top_p ?? 1) === 1) {
+              traj.sampling.top_p = input.topP;
+            }
+            if (input.topK !== null && traj.sampling.top_k === undefined) {
+              traj.sampling.top_k = input.topK;
+            }
+            traj.messages = [
+              ...structuredClone(input.messages),
+              structuredClone(smp.message),
+            ];
+            traj.turns = turnIdx + 1;
+            traj.finish_reason =
+              smp.finishReason === "stop" ? "done" : smp.finishReason;
+            traj.policy = { ...policyInfo };
+
+            newHeads.push({
+              trajIndex,
+              lastMessages: structuredClone(traj.messages),
+              lastTools: input.tools ? structuredClone(input.tools) : null,
+              continuable: smp.finishReason === "stop" && smp.tokens.length > 0,
+            });
+          }
+
+          const remaining = state.heads.filter((h) => h !== activeHead);
+          state.heads = [...newHeads, ...remaining].slice(0, MAX_SESSION_HEADS);
+        };
+
+        await saveSession(
+          input.workspaceId,
+          input.trainerId,
+          snapshot,
+          appendTurn,
+        );
 
         return {
           trainer,
@@ -1702,37 +1714,39 @@ export const createTrainerEndpointService = (
       if (streamedCalls.length === 0) return;
       const key = sessionKey(workspaceId, trainerId, sessionId);
       await withSessionLock(key, async () => {
-        const state = await loadSession(workspaceId, trainerId, sessionId);
-        const head = state.heads[sampleIdx];
-        if (!head) return;
-        const traj = state.trajectories[head.trajIndex];
-        for (const msgs of [head.lastMessages, traj?.messages]) {
-          if (!msgs || msgs.length === 0) continue;
-          const last = msgs[msgs.length - 1];
-          if (!last || !Array.isArray(last.tool_calls)) continue;
-          for (let i = 0; i < streamedCalls.length; i += 1) {
-            const existing = last.tool_calls[i];
-            const streamed = streamedCalls[i];
-            if (isRecord(existing) && streamed) {
-              existing.id = streamed.id;
+        const snapshot = await loadSession(workspaceId, trainerId, sessionId);
+        if (!snapshot.state.heads[sampleIdx]) return;
+        await saveSession(workspaceId, trainerId, snapshot, (state) => {
+          const head = state.heads[sampleIdx];
+          if (!head) return;
+          const traj = state.trajectories[head.trajIndex];
+          for (const msgs of [head.lastMessages, traj?.messages]) {
+            if (!msgs || msgs.length === 0) continue;
+            const last = msgs[msgs.length - 1];
+            if (!last || !Array.isArray(last.tool_calls)) continue;
+            for (let i = 0; i < streamedCalls.length; i += 1) {
+              const existing = last.tool_calls[i];
+              const streamed = streamedCalls[i];
+              if (isRecord(existing) && streamed) {
+                existing.id = streamed.id;
+              }
             }
           }
-        }
-        await saveSession(workspaceId, trainerId, state);
+        });
       });
     },
 
     listTrajectories: async (workspaceId, trainerId, sessionId) => {
       await trainers.get(workspaceId, trainerId);
       if (sessionId !== undefined) {
-        const state = await loadSession(workspaceId, trainerId, sessionId);
+        const { state } = await loadSession(workspaceId, trainerId, sessionId);
 
         return state.trajectories.map(toWireTrajectory);
       }
       const { ids } = await readIndex(indexKey(workspaceId, trainerId));
       const out: TrainerSessionTrajectory[] = [];
       for (const sid of ids) {
-        const state = await loadSession(workspaceId, trainerId, sid);
+        const { state } = await loadSession(workspaceId, trainerId, sid);
         for (const traj of state.trajectories) {
           out.push(toWireTrajectory(traj));
         }
@@ -1744,7 +1758,7 @@ export const createTrainerEndpointService = (
     clearSessions: async (workspaceId, trainerId, sessionId) => {
       await trainers.get(workspaceId, trainerId);
       let cleared = 0;
-      await updateIndex(indexKey(workspaceId, trainerId), (ids) => {
+      await updateIndex(indexKey(workspaceId, trainerId), async (ids) => {
         const removed = sessionId === undefined ? [...ids] : [sessionId];
         cleared = 0;
 

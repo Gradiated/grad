@@ -97,3 +97,20 @@ it("keeps the shared index current across replicas and active turns", async () =
     { session_id: "one", turns: 2 },
   ]);
 });
+
+it("preserves sequential and overlapping turns across replicas", async () => {
+  const clock = new ManualClock();
+  const backend = new MemoryCacheBackend({ clock });
+  const a = sessions(clock, backend);
+  const b = sessions(clock, backend);
+
+  await a.turn("s");
+  await b.turn("s");
+  await a.turn("s");
+  expect(await b.list("s")).toMatchObject([{ turns: 3 }]);
+
+  await Promise.all([a.turn("s"), b.turn("s")]);
+  const [trajectory] = await sessions(clock, backend).list("s");
+  expect(trajectory?.turns).toBe(5);
+  expect(trajectory?.segments).toHaveLength(5);
+});
