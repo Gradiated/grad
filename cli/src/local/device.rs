@@ -270,11 +270,12 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
 }
 
 // Compose ps also returns temporary probes. Only manage the project service.
-pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<String> {
+pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<(String, String)> {
     let output = tokio::process::Command::new(docker_bin())
         .args([
             "ps",
-            "-q",
+            "--format",
+            r#"{{.ID}} {{.Label "com.gradiated.reservation"}}"#,
             "--filter",
             &format!("label=com.docker.compose.project={}", args.project_name),
             "--filter",
@@ -289,10 +290,17 @@ pub(super) async fn gpu_container(args: &ComposeArgs) -> Option<String> {
         .output()
         .await
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    // No rows means no service. Multiple replicas or a failed query leave
+    // ownership ambiguous, so do not adopt any one container or its settings.
+    let rows = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || rows.lines().count() > 1 {
+        return None;
+    }
+    let mut fields = rows.split_whitespace();
+    Some((
+        fields.next().unwrap_or_default().into(),
+        fields.next().unwrap_or_default().into(),
+    ))
 }
 
 // Exercise Docker's allocation with the already-local CPU trainer before
@@ -400,10 +408,15 @@ pub(super) async fn docker(
     };
     let staged = dir.join("device.next.yaml");
     let overlay = format!("# trainer {tag}\nservices:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
+    let reservation = grad_sdk::sha256_hex(overlay.as_bytes());
+    let overlay =
+        format!("{overlay}    labels:\n      com.gradiated.reservation: '{reservation}'\n");
     let previous = gpu_container(args).await;
     let reuse = auto
         && !build
-        && previous.as_ref().is_some_and(|id| !id.is_empty())
+        && previous
+            .as_ref()
+            .is_some_and(|(id, label)| !id.is_empty() && label == &reservation)
         && fs::read_to_string(&path).is_ok_and(|saved| saved == overlay);
     if auto && !reuse {
         check_runtime(args, files, env, backend, index).await?;
@@ -439,9 +452,8 @@ pub(super) async fn docker(
             // Compose can fail after replacing the service. Only publish the
             // candidate if a new container actually survived that failure.
             let current = gpu_container(args).await;
-            if previous.is_none()
-                || current == previous
-                || current.as_deref().unwrap_or_default().is_empty()
+            if !matches!((previous, current),
+                (Some((old, _)), Some((id, label))) if !id.is_empty() && id != old && label == reservation)
             {
                 return Err(CliError::general(
                     "gpu_start",
@@ -578,7 +590,9 @@ async fn auto_checks_runtime_before_probe_and_reuses_running_gpu() {
             &shim,
             r#"#!/bin/sh
 case "$*" in
-  "ps -q"*) if test -f "$HOME/running"; then echo abc123; fi ;;
+  "ps --format"*) if test -f "$HOME/running"; then
+    echo abc123 "$(awk '/com.gradiated.reservation:/ {print $2}' "$HOME"/gradiated/local/trainer-*/device.yaml | tr -d "'")"
+    fi ;;
   *"images -q grad-trainer") echo cpu-image ;;
   "run --rm --pull=never"*"--device amd.com/gpu=0 cpu-image -V") test -f "$HOME/ready" ;;
   *"grad_trainer.devices rocm") echo probe >> "$HOME/probes" ;;

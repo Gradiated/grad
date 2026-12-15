@@ -1099,9 +1099,9 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         ));
                         TrainerPane::Metal
                     } else if matches!(device, Device::Docker { .. }) {
-                        if let Some(id) = device::gpu_container(&args)
+                        if let Some((id, _)) = device::gpu_container(&args)
                             .await
-                            .filter(|id| !id.is_empty())
+                            .filter(|(id, _)| !id.is_empty())
                         {
                             out.note(format!(
                                 "{}; existing GPU container is still running",
