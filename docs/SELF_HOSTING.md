@@ -92,10 +92,12 @@ grad models list
 
 Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]`, `grad local down [--volumes]`, and `grad local reset` (wipes volumes and keys).
 
+When upgrading a Grad-managed Compose stack, `grad local up` and `grad local down` remove the old Valkey cache container. With custom Compose files, remove the cache yourself once all API instances use Rust. PostgreSQL now holds shared state.
+
 - **Test models:** every local stack registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` (random tiny weights; artifacts are marked test-only), so training, evals, and artifact downloads run end to end in seconds without a GPU. Evals call the `grad-dev-inference` pane; export `GRAD_INFERENCE_BASE_URL` before `grad local up` to use your own endpoint instead.
 - **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
 - **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
-- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_DEV_INFERENCE_MEMORY`, `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
+- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_DEV_INFERENCE_MEMORY`, `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
 
 ### Images
 
@@ -345,7 +347,7 @@ helm upgrade --install grad server/helm/grad --namespace grad \
 - **GPU pool & concurrency:** each `workers.train` pod claims 1 GPU (`nvidia.com/gpu: 1`) and trains one run at a time; raise `workers.train.replicaCount` (or enable KEDA) to match your GPUs, and raise `api.queue.maxRunningPerWorkspace.train` (default `8`) if you run more than 8 GPUs.
 - **Model cache & air-gapped mirrors:** mount a node-local `models.cache` (`hostPath`, writable by UID `10001`) so GPU pods don't re-download multi-GB base weights on every restart or KEDA scale-up. For air-gapped environments, set `models.mirror` (`s3://...` or path) and `GRAD_OFFLINE: "1"` in each worker pool's `env`.
 - **Spot GPUs & priority:** `workers.train` defaults to a low-priority non-preempting `PriorityClass` (`-10`) and updates one GPU pod at a time (`maxSurge: 0`). On spot nodes with a 2-minute termination notice, set `workers.train.env.GRAD_RECLAIM_GRACE_SECONDS: "25"` (or `GRAD_TERMINATION_NOTICE=aws` on plain EC2).
-- **NetworkPolicies & Ingress:** set `networkPolicy.enabled=true` to lock down API ingress and block worker egress to private/metadata IPs (allow private S3, inference, Redis, or private MLflow/Langfuse hosts via `networkPolicy.*Egress` and `GRAD_SOURCES_EGRESS_ALLOW`). Enable `ingress.enabled=true` to expose API + Web UI (SSE responses automatically send `X-Accel-Buffering: no` and 15 s pings).
+- **NetworkPolicies & Ingress:** set `networkPolicy.enabled=true` to lock down API ingress and block worker egress to private/metadata IPs (allow private S3, inference, or MLflow/Langfuse hosts via `networkPolicy.*Egress` and `GRAD_SOURCES_EGRESS_ALLOW`). Enable `ingress.enabled=true` to expose API + Web UI (SSE responses automatically send `X-Accel-Buffering: no` and 15 s pings).
 - **KEDA scale-to-zero:** set `keda.enabled=true` and `keda.workers.train.minReplicaCount=0` (see [KEDA](#keda)).
 
 ## Monitoring
@@ -428,7 +430,7 @@ A trace source paused after 10 consecutive sync failures. Run `grad sources list
 
 ## Backup and restore
 
-Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`. Valkey / Redis holds only ephemeral state and does not need backing up.
+Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`.
 
 **Always snapshot Postgres first, then sync the bucket.** Because `grad` writes content-addressed objects before committing DB rows and deletes rows before objects, a bucket backup taken after a DB snapshot is guaranteed to contain every referenced object (enable 7-day S3 versioning to cover concurrent checkpoint expirations).
 

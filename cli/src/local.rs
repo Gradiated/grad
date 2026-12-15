@@ -335,6 +335,69 @@ async fn own_ports(project: &str) -> Vec<u16> {
     }
 }
 
+/// Old Grad stacks left this cache attached to the Compose network. Only
+/// remove the pinned service created with Grad's own files, never all orphans.
+async fn remove_legacy_cache(ctx: &Ctx, args: &ComposeArgs) -> CliResult {
+    const IMAGE: &str = "valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc";
+    if !args.file.is_empty() {
+        return Ok(());
+    }
+    let output = tokio::process::Command::new(docker_bin())
+        .args([
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &format!("label=com.docker.compose.project={}", args.project_name),
+            "--filter",
+            "label=com.docker.compose.service=valkey",
+            "--filter",
+            "label=com.docker.compose.oneoff=False",
+            "--format",
+            r#"{{.ID}}|{{.Image}}|{{.Label "com.docker.compose.project.config_files"}}"#,
+        ])
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(CliError::general(
+            "docker_failed",
+            "Could not check for the previous Grad cache container.",
+        ));
+    }
+    let dir = data_dir()?;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.splitn(3, '|');
+        let (Some(id), Some(image), Some(files)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if image.strip_prefix("docker.io/").unwrap_or(image) != IMAGE
+            || id.len() != 64
+            || !id.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let mut paths = files.split(',').map(Path::new);
+        let base = paths.next().unwrap();
+        let managed = match paths.next() {
+            None => base == dir.join("docker-compose.yml"),
+            Some(dev) => {
+                dev == dir.join("dev-models.yml")
+                    && paths.next().is_none()
+                    && (base == dir.join("docker-compose.yml")
+                        || base.ends_with("server/docker-compose.yml"))
+            }
+        };
+        if managed {
+            ctx.out.note("Removing the previous Grad cache container");
+            let mut remove = tokio::process::Command::new(docker_bin());
+            remove.args(["rm", "--force", id]);
+            run_with(ctx, remove, "remove legacy cache", true).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Host ports from `docker ps` Ports, e.g. `127.0.0.1:18787->8787/tcp, 9465/tcp`.
 fn parse_published(ports: &str) -> Vec<u16> {
     ports
@@ -1177,6 +1240,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     ));
                 }
             }
+            // Leave an older checkout's cache in place when building its stack.
+            if !build || !std::fs::read_to_string(&files[0])?.contains("\n  valkey:") {
+                remove_legacy_cache(ctx, &args).await?;
+            }
             let started = match device {
                 Device::Cpu => Ok(()),
                 Device::Metal => {
@@ -1354,6 +1421,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
             device::stop_native(&args).await?;
+            remove_legacy_cache(ctx, &args).await?;
             cmd.arg("down");
             if volumes {
                 cmd.arg("--volumes");

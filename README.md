@@ -351,7 +351,7 @@ grad doctor                      # verify the local stack and auth
 
 Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. The same device options apply to the worker, for example `grad local up --native-trainer --device cuda:1`. Queued plans show automatic placement because the worker claims each job after planning. Compose handles imports and dataset jobs and keeps a CPU worker available for unsupported jobs. The host worker accepts batch recipes and interactive sessions on the selected device. The model and training settings must fit the available memory. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to drain the host worker and stop the stack.
 
-Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
+Core services (API, CPU trainer, eval worker, Postgres, S3) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 
 Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a Web UI and Playground (`grad ui`). To run the [quickstart](#quickstart) locally without a GPU, run `grad local up` instead of `grad login`, pass `--model test/tiny-qwen3` to `grad train`, and download the adapter with `grad artifacts download` (larger models also run on CPU when no GPU is available, but will be slow).
 

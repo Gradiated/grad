@@ -2628,7 +2628,7 @@ Examples:
   grad local up --build          # build images from a source checkout
 
 In a terminal with mprocs installed (brew install mprocs, or cargo install
-mprocs), the core services (API, trainer, eval worker, Postgres, S3, Valkey)
+mprocs), the core services (API, trainer, eval worker, Postgres, S3)
 run in their own panes and the optional ones start from theirs:
 grad-dev-inference (a CPU endpoint for evals on the tiny test models),
 grad-trainer-gpu (needs the NVIDIA Container Toolkit) and grafana (with

@@ -5512,6 +5512,57 @@ esac
     assert!(!dir.join("venv").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn local_upgrade_only_removes_the_managed_cache_container() {
+    let sb = Sandbox::new("legacy-cache");
+    let shim = docker_shim(&sb, 0);
+    std::fs::write(&shim, r#"#!/bin/sh
+echo "$*" >> "$HOME/docker.log"
+case "$*" in
+  "ps --all --no-trunc --filter label=com.docker.compose.project=qa --filter label=com.docker.compose.service=valkey --filter label=com.docker.compose.oneoff=False "*)
+    dir="$XDG_DATA_HOME/gradiated/local"
+    image=valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
+    printf '%064d|%s|%s\n' 1 "$image" "$dir/docker-compose.yml,$dir/dev-models.yml"
+    printf '%064d|%s|%s\n' 2 "$image" "$dir/docker-compose.yml"
+    printf '%064d|%s|%s\n' 3 "$image" "/checkout/server/docker-compose.yml,$dir/dev-models.yml"
+    printf '%064d|%s|%s\n' 4 "$image" "$dir/docker-compose.yml,/custom.yml"
+    printf '%064d|%s|%s\n' 5 "$image" "/unrelated.yml"
+    printf '%064d|%s|%s\n' 6 custom "$dir/docker-compose.yml" ;;
+esac
+"#).unwrap();
+    let custom = sb.path("custom.yml");
+    std::fs::write(&custom, "services: {}").unwrap();
+    for action in ["up", "down"] {
+        for managed in [true, false] {
+            std::fs::write(sb.path("docker.log"), "").unwrap();
+            let mut cmd = sb.grad(None);
+            cmd.env("GRAD_DOCKER", &shim)
+                .env("GRAD_TRAINER_DEVICE", "cpu");
+            cmd.args(["local", action, "--project-name", "qa"]);
+            if action == "up" {
+                cmd.args(["--no-wait", "-d"]);
+            }
+            if !managed {
+                cmd.arg("--file").arg(&custom);
+            }
+            expect(&run(cmd, &[]), 0);
+            let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
+            assert!(!log.contains("--remove-orphans"));
+            let removed: Vec<_> = log
+                .lines()
+                .filter_map(|s| s.strip_prefix("rm --force "))
+                .collect();
+            if managed {
+                assert_eq!(removed, [1, 2, 3].map(|i| format!("{i:064}")));
+            } else {
+                assert!(!log.contains("service=valkey"));
+                assert!(removed.is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let srv = api();
