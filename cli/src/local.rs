@@ -1107,8 +1107,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     } else if matches!(device, Device::Docker { .. }) {
                         let workers = device::gpu_containers(&args).await.unwrap_or_default();
                         if !workers.is_empty() {
-                            out.note(format!("{}; GPU containers still present: {}", e.message, workers.len()));
-                            TrainerPane::ExistingDocker(workers.into_iter().map(|(id, _)| id).collect())
+                            out.note(format!(
+                                "{}; GPU containers still present: {}",
+                                e.message,
+                                workers.len()
+                            ));
+                            TrainerPane::ExistingDocker(
+                                workers.into_iter().map(|(id, _)| id).collect(),
+                            )
                         } else {
                             out.note(format!("{}; CPU training remains available. Run grad local up again to retry GPU detection.", e.message));
                             TrainerPane::FailedDocker
@@ -1118,10 +1124,14 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         TrainerPane::Cpu
                     }
                 }
-                Err(e) => return Err(e.hint(format!(
-                    "Core services started in the background. Stop them with `grad local down --project-name {}`.",
-                    args.project_name
-                ))),
+                Err(mut e) => {
+                    e.message
+                        .push_str(". Core services started in the background.");
+                    if e.hint.is_none() && e.code != "trainer_drain" {
+                        e = e.hint("Run `grad local down` with the same --project-name and --file options used for startup.");
+                    }
+                    return Err(e);
+                }
                 Ok(()) => {
                     out.note(format!("Training device: {device:?}"));
                     match device {

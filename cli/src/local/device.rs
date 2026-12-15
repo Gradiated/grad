@@ -109,7 +109,7 @@ async fn drain(dir: &Path) -> CliResult {
     let deadline = Instant::now() + Duration::from_secs(40);
     while alive(dir) || legacy_worker(dir).await {
         if Instant::now() >= deadline {
-            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. If upgrading, let the previous worker finish and retry. Check {} for progress.", dir.join("trainer.log").display())));
+            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Grad did not stop the stack. Let the worker finish before retrying. Check {} for progress.", dir.join("trainer.log").display())));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -358,6 +358,12 @@ async fn check_runtime(
         .output()
         .await?;
     let image = String::from_utf8_lossy(&images.stdout);
+    if !images.status.success() || image.trim().is_empty() {
+        return Err(CliError::general(
+            "trainer_image",
+            "Could not identify the local CPU trainer image for the GPU runtime check",
+        ));
+    }
     let mut run = tokio::process::Command::new(docker_bin());
     run.args([
         "run",
@@ -372,14 +378,12 @@ async fn check_runtime(
     } else {
         run.arg("--gpus").arg(format!("device={index}"));
     }
-    if !images.status.success()
-        || image.trim().is_empty()
-        || !run
-            .args([image.trim(), "-V"])
-            .stdout(Stdio::null())
-            .status()
-            .await?
-            .success()
+    if !run
+        .args([image.trim(), "-V"])
+        .stdout(Stdio::null())
+        .status()
+        .await?
+        .success()
     {
         return Err(CliError::general(
             "gpu_runtime",
@@ -639,7 +643,7 @@ case "$*" in
   "container inspect "*) echo "sha256:old trainer:main" ;;
   "image inspect "*) if test -f "$HOME/updated"; then echo sha256:new; else echo sha256:old; fi ;;
   *"config --hash grad-trainer-gpu") echo grad-trainer-gpu "${GRAD_TRAINER_GPU_IMAGE:-original}" ;;
-  *"images -q grad-trainer") echo cpu-image ;;
+  *"images -q grad-trainer") if ! test -f "$HOME/missing"; then echo cpu-image; fi ;;
   "run --rm --pull=never"*"--device amd.com/gpu=0 cpu-image -V") test -f "$HOME/ready" ;;
   "run --rm --pull=never"*"--gpus device=0 cpu-image -V") test -f "$HOME/ready" ;;
   *"grad_trainer.devices cuda") echo probe >> "$HOME/probes" ;;
@@ -672,6 +676,10 @@ esac
         .await
         .is_err());
     let up = || docker(&args, &[], &[], ("cuda", 0), true, false, "main");
+    fs::write(root.join("missing"), "").unwrap();
+    assert_eq!(up().await.unwrap_err().code, "trainer_image");
+    fs::remove_file(root.join("missing")).unwrap();
+    assert_eq!(up().await.unwrap_err().code, "gpu_runtime");
     assert!(!root.join("probes").exists());
     fs::write(root.join("ready"), "").unwrap();
     up().await.unwrap();

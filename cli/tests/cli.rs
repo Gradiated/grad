@@ -5165,6 +5165,7 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         assert!(failed
             .stderr
             .contains("Core services started in the background"));
+        assert!(failed.stderr.contains("same --project-name and --file"));
         assert_eq!(std::fs::read_to_string(&overlay).unwrap(), cuda);
         assert!(!dir.join("device.next.yaml").exists());
     }
