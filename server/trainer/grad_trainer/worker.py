@@ -2073,6 +2073,12 @@ def configure_device(worker: TrainerWorker) -> None:
         worker.device_caps.append("local_cpu_fallback")
 
 
+def lock_local_worker(marker: str) -> BinaryIO:
+    active = Path(marker).with_name("active").open("ab")
+    fcntl.flock(active, fcntl.LOCK_EX)
+    return active
+
+
 def main() -> None:
     # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
@@ -2084,8 +2090,7 @@ def main() -> None:
     active = None
     if marker:
         generation = os.environ["GRAD_LOCAL_WORKER_GENERATION"]
-        active = Path(marker).with_name("active").open("a")
-        fcntl.flock(active, fcntl.LOCK_EX)
+        active = lock_local_worker(marker)
         if not Path(marker).exists() or Path(marker).read_text() != generation:
             active.close()
             return

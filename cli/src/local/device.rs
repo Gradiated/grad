@@ -208,7 +208,9 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
     let mut probe = tokio::process::Command::new(&python);
     probe
         .current_dir(&source)
-        .args(["-m", "grad_trainer.devices", "mps"]);
+        // Older images wrote a PID instead of holding the readiness lock.
+        .env_remove("PYTHONPATH")
+        .args(["-c", "from grad_trainer.worker import lock_local_worker; from grad_trainer.devices import select; select('mps')"]);
     setup.push(probe);
     for mut cmd in setup {
         if !cmd.stdout(Stdio::null()).status().await?.success() {
@@ -408,7 +410,9 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
             ),
             (
                 "worker",
-                r#"[ "$2" = grad_trainer.devices ] && exit 0
+                r#"if [ "$1" = -c ]; then
+              case "$2" in *lock_local_worker*) exit 0 ;; *) exit 1 ;; esac
+            fi
             test "$2" = grad_trainer.worker
             test "$GRAD_TRAINER_DEVICE" = mps
             test "$GRAD_WORKER_KINDS" = train

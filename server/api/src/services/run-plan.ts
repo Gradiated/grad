@@ -6,6 +6,7 @@ import {
 } from "../cloud/gateway.js";
 import { isArtifactRef } from "../continued-training.js";
 import {
+  CPU_TRAINABLE_GB,
   PlanEvalRequestSchema,
   type CheckpointEvalSpec,
   type LoggerSpec,
@@ -64,9 +65,6 @@ const assertFitsTrainer = (
     `Dataset '${name}' is ${(bytes / 1e9).toFixed(1)} GB stored, over the ${maxGb} GB a trainer copies locally (GRAD_TRAIN_MAX_DATASET_GB). Train on a filtered or sampled view: dataset.filter(..., sample={"size": N}) or POST /v1/datasets/${name}/filter.`,
   );
 };
-
-/** Base models up to this much GPU memory (an encoder) train fine on a CPU worker. */
-const CPU_TRAINABLE_GB = 4;
 
 /**
  * A plan reads at most this many records (spread over the version) and

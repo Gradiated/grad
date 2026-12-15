@@ -92,7 +92,7 @@ describe("trainers", () => {
     const gpu = {
       kinds: ["trainer"],
       device: "gpu",
-      gpu: { name: "CUDA", memory_gb: 24 },
+      gpu: { name: "CUDA", memory_gb: 80 },
     };
     const cpu = new FakeWorker(t, "cpu");
     const fallback = {
@@ -104,6 +104,8 @@ describe("trainers", () => {
     await create();
     expect(await cpu.claim(fallback)).toBeNull();
     expect(await worker.claim(gpu)).not.toBeNull();
+    await create({ model: "qwen/qwen3.5-9b" });
+    expect(await cpu.claim(fallback)).toBeNull();
     await create();
     expect(await cpu.claim(fallback)).not.toBeNull();
   });

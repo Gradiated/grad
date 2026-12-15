@@ -8,7 +8,10 @@ import {
   metrics,
   PREEMPTION_LIMIT_MARK,
 } from "../../telemetry/metrics.js";
-import { WORKER_CAPABILITIES as CAPABILITIES } from "../../contracts.js";
+import {
+  CPU_TRAINABLE_GB,
+  WORKER_CAPABILITIES as CAPABILITIES,
+} from "../../contracts.js";
 import { currentTraceparent } from "../../telemetry/tracing.js";
 import type {
   IdempotencyInput,
@@ -333,7 +336,9 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
   `('portable_sft_v1' <> ALL(${caps}::text[]) OR ${j}.kind IN ('import', 'dataset') OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
-   AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) > $9::float8)
+   AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) >
+        CASE WHEN coalesce(${j}.min_gpu_memory_gb, 0) <= ${CPU_TRAINABLE_GB}
+          THEN ($9::float8[])[1] ELSE ($9::float8[])[2] END)
    AND (${j}.kind <> 'train' OR NOT EXISTS (
       SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean)
       WHERE ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
@@ -498,12 +503,20 @@ export const createJobRepository = (
               portable: w.capabilities?.includes("portable_sft_v1"),
             }))
         : [];
-    let interactiveMemory = -1;
+    // Small sessions can use CPU while a GPU is busy. Larger ones wait
+    // for any compatible GPU, including those with an active lease.
+    let idleMemory = -1;
+    let onlineMemory = -1;
     if (fallback && kinds.includes("trainer")) {
       const leased = await listLeasedWorkerIds(db, now);
       for (const w of await workers.listOnline("trainer", now)) {
-        if (!leased.has(w.id) && !w.capabilities?.includes("portable_sft_v1"))
-          interactiveMemory = Math.max(interactiveMemory, w.gpuMemoryGb ?? -1);
+        if (
+          w.capabilities?.includes("portable_sft_v1") ||
+          w.gpuMemoryGb === null
+        )
+          continue;
+        onlineMemory = Math.max(onlineMemory, w.gpuMemoryGb);
+        if (!leased.has(w.id)) idleMemory = Math.max(idleMemory, w.gpuMemoryGb);
       }
     }
 
@@ -516,7 +529,7 @@ export const createJobRepository = (
       [...(capabilities ?? [])],
       now.toISOString(),
       JSON.stringify(training),
-      interactiveMemory,
+      [idleMemory, onlineMemory],
       portableModels(),
     ];
     const kindsKey = [...kinds].sort().join(",");

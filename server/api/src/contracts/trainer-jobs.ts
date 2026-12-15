@@ -847,3 +847,6 @@ export const SourceRecordsResponseSchema = z
     cursor: z.string().nullable(),
   })
   .openapi("SourceRecordsResponse");
+
+/** Base models up to this much GPU memory (an encoder) train fine on a CPU worker. */
+export const CPU_TRAINABLE_GB = 4;
