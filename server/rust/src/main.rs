@@ -20,7 +20,12 @@ async fn shutdown() {
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("install SIGTERM listener");
-        tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = term.recv() => () }
+        let mut hup = signal(SignalKind::hangup()).expect("install SIGHUP listener");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = term.recv() => (),
+            _ = hup.recv() => (),
+        }
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;

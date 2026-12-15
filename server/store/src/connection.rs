@@ -17,7 +17,8 @@ pub(crate) fn pool(url: &str) -> Result<Pool, StoreError> {
     let ca = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|v| !v.trim().is_empty());
-    let (config, tls) = settings(url, ca)?;
+    let default_mode = std::env::var("PGSSLMODE").ok();
+    let (config, tls) = settings(url, ca, default_mode.as_deref())?;
     let timeout = Some(Duration::from_secs(10));
     Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)
@@ -29,7 +30,11 @@ pub(crate) fn pool(url: &str) -> Result<Pool, StoreError> {
         .map_err(|_| StoreError::Configuration)
 }
 
-fn settings(url: &str, ca: Option<String>) -> Result<(Config, MakeRustlsConnect), StoreError> {
+fn settings(
+    url: &str,
+    ca: Option<String>,
+    default_mode: Option<&str>,
+) -> Result<(Config, MakeRustlsConnect), StoreError> {
     let mut url = Url::parse(url).map_err(|_| StoreError::Configuration)?;
     if !matches!(url.scheme(), "postgres" | "postgresql") || url.fragment().is_some() {
         return Err(StoreError::Configuration);
@@ -59,10 +64,11 @@ fn settings(url: &str, ca: Option<String>) -> Result<(Config, MakeRustlsConnect)
     let mode = if ca.is_some() || root.is_some() || cert.is_some() {
         SslMode::Require
     } else {
-        match mode.as_deref() {
-            Some("disable") => SslMode::Disable,
+        match mode.as_deref().or(default_mode) {
+            // Match the previous server for URLs that did not opt in to TLS.
+            None | Some("disable") => SslMode::Disable,
             Some("require" | "verify-ca" | "verify-full") => SslMode::Require,
-            Some("prefer") | None => SslMode::Prefer,
+            Some("prefer") => SslMode::Prefer,
             _ => return Err(StoreError::Configuration),
         }
     };
@@ -116,13 +122,30 @@ mod tests {
             "postgres://db?sslkey=x",
             "postgres://db?unknown=z",
         ] {
-            assert!(settings(bad, None).is_err());
+            assert!(settings(bad, None, None).is_err());
         }
         assert!(matches!(
-            settings("postgres://db?sslmode=disable", Some("/missing".into())),
+            settings(
+                "postgres://db?sslmode=disable",
+                Some("/missing".into()),
+                None
+            ),
             Err(StoreError::Tls)
         ));
-        let (config, _) = settings("postgres://db/grad?sslmode=verify-full", None).unwrap();
-        assert_eq!(config.get_ssl_mode(), SslMode::Require);
+    }
+
+    #[test]
+    fn tls_is_opt_in_and_explicit_url_options_take_precedence() {
+        for (query, default_mode, expected) in [
+            ("", None, SslMode::Disable),
+            ("", Some("verify-full"), SslMode::Require),
+            ("?sslmode=prefer", None, SslMode::Prefer),
+            ("?sslmode=verify-full", Some("disable"), SslMode::Require),
+            ("?sslmode=disable", Some("require"), SslMode::Disable),
+        ] {
+            let url = format!("postgres://db/grad{query}");
+            let (config, _) = settings(&url, None, default_mode).unwrap();
+            assert_eq!(config.get_ssl_mode(), expected);
+        }
     }
 }

@@ -32,7 +32,9 @@ require explicit accelerator selection.
   by its host index. Each worker sees one allocation.
 - Workers on CPU, Metal, CUDA, ROCm and XPU use the same recipe registry
   and interactive session protocol. The scheduler checks available memory,
-  job kinds and any recipe filters set by the operator. Device-specific
+  job kinds and any recipe filters set by the operator. To size a worker,
+  run `grad train --plan --json` with your training arguments and read
+  `data.min_gpu_memory_gb` when present. This estimate does not reserve a device. Device-specific
   optimizations can have additional requirements. NF4 training requires CUDA.
 - For Intel XPU, set `GRAD_TRAINER_PYTHON` to an environment with an XPU-enabled
   PyTorch build and the trainer dependencies, then run `grad local --device xpu:0`.
@@ -187,6 +189,7 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_ORCHESTRATOR_KEYS_JSON` | none | `lease` mode orchestrator keys allowed to mint lease tokens on `INTERNAL_PORT`. |
 | `INTERNAL_PORT` | off | Internal-only port for `lease` token minting and/or Cloud internal routes (never exposed publicly). |
 | `DATABASE_URL` | required | PostgreSQL 17 connection string (direct or session-mode; avoid transaction-pooling PgBouncer). |
+| `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
 | `REDIS_URL` | none | Legacy API pods only. Keep the existing value during a rolling upgrade. The Rust API uses PostgreSQL for shared state. |
 | `REDIS_REQUIRED_AT_STARTUP` | `false` | Legacy API startup probe. The Rust server ignores this setting. |
@@ -256,6 +259,8 @@ DELETE /internal/v1/worker-tokens/lease-8c1f
 Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker with SIGTERM before revoking its token so active jobs hand back as preemptions rather than failed attempts.
 
 ### Postgres TLS
+
+For compatibility with existing deployments, a URL with no TLS options uses an unencrypted connection by default. For remote databases, set `sslmode=verify-full` in the URL or `PGSSLMODE=verify-full` in the environment. The URL takes precedence over `PGSSLMODE`. With `sslmode=prefer`, Grad accepts a server that does not offer TLS but rejects an invalid certificate when TLS is offered.
 
 Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`:
 

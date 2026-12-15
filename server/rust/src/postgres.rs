@@ -93,6 +93,73 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     Ok(dest.join("bin"))
 }
 
+fn stop(ctl: &Path, data: &Path, log: &Path) -> Result<()> {
+    let status = Command::new(ctl)
+        .arg("-D")
+        .arg(data)
+        .args(["-m", "fast", "-w", "stop"])
+        .stdout(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("Could not stop PostgreSQL. See {}", log.display()).into());
+    }
+    Ok(())
+}
+
+// The Grad lock is held, but pg_ctl detaches the postmaster. After a crash it
+// can still be listening on the previous process's private socket.
+#[cfg(unix)]
+fn recover(ctl: &Path, data: &Path, log: &Path) -> Result<()> {
+    let pidfile = data.join("postmaster.pid");
+    if !pidfile.try_exists()? {
+        return Ok(());
+    }
+    let status = Command::new(ctl)
+        .arg("-D")
+        .arg(data)
+        .arg("status")
+        .stdout(Stdio::null())
+        .status()?;
+    match status.code() {
+        // Leave stale PID files to PostgreSQL's own startup checks.
+        Some(3) => return Ok(()),
+        Some(0) => (),
+        _ => return Err(format!("Cannot check PostgreSQL status. See {}", log.display()).into()),
+    }
+
+    let record = fs::read_to_string(pidfile)?;
+    let socket = managed_socket(data, &record)?;
+    stop(ctl, data, log)?;
+    let _ = fs::remove_dir(socket);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn managed_socket<'a>(data: &Path, record: &'a str) -> Result<&'a Path> {
+    use std::os::unix::net::UnixStream;
+
+    // pg_ctl status alone checks only that a PID exists. Avoid signalling a
+    // reused PID or a cluster started independently on a different socket.
+    let fields = record.lines().take(5).collect::<Vec<_>>();
+    let [pid, directory, _, "5432", socket] = fields[..] else {
+        return Err("Unexpected PostgreSQL PID file".into());
+    };
+    if Path::new(directory) != data
+        || !socket.starts_with("/tmp/grad-pg-")
+        || Path::new(socket).parent() != Some(Path::new("/tmp"))
+    {
+        return Err("PostgreSQL is running outside the managed Grad socket".into());
+    }
+    let socket = Path::new(socket);
+    let lock = fs::read_to_string(socket.join(".s.PGSQL.5432.lock"))?;
+    if lock.lines().next() != Some(pid)
+        || UnixStream::connect(socket.join(".s.PGSQL.5432")).is_err()
+    {
+        return Err("Cannot verify ownership of the running PostgreSQL server".into());
+    }
+    Ok(socket)
+}
+
 pub struct Cluster {
     ctl: PathBuf,
     data: PathBuf,
@@ -147,6 +214,8 @@ impl Cluster {
         }
         let log = root.join("postgres.log");
         let ctl = bin.join("pg_ctl");
+        #[cfg(unix)]
+        recover(&ctl, &data, &log)?;
         let options = format!("-h '' -k {} -p 5432", socket.path().display());
         let status = Command::new(&ctl)
             .arg("-D")
@@ -176,15 +245,8 @@ impl Cluster {
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
-        if !Command::new(&self.ctl)
-            .arg("-D")
-            .arg(&self.data)
-            .args(["-m", "fast", "-w", "stop"])
-            .stdout(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            eprintln!("Could not stop PostgreSQL. See {}", self.log.display());
+        if let Err(error) = stop(&self.ctl, &self.data, &self.log) {
+            eprintln!("{error}");
         }
     }
 }
@@ -227,9 +289,45 @@ mod tests {
             assert_eq!(row.get::<_, String>(1), "");
             drop(client);
             task.await.unwrap().unwrap();
-            drop(cluster);
-            assert!(!root.path().join("pgdata-17/postmaster.pid").exists());
+            let pid = root.path().join("pgdata-17/postmaster.pid");
+            if first {
+                // Simulate SIGKILL: the kernel releases the lock, but neither
+                // the postmaster nor its socket directory is cleaned up.
+                let socket = cluster.socket.path().to_owned();
+                rustix::fs::flock(&cluster._lock, rustix::fs::FlockOperation::Unlock).unwrap();
+                std::mem::forget(cluster);
+                assert!(pid.exists());
+                let recovered = Cluster::start(root.path()).await.unwrap();
+                assert!(!socket.exists());
+                drop(recovered);
+            } else {
+                drop(cluster);
+            }
+            assert!(!pid.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_unrelated_or_stale_postmasters() {
+        let data = Path::new("/grad/pgdata-17");
+        let socket = tempfile::Builder::new()
+            .prefix("grad-pg-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let record = format!(
+            "42\n{}\n0\n5432\n{}\n",
+            data.display(),
+            socket.path().display()
+        );
+        let lock = socket.path().join(".s.PGSQL.5432.lock");
+        fs::write(&lock, "42\n").unwrap();
+        assert!(managed_socket(data, &record).is_err()); // stale lock, no listener
+        let _listener =
+            std::os::unix::net::UnixListener::bind(socket.path().join(".s.PGSQL.5432")).unwrap();
+        assert!(managed_socket(Path::new("/other"), &record).is_err());
+        fs::write(&lock, "43\n").unwrap();
+        assert!(managed_socket(data, &record).is_err());
     }
 
     #[test]
