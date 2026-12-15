@@ -31,7 +31,7 @@ impl Device {
     }
 }
 
-fn directory(args: &ComposeArgs) -> CliResult<PathBuf> {
+pub(super) fn directory(args: &ComposeArgs) -> CliResult<PathBuf> {
     Ok(data_dir()?.join(format!(
         "trainer-{}",
         grad_sdk::sha256_hex(args.project_name.as_bytes())
@@ -51,6 +51,11 @@ fn alive(dir: &Path) -> bool {
 #[cfg(not(unix))]
 fn alive(_: &Path) -> bool {
     false
+}
+
+pub(super) async fn native_running(args: &ComposeArgs) -> CliResult<bool> {
+    let dir = directory(args)?;
+    Ok(alive(&dir) || legacy_worker(&dir).await)
 }
 
 pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
@@ -266,7 +271,7 @@ async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path)
 
 pub(super) async fn docker(
     args: &ComposeArgs,
-    files: &mut Vec<PathBuf>,
+    files: &[PathBuf],
     env: &[(&str, String)],
     backend: &str,
     index: u32,
@@ -324,7 +329,7 @@ pub(super) async fn docker(
     let overlay = format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
     let result = async {
         fs::write(&staged, overlay)?;
-        let mut candidate = files.clone();
+        let mut candidate = files.to_vec();
         candidate.push(staged.clone());
         let mut probe = compose(args, &candidate);
         probe
@@ -366,11 +371,6 @@ pub(super) async fn docker(
     .await;
     if result.is_err() {
         let _ = fs::remove_file(staged);
-    }
-    // A manual pane start still needs the last successful reservation.
-    // Only a successful startup enables autostart in mprocs.
-    if path.is_file() {
-        files.push(path);
     }
     result
 }
@@ -543,7 +543,10 @@ with marker.with_name("active").open("w") as f:
     let first = fs::read_to_string(&pid).unwrap();
     metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     assert_eq!(fs::read_to_string(&pid).unwrap(), first);
-    assert!(alive(&directory(&args).unwrap()));
+    // A failed second lookup must still leave the first worker visible to mprocs.
+    fs::remove_file(std::env::var_os("GRAD_DOCKER").unwrap()).unwrap();
+    assert!(metal(&args, &[], DEFAULT_PORTS, &keys, true).await.is_err());
+    assert!(native_running(&args).await.unwrap());
     stop_native(&args).await.unwrap();
-    assert!(!alive(&directory(&args).unwrap()));
+    assert!(!native_running(&args).await.unwrap());
 }
