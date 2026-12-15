@@ -161,6 +161,37 @@ async fn exercise(url: String) {
         http: api.http.clone(),
     };
     cancelled_labels(&api, &store, &worker).await;
+    // A worker can lose its claim acknowledgement while two jobs are queued.
+    // Both concurrent retries must recover the first lease and leave the other
+    // evaluation available for the next worker.
+    let mut ids = Vec::new();
+    for name in ["claim-one", "claim-two"] {
+        let job = check(
+            api.post(
+                "/evals",
+                &json!({"name":name,"models":["test/tiny-qwen3"],"dataset":"quiz"}),
+            ),
+            202,
+        )
+        .await;
+        ids.push(job["id"].as_str().unwrap().to_owned());
+    }
+    let claim = || store.claim_eval("worker-a", "grant", 60);
+    let (a, b) = tokio::join!(claim(), claim());
+    let a = a.unwrap().unwrap();
+    let b = b.unwrap().unwrap();
+    assert_eq!(a["id"], b["id"]);
+    assert_eq!(a["attempt"], 1);
+    assert_eq!(b["attempt"], 1);
+    let other = store
+        .claim_eval("worker-b", "grant", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(other["id"], a["id"]);
+    for id in ids {
+        check(api.post(&format!("/evals/{id}/cancel"), &json!({})), 200).await;
+    }
     let evaluator = grad_server::evals::start(store.clone());
     score_dataset(&api).await;
     inference_eval(&api).await;

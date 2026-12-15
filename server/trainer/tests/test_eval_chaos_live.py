@@ -47,6 +47,7 @@ class EvalChaosLiveTest(unittest.TestCase):
             env={
                 **os.environ,
                 "GRAD_SERVER_URL": self.server.info["worker_url"],
+                "GRAD_WORKER_TOKEN": self.server.info["trainer_key"],
                 "GRAD_WORKER_ID": f"chaos-eval-{tag}",
                 "GRAD_LEASE_SECONDS": "30",
                 "GRAD_POLL_INTERVAL_S": "0.2",

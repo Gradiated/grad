@@ -179,6 +179,9 @@ the compatibility, template and drain checks on rollback.
 | `INTERNAL_PORT` | off | Internal-only port for `lease` token minting and/or Cloud internal routes (never exposed publicly). |
 | `DATABASE_URL` | required | PostgreSQL 17 connection string (direct or session-mode; avoid transaction-pooling PgBouncer). |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
+| `REDIS_URL` | none | Legacy API pods only. Keep the existing value during a rolling upgrade. The Rust API uses PostgreSQL for shared state. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Legacy API startup probe. The Rust server ignores this setting. |
+| `REDIS_CA_FILE` | none | CA bundle for legacy API pods during a rolling upgrade. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
 | `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
 | `S3_BUCKET` | required | Object storage bucket for datasets, checkpoints, and artifacts (uses AWS default credential chain). |

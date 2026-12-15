@@ -28,21 +28,34 @@ async fn credential() -> Option<String> {
 impl Remote {
     async fn request(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
         let url = format!("{}{path}", self.base);
-        let token = credential().await.ok_or_else(Problem::unavailable)?;
-        let request = if let Some(body) = payload {
-            self.http.post(url).json(body)
-        } else {
-            self.http.get(url)
-        };
-        request
-            .bearer_auth(token)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| Problem::unavailable())?
-            .json()
-            .await
-            .map_err(|_| Problem::internal())
+        // A dropped response can follow a committed write. Leases and output keys
+        // make these deliveries replayable, including the initial claim.
+        for delay in [0, 100, 250, 500, 1000] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let token = credential().await.ok_or_else(Problem::unavailable)?;
+            let request = match payload {
+                Some(body) => self.http.post(&url).json(body),
+                None => self.http.get(&url),
+            };
+            let Ok(response) = request.bearer_auth(token).send().await else {
+                continue;
+            };
+            let status = response.status();
+            if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+                continue;
+            }
+            if !status.is_success() {
+                return Err(Problem::unavailable());
+            }
+            match response.json().await {
+                Ok(data) => return Ok(data),
+                Err(e) if e.is_decode() => return Err(Problem::internal()),
+                Err(_) => continue,
+            }
+        }
+        Err(Problem::unavailable())
     }
 
     pub(super) async fn post(&self, job: &Value, action: &str, mut body: Value) -> Result<Value> {

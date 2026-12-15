@@ -71,6 +71,7 @@ const documentedDefaults = (names: string[], cell: string) => {
 const READ_ELSEWHERE = new Set([
   "OTEL_EXPORTER_OTLP_ENDPOINT",
   "PGSSLROOTCERT",
+  "GRAD_PUBLIC_URL", // Rust server configuration
   "GRAD_WORKER_TOKEN",
   "GRAD_WORKER_TOKEN_FILE",
 ]);

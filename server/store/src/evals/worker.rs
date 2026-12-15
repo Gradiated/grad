@@ -5,6 +5,32 @@ impl Store {
     pub async fn claim_eval(&self, worker: &str, key: &str, seconds: i32) -> Result<Option<Value>> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        // A worker process has a unique ID and executes a single job at a time.
+        // Re-deliver its current lease if the original claim response was lost.
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(72419033, hashtext($1))",
+            &[&worker],
+        )
+        .await?;
+        let active = tx
+            .query_opt(
+                "SELECT id,attempt FROM grad_jobs WHERE kind='eval' AND status='running'
+             AND worker_id=$1 AND worker_key=$2 AND lease_expires_at>now()
+             ORDER BY created_at,id LIMIT 1 FOR UPDATE",
+                &[&worker, &key],
+            )
+            .await?;
+        if let Some(row) = active {
+            let id: String = row.try_get(0)?;
+            let lease = Lease {
+                worker: worker.into(),
+                key: key.into(),
+                attempt: row.try_get(1)?,
+            };
+            tx.commit().await?;
+            drop(client);
+            return self.eval_for_worker(&id, &lease).await.map(Some);
+        }
         let expired=tx.query("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,
                 last_error=CASE WHEN status='running' THEN 'Evaluation worker lease expired' ELSE 'Evaluation timed out waiting for client inputs' END
             WHERE kind='eval' AND ((status='running' AND attempt>=max_attempts AND lease_expires_at<=now())

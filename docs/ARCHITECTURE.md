@@ -6,9 +6,9 @@
 
 The Rust CLI and native HTTP server share `grad-core` for validation, model selection and planning. `grad-runtime` packages Python sources and backend dependency locks. A direct run consumes an immutable local record snapshot and writes its plan, metrics and canonical bundle to the project. Its last complete optimizer checkpoint is retained until publication. Conversion happens only when exporting or serving.
 
-`grad local` starts the Rust server on loopback. `grad-store` uses PostgreSQL and the shared SQL migrations for dataset metadata, runs, leases, metrics and artifact references. Local file storage holds the corresponding blobs. The local executor owns one device and one lease at a time. It stages the pinned records, streams Python metrics and publishes the completed bundle. The embedded dashboard uses the same HTTP origin. PostgreSQL is downloaded separately or supplied by the user.
+`grad local` starts the Rust server on loopback with a private PostgreSQL cluster or a dedicated database specified by `GRAD_DATABASE_URL`. Local files hold dataset parts and bundles. A Python worker starts on demand for the selected device and uses the same HTTP lease protocol as hosted workers. The server embeds the dashboard and runs the evaluation loop locally.
 
-The native API currently covers the local training loop. The Compose and Kubernetes deployments below still use the existing server for the full worker protocol, evaluations, integrations and Cloud adapters. Use independent databases and storage roots for the two deployments.
+The CLI and server ship as native binaries. Compose and Helm run the same Rust server with S3-compatible storage, a separate `grad-server worker --kinds eval` process and Python trainers. The TypeScript dashboard is compiled before distribution. The OpenAPI generator and the prior API implementation in `server/api` remain development dependencies for SDK generation and regression tests.
 
 ## System overview
 
@@ -17,7 +17,6 @@ flowchart TB
     Clients["SDKs (Python · TS · Go · Rust)<br/>CLI · Web UI & Playground"] -->|HTTPS / SSE| API["grad-server (stateless replicas)"]
     API --> PG[("PostgreSQL 17<br/>metadata · queue · usage")]
     API --> S3[("S3-compatible storage<br/>datasets · checkpoints · artifacts")]
-    API -. optional .-> Redis[("Valkey / Redis<br/>multi-replica trainer SSE")]
 
     Trainers["grad-trainer (GPU workers)<br/>recipes · interactive trainers"] -->|poll / heartbeat| API
     Imports["grad-trainer (CPU workers)<br/>imports · source syncs"] -->|poll / heartbeat| API
@@ -32,13 +31,13 @@ flowchart TB
 
 ### Control plane (`grad-server`)
 - **Stateless API replicas:** handle datasets, trace sources, secrets, runs, checkpoints, immutable artifacts, interactive trainers, evals, API keys, usage reporting, and the built-in Web UI. Any replica can serve any request or resume any SSE stream via `Last-Event-ID`.
-- **Strict request validation:** all public request bodies reject unknown keys (`422 unknown_field` with typo suggestions) and return `application/problem+json` errors with a `request_id`.
-- **Direct-to-storage data plane:** dataset uploads, checkpoints, and artifact downloads stream directly to/from object storage via checksum-bound presigned URLs - large payloads never buffer through API memory.
+- **Request validation** uses typed request bodies, shared planning validation and structured `application/problem+json` errors with a request ID.
+- **Transfers** use checksum-bound signed URLs for S3 uploads and short-lived transfer tickets on the local filesystem. Some dataset operations, including recovery of pre-upgrade versions, materialize rows in API memory.
 
 ### Storage and state
 - **PostgreSQL 17** is the single source of truth for metadata, the job queue, run event streams, trainer op ordering, and the usage ledger. No ClickHouse, Temporal, or separate broker is required.
 - **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2) stores immutable, content-addressed objects: dataset versions as Parquet segments (`ws/.../datasets/`, [DATASET_STORAGE.md](DATASET_STORAGE.md)), checkpoints (`ws/.../jobs/`), staged uploads (`uploads/`), and released artifact bundles (`artifacts/<workspace>/<sha256>`).
-- **Optional Valkey / Redis (`REDIS_URL`)** fans out token-by-token SSE deltas (`GET /v1/trainers/{id}/ops/{op_id}/stream`) across multiple API replicas via Redis Streams. Without `REDIS_URL`, a single replica uses an in-memory stream bus.
+- **Trainer sessions and stream replay** share PostgreSQL tables across replicas. Short-lived endpoint grants store only a token hash. Each conversation has a renewable lease, and ordered chunks can be read by a different API replica.
 
 ### Workers and fair scheduling
 Workers never connect to Postgres or hold S3 credentials - they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.
@@ -46,7 +45,7 @@ Workers never connect to Postgres or hold S3 credentials - they poll `grad-serve
 - **GPU trainer workers (`grad-trainer`):** execute managed recipes (`sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, `reward`) and interactive [Trainer sessions](TRAINER_API.md) (LoRA training + colocated vLLM/HF sampling).
 - **CPU import workers (`grad-trainer` with `import` kind):** ingest local files, Hugging Face datasets/benchmarks, external artifact uploads/imports, and scheduled observability source syncs (Langfuse, LangSmith, Braintrust, PostHog). Isolating imports on a separate pool keeps integration credentials off GPU pods.
 - **Eval workers (`grad-eval-worker`):** run single-turn evals, dataset scoring, router labeling, and distillation teacher calls against OpenAI-compatible inference/judge endpoints (`GRAD_INFERENCE_BASE_URL`, `GRAD_JUDGE_BASE_URL`). API deploys never interrupt in-flight evals.
-- **Fair queue & GPU matching:** claims are fair across workspaces (fewest running jobs first, bounded by per-workspace running and queued caps). GPU workers prioritize runs that require their GPU memory tier before claiming smaller runs.
+- **Queue scheduling** favors workspaces with fewer running jobs. PostgreSQL enforces workspace limits across replicas. Claims consider memory and supported recipes. Workers advertising `portable_sft_v1` may train only SFT models listed in `GRAD_PORTABLE_SFT_MODELS`.
 
 ### Clients, environments, and serving boundary
 - **SDKs and CLI:** thin idiomatic clients (Python, TypeScript, Go, Rust, and the `grad` binary) built over code-generated OpenAPI transports.
@@ -66,4 +65,4 @@ Workers never connect to Postgres or hold S3 credentials - they poll `grad-serve
 | **Worker crash (`kill -9`, OOM, host loss)** | Work since last checkpoint. | Managed runs and evals requeue after lease expiry and resume from the latest checkpoint / stored outputs without double-billing. Interactive trainers fail loudly (`trainer_lost`) with the last saved `checkpoint_id` for explicit resume. |
 | **Eval inference endpoint down or cold pool** | Eval pauses (`waiting_reason` reported). | Eval workers sleep `Retry-After` and retry in place while holding the lease (up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` for capacity/rate limits, 10 min for 5xx outages) without storing error outputs or zero scores. |
 | **Kubernetes TokenReview API outage** | Unseen worker tokens get `503 worker_auth_unavailable`. | Tokens verified in the last 15 minutes continue working until their `exp`, letting active leases ride out control-plane blips. |
-| **Cloud auth, billing, or usage ingest outage** | Unseen Cloud keys fail closed after 5 min; new creates return `503 billing_unavailable` if balance checks fail. | Cached API keys (5 min stale grace), JWKS, and price lists (24 h grace) keep active traffic running. Usage rows remain in Postgres and export idempotently when billing recovers; permanently rejected rows are parked without blocking the stream ([CLOUD_MODE.md](CLOUD_MODE.md#parked-usage-rows)). |
+| **Cloud auth, billing, or usage ingest outage** | Requests requiring an unavailable membership lookup or balance check fail closed. | The API caches signing keys and prices. Usage remains in PostgreSQL for idempotent export when billing recovers. |
