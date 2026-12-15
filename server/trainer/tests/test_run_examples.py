@@ -38,6 +38,27 @@ class RunExamplesTests(unittest.TestCase):
         self.assertTrue(out["messages"][1]["content"].startswith("m17 "))
         self.assertLessEqual(len(json.dumps(out).encode()), rx.MAX_EXAMPLE_BYTES)
 
+    def test_report_fits_the_servers_utf16_limits(self) -> None:
+        def units(value: str) -> int:
+            return len(value.encode("utf-16-le")) // 2
+
+        row = example(0, [
+            {"role": "🧮" * 39, "content": "BEGIN " + "😀" * 3000},
+            {"role": "assistant", "content": "🚀" * 3000 + " END"},
+        ])
+        row.update(id="🧪" * 64, record_id="🎫" * 512, session_id="📝" * 512)
+        bounded = rx.bound_examples([row])[0]
+
+        self.assertLessEqual(units(bounded["id"]), 64)
+        self.assertLessEqual(units(bounded["record_id"]), 512)
+        self.assertLessEqual(units(bounded["session_id"]), 512)
+        self.assertLessEqual(units(bounded["messages"][0]["role"]), 40)
+        self.assertTrue(bounded["messages"][0]["content"].startswith("BEGIN "))
+        self.assertTrue(bounded["messages"][-1]["content"].endswith(" END"))
+        self.assertTrue(bounded["truncated"])
+        for message in bounded["messages"]:
+            self.assertLessEqual(units(message["content"]), rx.MAX_CONTENT_CHARS)
+
     def test_content_parts_become_text_with_media_markers(self) -> None:
         parts = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
         self.assertEqual(rx.message_text(parts), "look\n[image_url]")

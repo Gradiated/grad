@@ -44,17 +44,28 @@ def message_text(content: Any) -> str:
     return json.dumps(content, ensure_ascii=False, default=str)
 
 
+def _truncate(text: str, limit: int, *, keep_end: bool = False) -> str:
+    # The server checks string lengths in UTF-16 code units. Drop a split
+    # surrogate pair at the boundary so the trimmed string stays valid.
+    if limit <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    return (encoded[-2 * limit:] if keep_end else encoded[:2 * limit]).decode("utf-16-le", errors="ignore")
+
+
 def _shorten(text: str, limit: int, keep_end: bool) -> tuple[str, bool]:
-    if len(text) <= limit:
+    if len(text.encode("utf-16-le")) <= 2 * limit:
         return text, False
-    keep = max(0, limit - len(ELLIPSIS))
-    return (ELLIPSIS + text[-keep:] if keep_end else text[:keep] + ELLIPSIS), True
+    if limit <= 0:
+        return "", True
+    clipped = _truncate(text, limit - 1, keep_end=keep_end)
+    return (ELLIPSIS + clipped if keep_end else clipped + ELLIPSIS), True
 
 
 def bound_messages(messages: Sequence[dict[str, Any]], content_chars: int = MAX_CONTENT_CHARS) -> tuple[list[dict[str, str]], bool]:
     """Messages as ``{role, content}`` text, at most MAX_MESSAGES (a leading system message and the
     latest others) and ``content_chars`` each: the last message keeps its end, others their start."""
-    clean = [{"role": str(m.get("role") or "user")[:40], "content": message_text(m.get("content"))} for m in messages]
+    clean = [{"role": _truncate(str(m.get("role") or "user"), 40), "content": message_text(m.get("content"))} for m in messages]
     truncated = False
     if len(clean) > MAX_MESSAGES:
         head = clean[:1] if clean[0]["role"] == "system" else []
@@ -76,9 +87,9 @@ def bound_example(example: dict[str, Any]) -> dict[str, Any] | None:
     """One example within MAX_EXAMPLE_BYTES (messages shortened further as needed); None if even
     its labels and predictions don't fit."""
     out = {
-        "id": str(example["id"])[:64],
-        "record_id": None if example.get("record_id") is None else str(example["record_id"])[:512],
-        "session_id": None if example.get("session_id") is None else str(example["session_id"])[:512],
+        "id": _truncate(str(example["id"]), 64),
+        "record_id": None if example.get("record_id") is None else _truncate(str(example["record_id"]), 512),
+        "session_id": None if example.get("session_id") is None else _truncate(str(example["session_id"]), 512),
         "fold": example.get("fold") or "report",
         "router": example.get("router"),
         "decision": example.get("decision"),
