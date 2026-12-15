@@ -115,8 +115,8 @@ async fn completion(
                 )
                     .into_response()
             }
-            1..=6 => {
-                return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response()
+            1..=4 => {
+                return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response()
             }
             _ => {}
         }
@@ -291,7 +291,7 @@ async fn exercise(url: String) {
     assert_eq!(page["data"][1]["output"], "42");
     retry_generation(&api, &calls).await;
     capacity_wait(&api, &url, "cold-pool", "completed").await;
-    assert_eq!(calls.capacity.load(Ordering::SeqCst), 8);
+    assert_eq!(calls.capacity.load(Ordering::SeqCst), 6);
     rate_limit_handoff(&api, &url, &store, &calls, "embedded-cooldown").await;
     score_dataset(&api).await;
     inference_eval(&api).await;

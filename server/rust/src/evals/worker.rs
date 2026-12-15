@@ -584,6 +584,7 @@ impl Batch {
                 self.outage.get_or_insert(error);
             }
             Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                self.admission.cancel();
                 self.outage.get_or_insert(error);
             }
             Err(error) => return Err(error),
@@ -879,6 +880,20 @@ mod tests {
         assert!(sender.is_closed());
         assert_eq!(batch.rows, [json!({"task_id":"completed"})]);
         assert_eq!(batch.outage.unwrap().code(), "capacity_unavailable");
+    }
+
+    #[tokio::test]
+    async fn outage_stops_queued_judgments() {
+        let mut batch = Batch::default();
+        let calls = stream::iter(0..32)
+            .take_until(batch.admission.clone().cancelled_owned())
+            .map(|i| async move {
+                assert_eq!(i, 0, "started a judgment after an outage");
+                Err(Problem::unavailable())
+            })
+            .buffer_unordered(1);
+        batch.drain(calls, None).await.unwrap();
+        assert!(batch.outage.is_some());
     }
 
     #[tokio::test]

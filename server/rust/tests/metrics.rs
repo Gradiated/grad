@@ -74,6 +74,8 @@ async fn exercise(url: String) {
       ) AS j(id,kind,status);
       UPDATE grad_jobs SET worker_id='worker',lease_expires_at=now()+interval '60 seconds' WHERE id='leased';
       UPDATE grad_jobs SET waiting_on='eval' WHERE id='blocked';
+      UPDATE grad_jobs SET updated_at=now()-interval '1 hour',
+          payload=jsonb_build_object('eval_retry_at',now()-interval '5 seconds') WHERE id='eval';
       UPDATE grad_jobs SET payload='{\"source\":{\"source_id\":\"seed\"}}' WHERE id='sync';
       INSERT INTO grad_job_events(job_id,attempt,type,key,step,payload,created_at) VALUES
           ('waiting',0,'phase','wait',0,'{\"phase\":\"waiting_for_compute\"}',now());").await.unwrap();
@@ -230,6 +232,18 @@ async fn exercise(url: String) {
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
         }
+        let age = text
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(r#"grad_job_oldest_queued_age_seconds{kind="eval"} "#)
+            })
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!(
+            (5.0..300.0).contains(&age),
+            "queue age includes cooldown: {age}"
+        );
         assert_eq!(text.contains("workspace=\"example\""), mode == "separate");
         assert!(text.contains(
             "grad_http_requests_total{method=\"GET\",route=\"/health/ready\",status_class=\"2xx\"}"

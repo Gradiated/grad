@@ -66,7 +66,10 @@ impl Store {
                    WHEN j.status='queued' AND j.kind='eval'
                      AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
-              j.workspace_id, j.updated_at, j.worker_id IS NOT NULL AND j.lease_expires_at>now() AS leased
+              j.workspace_id, CASE WHEN j.kind='eval' AND j.status='queued'
+                  THEN greatest(j.updated_at,(j.payload->>'eval_retry_at')::timestamptz)
+                  ELSE j.updated_at END AS updated_at,
+              j.worker_id IS NOT NULL AND j.lease_expires_at>now() AS leased
             FROM grad_jobs j LEFT JOIN LATERAL (
                 SELECT e.payload->>'phase' AS phase FROM grad_job_events e WHERE e.job_id=j.id AND e.type='phase' ORDER BY e.seq DESC LIMIT 1
             ) p ON j.status='queued'

@@ -374,20 +374,21 @@ pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
 const HTTP_RETRY_LIMIT: Duration = Duration::from_secs(120);
 
 fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let reset = httpdate::parse_http_date(value).ok()?;
-    let delay = reset.duration_since(now).unwrap_or_default();
-    // Round up so handing the wait to a lease measured in seconds never
-    // schedules a request before the specified reset time.
-    Some(Duration::from_secs(
-        delay.as_secs() + u64::from(delay.subsec_nanos() != 0),
-    ))
+    let seconds = if let Ok(seconds) = value.parse::<u64>() {
+        seconds
+    } else {
+        let reset = httpdate::parse_http_date(value).ok()?;
+        let delay = reset.duration_since(now).ok()?;
+        // Never hand a lease back before a future reset time.
+        delay.as_secs() + u64::from(delay.subsec_nanos() != 0)
+    };
+    // Clock skew and zero hints must not disable exponential backoff.
+    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 // Reserve one final probe for local backoff and oversized cold-pool estimates.
-// A shorter explicit Retry-After remains a lower bound.
+// Respect a cold pool's explicit hint up to five minutes, even if it leaves
+// no time for another request. Longer estimates use our bounded probe policy.
 fn capacity_delay(
     backoff: Duration,
     retry: Option<Duration>,
@@ -588,7 +589,7 @@ impl Scorers {
                     let deadline = capacity_deadline.unwrap_or(now + self.capacity_wait);
                     let left = deadline.saturating_duration_since(now);
                     let rate_limited = reason == "rate_limited";
-                    // A quota reset is a lower bound, unlike a cold-pool estimate.
+                    // The five-minute cap on cold-pool estimates never applies to quota resets.
                     // Give the worker other work if this lease cannot wait that long.
                     if rate_limited {
                         // Zero disables cold-pool waiting, but ordinary HTTP retries
@@ -600,7 +601,7 @@ impl Scorers {
                                 *hint >= left
                             }
                         };
-                        if let Some(hint) = retry.filter(|d| !d.is_zero() && defer(d)) {
+                        if let Some(hint) = retry.filter(defer) {
                             return Err(InferenceFailure::Capacity(
                                 capacity_timeout(reason)
                                     .retry_after(Some(hint.as_secs().min(86_400))),
@@ -787,7 +788,9 @@ mod tests {
         let date = httpdate::fmt_http_date(reset);
         let now = reset - Duration::from_millis(19_500);
         assert_eq!(retry_delay(&date, now), Some(Duration::from_secs(20)));
-        assert_eq!(retry_delay(&date, reset), Some(Duration::ZERO));
+        assert_eq!(retry_delay(&date, reset), None);
+        assert_eq!(retry_delay(&date, reset + Duration::from_secs(2)), None);
+        assert_eq!(retry_delay("0", now), None);
         assert_eq!(retry_delay("20", now), Some(Duration::from_secs(20)));
         assert_eq!(retry_delay("unknown", now), None);
     }
