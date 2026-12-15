@@ -657,6 +657,11 @@ pub(super) async fn perform(
     // pending work immediately when the worker loses its lease.
     let mut batch = Batch::new(stop);
     let admission = &batch.admission.clone();
+    let judge_admission = &if super::scoring::separate_judge() {
+        stop.child_token()
+    } else {
+        admission.clone()
+    };
     let mut pending = FuturesUnordered::new();
     let batch_size = if score { 32 } else { 1 };
     // The done bitmap indexes eligible tasks in snapshot order. Both delivery
@@ -700,7 +705,7 @@ pub(super) async fn perform(
                         scorers.generate(spec, &mut row, admission).await?;
                     }
                     scorers
-                        .score(spec, &mut row, reference.as_deref(), admission)
+                        .score(spec, &mut row, reference.as_deref(), judge_admission)
                         .await?;
                     if score {
                         // Older API replicas bill the explicit usage fields.

@@ -72,6 +72,16 @@ pub(super) fn endpoint(judge: bool) -> Option<String> {
         .or_else(|| get("GRAD_INFERENCE_BASE_URL"))
 }
 
+// Shared gateways and equivalent base URLs share a quota. A dedicated
+// judge can still finish grading an accepted generation during the drain.
+pub(super) fn separate_judge() -> bool {
+    let target = |judge| {
+        let base = endpoint(judge)?;
+        reqwest::Url::parse(&format!("{}/chat/completions", base.trim_end_matches('/'))).ok()
+    };
+    matches!((target(false), target(true)), (Some(a), Some(b)) if a != b)
+}
+
 pub(super) fn compile(item: &Value) -> Result<regex::Regex> {
     let pattern = text(item, "pattern");
     let flags = text(item, "flags");
@@ -389,27 +399,17 @@ fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
 // Reserve one final probe for local backoff and oversized cold-pool estimates.
 // Respect a cold pool's explicit hint up to five minutes, even if it leaves
 // no time for another request. Longer estimates use our bounded probe policy.
-fn capacity_delay(
-    backoff: Duration,
-    retry: Option<Duration>,
-    left: Duration,
-    window: Duration,
-) -> Option<Duration> {
+fn capacity_delay(backoff: Duration, retry: Option<Duration>, left: Duration) -> Option<Duration> {
     let minimum = Duration::from_millis(100);
     let cap = Duration::from_secs(300);
     let delay = match retry {
-        Some(hint) if hint <= cap => hint.max(minimum),
-        _ => {
-            // Reserve a fixed share of the original window, so repeated cold
-            // responses don't squeeze an unbounded series of probes into it.
-            let reserve = (window / 4).clamp(minimum, Duration::from_secs(30));
-            let available = left.checked_sub(reserve)?;
-            if available < minimum {
-                return None;
-            }
-            retry.unwrap_or(backoff).min(cap).min(available)
-        }
-    };
+        Some(hint) if hint <= cap => hint,
+        _ => retry
+            .unwrap_or(backoff)
+            .min(cap)
+            .min(left.saturating_sub(minimum)),
+    }
+    .max(minimum);
     (delay < left).then_some(delay)
 }
 
@@ -555,16 +555,16 @@ impl Scorers {
             if admission.is_cancelled() {
                 return Err(Outage);
             }
-            let mut timeout = Duration::from_secs(if cloud { 120 } else { 90 });
-            if let Some(deadline) = capacity_deadline {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left.is_zero() {
-                    return Err(Outage);
-                }
-                // reqwest's timeout also covers reading the response body.
-                timeout = timeout.min(left);
-            }
-            let reply = request.timeout(timeout).send().await;
+            // The capacity deadline bounds admission. Once the endpoint
+            // accepts a probe, allow the normal timeout for its response body.
+            let request = request.timeout(Duration::from_secs(if cloud { 120 } else { 90 }));
+            let reply = match capacity_deadline {
+                Some(end) if end <= tokio::time::Instant::now() => return Err(Outage),
+                Some(end) => tokio::time::timeout_at(end, request.send())
+                    .await
+                    .map_err(|_| Outage)?,
+                None => request.send().await,
+            };
             let retry = reply
                 .as_ref()
                 .ok()
@@ -584,7 +584,12 @@ impl Scorers {
                     408 | 425 | 429 | 500 | 502 | 503 | 504
                 ) {
                     return Err(Rejected("Inference request rejected"));
-                } else if let Some(reason) = capacity_error(response).await {
+                } else if let Some(reason) = match capacity_deadline {
+                    Some(end) => tokio::time::timeout_at(end, capacity_error(response))
+                        .await
+                        .map_err(|_| Outage)?,
+                    None => capacity_error(response).await,
+                } {
                     let now = tokio::time::Instant::now();
                     let deadline = capacity_deadline.unwrap_or(now + self.capacity_wait);
                     let left = deadline.saturating_duration_since(now);
@@ -615,7 +620,7 @@ impl Scorers {
                                 .map(|d| d.max(Duration::from_millis(100)))
                                 .filter(|d| *d < left)
                         } else {
-                            capacity_delay(backoff, retry, left, self.capacity_wait)
+                            capacity_delay(backoff, retry, left)
                         };
                         if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;
@@ -750,8 +755,14 @@ impl Scorers {
                             score_reply(&reply).ok_or("Invalid judge score")
                         }
                         Err(InferenceFailure::Rejected(e)) => Err(e),
-                        Err(InferenceFailure::Capacity(error)) => return Err(error),
-                        Err(InferenceFailure::Outage) => return Err(inference_outage()),
+                        Err(InferenceFailure::Capacity(error)) => {
+                            admission.cancel();
+                            return Err(error);
+                        }
+                        Err(InferenceFailure::Outage) => {
+                            admission.cancel();
+                            return Err(inference_outage());
+                        }
                     };
                     match result {
                         Ok(score) => score,
@@ -799,8 +810,6 @@ mod tests {
     fn backoff_leaves_one_final_probe_but_respects_retry_after() {
         let backoff = Duration::from_secs(8);
         let left = Duration::from_secs(4);
-        let capacity_delay =
-            |backoff, retry, remaining| capacity_delay(backoff, retry, remaining, left);
         let delay = capacity_delay(backoff, None, left).unwrap();
         assert!(delay > Duration::from_secs(2) && delay < left);
         assert_eq!(capacity_delay(backoff, None, left - delay), None);
@@ -809,7 +818,11 @@ mod tests {
         assert_eq!(capacity_delay(backoff, None, Duration::ZERO), None);
         let long = Some(Duration::from_secs(900));
         let probe = capacity_delay(backoff, long, left).unwrap();
-        assert_eq!(probe, Duration::from_secs(3));
+        assert_eq!(probe, left - Duration::from_millis(100));
+        assert_eq!(
+            capacity_delay(backoff, None, Duration::from_secs(4)),
+            Some(Duration::from_millis(3900))
+        );
         assert_eq!(capacity_delay(backoff, long, left - probe), None);
         assert_eq!(
             capacity_delay(

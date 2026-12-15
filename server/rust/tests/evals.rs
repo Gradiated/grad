@@ -93,6 +93,8 @@ struct Calls {
     rate_limited: AtomicUsize,
     cooldown: AtomicUsize,
     slow_probe: AtomicUsize,
+    slow_body: AtomicUsize,
+    cooldown_judge: AtomicUsize,
 }
 
 async fn completion(
@@ -120,6 +122,20 @@ async fn completion(
             }
             _ => {}
         }
+    } else if prompt.contains("slow-body") {
+        if calls.slow_body.fetch_add(1, Ordering::SeqCst) == 0 {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", "1")],
+                Json(json!({"code":"capacity_unavailable"})),
+            )
+                .into_response();
+        }
+        let chunks = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            Ok::<_, std::io::Error>(r#"{"choices":[{"message":{"content":"42"}}]}"#)
+        });
+        return axum::body::Body::from_stream(chunks).into_response();
     } else if prompt.contains("slow-probe") {
         match calls.slow_probe.fetch_add(1, Ordering::SeqCst) {
             0 => {
@@ -133,6 +149,8 @@ async fn completion(
             1 => tokio::time::sleep(Duration::from_secs(30)).await,
             _ => {}
         }
+    } else if judge && prompt.contains("cooldown") {
+        calls.cooldown_judge.fetch_add(1, Ordering::SeqCst);
     } else if prompt.contains("cooldown") {
         // A request already in flight can finish. A sleeping retry cannot start.
         match calls.cooldown.fetch_add(1, Ordering::SeqCst) {
@@ -191,6 +209,7 @@ async fn exercise(url: String) {
     let calls = Arc::new(Calls::default());
     let fixture = Router::new()
         .route("/v1/chat/completions", post(completion))
+        .route("/judge/chat/completions", post(completion))
         .with_state(Arc::clone(&calls));
     let mock = tokio::spawn(async move {
         axum::serve(endpoint, fixture).await.unwrap();
@@ -315,7 +334,13 @@ async fn exercise(url: String) {
         .unwrap()
         .get(0);
     assert_eq!(attempt, 2);
+    capacity_wait(&api, &url, "slow-body", "completed").await;
+    assert_eq!(calls.slow_body.load(Ordering::SeqCst), 2);
     rate_limit_handoff(&api, &url, &store, &calls, "backoff-cooldown").await;
+    std::env::set_var("GRAD_JUDGE_BASE_URL", inference.replace("/v1", "/judge"));
+    rate_limit_handoff(&api, &url, &store, &calls, "judged-cooldown").await;
+    assert_eq!(calls.cooldown_judge.load(Ordering::SeqCst), 2);
+    std::env::set_var("GRAD_JUDGE_BASE_URL", &inference);
     evaluator.drain().await;
 
     std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "0");
@@ -559,12 +584,17 @@ async fn capacity_job(api: &Api, name: &str, samples: usize) -> String {
         200,
     )
     .await;
+    let rubric = if name == "judged-cooldown" {
+        json!([{"kind":"judge","name":"quality","model":"test/tiny-qwen3"}])
+    } else {
+        json!([{"kind":"validator","validator":"exact_match","name":"correct"}])
+    };
     let job = check(
         api.post(
             "/evals",
             &json!({
                 "name":name,"dataset":name,"models":["test/tiny-qwen3"],"samples":samples,
-                "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
+                "rubric":rubric
             }),
         ),
         202,
