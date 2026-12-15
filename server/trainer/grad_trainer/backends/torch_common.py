@@ -55,9 +55,9 @@ def setup_torch(seed: int) -> None:
 
 
 def pick_device() -> torch.device:
-    from ..devices import resolve
+    from ..devices import select
 
-    return torch.device(resolve(torch, os.environ.get("GRAD_TRAINER_DEVICE") or "auto").target)
+    return torch.device(select(os.environ.get("GRAD_TRAINER_DEVICE") or "auto").target)
 
 
 def nvidia(device: torch.device) -> bool:
@@ -65,14 +65,14 @@ def nvidia(device: torch.device) -> bool:
 
 
 def pick_dtype(device: torch.device) -> torch.dtype:
-    if nvidia(device) and torch.cuda.is_bf16_supported():
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.bfloat16
     return torch.float32
 
 
 def autocast(device: torch.device) -> Any:
     """bf16 autocast on CUDA (fp32 master weights stay fp32); a no-op on CPU."""
-    if nvidia(device) and torch.cuda.is_bf16_supported():
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
 

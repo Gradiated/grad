@@ -333,9 +333,11 @@ const fitsWorker = (j: string, recipes: string, gpuMemory: string): string =>
 const SYNC_FOLD_WAIT_SECONDS = 600;
 const capableOf = (j: string, caps: string, now: string): string =>
   `('portable_sft_v1' <> ALL(${caps}::text[]) OR (${j}.kind = 'train' AND ${portableRun(j, "$10")}))
-   AND (${j}.kind <> 'train' OR
-        (coalesce(${j}.min_gpu_memory_gb, 0) > $8::float8 AND
-         (coalesce(${j}.min_gpu_memory_gb, 0) > $9::float8 OR NOT ${portableRun(j, "$10")})))
+   AND (${j}.kind <> 'trainer' OR coalesce(${j}.min_gpu_memory_gb, 0) > $9::float8)
+   AND (${j}.kind <> 'train' OR NOT EXISTS (
+      SELECT 1 FROM jsonb_to_recordset($8::jsonb) AS gpu(memory float8, recipes text[], portable boolean)
+      WHERE ${fitsWorker(j, "gpu.recipes", "gpu.memory")}
+        AND (NOT gpu.portable OR ${portableRun(j, "$10")})))
    AND (${j}.kind NOT IN ('train', 'eval', 'dataset')
      OR '${CAPABILITIES.datasetProviderSnapshots}' = ANY(${caps}::text[]))
    AND (${j}.kind <> 'import' OR ${j}.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
@@ -481,20 +483,27 @@ export const createJobRepository = (
           )
         : null;
 
-    // Only the local fallback worker defers to online GPUs. -1 leaves even
-    // jobs with no memory estimate eligible when the last GPU disappears.
-    let general = -1;
-    let portable = -1;
-    if (
-      capabilities?.includes("local_cpu_fallback") &&
-      kinds.includes("train")
-    ) {
-      for (const worker of await workers.listOnline("train", now)) {
-        const memory = worker.gpuMemoryGb ?? -1;
-        if (worker.portableSft) portable = Math.max(portable, memory);
-        else general = Math.max(general, memory);
-      }
-    }
+    const fallback = capabilities?.includes("local_cpu_fallback");
+    const training =
+      fallback && kinds.includes("train")
+        ? (await workers.listOnline("train", now))
+            .filter(
+              (w) =>
+                w.gpuMemoryGb !== null &&
+                w.capabilities?.includes(CAPABILITIES.datasetProviderSnapshots),
+            )
+            .map((w) => ({
+              memory: w.gpuMemoryGb,
+              recipes: w.recipes,
+              portable: w.capabilities?.includes("portable_sft_v1"),
+            }))
+        : [];
+    const interactive =
+      fallback && kinds.includes("trainer")
+        ? (await workers.listOnline("trainer", now)).filter(
+            (w) => !w.capabilities?.includes("portable_sft_v1"),
+          )
+        : [];
 
     const params = [
       [...kinds],
@@ -504,8 +513,8 @@ export const createJobRepository = (
       smallestOnlineGpuGb,
       [...(capabilities ?? [])],
       now.toISOString(),
-      general,
-      portable,
+      JSON.stringify(training),
+      Math.max(-1, ...interactive.map((w) => w.gpuMemoryGb ?? -1)),
       portableModels(),
     ];
     const kindsKey = [...kinds].sort().join(",");
@@ -812,7 +821,9 @@ export const createJobRepository = (
       ranks: Object.fromEntries(
         ranks.map((r) => [String(r.id), Number(r.rank)]),
       ),
-      workerGpus: online.map((w) => w.gpuMemoryGb),
+      workerGpus: online
+        .filter((w) => !w.capabilities?.includes("portable_sft_v1"))
+        .map((w) => w.gpuMemoryGb),
       cpuWorkers: online.filter((w) => w.device === "cpu").length,
     };
   },

@@ -2046,20 +2046,14 @@ def _fold_progress(spec: dict[str, Any], every_s: float = 30.0) -> Callable[[dic
     return report
 
 
-def main() -> None:
-    # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
-    logs.install()
-    limits.raise_open_files()
-    worker = worker_from_env(os.environ)
+def configure_device(worker: TrainerWorker) -> None:
     requested = os.environ.get("GRAD_TRAINER_DEVICE")
-    if not requested and sys.platform == "darwin" and "train" in worker.kinds:
-        requested = "auto"
-    if requested:
+    if {"train", "trainer"}.intersection(worker.kinds) and (requested or importlib.util.find_spec("torch")):
         from .devices import select
 
-        device = select(requested)
-        worker._gpu = device.gpu()
+        device = select(requested or "auto")
+        if worker._gpu is True:
+            worker._gpu = device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
         if device.backend in {"mps", "rocm", "xpu"}:
             worker.kinds = ["train"] if "train" in worker.kinds else []
@@ -2070,12 +2064,29 @@ def main() -> None:
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")
     if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
         worker.device_caps.append("local_cpu_fallback")
+
+
+def main() -> None:
+    # Before torch loads: grow the CUDA cache in place instead of fragmenting it (r6: 45 -> 71 GiB).
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
+    logs.install()
+    limits.raise_open_files()
+    worker = worker_from_env(os.environ)
+    configure_device(worker)
     marker = os.environ.get("GRAD_LOCAL_WORKER_MARKER")
+    active = None
     if marker:
         generation = os.environ["GRAD_LOCAL_WORKER_GENERATION"]
+        active = Path(marker).with_name("active")
+        active.write_text(str(os.getpid()))
+        if not Path(marker).exists() or Path(marker).read_text() != generation:
+            active.unlink(missing_ok=True)
+            return
+
+        parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
 
         def supervise() -> None:
-            while True:
+            while not parent or os.getppid() == parent:
                 try:
                     if Path(marker).read_text() != generation:
                         break
@@ -2090,7 +2101,11 @@ def main() -> None:
         f"worker '{worker.worker_id}' ({','.join(worker.kinds)}) polling {worker.client.base_url}",
         kinds=",".join(worker.kinds),
     )
-    sys.exit(worker.serve_forever())
+    try:
+        sys.exit(worker.serve_forever())
+    finally:
+        if active:
+            active.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

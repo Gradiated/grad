@@ -30,6 +30,29 @@ require explicit accelerator selection.
   `GRAD_PORTABLE_SFT_MODELS` to a comma-separated list of tested model IDs.
   Upgrade the server before these workers so it enforces the model list.
 
+### AMD training without Gradiated Cloud
+
+On a Linux host with AMD CDI, use `GRAD_TRAINER_DEVICE=rocm:0 grad local up`.
+For a source deployment using Compose directly, the following example selects
+GPU 0 on a host where its render node is `renderD128`. Adjust the node and
+`GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
+local credentials and storage configuration.
+
+```bash
+export GRAD_KFD_GID=$(stat -c %g /dev/kfd)
+export GRAD_RENDER_GID=$(stat -c %g /dev/dri/renderD128)
+docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
+  -f server/docker-compose.rocm.yml --profile gpu up -d --build
+```
+
+With the AMD Kubernetes device plugin, set `workers.train.gpuResource=amd.com/gpu`,
+`workers.train.image.tag=<your-version>-rocm` and `workers.train.kinds=[train]`.
+Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
+submitting work. Keep a general worker for other recipes or interactive sessions.
+The server matches workers locally. Neither path requires a cloud autoscaler.
+
+### Local process controls
+
 In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
 
 | Pane                 | Starts                                                                 |

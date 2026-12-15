@@ -133,6 +133,7 @@ services:
       # S3 storage (the seaweedfs service): the same variables Helm sets.
       S3_BUCKET: "grad"
       S3_REGION: "us-east-1"
+      GRAD_PORTABLE_SFT_MODELS: "${GRAD_PORTABLE_SFT_MODELS-test/tiny-qwen3}"
       S3_ENDPOINT: "http://seaweedfs:8333"
       # Upload tickets for the CLI and SDKs on this machine use the loopback port.
       S3_PUBLIC_ENDPOINT: "http://127.0.0.1:${GRAD_S3_PORT:-18786}"

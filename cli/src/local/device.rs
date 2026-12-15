@@ -16,7 +16,8 @@ impl Device {
             "auto" if Path::new("/dev/nvidia0").exists() => Self::requested("cuda"),
             "auto" if Path::new("/dev/kfd").exists() => Self::requested("rocm"),
             "auto" | "cpu" => Ok(Self::Cpu),
-            "mps" => Ok(Self::Metal),
+            "mps" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => Ok(Self::Metal),
+            "mps" => Err(CliError::usage("MPS requires native Apple Silicon macOS")),
             _ if matches!(kind, "cuda" | "rocm") => Ok(Self::Docker {
                 backend: if kind == "cuda" { "cuda" } else { "rocm" },
                 index: index
@@ -37,16 +38,44 @@ fn directory(args: &ComposeArgs) -> CliResult<PathBuf> {
     )))
 }
 
-pub(super) fn stop_native(args: &ComposeArgs) -> CliResult {
-    let path = directory(args)?.join("generation");
+fn alive(dir: &Path) -> bool {
+    let Ok(pid) = fs::read_to_string(dir.join("active")) else {
+        return false;
+    };
+    pid.parse::<u32>().is_ok_and(|id| {
+        id > 1
+            && std::process::Command::new("/bin/kill")
+                .args(["-0", &id.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
+pub(super) fn native_running(args: &ComposeArgs) -> CliResult<bool> {
+    Ok(alive(&directory(args)?))
+}
+
+pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
+    drain(&directory(args)?).await
+}
+
+async fn drain(dir: &Path) -> CliResult {
+    let path = dir.join("generation");
     if path.exists() {
         fs::remove_file(path)?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while alive(dir) {
+        if Instant::now() >= deadline {
+            return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Check {} before stopping the stack.", dir.join("trainer.log").display())));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(())
 }
 
-pub(super) async fn stop_previous(ctx: &Ctx, args: &ComposeArgs, files: &[PathBuf]) -> CliResult {
-    stop_native(args)?;
+pub(super) async fn stop_docker(ctx: &Ctx, args: &ComposeArgs, files: &[PathBuf]) -> CliResult {
     let path = directory(args)?.join("device.yaml");
     if path.exists() {
         let mut stop = compose_all(args, files);
@@ -62,22 +91,96 @@ pub(super) async fn metal(
     files: &[PathBuf],
     ports: Ports,
     keys: &LocalKeys,
+    attached: bool,
 ) -> CliResult {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(CliError::usage("MPS requires native Apple Silicon macOS"));
-    }
     let uv = on_path("uv")
         .ok_or_else(|| CliError::usage("Install uv to run the native Metal trainer"))?;
     let dir = directory(args)?;
+    let output = compose(args, files)
+        .args(["ps", "-q", "grad-trainer"])
+        .output()
+        .await?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(CliError::general(
+            "mps_source",
+            "Could not identify the running trainer image",
+        ));
+    }
+    let parent = if attached { std::process::id() } else { 0 };
+    let generation = format!(
+        "{}-{}-{}-{parent}",
+        grad_sdk::sha256_hex(&output.stdout),
+        ports.api,
+        ports.s3
+    );
+    let marker = dir.join("generation");
+    if alive(&dir) && fs::read_to_string(&marker).is_ok_and(|value| value == generation) {
+        return Ok(());
+    }
+    drain(&dir).await?;
+    let mut copy = compose(args, files);
+    copy.args(["cp", "grad-trainer:/app/."]);
+    prepare_metal(&dir, copy, &uv).await?;
+    fs::write(&marker, &generation)?;
+    let log = fs::File::create(dir.join("trainer.log"))?;
+    let mut child = std::process::Command::new(dir.join("venv/bin/python"))
+        .current_dir(dir.join("source"))
+        .env("GRAD_LOCAL_PARENT_PID", parent.to_string())
+        .args(["-m", "grad_trainer.worker"])
+        .env("GRAD_SERVER_URL", url(ports.api))
+        .env_remove("GRAD_WORKER_TOKEN")
+        .env_remove("GRAD_WORKER_TOKEN_FILE")
+        .env_remove("PYTHONPATH")
+        .env("TRAINER_API_KEY", &keys.trainer)
+        .env("GRAD_LOCAL_STORAGE_PORT", ports.s3.to_string())
+        .env("GRAD_DATASET_REMOTE_READS", "0")
+        .env("GRAD_TRAINER_DEVICE", "mps")
+        .env("GRAD_DEV_MODELS", "1")
+        .env("GRAD_WORKER_KINDS", "train")
+        .env("GRAD_LOCAL_WORKER_MARKER", &marker)
+        .env("GRAD_LOCAL_WORKER_GENERATION", generation)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !alive(&dir) {
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            stop_native(args).await?;
+            return Err(CliError::general(
+                "mps_start",
+                format!(
+                    "Native trainer failed to start. Check {}",
+                    dir.join("trainer.log").display()
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+async fn prepare_metal(dir: &Path, mut copy: tokio::process::Command, uv: &Path) -> CliResult {
     let source = dir.join("source");
+    if source.exists() {
+        fs::remove_dir_all(&source)?;
+    }
     fs::create_dir_all(&source)?;
     // The CPU image carries matching trainer sources and the hashed macOS lock.
-    let mut copy = compose(args, files);
-    copy.args(["cp", "grad-trainer:/app/."]).arg(&source);
+    copy.arg(&source);
+    if !copy.stdout(Stdio::null()).status().await?.success()
+        || !source.join("requirements-mps.lock").is_file()
+        || !source.join("grad_trainer/devices.py").is_file()
+    {
+        return Err(CliError::general(
+            "mps_source",
+            "Trainer image lacks native Metal support",
+        ));
+    }
     let python = dir.join("venv/bin/python");
-    let mut setup = vec![copy];
+    let mut setup = Vec::new();
     if !python.exists() {
-        let mut venv = tokio::process::Command::new(&uv);
+        let mut venv = tokio::process::Command::new(uv);
         venv.args(["venv", "--python", "3.13"])
             .arg(dir.join("venv"));
         setup.push(venv);
@@ -100,29 +203,6 @@ pub(super) async fn metal(
             ));
         }
     }
-    let marker = dir.join("generation");
-    let generation = new_key("worker-");
-    fs::write(&marker, &generation)?;
-    let log = fs::File::create(dir.join("trainer.log"))?;
-    std::process::Command::new(python)
-        .current_dir(source)
-        .args(["-m", "grad_trainer.worker"])
-        .env("GRAD_SERVER_URL", url(ports.api))
-        .env_remove("GRAD_WORKER_TOKEN")
-        .env_remove("GRAD_WORKER_TOKEN_FILE")
-        .env_remove("PYTHONPATH")
-        .env("TRAINER_API_KEY", &keys.trainer)
-        .env("GRAD_LOCAL_STORAGE_PORT", ports.s3.to_string())
-        .env("GRAD_DATASET_REMOTE_READS", "0")
-        .env("GRAD_TRAINER_DEVICE", "mps")
-        .env("GRAD_DEV_MODELS", "1")
-        .env("GRAD_WORKER_KINDS", "train")
-        .env("GRAD_LOCAL_WORKER_MARKER", marker)
-        .env("GRAD_LOCAL_WORKER_GENERATION", generation)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
     Ok(())
 }
 
@@ -145,9 +225,26 @@ pub(super) async fn docker(
         #[cfg(unix)]
         let group = {
             use std::os::unix::fs::MetadataExt;
-            fs::metadata("/dev/kfd")
-                .map(|m| format!("group_add: ['{}']\n    ", m.gid()))
-                .unwrap_or_default()
+            let mut groups = std::collections::BTreeSet::new();
+            if let Ok(meta) = fs::metadata("/dev/kfd") {
+                groups.insert(meta.gid());
+            }
+            if let Ok(nodes) = fs::read_dir("/dev/dri") {
+                for node in nodes
+                    .flatten()
+                    .filter(|n| n.file_name().to_string_lossy().starts_with("renderD"))
+                {
+                    if let Ok(meta) = node.metadata() {
+                        groups.insert(meta.gid());
+                    }
+                }
+            }
+            if groups.is_empty() {
+                String::new()
+            } else {
+                let gids: Vec<_> = groups.iter().map(u32::to_string).collect();
+                format!("group_add: {}\n    ", json!(gids))
+            }
         };
         #[cfg(not(unix))]
         let group = "";
@@ -160,7 +257,12 @@ pub(super) async fn docker(
     } else {
         format!("deploy:\n      resources:\n        reservations:\n          devices: !override [{{driver: nvidia, device_ids: ['{index}'], capabilities: [gpu]}}]")
     };
-    fs::write(&path, format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: train\n      GRAD_TRAINER_DEVICE: {backend}\n"))?;
+    let kinds = if backend == "rocm" {
+        "train"
+    } else {
+        "train,trainer"
+    };
+    fs::write(&path, format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n"))?;
     files.push(path.clone());
     let mut probe = compose(args, files);
     probe
@@ -208,4 +310,130 @@ fn explicit_devices() {
     for bad in ["mps:1", "cuda:-1", "cuda:all", "bad"] {
         assert!(Device::requested(bad).is_err());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_setup_is_clean_and_waits_for_drain() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(new_key("grad-native-"));
+    let source = dir.join("source");
+    fs::create_dir_all(source.join("grad_trainer")).unwrap();
+    fs::write(source.join("requirements-mps.lock"), "old").unwrap();
+    fs::write(source.join("grad_trainer/devices.py"), "old").unwrap();
+    let uv = dir.join("uv");
+    fs::write(
+        &uv,
+        r#"#!/bin/sh
+set -e
+if [ "$1" = venv ]; then
+  mkdir -p "$4/bin"
+  ln -s /bin/true "$4/bin/python"
+else
+  test "$1 $2 $3" = "pip sync --require-hashes"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+    let old = tokio::process::Command::new("/bin/true");
+    assert!(prepare_metal(&dir, old, &uv).await.is_err());
+    let mut copy = tokio::process::Command::new("sh");
+    copy.args(["-c", r#"mkdir -p "$1/grad_trainer" && touch "$1/requirements-mps.lock" "$1/grad_trainer/devices.py""#, "copy"]);
+    prepare_metal(&dir, copy, &uv).await.unwrap();
+    let marker = dir.join("generation");
+    fs::write(&marker, "active").unwrap();
+    let active = dir.join("active");
+    fs::write(&active, std::process::id().to_string()).unwrap();
+    assert!(alive(&dir));
+    let finished = tokio::spawn(async move {
+        while marker.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fs::remove_file(active).unwrap();
+    });
+    drain(&dir).await.unwrap();
+    assert!(!alive(&dir));
+    finished.await.unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_worker_reuses_generation_and_drains_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    // Isolate PATH, Docker and the data directory from concurrent tests.
+    if std::env::var_os("GRAD_TEST_NATIVE_CHILD").is_none() {
+        let root = std::env::temp_dir().join(new_key("native-worker-"));
+        fs::create_dir_all(&root).unwrap();
+        for (name, script) in [
+            (
+                "docker",
+                r#"case "$*" in
+              *"ps -q"*) echo container ;;
+              *"cp "*) for dest do :; done
+                mkdir -p "$dest/grad_trainer"
+                touch "$dest/requirements-mps.lock" "$dest/grad_trainer/devices.py" ;;
+              *) exit 1 ;;
+            esac"#,
+            ),
+            (
+                "uv",
+                r#"if [ "$1" = venv ]; then
+              mkdir -p "$4/bin"
+              cp "$HOME/worker" "$4/bin/python"
+            fi"#,
+            ),
+            (
+                "worker",
+                r#"[ "$2" = grad_trainer.devices ] && exit 0
+            test "$2" = grad_trainer.worker
+            test "$GRAD_TRAINER_DEVICE" = mps
+            test "$GRAD_WORKER_KINDS" = train
+            test "$GRAD_LOCAL_STORAGE_PORT" = 18786
+            test "$(cat "$GRAD_LOCAL_WORKER_MARKER")" = "$GRAD_LOCAL_WORKER_GENERATION"
+            active="$(dirname "$GRAD_LOCAL_WORKER_MARKER")/active"
+            printf %s $$ > "$active"
+            for i in $(seq 1 200); do
+              [ -f "$GRAD_LOCAL_WORKER_MARKER" ] || break
+              sleep 0.05
+            done
+            rm "$active""#,
+            ),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("native_worker_reuses_generation_and_drains_on_shutdown")
+            .env("GRAD_TEST_NATIVE_CHILD", "1")
+            .env("XDG_CONFIG_HOME", &root)
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .env("GRAD_DOCKER", root.join("docker"))
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let args = ComposeArgs {
+        file: vec![],
+        project_name: "test".into(),
+    };
+    let keys = ensure_keys("local", "http://localhost").unwrap();
+    let pid = directory(&args).unwrap().join("active");
+    metal(&args, &[], DEFAULT_PORTS, &keys, false)
+        .await
+        .unwrap();
+    let first = fs::read_to_string(&pid).unwrap();
+    metal(&args, &[], DEFAULT_PORTS, &keys, false)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&pid).unwrap(), first);
+    assert!(native_running(&args).unwrap());
+    stop_native(&args).await.unwrap();
+    assert!(!native_running(&args).unwrap());
 }

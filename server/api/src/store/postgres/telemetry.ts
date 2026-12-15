@@ -168,11 +168,9 @@ export const createTelemetryRepository = (
     );
 
     const leasedWorkers = new Set(leased.map((r) => r.worker_id));
-    const onlineTrain = await workerPresence.listOnline(
-      "train",
-      now,
-      leasedWorkers,
-    );
+    const onlineTrain = (
+      await workerPresence.listOnline("train", now, leasedWorkers)
+    ).filter((w) => !w.capabilities?.includes("portable_sft_v1"));
     let unfit = 0;
     if (
       onlineTrain.length > 0 &&

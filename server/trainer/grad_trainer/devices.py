@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 
@@ -49,7 +50,11 @@ def resolve(torch: Any, requested: str) -> Device:
         raise RuntimeError(f"{requested} is outside the visible device set")
     runtime.set_device(ordinal)
     props = runtime.get_device_properties(ordinal)
-    return Device(kind, f"{api}:{ordinal}", props.name, props.total_memory)
+    # The catalog models BF16 weights. Reserve twice the space on FP32-only builds.
+    memory = props.total_memory
+    if kind == "xpu" or (kind == "rocm" and not runtime.is_bf16_supported()):
+        memory //= 2
+    return Device(kind, f"{api}:{ordinal}", props.name, memory)
 
 
 def probe(device: Device) -> None:
@@ -63,6 +68,7 @@ def probe(device: Device) -> None:
         raise RuntimeError(f"{device.backend} optimizer probe failed")
 
 
+@cache
 def select(requested: str) -> Device:
     import torch
 

@@ -106,7 +106,7 @@ export const ClaimJobRequestSchema = z
       .optional()
       .openapi({
         description:
-          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. Other jobs are unaffected. Unknown values are ignored.",
+          "What the worker supports beyond the base protocol. Provider syncs go only to workers declaring `source_merge_sync`; train, eval and dataset jobs (which read dataset records) only to workers declaring `dataset_provider_snapshots`, and exports also need `export_include_raw`. The portable_sft_v1 capability restricts claims to SFT runs on server-approved models. A local_cpu_fallback worker leaves training and interactive trainer jobs to compatible online GPUs when they fit. Unknown values are ignored.",
       }),
   })
   .openapi("ClaimJobRequest");

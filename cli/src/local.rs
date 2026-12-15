@@ -498,7 +498,7 @@ fn stack_env(keys: &LocalKeys, ports: Ports) -> Vec<(&'static str, String)> {
 /// `docker compose up --no-deps`, so stopping a pane stops only its containers.
 /// In a terminal compose stops on a Ctrl-C keypress, not on a SIGINT sent to it.
 /// Keys stay out of the file: the panes inherit them from mprocs's environment.
-fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf]) -> String {
+fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf], native: bool) -> String {
     let list = |items: &[String]| {
         let quoted: Vec<String> = items
             .iter()
@@ -529,7 +529,12 @@ fn mprocs_config(grad: &Path, args: &ComposeArgs, files: &[PathBuf]) -> String {
     let mut yaml = format!("procs:\n  status:\n    cmd: {}\n", list(&status));
     for (pane, services, autostart) in PANES {
         let mut cmd = compose.clone();
-        cmd.extend(["up".into(), "--no-deps".into()]);
+        // Keep dependencies alive while the native trainer hands back its lease on quit.
+        if native && autostart {
+            cmd.extend(["logs".into(), "--follow".into()]);
+        } else {
+            cmd.extend(["up".into(), "--no-deps".into()]);
+        }
         cmd.extend(services.iter().map(|s| s.to_string()));
         yaml.push_str(&format!(
             "  {}:\n    cmd: {}\n    autostart: {}\n    stop:\n      send-keys: [\"<C-c>\"]\n",
@@ -552,8 +557,11 @@ async fn run_mprocs(
 ) -> CliResult {
     let grad = std::env::current_exe()?;
     let config = data_dir()?.join(format!("mprocs-{}.yaml", args.project_name));
-    std::fs::write(&config, mprocs_config(&grad, args, files))
-        .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
+    std::fs::write(
+        &config,
+        mprocs_config(&grad, args, files, device::native_running(args)?),
+    )
+    .map_err(|e| CliError::general("io_error", format!("{}: {}", config.display(), e)))?;
     let status = tokio::process::Command::new(mprocs)
         .arg("--config")
         .arg(&config)
@@ -566,6 +574,7 @@ async fn run_mprocs(
                 format!("could not run {}: {}", mprocs.display(), e),
             )
         })?;
+    device::stop_native(args).await?;
     // A pane that ignored its stop signal would leave its container running.
     let mut stop = compose_all(args, files);
     stop.arg("stop");
@@ -984,7 +993,12 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             } else {
                 Device::requested(&requested)?
             };
-            device::stop_previous(ctx, &args, &files).await?;
+            if device != Device::Metal {
+                device::stop_native(&args).await?;
+            }
+            if !matches!(device, Device::Docker { .. }) {
+                device::stop_docker(ctx, &args, &files).await?;
+            }
             let env = stack_env(&keys, ports);
             let mut cmd = compose(&args, &files);
             cmd.arg("up").arg("-d");
@@ -1024,7 +1038,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             let started = match device {
                 Device::Cpu => Ok(()),
-                Device::Metal => device::metal(&args, &files, ports, &keys).await,
+                Device::Metal => device::metal(&args, &files, ports, &keys, mprocs.is_some()).await,
                 Device::Docker { backend, index } => {
                     device::docker(&args, &mut files, &env, backend, index, build, tag).await
                 }
@@ -1039,7 +1053,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if let Some(mprocs) = mprocs {
                 let result = run_mprocs(ctx, &mprocs, &args, &files, &env).await;
-                device::stop_native(&args)?;
+                device::stop_native(&args).await?;
                 return result;
             }
             out.line(format!(
@@ -1110,7 +1124,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
         } => {
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
-            device::stop_native(&args)?;
+            device::stop_native(&args).await?;
             cmd.arg("down");
             if volumes {
                 cmd.arg("--volumes");
@@ -1212,7 +1226,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             let files = compose_files(&args, false, DEFAULT_IMAGE_TAG)?;
             let mut cmd = compose_all(&args, &files);
-            device::stop_native(&args)?;
+            device::stop_native(&args).await?;
             cmd.arg("down").arg("--volumes").arg("--remove-orphans");
             run_with(ctx, cmd, "down", true).await?;
             save_profile(profile, |p| {
@@ -1412,7 +1426,9 @@ mod tests {
             PathBuf::from("/d/docker-compose.yml"),
             PathBuf::from("/d/dev-models.yml"),
         ];
-        let yaml = mprocs_config(Path::new("/bin/grad"), &args, &files);
+        let yaml = mprocs_config(Path::new("/bin/grad"), &args, &files, false);
+        let native = mprocs_config(Path::new("/bin/grad"), &args, &files, true);
+        assert!(native.contains(r#""logs", "--follow", "grad-server""#));
         let docker = serde_json::to_string(&docker_bin()).unwrap();
         let compose = format!(
             "{docker}, \"compose\", \"-p\", \"grad-local\", \"-f\", \"/d/docker-compose.yml\", \"-f\", \"/d/dev-models.yml\", \"--profile\", \"*\", \"up\", \"--no-deps\""

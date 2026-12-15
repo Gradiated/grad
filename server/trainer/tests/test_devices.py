@@ -2,8 +2,8 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from grad_trainer.devices import probe, resolve
-from grad_trainer.worker import ProtocolClient
+from grad_trainer.devices import Device, probe, resolve
+from grad_trainer.worker import ProtocolClient, configure_device, worker_from_env
 
 
 class Devices(unittest.TestCase):
@@ -12,6 +12,22 @@ class Devices(unittest.TestCase):
         self.torch.cuda.is_available.return_value = False
         self.torch.backends.mps.is_available.return_value = False
         self.torch.xpu.is_available.return_value = False
+
+    @patch.dict(os.environ, {}, clear=True)
+    @patch("grad_trainer.devices.select")
+    def test_automatic_claim_matches_device(self, select):
+        for backend in ("rocm", "xpu", "mps", "cuda"):
+            select.return_value = Device(backend, backend, backend, 8 * 2**30)
+            worker = worker_from_env({})
+            configure_device(worker)
+            select.assert_called_with("auto")
+            self.assertEqual(worker._gpu_info()["memory_gb"], 8)
+            if backend == "cuda":
+                self.assertIn("trainer", worker.kinds)
+            else:
+                self.assertEqual(worker.kinds, ["train"])
+                self.assertEqual(worker.recipes, ["sft"])
+                self.assertIn("portable_sft_v1", worker.device_caps)
 
     def test_real_optimizer(self):
         probe(resolve(self.torch, "cpu"))

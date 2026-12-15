@@ -5102,6 +5102,58 @@ fn local_up_moves_off_a_busy_default_port_and_refuses_a_busy_pinned_one() {
 }
 
 #[test]
+fn local_training_devices_preserve_running_containers_and_session_support() {
+    let sb = Sandbox::new("local-devices");
+    let shim = docker_shim(&sb, 0);
+    let up = |device: &str| {
+        let mut cmd = sb.grad(None);
+        cmd.env("GRAD_DOCKER", &shim)
+            .env("GRAD_TRAINER_DEVICE", device);
+        run(cmd, &["local", "up", "--no-wait", "-d"])
+    };
+    expect(&up("cuda:2"), 0);
+    let dir = std::fs::read_dir(sb.path("data/gradiated/local"))
+        .unwrap()
+        .flatten()
+        .map(|item| item.path())
+        .find(|path| path.join("device.yaml").exists())
+        .unwrap();
+    let overlay = dir.join("device.yaml");
+    let cuda = std::fs::read_to_string(&overlay).unwrap();
+    assert!(cuda.contains("train,trainer") && cuda.contains("device_ids: ['2']"));
+    expect(&up("cuda:2"), 0);
+    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
+    assert!(!log.contains("stop grad-trainer-gpu"));
+    assert!(log.contains("grad_trainer.devices cuda"));
+    expect(&up("rocm:1"), 0);
+    let rocm = std::fs::read_to_string(&overlay).unwrap();
+    assert!(rocm.contains("amd.com/gpu=1") && !rocm.contains("train,trainer"));
+    expect(&up("cpu"), 0);
+    assert!(!overlay.exists());
+    assert!(std::fs::read_to_string(sb.path("docker.log"))
+        .unwrap()
+        .contains("stop grad-trainer-gpu"));
+    for (stage, message) in [
+        ("grad_trainer.devices", "probe failed"),
+        ("up -d --no-deps grad-trainer-gpu", "failed to start"),
+    ] {
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\ncase \"$*\" in *'{stage}'*) exit 1 ;; esac\n"),
+        )
+        .unwrap();
+        let failed = up("rocm");
+        assert_ne!(failed.code, 0);
+        assert!(failed.stderr.contains(message), "{}", failed.stderr);
+        assert!(!overlay.exists());
+    }
+    expect(&up("cuda:-2"), 2);
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(up("mps").stderr.contains("Apple Silicon"));
+    }
+}
+
+#[test]
 fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     let srv = api();
     let port = srv.url.rsplit(':').next().unwrap().to_string();

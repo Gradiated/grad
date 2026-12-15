@@ -117,12 +117,12 @@ spec:
             requests:
               {{- toYaml $w.resources.requests | nindent 14 }}
               {{- if gt (int $w.gpuCount) 0 }}
-              nvidia.com/gpu: {{ $w.gpuCount }}
+              {{ $w.gpuResource | default "nvidia.com/gpu" }}: {{ $w.gpuCount }}
               {{- end }}
             limits:
               {{- toYaml $w.resources.limits | nindent 14 }}
               {{- if gt (int $w.gpuCount) 0 }}
-              nvidia.com/gpu: {{ $w.gpuCount }}
+              {{ $w.gpuResource | default "nvidia.com/gpu" }}: {{ $w.gpuCount }}
               {{- end }}
           volumeMounts:
             - name: tmp

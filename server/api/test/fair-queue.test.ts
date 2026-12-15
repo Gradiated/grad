@@ -93,6 +93,36 @@ describe("fair claims (store)", () => {
       ...extra,
     });
 
+  it("keeps CPU eligible when GPU claims lack dataset or recipe support", async () => {
+    const cpu = {
+      capabilities: ["dataset_provider_snapshots", "local_cpu_fallback"],
+    };
+    const worker = {
+      id: "gpu",
+      kinds: ["train"] as const,
+      device: "gpu" as const,
+      gpuMemoryGb: 24,
+      now: clock.now(),
+    };
+    for (const extra of [
+      {},
+      { capabilities: ["dataset_provider_snapshots"], recipes: ["dpo"] },
+    ]) {
+      await store.jobs.seeWorker({ ...worker, ...extra });
+      const run = await queueRun("ws");
+      expect((await claim("cpu", cpu))?.id).toBe(run.id);
+    }
+    await store.jobs.seeWorker({
+      ...worker,
+      capabilities: ["dataset_provider_snapshots"],
+      recipes: ["sft"],
+    });
+    await queueRun("ws");
+    expect(await claim("cpu", cpu)).toBeNull();
+    const big = await queueRun("ws", { minGpuMemoryGb: 48 });
+    expect((await claim("cpu", cpu))?.id).toBe(big.id);
+  });
+
   it("reserves only compatible SFT for a live portable worker", async () => {
     const other = await queueRun("ws");
     const tiny = await queueRun("ws", {
@@ -110,7 +140,7 @@ describe("fair claims (store)", () => {
       kinds: ["train"],
       device: "gpu",
       gpuMemoryGb: 8,
-      portableSft: true,
+      capabilities: ["dataset_provider_snapshots", "portable_sft_v1"],
       now: clock.now(),
     });
     expect((await claim("cpu", cpu))?.id).toBe(other.id);

@@ -872,6 +872,11 @@
             "tag"
           ]
         },
+        "gpuResource": {
+          "type": "string",
+          "enum": ["nvidia.com/gpu", "amd.com/gpu"],
+          "description": "GPU device plugin resource for requests and limits. Match the trainer image to this resource."
+        },
         "gpuCount": {
           "type": "integer",
           "minimum": 0,

@@ -319,6 +319,7 @@ workers:
     replicaCount: 1
     image:
       tag: "0.4.2-gpu"
+    gpuResource: nvidia.com/gpu # use amd.com/gpu with the matching -rocm image
     gpuCount: 1 # one per pod: a worker trains one run; add GPUs with replicaCount (or KEDA)
     # On SIGTERM a worker releases its attempt, which is billed, requeued and
     # resumed from the latest checkpoint. It may first spend up to this minus 30 s

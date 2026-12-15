@@ -519,7 +519,8 @@ export interface QueueSnapshot {
 
 /** What a claiming worker said about itself (grad_workers). */
 interface WorkerSighting {
-  portableSft?: boolean | undefined;
+  capabilities?: readonly string[] | undefined;
+  recipes?: readonly string[] | undefined;
   id: string;
   kinds: readonly JobKind[];
   device: "cpu" | "gpu" | null;
