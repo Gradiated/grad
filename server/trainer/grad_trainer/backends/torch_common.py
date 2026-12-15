@@ -18,6 +18,7 @@ import torch.utils.checkpoint
 from safetensors.torch import load_file, save_file
 
 from ..config import OptimizerSpec, TrainSpec
+from ..devices import active_accelerator
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 
@@ -519,26 +520,40 @@ def optimizer_step(
     return float(norm)
 
 
+def _rng_backend() -> tuple[str, Any] | None:
+    active = active_accelerator(torch)
+    if active is not None and active[0] == "cuda" and torch.version.hip:
+        return "rocm", active[1]
+    return active
+
+
 def rng_state() -> dict[str, Any]:
     state: dict[str, Any] = {"torch": torch.get_rng_state(), "python": random.getstate()}
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state_all()
-    elif torch.backends.mps.is_available():
-        state["mps"] = torch.mps.get_rng_state()
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        state["xpu"] = torch.xpu.get_rng_state_all()
+    if active := _rng_backend():
+        # A run owns one device. Save its stream independently of its host ordinal.
+        backend, runtime = active
+        state["accelerator"] = {"backend": backend, "rng": runtime.get_rng_state()}
     return state
 
 
 def set_rng_state(state: dict[str, Any]) -> None:
     torch.set_rng_state(state["torch"])
     random.setstate(state["python"])
-    if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
-    if "mps" in state and torch.backends.mps.is_available():
-        torch.mps.set_rng_state(state["mps"])
-    if "xpu" in state and hasattr(torch, "xpu") and torch.xpu.is_available():
-        torch.xpu.set_rng_state_all(state["xpu"])
+    if active := _rng_backend():
+        backend, runtime = active
+        # Accelerator RNG formats are backend-specific. When migrating, keep
+        # the new device's seeded generator instead of loading incompatible bytes.
+        if saved := state.get("accelerator"):
+            if saved["backend"] == backend:
+                runtime.set_rng_state(saved["rng"])
+        elif backend == "mps" and "mps" in state:
+            runtime.set_rng_state(state["mps"])
+        else:
+            # Older checkpoints saved every visible ordinal, including HIP as cuda.
+            streams = state.get("cuda" if backend == "rocm" else backend)
+            if streams:
+                index = runtime.current_device()
+                runtime.set_rng_state(streams[index] if index < len(streams) else streams[0])
 
 
 def to_cpu(value: Any) -> Any:
@@ -623,6 +638,9 @@ def export_merged(
     merged = model.merge_and_unload()
     declared = getattr(merged.config, "dtype", None) or getattr(merged.config, "torch_dtype", None)
     if declared in (torch.bfloat16, torch.float16, "bfloat16", "float16"):
+        # Export on the host when Metal cannot represent the checkpoint dtype.
+        if merged.device.type == "mps" and declared in (torch.bfloat16, "bfloat16"):
+            merged = merged.cpu()
         merged = merged.to(getattr(torch, str(declared).replace("torch.", "")))
     merged.config.use_cache = True
     merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")

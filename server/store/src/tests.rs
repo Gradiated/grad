@@ -973,17 +973,19 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     portable["worker_id"] = json!("portable-worker");
     portable["capabilities"] = json!(["portable_sft_v1", "dataset_provider_snapshots"]);
     for models in ["", "other"] {
-        let restricted = s.clone().with_portable_models(models);
+        let restricted = s.clone().with_legacy_models(models);
         assert!(restricted
-            .claim_training(&portable)
+            .claim_training(&restricted.worker_claim(&portable).unwrap())
             .await
             .unwrap()
             .is_none());
     }
-    let approved = s.clone().with_portable_models("other, tiny");
+    let approved = s.clone().with_legacy_models("other, tiny");
+    let restricted_claim = approved.worker_claim(&portable).unwrap();
+    let claim = replica.worker_claim(&req).unwrap();
     let (a, b) = tokio::join!(
-        approved.claim_training(&portable),
-        replica.claim_training(&req)
+        approved.claim_training(&restricted_claim),
+        replica.claim_training(&claim)
     );
     let claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
     assert_eq!(claimed.len(), 1);
@@ -1012,10 +1014,10 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     let snapshot = s.metrics_snapshot(false).await.unwrap();
     assert_eq!(snapshot.kinds["train"].open, 1);
     assert_eq!(snapshot.kinds["train"].over_limit, 1);
-    let retry = replica.claim_training(&req).await.unwrap().unwrap();
+    let retry = replica.claim_training(&claim).await.unwrap().unwrap();
     assert_eq!(retry["id"], run["id"]);
     assert_eq!(retry["attempt"], 2);
-    let replay = s.claim_training(&req).await.unwrap().unwrap();
+    let replay = s.claim_training(&claim).await.unwrap().unwrap();
     assert_eq!(replay["id"], retry["id"]);
     assert_eq!(replay["attempt"], retry["attempt"]);
     assert_eq!(
@@ -1141,7 +1143,7 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
         return;
     };
     db.store.migrate().await.unwrap();
-    let s = db.store.clone().with_portable_models("tiny");
+    let s = db.store.clone().with_legacy_models("tiny");
     s.create_dataset("a", "examples", &json!({})).await.unwrap();
     s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
         .await
@@ -1155,18 +1157,14 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
         "device":"cpu","capabilities":["local_cpu_fallback"]});
     let gpu = json!({"worker_id":"gpu","worker_key":"key","lease_seconds":120,
         "gpu":{"memory_gb":16},"capabilities":["portable_sft_v1"]});
-    s.observe_accelerator(
-        "gpu",
-        &["train".into()],
-        16.,
-        true,
-        Some(vec!["sft".into()]),
-    );
+    let claim_cpu = s.worker_claim(&cpu).unwrap();
+    let claim_gpu = s.worker_claim(&gpu).unwrap();
+    s.observe_accelerator(&claim_gpu, &["train".into()]);
     s.touch_accelerator("gpu");
     let mut small = plan("eligible");
     small["min_gpu_memory_gb"] = json!(4);
     let first = s.create_run("a", &ds, &small, None, None).await.unwrap();
-    assert!(s.claim_training(&cpu).await.unwrap().is_none());
+    assert!(s.claim_training(&claim_cpu).await.unwrap().is_none());
     let mut restricted = small.clone();
     restricted["resolved_config"]["model"] = json!("unsupported");
     let other = s
@@ -1174,11 +1172,11 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
         .await
         .unwrap();
     assert_eq!(
-        s.claim_training(&cpu).await.unwrap().unwrap()["id"],
+        s.claim_training(&claim_cpu).await.unwrap().unwrap()["id"],
         other["id"]
     );
     assert_eq!(
-        s.claim_training(&gpu).await.unwrap().unwrap()["id"],
+        s.claim_training(&claim_gpu).await.unwrap().unwrap()["id"],
         first["id"]
     );
     let mut another = cpu.clone();
@@ -1186,11 +1184,81 @@ async fn local_cpu_defers_only_to_compatible_accelerators() {
     let mut large = plan("large");
     large["min_gpu_memory_gb"] = json!(12);
     s.create_run("a", &ds, &large, None, None).await.unwrap();
-    assert!(s.claim_training(&another).await.unwrap().is_none());
+    assert!(s
+        .claim_training(&s.worker_claim(&another).unwrap())
+        .await
+        .unwrap()
+        .is_none());
     let last = s.create_run("a", &ds, &small, None, None).await.unwrap();
     assert_eq!(
-        s.claim_training(&another).await.unwrap().unwrap()["id"],
+        s.claim_training(&s.worker_claim(&another).unwrap())
+            .await
+            .unwrap()
+            .unwrap()["id"],
         last["id"]
     );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_backend() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let s = &db.store;
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    // Exercise the real SQL picker with synthetic hardware and plans. All models
+    // here deliberately fall outside the old portable worker allowlist.
+    for backend in ["mps", "rocm", "xpu", "cuda"] {
+        let request = json!({"worker_id":backend, "worker_key":"test-key","device":"gpu",
+            "capabilities":[format!("backend_{backend}"),"dataset_provider_snapshots"],
+            "gpu":{"memory_gb":16}});
+        let worker = s.worker_claim(&request).unwrap();
+        assert!(worker.capabilities.interactive);
+        for recipe in [
+            "sft",
+            "router",
+            "dpo",
+            "decision",
+            "cartridge",
+            "embedding",
+            "distill",
+            "reward",
+            "grpo",
+        ] {
+            let mut config = plan("eligible");
+            config["resolved_config"]["recipe_kind"] = json!(recipe);
+            config["min_gpu_memory_gb"] = json!(8);
+            let run = s.create_run("a", &ds, &config, None, None).await.unwrap();
+            let id = run["id"].as_str().unwrap();
+            let mut limited = request.clone();
+            limited["recipes"] = json!(["other"]);
+            assert!(s
+                .claim_training(&s.worker_claim(&limited).unwrap())
+                .await
+                .unwrap()
+                .is_none());
+            limited["recipes"] = json!([recipe]);
+            limited["gpu"]["memory_gb"] = json!(4);
+            assert!(s
+                .claim_training(&s.worker_claim(&limited).unwrap())
+                .await
+                .unwrap()
+                .is_none());
+            let job = s.claim_training(&worker).await.unwrap().unwrap();
+            assert_eq!(job["id"], id);
+            assert_eq!(job["run"]["recipe_kind"], recipe);
+            s.cancel_run("a", id).await.unwrap();
+        }
+    }
     db.cleanup().await;
 }

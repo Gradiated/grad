@@ -38,24 +38,16 @@ impl QueueLimits {
 }
 
 pub(crate) enum Pool<'a> {
-    Train {
-        portable_models: Option<&'a [String]>,
-        recipes: Option<&'a [String]>,
-        memory: Option<f64>,
-        fallback: bool,
-    },
+    Train(&'a crate::WorkerCapabilities),
     LocalTrain,
     Import,
     Eval,
-    Trainer {
-        memory: Option<f64>,
-        fallback: bool,
-    },
+    Trainer(&'a crate::WorkerCapabilities),
 }
 
 impl Store {
-    pub fn with_portable_models(mut self, models: &str) -> Self {
-        self.portable_models = models
+    pub fn with_legacy_models(mut self, models: &str) -> Self {
+        self.legacy_models = models
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -111,26 +103,26 @@ impl Store {
         pool: Pool<'_>,
     ) -> Result<Option<String>, StoreError> {
         let local = matches!(pool, Pool::LocalTrain);
-        let portable_models = match pool {
-            Pool::Train {
-                portable_models, ..
-            } => portable_models,
-            _ => None,
+        let (kind, cap, worker) = match pool {
+            Pool::Train(worker) => ("train", self.limits.train, Some(worker)),
+            Pool::Trainer(worker) => ("trainer", self.limits.trainer, Some(worker)),
+            Pool::LocalTrain => ("train", self.limits.train, None),
+            Pool::Import => ("import", self.limits.import, None),
+            Pool::Eval => ("eval", self.limits.eval, None),
         };
-        let (kind, cap, recipes, memory) = match pool {
-            Pool::Train {
-                recipes, memory, ..
-            } => ("train", self.limits.train, recipes, memory),
-            Pool::LocalTrain => ("train", self.limits.train, None, None),
-            Pool::Import => ("import", self.limits.import, None, None),
-            Pool::Eval => ("eval", self.limits.eval, None, None),
-            Pool::Trainer { memory, .. } => ("trainer", self.limits.trainer, None, memory),
-        };
-        let gpus = match pool {
-            Pool::Train { fallback: true, .. } | Pool::Trainer { fallback: true, .. } => {
-                self.compatible_gpus(kind)
+        let recipes = worker.and_then(|w| w.recipes.as_deref());
+        let models = worker.and_then(|w| w.models.as_deref());
+        let memory = worker.and_then(|w| {
+            if w.cpu && kind == "trainer" {
+                Some(4.)
+            } else {
+                w.memory_gb
             }
-            _ => json!([]),
+        });
+        let gpus = if worker.is_some_and(|w| w.fallback) {
+            self.compatible_gpus(kind)
+        } else {
+            json!([])
         };
         // A poll with no eligible work (including a saturated workspace)
         // must never wait for the claim lock. Re-evaluate the exact same
@@ -144,15 +136,8 @@ impl Store {
             include_str!("candidate.sql"),
             " FOR UPDATE OF j SKIP LOCKED"
         );
-        let params: &[&(dyn ToSql + Sync)] = &[
-            &kind,
-            &cap,
-            &recipes,
-            &memory,
-            &local,
-            &portable_models,
-            &gpus,
-        ];
+        let params: &[&(dyn ToSql + Sync)] =
+            &[&kind, &cap, &recipes, &memory, &local, &models, &gpus];
         if tx.query_opt(LOCK, params).await?.is_none() {
             return Ok(None);
         }

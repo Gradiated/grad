@@ -38,7 +38,6 @@ only, served by Gradiated Cloud's linden-1 runtime at ``LINDEN_SERVING_REVISION`
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import itertools
 import json
@@ -59,7 +58,9 @@ from ..artifact_formats import DECISION_HEAD_MAX_ABS, DECISION_MAX_QUESTIONS, FO
 from ..backends import torch_common as tc
 from ..backends.torch_task import TorchTask
 from ..config import TrainSpec
+from ..devices import accelerator
 from ..errors import RecipeConfigError, RecipeDataError
+from ..gpu import release_gpu_memory
 from ..splits import two_folds
 from ..trainer import EvalResult
 from ..run_examples import MAX_EXAMPLES, bound_messages
@@ -569,9 +570,10 @@ def encode_pairs(
     allocator's cache would otherwise grow), and the peak reserved memory in GB is returned."""
     decoder = language_model(lm)
     softcap = tc.logit_softcap(lm)
-    cuda = device.type == "cuda"
-    if cuda:
-        torch.cuda.reset_peak_memory_stats(device)
+    runtime = accelerator(torch, device.type)
+    track_peak = runtime is not None and device.type != "mps"
+    if track_peak:
+        runtime.reset_peak_memory_stats(device)
     for batch in encode_batches([len(p["ids"]) for p in pairs], batch_tokens, batch_rows):
         ids, mask = tc.padded_batch([pairs[i]["ids"] for i in batch], pad_id, device)
         hidden = decoder(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
@@ -584,9 +586,9 @@ def encode_pairs(
             pairs[i]["z"] = z_row
             pairs[i].pop("ids", None)
         del ids, mask, hidden, last, z
-        if cuda:
-            torch.cuda.empty_cache()
-    return torch.cuda.max_memory_reserved(device) / 1e9 if cuda else None
+        if runtime is not None:
+            runtime.empty_cache()
+    return runtime.max_memory_reserved(device) / 1e9 if track_peak else None
 
 
 def label_count(questions: dict[str, dict[str, Any]]) -> int:
@@ -725,9 +727,7 @@ class DecisionTask(TorchTask):
 
     def close(self) -> None:
         self.lm = None
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_gpu_memory()
 
     # -- training -------------------------------------------------------------------------
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:

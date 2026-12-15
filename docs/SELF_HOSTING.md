@@ -25,10 +25,15 @@ require explicit accelerator selection.
 - Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
   2.24.4+. The GPU image downloads on first use. Select an attached device
   by its host index. Each worker sees one allocation.
-- Metal and ROCm workers accept SFT on `test/tiny-qwen3` by default.
-  Other jobs can still use the CPU. On self-hosted servers set
-  `GRAD_PORTABLE_SFT_MODELS` to a comma-separated list of tested model IDs.
-  Upgrade the server before these workers so it enforces the model list.
+- Workers on CPU, Metal, CUDA, ROCm and XPU use the same recipe registry
+  and interactive session protocol. The scheduler checks available memory,
+  job kinds and any recipe filters set by the operator. Device-specific
+  optimizations can have additional requirements. NF4 training requires CUDA.
+- For Intel XPU, set `GRAD_TRAINER_PYTHON` to an environment with an XPU-enabled
+  PyTorch build and the trainer dependencies, then run `grad local --device xpu:0`.
+- During upgrades, older workers that explicitly advertise `portable_sft_v1`
+  keep their original recipe and model restrictions. Upgrade the worker image
+  or restart the host trainer with the new CLI to enable the full recipe set.
 
 ### AMD training without Gradiated Cloud
 
@@ -46,16 +51,13 @@ docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
 ```
 
 With the AMD Kubernetes device plugin, set `workers.train.gpuResource=amd.com/gpu`,
-`workers.train.image.tag=<your-version>-rocm` and `workers.train.kinds=[train]`.
+`workers.train.image.tag=<your-version>-rocm` and keep the default worker kinds
+`[train, trainer]` to enable both batch and interactive jobs.
 If the runtime preserves host device ownership, set
 `workers.train.supplementalGroups` to the numeric group IDs for `/dev/kfd`
 and the allocated render nodes. Run `stat -c %g /dev/kfd /dev/dri/renderD* | sort -u`
 on the worker nodes and use the distinct device GIDs, for example `[44, 108]`.
 Use nodes with consistent device groups in each pool.
-Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
-submitting work. Keep a general worker for other recipes or interactive sessions.
-Use a fixed replica count with `keda.enabled=false` for ROCm. The chart's KEDA
-trigger counts all open training jobs, including those a portable worker cannot claim.
 A GPU worker exits if its optimizer probe fails so it never claims jobs it cannot
 run. Use a separate CPU worker for imports and dataset jobs that must remain
 available during GPU outages.

@@ -39,7 +39,7 @@ def resolve_device(selector: str) -> Device:
     if selector == "cpu":
         return Device("cpu", cpu_name())
     if selector.partition(":")[0] not in ("auto", "cuda", "rocm", "mps", "xpu"):
-        raise ValueError(f"Unknown device '{selector}'. Choose auto, cpu, mps, cuda:N or rocm:N.")
+        raise ValueError(f"Unknown device '{selector}'. Choose auto, cpu, mps, cuda:N, rocm:N or xpu:N.")
     device = select(selector)
     if device.backend == "cpu":
         return Device("cpu", cpu_name())

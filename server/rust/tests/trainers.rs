@@ -161,10 +161,20 @@ async fn exercise(url: String) {
         .await;
     api.user(&format!("{t}/snapshot"), json!({"seq":3}), 409)
         .await;
+    // Current accelerator workers must be able to open the very same session
+    // as CPU workers. A legacy worker should leave it queued.
+    let restricted = api
+        .worker(
+            "/trainer-jobs/claim",
+            json!({"kinds":["trainer"], "capabilities":["portable_sft_v1"]}),
+            200,
+        )
+        .await;
+    assert!(restricted["job"].is_null());
     let job = api
         .worker(
             "/trainer-jobs/claim",
-            json!({"kinds":["trainer"],"device":"cpu"}),
+            json!({"kinds":["trainer"],"device":"gpu","gpu":{"name":"Fixture Metal","memory_gb":16},"capabilities":["backend_mps"]}),
             200,
         )
         .await;

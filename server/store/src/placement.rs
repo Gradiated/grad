@@ -1,7 +1,7 @@
 //! Local Compose has one API and an always-on CPU worker. Remember accelerator
 //! polls briefly so the CPU can cover unsupported jobs without racing a GPU.
 //! This is a placement hint. PostgreSQL still owns leases and capacity limits.
-use crate::Store;
+use crate::{text, Store, StoreError};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -14,32 +14,82 @@ const ONLINE: Duration = Duration::from_secs(60);
 #[derive(Clone, Default)]
 pub(crate) struct Accelerators(Arc<Mutex<HashMap<String, Accelerator>>>);
 
-struct Accelerator {
-    seen: Instant,
-    memory: f64,
-    train: bool,
-    trainer: bool,
-    portable: bool,
-    recipes: Option<Vec<String>>,
+/// Placement depends on what the worker advertises, never its backend name.
+#[derive(Clone)]
+pub struct WorkerCapabilities {
+    pub recipes: Option<Vec<String>>,
+    pub models: Option<Vec<String>>,
+    pub memory_gb: Option<f64>,
+    pub cpu: bool,
+    pub fallback: bool,
+    pub interactive: bool,
 }
 
-pub(crate) fn fallback(request: &Value) -> bool {
-    request["capabilities"]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|c| c == "local_cpu_fallback"))
+pub struct WorkerClaim<'a> {
+    pub worker: &'a str,
+    pub key: &'a str,
+    pub seconds: i32,
+    pub gpu: &'a Value,
+    pub capabilities: WorkerCapabilities,
+}
+
+struct Accelerator {
+    seen: Instant,
+    train: bool,
+    trainer: bool,
+    capabilities: WorkerCapabilities,
 }
 
 impl Store {
-    pub fn observe_accelerator(
-        &self,
-        worker: &str,
-        kinds: &[String],
-        memory: f64,
-        portable: bool,
-        recipes: Option<Vec<String>>,
-    ) {
+    /// Translate the original restricted worker protocol once, at the edge.
+    /// New workers declare their own recipe filters and can serve every model.
+    pub fn worker_claim<'a>(&self, request: &'a Value) -> Result<WorkerClaim<'a>, StoreError> {
+        let worker = text(request, "worker_id")?;
+        let key = text(request, "worker_key")?;
+        if worker.trim().is_empty() || key.is_empty() {
+            return Err(StoreError::InvalidFilter);
+        }
+        let seconds = request
+            .get("lease_seconds")
+            .map_or(Some(180), Value::as_i64)
+            .filter(|s| (30..=3600).contains(s))
+            .ok_or(StoreError::InvalidFilter)? as i32;
+        let has = |name: &str| {
+            request["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|c| c == name))
+        };
+        let legacy = has("portable_sft_v1");
+        let mut recipes: Option<Vec<String>> = serde_json::from_value(request["recipes"].clone())
+            .map_err(|_| StoreError::InvalidFilter)?;
+        if legacy {
+            recipes
+                .get_or_insert_with(|| vec!["sft".into()])
+                .retain(|r| r == "sft");
+        }
+        let gpu = &request["gpu"];
+        Ok(WorkerClaim {
+            worker,
+            key,
+            seconds,
+            gpu,
+            capabilities: WorkerCapabilities {
+                memory_gb: gpu["memory_gb"].as_f64(),
+                cpu: request["device"] == "cpu",
+                fallback: has("local_cpu_fallback"),
+                interactive: !legacy,
+                recipes,
+                models: legacy.then(|| self.legacy_models.clone()),
+            },
+        })
+    }
+
+    pub fn observe_accelerator(&self, claim: &WorkerClaim<'_>, kinds: &[String]) {
+        let Some(memory) = claim.capabilities.memory_gb else {
+            return;
+        };
         let train = kinds.iter().any(|kind| kind == "train");
-        let trainer = !portable && kinds.iter().any(|kind| kind == "trainer");
+        let trainer = claim.capabilities.interactive && kinds.iter().any(|kind| kind == "trainer");
         if !(train || trainer) || memory <= 0.0 {
             return;
         }
@@ -48,14 +98,12 @@ impl Store {
         };
         online.retain(|_, gpu| gpu.seen.elapsed() < ONLINE);
         online.insert(
-            worker.to_owned(),
+            claim.worker.to_owned(),
             Accelerator {
                 seen: Instant::now(),
-                memory,
                 train,
                 trainer,
-                portable,
-                recipes,
+                capabilities: claim.capabilities.clone(),
             },
         );
     }
@@ -84,8 +132,8 @@ impl Store {
             })
             .map(|(id, gpu)| {
                 json!({
-                    "worker":id, "memory":gpu.memory, "recipes":gpu.recipes,
-                    "models":gpu.portable.then_some(&self.portable_models),
+                    "worker":id, "memory":gpu.capabilities.memory_gb, "recipes":gpu.capabilities.recipes,
+                    "models":gpu.capabilities.models,
                 })
             })
             .collect();

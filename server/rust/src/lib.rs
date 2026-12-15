@@ -101,7 +101,7 @@ async fn serve_until(
         .with_blob_dir(&config.storage_dir)
         .with_object_env()?;
     let store = match std::env::var("GRAD_PORTABLE_SFT_MODELS") {
-        Ok(models) => store.with_portable_models(&models),
+        Ok(models) => store.with_legacy_models(&models),
         Err(_) => store,
     };
     if config.migrate {

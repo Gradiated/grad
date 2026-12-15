@@ -29,22 +29,11 @@ pub(super) async fn pending(tx: &Transaction<'_>, id: &str) -> Result<bool> {
 }
 
 impl Store {
-    pub async fn claim_trainer(&self, request: &Value) -> Result<Option<Value>> {
-        let worker = text(request, "worker_id")?;
-        let key = text(request, "worker_key")?;
-        let seconds = if request.get("lease_seconds").is_some() {
-            int(request, "lease_seconds")?
-        } else {
-            180
-        };
-        if !(30..=3600).contains(&seconds) || worker.is_empty() || key.is_empty() {
-            return Err(StoreError::InvalidFilter);
+    pub async fn claim_trainer(&self, request: &crate::WorkerClaim<'_>) -> Result<Option<Value>> {
+        if !request.capabilities.interactive {
+            return Ok(None);
         }
-        let memory = if request["device"] == "cpu" {
-            Some(4.)
-        } else {
-            request["gpu"]["memory_gb"].as_f64()
-        };
+        let (worker, key, seconds) = (request.worker, request.key, request.seconds);
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         maintenance::expire_leases(&tx).await?;
@@ -59,13 +48,7 @@ impl Store {
             id
         } else {
             let Some(id) = self
-                .candidate(
-                    &tx,
-                    crate::limits::Pool::Trainer {
-                        memory,
-                        fallback: crate::placement::fallback(request),
-                    },
-                )
+                .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
                 .await?
             else {
                 tx.commit().await?;

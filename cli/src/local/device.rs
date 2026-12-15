@@ -18,6 +18,14 @@ impl Device {
             "auto" | "cpu" => Ok(Self::Cpu),
             "mps" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => Ok(Self::Metal),
             "mps" => Err(CliError::usage("MPS requires native Apple Silicon macOS")),
+            _ if kind == "xpu" => {
+                let index = index
+                    .parse::<u32>()
+                    .map_err(|_| CliError::usage("Invalid GPU index"))?;
+                Err(CliError::usage(format!(
+                    "For Intel XPU, set GRAD_TRAINER_PYTHON to a Python with XPU-enabled PyTorch and use `grad local up --native-trainer --device xpu:{index}`."
+                )))
+            }
             _ if matches!(kind, "cuda" | "rocm") => Ok(Self::Docker {
                 backend: if kind == "cuda" { "cuda" } else { "rocm" },
                 index: index
@@ -148,9 +156,14 @@ pub(super) async fn metal(
         ));
     }
     let parent = if attached { std::process::id() } else { 0 };
+    let kinds = std::env::var("GRAD_WORKER_KINDS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "train,trainer".into());
     let identity = format!(
-        "{}-{}-{}-{parent}:",
+        "{}-{}-{}-{}-{parent}:",
         grad_sdk::sha256_hex(&output.stdout),
+        grad_sdk::sha256_hex(kinds.as_bytes()),
         ports.api,
         ports.s3
     );
@@ -178,7 +191,7 @@ pub(super) async fn metal(
         .env("GRAD_DATASET_REMOTE_READS", "0")
         .env("GRAD_TRAINER_DEVICE", "mps")
         .env("GRAD_DEV_MODELS", "1")
-        .env("GRAD_WORKER_KINDS", "train")
+        .env("GRAD_WORKER_KINDS", kinds)
         .env("GRAD_LOCAL_WORKER_MARKER", &marker)
         .env("GRAD_LOCAL_WORKER_GENERATION", &generation)
         .stdin(Stdio::null())
@@ -445,13 +458,9 @@ pub(super) async fn docker(
     } else {
         format!("deploy:\n      resources:\n        reservations:\n          devices: !override [{{driver: nvidia, device_ids: ['{index}'], capabilities: [gpu]}}]")
     };
-    let kinds = if backend == "rocm" {
-        "train"
-    } else {
-        "train,trainer"
-    };
+    // The base service owns worker kinds. Keep custom Compose restrictions intact.
     let staged = dir.join("device.next.yaml");
-    let overlay = format!("# trainer {tag}\nservices:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
+    let overlay = format!("# trainer {tag}\nservices:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_TRAINER_DEVICE: {backend}\n");
     let previous = gpu_containers(args).await;
     let result = async {
         fs::write(&staged, &overlay)?;
@@ -741,7 +750,7 @@ async fn native_worker_reuses_generation_and_drains_on_shutdown() {
                 r#"[ "$2" = grad_trainer.devices ] && exit 0
             test "$2" = grad_trainer.worker
             test "$GRAD_TRAINER_DEVICE" = mps
-            test "$GRAD_WORKER_KINDS" = train
+            test "$GRAD_WORKER_KINDS" = "${EXPECTED_KINDS:-train,trainer}"
             test "$GRAD_LOCAL_STORAGE_PORT" = 18786
             test "$(cat "$GRAD_LOCAL_WORKER_MARKER")" = "$GRAD_LOCAL_WORKER_GENERATION"
             exec python3 -c '
@@ -763,6 +772,8 @@ with marker.with_name("active").open("w") as f:
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("native_worker_reuses_generation_and_drains_on_shutdown")
             .env("GRAD_TEST_NATIVE_CHILD", "1")
+            .env_remove("GRAD_WORKER_KINDS")
+            .env_remove("EXPECTED_KINDS")
             .env("XDG_CONFIG_HOME", &root)
             .env("HOME", &root)
             .env("XDG_DATA_HOME", &root)
@@ -784,6 +795,11 @@ with marker.with_name("active").open("w") as f:
     let first = fs::read_to_string(&pid).unwrap();
     metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
     assert_eq!(fs::read_to_string(&pid).unwrap(), first);
+    // A narrower scope must replace the worker even with the same container.
+    std::env::set_var("GRAD_WORKER_KINDS", "train");
+    std::env::set_var("EXPECTED_KINDS", "train");
+    metal(&args, &[], DEFAULT_PORTS, &keys, true).await.unwrap();
+    assert_ne!(fs::read_to_string(&pid).unwrap(), first);
     // A failed second lookup must still leave the first worker visible to mprocs.
     fs::remove_file(std::env::var_os("GRAD_DOCKER").unwrap()).unwrap();
     assert!(metal(&args, &[], DEFAULT_PORTS, &keys, true).await.is_err());

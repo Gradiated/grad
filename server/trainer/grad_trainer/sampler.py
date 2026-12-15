@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib.util
 import json
@@ -339,8 +338,11 @@ class HFSampler:
                         ]
                     else:
                         chunks = tc.chunk_by_tokens(order, [len(p) + max_tokens for p in flat], e.sample_batch_tokens)
-                    forked = torch.random.fork_rng(devices=[e.device] if e.device.type == "cuda" else [])
-                    with forked if seed is not None else contextlib.nullcontext():
+                    with torch.random.fork_rng(
+                        devices=[] if e.device.type == "cpu" else [e.device],
+                        device_type=e.device.type,
+                        enabled=seed is not None,
+                    ):
                         if seed is not None:
                             torch.manual_seed(seed)
                         for chunk in chunks:

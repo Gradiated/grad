@@ -140,17 +140,16 @@ def _run(stdout):
                 if args["action"] == "probe":
                     print(json.dumps({"device": asdict(device)}), file=stdout)
                     return
-                if args["action"] == "local_worker":
-                    os.environ.update(
-                        GRAD_SERVER_URL=args["url"],
-                        GRAD_WORKER_TOKEN=args.pop("key"),
-                        GRAD_WORKER_KINDS="train,trainer,import",
-                    )
-                    return worker.main()
+                embedded = args["action"] == "local_worker"
+                default_kinds = "train,trainer,import" if embedded else "train,trainer"
                 os.environ.update(
-                    GRAD_SERVER_URL=args["url"], GRAD_WORKER_TOKEN=args.pop("key"), GRAD_WORKER_KINDS="train,trainer",
-                    GRAD_LOCAL_STORAGE_PORT=str(args["s3_port"]),
+                    GRAD_SERVER_URL=args["url"],
+                    GRAD_WORKER_TOKEN=args.pop("key"),
+                    GRAD_WORKER_KINDS=os.environ.get("GRAD_WORKER_KINDS", "").strip() or default_kinds,
                 )
+                if embedded:
+                    return worker.main()
+                os.environ["GRAD_LOCAL_STORAGE_PORT"] = str(args["s3_port"])
                 if args.get("marker"):
                     os.environ.update(
                         GRAD_LOCAL_WORKER_MARKER=args["marker"],

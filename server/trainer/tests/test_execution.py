@@ -34,6 +34,16 @@ class ExecutionTests(TempDirCase):
         ):
             direct._run(self.output)
 
+    def test_host_workers_default_to_batch_and_interactive_and_honor_explicit_kinds(self):
+        for action, expected in (("worker", "train,trainer"), ("local_worker", "train,trainer,import")):
+            for override in ("", "trainer"):
+                with self.subTest(action=action, override=override), patch.dict(os.environ, GRAD_WORKER_KINDS=override):
+                    with patch("grad_trainer.worker.main", side_effect=lambda: self.assertEqual(
+                        os.environ["GRAD_WORKER_KINDS"], override or expected
+                    )) as main:
+                        self.invoke(StubRunner(), action=action, url="http://localhost", key="test", s3_port=8080)
+                        main.assert_called_once()
+
     def test_interrupted_run_resumes_from_last_complete_checkpoint_and_exports(self) -> None:
         args = {"action": "train", "resolved": {"resolved_config": self.config, "warnings": []}, "plan": False}
         with self.assertRaisesRegex(SystemExit, "Training ended with status cancelled"):

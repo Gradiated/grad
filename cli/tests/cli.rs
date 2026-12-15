@@ -5300,6 +5300,12 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         run(cmd, &["local", "up", "--no-wait", "-d"])
     };
     expect(&up("cuda:all"), 2);
+    let xpu = up("xpu:1");
+    expect(&xpu, 2);
+    assert!(
+        xpu.stderr.contains("GRAD_TRAINER_PYTHON")
+            && xpu.stderr.contains("--native-trainer --device xpu:1")
+    );
     assert!(!sb.path("docker.log").exists());
     let cuda_up = up("cuda:2");
     expect(&cuda_up, 0);
@@ -5312,7 +5318,11 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
         .unwrap();
     let overlay = dir.join("device.yaml");
     let cuda = std::fs::read_to_string(&overlay).unwrap();
-    assert!(cuda.contains("train,trainer") && cuda.contains("device_ids: ['2']"));
+    let compose =
+        std::fs::read_to_string(sb.path("data/gradiated/local/docker-compose.yml")).unwrap();
+    let gpu = compose.split_once("  grad-trainer-gpu:").unwrap().1;
+    assert!(gpu.contains(r#"GRAD_WORKER_KINDS: "${GRAD_WORKER_KINDS:-train,trainer}""#));
+    assert!(!cuda.contains("GRAD_WORKER_KINDS") && cuda.contains("device_ids: ['2']"));
     let mut repeat = sb.grad(None);
     repeat
         .env("GRAD_DOCKER", &shim)
@@ -5331,7 +5341,7 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
     assert!(log.contains("grad_trainer.devices cuda"));
     expect(&up("rocm:1"), 0);
     let rocm = std::fs::read_to_string(&overlay).unwrap();
-    assert!(rocm.contains("amd.com/gpu=1") && !rocm.contains("train,trainer"));
+    assert!(rocm.contains("amd.com/gpu=1") && !rocm.contains("GRAD_WORKER_KINDS"));
     expect(&up("cpu"), 0);
     assert!(!overlay.exists());
     assert!(std::fs::read_to_string(sb.path("docker.log"))

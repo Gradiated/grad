@@ -95,28 +95,22 @@ async fn claim(
             "No requested kind is allowed.",
         ));
     }
-    let worker_id = body["worker_id"].as_str().ok_or_else(Problem::internal)?;
-    let portable = grad_store::queue::portable(&body);
-    if let Some(memory) = body["gpu"]["memory_gb"].as_f64() {
-        let recipes = serde_json::from_value(body["recipes"].clone())
-            .map_err(|_| Problem::invalid("Invalid worker recipes."))?;
-        s.store
-            .observe_accelerator(worker_id, &allowed, memory, portable, recipes);
+    let claim = s.store.worker_claim(&body)?;
+    if !claim.capabilities.interactive {
+        allowed.retain(|kind| kind != "trainer");
     }
+    s.store.observe_accelerator(&claim, &allowed);
     // A retry must recover its held lease even if an earlier kind now has work.
     if allowed.len() > 1 {
-        if let Some(kind) = s.store.held_kind(worker_id, &w.key, &allowed).await? {
+        if let Some(kind) = s.store.held_kind(claim.worker, claim.key, &allowed).await? {
             allowed.retain(|k| *k == kind);
         }
     }
     let mut job = None;
     for kind in allowed {
-        if portable && !matches!(kind.as_str(), "train" | "import" | "dataset") {
-            continue;
-        }
         job = match kind.as_str() {
-            "trainer" => s.store.claim_trainer(&body).await?,
-            "train" => s.store.claim_training(&body).await?,
+            "trainer" => s.store.claim_trainer(&claim).await?,
+            "train" => s.store.claim_training(&claim).await?,
             "eval" => evals::claim_worker(&s, &body).await?,
             "import" => datasets::claim_import(&s, &body).await?,
             _ => None,

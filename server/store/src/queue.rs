@@ -33,12 +33,6 @@ async fn fence(tx: &Transaction<'_>, id: &str, request: &Value) -> Result<(), St
     Ok(())
 }
 
-pub fn portable(request: &Value) -> bool {
-    request["capabilities"]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|c| c == "portable_sft_v1"))
-}
-
 // A worker generates a fresh ID on every process start. Serialize retries
 // across replicas before checking for an unacknowledged, still-active claim.
 pub(crate) async fn held_job(
@@ -75,13 +69,11 @@ impl Store {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
-    pub async fn claim_training(&self, request: &Value) -> Result<Option<Value>, StoreError> {
-        let worker = text(request, "worker_id")?;
-        let key = text(request, "worker_key")?;
-        let seconds = integer(request, "lease_seconds")?;
-        let recipes: Option<Vec<String>> = serde_json::from_value(request["recipes"].clone())
-            .map_err(|_| StoreError::InvalidFilter)?;
-        let memory = request["gpu"]["memory_gb"].as_f64();
+    pub async fn claim_training(
+        &self,
+        request: &crate::WorkerClaim<'_>,
+    ) -> Result<Option<Value>, StoreError> {
+        let (worker, key, seconds) = (request.worker, request.key, request.seconds);
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         // A dead worker cannot hand its lease back. Use the same fenced transition
@@ -96,12 +88,7 @@ impl Store {
         {
             interrupt(&tx, row.try_get(0)?, Interruption::LeaseLost).await?;
         }
-        let pool = crate::limits::Pool::Train {
-            portable_models: portable(request).then_some(self.portable_models.as_slice()),
-            recipes: recipes.as_deref(),
-            fallback: crate::placement::fallback(request),
-            memory,
-        };
+        let pool = crate::limits::Pool::Train(&request.capabilities);
         let held = held_job(&tx, "train", worker, key).await?;
         let replay = held.is_some();
         let id = match held {
@@ -146,7 +133,7 @@ impl Store {
             "phase",
             "starting",
             resume.unwrap_or(0) as i32,
-            &json!({"phase":"starting","gpu":request["gpu"]}),
+            &json!({"phase":"starting","gpu":request.gpu}),
         )
         .await?;
         tx.commit().await?;

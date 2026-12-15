@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
+from .devices import active_accelerator
+
 PHASES = (
     "idle",
     "starting",
@@ -99,9 +101,10 @@ def _nvml() -> Any | None:
 def gpu_stats() -> list[dict[str, float]]:
     """Per-GPU ``{"utilization", "memory_used_bytes"}`` (utilization 0-1, or -1
     when unknown); empty without a GPU."""
-    if os.environ.get("GRAD_TRAINER_DEVICE") == "cpu":
+    requested = (os.environ.get("GRAD_TRAINER_DEVICE") or "auto").partition(":")[0]
+    if requested == "cpu":
         return []
-    nvml = _nvml()
+    nvml = _nvml() if requested in ("auto", "cuda") else None
     if nvml is not None:
         try:
             out = []
@@ -112,19 +115,22 @@ def gpu_stats() -> list[dict[str, float]]:
                 out.append(
                     {"utilization": float(util.gpu) / 100.0, "memory_used_bytes": float(mem.used)}
                 )
-            return out
+            if out:
+                return out
         except Exception:
             pass
     try:
         import torch
 
-        if torch.backends.mps.is_available():
-            return [{"utilization": -1.0, "memory_used_bytes": float(torch.mps.current_allocated_memory())}]
-        if not torch.cuda.is_available():
+        active = active_accelerator(torch)
+        if active is None:
             return []
+        api, runtime = active
+        if api == "mps":
+            return [{"utilization": -1.0, "memory_used_bytes": float(runtime.current_allocated_memory())}]
         return [
-            {"utilization": -1.0, "memory_used_bytes": float(torch.cuda.memory_allocated(i))}
-            for i in range(torch.cuda.device_count())
+            {"utilization": -1.0, "memory_used_bytes": float(runtime.memory_allocated(i))}
+            for i in range(runtime.device_count())
         ]
     except Exception:
         return []

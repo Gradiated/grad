@@ -10,6 +10,7 @@ mod media;
 pub mod metrics;
 mod placement;
 pub use limits::QueueLimits;
+pub use placement::{WorkerCapabilities, WorkerClaim};
 mod objects;
 pub mod queue;
 mod segments;
@@ -90,7 +91,7 @@ impl From<tokio_postgres::Error> for StoreError {
 pub struct Store {
     pool: Pool,
     limits: QueueLimits,
-    portable_models: Vec<String>,
+    legacy_models: Vec<String>,
     rejections: limits::Rejections,
     accelerators: placement::Accelerators,
     blob_dir: Option<PathBuf>,
@@ -108,7 +109,7 @@ impl Store {
         Ok(Self {
             pool: connection::pool(url)?,
             limits: QueueLimits::default(),
-            portable_models: vec!["test/tiny-qwen3".into()],
+            legacy_models: vec!["test/tiny-qwen3".into()],
             rejections: Default::default(),
             accelerators: Default::default(),
             blob_dir: None,
