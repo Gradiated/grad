@@ -820,13 +820,15 @@ async fn promote_run_checkpoint(api: &Api, url: &str) {
             Method::PATCH,
             &path,
             &api.user,
-            json!({"metadata":{"note":"test","metric_mode":"max"}}),
+            json!({"metadata":{"note":"test","metric_mode":"max",
+                "adapter":{"kind":"lora","rank":8,"alpha":16}}}),
             200,
         )
         .await;
     assert_eq!(
         edited["metadata"],
-        json!({"note":"test","metric_mode":"min","metric_name":"eval_loss"})
+        json!({"note":"test","metric_mode":"min","metric_name":"eval_loss",
+            "adapter":{"kind":"lora","rank":8,"alpha":16}})
     );
     let promote = format!("{path}/promote");
     api.user(&promote, json!({"name":"bad slug"}), 422).await;
@@ -861,6 +863,92 @@ async fn promote_run_checkpoint(api: &Api, url: &str) {
             .await,
         a
     );
+    api.worker(&format!("{w}/complete"), json!({"status":"cancelled"}), 200)
+        .await;
+    training_claim_recovery(api, &db, &a).await;
+}
+
+async fn training_claim_recovery(api: &Api, db: &tokio_postgres::Client, artifact: &Value) {
+    let claim = "/trainer-jobs/claim";
+    let request = json!({"kinds":["train","import"]});
+    let continued = api
+        .user(
+            "/runs",
+            json!({"dataset":"train","name":"continued",
+        "recipe":{"kind":"sft","model":"smoke@latest"}}),
+            202,
+        )
+        .await;
+    let id = continued["id"].as_str().unwrap();
+    let job = &api.worker(claim, request.clone(), 200).await["job"];
+    assert_eq!(job["id"], id);
+    assert_eq!(job["base"]["sha256"], artifact["sha256"]);
+    assert!(job["base"]["download_url"].is_string());
+    assert!(job["base"].get("storage_key").is_none());
+
+    // A lost response followed by deletion must not pin this worker to a bad job.
+    db.execute(
+        "DELETE FROM grad_artifacts WHERE id=$1",
+        &[&artifact["id"].as_str().unwrap()],
+    )
+    .await
+    .unwrap();
+    assert!(api.worker(claim, request.clone(), 200).await["job"].is_null());
+    let failed = api.get(&format!("/runs/{id}")).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["error"],
+        "The starting artifact is missing or changed."
+    );
+    api.worker(&format!("/trainer-jobs/{id}/heartbeat"), json!({}), 409)
+        .await;
+
+    // A logger failure happens after the lease commits. Releasing it must
+    // preserve a new attempt once the integration is healthy again.
+    api.user(
+        "/integrations",
+        json!({"provider":"mlflow","host":"https://metrics.example.com","credentials":{}}),
+        201,
+    )
+    .await;
+    let next = api
+        .user(
+            "/runs",
+            json!({"dataset":"train","name":"next",
+        "recipe":{"kind":"sft","model":"test/tiny-qwen3","loggers":[{"kind":"mlflow"}]}}),
+            202,
+        )
+        .await;
+    let next_id = next["id"].as_str().unwrap();
+    db.execute(
+        "UPDATE grad_integrations SET secret_name='missing' WHERE name='mlflow'",
+        &[],
+    )
+    .await
+    .unwrap();
+    api.worker(claim, request.clone(), 500).await;
+    let waiting = api.get(&format!("/runs/{next_id}")).await;
+    assert_eq!(waiting["status"], "queued");
+    assert!(waiting["error"]
+        .as_str()
+        .unwrap()
+        .contains("Unable to prepare"));
+    db.execute(
+        "UPDATE grad_integrations SET secret_name=NULL WHERE name='mlflow'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let job = &api.worker(claim, request, 200).await["job"];
+    assert_eq!(job["id"], next_id);
+    assert_eq!(job["attempt"], 2);
+    assert_eq!(job["loggers"][0]["kind"], "mlflow");
+    api.worker(
+        &format!("/trainer-jobs/{next_id}/heartbeat"),
+        json!({"attempt":1}),
+        409,
+    )
+    .await;
 }
 
 async fn eval_checkpoint(api: &Api, run: &str, checkpoint: &str, digest: &str) {

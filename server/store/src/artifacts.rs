@@ -64,17 +64,23 @@ impl Store {
     ) -> Result<Option<String>, StoreError> {
         self.release(workspace, reference)
             .await?
-            .map(|(value, key)| {
-                let sha = text(&value, "sha256")?;
-                if key == format!("artifacts/{}/{sha}", crate::workspace_key(workspace))
-                    || key.starts_with(&format!("ws/{}/", crate::workspace_key(workspace)))
-                {
-                    return Ok(key);
-                }
-                self.object_path(workspace, sha, &key, "grad.tar.gz")?;
-                Ok(format!("{}/{key}", crate::blobs::hash(workspace)))
-            })
+            .map(|(value, key)| self.resolve_artifact_key(workspace, text(&value, "sha256")?, key))
             .transpose()
+    }
+
+    pub(crate) fn resolve_artifact_key(
+        &self,
+        workspace: &str,
+        sha: &str,
+        key: String,
+    ) -> Result<String, StoreError> {
+        if key == format!("artifacts/{}/{sha}", crate::workspace_key(workspace))
+            || key.starts_with(&format!("ws/{}/", crate::workspace_key(workspace)))
+        {
+            return Ok(key);
+        }
+        self.object_path(workspace, sha, &key, "grad.tar.gz")?;
+        Ok(format!("{}/{key}", crate::blobs::hash(workspace)))
     }
 
     pub async fn artifact_path(

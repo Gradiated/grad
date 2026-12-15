@@ -117,47 +117,21 @@ async fn claim(
             _ => None,
         };
         if let Some(ref mut job) = job {
-            if kind == "train" {
-                let ws = job["run"]["workspace_id"]
-                    .as_str()
-                    .ok_or_else(Problem::internal)?;
-                if let Some(id) = job["run"]["resolved_config"]["base_artifact"]["id"].as_str() {
-                    let digest = &job["run"]["resolved_config"]["base_artifact"]["sha256"];
-                    let artifact = s
-                        .store
-                        .artifact(ws, id)
-                        .await?
-                        .filter(|a| a["sha256"] == *digest)
-                        .ok_or_else(|| {
-                            Problem::invalid("The starting artifact is missing or changed.")
-                        })?;
-                    let key = s
-                        .store
-                        .artifact_key(ws, id)
-                        .await?
-                        .ok_or_else(Problem::internal)?;
-                    let base =
-                        json!({"artifact_id":artifact["id"],"storage_key":key,"sha256":digest});
-                    job["base"] = base;
+            if let Err(error) = prepare_job(&s, job, &kind).await {
+                // URL signing and logger lookup can fail after commit. Only
+                // release this exact attempt, even if a retry raced us.
+                let id = job["id"].as_str().ok_or_else(Problem::internal)?;
+                let outcome = json!({"worker_id":claim.worker,"worker_key":claim.key,
+                    "attempt":job["attempt"],"status":"abandoned",
+                    "error":"Unable to prepare the job for the worker."});
+                match kind.as_str() {
+                    "train" => s.store.interrupt_training_claim(id, &outcome).await?,
+                    "trainer" => {
+                        s.store.trainer_complete(id, &outcome).await?;
+                    }
+                    _ => (),
                 }
-                let ws = job["run"]["workspace_id"]
-                    .as_str()
-                    .ok_or_else(Problem::internal)?;
-                let loggers =
-                    crate::sources::loggers(&s.store, ws, &job["run"]["resolved_config"]).await?;
-                if loggers.as_array().is_some_and(|a| !a.is_empty()) {
-                    job["loggers"] = loggers;
-                }
-            }
-            for field in ["resume", "base"] {
-                if let Some(path) = job[field]
-                    .as_object_mut()
-                    .and_then(|obj| obj.remove("storage_key"))
-                {
-                    job[field]["download_url"] = json!(
-                        uploads::get_url(&s, path.as_str().ok_or_else(Problem::internal)?).await?
-                    );
-                }
+                return Err(error);
             }
             break;
         }
@@ -165,6 +139,28 @@ async fn claim(
     Ok(Json(
         json!({"protocol":"grad.trainer-protocol/1","job":job}),
     ))
+}
+
+async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
+    if kind == "train" {
+        let ws = job["run"]["workspace_id"]
+            .as_str()
+            .ok_or_else(Problem::internal)?;
+        let loggers = crate::sources::loggers(&s.store, ws, &job["run"]["resolved_config"]).await?;
+        if loggers.as_array().is_some_and(|a| !a.is_empty()) {
+            job["loggers"] = loggers;
+        }
+    }
+    for field in ["resume", "base"] {
+        if let Some(path) = job[field]
+            .as_object_mut()
+            .and_then(|obj| obj.remove("storage_key"))
+        {
+            job[field]["download_url"] =
+                json!(uploads::get_url(s, path.as_str().ok_or_else(Problem::internal)?).await?);
+        }
+    }
+    Ok(())
 }
 
 async fn heartbeat(

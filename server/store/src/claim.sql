@@ -28,6 +28,9 @@ SELECT jsonb_build_object(
         WHERE run_id=r.id AND kind='checkpoint' AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
         ORDER BY step DESC,attempt DESC LIMIT 1),
     'price_per_million_tokens',r.price_per_million_tokens,'max_cost_usd',CASE WHEN r.max_cost_usd IS NOT NULL THEN
-        greatest(0,r.max_cost_usd-r.billed_tokens*r.price_per_million_tokens/1000000) END,'import',NULL,'eval',NULL), j.max_attempts
+        greatest(0,r.max_cost_usd-r.billed_tokens*r.price_per_million_tokens/1000000) END,'import',NULL,'eval',NULL), j.max_attempts, a.storage_key
 FROM claimed j JOIN snapshot r USING(id)
+LEFT JOIN grad_artifacts a ON a.workspace_id=j.workspace_id AND a.kind='release'
+    AND a.id=r.resolved_config->'base_artifact'->>'id'
+    AND a.sha256=r.resolved_config->'base_artifact'->>'sha256'
 LEFT JOIN grad_dataset_versions v ON v.dataset_id=r.dataset_id AND v.version=r.dataset_version

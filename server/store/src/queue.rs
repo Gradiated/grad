@@ -107,7 +107,27 @@ impl Store {
                 &[&worker, &key, &seconds, &id, &replay],
             )
             .await?;
-        let job: Value = row.try_get(0)?;
+        let mut job: Value = row.try_get(0)?;
+        // Validate the immutable base against the same snapshot as the lease,
+        // including on a replay. A broken pin cannot be repaired by retrying.
+        let base = &job["run"]["resolved_config"]["base_artifact"];
+        if !base.is_null() {
+            let Some(key) = row.try_get::<_, Option<String>>(2)? else {
+                tx.execute(
+                    "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                       worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+                       last_error='The starting artifact is missing or changed.' WHERE id=$1",
+                    &[&id],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(None);
+            };
+            let ws = text(&job["run"], "workspace_id")?;
+            let sha = text(base, "sha256")?;
+            let key = self.resolve_artifact_key(ws, sha, key)?;
+            job["base"] = json!({"artifact_id":base["id"],"sha256":sha,"storage_key":key});
+        }
         let max_attempts: i32 = row.try_get(1)?;
         let attempt = integer(&job, "attempt")?;
         let resume = job["resume"]["step"].as_i64();
@@ -302,6 +322,21 @@ impl Store {
         drop(client);
         self.checkpoint(&claim.workspace_id, ckpt, None).await
     }
+
+    /// Release a lease that could not be delivered to its worker.
+    pub async fn interrupt_training_claim(
+        &self,
+        id: &str,
+        request: &Value,
+    ) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        fence(&tx, id, request).await?;
+        interrupt(&tx, id, Interruption::Preparation).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
@@ -339,6 +374,7 @@ impl Store {
 enum Interruption {
     Reclaimed,
     WorkerError,
+    Preparation,
     OutOfMemory,
     LeaseLost,
 }
@@ -349,6 +385,7 @@ async fn interrupt(tx: &Transaction<'_>, id: &str, reason: Interruption) -> Resu
     let (reason, description) = match reason {
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
+        Interruption::Preparation => ("worker_error", "Unable to prepare the job for the worker"),
         Interruption::OutOfMemory => ("oom", "The worker ran out of memory"),
         Interruption::LeaseLost => ("lease_lost", "The worker lease expired"),
     };
