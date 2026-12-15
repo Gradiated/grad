@@ -5,6 +5,25 @@ use super::{
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 
+// The Python engine tracks all metrics as floats. The SDK wire contract
+// requires integral token counts in both inline results and stored payloads.
+fn normalize_loss_counts(metrics: &mut Value) -> Result<()> {
+    for name in ["tokens", "trained_tokens", "truncated"] {
+        let Some(count) = metrics.get_mut(name) else {
+            continue;
+        };
+        if count.is_u64() {
+            continue;
+        }
+        let value = count
+            .as_f64()
+            .filter(|n| n.fract() == 0. && (0.0..=9_007_199_254_740_991.0).contains(n))
+            .ok_or(StoreError::InvalidFilter)?;
+        *count = Value::from(value as u64);
+    }
+    Ok(())
+}
+
 struct Blob {
     key: String,
     sha: String,
@@ -128,6 +147,11 @@ impl Store {
             }
             result["type"] = kind.into();
             match kind {
+                "forward_backward" | "forward" => {
+                    if let Some(metrics) = result.get_mut("metrics") {
+                        normalize_loss_counts(metrics)?;
+                    }
+                }
                 "save_state" => {
                     result["checkpoint"]=tx.query_opt("SELECT jsonb_build_object('id',id,'step',step,'name',manifest->'name',
                        'expires_at',expires_at,'metadata',manifest->'user_metadata') FROM grad_artifacts WHERE workspace_id=$1
@@ -260,4 +284,23 @@ async fn export(
     }
     .insert(tx, ws)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loss_counts_are_json_integers_without_rounding() {
+        let mut metrics =
+            json!({"tokens":151.0,"trained_tokens":12.0,"truncated":2,"token_accuracy":0.33});
+        normalize_loss_counts(&mut metrics).unwrap();
+        assert_eq!(
+            metrics,
+            json!({"tokens":151,"trained_tokens":12,"truncated":2,"token_accuracy":0.33})
+        );
+        for invalid in [json!(-1), json!(2.5), json!("3")] {
+            assert!(normalize_loss_counts(&mut json!({"tokens":invalid})).is_err());
+        }
+    }
 }

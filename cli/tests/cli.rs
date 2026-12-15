@@ -1078,6 +1078,7 @@ elif req["action"] in ("probe", "worker"):
         print(json.dumps({"device": {"id": "cuda:1"}}))
     else:
         assert req["key"].startswith("grad_trainer_") and req["s3_port"] > 0
+        assert pathlib.Path(req["marker"]).read_text() == req["generation"]
         print("worker on", req["url"])
 elif req["action"] == "serve":
     assert req["port"] == 9001
@@ -1130,9 +1131,11 @@ fn native_worker_gets_the_selected_device_and_local_stack_settings() {
         .stdout
         .contains(&format!("worker on http://127.0.0.1:{port}")));
     assert!(!r.stdout.contains("grad_trainer_"));
-    let overrides =
-        std::fs::read_to_string(sb.path("data/gradiated/local/native-trainer.yml")).unwrap();
-    assert!(overrides.contains("GRAD_WORKER_KINDS: import,dataset"));
+    // The CPU trainer remains eligible after an unsupported job or a host exit.
+    assert!(!sb.path("data/gradiated/local/native-trainer.yml").exists());
+    for entry in std::fs::read_dir(sb.path("data/gradiated/local")).unwrap() {
+        assert!(!entry.unwrap().path().join("generation").exists());
+    }
 }
 
 #[cfg(unix)]

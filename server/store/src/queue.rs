@@ -39,7 +39,42 @@ pub fn portable(request: &Value) -> bool {
         .is_some_and(|caps| caps.iter().any(|c| c == "portable_sft_v1"))
 }
 
+// A worker generates a fresh ID on every process start. Serialize retries
+// across replicas before checking for an unacknowledged, still-active claim.
+pub(crate) async fn held_job(
+    tx: &Transaction<'_>,
+    kind: &str,
+    worker: &str,
+    key: &str,
+) -> Result<Option<String>, StoreError> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(72419033, hashtext($1))",
+        &[&worker],
+    )
+    .await?;
+    let row = tx
+        .query_opt(
+            "SELECT id FROM grad_jobs WHERE kind=$1 AND worker_id=$2 AND worker_key=$3
+        AND status='running' AND lease_expires_at>now() ORDER BY created_at,id LIMIT 1 FOR UPDATE",
+            &[&kind, &worker, &key],
+        )
+        .await?;
+    Ok(row.map(|r| r.try_get(0)).transpose()?)
+}
+
 impl Store {
+    pub async fn held_kind(
+        &self,
+        worker: &str,
+        key: &str,
+        kinds: &[String],
+    ) -> Result<Option<String>, StoreError> {
+        let row = self.client().await?.query_opt("SELECT kind FROM grad_jobs WHERE worker_id=$1 AND worker_key=$2
+            AND kind=ANY($3) AND status='running' AND lease_expires_at>now() ORDER BY created_at,id LIMIT 1",
+            &[&worker,&key,&kinds]).await?;
+        Ok(row.map(|r| r.try_get(0)).transpose()?)
+    }
+
     pub async fn claim_training(&self, request: &Value) -> Result<Option<Value>, StoreError> {
         let worker = text(request, "worker_id")?;
         let key = text(request, "worker_key")?;
@@ -49,36 +84,73 @@ impl Store {
         let memory = request["gpu"]["memory_gb"].as_f64();
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,worker_key=NULL,
-          lease_expires_at=NULL,last_error='Training worker lease expired' WHERE kind='train' AND status='running' AND lease_expires_at<=now() AND failed_attempts+1>=max_attempts",&[]).await?;
+        // A dead worker cannot hand its lease back. Use the same fenced transition
+        // as a voluntary handoff so retries and terminal failures have a history.
+        for row in tx
+            .query(
+                "SELECT id FROM grad_jobs WHERE kind='train' AND status='running'
+            AND lease_expires_at<=now() ORDER BY lease_expires_at LIMIT 16 FOR UPDATE SKIP LOCKED",
+                &[],
+            )
+            .await?
+        {
+            interrupt(&tx, row.try_get(0)?, Interruption::LeaseLost).await?;
+        }
         let pool = crate::limits::Pool::Train {
             portable_models: portable(request).then_some(self.portable_models.as_slice()),
             recipes: recipes.as_deref(),
+            fallback: crate::placement::fallback(request),
             memory,
         };
-        let Some(id) = self.candidate(&tx, pool).await? else {
-            tx.commit().await?;
-            return Ok(None);
+        let held = held_job(&tx, "train", worker, key).await?;
+        let replay = held.is_some();
+        let id = match held {
+            Some(id) => id,
+            None => {
+                let Some(id) = self.candidate(&tx, pool).await? else {
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                id
+            }
         };
-        let job = tx
-            .query_opt(include_str!("claim.sql"), &[&worker, &key, &seconds, &id])
-            .await?
-            .map(|row| row.get::<_, Value>(0));
-        if let Some(job) = &job {
-            let step = job["resume"]["step"].as_i64().unwrap_or(0) as i32;
-            event(
-                &tx,
-                text(job, "id")?,
-                integer(job, "attempt")?,
-                "phase",
-                "starting",
-                step,
-                &json!({"phase":"starting","gpu":request["gpu"]}),
+        let row = tx
+            .query_one(
+                include_str!("claim.sql"),
+                &[&worker, &key, &seconds, &id, &replay],
             )
             .await?;
-        }
+        let job: Value = row.try_get(0)?;
+        let max_attempts: i32 = row.try_get(1)?;
+        let attempt = integer(&job, "attempt")?;
+        let resume = job["resume"]["step"].as_i64();
+        let message = match resume {
+            Some(step) => format!("Attempt {attempt} started, resuming from step {step}."),
+            None => format!("Attempt {attempt} started."),
+        };
+        event(
+            &tx,
+            &id,
+            attempt,
+            "attempt",
+            "started",
+            0,
+            &json!({"event":"started","reason":null,"step":null,"resume_step":resume,
+                   "max_attempts":max_attempts,"message":message}),
+        )
+        .await?;
+        event(
+            &tx,
+            &id,
+            attempt,
+            "phase",
+            "starting",
+            resume.unwrap_or(0) as i32,
+            &json!({"phase":"starting","gpu":request["gpu"]}),
+        )
+        .await?;
         tx.commit().await?;
-        Ok(job)
+        Ok(Some(job))
     }
 
     pub async fn training_lease(&self, id: &str, request: &Value) -> Result<Claim, StoreError> {
@@ -247,10 +319,22 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        let cancelled = request["status"] == "cancelled";
-        tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'cancelled' WHEN preemptions>=50 THEN 'failed' ELSE 'queued' END,
-            preemptions=preemptions+1,finished_at=CASE WHEN $2 OR preemptions>=50 THEN now() END,updated_at=now(),
-            worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",&[&id,&cancelled]).await?;
+        if request["status"] == "cancelled" {
+            tx.execute(
+                "UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),
+                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
+                &[&id],
+            )
+            .await?;
+        } else {
+            let reason = match request["reason"].as_str() {
+                Some("compute_reclaimed") => Interruption::Reclaimed,
+                Some("oom") => Interruption::OutOfMemory,
+                Some("worker_error") | None => Interruption::WorkerError,
+                _ => return Err(StoreError::InvalidRecord),
+            };
+            interrupt(&tx, id, reason).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -262,4 +346,77 @@ impl Store {
         Ok(self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import')
             AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now())))",&[]).await?.get(0))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    Reclaimed,
+    WorkerError,
+    OutOfMemory,
+    LeaseLost,
+}
+
+// Caller holds the job row lock. Read the checkpoint after acquiring it so
+// concurrent progress, checkpoint uploads and shutdown agree on the resume step.
+async fn interrupt(tx: &Transaction<'_>, id: &str, reason: Interruption) -> Result<(), StoreError> {
+    let (reason, description) = match reason {
+        Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
+        Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
+        Interruption::OutOfMemory => ("oom", "The worker ran out of memory"),
+        Interruption::LeaseLost => ("lease_lost", "The worker lease expired"),
+    };
+    let row = tx.query_one(
+        "SELECT j.attempt, j.max_attempts, j.failed_attempts, j.preemptions, r.current_step,
+          (SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())),
+          EXISTS(SELECT FROM grad_artifacts WHERE kind='checkpoint' AND run_id=j.id AND attempt=j.attempt
+            AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now()))
+         FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.id=$1", &[&id]).await?;
+    let attempt: i32 = row.try_get(0)?;
+    let max_attempts: i32 = row.try_get(1)?;
+    let mut failures: i32 = row.try_get(2)?;
+    let mut reclaims: i32 = row.try_get(3)?;
+    let step: i32 = row.try_get(4)?;
+    let resume: Option<i32> = row.try_get(5)?;
+    if reason == "compute_reclaimed" {
+        reclaims = if row.try_get(6)? { 0 } else { reclaims + 1 };
+    } else {
+        failures += 1;
+    }
+    let failed = failures >= max_attempts || reclaims >= 50;
+    let message = format!("{description} at step {step}.");
+    tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
+        failed_attempts=$3, preemptions=$4, finished_at=CASE WHEN $2 THEN now() END, updated_at=now(),
+        last_error=$5,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
+        &[&id,&failed,&failures,&reclaims,&message]).await?;
+    let mut payload = json!({"event":"interrupted","reason":reason,"step":step,"resume_step":resume,
+        "max_attempts":max_attempts,"message":message});
+    event(tx, id, attempt, "attempt", "interrupted", step, &payload).await?;
+    event(
+        tx,
+        id,
+        attempt,
+        "warning",
+        "interrupted",
+        step,
+        &json!({"step":step,"message":message}),
+    )
+    .await?;
+    if failed {
+        payload["event"] = json!("gave_up");
+        payload["message"] = json!(format!("{message} No attempts remain."));
+        event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;
+    } else {
+        event(
+            tx,
+            id,
+            attempt,
+            "phase",
+            "queued",
+            step,
+            &json!({"phase":"queued"}),
+        )
+        .await?;
+    }
+    Ok(())
 }

@@ -48,9 +48,14 @@ class LiveWorkerTest(unittest.TestCase):
             self.assertEqual(status, 202)
             run_id = json.loads(body)["id"]
 
+            with self.assertRaises(WorkerAuthError) as rejected:
+                TrainerWorker(server_url=base, workdir=tmp_dir / "unauthenticated").claim()
+            self.assertEqual(rejected.exception.status, 401)
+
             runner = StubRunner(steps=3, checkpoint_at=2)
             worker = TrainerWorker(
                 server_url=base,
+                api_key=server.trainer_key,
                 worker_id="live-worker",
                 workdir=tmp_dir / "work",
                 recipe_runner_factory=lambda _kind: runner,
@@ -166,6 +171,7 @@ class LiveWorkerTest(unittest.TestCase):
 
             worker = TrainerWorker(
                 server_url=base,
+                api_key=server.trainer_key,
                 worker_id="import-worker",
                 workdir=tmp_dir / "work-import",
                 kinds=["import"],

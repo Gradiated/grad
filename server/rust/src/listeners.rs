@@ -1,5 +1,11 @@
 use crate::ServerError;
-use axum::Router;
+use axum::{
+    extract::State,
+    http::{header::CONNECTION, HeaderValue, Version},
+    middleware::map_response_with_state,
+    response::Response,
+    Router,
+};
 use std::{
     future::Future,
     sync::{
@@ -15,6 +21,21 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+// Retire keep-alive connections while the listener is still accepting traffic.
+// Otherwise pooled clients can send the next request just as the socket closes.
+async fn close_on_drain(
+    State(draining): State<Arc<AtomicBool>>,
+    version: Version,
+    mut response: Response,
+) -> Response {
+    if draining.load(Ordering::Acquire) && matches!(version, Version::HTTP_10 | Version::HTTP_11) {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
 /// Keep the listener accepting traffic while the load balancer removes this
 /// replica, then give requests a bounded interval to finish (including SSE).
 pub(crate) async fn serve(
@@ -28,6 +49,7 @@ pub(crate) async fn serve(
     let mut listeners = JoinSet::new();
     let (close, signal) = watch::channel(false);
     let mut launch = |listener, app: Router| {
+        let app = app.layer(map_response_with_state(draining.clone(), close_on_drain));
         let mut signal = signal.clone();
         listeners.spawn(async move {
             axum::serve(listener, app)
@@ -89,18 +111,21 @@ mod tests {
             async move { stopped.await.unwrap() },
         ));
         let url = format!("http://{addr}");
-        assert_eq!(
-            reqwest::get(&url).await.unwrap().text().await.unwrap(),
-            "false"
-        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let before = client.get(&url).send().await.unwrap();
+        assert!(!before.headers().contains_key(CONNECTION));
+        assert_eq!(before.text().await.unwrap(), "false");
         stop.send(()).unwrap();
         while !draining.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            reqwest::get(&url).await.unwrap().text().await.unwrap(),
-            "true"
-        );
+        // The pooled connection gets a final response with an explicit close.
+        // New connections must also be served while endpoints are propagating.
+        for _ in 0..2 {
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.headers()[CONNECTION], "close");
+            assert_eq!(response.text().await.unwrap(), "true");
+        }
         server.await.unwrap().unwrap();
         assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }

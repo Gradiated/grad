@@ -66,6 +66,12 @@ class LiveServer:
             raise RuntimeError(f"live stack failed to start:\n{self.log_tail()}")
         self.info: dict[str, Any] = json.loads(line)
         self.base: str = self.info["base_url"]
+        # AUTH_MODE=none only applies to users. Workers still authenticate on every request.
+        self.trainer_key: str = self.info["trainer_key"]
+        self.worker_env = {
+            "GRAD_SERVER_URL": self.info["worker_url"],
+            "GRAD_WORKER_TOKEN": self.trainer_key,
+        }
 
     def log_tail(self, chars: int = 4000) -> str:
         return self.log_path.read_text(errors="replace")[-chars:]

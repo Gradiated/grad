@@ -436,9 +436,9 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
         return crate::direct::run(
-            &ctx.out,
+            ctx,
             json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
-        );
+        ).await;
     }
     if a.plan {
         return plan(ctx, a.spec, true).await;

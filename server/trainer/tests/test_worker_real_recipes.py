@@ -25,6 +25,7 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.base = self.server.base
         self.worker = TrainerWorker(
             server_url=self.base,
+            api_key=self.server.trainer_key,
             worker_id="real-e2e",
             workdir=self.server.dir / "work",
             heartbeat_interval_s=0.5,

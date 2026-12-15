@@ -1,11 +1,29 @@
 use super::*;
 
+// A lost worker may have applied optimizer updates without saving. Fail its
+// pending operations even if no replacement worker polls this job kind.
+pub(super) async fn expire_leases(tx: &Transaction<'_>) -> Result<()> {
+    let expired = tx
+        .query(
+            "SELECT j.id FROM grad_jobs j JOIN grad_trainers t USING (id)
+         WHERE j.kind='trainer' AND j.status='running' AND j.lease_expires_at<=now()
+         ORDER BY j.lease_expires_at LIMIT 16 FOR UPDATE OF j,t SKIP LOCKED",
+            &[],
+        )
+        .await?;
+    for row in expired {
+        finish(tx, row.try_get(0)?, Some("Trainer worker lease expired.")).await?;
+    }
+    Ok(())
+}
+
 /// Perform bounded housekeeping without blocking work leased by another server.
 /// User operations and worker mutations lock the trainer before its operations.
 impl Store {
     pub async fn maintain_trainers(&self) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        expire_leases(&tx).await?;
         let trainers=tx.query("SELECT t.id,j.status,t.close_seq IS NOT NULL,
             j.status='parked' AND coalesce(t.last_op_at,t.parked_at)<now()-interval '7 days'
             FROM grad_jobs j JOIN grad_trainers t USING(id)

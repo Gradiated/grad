@@ -106,6 +106,9 @@ class LoadedModel:
     model: Any
     tokenizer: Any
     template_revision: str = "qwen3@3"
+    thinking: str = "auto"
+    preserve_thinking: bool = False
+    context_tokens: int | None = None
 
 
 def _extra_allowed_models() -> tuple[str, ...]:
@@ -241,9 +244,22 @@ def generate(
         tools=tools or None,
         add_generation_prompt=True,
         template_revision=loaded.template_revision,
+        thinking=loaded.thinking,
+        enable_thinking=loaded.thinking != "off",
+        preserve_thinking=loaded.preserve_thinking,
     )
     tok = loaded.tokenizer
-    ids = tok.encode(rendered.text, add_special_tokens=False)[-(CONTEXT_TOKENS - max_tokens) :]
+    ids = tok.encode(rendered.text, add_special_tokens=False)
+    if loaded.context_tokens is None:
+        ids = ids[-(CONTEXT_TOKENS - max_tokens) :]
+    else:
+        remaining = loaded.context_tokens - len(ids)
+        if remaining <= 0:
+            raise InferenceRequestError(
+                400, "context_length_exceeded",
+                f"Prompt uses {len(ids)} tokens. Leave space for a reply within the {loaded.context_tokens}-token context.",
+            )
+        max_tokens = min(max_tokens, remaining)
     input_ids = torch.tensor([ids], dtype=torch.long, device=getattr(loaded.model, "device", None))
     sampling = {"do_sample": True, "temperature": temperature, "top_k": 0, "top_p": 1.0} if temperature > 0 else {"do_sample": False}
     torch.manual_seed(seed)
@@ -270,7 +286,7 @@ class Service:
     def __init__(self, store: ModelStore, max_tokens: int = 64, *, local: bool = False) -> None:
         self.local = local
         self.store = store
-        self.max_tokens = max(1, min(max_tokens, CONTEXT_TOKENS // 2))
+        self.max_tokens = max(1, max_tokens if local else min(max_tokens, CONTEXT_TOKENS // 2))
         self.lock = threading.Lock()
 
     def chat(self, body: dict[str, Any], workspace: str | None) -> dict[str, Any]:
@@ -284,7 +300,13 @@ class Service:
             prompt_words = sum(len(message_text(m.get("content")).split()) for m in messages)
             usage, finish = (prompt_words, 1), "stop"
         else:
-            requested = body.get("max_tokens") or body.get("max_completion_tokens") or self.max_tokens
+            requested = body.get("max_tokens")
+            if requested is None:
+                requested = body.get("max_completion_tokens")
+            if requested is None:
+                requested = self.max_tokens
+            if not isinstance(requested, int) or isinstance(requested, bool) or requested <= 0:
+                raise InferenceRequestError(400, "invalid_request", "'max_tokens' must be a positive integer.")
             temperature = body.get("temperature")
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
             try:
@@ -294,7 +316,7 @@ class Service:
                         loaded,
                         messages,
                         tools=tools,
-                        max_tokens=max(1, min(int(requested), self.max_tokens)),
+                        max_tokens=requested if self.local else min(requested, self.max_tokens),
                         temperature=float(temperature) if isinstance(temperature, (int, float)) else 0.0,
                         seed=int(body["seed"]) if isinstance(body.get("seed"), int) else 0,
                     )

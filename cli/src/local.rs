@@ -947,7 +947,7 @@ async fn wait_healthy(ctx: &Ctx, base_url: &str, timeout: Duration) -> CliResult
 }
 
 /// Replace the CLI process so the foreground server owns shutdown and database cleanup.
-pub fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult {
+pub async fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult {
     if ctx.out.json {
         return Err(CliError::usage(
             "The foreground server does not support --json",
@@ -969,7 +969,7 @@ pub fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult
             "The local server needs a free port. Set GRAD_PORT.",
         ));
     }
-    let info = crate::direct::device_info(&ctx.out, device.as_deref())?;
+    let info = crate::direct::device_info(ctx, device.as_deref()).await?;
     let base = url(port);
     let keys = ensure_keys(profile, &base)?;
     set_default_profile_if_unset(profile)?;
@@ -1031,7 +1031,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         "Compose options cannot be used with --native",
                     ));
                 }
-                return self::native(ctx, port, host_device);
+                return self::native(ctx, port, host_device).await;
             }
             if host_device.is_some() && !native_trainer {
                 return Err(CliError::usage(
@@ -1074,13 +1074,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 find_or_install_mprocs(ctx).await?
             };
             let tag = image_tag.as_deref().unwrap_or(DEFAULT_IMAGE_TAG);
-            let mut overrides = vec![write_dev_models_override()?];
+            let overrides = vec![write_dev_models_override()?];
             if native_trainer {
-                // Check the requested device before changing the container worker's job kinds.
-                crate::direct::run(out, json!({"action":"probe", "device":host_device}))?;
-                let path = data_dir()?.join("native-trainer.yml");
-                std::fs::write(&path, "services:\n  grad-trainer:\n    environment:\n      GRAD_WORKER_KINDS: import,dataset\n")?;
-                overrides.push(path);
+                // Keep the Compose CPU fallback online for unsupported recipes and host exits.
+                crate::direct::run(ctx, json!({"action":"probe", "device":host_device})).await?;
             }
             let mut files = compose_files(&args, build, tag)?;
             files.extend(overrides.iter().cloned());
@@ -1230,10 +1227,22 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             let (is_default, made_default) = set_default_profile_if_unset(profile)?;
             if native_trainer {
                 out.note(format!("Grad is running at {base_url}. Ctrl-C stops the host trainer. Use grad local down to stop the stack."));
-                return crate::direct::run(
-                    &ctx.out,
-                    json!({"action":"worker", "device":host_device, "url":base_url, "key":keys.trainer, "s3_port":ports.s3}),
-                );
+                let dir = device::directory(&args)?;
+                std::fs::create_dir_all(&dir)?;
+                let marker = dir.join("generation");
+                let generation = new_key("foreground-");
+                std::fs::write(&marker, &generation)?;
+                // The worker holds the same active lock as the managed Metal worker.
+                // A concurrent local down removes the marker and waits for the lease handoff.
+                let result = crate::direct::run(
+                    ctx,
+                    json!({"action":"worker", "device":host_device, "url":base_url, "key":keys.trainer,
+                           "s3_port":ports.s3, "marker":marker, "generation":generation}),
+                ).await;
+                if std::fs::read_to_string(&marker).is_ok_and(|v| v == generation) {
+                    let _ = std::fs::remove_file(marker);
+                }
+                return result;
             }
             if let Some(mprocs) = mprocs {
                 return run_mprocs(ctx, &mprocs, &running, &args, &files, &env).await;

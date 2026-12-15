@@ -376,7 +376,7 @@ async fn worker(url: String) {
         .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("PORT", addr.port().to_string())
-        .env("GRAD_DATABASE_URL", url)
+        .env("GRAD_DATABASE_URL", &url)
         .env("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&api.key)))
         .env("GRAD_STORAGE_DIR", tmp.path())
         .env("GRAD_LOCAL_WORKER", "1")
@@ -462,7 +462,18 @@ async fn worker(url: String) {
             assert!(final_run["artifact_id"].is_null());
         }
     }
-    // Give the server its normal shutdown path, including coverage output.
+    // Stop the server while a job is still leased. The worker must be able to
+    // give it back immediately instead of waiting for lease expiry on restart.
+    let run = api.post("/v1/runs", &request("drain"), 202).await;
+    let id = run["id"].as_str().unwrap();
+    let path = format!("/v1/runs/{id}");
+    timeout(Duration::from_secs(12), async {
+        while api.get(&path).await["current_step"] != 1 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("drain job was never claimed");
     assert!(!tmp.path().join("database").exists());
     let pid = rustix::process::Pid::from_raw(server.id().unwrap() as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
@@ -471,6 +482,9 @@ async fn worker(url: String) {
         .unwrap()
         .unwrap();
     assert!(status.success());
+    let store = Store::connect(&url).await.unwrap();
+    let job = store.run("local", id).await.unwrap().unwrap();
+    assert_eq!(job["status"], "queued", "{job}");
 }
 
 async fn control(api: &Api) {

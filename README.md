@@ -349,7 +349,7 @@ export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profi
 grad doctor                      # verify the local stack and auth
 ```
 
-Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. The same device options apply to the worker, for example `grad local up --native-trainer --device cuda:1`. Queued plans show automatic placement because the worker claims each job after planning. Compose still handles imports and dataset jobs. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to stop the stack or `grad local up -d` to restore containerized training.
+Use `grad local up --native-trainer` with the bundled stack to run training and interactive sessions in a foreground host process. The same device options apply to the worker, for example `grad local up --native-trainer --device cuda:1`. Queued plans show automatic placement because the worker claims each job after planning. Compose handles imports and dataset jobs and keeps a CPU worker available for unsupported jobs. On Apple Silicon and ROCm, the host worker handles supported SFT jobs and the CPU handles interactive sessions. Ctrl-C stops the host trainer and leaves the stack running. Run `grad local down` to drain the host worker and stop the stack.
 
 Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
 

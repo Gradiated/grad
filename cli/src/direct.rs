@@ -1,14 +1,16 @@
 //! Native execution never needs a Grad profile. Pass recipe contents via stdin.
-use crate::output::{CliError, CliResult, Out};
+use crate::commands::Ctx;
+use crate::output::{CliError, CliResult};
 use grad_runtime::Runtime;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 
 /// Keep the same validated snapshot for preview and execution, even if the source changes.
-fn prepare(out: &Out, args: &mut Value, dir: &Path) -> CliResult {
+async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult {
     let mut request = args["request"].take();
     let dataset = request["dataset"]
         .as_str()
@@ -16,9 +18,10 @@ fn prepare(out: &Out, args: &mut Value, dir: &Path) -> CliResult {
     let path = if dataset.starts_with("hf://") {
         let path = dir.join("dataset.jsonl");
         invoke(
-            out,
+            ctx,
             &json!({"action":"fetch", "dataset":dataset,"path":path,"device":"cpu"}),
-        )?;
+        )
+        .await?;
         path
     } else {
         Path::new(dataset).to_owned()
@@ -44,7 +47,7 @@ fn prepare(out: &Out, args: &mut Value, dir: &Path) -> CliResult {
     Ok(())
 }
 
-fn invoke(out: &Out, request: &Value) -> CliResult<Option<Value>> {
+async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
@@ -58,23 +61,75 @@ fn invoke(out: &Out, request: &Value) -> CliResult<Option<Value>> {
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),
     );
+    // uv prepends its own interpreter to PATH. External conversion tools need
+    // the caller's Python environment, including any installed dependencies.
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("GRAD_TOOL_PATH", path);
+    }
     let foreground = matches!(request["action"].as_str(), Some("worker" | "serve"));
     if !foreground {
         cmd.stdout(Stdio::piped());
     }
-    let mut child = cmd.stdin(Stdio::piped()).spawn().map_err(|e| {
-        CliError::usage(format!(
-            "Cannot start native training. Install uv or check GRAD_TRAINER_PYTHON ({e})"
-        ))
-    })?;
-    let sent = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(request.to_string().as_bytes());
-    let result = child.wait_with_output()?;
+    let mut cmd = tokio::process::Command::from(cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            CliError::usage(format!(
+                "Cannot start native training. Install uv or check GRAD_TRAINER_PYTHON ({e})"
+            ))
+        })?;
+    #[cfg(unix)]
+    let pid = rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap();
+    let runtime = async {
+        let sent = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .await;
+        let result = child.wait_with_output().await?;
+        Ok::<_, std::io::Error>((sent, result))
+    };
+    #[cfg(not(unix))]
+    let (sent, result) = runtime.await?;
+    #[cfg(unix)]
+    let (sent, result) = {
+        use rustix::process::{kill_process, kill_process_group, Signal};
+        tokio::pin!(runtime);
+        let mut shutdown = ctx.shutdown.subscribe();
+        let mut interrupted = None;
+        let result = loop {
+            tokio::select! {
+                result = &mut runtime => break result?,
+                Ok(signal) = shutdown.recv() => {
+                    // uv forwards signals itself. Signalling its entire group sends
+                    // two interrupts, which the worker treats as a forced exit.
+                    if std::env::var_os("GRAD_TRAINER_PYTHON").is_none() {
+                        let _ = kill_process(pid, signal);
+                    } else {
+                        let _ = kill_process_group(pid, signal);
+                    }
+                    interrupted = Some(signal);
+                }
+            }
+        };
+        if let Some(signal) = interrupted {
+            return Err(if foreground && !ctx.out.json {
+                CliError::silent_exit(if signal == Signal::INT { 130 } else { 143 })
+            } else if signal == Signal::INT {
+                CliError::interrupted("interrupted")
+            } else {
+                CliError::new(143, "terminated", "terminated")
+            });
+        }
+        result
+    };
     if !result.status.success() {
-        return Err(if out.json {
+        return Err(if ctx.out.json {
             CliError::general(
                 "runtime_failed",
                 "Native runtime failed. See stderr for details.",
@@ -96,22 +151,24 @@ fn invoke(out: &Out, request: &Value) -> CliResult<Option<Value>> {
     Ok(Some(data))
 }
 
-pub fn device_info(out: &Out, selector: Option<&str>) -> CliResult<Value> {
+pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
     invoke(
-        out,
+        ctx,
         &json!({"action":"device", "device":selector, "plan":true}),
-    )?
+    )
+    .await?
     .filter(|value| value["id"].is_string() && value["name"].is_string())
     .ok_or_else(|| CliError::general("runtime_output", "Missing device information"))
 }
 
-pub fn run(out: &Out, mut request: Value) -> CliResult {
+pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
+    let out = &ctx.out;
     let snapshot;
     if request["action"] == "train" {
         snapshot = tempfile::tempdir()?;
-        prepare(out, &mut request, snapshot.path())?;
+        prepare(ctx, &mut request, snapshot.path()).await?;
     }
-    let Some(data) = invoke(out, &request)? else {
+    let Some(data) = invoke(ctx, &request).await? else {
         return Ok(());
     };
     if let Some(config) = data.get("resolved_config") {

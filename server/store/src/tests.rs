@@ -970,6 +970,7 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     );
     let req = json!({"worker_id":"w","worker_key":"key","lease_seconds":120});
     let mut portable = req.clone();
+    portable["worker_id"] = json!("portable-worker");
     portable["capabilities"] = json!(["portable_sft_v1", "dataset_provider_snapshots"]);
     for models in ["", "other"] {
         let restricted = s.clone().with_portable_models(models);
@@ -1014,10 +1015,25 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     let retry = replica.claim_training(&req).await.unwrap().unwrap();
     assert_eq!(retry["id"], run["id"]);
     assert_eq!(retry["attempt"], 2);
+    let replay = s.claim_training(&req).await.unwrap().unwrap();
+    assert_eq!(replay["id"], retry["id"]);
+    assert_eq!(replay["attempt"], retry["attempt"]);
+    assert_eq!(
+        s.run("a", run["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()["last_interruption"]["reason"],
+        "lease_lost"
+    );
     assert_eq!(
         s.claim_import(&req).await.unwrap().unwrap()["id"],
         first["id"]
     );
+    let replay = replica.claim_import(&req).await.unwrap().unwrap();
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["attempt"], 1);
+    let mut req = req;
+    req["worker_id"] = json!("next-worker");
     // The older queued import in a waits for b's first turn even though a
     // remains under its running cap. Jobs from other pools do not count.
     let second = s.queue_import("a", &payload, None).await.unwrap();
@@ -1027,10 +1043,12 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         replica.claim_import(&req).await.unwrap().unwrap()["id"],
         later["id"]
     );
+    req["worker_id"] = json!("third-worker");
     assert_eq!(
         s.claim_import(&req).await.unwrap().unwrap()["id"],
         second["id"]
     );
+    req["worker_id"] = json!("fourth-worker");
     assert!(replica.claim_import(&req).await.unwrap().is_none());
     let snap = s.metrics_snapshot(false).await.unwrap();
     assert_eq!(snap.kinds["train"].over_limit, 1);
@@ -1114,5 +1132,65 @@ async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
     assert_eq!(updated["record_count"], 2);
     assert!(s.delete_dataset("a", "queued").await.unwrap());
     assert!(s.delete_dataset("a", "running").await.unwrap());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_cpu_defers_only_to_compatible_accelerators() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    db.store.migrate().await.unwrap();
+    let s = db.store.clone().with_portable_models("tiny");
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let cpu = json!({"worker_id":"cpu","worker_key":"key","lease_seconds":120,
+        "device":"cpu","capabilities":["local_cpu_fallback"]});
+    let gpu = json!({"worker_id":"gpu","worker_key":"key","lease_seconds":120,
+        "gpu":{"memory_gb":16},"capabilities":["portable_sft_v1"]});
+    s.observe_accelerator(
+        "gpu",
+        &["train".into()],
+        16.,
+        true,
+        Some(vec!["sft".into()]),
+    );
+    s.touch_accelerator("gpu");
+    let mut small = plan("eligible");
+    small["min_gpu_memory_gb"] = json!(4);
+    let first = s.create_run("a", &ds, &small, None, None).await.unwrap();
+    assert!(s.claim_training(&cpu).await.unwrap().is_none());
+    let mut restricted = small.clone();
+    restricted["resolved_config"]["model"] = json!("unsupported");
+    let other = s
+        .create_run("a", &ds, &restricted, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.claim_training(&cpu).await.unwrap().unwrap()["id"],
+        other["id"]
+    );
+    assert_eq!(
+        s.claim_training(&gpu).await.unwrap().unwrap()["id"],
+        first["id"]
+    );
+    let mut another = cpu.clone();
+    another["worker_id"] = json!("cpu-2");
+    let mut large = plan("large");
+    large["min_gpu_memory_gb"] = json!(12);
+    s.create_run("a", &ds, &large, None, None).await.unwrap();
+    assert!(s.claim_training(&another).await.unwrap().is_none());
+    let last = s.create_run("a", &ds, &small, None, None).await.unwrap();
+    assert_eq!(
+        s.claim_training(&another).await.unwrap().unwrap()["id"],
+        last["id"]
+    );
     db.cleanup().await;
 }

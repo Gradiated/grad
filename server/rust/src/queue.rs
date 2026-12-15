@@ -86,7 +86,7 @@ async fn claim(
             .unwrap_or(json!(["train", "import"])),
     )
     .map_err(|_| Problem::invalid("Invalid worker kinds."))?;
-    let allowed: Vec<_> = kinds.into_iter().filter(|k| w.kinds.contains(k)).collect();
+    let mut allowed: Vec<_> = kinds.into_iter().filter(|k| w.kinds.contains(k)).collect();
     if allowed.is_empty() {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
@@ -95,7 +95,20 @@ async fn claim(
             "No requested kind is allowed.",
         ));
     }
+    let worker_id = body["worker_id"].as_str().ok_or_else(Problem::internal)?;
     let portable = grad_store::queue::portable(&body);
+    if let Some(memory) = body["gpu"]["memory_gb"].as_f64() {
+        let recipes = serde_json::from_value(body["recipes"].clone())
+            .map_err(|_| Problem::invalid("Invalid worker recipes."))?;
+        s.store
+            .observe_accelerator(worker_id, &allowed, memory, portable, recipes);
+    }
+    // A retry must recover its held lease even if an earlier kind now has work.
+    if allowed.len() > 1 {
+        if let Some(kind) = s.store.held_kind(worker_id, &w.key, &allowed).await? {
+            allowed.retain(|k| *k == kind);
+        }
+    }
     let mut job = None;
     for kind in allowed {
         if portable && !matches!(kind.as_str(), "train" | "import" | "dataset") {
@@ -173,6 +186,9 @@ async fn heartbeat(
         "import" => s.store.import_heartbeat(&id, &req).await?,
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
+    if let Some(worker) = req["worker_id"].as_str() {
+        s.store.touch_accelerator(worker);
+    }
     if s.billing.enabled() && matches!(kind, "trainer" | "train") && result["should_stop"] != true {
         let ws = s.store.billing_workspace(&id).await?;
         if !s.billing.can_continue(&ws).await {

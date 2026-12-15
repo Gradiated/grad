@@ -97,19 +97,29 @@ impl Store {
         tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
               worker_key=NULL,worker_id=NULL,last_error='Import worker lease expired'
             WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now()",&[]).await?;
-        let Some(id) = self.candidate(&tx, crate::limits::Pool::Import).await? else {
-            tx.commit().await?;
-            return Ok(None);
+        let worker = text(req, "worker_id")?;
+        let key = text(req, "worker_key")?;
+        let held = crate::queue::held_job(&tx, "import", worker, key).await?;
+        let replay = held.is_some();
+        let id = match held {
+            Some(id) => id,
+            None => {
+                let Some(id) = self.candidate(&tx, crate::limits::Pool::Import).await? else {
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                id
+            }
         };
         // Pin the readable version per attempt, including retries. Keep it
         // outside the public source descriptor and any continuation job.
-        let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+1,worker_id=$1,worker_key=$2,
-              payload=CASE WHEN payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
+        let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
+              payload=CASE WHEN NOT $5 AND payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
                 'source_version',(SELECT ready_version FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id))
                 ELSE payload END,
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
              WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
-             &[&text(req,"worker_id")?,&text(req,"worker_key")?,&lease,&id]).await?;
+             &[&worker,&key,&lease,&id,&replay]).await?;
         tx.commit().await?;
         let id: &str = row.try_get(0)?;
         let ws: &str = row.try_get(1)?;

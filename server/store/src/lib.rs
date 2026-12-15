@@ -8,6 +8,7 @@ pub mod internal;
 mod limits;
 mod media;
 pub mod metrics;
+mod placement;
 pub use limits::QueueLimits;
 mod objects;
 pub mod queue;
@@ -91,6 +92,7 @@ pub struct Store {
     limits: QueueLimits,
     portable_models: Vec<String>,
     rejections: limits::Rejections,
+    accelerators: placement::Accelerators,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
 }
@@ -108,6 +110,7 @@ impl Store {
             limits: QueueLimits::default(),
             portable_models: vec!["test/tiny-qwen3".into()],
             rejections: Default::default(),
+            accelerators: Default::default(),
             blob_dir: None,
             objects: None,
         })

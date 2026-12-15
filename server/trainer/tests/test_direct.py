@@ -1,15 +1,16 @@
 """Contract checks for the CLI's direct runtime and artifact exports."""
 
-import os
 import io
 import json
+import os
+import subprocess
 import sys
-import types
 import tarfile
+import types
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from helpers import TempDirCase
+from helpers import TempDirCase, TorchCase
 
 from grad_trainer.bundles import bundle_run, read_artifact_bundle
 from grad_trainer import direct, placement
@@ -74,13 +75,15 @@ class DirectTests(TempDirCase):
 
     def test_ollama_uses_explicit_quantization(self):
         def run(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["PATH"], "/caller/bin")
             if cmd[0] == "llama-quantize":
                 self.assertEqual(cmd[-1], "Q5_K_M")
                 Path(cmd[2]).write_bytes(b"converted")
 
         with (
+            patch.dict(os.environ, {"GRAD_TOOL_PATH": "/caller/bin"}),
             patch("grad_trainer.exporter.merged_hf"),
-            patch("shutil.which", side_effect=lambda name: name),
+            patch("shutil.which", side_effect=lambda name, **_: name),
             patch("subprocess.run", side_effect=run),
         ):
             out = self.root / "ollama"
@@ -104,9 +107,8 @@ class DirectTests(TempDirCase):
             patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "cpu"}),
             patch.dict(sys.modules, {"huggingface_hub": hub}),
             patch("sys.stdin", io.StringIO(json.dumps(request))),
-            patch("sys.stdout", io.StringIO()),
         ):
-            direct.main()
+            direct._run(io.StringIO())
         api.create_repo.assert_called_once_with(repo_id="owner/new", private=True, exist_ok=False)
         api.upload_folder.assert_called_once_with(repo_id="owner/new", folder_path=str(out))
         self.assertFalse((out / "eval_report.json").exists())
@@ -120,6 +122,116 @@ class DirectTests(TempDirCase):
             direct.fetch("hf://owner/data@rev", path)
             self.assertEqual(json.loads(path.read_text()), {"prompt": "test", "messages": [{"role": "user"}]})
         load.assert_called_once_with("owner/data", revision="rev", split="train")
+
+    def test_native_stdout_cannot_corrupt_protocol_and_allocator_precedes_device_probe(self):
+        code = """
+import os
+from grad_trainer import direct
+
+def probe(_):
+    assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == direct.ALLOC_CONF
+    os.write(1, b"native diagnostic")
+    return direct.Device("cpu", "test")
+
+direct.resolve_device = probe
+direct.main()
+"""
+        env = os.environ.copy()
+        env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=Path(direct.__file__).parents[1], env=env,
+            text=True, capture_output=True, input='{"action":"device"}', check=True,
+        )
+        self.assertEqual(json.loads(result.stdout)["name"], "test")
+        self.assertIn("native diagnostic", result.stderr)
+
+    def test_native_worker_registers_for_local_drain(self):
+        request = {
+            "action": "worker", "url": "http://localhost", "key": "fixture",
+            "s3_port": 9000, "marker": "test/generation", "generation": "fixture-generation",
+        }
+
+        def check():
+            self.assertEqual(os.environ["GRAD_LOCAL_WORKER_MARKER"], "test/generation")
+            self.assertEqual(os.environ["GRAD_LOCAL_WORKER_GENERATION"], "fixture-generation")
+            self.assertEqual(os.environ["PYTORCH_CUDA_ALLOC_CONF"], "caller-override")
+
+        with (
+            patch.dict(os.environ, {"GRAD_TRAINER_DEVICE": "cpu", "PYTORCH_CUDA_ALLOC_CONF": "caller-override"}),
+            patch("grad_trainer.worker.main", side_effect=check) as worker,
+            patch("sys.stderr", io.StringIO()),
+            patch("sys.stdin", io.StringIO(json.dumps(request))),
+        ):
+            direct._run(io.StringIO())
+        worker.assert_called_once()
+
+
+class ServingTests(TorchCase):
+    def test_adapter_loads_the_bundle_revision_even_after_the_catalog_pin_changes(self):
+        from grad_trainer.exporter import load_adapter
+
+        revision = "a" * 40
+        folder = self.tmpdir()
+        snapshot = folder / "snapshots" / revision
+        snapshot.mkdir(parents=True)
+        repo = "Qwen/Qwen3.5-2B"
+        manifest = {"base_model": repo.lower(), "base_model_revision": revision}
+        (folder / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": repo}))
+        with (
+            patch.dict(os.environ, {"GRAD_MODEL_PATHS": "", "GRAD_MODELS_MIRROR": "", "HF_HUB_OFFLINE": "1"}),
+            patch("huggingface_hub.snapshot_download", return_value=str(snapshot)) as download,
+            patch("grad_trainer.backends.torch_common.load_causal_lm"),
+            patch("grad_trainer.backends.torch_common.load_tokenizer"),
+            patch("peft.PeftModel.from_pretrained"),
+        ):
+            _, _, resolved = load_adapter(manifest, folder)
+            self.assertEqual(resolved.path, snapshot)
+            self.assertEqual(download.call_args.args[0], repo)
+            self.assertEqual(download.call_args.kwargs["revision"], revision)
+            self.assertTrue(download.call_args.kwargs["local_files_only"])
+
+    def test_local_serving_uses_bundle_prompt_settings_and_real_context(self):
+        import torch
+        from grad_trainer import dev_inference, exporter
+
+        manifest = {
+            "format": "merged_safetensors", "base_model": "google/gemma-4-e2b-it",
+            "base_model_repo": "google/gemma-4-E2B-it", "base_model_revision": None,
+            "thinking": "off", "preserve_thinking": True,
+        }
+        model = Mock(device="cpu", config=types.SimpleNamespace(max_position_embeddings=4096))
+        model.eval.return_value = model
+        model.generate.return_value = torch.ones((1, 2001), dtype=torch.long)
+        tokenizer = Mock(eos_token_id=2, pad_token_id=0)
+        tokenizer.encode.return_value = [1] * 2000
+        with (
+            patch("grad_trainer.exporter.unpack", return_value=manifest),
+            patch("grad_trainer.backends.torch_common.load_causal_lm", return_value=model),
+            patch("grad_trainer.backends.torch_common.load_tokenizer", return_value=tokenizer),
+            patch("grad_trainer.dev_inference.make_handler") as handler,
+            patch("grad_trainer.exporter.ThreadingHTTPServer"),
+            patch("sys.stderr", io.StringIO()),
+            patch("grad_trainer.templates.render_chat") as render,
+        ):
+            exporter.serve(Path("model.grad.tar.gz"), 8000)
+            service = handler.call_args.args[0]
+            request = {"model": "local", "messages": [{"role": "user", "content": "test"}], "max_tokens": 1536}
+            response = service.chat(request, None)
+            self.assertEqual(response["usage"]["prompt_tokens"], 2000)
+            self.assertEqual(model.generate.call_args.kwargs["max_new_tokens"], 1536)
+            self.assertEqual(render.call_args.kwargs["template_revision"], "gemma4-e@1")
+            self.assertFalse(render.call_args.kwargs["enable_thinking"])
+            self.assertTrue(render.call_args.kwargs["preserve_thinking"])
+            service.chat(dict(request, max_tokens=None), None)
+            self.assertEqual(model.generate.call_args.kwargs["max_new_tokens"], 1024)
+            with self.assertRaises(dev_inference.InferenceRequestError):
+                service.chat(dict(request, max_tokens=-1), None)
+            service.chat(dict(request, max_tokens=5000), None)
+            self.assertEqual(model.generate.call_args.kwargs["max_new_tokens"], 2096)
+            tokenizer.encode.return_value = [1] * 4096
+            with self.assertRaises(dev_inference.InferenceRequestError) as error:
+                service.chat(request, None)
+            self.assertEqual(error.exception.code, "context_length_exceeded")
 
 
 class PlacementTests(TempDirCase):

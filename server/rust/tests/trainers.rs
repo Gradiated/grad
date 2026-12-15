@@ -169,6 +169,22 @@ async fn exercise(url: String) {
         )
         .await;
     assert_eq!(job["job"]["trainer"]["id"], id);
+    // A lost claim response can send the retry to another replica.
+    let replay: Value = api
+        .client
+        .post(format!("{peer}/trainer-jobs/claim"))
+        .bearer_auth(&api.worker)
+        .json(&json!({"worker_id":"cpu-test","kinds":["train","trainer"],"device":"cpu"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay["job"]["id"], id);
+    assert_eq!(replay["job"]["attempt"], job["job"]["attempt"]);
     assert_eq!(
         api.worker(&format!("{w}/heartbeat"), json!({}), 200).await["should_stop"],
         false
@@ -318,6 +334,7 @@ async fn exercise(url: String) {
         "closed"
     );
     assert_eq!(api.get(&t).await["status"], "closed");
+    lost_before_first_save(&api, &url).await;
     checkpoint_lifecycle(&api, &sdk).await;
     multimodal_sampling(&api, &url, tmp.path()).await;
     promote_run_checkpoint(&api, &url).await;
@@ -527,6 +544,54 @@ async fn upload(api: &Api, worker: &str, attempt: i32, kind: &str, bytes: &'stat
         .unwrap();
     assert!(response.status().is_success());
     digest
+}
+
+async fn lost_before_first_save(api: &Api, url: &str) {
+    let trainer = api
+        .user(
+            "/trainers",
+            json!({"model":"test/tiny-qwen3","max_cost_usd":1.}),
+            202,
+        )
+        .await;
+    let id = trainer["id"].as_str().unwrap();
+    let op = api
+        .user(
+            &format!("/trainers/{id}/optim_step"),
+            json!({"seq":1,"lr":"auto"}),
+            202,
+        )
+        .await;
+    let job = api
+        .worker("/trainer-jobs/claim", json!({"kinds":["trainer"]}), 200)
+        .await;
+    assert_eq!(job["job"]["id"], id);
+    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.execute(
+        "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let store = grad_store::Store::connect(url).await.unwrap();
+    store.maintain_trainers().await.unwrap();
+    assert_eq!(
+        api.get(&format!("/trainers/{id}")).await["status"],
+        "failed"
+    );
+    let op_id = op["id"].as_str().unwrap();
+    let failed = api.get(&format!("/trainers/{id}/ops/{op_id}")).await;
+    assert_eq!(failed["status"], "failed");
+    let error = &failed["error"];
+    assert_eq!(error["code"], "trainer_lost");
+    assert_eq!(error.get("checkpoint_id"), Some(&Value::Null));
+    assert_eq!(error["step"], 0);
+    assert_eq!(error["last_applied_seq"], 0);
+    api.worker(&format!("/trainer-jobs/{id}/heartbeat"), json!({}), 409)
+        .await;
 }
 
 async fn checkpoint_lifecycle(api: &Api, sdk: &grad::Client) {

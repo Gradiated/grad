@@ -79,9 +79,9 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                 .await?;
         }
         return crate::direct::run(
-            &ctx.out,
+            ctx,
             serde_json::json!({"action":"export","bundle":bundle,"format":format,"output":output,"quant":quant,"push_to":push_to}),
-        );
+        ).await;
     }
     let c = ctx.client().await?;
     let out = &ctx.out;

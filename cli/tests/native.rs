@@ -147,3 +147,46 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
         String::from_utf8_lossy(&nf4.stderr)
     );
 }
+
+#[test]
+fn cli_waits_for_the_runtime_to_drain_on_interrupt_and_termination() {
+    use rustix::process::{kill_process, Pid, Signal};
+    use std::time::{Duration, Instant};
+    for (signal, code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = home.path().join("runtime");
+        fs::write(
+            &runtime,
+            r#"#!/usr/bin/env python3
+import json, pathlib, signal, sys, time
+assert json.load(sys.stdin)["action"] == "serve"
+def stop(number, frame):
+    time.sleep(0.2)
+    pathlib.Path("drained").write_text(str(number))
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+pathlib.Path("ready").touch()
+signal.alarm(10)
+while True:
+    signal.pause()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = grad(&home)
+            .args(["serve", "model.grad.tar.gz"])
+            .env("GRAD_TRAINER_PYTHON", runtime)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !home.path().join("ready").exists() {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        let received = fs::read_to_string(home.path().join("drained")).unwrap();
+        assert_eq!(received, (code - 128).to_string());
+    }
+}

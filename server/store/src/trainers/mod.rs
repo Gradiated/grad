@@ -28,8 +28,40 @@ async fn lock(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<Value> {
 }
 
 async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<()> {
+    let (last_error, error) = if let Some(reason) = failed {
+        // Only a saved state can be resumed. The trainer may already have
+        // applied later operations when the worker lost its lease.
+        let row = tx.query_one(
+            "SELECT a.id, coalesce(a.step,0), coalesce(a.trainer_seq,0)
+             FROM grad_trainers t JOIN grad_jobs j USING (id)
+             LEFT JOIN grad_artifacts a ON a.id=t.state_checkpoint_id AND a.workspace_id=j.workspace_id
+                 AND a.kind='checkpoint' AND a.expired_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>now())
+             WHERE t.id=$1",
+            &[&id],
+        ).await?;
+        let checkpoint: Option<&str> = row.try_get(0)?;
+        let step: i32 = row.try_get(1)?;
+        let seq: i32 = row.try_get(2)?;
+        let message = match checkpoint {
+            Some(ckpt) => format!("{reason} Resume from checkpoint '{ckpt}' (step {step}) using from_checkpoint. Operations after it were lost."),
+            None => format!("{reason} No saved state is available. Create a new trainer."),
+        };
+        let error = json!({
+            "code": "trainer_lost",
+            "message": message,
+            "checkpoint_id": checkpoint,
+            "step": step,
+            "last_applied_seq": seq,
+        });
+        (Some(message), error)
+    } else {
+        (
+            None,
+            json!({"code":"trainer_closed", "message":"The trainer was closed."}),
+        )
+    };
     tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2::text IS NULL THEN 'completed' ELSE 'failed' END,
-      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1",&[&id,&failed]).await?;
+      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1",&[&id,&last_error]).await?;
     tx.execute(
         "UPDATE grad_trainers SET close_seq=next_seq,closed_at=now(),ready_ms=ready_ms+
         greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",
@@ -37,7 +69,6 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
     )
     .await?;
     tx.execute("UPDATE grad_trainer_snapshots SET status='released',released_at=now() WHERE trainer_id=$1 AND status!='released'",&[&id]).await?;
-    let error = json!({"code":if failed.is_some() {"trainer_lost"} else {"trainer_closed"},"message":failed.unwrap_or("The trainer was closed.")});
     tx.execute("UPDATE grad_trainer_ops SET status='failed',finished_at=now(),error=$2 WHERE trainer_id=$1 AND status IN ('queued','running')",&[&id,&error]).await?;
     Ok(())
 }

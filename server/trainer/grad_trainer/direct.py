@@ -6,11 +6,13 @@ import contextlib
 from dataclasses import asdict
 import json
 import os
+import signal
 from pathlib import Path
 import sys
 import tempfile
 from uuid import uuid4
 
+from .gpu import ALLOC_CONF
 from .placement import Device, resolve_device
 
 
@@ -105,8 +107,22 @@ def train(args: dict, device: Device, stdout) -> dict:
 
 
 def main():
+    # Unwind temporary export and serving directories on supervisor shutdown.
+    # A worker installs its own lease handoff handlers once it starts polling.
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    # Keep the protocol stream private. Native libraries and subprocesses can
+    # write directly to fd 1, bypassing Python's redirect_stdout.
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as stdout:
+        os.dup2(2, 1)
+        _run(stdout)
+
+
+def _run(stdout):
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
     args = json.load(sys.stdin)
-    stdout = sys.stdout
     try:
         with contextlib.redirect_stdout(sys.stderr):
             if args["action"] == "fetch":
@@ -135,6 +151,11 @@ def main():
                     GRAD_SERVER_URL=args["url"], GRAD_WORKER_TOKEN=args.pop("key"), GRAD_WORKER_KINDS="train,trainer",
                     GRAD_LOCAL_STORAGE_PORT=str(args["s3_port"]),
                 )
+                if args.get("marker"):
+                    os.environ.update(
+                        GRAD_LOCAL_WORKER_MARKER=args["marker"],
+                        GRAD_LOCAL_WORKER_GENERATION=args["generation"],
+                    )
                 print(f"Host trainer on {device.id} · {device.name}", file=sys.stderr)
                 return worker.main()
             if args["action"] in ("train", "execute"):
@@ -156,7 +177,7 @@ def main():
                     api.create_repo(repo_id=repo, private=True, exist_ok=False)
                     api.upload_folder(repo_id=repo, folder_path=result["export"])
                     result["repo"] = repo
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2), file=stdout)
     except KeyboardInterrupt:
         sys.exit(130)
     except Exception as error:

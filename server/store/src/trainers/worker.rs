@@ -47,36 +47,54 @@ impl Store {
         };
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        // Never replay optimizer updates when a worker disappears without saving.
-        for row in tx.query("SELECT id FROM grad_jobs WHERE kind='trainer' AND status='running' AND lease_expires_at<=now() FOR UPDATE SKIP LOCKED LIMIT 16",&[]).await? {
-            finish(&tx,row.try_get(0)?,Some("Trainer lease expired before the worker saved its state.")).await?;
-        }
-        let Some(candidate) = self
-            .candidate(&tx, crate::limits::Pool::Trainer { memory })
-            .await?
-        else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let id = candidate.as_str();
-        if tx
-            .query_opt(
-                "SELECT FROM grad_trainers WHERE id=$1 FOR UPDATE SKIP LOCKED",
+        maintenance::expire_leases(&tx).await?;
+        let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
+            // Retry after a lost response. Keep the attempt, ready state and pending ops.
+            tx.execute(
+                "UPDATE grad_jobs SET lease_seconds=$2,
+                 lease_expires_at=now()+$2::int*interval '1 second',updated_at=now() WHERE id=$1",
+                &[&id, &seconds],
+            )
+            .await?;
+            id
+        } else {
+            let Some(id) = self
+                .candidate(
+                    &tx,
+                    crate::limits::Pool::Trainer {
+                        memory,
+                        fallback: crate::placement::fallback(request),
+                    },
+                )
+                .await?
+            else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            if tx
+                .query_opt(
+                    "SELECT FROM grad_trainers WHERE id=$1 FOR UPDATE SKIP LOCKED",
+                    &[&id],
+                )
+                .await?
+                .is_none()
+            {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
+                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1",
+                &[&id,&worker,&key,&seconds],
+            ).await?;
+            tx.execute(
+                "UPDATE grad_trainers SET parked_at=NULL WHERE id=$1",
                 &[&id],
             )
-            .await?
-            .is_none()
-        {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        tx.execute("UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
-          lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1",&[&id,&worker,&key,&seconds]).await?;
-        tx.execute(
-            "UPDATE grad_trainers SET parked_at=NULL WHERE id=$1",
-            &[&id],
-        )
-        .await?;
+            .await?;
+            id
+        };
+        let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
         if row.try_get::<_, bool>(1)? {

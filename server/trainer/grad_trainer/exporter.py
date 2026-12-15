@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import shutil
@@ -29,7 +30,7 @@ def load_adapter(manifest, files):
     from .backends import torch_common as tc
     from .models import resolve_model
 
-    resolved = resolve_model(manifest["base_model"])
+    resolved = resolve_model(manifest["base_model"], revision=manifest.get("base_model_revision"))
     config = json.loads((files / "adapter_config.json").read_text())
     if resolved.repo != config["base_model_name_or_path"] or (
         manifest.get("base_model_revision") and resolved.revision != manifest["base_model_revision"]
@@ -70,16 +71,19 @@ def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> st
         elif fmt == "merged_hf":
             merged_hf(files, manifest, dest)
         elif fmt in ("gguf", "ollama"):
-            converter = shutil.which("convert_hf_to_gguf.py")
-            quantizer = shutil.which("llama-quantize")
+            env = os.environ.copy()
+            if "GRAD_TOOL_PATH" in env:
+                env["PATH"] = env.pop("GRAD_TOOL_PATH")
+            converter = shutil.which("convert_hf_to_gguf.py", path=env.get("PATH"))
+            quantizer = shutil.which("llama-quantize", path=env.get("PATH"))
             if not converter or not quantizer:
                 raise ValueError("Install llama.cpp and put convert_hf_to_gguf.py and llama-quantize on PATH")
             hf, fp16 = Path(tmp) / "hf", Path(tmp) / "fp16.gguf"
             merged_hf(files, manifest, hf)
             dest.mkdir()
-            subprocess.run([converter, hf, "--outfile", fp16, "--outtype", "f16"], check=True, stdout=sys.stderr)
+            subprocess.run([converter, hf, "--outfile", fp16, "--outtype", "f16"], check=True, stdout=sys.stderr, env=env)
             subprocess.run(
-                [quantizer, fp16, dest / "model.gguf", (quant or "q4_k_m").upper()], check=True, stdout=sys.stderr
+                [quantizer, fp16, dest / "model.gguf", (quant or "q4_k_m").upper()], check=True, stdout=sys.stderr, env=env
             )
             if fmt == "ollama":
                 (dest / "Modelfile").write_text("FROM ./model.gguf\n")
@@ -91,6 +95,7 @@ def export(bundle: Path, fmt: str, output: Path, quant: str | None = None) -> st
 
 def serve(bundle: Path, port: int):
     from . import dev_inference as inference
+    from .backends import torch_common as tc
 
     with tempfile.TemporaryDirectory() as tmp:
         files = Path(tmp) / "files"
@@ -98,11 +103,10 @@ def serve(bundle: Path, port: int):
         if manifest["format"] == "peft_lora":
             model, tokenizer, resolved = load_adapter(manifest, files)
         else:
-            from .models import ResolvedModel, BUILTIN_MODELS
-            from .backends import torch_common as tc
+            from .models import ResolvedModel, _lookup_catalog
 
             base = manifest["base_model"]
-            catalog = BUILTIN_MODELS.get(base)
+            catalog = _lookup_catalog(base.lower())
             resolved = ResolvedModel(
                 base,
                 files,
@@ -116,7 +120,12 @@ def serve(bundle: Path, port: int):
             tokenizer = tc.load_tokenizer(resolved)
         model.config.use_cache = True
         loaded = inference.LoadedModel(
-            model.eval(), tokenizer, manifest.get("template_revision") or resolved.template_revision
+            model.eval(),
+            tokenizer,
+            manifest.get("template_revision") or resolved.template_revision,
+            thinking=manifest.get("thinking") or "auto",
+            preserve_thinking=manifest.get("preserve_thinking", False),
+            context_tokens=tc.text_max_len(model.config),
         )
 
         class LocalStore:
@@ -125,7 +134,7 @@ def serve(bundle: Path, port: int):
                     raise inference.InferenceRequestError(404, "model_not_found", "Use model 'local'")
                 return loaded
 
-        service = inference.Service(LocalStore(), local=True)
+        service = inference.Service(LocalStore(), max_tokens=1024, local=True)
         with ThreadingHTTPServer(("127.0.0.1", port), inference.make_handler(service)) as server:
             print(f"Serving model 'local' at http://127.0.0.1:{server.server_port}/v1", file=sys.stderr)
             server.serve_forever()

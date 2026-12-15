@@ -42,12 +42,14 @@ pub(crate) enum Pool<'a> {
         portable_models: Option<&'a [String]>,
         recipes: Option<&'a [String]>,
         memory: Option<f64>,
+        fallback: bool,
     },
     LocalTrain,
     Import,
     Eval,
     Trainer {
         memory: Option<f64>,
+        fallback: bool,
     },
 }
 
@@ -122,7 +124,13 @@ impl Store {
             Pool::LocalTrain => ("train", self.limits.train, None, None),
             Pool::Import => ("import", self.limits.import, None, None),
             Pool::Eval => ("eval", self.limits.eval, None, None),
-            Pool::Trainer { memory } => ("trainer", self.limits.trainer, None, memory),
+            Pool::Trainer { memory, .. } => ("trainer", self.limits.trainer, None, memory),
+        };
+        let gpus = match pool {
+            Pool::Train { fallback: true, .. } | Pool::Trainer { fallback: true, .. } => {
+                self.compatible_gpus(kind)
+            }
+            _ => json!([]),
         };
         // A poll with no eligible work (including a saturated workspace)
         // must never wait for the claim lock. Re-evaluate the exact same
@@ -136,8 +144,15 @@ impl Store {
             include_str!("candidate.sql"),
             " FOR UPDATE OF j SKIP LOCKED"
         );
-        let params: &[&(dyn ToSql + Sync)] =
-            &[&kind, &cap, &recipes, &memory, &local, &portable_models];
+        let params: &[&(dyn ToSql + Sync)] = &[
+            &kind,
+            &cap,
+            &recipes,
+            &memory,
+            &local,
+            &portable_models,
+            &gpus,
+        ];
         if tx.query_opt(LOCK, params).await?.is_none() {
             return Ok(None);
         }

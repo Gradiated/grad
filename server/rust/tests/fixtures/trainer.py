@@ -5,8 +5,10 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -53,6 +55,14 @@ while True:
     plan = call(job["dataset"]["download_url"])
     assert plan["base"] or plan["deltas"]
     name = job["run"]["name"]
+    if name == "drain":
+        stopping = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+        call(path + "/progress", attempt=attempt, metric={"step": 1, "loss": 0.125, "tokens": 8})
+        assert stopping.wait(timeout=12)
+        # This must reach the server before it closes the worker API.
+        call(path + "/complete", attempt=attempt, status="abandoned", reason="compute_reclaimed")
+        break
     if name == "malformed":
         try:
             call(path + "/progress", attempt=attempt, metric={"step": "invalid"})

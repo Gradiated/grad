@@ -120,7 +120,7 @@ async fn serve_until(
     if config.public_url.is_none() && !addr.ip().is_unspecified() {
         config.public_url = Some(format!("http://{addr}"));
     }
-    let _executor = config
+    let executor = config
         .worker
         .then(|| executor::start(store.clone(), &mut config, addr))
         .transpose()?;
@@ -129,6 +129,16 @@ async fn serve_until(
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
     let (app, internal) = router(store.clone(), config, &origins)?;
     let (app, metrics) = metrics::attach(app, store)?;
+    // Keep the worker API online until the embedded trainer has checkpointed
+    // and returned its lease. The listener then finishes its normal drain.
+    let retiring = draining.clone();
+    let shutdown = async move {
+        shutdown.await;
+        if let Some(executor) = executor {
+            retiring.store(true, std::sync::atomic::Ordering::Release);
+            executor.drain().await;
+        }
+    };
     listeners::serve(
         (listener, app),
         [("internal", internal), ("metrics", metrics)],
