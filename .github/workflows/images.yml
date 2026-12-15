@@ -65,6 +65,13 @@ on:
 
 permissions: {}
 
+# Queue before native compilation so cache timing cannot reorder publishes.
+# Keep pending pushes because a later push may omit the GPU images. A cache
+# recovery does not publish and can run alongside the regular main build.
+concurrency:
+  group: images-${{ inputs.cache_release && 'recovery' || 'publish' }}-${{ github.ref }}
+  queue: max
+
 jobs:
   plan:
     name: Pick the images to build
@@ -156,18 +163,14 @@ jobs:
   build:
     name: ${{ matrix.image }}${{ matrix.suffix }}
     needs: [plan, server-arm64]
+    # The cache is optional even if the native runner times out.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.image == 'grad-server' && 120 || startsWith(matrix.suffix, '-') && 90 || 60 }}
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
       packages: write
-    # One build per image at a time. On main only the newest commit matters: a newer push
-    # replaces the build still waiting, never the one running (main gets pushes every few
-    # minutes, so cancelling would starve the slow arm64 builds).
-    concurrency:
-      group: images-${{ github.ref }}-${{ matrix.image }}${{ matrix.suffix }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

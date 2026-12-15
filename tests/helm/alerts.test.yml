@@ -24,6 +24,17 @@ tests:
       - eval_time: 24m
         alertname: GradUsageBacklogIncomplete
 
+  # Retired replicas do not keep the warning active after a rollout.
+  - interval: 1m
+    input_series:
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="old"}'
+        values: '0x2 stale'
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="new"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: GradUsageBacklogIncomplete
+
   # Train jobs queued (seen by both replicas), no train worker online: one alert, not one per replica.
   - interval: 1m
     input_series:
