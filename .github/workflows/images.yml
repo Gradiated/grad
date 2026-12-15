@@ -24,6 +24,11 @@ on:
       - server/rust/**
       - server/store/**
       - core/**
+      - cli/**
+      - sdks/rust/**
+      - sdks/python/grad/validators.py
+      - sdks/python/grad/_errors.py
+      - spec/openapi.yaml
       - Cargo.toml
       - Cargo.lock
       - server/ui/**

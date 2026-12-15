@@ -77,6 +77,8 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     let mut cmd = tokio::process::Command::from(cmd);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
     let mut child = cmd
         .stdin(Stdio::piped())
         .kill_on_drop(true)
@@ -104,7 +106,6 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
     let (sent, result) = {
         use rustix::process::{kill_process, kill_process_group, Signal};
         tokio::pin!(runtime);
-        let mut shutdown = ctx.shutdown.subscribe();
         let mut interrupted = None;
         let result = loop {
             tokio::select! {
