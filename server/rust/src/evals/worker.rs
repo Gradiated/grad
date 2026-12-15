@@ -549,21 +549,35 @@ impl Delivery<'_> {
 struct Batch {
     rows: Vec<Value>,
     outage: Option<Problem>,
+    admission: CancellationToken,
     capacity_expired: bool,
 }
 
 impl Batch {
+    fn new(stop: &CancellationToken) -> Self {
+        Self {
+            admission: stop.child_token(),
+            ..Self::default()
+        }
+    }
+
     fn push(&mut self, cell: Result<Value>) -> Result<()> {
         match cell {
             Ok(row) => self.rows.push(row),
-            Err(error)
-                if super::scoring::capacity_expired(&error) || error.code() == "rate_limited" =>
-            {
-                // Preserve an explicit cooldown even after another call failed.
-                self.capacity_expired = true;
-                if error.retry_after_seconds().is_some() || self.outage.is_none() {
+            Err(error) if error.code() == "rate_limited" => {
+                // Stop pulling new judgments, but let accepted requests finish.
+                // Parallel endpoints can report different quota reset times.
+                self.admission.cancel();
+                if self.outage.is_none()
+                    || error.retry_after_seconds()
+                        > self.outage.as_ref().and_then(Problem::retry_after_seconds)
+                {
                     self.outage = Some(error);
                 }
+            }
+            Err(error) if super::scoring::capacity_expired(&error) => {
+                self.capacity_expired = true;
+                self.outage.get_or_insert(error);
             }
             Err(error) if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
                 self.outage.get_or_insert(error);
@@ -578,10 +592,10 @@ impl Batch {
     async fn drain(
         &mut self,
         pending: impl futures_util::Stream<Item = Result<Value>>,
-        stop: &CancellationToken,
         outputs: Option<(&Delivery<'_>, &Value, usize)>,
     ) -> Result<()> {
-        let pending = pending.take_until(inference_cutoff(stop));
+        let admission = self.admission.clone();
+        let pending = pending.take_until(inference_cutoff(&admission));
         tokio::pin!(pending);
         while !self.capacity_expired {
             let Some(row) = pending.next().await else {
@@ -637,7 +651,7 @@ pub(super) async fn perform(
     // Bound live records and HTTP calls. Dropping this collection cancels
     // pending work immediately when the worker loses its lease.
     let mut pending = FuturesUnordered::new();
-    let mut batch = Batch::default();
+    let mut batch = Batch::new(stop);
     let batch_size = if score { 32 } else { 1 };
     // The done bitmap indexes eligible tasks in snapshot order. Both delivery
     // modes read the pinned bucket/file order, including delta replacements.
@@ -702,7 +716,7 @@ pub(super) async fn perform(
         index += 1;
     }
     batch
-        .drain(pending, stop, Some((&delivery, spec, batch_size)))
+        .drain(pending, Some((&delivery, spec, batch_size)))
         .await?;
     batch.flush(&delivery, spec, 1).await?;
     batch.outage.map_or(Ok(()), Err)
@@ -733,8 +747,9 @@ async fn judge_env(
             return Ok(());
         }
         let embedded = matches!(delivery, Delivery::Embedded(..));
+        let mut batch = Batch::new(stop);
         let pending = stream::iter(std::mem::take(rows))
-            .take_until(stop.cancelled())
+            .take_until(batch.admission.clone().cancelled_owned())
             .map(|mut row| async move {
                 let target = &row["expected_output"];
                 let reference = (!target.is_null()).then(|| {
@@ -755,8 +770,7 @@ async fn judge_env(
                 Ok::<Value, Problem>(entry)
             })
             .buffer_unordered(concurrency);
-        let mut batch = Batch::default();
-        batch.drain(pending, stop, None).await?;
+        batch.drain(pending, None).await?;
         if batch.rows.is_empty() {
             return batch.outage.map_or(Ok(()), Err);
         }
@@ -793,10 +807,33 @@ mod tests {
     fn expired_rate_limit_stops_admission_and_retries_the_lease() {
         let mut batch = Batch::default();
         batch.push(Err(capacity_timeout("rate_limited"))).unwrap();
-        assert!(batch.capacity_expired);
+        assert!(batch.admission.is_cancelled());
+        assert!(!batch.capacity_expired);
         let failure = batch.outage.unwrap();
         assert_eq!(failure.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!capacity_expired(&failure));
+    }
+
+    #[tokio::test]
+    async fn cooldown_drains_only_admitted_judgments_and_keeps_the_longest_delay() {
+        let mut batch = Batch::default();
+        let calls = stream::iter(0..10)
+            .take_until(batch.admission.clone().cancelled_owned())
+            .map(|i| async move {
+                match i {
+                    0 => Err(capacity_timeout("rate_limited").retry_after(Some(180))),
+                    1 => Err(capacity_timeout("rate_limited").retry_after(Some(60))),
+                    2 => {
+                        tokio::task::yield_now().await;
+                        Ok(json!({"output_id":"accepted"}))
+                    }
+                    _ => panic!("admitted new judgments after cooldown"),
+                }
+            })
+            .buffer_unordered(3);
+        batch.drain(calls, None).await.unwrap();
+        assert_eq!(batch.rows, [json!({"output_id":"accepted"})]);
+        assert_eq!(batch.outage.unwrap().retry_after_seconds(), Some(180));
     }
 
     #[tokio::test]
@@ -808,13 +845,10 @@ mod tests {
             .unwrap();
         let (sender, receiver) = tokio::sync::oneshot::channel::<Value>();
         let pending = stream::once(async move { Ok(receiver.await.unwrap()) });
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            batch.drain(pending, &CancellationToken::new(), None),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), batch.drain(pending, None))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(sender.is_closed());
         assert_eq!(batch.rows, [json!({"task_id":"completed"})]);
         assert_eq!(batch.outage.unwrap().code(), "capacity_unavailable");
@@ -836,10 +870,7 @@ mod tests {
                 }
             })
             .buffer_unordered(1);
-        batch
-            .drain(calls, &CancellationToken::new(), None)
-            .await
-            .unwrap();
+        batch.drain(calls, None).await.unwrap();
         assert_eq!(started.load(Ordering::SeqCst), 3);
         assert_eq!(batch.rows, [json!({"output_id":"completed"})]);
         assert_eq!(

@@ -120,12 +120,17 @@ async fn completion(
             _ => {}
         }
     } else if prompt.contains("cooldown") {
-        if calls.cooldown.fetch_add(1, Ordering::SeqCst) == 0 {
-            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")]).into_response();
+        // The first sample is accepted but finishes after its sibling hits quota.
+        match calls.cooldown.fetch_add(1, Ordering::SeqCst) {
+            0 => tokio::time::sleep(Duration::from_millis(250)).await,
+            1 => return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "180")]).into_response(),
+            _ => {}
         }
     } else if prompt.contains("transient-rate-limit") {
-        if calls.rate_limited.fetch_add(1, Ordering::SeqCst) == 0 {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        match calls.rate_limited.fetch_add(1, Ordering::SeqCst) {
+            0 => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+            1 => return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")]).into_response(),
+            _ => {}
         }
     } else if prompt.contains("blocked-pool") {
         return (
@@ -284,7 +289,7 @@ async fn exercise(url: String) {
     inference_eval(&api).await;
     assert_eq!(calls.max.load(Ordering::SeqCst), 2);
     capacity_wait(&api, &url, "transient-rate-limit", "completed").await;
-    assert_eq!(calls.rate_limited.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.rate_limited.load(Ordering::SeqCst), 3);
     rate_limit_handoff(&api, &url, &store, &calls, "remote-cooldown").await;
     capacity_wait(&api, &url, "blocked-pool", "failed").await;
     retry_judge_and_bill(&api, &calls).await;
@@ -505,7 +510,7 @@ async fn legacy_worker(api: &Api, worker: &Api, store: &Store, url: &str) -> Str
     id.into()
 }
 
-async fn capacity_job(api: &Api, name: &str) -> String {
+async fn capacity_job(api: &Api, name: &str, samples: usize) -> String {
     check(
         api.post(
             &format!("/datasets/{name}/records"),
@@ -520,7 +525,7 @@ async fn capacity_job(api: &Api, name: &str) -> String {
         api.post(
             "/evals",
             &json!({
-                "name":name,"dataset":name,"models":["test/tiny-qwen3"],
+                "name":name,"dataset":name,"models":["test/tiny-qwen3"],"samples":samples,
                 "rubric":[{"kind":"validator","validator":"exact_match","name":"correct"}]
             }),
         ),
@@ -532,7 +537,7 @@ async fn capacity_job(api: &Api, name: &str) -> String {
 
 async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, name: &str) {
     calls.cooldown.store(0, Ordering::SeqCst);
-    let id = capacity_job(api, name).await;
+    let id = capacity_job(api, name, 2).await;
     let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -541,7 +546,7 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
         loop {
             let deferred: bool = db.query_one(
                 "SELECT status='queued' AND failed_attempts=1 AND last_error LIKE '%rate limited%'
-                 AND coalesce((payload->>'eval_retry_at')::timestamptz > now()+interval '45s', false)
+                 AND coalesce((payload->>'eval_retry_at')::timestamptz > now()+interval '165s', false)
                  FROM grad_jobs WHERE id=$1", &[&id],
             ).await.unwrap().get(0);
             if deferred {
@@ -552,15 +557,25 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
     }).await.expect("worker did not defer the rate-limited evaluation");
     let waiting = api.get(&format!("/evals/{id}")).await;
     assert_eq!(waiting["waiting_reason"], "rate_limited");
+    assert_eq!(waiting["progress"]["generated"], 1);
+    let snapshot = store.metrics_snapshot(false).await.unwrap();
+    let evals = &snapshot.kinds["eval"];
+    assert_eq!(evals.jobs["rate_limited"], 1);
+    // Cancelled leases from the claim test can still occupy their workers.
+    // The deferred job adds no demand beyond those active leases.
+    assert_eq!(evals.open, evals.workers);
+    assert!(!evals.jobs.contains_key("queued"));
+    assert_eq!(evals.oldest_seconds, 0.);
     assert!(store.claim_eval("peer", "key", 60).await.unwrap().is_none());
-    // Simulate expiry without waiting a minute for the endpoint.
+    // Simulate expiry without waiting three minutes for the endpoint.
     db.execute(
         "UPDATE grad_jobs SET payload=jsonb_set(payload,'{eval_retry_at}',to_jsonb(now()-interval '1s')) WHERE id=$1",
         &[&id],
     ).await.unwrap();
     let done = api.wait(&id, "completed").await;
     assert!(done["waiting_reason"].is_null());
-    assert_eq!(calls.cooldown.load(Ordering::SeqCst), 2);
+    assert_eq!(done["progress"]["generated"], 2);
+    assert_eq!(calls.cooldown.load(Ordering::SeqCst), 3);
     let cleared: bool = db
         .query_one(
             "SELECT attempt=2 AND NOT (payload ? 'eval_retry_at') FROM grad_jobs WHERE id=$1",
@@ -573,7 +588,7 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
 }
 
 async fn capacity_wait(api: &Api, url: &str, name: &str, status: &str) {
-    let id = capacity_job(api, name).await;
+    let id = capacity_job(api, name, 1).await;
     let result = api.wait(&id, status).await;
     let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
         .await

@@ -317,7 +317,10 @@ async fn replay(
         resolve(state, ws, request, Some(version))
             .await
             .map_err(|error| {
-                if error.status.is_client_error() {
+                if error.status.is_client_error()
+                    && !matches!(error.status.as_u16(), 408 | 425 | 429)
+                    && error.retry_after_seconds().is_none()
+                {
                     conflict()
                 } else {
                     error

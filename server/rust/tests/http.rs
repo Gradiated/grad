@@ -384,6 +384,7 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
     for altered in [
         body.replace("retry", "different"),
         body.replace("Test/Tiny-Qwen3", "Other/Model"),
+        body.replace(r#""name":"#, r#""max_cost_usd":2, "name":"#),
         body.replace(r#""kind":"#, r#""epochs":2, "kind":"#),
     ] {
         let changed = request(path, &altered)

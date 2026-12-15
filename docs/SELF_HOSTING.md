@@ -77,6 +77,8 @@ Public multi-arch container images are published on Docker Hub (no login require
 
 Mirror container images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
+When upgrading to eval workers that send `retry_after_seconds`, upgrade **all API replicas first**. Older replicas can ignore a rate limit delay on completion or claim the job early. Keep the existing eval worker image pinned until the API rollout finishes, then roll the workers. Reverse this order for a rollback.
+
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
 eval container. To change only the API and migration image tag within the same
 chart version, first check that all eval workers support the new API and have
@@ -266,7 +268,7 @@ grad-server worker --kinds eval
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for models under eval (receives `X-Grad-Workspace` header). |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
-| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429`. Workers probe cold pools at least every five minutes within that window. A longer rate limit requeues the eval with a delay of up to one day and counts toward `MAX_ATTEMPTS`. |
+| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Seconds to wait for a cold pool or rate limit. At zero, a cold pool fails immediately and HTTP 429 still gets ordinary retries for delays up to 120 seconds each. A rate limit beyond the retry window requeues the eval for up to one day and counts toward `MAX_ATTEMPTS`. |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
 

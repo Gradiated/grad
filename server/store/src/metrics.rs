@@ -4,9 +4,10 @@ use crate::{Store, StoreError};
 use std::collections::BTreeMap;
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
-pub const STATES: [&str; 6] = [
+pub const STATES: [&str; 7] = [
     "queued",
     "blocked",
+    "rate_limited",
     "waiting_for_compute",
     "running",
     "awaiting_outputs",
@@ -62,6 +63,8 @@ impl Store {
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
                    WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
+                   WHEN j.status='queued' AND j.kind='eval'
+                     AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
               j.workspace_id, j.updated_at, j.worker_id IS NOT NULL AND j.lease_expires_at>now() AS leased
             FROM grad_jobs j LEFT JOIN LATERAL (

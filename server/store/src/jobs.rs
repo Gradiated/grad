@@ -102,7 +102,8 @@ impl Store {
     /// original config's key order, so its serialization cannot prove which.
     /// Reject mismatched immutable fields before loading any dataset records.
     /// The caller still verifies the complete resolved hash, including the
-    /// original request budget (the stored cap can change on resume).
+    /// original request budget. Resume can set or replace a cap but cannot
+    /// clear it, so a null cap rules out an originally budgeted request.
     pub async fn legacy_run_version(
         &self,
         workspace: &str,
@@ -141,8 +142,13 @@ impl Store {
                 "SELECT r.dataset_version FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
              WHERE j.workspace_id=$1 AND j.idempotency_key=$2 AND j.kind='train'
                AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')
-               AND r.resolved_config @> $3",
-                &[&workspace, &key, &pinned],
+               AND r.resolved_config @> $3 AND (NOT $4 OR r.max_cost_usd IS NOT NULL)",
+                &[
+                    &workspace,
+                    &key,
+                    &pinned,
+                    &request["max_cost_usd"].is_number(),
+                ],
             )
             .await?;
         row.map(|r| Ok(r.try_get::<_, i32>(0)? as u64)).transpose()

@@ -1801,6 +1801,7 @@ dependencies = [
  "gradiated-auth",
  "hex",
  "http-body-util",
+ "httpdate",
  "percent-encoding",
  "regex",
  "reqwest",

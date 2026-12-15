@@ -340,8 +340,10 @@ pub(super) fn capacity_expired(problem: &Problem) -> bool {
 pub(super) fn retry_message(problem: &Problem) -> &'static str {
     if problem.code() == "rate_limited" {
         "Evaluation endpoint rate limited"
-    } else {
+    } else if problem.status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
         "Evaluation service unavailable"
+    } else {
+        "Evaluation worker could not finish this attempt"
     }
 }
 
@@ -368,12 +370,34 @@ pub(super) fn capacity_timeout(reason: &'static str) -> Problem {
     )
 }
 
-// Reserve time for one last probe when we choose the backoff ourselves.
-// Cap cold-pool hints at five minutes so a long hint cannot consume the whole wait.
+const HTTP_RETRY_LIMIT: Duration = Duration::from_secs(120);
+
+fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let reset = httpdate::parse_http_date(value).ok()?;
+    let delay = reset.duration_since(now).unwrap_or_default();
+    // Round up so handing the wait to a lease measured in seconds never
+    // schedules a request before the specified reset time.
+    Some(Duration::from_secs(
+        delay.as_secs() + u64::from(delay.subsec_nanos() != 0),
+    ))
+}
+
+// Reserve one final probe for local backoff and oversized cold-pool estimates.
+// A shorter explicit Retry-After remains a lower bound.
 fn capacity_delay(backoff: Duration, retry: Option<Duration>, left: Duration) -> Option<Duration> {
     let minimum = Duration::from_millis(100);
-    let delay = retry.unwrap_or_else(|| backoff.min(left.saturating_sub(minimum)));
-    let delay = delay.clamp(minimum, Duration::from_secs(300));
+    let cap = Duration::from_secs(300);
+    let delay = match retry {
+        Some(hint) if hint <= cap => hint,
+        _ => retry
+            .unwrap_or(backoff)
+            .min(cap)
+            .min(left.saturating_sub(minimum)),
+    }
+    .max(minimum);
     (delay < left).then_some(delay)
 }
 
@@ -521,8 +545,7 @@ impl Scorers {
                 .ok()
                 .and_then(|r| r.headers().get(reqwest::header::RETRY_AFTER))
                 .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(Duration::from_secs);
+                .and_then(|s| retry_delay(s, std::time::SystemTime::now()));
             if let Ok(response) = reply {
                 if response.status().is_success() {
                     // A reset while reading a response is as retryable as
@@ -544,15 +567,22 @@ impl Scorers {
                     // A quota reset is a lower bound, unlike a cold-pool estimate.
                     // Give the worker other work if this lease cannot wait that long.
                     if rate_limited {
-                        if let Some(hint) = retry.filter(|d| !d.is_zero() && *d >= left) {
+                        // Zero disables cold-pool waiting, but ordinary HTTP retries
+                        // can still honor a short Retry-After within this lease.
+                        let defer = |hint: &Duration| {
+                            if self.capacity_wait.is_zero() {
+                                *hint > HTTP_RETRY_LIMIT || attempt + 1 == attempts
+                            } else {
+                                *hint >= left
+                            }
+                        };
+                        if let Some(hint) = retry.filter(|d| !d.is_zero() && defer(d)) {
                             return Err(InferenceFailure::Capacity(
                                 capacity_timeout(reason)
                                     .retry_after(Some(hint.as_secs().min(86_400))),
                             ));
                         }
                     }
-                    // With zero in-place wait, a 429 without a hint still gets
-                    // ordinary HTTP retries before handing the attempt back.
                     if !rate_limited || !self.capacity_wait.is_zero() {
                         let delay = if rate_limited && retry.is_some() {
                             retry
@@ -577,7 +607,7 @@ impl Scorers {
             }
             let base = if cloud { 1000 } else { 200 };
             let delay = retry.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
-            tokio::time::sleep(delay.min(Duration::from_secs(120))).await;
+            tokio::time::sleep(delay.min(HTTP_RETRY_LIMIT)).await;
         }
     }
 
@@ -714,6 +744,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        use std::time::SystemTime;
+        let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let date = httpdate::fmt_http_date(reset);
+        let now = reset - Duration::from_millis(19_500);
+        assert_eq!(retry_delay(&date, now), Some(Duration::from_secs(20)));
+        assert_eq!(retry_delay(&date, reset), Some(Duration::ZERO));
+        assert_eq!(retry_delay("20", now), Some(Duration::from_secs(20)));
+        assert_eq!(retry_delay("unknown", now), None);
+    }
+
+    #[test]
     fn backoff_leaves_one_final_probe_but_respects_retry_after() {
         let backoff = Duration::from_secs(8);
         let left = Duration::from_secs(4);
@@ -723,6 +765,10 @@ mod tests {
         assert_eq!(capacity_delay(backoff, Some(left), left), None);
         assert_eq!(capacity_delay(backoff, Some(backoff), left), None);
         assert_eq!(capacity_delay(backoff, None, Duration::ZERO), None);
+        let long = Some(Duration::from_secs(900));
+        let probe = capacity_delay(backoff, long, left).unwrap();
+        assert_eq!(probe, left - Duration::from_millis(100));
+        assert_eq!(capacity_delay(backoff, long, left - probe), None);
         assert_eq!(
             capacity_delay(
                 backoff,
