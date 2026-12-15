@@ -1314,6 +1314,67 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
 }
 
 #[test]
+fn router_fold_resolution_warnings_are_visible_in_wait_and_get() {
+    let warnings = json!([
+        "Selection fold has 16 fully scored prompts with binary scores: one net extra failure changes quality by 6.25 percentage points, above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement.",
+        "Report fold has 6 fully scored prompts with binary scores: one net extra failure changes quality by 16.7 percentage points, above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement."
+    ]);
+    let mut completed = run_obj("run_1", "support-router", "completed");
+    completed["eval_report"]["warnings"] = warnings.clone();
+    let srv = MockServer::start(move |request| match (request.method.as_str(), request.path()) {
+        ("GET", "/v1/runs/run_1") => Reply::json(200, completed.clone()),
+        ("GET", "/v1/runs/run_1/events") => Reply::Stream {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            chunks: vec![(
+                Duration::ZERO,
+                sse_body(&[completed_ev("run_1", 1, completed.clone())]),
+            )],
+        },
+        _ => handler(request),
+    });
+    let sb = Sandbox::new("router-fold-resolution");
+    for (args, warning_path) in [
+        (
+            &[
+                "train",
+                "--dataset",
+                "support-prod",
+                "--name",
+                "support-router",
+                "--recipe",
+                "router",
+                "--wait",
+            ][..],
+            "/data/run/eval_report/warnings",
+        ),
+        (
+            &["runs", "wait", "run_1"][..],
+            "/data/run/eval_report/warnings",
+        ),
+        (&["runs", "get", "run_1"][..], "/data/eval_report/warnings"),
+    ] {
+        let human = run(sb.grad(Some(&srv.url)), args);
+        expect(&human, 0);
+        for warning in warnings.as_array().unwrap() {
+            let needle = format!("! {}", warning.as_str().unwrap());
+            assert_eq!(
+                human.stdout.matches(needle.as_str()).count(),
+                1,
+                "{args:?}: {}",
+                human.stdout
+            );
+        }
+
+        let json_args = [&["--json"][..], args].concat();
+        let structured = run(sb.grad(Some(&srv.url)), &json_args);
+        expect(&structured, 0);
+        let body = structured.json();
+        assert_eq!(body.pointer(warning_path), Some(&warnings));
+    }
+}
+
+#[test]
 fn progress_jsonl_streams_managed_run_events_and_the_result() {
     let srv = api();
     let sb = Sandbox::new("progress-jsonl");
