@@ -92,6 +92,7 @@ struct Calls {
     capacity: AtomicUsize,
     rate_limited: AtomicUsize,
     cooldown: AtomicUsize,
+    slow_probe: AtomicUsize,
 }
 
 async fn completion(
@@ -119,9 +120,25 @@ async fn completion(
             }
             _ => {}
         }
+    } else if prompt.contains("slow-probe") {
+        match calls.slow_probe.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "900")],
+                    Json(json!({"code":"capacity_unavailable"})),
+                )
+                    .into_response()
+            }
+            1 => tokio::time::sleep(Duration::from_secs(30)).await,
+            _ => {}
+        }
     } else if prompt.contains("cooldown") {
-        // The first sample is accepted but finishes after its sibling hits quota.
+        // A request already in flight can finish. A sleeping retry cannot start.
         match calls.cooldown.fetch_add(1, Ordering::SeqCst) {
+            0 if prompt.contains("backoff") => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, [("retry-after", "1")]).into_response()
+            }
             0 => tokio::time::sleep(Duration::from_millis(250)).await,
             1 => return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "180")]).into_response(),
             _ => {}
@@ -280,6 +297,27 @@ async fn exercise(url: String) {
     inference_eval(&api).await;
     assert_eq!(calls.max.swap(0, Ordering::SeqCst), 2);
     evaluator.drain().await;
+
+    // A stalled final probe must release the lease within the capacity
+    // window, without spending a full HTTP timeout or retrying in place.
+    std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "2");
+    let evaluator = grad_server::evals::start(store.clone());
+    let probe = capacity_job(&api, "slow-probe", 1).await;
+    api.wait(&probe, "completed").await;
+    assert_eq!(calls.slow_probe.load(Ordering::SeqCst), 3);
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let attempt: i32 = db
+        .query_one("SELECT attempt FROM grad_jobs WHERE id=$1", &[&probe])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(attempt, 2);
+    rate_limit_handoff(&api, &url, &store, &calls, "backoff-cooldown").await;
+    evaluator.drain().await;
+
     std::env::set_var("GRAD_EVAL_CAPACITY_WAIT_SECONDS", "0");
     let remote = tokio::spawn(async {
         grad_server::evals::remote_worker(std::future::pending())
@@ -557,7 +595,9 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
     }).await.expect("worker did not defer the rate-limited evaluation");
     let waiting = api.get(&format!("/evals/{id}")).await;
     assert_eq!(waiting["waiting_reason"], "rate_limited");
-    assert_eq!(waiting["progress"]["generated"], 1);
+    let saved = usize::from(name != "backoff-cooldown");
+    assert_eq!(calls.cooldown.load(Ordering::SeqCst), 2);
+    assert_eq!(waiting["progress"]["generated"], saved);
     let snapshot = store.metrics_snapshot(false).await.unwrap();
     let evals = &snapshot.kinds["eval"];
     assert_eq!(evals.jobs["rate_limited"], 1);
@@ -575,7 +615,7 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
     let done = api.wait(&id, "completed").await;
     assert!(done["waiting_reason"].is_null());
     assert_eq!(done["progress"]["generated"], 2);
-    assert_eq!(calls.cooldown.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.cooldown.load(Ordering::SeqCst), 4 - saved);
     let cleared: bool = db
         .query_one(
             "SELECT attempt=2 AND NOT (payload ? 'eval_retry_at') FROM grad_jobs WHERE id=$1",

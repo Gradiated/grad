@@ -364,8 +364,12 @@ pub(super) async fn attempt(
     tokio::select! {
         biased;
         _ = stop.cancelled() => {
-            let _ = tokio::time::timeout(Duration::from_secs(15), work).await;
-            None
+            // The drained attempt may already know when the endpoint will
+            // accept work again. Preserve that delay across a rolling restart.
+            match tokio::time::timeout(Duration::from_secs(15), work).await {
+                Ok(Err(e)) if e.code() == "rate_limited" && e.retry_after_seconds().is_some() => Some(Err(e)),
+                _ => None,
+            }
         }
         result = &mut work => Some(result),
     }
@@ -650,8 +654,9 @@ pub(super) async fn perform(
     }
     // Bound live records and HTTP calls. Dropping this collection cancels
     // pending work immediately when the worker loses its lease.
-    let mut pending = FuturesUnordered::new();
     let mut batch = Batch::new(stop);
+    let admission = &batch.admission.clone();
+    let mut pending = FuturesUnordered::new();
     let batch_size = if score { 32 } else { 1 };
     // The done bitmap indexes eligible tasks in snapshot order. Both delivery
     // modes read the pinned bucket/file order, including delta replacements.
@@ -691,9 +696,11 @@ pub(super) async fn perform(
                 }
                 pending.push(async move {
                     if !score {
-                        scorers.generate(spec, &mut row).await?;
+                        scorers.generate(spec, &mut row, admission).await?;
                     }
-                    scorers.score(spec, &mut row, reference.as_deref()).await?;
+                    scorers
+                        .score(spec, &mut row, reference.as_deref(), admission)
+                        .await?;
                     if score {
                         // Older API replicas bill the explicit usage fields.
                         let (tokens, _) = api::judge_cost(spec, &row["judge_tokens"])?;
@@ -748,8 +755,9 @@ async fn judge_env(
         }
         let embedded = matches!(delivery, Delivery::Embedded(..));
         let mut batch = Batch::new(stop);
+        let admission = &batch.admission.clone();
         let pending = stream::iter(std::mem::take(rows))
-            .take_until(batch.admission.clone().cancelled_owned())
+            .take_until(admission.cancelled())
             .map(|mut row| async move {
                 let target = &row["expected_output"];
                 let reference = (!target.is_null()).then(|| {
@@ -757,7 +765,9 @@ async fn judge_env(
                         .as_str()
                         .map_or_else(|| target.to_string(), str::to_owned)
                 });
-                scorers.score(spec, &mut row, reference.as_deref()).await?;
+                scorers
+                    .score(spec, &mut row, reference.as_deref(), admission)
+                    .await?;
                 let mut entry = json!({
                     "output_id": row["id"], "scores": row["scores"],
                     "error": row["error"], "judge_tokens": row["judge_tokens"],
@@ -802,6 +812,23 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::super::scoring::{capacity_expired, capacity_timeout};
+
+    #[tokio::test]
+    async fn shutdown_preserves_a_quota_reset_reported_during_drain() {
+        for delay in [Some(180), None] {
+            let stop = CancellationToken::new();
+            let work = async {
+                stop.cancel();
+                tokio::task::yield_now().await;
+                Err(capacity_timeout("rate_limited").retry_after(delay))
+            };
+            let result = attempt(&stop, work).await;
+            assert_eq!(result.is_some(), delay.is_some());
+            if let Some(result) = result {
+                assert_eq!(result.unwrap_err().retry_after_seconds(), delay);
+            }
+        }
+    }
 
     #[test]
     fn expired_rate_limit_stops_admission_and_retries_the_lease() {

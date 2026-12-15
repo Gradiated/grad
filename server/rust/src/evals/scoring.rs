@@ -1,6 +1,7 @@
 use super::{text, Result};
 use crate::Problem;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn gateway() -> Option<String> {
     std::env::var("GRAD_CLOUD_GATEWAY_URL")
@@ -387,17 +388,27 @@ fn retry_delay(value: &str, now: std::time::SystemTime) -> Option<Duration> {
 
 // Reserve one final probe for local backoff and oversized cold-pool estimates.
 // A shorter explicit Retry-After remains a lower bound.
-fn capacity_delay(backoff: Duration, retry: Option<Duration>, left: Duration) -> Option<Duration> {
+fn capacity_delay(
+    backoff: Duration,
+    retry: Option<Duration>,
+    left: Duration,
+    window: Duration,
+) -> Option<Duration> {
     let minimum = Duration::from_millis(100);
     let cap = Duration::from_secs(300);
     let delay = match retry {
-        Some(hint) if hint <= cap => hint,
-        _ => retry
-            .unwrap_or(backoff)
-            .min(cap)
-            .min(left.saturating_sub(minimum)),
-    }
-    .max(minimum);
+        Some(hint) if hint <= cap => hint.max(minimum),
+        _ => {
+            // Reserve a fixed share of the original window, so repeated cold
+            // responses don't squeeze an unbounded series of probes into it.
+            let reserve = (window / 4).clamp(minimum, Duration::from_secs(30));
+            let available = left.checked_sub(reserve)?;
+            if available < minimum {
+                return None;
+            }
+            retry.unwrap_or(backoff).min(cap).min(available)
+        }
+    };
     (delay < left).then_some(delay)
 }
 
@@ -483,7 +494,6 @@ impl Scorers {
     pub fn new(rubric: &[Value], capacity_wait: Duration) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(90))
             .build()
             .map_err(|_| Problem::internal())?;
         let mut patterns = BTreeMap::new();
@@ -503,6 +513,7 @@ impl Scorers {
         spec: &Value,
         body: Value,
         judge: bool,
+        admission: &CancellationToken,
     ) -> std::result::Result<(String, u64, u64), InferenceFailure> {
         use InferenceFailure::{Outage, Rejected};
         let url = endpoint(judge).ok_or(Outage)?;
@@ -523,7 +534,7 @@ impl Scorers {
         let attempts = if cloud { 6 } else { 3 };
         let mut attempt = 0;
         let mut backoff = Duration::from_secs(2);
-        let mut capacity_deadline = None;
+        let mut capacity_deadline: Option<tokio::time::Instant> = None;
         loop {
             let mut request = self
                 .http
@@ -533,13 +544,26 @@ impl Scorers {
                 request = request
                     .header("X-Gradiated-Workspace", text(spec, "workspace_id"))
                     .header("X-Gradiated-Source", "eval")
-                    .header("X-Gradiated-Eval-Id", text(spec, "id"))
-                    .timeout(Duration::from_secs(120));
+                    .header("X-Gradiated-Eval-Id", text(spec, "id"));
             }
             if let Some(key) = &key {
                 request = request.bearer_auth(key);
             }
-            let reply = request.send().await;
+            // A sibling may have hit quota during generation or backoff.
+            // Finish requests already sent, but never start a new one while draining.
+            if admission.is_cancelled() {
+                return Err(Outage);
+            }
+            let mut timeout = Duration::from_secs(if cloud { 120 } else { 90 });
+            if let Some(deadline) = capacity_deadline {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(Outage);
+                }
+                // reqwest's timeout also covers reading the response body.
+                timeout = timeout.min(left);
+            }
+            let reply = request.timeout(timeout).send().await;
             let retry = reply
                 .as_ref()
                 .ok()
@@ -560,9 +584,9 @@ impl Scorers {
                 ) {
                     return Err(Rejected("Inference request rejected"));
                 } else if let Some(reason) = capacity_error(response).await {
-                    let deadline = *capacity_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + self.capacity_wait);
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let now = tokio::time::Instant::now();
+                    let deadline = capacity_deadline.unwrap_or(now + self.capacity_wait);
+                    let left = deadline.saturating_duration_since(now);
                     let rate_limited = reason == "rate_limited";
                     // A quota reset is a lower bound, unlike a cold-pool estimate.
                     // Give the worker other work if this lease cannot wait that long.
@@ -584,12 +608,13 @@ impl Scorers {
                         }
                     }
                     if !rate_limited || !self.capacity_wait.is_zero() {
+                        capacity_deadline = Some(deadline);
                         let delay = if rate_limited && retry.is_some() {
                             retry
                                 .map(|d| d.max(Duration::from_millis(100)))
                                 .filter(|d| *d < left)
                         } else {
-                            capacity_delay(backoff, retry, left)
+                            capacity_delay(backoff, retry, left, self.capacity_wait)
                         };
                         if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;
@@ -607,13 +632,24 @@ impl Scorers {
             }
             let base = if cloud { 1000 } else { 200 };
             let delay = retry.unwrap_or_else(|| Duration::from_millis(base << (attempt - 1)));
-            tokio::time::sleep(delay.min(HTTP_RETRY_LIMIT)).await;
+            let delay = delay.min(HTTP_RETRY_LIMIT);
+            // A transport failure after a cold-pool response is retryable,
+            // but must not start a fresh wait window.
+            if capacity_deadline.is_some_and(|end| tokio::time::Instant::now() + delay >= end) {
+                return Err(Outage);
+            }
+            tokio::time::sleep(delay).await;
         }
     }
 
-    pub async fn generate(&self, spec: &Value, row: &mut Value) -> Result<()> {
+    pub async fn generate(
+        &self,
+        spec: &Value,
+        row: &mut Value,
+        admission: &CancellationToken,
+    ) -> Result<()> {
         let body = generation_request(spec, row);
-        match self.complete(spec, body, false).await {
+        match self.complete(spec, body, false, admission).await {
             Ok((output, prompt, completion)) => {
                 row["output"] = json!(output);
                 row["prompt_tokens"] = json!(prompt);
@@ -673,6 +709,7 @@ impl Scorers {
         spec: &Value,
         row: &mut Value,
         reference: Option<&str>,
+        admission: &CancellationToken,
     ) -> Result<()> {
         if !row["error"].is_null() {
             return Ok(());
@@ -706,7 +743,7 @@ impl Scorers {
                     let target = &spec["judge_targets"][model];
                     let request = json!({"model":target["inference_model"],"messages":judge_messages(item,row,reference,target),
                         "temperature":0,"max_tokens":256});
-                    let result = match self.complete(spec, request, true).await {
+                    let result = match self.complete(spec, request, true, admission).await {
                         Ok((reply, p, c)) => {
                             tokens[model] = json!(tokens[model].as_u64().unwrap_or(0) + p + c);
                             score_reply(&reply).ok_or("Invalid judge score")
@@ -759,6 +796,8 @@ mod tests {
     fn backoff_leaves_one_final_probe_but_respects_retry_after() {
         let backoff = Duration::from_secs(8);
         let left = Duration::from_secs(4);
+        let capacity_delay =
+            |backoff, retry, remaining| capacity_delay(backoff, retry, remaining, left);
         let delay = capacity_delay(backoff, None, left).unwrap();
         assert!(delay > Duration::from_secs(2) && delay < left);
         assert_eq!(capacity_delay(backoff, None, left - delay), None);
@@ -767,7 +806,7 @@ mod tests {
         assert_eq!(capacity_delay(backoff, None, Duration::ZERO), None);
         let long = Some(Duration::from_secs(900));
         let probe = capacity_delay(backoff, long, left).unwrap();
-        assert_eq!(probe, left - Duration::from_millis(100));
+        assert_eq!(probe, Duration::from_secs(3));
         assert_eq!(capacity_delay(backoff, long, left - probe), None);
         assert_eq!(
             capacity_delay(
