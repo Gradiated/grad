@@ -157,7 +157,28 @@ pub(super) async fn reset() -> CliResult {
             "The database may still be running. Start and stop Grad normally before resetting.",
         ));
     }
+    // Cache migration is best effort. A failed move must not prevent reset.
+    let _ = preserve_postgres(&root, &data_dir()?.join("postgres"));
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn preserve_postgres(root: &std::path::Path, cache: &std::path::Path) -> std::io::Result<()> {
+    let database = root.join("database");
+    if database.is_dir() && !database.is_symlink() {
+        for entry in fs::read_dir(database)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("pg-17.")
+                && entry.file_type()?.is_dir()
+                && entry.path().join("bin/pg_ctl").is_file()
+                && !cache.join(&name).try_exists()?
+            {
+                fs::create_dir_all(cache)?;
+                fs::rename(entry.path(), cache.join(name))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -180,6 +201,43 @@ impl Drop for Starting {
 
 fn log_path() -> CliResult<PathBuf> {
     Ok(root()?.join("grad-server.log"))
+}
+
+// Open a separate reader before spawning the child. Old log records never
+// belong to this startup, and the server keeps its own log after we exit.
+pub(super) fn startup_log() -> Option<BufReader<File>> {
+    let mut file = File::open(log_path().ok()?).ok()?;
+    file.seek(SeekFrom::End(0)).ok()?;
+    Some(BufReader::new(file))
+}
+
+fn show_progress(ctx: &Ctx, reader: &mut BufReader<File>) {
+    let mut line = Vec::new();
+    while let Ok(n) = reader.read_until(b'\n', &mut line) {
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            // A write may be split across polls.
+            let _ = reader.seek_relative(-(n as i64));
+            break;
+        }
+        let decoded = String::from_utf8_lossy(&line);
+        let status = decoded.trim_end();
+        if status.starts_with("Downloading PostgreSQL 17 ")
+            || status.starts_with("Downloading PostgreSQL 17: ")
+            || matches!(
+                status,
+                "Waiting for another PostgreSQL 17 installer"
+                    | "PostgreSQL 17 verified. Installing…"
+                    | "Initializing PostgreSQL 17"
+                    | "Starting PostgreSQL 17"
+            )
+        {
+            ctx.out.note(status);
+        }
+        line.clear();
+    }
 }
 
 pub(super) async fn launch(
@@ -206,11 +264,12 @@ pub(super) async fn launch(
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        let progress = startup_log();
         let mut pending = Starting(Some(cmd.spawn()?));
         let child = pending.0.as_mut().unwrap();
         let result = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Err(CliError::silent_exit(130)),
-            result = wait_for_start(ctx, child.id(), Some(child), no_wait, timeout) => result,
+            result = wait_for_start(ctx, child.id(), Some(child), no_wait, timeout, progress) => result,
         };
         result?;
         pending.0.take();
@@ -226,7 +285,13 @@ pub(super) async fn wait_for_start(
     mut child: Option<&mut Child>,
     no_wait: bool,
     timeout: Duration,
+    mut progress: Option<BufReader<File>>,
 ) -> CliResult {
+    let mut flush_progress = || {
+        if let Some(reader) = progress.as_mut().filter(|_| !ctx.out.json && !no_wait) {
+            show_progress(ctx, reader);
+        }
+    };
     let wait = async {
         loop {
             if let Some(process) = child.as_mut() {
@@ -240,7 +305,7 @@ pub(super) async fn wait_for_start(
             match running() {
                 Ok(Some(server)) if server.pid == pid => {
                     if no_wait || server.ready().await {
-                        return show_status(ctx, server, !no_wait);
+                        return Ok(server);
                     }
                 }
                 // During startup the server lock can precede its metadata.
@@ -252,15 +317,19 @@ pub(super) async fn wait_for_start(
                     ))
                 }
             }
+            flush_progress();
             sleep(Duration::from_millis(100)).await;
         }
     };
-    tokio::time::timeout(timeout, wait).await.map_err(|_| {
+    let result = tokio::time::timeout(timeout, wait).await;
+    flush_progress();
+    let server = result.map_err(|_| {
         CliError::general(
             "local_not_ready",
             "Local server startup timed out. Check `grad local logs`.",
         )
-    })?
+    })??;
+    show_status(ctx, server, !no_wait)
 }
 
 pub(super) async fn logs(ctx: &Ctx, follow: bool, tail: usize) -> CliResult {

@@ -7,7 +7,7 @@ use crate::commands::Ctx;
 use crate::output::{CliError, CliResult};
 use grad_sdk::ConfigFile;
 use serde_json::json;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -167,7 +167,15 @@ async fn start(
                 active.url(), active.device
             )));
         }
-        return control::wait_for_start(ctx, active.pid, None, no_wait, timeout).await;
+        return control::wait_for_start(
+            ctx,
+            active.pid,
+            None,
+            no_wait,
+            timeout,
+            control::startup_log(),
+        )
+        .await;
     }
     let executable = server_binary()?;
     let port = available_port(requested)?;
@@ -207,6 +215,7 @@ async fn start(
         .env("AUTH_MODE", "api_key")
         .env("ADMIN_API_KEY_HASH", admin)
         .env("GRAD_STORAGE_DIR", root)
+        .env("GRAD_LOCAL_POSTGRES_CACHE", dir.join("postgres"))
         .env("GRAD_LOCAL_WORKER", "1")
         .env("GRAD_SECRETS_KEY", secrets)
         .env("GRAD_DEV_MODELS", "1")
@@ -261,7 +270,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         "`grad local reset` deletes local data. Pass --yes to confirm.",
                     ));
                 }
-                eprint!("Delete the local database and artifacts? [y/N] ");
+                write!(
+                    std::io::stderr().lock(),
+                    "Delete the local database and artifacts? [y/N] "
+                )?;
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes") {

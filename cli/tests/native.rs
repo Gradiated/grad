@@ -209,7 +209,7 @@ fn serve_reports_missing_bundle_before_starting_python() {
     assert_preflight_error(&home, &["serve", "."], "bundle file");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[test]
 fn direct_hf_fetch_reuses_the_training_locks_even_for_previews() {
     let home = tempfile::tempdir().unwrap();
@@ -242,12 +242,16 @@ else:
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    for (device, locks) in [
+    #[cfg(target_os = "macos")]
+    let cases = [("cpu", "mps"), ("mps", "mps"), ("auto", "mps")];
+    #[cfg(target_os = "linux")]
+    let cases = [
         ("cpu", "cpu"),
         ("cuda:1", "gpu"),
         ("rocm:0", "rocm"),
         ("cuda:0", "gpu,nf4"),
-    ] {
+    ];
+    for (device, locks) in cases {
         let mut cli = grad(&home);
         cli.env_remove("GRAD_TRAINER_PYTHON")
             .env("PATH", &path)
@@ -435,6 +439,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         "pid":os.getpid(), "port":port, "socket":path,
         "device":os.environ["GRAD_TRAINER_DEVICE"], "detached":True, "managed_database":True
     }))
+    print("Starting PostgreSQL 17", flush=True)
     print("first line", flush=True)
     print("ready", flush=True)
     assert control.accept()[0].recv(8) == b"shutdown"
@@ -443,7 +448,25 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     )
     .unwrap();
     fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
-    let up = run_local(&home, &["up", "-d", "--device", "cpu", "--timeout", "10"]);
+    // A diagnostic reader can exit before startup completes.
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let status = grad(&home)
+        .args(["local", "up", "-d", "--device", "cpu", "--timeout", "10"])
+        .stderr(std::os::fd::OwnedFd::from(writer))
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let up = run_local(&home, &["status"]);
+    let output = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        output.contains(&format!(
+            "Grad ready at {} on cpu (PID {},",
+            up["url"].as_str().unwrap(),
+            up["pid"]
+        )),
+        "{output}"
+    );
     assert_eq!(up["healthy"], true);
     assert_eq!(up["device"], "cpu");
     assert_ne!(up["url"], saved);
@@ -493,8 +516,22 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         .unwrap()
         .status
         .success());
+    let cached = "pg-17.12.0-beta.19-darwin-arm64";
+    let database = root.join("database");
+    fs::create_dir_all(database.join(cached).join("bin")).unwrap();
+    fs::write(database.join(cached).join("bin/pg_ctl"), "cached").unwrap();
+    fs::create_dir_all(database.join("pgdata-17")).unwrap();
+    fs::write(database.join("postgres.log"), "log").unwrap();
+    fs::create_dir_all(root.join("valkey")).unwrap();
+    fs::write(root.join("artifact"), "data").unwrap();
     run_local(&home, &["reset", "--yes"]);
     assert!(!root.exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("postgres").join(cached).join("bin/pg_ctl")).unwrap(),
+        "cached"
+    );
+    assert_eq!(fs::read_dir(dir.join("postgres")).unwrap().count(), 1);
+    run_local(&home, &["reset", "--yes"]);
     assert_eq!(
         fs::read_to_string(dir.join("ports.json")).unwrap(),
         "legacy"
@@ -505,6 +542,82 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     assert_eq!(saved["profiles"]["local-compose"]["api_key"], "existing");
     assert_eq!(saved["profiles"]["local-compose-2"], profile);
     assert_eq!(saved["profiles"]["local"]["api_key"], profile["api_key"]);
+}
+
+#[test]
+fn detached_startup_only_reports_current_progress_to_humans() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("gradiated/local/native");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("grad-server.log"),
+        "Downloading PostgreSQL 17: 42 MiB\n",
+    )
+    .unwrap();
+    let server = home.path().join("server");
+    fs::write(
+        &server,
+        r#"#!/bin/sh
+echo "unrelated log"
+echo "Waiting for another PostgreSQL 17 installer" >&2
+echo "Downloading PostgreSQL 17: 7 MiB of 114 MiB" >&2
+echo "PostgreSQL 17 verified. Installing…" >&2
+echo "Initializing PostgreSQL 17" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(server, fs::Permissions::from_mode(0o700)).unwrap();
+    for json in [false, true] {
+        let mut cli = grad(&home);
+        if json {
+            cli.arg("--json");
+        }
+        let result = cli
+            .args(["local", "up", "-d", "--device", "cpu"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(result.stdout.is_empty());
+        assert!(
+            !err.contains("42 MiB") && !err.contains("unrelated log"),
+            "{err}"
+        );
+        if json {
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&result.stderr).is_ok(),
+                "{err}"
+            );
+        } else {
+            assert!(
+                err.contains("Waiting for another PostgreSQL 17 installer")
+                    && err.contains("7 MiB of 114 MiB")
+                    && err.contains("Initializing PostgreSQL 17"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_stderr_preserves_the_error_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    for json in [false, true] {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut cli = grad(&home);
+        if json {
+            cli.arg("--json");
+        }
+        let status = cli
+            .env("GRAD_PORT", "invalid")
+            .args(["local", "up"])
+            .stderr(std::os::fd::OwnedFd::from(writer))
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+    }
 }
 
 #[test]

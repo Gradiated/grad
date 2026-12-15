@@ -10,12 +10,13 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 /// Keep the same validated snapshot for preview and execution, even if the source changes.
-async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult {
+async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> {
     let mut request = args["request"].take();
     let dataset = request["dataset"]
         .as_str()
         .ok_or_else(|| CliError::usage("A dataset is required"))?;
-    let path = if dataset.starts_with("hf://") {
+    let remote = dataset.starts_with("hf://");
+    let path = if remote {
         let path = dir.join("dataset.jsonl");
         // Fetch needs the training dependencies even for a CPU-only preview.
         invoke(
@@ -24,6 +25,7 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult {
                 "action": "fetch", "dataset": dataset, "path": path,
                 "device": args["device"], "qlora": args["qlora"],
             }),
+            Runtime::Standard,
         )
         .await?;
         path
@@ -48,17 +50,22 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult {
         writer.flush()?;
         args["records_path"] = json!(path);
     }
-    Ok(())
+    Ok(if args["plan"] != true {
+        Runtime::Standard
+    } else if remote {
+        // Fetch already installed the runtime. Check the real accelerator.
+        Runtime::Probe
+    } else {
+        Runtime::Preview
+    })
 }
 
-async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
+async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
     let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
-    } else if request["plan"] == true {
-        Runtime::Preview
     } else {
-        Runtime::Standard
+        mode
     };
     let mut cmd = grad_runtime::command(&cache, request["device"].as_str(), mode).map_err(
         |error| match error.kind() {
@@ -166,7 +173,8 @@ async fn invoke(ctx: &Ctx, request: &Value) -> CliResult<Option<Value>> {
 pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
     invoke(
         ctx,
-        &json!({"action":"device", "device":selector, "plan":true}),
+        &json!({"action":"device", "device":selector}),
+        Runtime::Probe,
     )
     .await?
     .filter(|value| value["id"].is_string() && value["name"].is_string())
@@ -195,11 +203,13 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
         }
     }
     let snapshot;
-    if request["action"] == "train" {
+    let mode = if request["action"] == "train" {
         snapshot = tempfile::tempdir()?;
-        prepare(ctx, &mut request, snapshot.path()).await?;
-    }
-    let Some(data) = invoke(ctx, &request).await? else {
+        prepare(ctx, &mut request, snapshot.path()).await?
+    } else {
+        Runtime::Standard
+    };
+    let Some(data) = invoke(ctx, &request, mode).await? else {
         return Ok(());
     };
     if let Some(config) = data.get("resolved_config") {

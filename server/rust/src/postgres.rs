@@ -50,17 +50,81 @@ fn restore_links(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn installed(bin: &Path) -> bool {
+    ["pg_ctl", "postgres", "initdb"]
+        .iter()
+        .all(|exe| bin.join(exe).is_file())
+}
+
+// Foreground launches inherit stderr, whose reader can exit during startup.
+fn report(message: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
+async fn lock_package(cache: &Path, package: &str) -> std::io::Result<File> {
+    let path = cache.join(format!(".{package}.lock"));
+    let lock = File::options().create(true).append(true).open(path)?;
+    let mut waiting = false;
+    // Startup owns cancellation. Several downloads may queue behind this lock,
+    // so a single download timeout cannot bound the wait for the cache.
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                if !waiting {
+                    report("Waiting for another PostgreSQL 17 installer");
+                    waiting = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+}
+
 async fn install(dir: &Path) -> Result<PathBuf> {
     let (platform, digest) = package(std::env::consts::OS, std::env::consts::ARCH)?;
-    let dest = dir.join(format!("pg-{VERSION}-{platform}"));
-    if dest.join("bin/pg_ctl").is_file() {
+    let package = format!("pg-{VERSION}-{platform}");
+    let legacy = dir.join(&package).join("bin");
+    if installed(&legacy) {
+        return Ok(legacy);
+    }
+    let cache = std::env::var_os("GRAD_LOCAL_POSTGRES_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_owned());
+    fs::create_dir_all(&cache)?;
+    let dest = cache.join(&package);
+    if installed(&dest.join("bin")) {
         return Ok(dest.join("bin"));
     }
-    eprintln!("Downloading PostgreSQL 17 for {platform} (once per version)");
+
+    // Different clusters can share a cache. Recheck after the previous publisher exits.
+    let _guard = lock_package(&cache, &package).await?;
+    if installed(&dest.join("bin")) {
+        return Ok(dest.join("bin"));
+    }
+    report(format_args!(
+        "Downloading PostgreSQL 17 for {platform} (once per version)"
+    ));
     let url = format!(
         "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
     );
-    let temp = tempfile::tempdir_in(dir)?;
+    // Publish by same-filesystem rename. Only this package's lock holder may
+    // clean up staging directories left by an interrupted download.
+    let prefix = format!(".{package}.partial-");
+    // A read-only partial from a previous install need not block a new one.
+    if let Ok(entries) = fs::read_dir(&cache) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let temp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in(&cache)?;
     let archive = temp.path().join("postgres.tgz");
     let mut file = File::create_new(&archive)?;
     let mut hash = Sha512::new();
@@ -87,10 +151,10 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         hash.update(&bytes);
         file.write_all(&bytes)?;
         if progress.elapsed() >= Duration::from_secs(5) {
-            eprintln!(
+            report(format_args!(
                 "Downloading PostgreSQL 17: {} MiB{total}",
                 size as u64 / mib
-            );
+            ));
             progress = std::time::Instant::now();
         }
     }
@@ -98,11 +162,20 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     if STANDARD.encode(hash.finalize()) != digest {
         return Err("PostgreSQL archive checksum mismatch".into());
     }
-    eprintln!("PostgreSQL 17 verified. Installing…");
+    report("PostgreSQL 17 verified. Installing…");
     let mut tar = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     tar.unpack(temp.path())?;
     let native = temp.path().join("package/native");
     restore_links(&native)?;
+    if !installed(&native.join("bin")) {
+        return Err("Incomplete PostgreSQL package".into());
+    }
+    if installed(&dest.join("bin")) {
+        return Ok(dest.join("bin"));
+    }
+    if dest.try_exists()? {
+        fs::rename(&dest, temp.path().join("incomplete"))?;
+    }
     fs::rename(native, &dest)?;
     Ok(dest.join("bin"))
 }
@@ -197,6 +270,7 @@ impl Cluster {
         let bin = install(&root).await?;
         let data = root.join("pgdata-17");
         if !data.exists() {
+            report("Initializing PostgreSQL 17");
             let tmp = tempfile::tempdir_in(&root)?;
             let ok = Command::new(bin.join("initdb"))
                 .arg("-D")
@@ -230,6 +304,7 @@ impl Cluster {
         let ctl = bin.join("pg_ctl");
         #[cfg(unix)]
         recover(&ctl, &data, &log)?;
+        report("Starting PostgreSQL 17");
         let options = format!("-h '' -k {} -p 5432", socket.path().display());
         let status = Command::new(&ctl)
             .arg("-D")
@@ -260,7 +335,7 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         if let Err(error) = stop(&self.ctl, &self.data, &self.log) {
-            eprintln!("{error}");
+            report(error);
         }
     }
 }
@@ -268,6 +343,25 @@ impl Drop for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_installers_serialize_per_package() {
+        let cache = tempfile::tempdir().unwrap();
+        let owner = lock_package(cache.path(), "pg-test").await.unwrap();
+        let mut waiting = std::pin::pin!(lock_package(cache.path(), "pg-test"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        let _other = lock_package(cache.path(), "pg-other").await.unwrap();
+        drop(owner);
+        let _next = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     /// Downloads the pinned native package once. CI runs as an ordinary user.
     #[cfg(unix)]
     #[tokio::test]

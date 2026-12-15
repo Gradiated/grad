@@ -4,7 +4,7 @@ mod postgres;
 #[cfg(unix)]
 mod valkey;
 
-use std::{env, path::PathBuf, process::ExitCode};
+use std::{env, io::Write, path::PathBuf, process::ExitCode};
 
 use grad_server::{Config, ServerError};
 
@@ -13,7 +13,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("grad-server: {error}");
+            let _ = writeln!(std::io::stderr().lock(), "grad-server: {error}");
             ExitCode::FAILURE
         }
     }

@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,9 @@ fn list(out: &Out) -> CliResult {
             .map(|doc| vec![doc.topic.clone(), doc.title.clone()])
             .collect(),
     );
-    out.note("Use grad docs show TOPIC or grad docs search WORDS.");
+    if out.tty && std::io::stderr().is_terminal() {
+        out.note("Use grad docs show TOPIC or grad docs search WORDS.");
+    }
     out.done(
         &articles
             .iter()
