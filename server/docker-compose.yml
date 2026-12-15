@@ -20,10 +20,26 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
+  # Stream replay and worker presence stay private to the Compose network.
+  valkey:
+    image: valkey/valkey:8.1.9-alpine3.24@sha256:4934d214fd7e091d4ee77b398945b3fd62c6dd0ac71d8b79e2e3cbad8364f3b1
+    command: ["valkey-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - grad-valkey:/data
+    mem_limit: ${GRAD_VALKEY_MEMORY:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
   # S3 storage: SeaweedFS in single-node mode, like the S3 bucket Helm uses.
   # Its S3 port is published on loopback only, because the CLI and SDKs PUT
   # files to presigned URLs. The key is in the generated config below; it
-  # refuses to start without one (start the stack with `grad local up`).
+  # refuses to start without both S3 environment variables.
   seaweedfs:
     image: chrislusf/seaweedfs:4.47@sha256:ce9e796f1fe6f06968f4c04bdaf8f678dad9c8acdfef3d244133d71bfa6bf882
     entrypoint:
@@ -31,7 +47,7 @@ services:
       - -c
       - >-
         if grep -q -e '"accessKey": ""' -e '"secretKey": ""' /etc/seaweedfs/s3.json; then
-        echo 'no S3 keys: set GRAD_S3_ACCESS_KEY and GRAD_S3_SECRET_KEY, or start the stack with grad local up' >&2; exit 1; fi;
+        echo 'no S3 keys: set GRAD_S3_ACCESS_KEY and GRAD_S3_SECRET_KEY' >&2; exit 1; fi;
         exec /entrypoint.sh "$$@"
       - seaweedfs
     command:
@@ -61,37 +77,12 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # Ephemeral runtime store for caches, worker presence, pub/sub, leader locks,
-  # and trainer sample SSE (`REDIS_URL`). Not published: only grad-server talks
-  # to it, over the compose network.
-  valkey:
-    image: valkey/valkey:8-alpine@sha256:9971099af41c36e887aabdfe22b80c0fe45df949163dfc9cb434febc57cfc3fc
-    command:
-      - valkey-server
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --maxmemory
-      - 128mb
-      - --maxmemory-policy
-      - allkeys-lru
-    mem_limit: ${GRAD_VALKEY_MEMORY:-256m}
-    healthcheck:
-      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-
   # Applies database migrations once, then exits (the Helm chart's migrations Job).
   migrate:
     build:
       context: ..
       dockerfile: server/api/Dockerfile
-    command: ["node", "dist/main.js", "migrate"]
+    command: ["grad-server", "migrate"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -119,6 +110,7 @@ services:
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
+      GRAD_PUBLIC_URL: "http://127.0.0.1:${GRAD_PORT:-18787}"
       DATABASE_URL: "postgres://grad:${GRAD_POSTGRES_PASSWORD:-grad_local_dev_only}@postgres:5432/grad"
       REDIS_URL: "redis://valkey:6379"
       # Local development default; the port is published on loopback only, so only this
@@ -127,7 +119,7 @@ services:
       AUTH_MODE_NONE_ALLOW_REMOTE: "true"
       ADMIN_API_KEY_HASH: "${GRAD_ADMIN_API_KEY_HASH:-}"
       TRAINER_API_KEY: "${GRAD_TRAINER_API_KEY:-}"
-      # Encrypts workspace secrets (32 random bytes, base64); `grad local up` generates it.
+      # Encrypts workspace secrets (32 random bytes, base64).
       GRAD_SECRETS_KEY: "${GRAD_SECRETS_KEY:-}"
       # Evals run on grad-eval-worker; the API only checks an endpoint is set.
       GRAD_INFERENCE_BASE_URL: "${GRAD_INFERENCE_BASE_URL:-}"
@@ -151,7 +143,7 @@ services:
     ports:
       - "127.0.0.1:${GRAD_PORT:-18787}:8787"
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8787/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test: ["CMD", "grad-server", "health", "ready"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -162,7 +154,7 @@ services:
     build:
       context: ..
       dockerfile: server/api/Dockerfile
-    command: ["node", "dist/main.js", "worker", "--kinds", "eval"]
+    command: ["grad-server", "worker", "--kinds", "eval"]
     depends_on:
       grad-server:
         condition: service_healthy
@@ -201,7 +193,7 @@ services:
       GRAD_POLL_INTERVAL_S: "1.0"
       GRAD_WORKER_METRICS_PORT: "9465"
       # Sources on this machine (a local Langfuse): --host http://host.docker.internal:PORT,
-      # with these CIDRs exported before `grad local up` (e.g. 172.16.0.0/12).
+      # with these CIDRs exported before `docker compose up` (e.g. 172.16.0.0/12).
       GRAD_SOURCES_EGRESS_ALLOW: "${GRAD_SOURCES_EGRESS_ALLOW:-}"
     mem_limit: ${GRAD_TRAINER_MEMORY:-8g}
     extra_hosts:
@@ -215,7 +207,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # The grad-dev-inference pane of `grad local up`: a CPU OpenAI-compatible endpoint for evals (the
+  # The dev-models profile runs a CPU OpenAI-compatible endpoint for evals (the
   # trainer image): the dev models, artifacts trained on them and the test/tiny-judge
   # judge. Not published: only the eval worker calls it, over the compose network.
   grad-dev-inference:
@@ -227,7 +219,7 @@ services:
     command: ["grad-dev-inference"]
     environment:
       GRAD_SERVER_URL: "http://grad-server:8787"
-      # Reads the artifacts it serves (`grad local up` passes the local profile's key).
+      # Reads the artifacts it serves using an API key with artifact read access.
       GRADIATED_API_KEY: "${GRAD_DEV_INFERENCE_API_KEY:-}"
       GRAD_DEV_MODELS: "1"
       GRAD_DEV_INFERENCE_HOST: "0.0.0.0"
@@ -260,13 +252,14 @@ services:
       GRAD_SERVER_URL: "http://grad-server:8787"
       TRAINER_API_KEY: "${GRAD_TRAINER_API_KEY:-}"
       GRAD_WORKER_ID: "local-gpu-trainer"
+      GRAD_WORKER_KINDS: "${GRAD_WORKER_KINDS:-train,trainer}"
       GRAD_POLL_INTERVAL_S: "1.0"
       GRAD_WORKER_METRICS_PORT: "9465"
       # Persist vLLM/FlashInfer compile caches alongside HF weights on grad-hf-cache.
       VLLM_CACHE_ROOT: "/home/grad/.cache/huggingface/vllm"
       FLASHINFER_WORKSPACE_DIR: "/home/grad/.cache/huggingface/flashinfer"
       # Sources on this machine (a local Langfuse): --host http://host.docker.internal:PORT,
-      # with these CIDRs exported before `grad local up` (e.g. 172.16.0.0/12).
+      # with these CIDRs exported before `docker compose up` (e.g. 172.16.0.0/12).
       GRAD_SOURCES_EGRESS_ALLOW: "${GRAD_SOURCES_EGRESS_ALLOW:-}"
     mem_limit: ${GRAD_TRAINER_GPU_MEMORY:-64g}
     shm_size: ${GRAD_TRAINER_SHM_SIZE:-2g}
@@ -288,7 +281,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
 
-  # The grafana pane of `grad local up`: Prometheus and Grafana with the grad
+  # The observability profile runs Prometheus and Grafana with the grad
   # dashboards, on loopback only and memory-capped.
   prometheus:
     profiles: ["observability"]
@@ -341,13 +334,14 @@ services:
 
 volumes:
   grad-pgdata:
+  grad-valkey:
   grad-s3:
   grad-hf-cache:
   grad-prometheus:
   grad-grafana:
 
 configs:
-  # SeaweedFS's S3 identities: one key, generated by `grad local up`.
+  # SeaweedFS's S3 identities: one key shared with grad-server.
   grad-s3:
     content: |
       {"identities": [{"name": "grad", "credentials": [{"accessKey": "${GRAD_S3_ACCESS_KEY:-}", "secretKey": "${GRAD_S3_SECRET_KEY:-}"}], "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
@@ -362,7 +356,7 @@ configs:
           static_configs:
             - targets: ["grad-server:8787"]
               labels: {pod: grad-server}
-        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker when its pane runs.
+        # Worker metrics (GRAD_WORKER_METRICS_PORT); the GPU worker when its profile runs.
         - job_name: grad-trainer
           static_configs:
             - targets: ["grad-trainer:9465"]

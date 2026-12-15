@@ -35,6 +35,7 @@ import torch
 from safetensors.torch import load_file
 
 from .backends import torch_common as tc
+from .backends.runtime import TorchRuntime
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
@@ -89,6 +90,7 @@ class LoraEngine:
         work_dir: Path | None = None,
         sample_only: bool = False,
         processor: Any = None,
+        runtime: TorchRuntime | None = None,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
@@ -103,8 +105,8 @@ class LoraEngine:
         self.sample_only = bool(sample_only)
         # Rows x (prompt + max_tokens) per generate call, which sizes the KV cache: at 8B
         # (147 KB a token) 64K tokens is 9.6 GB, and 128K tokens peaks at ~34 GB on an 80 GB GPU.
-        kv_scale = 8 if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 60 * 2**30) else 4
-        self.sample_batch_tokens = kv_scale * micro_batch_tokens
+        self.runtime = runtime or TorchRuntime.for_device(device)
+        self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch_tokens)
         self.template_revision = template_revision
         self.varlen = tc.uses_varlen(self.lm)
         self.pad_id = int(tokenizer.pad_token_id)
@@ -119,9 +121,7 @@ class LoraEngine:
             if not self.params:
                 raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
             # Every optim_step sets the hyperparameters; these are placeholders.
-            self.optimizer = torch.optim.AdamW(
-                list(self.params.values()), lr=0.0, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0
-            )
+            self.optimizer = self.runtime.adapter.optimizer(self.params.values())
         self.step = 0
         # Monotonic version bumped on every non-skipped optim_step and load_state (tracks weights="current").
         self._weights_version = 0
@@ -155,6 +155,7 @@ class LoraEngine:
         resolved: ResolvedModel | None = None,
         work_dir: Path | None = None,
         sample_only: bool = False,
+        runtime: TorchRuntime | None = None,
     ) -> LoraEngine:
         """The base from the models cache plus a fresh LoRA, or the adapter in ``adapter_dir``
         (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only.
@@ -168,20 +169,17 @@ class LoraEngine:
         tokenizer = tc.load_tokenizer(resolved)
         processor = load_processor(resolved, tokenizer=tokenizer)
         with setup_step("model_load"):
-            base = tc.load_causal_lm(resolved, device, packed=True)
+            runtime = runtime or TorchRuntime.for_device(device)
+            base = runtime.adapter.load(resolved, runtime.backend, packed=True)
         max_len = tc.text_max_len(base.config, max_seq_len)
-        checkpointing = False if sample_only else (device.type == "cuda" if gradient_checkpointing is None else gradient_checkpointing)
+        checkpointing = not sample_only and runtime.backend.checkpointing(gradient_checkpointing)
         torch.manual_seed(seed)
         with setup_step("adapter"):
-            if adapter_dir is None:
-                if sample_only:
-                    model, lora = base, tc.lora_settings(adapter)
-                else:
-                    model = tc.apply_lora(base, adapter, checkpointing)
-                    lora = tc.applied_lora_settings(model, adapter)
-            else:
-                model, lora = tc.load_lora(base, adapter_dir, adapter, resolved, checkpointing)
+            model, lora = runtime.adapter.attach(
+                base, resolved, adapter, adapter_dir, checkpointing, sample_only=sample_only
+            )
         engine = cls(
+            runtime=runtime,
             resolved=resolved,
             tokenizer=tokenizer,
             processor=processor,
@@ -682,7 +680,7 @@ class LoraEngine:
             group["betas"] = (adam.beta1, adam.beta2)
             group["eps"] = adam.eps
             group["weight_decay"] = adam.weight_decay
-        norm = tc.optimizer_step(self.optimizer, list(self.params.values()), adam.lr, adam.grad_clip_norm)
+        norm = self.runtime.distribution.step(self.optimizer, self.params, adam.lr, adam.grad_clip_norm)
         self.step += 1
         self._weights_version += 1
         self.pending_calls = 0

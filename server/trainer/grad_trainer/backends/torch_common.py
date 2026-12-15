@@ -17,7 +17,8 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from safetensors.torch import load_file, save_file
 
-from ..config import TrainSpec
+from ..config import OptimizerSpec, TrainSpec
+from ..devices import active_accelerator
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 
@@ -93,7 +94,10 @@ def load_tokenizer(resolved: ResolvedModel) -> Any:
     return tok
 
 
-def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: bool = False) -> Any:
+def load_causal_lm(
+    resolved: ResolvedModel, device: torch.device, *, packed: bool = False, safetensors_only: bool = False,
+    quantization_config: Any | None = None,
+) -> Any:
     """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)
     when every layer is softmax attention (``packable``); the rest train on padded rows.
 
@@ -109,14 +113,20 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
     arch = next(iter(getattr(config, "architectures", None) or []), "")
     cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
     impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
+    placement = {} if quantization_config is None else {
+        "quantization_config": quantization_config,
+        "device_map": {"": device},
+    }
     model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
+        use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
+        **placement,
     )
     model.config.use_cache = False
-    return model.to(device)
+    return model.to(device) if quantization_config is None else model
 
 
 def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int) -> Any:
@@ -486,9 +496,12 @@ def load_named(params: dict[str, torch.nn.Parameter], directory: Path) -> None:
 
 
 def make_optimizer(params: Iterable[torch.nn.Parameter], spec: TrainSpec) -> torch.optim.Optimizer:
-    opt = spec.optimizer
+    return adamw(params, spec.lr, spec.optimizer)
+
+
+def adamw(params: Iterable[torch.nn.Parameter], lr: float, opt: OptimizerSpec) -> torch.optim.Optimizer:
     return torch.optim.AdamW(
-        list(params), lr=spec.lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
+        list(params), lr=lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
     )
 
 
@@ -507,26 +520,40 @@ def optimizer_step(
     return float(norm)
 
 
+def _rng_backend() -> tuple[str, Any] | None:
+    active = active_accelerator(torch)
+    if active is not None and active[0] == "cuda" and torch.version.hip:
+        return "rocm", active[1]
+    return active
+
+
 def rng_state() -> dict[str, Any]:
     state: dict[str, Any] = {"torch": torch.get_rng_state(), "python": random.getstate()}
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state_all()
-    elif torch.backends.mps.is_available():
-        state["mps"] = torch.mps.get_rng_state()
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        state["xpu"] = torch.xpu.get_rng_state_all()
+    if active := _rng_backend():
+        # A run owns one device. Save its stream independently of its host ordinal.
+        backend, runtime = active
+        state["accelerator"] = {"backend": backend, "rng": runtime.get_rng_state()}
     return state
 
 
 def set_rng_state(state: dict[str, Any]) -> None:
     torch.set_rng_state(state["torch"])
     random.setstate(state["python"])
-    if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
-    if "mps" in state and torch.backends.mps.is_available():
-        torch.mps.set_rng_state(state["mps"])
-    if "xpu" in state and hasattr(torch, "xpu") and torch.xpu.is_available():
-        torch.xpu.set_rng_state_all(state["xpu"])
+    if active := _rng_backend():
+        backend, runtime = active
+        # Accelerator RNG formats are backend-specific. When migrating, keep
+        # the new device's seeded generator instead of loading incompatible bytes.
+        if saved := state.get("accelerator"):
+            if saved["backend"] == backend:
+                runtime.set_rng_state(saved["rng"])
+        elif backend == "mps" and "mps" in state:
+            runtime.set_rng_state(state["mps"])
+        else:
+            # Older checkpoints saved every visible ordinal, including HIP as cuda.
+            streams = state.get("cuda" if backend == "rocm" else backend)
+            if streams:
+                index = runtime.current_device()
+                runtime.set_rng_state(streams[index] if index < len(streams) else streams[0])
 
 
 def to_cpu(value: Any) -> Any:
@@ -611,6 +638,9 @@ def export_merged(
     merged = model.merge_and_unload()
     declared = getattr(merged.config, "dtype", None) or getattr(merged.config, "torch_dtype", None)
     if declared in (torch.bfloat16, torch.float16, "bfloat16", "float16"):
+        # Export on the host when Metal cannot represent the checkpoint dtype.
+        if merged.device.type == "mps" and declared in (torch.bfloat16, "bfloat16"):
+            merged = merged.cpu()
         merged = merged.to(getattr(torch, str(declared).replace("torch.", "")))
     merged.config.use_cache = True
     merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")

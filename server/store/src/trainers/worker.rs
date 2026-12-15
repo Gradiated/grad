@@ -1,0 +1,304 @@
+use super::*;
+
+pub(super) fn int(body: &Value, field: &str) -> Result<i32> {
+    body[field]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n >= 0)
+        .ok_or(StoreError::InvalidFilter)
+}
+
+pub(super) async fn leased(tx: &Transaction<'_>, id: &str, body: &Value) -> Result<String> {
+    let worker = text(body, "worker_id")?;
+    let key = text(body, "worker_key")?;
+    let attempt = int(body, "attempt")?;
+    let row = tx
+        .query_opt(
+            "SELECT j.workspace_id FROM grad_jobs j JOIN grad_trainers t USING(id)
+        WHERE j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.status='running'
+          AND j.lease_expires_at>now() FOR UPDATE OF j,t",
+            &[&id, &worker, &key, &attempt],
+        )
+        .await?
+        .ok_or(StoreError::Conflict)?;
+    Ok(row.try_get(0)?)
+}
+
+pub(super) async fn pending(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    Ok(tx.query_opt("SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND status IN ('queued','running') LIMIT 1",&[&id]).await?.is_some())
+}
+
+impl Store {
+    pub async fn claim_trainer(&self, request: &crate::WorkerClaim<'_>) -> Result<Option<Value>> {
+        if !request.capabilities.interactive {
+            return Ok(None);
+        }
+        let (worker, key, seconds) = (request.worker, request.key, request.seconds);
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        maintenance::expire_leases(&tx).await?;
+        let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
+            // Retry after a lost response. Keep the attempt, ready state and pending ops.
+            tx.execute(
+                "UPDATE grad_jobs SET lease_seconds=$2,
+                 lease_expires_at=now()+$2::int*interval '1 second',updated_at=now() WHERE id=$1",
+                &[&id, &seconds],
+            )
+            .await?;
+            id
+        } else {
+            let Some(id) = self
+                .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
+                .await?
+            else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            if tx
+                .query_opt(
+                    "SELECT FROM grad_trainers WHERE id=$1 FOR UPDATE SKIP LOCKED",
+                    &[&id],
+                )
+                .await?
+                .is_none()
+            {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
+                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1",
+                &[&id,&worker,&key,&seconds],
+            ).await?;
+            tx.execute(
+                "UPDATE grad_trainers SET parked_at=NULL WHERE id=$1",
+                &[&id],
+            )
+            .await?;
+            id
+        };
+        let id = id.as_str();
+        let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
+        let job: Value = row.try_get(0)?;
+        if row.try_get::<_, bool>(1)? {
+            finish(
+                &tx,
+                id,
+                Some("Starting checkpoint or artifact is unavailable."),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(job))
+    }
+
+    pub async fn trainer_lease(&self, id: &str, request: &Value) -> Result<String> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let ws = leased(&tx, id, request).await?;
+        tx.commit().await?;
+        Ok(ws)
+    }
+
+    pub async fn trainer_heartbeat(&self, id: &str, request: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        leased(&tx, id, request).await?;
+        let seconds = request
+            .get("lease_seconds")
+            .map(|_| int(request, "lease_seconds"))
+            .transpose()?;
+        if seconds.is_some_and(|s| !(30..=3600).contains(&s)) {
+            return Err(StoreError::InvalidFilter);
+        }
+        let row=tx.query_one("UPDATE grad_jobs SET lease_seconds=coalesce($2,lease_seconds),
+            lease_expires_at=now()+coalesce($2,lease_seconds)*interval '1 second',updated_at=now() WHERE id=$1
+            RETURNING jsonb_build_object('lease_expires_at',lease_expires_at,'status',status,'stop_reason',NULL,'should_stop',false)",&[&id,&seconds]).await?;
+        tx.commit().await?;
+        Ok(row.try_get(0)?)
+    }
+
+    pub async fn trainer_ready(&self, id: &str, request: &Value) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        leased(&tx, id, request).await?;
+        let info = json!({"tokenizer_repo":request["tokenizer_repo"],"tokenizer_revision":request["tokenizer_revision"],
+            "template_revision":request["template_revision"],"stop_token_ids":request["stop_token_ids"]});
+        let limit = request
+            .get("max_seq_len")
+            .map(|_| int(request, "max_seq_len"))
+            .transpose()?;
+        tx.execute(
+            "UPDATE grad_trainers SET ready_attempt=$2,info=$3,ready_at=coalesce(ready_at,now()),
+            max_seq_len=least(max_seq_len,$4) WHERE id=$1",
+            &[&id, &int(request, "attempt")?, &info, &limit],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn trainer_complete(&self, id: &str, request: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let ws = leased(&tx, id, request).await?;
+        let t = lock(&tx, &ws, id).await?;
+        let error = match request["status"].as_str() {
+            Some("completed") if !t["close_seq"].is_null() && !pending(&tx, id).await? => None,
+            Some("failed" | "abandoned") => Some(
+                request["error"]
+                    .as_str()
+                    .unwrap_or("The trainer worker stopped without saving state."),
+            ),
+            _ => return Err(StoreError::Conflict),
+        };
+        finish(&tx, id, error).await?;
+        tx.commit().await?;
+        drop(client);
+        let trainer = self.trainer(&ws, id).await?;
+        Ok(
+            json!({"job_id":id,"kind":"trainer","status":if error.is_none(){"completed"}else{"failed"},"trainer":trainer,"run":null,"artifact":null,"import":null,"eval":null}),
+        )
+    }
+
+    pub async fn park_trainer(&self, id: &str, request: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let ws = leased(&tx, id, request).await?;
+        let t = lock(&tx, &ws, id).await?;
+        ops::expire(&tx, id).await?;
+        let busy = pending(&tx, id).await?;
+        if busy && request["draining"] != true {
+            return Ok(json!({"parked":false}));
+        }
+        if t["mode"] != "sample"
+            && (request["checkpoint_id"].is_null()
+                || request["checkpoint_id"] != t["state_checkpoint_id"])
+        {
+            return Err(StoreError::InvalidFilter);
+        }
+        if !busy && !t["close_seq"].is_null() {
+            finish(&tx, id, None).await?;
+        } else {
+            tx.execute("UPDATE grad_trainer_ops SET status='queued',started_at=NULL,attempt=NULL WHERE trainer_id=$1 AND status='running'",&[&id]).await?;
+            tx.execute("UPDATE grad_jobs SET status=$2,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,updated_at=now() WHERE id=$1",&[&id,&if busy {"queued"}else{"parked"}]).await?;
+            tx.execute("UPDATE grad_trainers SET parked_at=now(),ready_ms=ready_ms+
+               greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",&[&id]).await?;
+        }
+        tx.commit().await?;
+        Ok(json!({"parked":true}))
+    }
+}
+
+const RUNNABLE: &str = "o.status='queued' AND (
+ (o.lane='sample' AND o.deadline_at>now() AND EXISTS(SELECT 1 FROM grad_trainer_snapshots s
+     WHERE s.trainer_id=o.trainer_id AND s.seq=o.snapshot_seq AND s.status='live')) OR
+ (o.lane='train' AND o.type='sample' AND o.sample_key IS NOT NULL AND EXISTS(
+     SELECT 1 FROM grad_trainers t WHERE t.id=o.trainer_id AND t.mode='sample')))";
+
+// Prompts may contain escaped NULs, which JSON supports but JSONB rejects.
+const WORK: &str = "json_build_object('id',id,'seq',seq,'type',type,'snapshot_seq',coalesce(snapshot_seq,0),
+ 'request',request,'request_key',request_key,'request_url',NULL,'media_ids',media_ids,'adapter_ref',adapter_ref)";
+
+impl Store {
+    pub async fn next_trainer_op(&self, id: &str, request: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let ws = leased(&tx, id, request).await?;
+        let t = lock(&tx, &ws, id).await?;
+        ops::expire(&tx, id).await?;
+        let seq = int(request, "after_seq")?
+            .checked_add(1)
+            .ok_or(StoreError::InvalidFilter)?;
+        let attempt = int(request, "attempt")?;
+        let samples: i64 = tx
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM grad_trainer_ops o WHERE o.trainer_id=$1 AND {RUNNABLE}"
+                ),
+                &[&id],
+            )
+            .await?
+            .try_get(0)?;
+        let op = if t["mode"] == "sample" && samples > 1 {
+            None
+        } else {
+            tx.query_opt(&format!("UPDATE grad_trainer_ops SET status='running',started_at=coalesce(started_at,now()),attempt=$3
+                WHERE trainer_id=$1 AND seq=$2 AND (status='queued' OR (status='running' AND attempt=$3)) RETURNING {WORK}"),
+                &[&id,&seq,&attempt]).await?.map(|row|row.try_get::<_,Value>(0)).transpose()?
+        };
+        let close = op.is_none()
+            && samples == 0
+            && !t["close_seq"].is_null()
+            && (i64::from(seq) > t["close_seq"].as_i64().unwrap_or_default()
+                || !pending(&tx, id).await?);
+        let snapshots:Value=tx.query_one("SELECT coalesce(jsonb_agg(seq ORDER BY seq),'[]'::jsonb) FROM grad_trainer_snapshots WHERE trainer_id=$1 AND status!='released'",&[&id]).await?.try_get(0)?;
+        tx.commit().await?;
+        Ok(json!({"op":op,"close":close,"samples":samples,"snapshots":snapshots}))
+    }
+
+    pub async fn trainer_samples(&self, id: &str, request: &Value) -> Result<Value> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        leased(&tx, id, request).await?;
+        ops::expire(&tx, id).await?;
+        let max = request["max_tokens"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or(StoreError::InvalidFilter)?;
+        let attempt = int(request, "attempt")?;
+        let rows=tx.query(&format!("WITH eligible AS (
+           SELECT o.* FROM grad_trainer_ops o WHERE trainer_id=$1 AND {RUNNABLE}
+        ), head AS (SELECT * FROM eligible ORDER BY queue_order LIMIT 1), batch AS (
+           SELECT e.id, e.id=h.id AS first, sum(e.max_tokens) OVER (ORDER BY e.queue_order) AS reserved
+           FROM eligible e CROSS JOIN head h WHERE e.id=h.id OR
+            (h.sample_key=e.sample_key AND h.lane=e.lane AND h.snapshot_seq IS NOT DISTINCT FROM e.snapshot_seq)
+        ), taken AS (UPDATE grad_trainer_ops SET status='running',started_at=now(),attempt=$2
+           WHERE id IN (SELECT id FROM batch WHERE first OR reserved<=$3::bigint)
+           RETURNING {WORK} AS spec,queue_order)
+        SELECT spec FROM taken ORDER BY queue_order"),&[&id,&attempt,&max]).await?;
+        let ops = rows
+            .into_iter()
+            .map(|r| r.try_get::<_, Value>(0))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        tx.commit().await?;
+        Ok(json!({"ops":ops}))
+    }
+
+    pub async fn trainer_media(&self, ws: &str, ids: &[String]) -> Result<Value> {
+        let row=self.client().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
+        let items: Value = row.try_get(0)?;
+        if ids.iter().any(|key| items.get(key).is_none()) {
+            return Err(StoreError::NotFound);
+        }
+        Ok(items)
+    }
+
+    pub async fn trainer_adapter(
+        &self,
+        ws: &str,
+        reference: &str,
+        checkpoint: bool,
+    ) -> Result<Value> {
+        let kind = if checkpoint { "checkpoint" } else { "release" };
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT jsonb_build_object('storage_key',storage_key,'key',id,
+             'base_model',base_model,'checkpoint_id',CASE WHEN kind='checkpoint' THEN id END,
+             'format',CASE WHEN trainer_id IS NOT NULL THEN 'trainer_state' ELSE format END),
+             expired_at IS NOT NULL OR coalesce(expires_at<=now(),false)
+             FROM grad_artifacts WHERE workspace_id=$1 AND id=$2 AND kind=$3",
+                &[&ws, &reference, &kind],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        if row.try_get::<_, bool>(1)? {
+            return Err(StoreError::Conflict);
+        }
+        Ok(row.try_get(0)?)
+    }
+}

@@ -146,10 +146,7 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
         raise exc
     oom = is_out_of_memory(exc)
     release_gpu_memory()
-    if getattr(device, "type", None) == "cuda":
-        import torch
-
-        torch.cuda.synchronize(device)  # raises on a broken context: the trainer fails
+    _sync(device)  # raises on a broken context: the trainer fails
     if not oom:
         from .worker import _log_traceback
 
@@ -159,10 +156,10 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
 
 
 def _sync(device: Any) -> None:
-    if getattr(device, "type", None) == "cuda":
+    if getattr(device, "type", None) in ("cuda", "xpu", "mps"):
         import torch
 
-        torch.cuda.synchronize(device)
+        torch.accelerator.synchronize(device)
 
 
 def _elapsed_ms(started: float, device: Any) -> int:
@@ -1026,8 +1023,6 @@ def _fetch_url_bytes(client: Any, url: str, max_bytes: int) -> bytes:
 
 def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
     """Runs a claimed trainer job until it closes, parks or fails; returns the worker's outcome."""
-    import torch
-
     from .backends import torch_common as tc
     from .bundles import bundle_directory
     spec = job["trainer"]
@@ -1507,5 +1502,4 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         adapter_cache.close()
         engine.close()
         del ref
-        if device.type == "cuda":
-            torch.cuda.synchronize()
+        _sync(device)

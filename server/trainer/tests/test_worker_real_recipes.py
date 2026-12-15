@@ -1,4 +1,4 @@
-"""End to end on real code paths: server/api process + TrainerWorker + the torch recipes.
+"""End to end on real code paths: grad-server process + TrainerWorker + the torch recipes.
 
 Imports a JSONL upload through the connectors, trains SFT on a tiny local Qwen3, downloads the
 artifact through the public API, verifies its checksum and loads it with peft.
@@ -25,6 +25,7 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.base = self.server.base
         self.worker = TrainerWorker(
             server_url=self.base,
+            api_key=self.server.trainer_key,
             worker_id="real-e2e",
             workdir=self.server.dir / "work",
             heartbeat_interval_s=0.5,

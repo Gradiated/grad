@@ -1,0 +1,151 @@
+use super::*;
+
+fn trainer() -> Value {
+    json!({"mode":"train","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
+}
+
+fn tokens(n: usize) -> Value {
+    json!({"dtype":"int32","b64":STANDARD.encode(vec![0u8;4*n])})
+}
+
+fn floats(n: usize) -> Value {
+    json!({"dtype":"float32","b64":STANDARD.encode(vec![0u8;4*n])})
+}
+
+#[test]
+fn raw_tensors_cover_each_loss_and_check_alignment() {
+    let t = trainer();
+    let row = json!({"tokens":tokens(3),"weights":floats(3),"coefficients":floats(3),
+        "sampling_logprobs":floats(3),"advantages":floats(3),"ref_logprobs":floats(3)});
+    for loss in [
+        "cross_entropy",
+        "linear",
+        "importance_sampling",
+        "ppo",
+        "cispo",
+        "dro",
+        "stable_reinforce",
+        "kto",
+        "npo",
+        "kl_anchor",
+        "simpo",
+        "orpo",
+    ] {
+        let mut batch = json!({"data":[row,row],"loss":{"type":loss,"scale":1.}});
+        assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 6);
+        assert_eq!(batch["temperature"], 1.);
+        batch["data"][0]["weights"] = floats(2);
+        assert!(prepare("forward_backward", &t, &mut batch).is_err());
+    }
+    let mut batch =
+        json!({"data":[{"tokens":tokens(2),"weights":floats(2)}],"loss":{"type":"ppo"}});
+    assert!(prepare("forward_backward", &t, &mut batch).is_err());
+    for loss in [
+        json!({"type":"bad"}),
+        json!({"type":"npo","beta":-1}),
+        json!({"type":"kl_anchor","mode":"?"}),
+        json!({"type":"cross_entropy","extra":0}),
+        json!({"type":"cispo","clip_high":1.1}),
+        json!({"type":"linear","scale":0}),
+    ] {
+        let mut batch = json!({"data":[row],"loss":loss});
+        assert!(prepare("forward_backward", &t, &mut batch).is_err());
+    }
+    for n in [0, 17] {
+        assert!(prepare("forward", &t, &mut json!({"data":[{"tokens":tokens(n)}]})).is_err());
+    }
+    assert!(prepare("forward", &t, &mut json!({"data":[{"tokens":floats(1)}]})).is_err());
+}
+
+#[test]
+fn chat_render_and_preference_pairs() {
+    let t = trainer();
+    let row = json!({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"}],"tools":[]});
+    let mut chat = json!({"data":[row]});
+    assert_eq!(prepare("render", &t, &mut chat).unwrap(), 0);
+    assert_eq!(chat["data"][0]["train_on"], "last");
+    assert_eq!(chat["data"][0]["thinking"], "auto");
+    assert!(prepare("forward", &t, &mut chat).unwrap() > 1024);
+    assert_eq!(chat["weights"], "current");
+    assert!(prepare(
+        "forward_backward",
+        &t,
+        &mut json!({"data":[row,row],"loss":{"type":"simpo"}})
+    )
+    .is_ok());
+    for loss in ["orpo", "linear", "ppo"] {
+        assert!(prepare(
+            "forward_backward",
+            &t,
+            &mut json!({"data":[row],"loss":{"type":loss}})
+        )
+        .is_err());
+    }
+    for data in [
+        json!([]),
+        json!([{"tokens":tokens(1)}]),
+        json!([{"messages":[]}]),
+        json!([{"messages":[{"role":"unknown"}]}]),
+    ] {
+        assert!(prepare("render", &t, &mut json!({"data":data})).is_err());
+    }
+}
+
+#[test]
+fn sampling_controls_and_bounded_generation() {
+    let mut t = trainer();
+    t["mode"] = "sample".into();
+    let mut req = json!({"prompts":[{"tokens":tokens(3)}],"max_tokens":5,"num_samples":2,
+        "stop":["done",5],"top_k":5,"top_logprobs":2,"stream":true,"prompt_logprobs":true,"seed":3});
+    assert_eq!(prepare("sample", &t, &mut req).unwrap(), 16);
+    for (field, value) in [
+        ("temperature", json!(3)),
+        ("stop", json!([""])),
+        ("stream", json!(1)),
+        ("top_k", json!(0)),
+        ("max_tokens", json!(14)),
+        ("max_tokens", json!(1_048_577)),
+        ("prompts", json!([])),
+    ] {
+        let mut bad = req.clone();
+        bad[field] = value;
+        assert!(prepare("sample", &t, &mut bad).is_err());
+    }
+    req["prompts"] = json!([{"continue":{"tokens":tokens(1),"messages":[{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]}}]);
+    assert!(prepare("sample", &t, &mut req).is_ok());
+    req["prompts"][0]["continue"]["messages"] = json!([]);
+    assert!(prepare("sample", &t, &mut req).is_err());
+    for op in ["forward_backward", "optim_step", "save_state", "export"] {
+        assert!(prepare(op, &t, &mut json!({})).is_err());
+    }
+}
+
+#[test]
+fn optimizer_and_state_constraints() {
+    let t = trainer();
+    let mut req = json!({"lr":"auto"});
+    prepare("optim_step", &t, &mut req).unwrap();
+    assert_eq!(req["lr"], 0.001);
+    for mut bad in [
+        json!({"lr":"auto","objective":"rl"}),
+        json!({"lr":0}),
+        json!({"lr":0.5,"beta1":1}),
+    ] {
+        assert!(prepare("optim_step", &t, &mut bad).is_err());
+    }
+    assert!(prepare(
+        "save_state",
+        &t,
+        &mut json!({"ttl_s":300,"metadata":{"step":4}})
+    )
+    .is_ok());
+    for mut bad in [
+        json!({"ttl_s":299}),
+        json!({"name":"bad\nname"}),
+        json!({"metadata":[]}),
+    ] {
+        assert!(prepare("save_state", &t, &mut bad).is_err());
+    }
+    assert!(deadline(30.).is_ok());
+    assert!(deadline(f64::NAN).is_err());
+}

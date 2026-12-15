@@ -1,0 +1,630 @@
+use crate::{
+    invalid,
+    render::{array, text, text_tokens, Renderer, Tokens},
+    request::{Recipe, Request},
+    Result,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub struct Split {
+    pub strategy: String,
+    fraction: f64,
+    pub seed: i64,
+    pub held: Vec<bool>,
+    eval: usize,
+}
+
+impl Split {
+    /// Hash the entire session/group identically to the trainer, including
+    /// the non-empty-fold correction for tiny datasets.
+    pub fn new(req: &Request, records: &[Value]) -> Self {
+        let paired = matches!(req.recipe.kind.as_str(), "dpo" | "reward");
+        let strategy = req
+            .split
+            .as_ref()
+            .map(|s| s.strategy.as_deref().unwrap_or("by_session"))
+            .unwrap_or(if paired { "by_group" } else { "by_session" });
+        let fraction = req.split.as_ref().and_then(|s| s.eval_fraction).unwrap_or(
+            if matches!(req.recipe.kind.as_str(), "router" | "decision") {
+                0.15
+            } else {
+                0.1
+            },
+        );
+        let seed = req.split.as_ref().and_then(|s| s.seed).unwrap_or(42);
+        let fields: &[_] = match strategy {
+            "by_session" => &["session_id", "id"],
+            "by_group" => &["group_id", "session_id", "id"],
+            _ => &["id"],
+        };
+        let keys: Vec<_> = if req.recipe.kind == "router" && strategy != "random" {
+            crate::router::keys(records, strategy)
+        } else {
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    fields
+                        .iter()
+                        .find_map(|k| r[*k].as_str().filter(|s| !s.is_empty()))
+                        .map_or_else(|| format!("row:{i}"), str::to_owned)
+                })
+                .collect()
+        };
+        let hashes: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                let digest = Sha256::digest(format!("{seed}:{k}"));
+                u32::from_be_bytes(digest[..4].try_into().unwrap())
+            })
+            .collect();
+        let mut held: Vec<_> = hashes
+            .iter()
+            .map(|&h| h as f64 / 4_294_967_296. < fraction)
+            .collect();
+        if held.iter().all(|&b| b) {
+            for (b, key) in held.iter_mut().zip(&keys) {
+                *b = key != &keys[0];
+            }
+        } else if fraction > 0. && !held.iter().any(|&b| b) {
+            let (idx, _) = hashes.iter().enumerate().min_by_key(|(_, h)| *h).unwrap();
+            if keys.iter().any(|key| key != &keys[idx]) {
+                for (b, key) in held.iter_mut().zip(&keys) {
+                    *b = key == &keys[idx];
+                }
+            }
+        }
+        let eval = held.iter().filter(|&&b| b).count();
+        Self {
+            strategy: strategy.to_owned(),
+            fraction,
+            seed,
+            held,
+            eval,
+        }
+    }
+
+    pub fn warn_if_empty(&self, warnings: &mut Vec<String>) {
+        if self.eval == 0 {
+            warnings.push("The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.".to_owned());
+        }
+    }
+
+    pub fn summary(&self) -> Value {
+        json!({"strategy":self.strategy,"eval_fraction":self.fraction,"seed":self.seed,
+            "train_records":self.held.len()-self.eval,"eval_records":self.eval})
+    }
+}
+
+fn messages(value: &Value, role: &str) -> Vec<Value> {
+    if let Some(s) = value.as_str() {
+        vec![json!({"role":role,"content":s})]
+    } else {
+        array(value).to_vec()
+    }
+}
+
+fn expected(value: &Value) -> Vec<Value> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => messages(value, "assistant"),
+        Value::Number(_) => messages(&json!(value.to_string()), "assistant"),
+        Value::Object(v) if !v.is_empty() => {
+            if v.contains_key("role") {
+                return vec![value.clone()];
+            }
+            if v.get("content").is_some_and(Value::is_string) {
+                return messages(&v["content"], "assistant");
+            }
+            if let Some(a) = v.get("messages").filter(|a| a.is_array()) {
+                return expected(a);
+            }
+            if v.len() == 1 {
+                if let Some(s) = v.values().next().filter(|v| v.is_string()) {
+                    return expected(s);
+                }
+            }
+            let mut sorted = value.clone();
+            sorted.sort_all_objects();
+            messages(&json!(sorted.to_string()), "assistant")
+        }
+        Value::Array(values) => values.iter().flat_map(expected).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn conversation(r: &Value) -> Vec<Value> {
+    let mut result = messages(&r["messages"], "user");
+    if result.is_empty() {
+        if r["schema"] == "grad.trajectory/1" || !array(&r["input"]["messages"]).is_empty() {
+            result.extend_from_slice(array(&r["input"]["messages"]));
+            result.extend_from_slice(array(&r["output"]["turns"]));
+        } else if let Some(prompt) = r.get("prompt") {
+            result = messages(prompt, "user");
+            result.extend(messages(&r["completion"], "assistant"));
+        }
+    }
+    if result.iter().all(|m| m["role"] == "assistant") {
+        return Vec::new();
+    }
+    if !result.iter().any(|m| m["role"] == "assistant") {
+        let target = expected(&r["expected_output"]);
+        if target.iter().any(|m| m["role"] == "assistant") {
+            result.extend(target);
+        }
+    }
+    result
+}
+
+pub(super) fn reference(r: &Value) -> Option<String> {
+    let gold = &r["expected_output"];
+    if let Some(v) = gold
+        .as_str()
+        .or_else(|| gold["content"].as_str())
+        .or_else(|| gold["label"].as_str())
+    {
+        return Some(v.to_owned());
+    }
+    if !array(&r["input"]["messages"]).is_empty() {
+        return array(&r["output"]["turns"])
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .map(text);
+    }
+    if r.get("prompt").is_some() {
+        return r
+            .get("completion")
+            .map(|v| messages(v, "assistant").iter().map(text).collect());
+    }
+    array(&r["messages"])
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .map(text)
+}
+
+pub(super) fn prompt(record: &Value) -> Vec<Value> {
+    let mut prompt = conversation(record);
+    while prompt.last().is_some_and(|m| m["role"] == "assistant") {
+        prompt.pop();
+    }
+    prompt
+}
+
+fn grpo_prompt(r: &Value) -> Vec<Value> {
+    let input = array(&r["input"]["messages"]);
+    if !input.is_empty() {
+        return input.to_vec();
+    }
+    if let Some(prompt) = r.get("prompt") {
+        return messages(prompt, "user");
+    }
+    let chat = array(&r["messages"]);
+    chat[..chat
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+        .unwrap_or(chat.len())]
+        .to_vec()
+}
+
+fn has_reference(r: &Value) -> bool {
+    let gold = &r["expected_output"];
+    if let Some(s) = gold.as_str() {
+        return !s.trim().is_empty();
+    }
+    if gold.is_number() {
+        return true;
+    }
+    if let Some(v) = gold.as_object() {
+        for key in ["content", "answer", "label"] {
+            if v.get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
+        }
+        if v.len() == 1
+            && v.values()
+                .next()
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    reference(r).is_some_and(|s| !s.trim().is_empty())
+}
+
+fn has_target(chat: &[Value]) -> bool {
+    chat.iter().any(|m| {
+        m["role"] == "assistant"
+            && (!text(m).trim().is_empty() || !array(&m["tool_calls"]).is_empty())
+    })
+}
+
+/// Full conversation preference pairs can include the prompt on both sides.
+fn pair(r: &Value) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let chosen = messages(&r["chosen"], "assistant");
+    let rejected = messages(&r["rejected"], "assistant");
+    let mut n = chosen
+        .iter()
+        .zip(&rejected)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let Some(prompt) = r.get("prompt").or_else(|| r.get("messages")) else {
+        return (
+            chosen[..n].to_vec(),
+            chosen[n..].to_vec(),
+            rejected[n..].to_vec(),
+        );
+    };
+    let mut prompt = messages(prompt, "user");
+    if n == chosen.len().min(rejected.len()) {
+        while n > 0 && chosen[n - 1]["role"] == "assistant" {
+            n -= 1;
+        }
+    }
+    let prefix = &chosen[..n];
+    if n > 0
+        && n < chosen.len().min(rejected.len())
+        && (prefix.iter().any(|m| m["role"] != "assistant")
+            || (!prompt.is_empty() && prefix.starts_with(&prompt)))
+    {
+        if prefix.iter().any(|m| m["role"] == "system") {
+            prompt.clear();
+        } else {
+            prompt.truncate(prompt.iter().take_while(|m| m["role"] == "system").count());
+        }
+        prompt.extend_from_slice(prefix);
+    } else if chosen.starts_with(&prompt) && rejected.starts_with(&prompt) {
+        n = prompt.len();
+    } else {
+        n = 0;
+    }
+    (prompt, chosen[n..].to_vec(), rejected[n..].to_vec())
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub items: usize,
+    pub usable: usize,
+    pub billable: Option<usize>,
+    pub router_summary: Value,
+    pub tokens: usize,
+    pub trained: usize,
+    pub truncated: usize,
+    pub eval_tokens: usize,
+    pub limit: usize,
+    assistants: usize,
+    reasoning: bool,
+}
+
+impl Counts {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, seq: Tokens, eval: bool) {
+        if eval {
+            self.eval_tokens += seq.total.min(self.limit);
+            return;
+        }
+        self.tokens += seq.total.min(self.limit);
+        self.trained += seq.trained.min(self.limit);
+        self.truncated += usize::from(seq.total > self.limit);
+        self.assistants += seq.assistants;
+        self.reasoning |= seq.reasoning;
+    }
+
+    fn preference(
+        &mut self,
+        render: &Renderer,
+        prompt: &[Value],
+        a: &[Value],
+        b: &[Value],
+        eval: bool,
+    ) -> Result<()> {
+        if prompt.is_empty() || a.is_empty() || b.is_empty() || a == b {
+            return Ok(());
+        }
+        self.items += usize::from(!eval);
+        for side in [a, b] {
+            self.add(render.chat(&[prompt, side].concat(), &[])?, eval);
+        }
+        Ok(())
+    }
+
+    fn grpo(
+        &mut self,
+        render: &Renderer,
+        r: &Value,
+        recipe: &Recipe,
+        eval: bool,
+    ) -> Result<Option<&'static str>> {
+        let mut prompt = grpo_prompt(r);
+        if !prompt.iter().any(|m| m["role"] == "user") {
+            return Ok(Some("record has no user prompt"));
+        }
+        if !matches!(
+            recipe.validator.as_deref(),
+            Some("json" | "json_valid" | "non_empty" | "regex")
+        ) && !has_reference(r)
+        {
+            return Ok(Some(
+                "record has no verifiable expected_output (or assistant answer)",
+            ));
+        }
+        if let Some(system) = &recipe.system_prompt {
+            if prompt[0]["role"] == "system" {
+                prompt[0]["content"] = json!(format!("{system}\n\n{}", text(&prompt[0])));
+            } else {
+                prompt.insert(0, json!({"role":"system","content":system}));
+            }
+        }
+        let p = render.chat(&prompt, &[])?.total + 3;
+        let raw = p + recipe.max_tokens.unwrap_or(1024);
+        let seq = raw.min(self.limit);
+        if eval {
+            self.eval_tokens += seq;
+        } else {
+            let passes = if recipe.kl_coef == Some(0.) { 2 } else { 3 };
+            let factor = passes * recipe.group_size.unwrap_or(8);
+            self.tokens += factor * seq;
+            self.trained += factor * seq.saturating_sub(p);
+            self.truncated += usize::from(raw > self.limit);
+            self.items += 1;
+        }
+        Ok(None)
+    }
+    fn embedding(&mut self, r: &Value, recipe: &Recipe, cpt: f64, eval: bool) -> bool {
+        let query = r["query"]
+            .as_str()
+            .or_else(|| r["prompt"].as_str())
+            .unwrap_or_default();
+        let doc = r["positive"].as_str().unwrap_or_default();
+        if query.trim().is_empty() || doc.trim().is_empty() {
+            return false;
+        }
+        self.items += usize::from(!eval);
+        let qp = recipe.query_prefix.as_deref().unwrap_or_default();
+        let dp = recipe.doc_prefix.as_deref().unwrap_or_default();
+        let negatives = array(&r["negatives"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && *s != doc)
+            .map(|s| (dp, s));
+        let mut truncated = false;
+        for (prefix, body) in [(qp, query), (dp, doc)].into_iter().chain(negatives) {
+            let raw = text_tokens(&format!("{prefix}{body}"), cpt) + 2;
+            truncated |= raw > self.limit;
+            let total = raw.min(self.limit);
+            self.add(
+                Tokens {
+                    total,
+                    trained: total,
+                    ..Tokens::default()
+                },
+                eval,
+            );
+        }
+        self.truncated += usize::from(!eval && truncated);
+        true
+    }
+}
+
+#[derive(Default)]
+struct Group<'a> {
+    chosen: Vec<&'a Value>,
+    rejected: Vec<&'a Value>,
+}
+
+pub fn measure(
+    recipe: &Recipe,
+    model: &Value,
+    records: &[Value],
+    split: &Split,
+    warnings: &mut Vec<String>,
+) -> Result<Counts> {
+    let render = Renderer::new(recipe, model)?;
+    let limit = recipe
+        .max_seq_len
+        .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
+    let mut counts = Counts {
+        limit,
+        ..Counts::default()
+    };
+    let mut examples = Vec::new();
+    let mut reasons = Vec::new();
+    let mut groups = BTreeMap::new();
+    for (i, (r, &eval)) in records.iter().zip(&split.held).enumerate() {
+        let reason = match recipe.kind.as_str() {
+            "grpo" => counts.grpo(&render, r, recipe, eval)?,
+            "embedding" => {
+                if counts.embedding(r, recipe, render.cpt, eval) {
+                    None
+                } else {
+                    Some("record needs non-empty 'query' and 'positive'")
+                }
+            }
+            "dpo" | "reward" => {
+                if r.get("chosen").is_some()
+                    && r.get("rejected").is_some()
+                    && (r.get("prompt").is_some()
+                        || r.get("messages").is_some()
+                        || (r["chosen"].is_array() && r["rejected"].is_array()))
+                {
+                    let (p, a, b) = pair(r);
+                    counts.preference(&render, &p, &a, &b, eval)?;
+                    None
+                } else if let Some(score) =
+                    recipe.rubric.as_ref().and_then(|k| r["scores"][k].as_f64())
+                {
+                    if !(0.0..=1.0).contains(&score) {
+                        return Err(invalid("Reward scores must be in [0, 1]"));
+                    }
+                    let chat = conversation(r);
+                    if has_target(&chat) {
+                        counts.items += usize::from(!eval);
+                        counts.add(render.chat(&chat, &[])?, eval);
+                        None
+                    } else {
+                        Some("record has no assistant answer")
+                    }
+                } else if let Some(id) = r["group_id"]
+                    .as_str()
+                    .filter(|_| r["role"] == "chosen" || r["role"] == "rejected")
+                {
+                    let group = groups.entry((id, eval)).or_insert_with(Group::default);
+                    if r["role"] == "chosen" {
+                        group.chosen.push(r);
+                    } else {
+                        group.rejected.push(r);
+                    }
+                    continue;
+                } else {
+                    Some("record is neither a {prompt, chosen, rejected} pair nor a chosen/rejected trajectory")
+                }
+            }
+            _ => {
+                let chat = conversation(r);
+                counts.items += usize::from(!eval);
+                if chat.is_empty() {
+                    counts.add(
+                        Tokens {
+                            total: 16,
+                            trained: 8,
+                            ..Tokens::default()
+                        },
+                        eval,
+                    );
+                    Some("record has no prompt (a user or system turn before the answer)")
+                } else {
+                    counts.add(render.chat(&chat, array(&r["tools"]))?, eval);
+                    match recipe.kind.as_str() {
+                        "distill" => {
+                            if grpo_prompt(r).iter().any(|m| m["role"] == "user") {
+                                None
+                            } else {
+                                Some("record has no user prompt")
+                            }
+                        }
+                        "cartridge" => {
+                            if chat
+                                .iter()
+                                .rev()
+                                .find(|m| m["role"] != "assistant")
+                                .is_some_and(|m| m["role"] == "user")
+                            {
+                                None
+                            } else {
+                                Some("record has no user question as its last prompt turn")
+                            }
+                        }
+                        _ => {
+                            if has_target(&chat) {
+                                None
+                            } else {
+                                Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(reason) = reason {
+            if reasons.len() < 3 && !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+            if examples.len() < 3 {
+                examples.push(
+                    r["id"]
+                        .as_str()
+                        .map_or_else(|| format!("'#{i}'"), |id| format!("'{id}'")),
+                );
+            }
+        } else {
+            counts.usable += 1;
+        }
+    }
+    for ((id, eval), group) in groups {
+        if let [winner] = group.chosen.as_slice() {
+            if !group.rejected.is_empty() {
+                counts.usable += 1;
+                for loser in group.rejected {
+                    counts.preference(
+                        &render,
+                        array(&winner["input"]["messages"]),
+                        array(&winner["output"]["turns"]),
+                        array(&loser["output"]["turns"]),
+                        eval,
+                    )?;
+                }
+                continue;
+            }
+        }
+        if examples.len() < 3 {
+            examples.push(format!("'{id}'"));
+        }
+        reasons.push("trajectory group has only a chosen or only a rejected side");
+    }
+    if counts.usable == 0 || counts.items == 0 {
+        return Err(invalid(format!(
+            "No usable training examples for '{}': {}",
+            recipe.kind,
+            reasons.join("; ")
+        )));
+    }
+    if !examples.is_empty() {
+        warnings.push(format!(
+            "{} of {} records cannot be used by '{}' and will be skipped ({}); for example {}.",
+            records.len() - counts.usable,
+            records.len(),
+            recipe.kind,
+            reasons.join("; "),
+            examples.join(", ")
+        ));
+    }
+    split.warn_if_empty(warnings);
+    if recipe.kind == "sft"
+        && recipe.thinking.as_deref().unwrap_or("auto") == "auto"
+        && counts.assistants > 0
+        && !counts.reasoning
+    {
+        let id = model["id"].as_str().unwrap();
+        warnings.push(format!("Training thinking model '{id}' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning."));
+    }
+    Ok(counts)
+}
+
+#[test]
+fn splits_match_shared_trainer_fixtures() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../server/trainer/tests/fixtures");
+    let read = |file| -> Vec<Value> {
+        serde_json::from_slice(&std::fs::read(fixtures.join(file)).unwrap()).unwrap()
+    };
+    let cases = read("split_parity_records.json");
+    let expected = read("split_parity_expected.json");
+    assert_eq!(cases.len(), expected.len());
+    for (case, expected) in cases.iter().zip(expected) {
+        let request = Request::parse(&json!({
+            "name":"parity","dataset":"fixture",
+            "recipe":{"kind":case["kind"].as_str().unwrap_or("sft"),"model":"test/tiny-qwen3"},
+            "split":case["options"]
+        }))
+        .unwrap();
+        let split = Split::new(&request, case["records"].as_array().unwrap());
+        let (eval, train): (Vec<_>, Vec<_>) = (0..split.held.len()).partition(|&i| split.held[i]);
+        assert_eq!(
+            json!({"train": train, "eval":eval}),
+            expected,
+            "{}",
+            case["options"]
+        );
+    }
+}

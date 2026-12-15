@@ -1,6 +1,6 @@
 """Parse and validate the server's resolved run config into a typed ``TrainSpec``.
 
-The server resolves ``"auto"`` values in ``runs.plan`` (see ``server/api/src/planner.ts``).
+The server resolves ``"auto"`` values in ``runs.plan`` (see ``core/src/lib.rs``).
 The trainer still accepts ``lr="auto"`` and applies the documented per-recipe defaults so a
 config written by hand behaves like the docs say.
 """
@@ -206,6 +206,13 @@ def parse_train_spec(kind: str, config: Mapping[str, Any]) -> TrainSpec:
         raise RecipeConfigError("'split.eval_fraction' must be <= 0.5.")
 
     adapter = dict(config.get("adapter") or {})
+    if "quantization" in adapter:
+        if adapter["quantization"] != "nf4":
+            raise RecipeConfigError("adapter.quantization must be 'nf4'.")
+        if kind != "sft" or adapter.get("kind", "lora") != "lora":
+            raise RecipeConfigError("NF4 quantization requires SFT with a LoRA adapter.")
+        if adapter.get("merge_on_export") or adapter.get("train_multimodal_projector"):
+            raise RecipeConfigError("NF4 training requires adapter-only export and a frozen multimodal projector.")
     base = config.get("base_artifact")
     if base is not None and (not isinstance(base, Mapping) or not isinstance(base.get("id"), str)):
         raise RecipeConfigError("'base_artifact' must be an object with an 'id'.")

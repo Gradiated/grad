@@ -352,8 +352,8 @@ class TemplateParityTests(TorchCase):
 
 
 class RenderParityFixtureTests(unittest.TestCase):
-    """render_parity.json (fixtures/render_parity.py): server/api renderMessages and the planner's
-    prompt groups replay the same file (server/api/test/trainer-parity.test.ts)."""
+    """render_parity.json (fixtures/render_parity.py): the Rust renderer and the planner's
+    prompt groups replay the same file (core/src/render/tests.rs)."""
 
     def test_matches_the_fixture(self) -> None:
         fixture = json.loads((Path(__file__).parent / "fixtures" / "render_parity.json").read_text())

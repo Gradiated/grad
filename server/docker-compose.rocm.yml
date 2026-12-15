@@ -11,5 +11,4 @@ services:
       - "${GRAD_RENDER_GID:?Set GRAD_RENDER_GID from the selected render node}"
     environment:
       GRAD_TRAINER_DEVICE: rocm
-      GRAD_WORKER_KINDS: train
       GRAD_DEV_MODELS: "1"

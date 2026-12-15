@@ -22,6 +22,7 @@ from fixtures.stub_runners import StubImporter, StubRunner
 
 from grad_trainer import worker as worker_module
 from grad_trainer.bundles import bundle_directory, extract_bundle
+from grad_trainer.devices import Device
 from grad_trainer.worker import (
     FileToken,
     ProtocolClient,
@@ -497,6 +498,27 @@ class WorkerProtocolTests(unittest.TestCase):
         self.worker(cpu, gpu=None).run_once()
         self.assertEqual(cpu.bodies("claim")[0]["device"], "cpu")
         self.assertNotIn("gpu", cpu.bodies("claim")[0])
+
+    def test_interactive_worker_dispatches_on_each_accelerator(self) -> None:
+        for backend, target in (("mps", "mps"), ("rocm", "cuda:0"), ("xpu", "xpu:0")):
+            device = Device(backend, target, "accelerator", 8 * 2**30)
+            job = {"id": "trn_1", "kind": "trainer", "attempt": 1}
+            srv = self.server(jobs=[job])
+            worker = self.worker(srv, kinds=["trainer"])
+            serve = mock.Mock(return_value={"status": "completed"})
+            with (
+                self.subTest(backend=backend),
+                mock.patch.dict(os.environ, GRAD_TRAINER_DEVICE=backend),
+                mock.patch("grad_trainer.devices.select", return_value=device),
+                mock.patch.dict("sys.modules", {"grad_trainer.session": mock.Mock(serve=serve)}),
+            ):
+                worker_module.configure_device(worker)
+                self.assertEqual(worker.run_once(), {"status": "completed"})
+                self.assertEqual(serve.call_args.args[:2], (worker, job))
+                claim = srv.bodies("claim")[0]
+                self.assertEqual(claim["kinds"], ["trainer"])
+                self.assertEqual(claim["gpu"], device.gpu())
+                self.assertIn(f"backend_{backend}", claim["capabilities"])
 
     def test_out_of_memory_retries_once_with_half_the_micro_batch(self) -> None:
         srv = self.server(jobs=[train_job()])

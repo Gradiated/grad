@@ -1,4 +1,4 @@
-"""Regenerates the segment parity fixtures read by server/api/test/segments.test.ts.
+"""Regenerates the segment parity fixtures read by server/store/src/segments.rs.
 
     cd server/trainer && PYTHONPATH=. python tests/fixtures/segments/generate.py
 

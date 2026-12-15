@@ -1,0 +1,293 @@
+//! Version-matched Python runtime shared by the CLI and the local job executor.
+//! A system Python override is optional. uv installs only the selected backend's lock.
+mod uv;
+use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+static TRAINER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trainer.tar.gz"));
+
+fn install(cache: &Path) -> io::Result<PathBuf> {
+    let path = cache.join(hex::encode(Sha256::digest(TRAINER)));
+    if !path.is_dir() {
+        std::fs::create_dir_all(cache)?;
+        let tmp = tempfile::tempdir_in(cache)?;
+        tar::Archive::new(GzDecoder::new(TRAINER)).unpack(tmp.path())?;
+        if let Err(e) = std::fs::rename(tmp.path(), &path) {
+            if !path.is_dir() {
+                return Err(e);
+            }
+        }
+    }
+    path.canonicalize()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    Preview,
+    Standard,
+    Nf4,
+}
+
+fn isolate(cmd: &mut Command) -> &mut Command {
+    for name in [
+        "DATABASE_URL",
+        "GRAD_DATABASE_URL",
+        "ADMIN_API_KEY_HASH",
+        "GRAD_SECRETS_KEY",
+        "TRAINER_API_KEY",
+        "TRAINER_API_KEY_HASH",
+        "CLOUD_SERVICE_TOKEN",
+        "GRAD_CLOUD_AUTH_DATABASE_URL",
+        "GRAD_CLOUD_GATEWAY_TOKEN",
+        "GRAD_INFERENCE_API_KEY",
+        "TRAINER_KEYS_JSON",
+        "GRAD_ORCHESTRATOR_KEYS_JSON",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+}
+
+/// Resolve just the standard library for lightweight evaluation helpers.
+pub fn python(cache: &Path) -> io::Result<Command> {
+    let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+        Command::new(python)
+    } else {
+        let mut uv = Command::new(uv::resolve(cache)?);
+        uv.args([
+            "run",
+            "--no-project",
+            "--no-config",
+            "--python",
+            "3.13",
+            "python",
+        ]);
+        uv
+    };
+    isolate(&mut cmd);
+    Ok(cmd)
+}
+
+// Keep the selector grammar aligned with grad_trainer.devices. The exact
+// visible ordinal is a runtime property (CUDA_VISIBLE_DEVICES can remap it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Auto,
+    Cpu,
+    Mps,
+    Cuda,
+    Rocm,
+    Xpu,
+}
+
+impl Backend {
+    fn parse(selector: &str) -> io::Result<Self> {
+        let (kind, index) = selector
+            .split_once(':')
+            .map_or((selector, None), |(kind, n)| (kind, Some(n)));
+        let indexed =
+            index.is_none_or(|n| n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u32>().is_ok());
+        match kind {
+            "auto" if index.is_none() => Ok(Self::Auto),
+            "cpu" if index.is_none() => Ok(Self::Cpu),
+            "mps" if index.is_none() => Ok(Self::Mps),
+            "cuda" if indexed => Ok(Self::Cuda),
+            "rocm" if indexed => Ok(Self::Rocm),
+            "xpu" if indexed => Ok(Self::Xpu),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid training device '{selector}'. Choose auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N]."
+                ),
+            )),
+        }
+    }
+
+    fn managed_lock(
+        self,
+        os: &str,
+        arch: &str,
+        runtime: Runtime,
+    ) -> Result<&'static str, &'static str> {
+        let apple = os == "macos" && arch == "aarch64";
+        let lock = match self {
+            Self::Cuda | Self::Rocm if os != "linux" => {
+                return Err("Managed CUDA and ROCm training require Linux. Use --device auto or --device cpu.");
+            }
+            Self::Mps if !apple => {
+                return Err(
+                    "MPS requires Apple silicon on macOS. Use --device auto or --device cpu.",
+                );
+            }
+            Self::Xpu => {
+                return Err("Set GRAD_TRAINER_PYTHON to a Python with XPU-enabled PyTorch.");
+            }
+            // The Darwin arm64 wheel supports both CPU and Metal execution.
+            Self::Cpu if apple && runtime != Runtime::Preview => "mps",
+            Self::Cpu => "cpu",
+            Self::Mps => "mps",
+            Self::Cuda => "gpu",
+            Self::Rocm => "rocm",
+            Self::Auto if apple => "mps",
+            Self::Auto
+                if os == "linux"
+                    && (Path::new("/dev/nvidiactl").exists()
+                        || Path::new("/dev/nvidia0").exists()) =>
+            {
+                "gpu"
+            }
+            Self::Auto if os == "linux" && Path::new("/dev/kfd").exists() => "rocm",
+            Self::Auto => "cpu",
+        };
+        if runtime == Runtime::Nf4 && lock != "gpu" {
+            return Err("QLoRA needs a CUDA GPU. Use --device cuda or omit --qlora.");
+        }
+        if os == "macos" && !apple && runtime != Runtime::Preview {
+            return Err("Managed training requires Apple silicon on macOS. Use Cloud training or set GRAD_TRAINER_PYTHON to a compatible environment.");
+        }
+        Ok(lock)
+    }
+}
+
+fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -> &'a str {
+    requested
+        .into_iter()
+        .chain(inherited)
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("auto")
+}
+
+/// Start Python isolated from the working directory. Credentials and data travel on stdin.
+pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Result<Command> {
+    let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
+    let mut device = device_selector(device, inherited.as_deref());
+    let backend = Backend::parse(device)?;
+    // A caller-supplied PyTorch build owns accelerator discovery. Only managed
+    // environments need a dependency lock for this host.
+    let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
+        (Command::new(python), install(cache)?)
+    } else {
+        let lock = backend
+            .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
+            .map_err(|why| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("Cannot use training device '{device}'. {why}"),
+                )
+            })?;
+        let trainer = install(cache)?;
+        if backend == Backend::Auto && lock == "cpu" {
+            device = "cpu";
+        }
+        let python = if matches!(lock, "gpu" | "rocm") {
+            "3.12"
+        } else {
+            "3.13"
+        };
+        let mut uv = Command::new(uv::resolve(cache)?);
+        uv.args(["run", "--no-project", "--no-config", "--python", python]);
+        if !(runtime == Runtime::Preview && device == "cpu") {
+            uv.arg("--with-requirements")
+                .arg(trainer.join(format!("requirements-{lock}.lock")));
+        }
+        if runtime == Runtime::Nf4 {
+            uv.arg("--with-requirements")
+                .arg(trainer.join("requirements-nf4.lock"));
+        }
+        uv.arg("python");
+        (uv, trainer)
+    };
+    const ENTRY_POINT: &str =
+        "import sys; sys.path.insert(0, sys.argv[1]); from grad_trainer.direct import main; main()";
+    isolate(&mut cmd)
+        .env("GRAD_TRAINER_DEVICE", device)
+        .args(["-I", "-B", "-c", ENTRY_POINT])
+        .arg(trainer);
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blank_device_selectors_use_the_next_default() {
+        assert_eq!(device_selector(Some(""), None), "auto");
+        assert_eq!(device_selector(Some(" "), Some("cpu")), "cpu");
+        assert_eq!(device_selector(Some("cuda:1"), Some("cpu")), "cuda:1");
+        assert_eq!(device_selector(None, Some(" ")), "auto");
+    }
+
+    #[test]
+    fn device_ordinals_are_only_valid_on_indexed_backends() {
+        for selector in [
+            "bogus",
+            "",
+            "auto:0",
+            "cpu:0",
+            "mps:0",
+            "cuda:",
+            "cuda:+1",
+            "cuda:-1",
+            "cuda:0:1",
+            "rocm:one",
+            "xpu:4294967296",
+        ] {
+            assert_eq!(
+                Backend::parse(selector).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{selector}"
+            );
+        }
+        for selector in [
+            "auto", "cpu", "mps", "cuda", "cuda:1", "rocm", "rocm:2", "xpu:0",
+        ] {
+            assert!(Backend::parse(selector).is_ok(), "{selector}");
+        }
+    }
+
+    #[test]
+    fn managed_locks_match_the_host_before_uv_is_needed() {
+        for selector in ["cuda", "cuda:99", "rocm", "rocm:0", "xpu:0"] {
+            let backend = Backend::parse(selector).unwrap();
+            for runtime in [Runtime::Preview, Runtime::Standard, Runtime::Nf4] {
+                for arch in ["aarch64", "x86_64"] {
+                    assert!(
+                        backend.managed_lock("macos", arch, runtime).is_err(),
+                        "{selector}"
+                    );
+                }
+            }
+        }
+        let mac =
+            |device: Backend, runtime| device.managed_lock("macos", "aarch64", runtime).unwrap();
+        assert_eq!(mac(Backend::Cpu, Runtime::Preview), "cpu");
+        assert_eq!(mac(Backend::Cpu, Runtime::Standard), "mps");
+        assert_eq!(mac(Backend::Mps, Runtime::Preview), "mps");
+        assert_eq!(mac(Backend::Auto, Runtime::Standard), "mps");
+        assert!(Backend::Mps
+            .managed_lock("linux", "aarch64", Runtime::Preview)
+            .is_err());
+        assert!(Backend::Mps
+            .managed_lock("macos", "x86_64", Runtime::Preview)
+            .is_err());
+    }
+
+    #[test]
+    fn versioned_cache_contains_only_trainer_sources_and_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = install(temp.path()).unwrap();
+        assert_eq!(install(temp.path()).unwrap(), root);
+        assert!(root.join("grad_trainer/direct.py").is_file());
+        assert!(root.join("grad_trainer/record.schema.json").is_file());
+        assert!(root
+            .join("grad_trainer/dev_models/qwen3_chat_template.jinja")
+            .is_file());
+        assert!(!root.join("grad_trainer/__pycache__").exists());
+        for lock in ["cpu", "gpu", "mps", "rocm", "nf4"] {
+            assert!(root.join(format!("requirements-{lock}.lock")).is_file());
+        }
+    }
+}

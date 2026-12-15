@@ -1,4 +1,4 @@
-"""Start the shared live stack (tests/harness/stack.ts, no worker, AUTH_MODE=none) for live worker tests."""
+"""Start the shared live stack (grad-test-stack, no worker, AUTH_MODE=none) for live worker tests."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-API_DIR = Path(__file__).resolve().parents[3] / "api"
-TSX_BIN = API_DIR / "node_modules" / ".bin" / "tsx"
-STACK = API_DIR.parents[1] / "tests" / "harness" / "stack.ts"
+REPO = Path(__file__).resolve().parents[4]
+TARGET = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
+STACK = REPO / os.environ.get("GRAD_TEST_STACK", TARGET / "debug" / "grad-test-stack")
 
 
 def http(
@@ -41,17 +41,19 @@ def http_json(url: str, method: str = "GET", payload: Any = None) -> Any:
 class LiveServer:
     """A grad-server on its own Postgres; ``base`` is its URL and ``dir`` a scratch directory."""
 
-    def __init__(self, case: unittest.TestCase, *extra_args: str) -> None:
-        if not TSX_BIN.exists():
-            case.skipTest("server/api node_modules not installed")
+    def __init__(self, case: unittest.TestCase, *extra_args: str, auth: str = "none") -> None:
+        if os.environ.get("GRAD_SKIP_LIVE") == "1":
+            case.skipTest("GRAD_SKIP_LIVE=1")
+        if not STACK.exists() and "GRAD_TEST_STACK" not in os.environ:
+            case.skipTest(f"{STACK} not built")
         tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         case.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.log_path = self.dir / "server.log"
         with self.log_path.open("wb") as log:
             self.proc = subprocess.Popen(
-                [str(TSX_BIN), str(STACK), "--auth", "none", "--worker", "none", *extra_args],
-                cwd=str(API_DIR),
+                [str(STACK), "--auth", auth, "--worker", "none", *extra_args],
+                cwd=REPO,
                 # The stack's fold worker runs on this interpreter (it has duckdb and pyarrow).
                 env={"GRAD_TRAINER_PYTHON": sys.executable, **os.environ},
                 stdin=subprocess.PIPE,
@@ -66,6 +68,12 @@ class LiveServer:
             raise RuntimeError(f"live stack failed to start:\n{self.log_tail()}")
         self.info: dict[str, Any] = json.loads(line)
         self.base: str = self.info["base_url"]
+        # AUTH_MODE=none only applies to users. Workers still authenticate on every request.
+        self.trainer_key: str = self.info["trainer_key"]
+        self.worker_env = {
+            "GRAD_SERVER_URL": self.info["worker_url"],
+            "GRAD_WORKER_TOKEN": self.trainer_key,
+        }
 
     def log_tail(self, chars: int = 4000) -> str:
         return self.log_path.read_text(errors="replace")[-chars:]

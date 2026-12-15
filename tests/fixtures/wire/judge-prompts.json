@@ -1,0 +1,30 @@
+[
+  {
+    "reference": "Open settings",
+    "score": 0.6667,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are an evaluation judge. Score the response against the criteria. Reply with only a JSON object of the form {\"score\": <number from 0 to 1>}."
+      },
+      {
+        "role": "user",
+        "content": "Criteria:\nIs it right?\n\nConversation:\nuser: Reset my password\n\nResponse:\nOpen\n\nReference answer:\nOpen settings"
+      }
+    ]
+  },
+  {
+    "reference": null,
+    "score": 1.0,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are an evaluation judge. Score the response against the criteria. Reply with only a JSON object of the form {\"score\": <number from 0 to 1>}."
+      },
+      {
+        "role": "user",
+        "content": "Criteria:\nIs it right?\n\nConversation:\nuser: Reset my password\n\nResponse:\nOpen\n\nReference answer:\n(none)"
+      }
+    ]
+  }
+]

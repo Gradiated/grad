@@ -1,0 +1,199 @@
+use super::*;
+
+fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
+    let grant = Grant {
+        ws: "ws".into(),
+        trainer: "trainer".into(),
+        snapshot: Some(1),
+        thinking: "auto".into(),
+        preserve: false,
+    };
+    Turn::new(
+        protocol,
+        &json!({"model":"example","step":12}),
+        &grant,
+        &body,
+        "demo",
+        Some(1),
+    )
+}
+
+fn answer(message: Value, reason: &str) -> Value {
+    let tokens = json!({"dtype":"int32","b64":"AQAAAAIAAAA="});
+    json!({"prompt_tokens":tokens,"samples":[{"tokens":tokens,"text":"answer","message":message,"finish_reason":reason}]})
+}
+
+#[test]
+fn messages_and_tools_round_trip() {
+    let mut t=turn(Protocol::Messages,json!({
+        "system":[{"type":"text","text":"Reply."}],
+        "messages":[
+            {"role":"user","content":"q"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"checking"},
+                {"type":"tool_use","id":"a","name":"read","input":{"n":3}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}
+        ],
+        "thinking":{"type":"enabled"},"stop_sequences":["stop"],"stream":true,
+        "max_completion_tokens":55,"tools":[{"name":"read","input_schema":{"type":"object"}}]
+    })).unwrap();
+    assert_eq!(t.messages.len(), 4);
+    assert_eq!(t.messages[0], json!({"role":"system","content":"Reply."}));
+    assert_eq!(t.messages[2]["reasoning_content"], "plan");
+    assert_eq!(
+        t.messages[2]["tool_calls"][0]["function"]["arguments"],
+        r#"{"n":3}"#
+    );
+    assert_eq!(t.messages[3]["tool_call_id"], "a");
+    assert_eq!(t.tools[0]["function"]["parameters"]["type"], "object");
+    assert_eq!(t.policy["snapshot_seq"], 1);
+    assert_eq!(t.request["max_tokens"], 55);
+    assert_eq!(t.request["stop"], json!(["stop"]));
+    assert_eq!(t.start().len(), 1);
+    assert!(t
+        .delta(&json!({"index":0,"delta_text":"text before tool use"}))
+        .is_empty());
+    let message = json!({"reasoning_content":"think","content":"checking","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{\"n\":3}"}}]});
+    let reply = t.finish(&answer(message, "stop")).unwrap();
+    assert_eq!(reply["stop_reason"], "tool_use");
+    assert_eq!(reply["content"][0]["type"], "thinking");
+    assert_eq!(reply["content"][2]["input"], json!({"n":3}));
+    assert!(reply["content"][2]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("toolu_"));
+    assert_eq!(reply["usage"], json!({"input_tokens":2,"output_tokens":2}));
+    assert_eq!(t.end(&reply).len(), 9);
+}
+
+#[test]
+fn streaming_text_handles_split_markup_and_final_tail() {
+    for protocol in [Protocol::Messages, Protocol::Chat] {
+        let mut t = turn(
+            protocol,
+            json!({"messages":[{"role":"developer","content":[{"type":"text","text":"q"}]}],
+            "stream":true,"thinking":"off","seed":13,"top_p":0.95}),
+        )
+        .unwrap();
+        assert_eq!(t.messages[0]["role"], "system");
+        assert_eq!(t.messages[0]["content"], "q");
+        assert!(t.streaming());
+        assert_eq!(t.start().len(), 1);
+        assert!(t.delta(&json!({"delta_text":"x"})).is_empty());
+        assert!(t.delta(&json!({"index":0})).is_empty());
+        assert_eq!(
+            t.delta(&json!({"index":0,"delta_text":"a"})).len(),
+            if protocol == Protocol::Chat { 1 } else { 2 }
+        );
+        assert_eq!(t.delta(&json!({"index":0,"delta_text":"n"})).len(), 1);
+        for text in ["<", "tag", ">"] {
+            assert!(t.delta(&json!({"index":0,"delta_text":text})).is_empty());
+        }
+        assert_eq!(t.emitted[0], "an");
+        let reply = t.finish(&answer(Value::Null, "length")).unwrap();
+        if protocol == Protocol::Chat {
+            assert_eq!(reply["choices"][0]["message"]["content"], "answer");
+            assert_eq!(reply["choices"][0]["finish_reason"], "length");
+            assert_eq!(t.end(&reply).len(), 2);
+        } else {
+            assert_eq!(reply["stop_reason"], "max_tokens");
+            assert_eq!(t.end(&reply).len(), 4);
+        }
+    }
+}
+
+#[test]
+fn chat_with_multiple_choices_formats_tool_calls() {
+    let mut t = turn(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"n":2,
+        "tools":[{"type":"function","function":{"name":"check"}}]}),
+    )
+    .unwrap();
+    assert_eq!(t.start().len(), 2);
+    let mut group = answer(
+        json!({"tool_calls":[{"id":"b","function":{"name":"check","arguments":"{}"}}]}),
+        "stop",
+    );
+    group["samples"]
+        .as_array_mut()
+        .unwrap()
+        .push(answer(Value::Null, "stop")["samples"][0].clone());
+    let reply = t.finish(&group).unwrap();
+    assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(reply["choices"][1]["finish_reason"], "stop");
+    assert_eq!(reply["usage"]["total_tokens"], 6);
+    assert_eq!(t.end(&reply).len(), 3);
+}
+
+#[test]
+fn invalid_options_and_protocol_errors_are_distinct() {
+    for bad in [
+        json!({"messages":[]}),
+        json!({"messages":[{}]}),
+        json!({"messages":[{"role":"user","content":[{"type":"unknown"}]}]}),
+        json!({"messages":[{"role":"user"}],"tools":[{}]}),
+        json!({"messages":[{"role":"user"}],"thinking":"bad"}),
+        json!({"messages":[{"role":"user"}],"n":2}),
+    ] {
+        assert!(turn(Protocol::Messages, bad).is_err());
+    }
+    for p in [Protocol::Messages, Protocol::Chat] {
+        assert_eq!(
+            p.error(Problem::invalid("bad")).status(),
+            StatusCode::BAD_REQUEST
+        );
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(
+                p.error(Problem::new(status, "test", "test", "test"))
+                    .status(),
+                status
+            );
+        }
+        let _ = p.stream_error();
+    }
+}
+
+#[test]
+fn fallback_parses_truncated_generations_without_exposing_markup() {
+    let mut t = turn(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"stop":"END"}),
+    )
+    .unwrap();
+    let raw = |text: &str| json!({"parsed":false,"text":text});
+    for tag in ["<think>", "<|channel>thought"] {
+        let msg = answer::normalize(&t, &raw(&format!("{tag}analysis")));
+        assert_eq!(msg["reasoning_content"], "analysis");
+        assert_eq!(msg["content"], "");
+    }
+    for text in [
+        "okEND",
+        "ok<|im_end|>",
+        "ok<tool_call>partial",
+        "ok<thi",
+        "ok<tool_call>bad</tool_call>",
+    ] {
+        assert_eq!(answer::normalize(&t, &raw(text))["content"], "ok");
+    }
+    let xml = "<function=read>\n<parameter=n>\n3\n</parameter>\n</function>";
+    for body in [xml, r#"{"name":"read","arguments":{"n":3}}"#] {
+        let msg = answer::normalize(
+            &t,
+            &raw(&format!(
+                "<think>thought</think>\nok<tool_call>{body}</tool_call>"
+            )),
+        );
+        assert_eq!(msg["content"], "ok");
+        assert_eq!(msg["tool_calls"][0]["function"]["arguments"], r#"{"n":3}"#);
+    }
+    t.starts_in_think = true;
+    let msg = answer::normalize(&t, &raw("thought<channel|>\n2 < 3"));
+    assert_eq!(msg["content"], "2 < 3");
+    assert_eq!(msg["reasoning_content"], "thought");
+}

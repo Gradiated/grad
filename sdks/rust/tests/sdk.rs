@@ -1751,11 +1751,12 @@ fn plan_readout_matches_the_other_sdks() {
     labeled.estimated_duration_s = 843;
     labeled.min_gpu_memory_gb = Some(36.0);
     let text = labeled.to_string();
+    assert!(!text.contains("Device      "), "{text}");
     for want in [
         "Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]",
         "Labeling    1,200 model · 3 judge calls, ~$0.0040",
         "Teacher     big: ~25.0M tokens, ~$1,234.50",
-        "Duration    ~14 min on one GPU · needs 36 GB of GPU memory",
+        "Duration    ~14 min",
     ] {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }

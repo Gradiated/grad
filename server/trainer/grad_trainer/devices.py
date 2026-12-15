@@ -2,9 +2,42 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
+
+_ACCELERATORS = ("cuda", "mps", "xpu")
+
+
+def _torch_api(kind: str) -> str:
+    return "cuda" if kind == "rocm" else kind
+
+
+def accelerator(torch: Any, kind: str) -> Any | None:
+    """Return the available PyTorch API for a device type or Grad backend."""
+    api = _torch_api(kind)
+    if api not in _ACCELERATORS:
+        return None
+    runtime = getattr(torch, api, None)
+    if runtime is None:
+        return None
+    availability = torch.backends.mps if api == "mps" else runtime
+    return runtime if availability.is_available() else None
+
+
+def active_accelerator(torch: Any) -> tuple[str, Any] | None:
+    """Inspect an active runtime for cleanup or telemetry without allocating a device."""
+    requested = (os.environ.get("GRAD_TRAINER_DEVICE") or "auto").partition(":")[0]
+    kinds = _ACCELERATORS if requested == "auto" else (requested,)
+    for kind in kinds:
+        # A broken driver must not hide an error from the training loop.
+        with suppress(AttributeError, OSError, RuntimeError):
+            runtime = accelerator(torch, kind)
+            if runtime is not None and (kind == "mps" or runtime.is_initialized()):
+                return _torch_api(kind), runtime
+    return None
 
 
 @dataclass(frozen=True)
@@ -15,10 +48,16 @@ class Device:
     memory_bytes: int
     cuda_uuid: str | None = None
 
+    @property
+    def memory_gib(self) -> float:
+        # The worker protocol calls this memory_gb. Keep plans and claims
+        # on the same conservative tenth of a GiB.
+        return (self.memory_bytes * 10 // 2**30) / 10
+
     def gpu(self) -> dict[str, Any] | None:
         if self.backend == "cpu":
             return None
-        return {"name": self.name[:200], "memory_gb": int(self.memory_bytes / 2**30 * 10) / 10}
+        return {"name": self.name[:200], "memory_gb": self.memory_gib}
 
 
 def resolve(torch: Any, requested: str) -> Device:
@@ -26,25 +65,20 @@ def resolve(torch: Any, requested: str) -> Device:
     if sep and (kind not in ("cuda", "rocm", "xpu") or not index.isdecimal()):
         raise ValueError(f"Invalid training device {requested!r}")
     if kind == "auto":
-        if torch.cuda.is_available():
-            kind = "rocm" if torch.version.hip else "cuda"
-        elif torch.backends.mps.is_available():
-            kind = "mps"
-        elif hasattr(torch, "xpu") and torch.xpu.is_available():
-            kind = "xpu"
-        else:
-            kind = "cpu"
+        kind = next((api for api in _ACCELERATORS if accelerator(torch, api) is not None), "cpu")
+        if kind == "cuda" and torch.version.hip:
+            kind = "rocm"
     if kind == "cpu":
         return Device("cpu", "cpu", "CPU", 0)
-    if kind == "mps":
-        if not torch.backends.mps.is_available():
-            raise RuntimeError("MPS unavailable. Use native arm64 Python and a Metal-capable PyTorch build.")
-        return Device(kind, kind, "Apple Metal", torch.mps.recommended_max_memory() // 2)
-    if kind not in ("cuda", "rocm", "xpu"):
+    if kind not in (*_ACCELERATORS, "rocm"):
         raise ValueError(f"Unknown training device {requested!r}")
-    api = "cuda" if kind == "rocm" else kind
-    runtime = getattr(torch, api, None)
-    if runtime is None or not runtime.is_available() or (api == "cuda" and bool(torch.version.hip) != (kind == "rocm")):
+    runtime = accelerator(torch, kind)
+    if kind == "mps":
+        if runtime is None:
+            raise RuntimeError("MPS unavailable. Use native arm64 Python and a Metal-capable PyTorch build.")
+        return Device(kind, kind, "Apple Metal", runtime.recommended_max_memory() // 2)
+    api = _torch_api(kind)
+    if runtime is None or (api == "cuda" and bool(torch.version.hip) != (kind == "rocm")):
         raise RuntimeError(f"No {kind} device available in this PyTorch build")
     ordinal = int(index or 0)
     if ordinal >= runtime.device_count():

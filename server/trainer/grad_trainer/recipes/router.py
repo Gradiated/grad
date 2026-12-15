@@ -298,7 +298,7 @@ ROUTER_HEAD = "mlp"
 class ModelNames:
     """Candidate model names keep their case (provider IDs can be case-sensitive), while spellings
     that differ only in case are one model: the canonical spelling is the one in ``models`` when
-    given, else the first one seen. ``server/api/src/records.ts`` matches names the same way."""
+    given, else the first one seen. ``core/src/records.rs`` matches names the same way."""
 
     def __init__(self, given: list[str] | None = None) -> None:
         self.by_key = {m.strip().lower(): m.strip() for m in given or []}

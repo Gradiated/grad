@@ -1,0 +1,157 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+#[derive(Default)]
+pub(super) struct History {
+    pub rows: Vec<Value>,
+    head: Option<usize>,
+    continuing: bool,
+}
+
+fn bytes(tensor: &Value) -> Result<Vec<u8>> {
+    let raw = tensor["b64"].as_str().ok_or_else(Problem::internal)?;
+    STANDARD
+        .decode(raw)
+        .ok()
+        .filter(|v| v.len() % 4 == 0)
+        .ok_or_else(Problem::internal)
+}
+
+pub(super) fn count(tensor: &Value) -> Result<usize> {
+    Ok(bytes(tensor)?.len() / 4)
+}
+
+impl History {
+    pub fn from_rows(rows: Vec<Value>) -> Self {
+        Self {
+            rows,
+            ..Default::default()
+        }
+    }
+    pub fn prepare(&mut self, turn: &Turn, explicit: bool) -> Value {
+        let matched = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r["tools"] == turn.tools
+                    && r["messages"].as_array().is_some_and(|m| {
+                        turn.messages.len() > m.len() && turn.messages.starts_with(m)
+                    })
+            })
+            .max_by_key(|(_, r)| r["messages"].as_array().map(Vec::len))
+            .map(|(i, _)| i);
+        self.head = matched.or((explicit && !self.rows.is_empty()).then_some(0));
+        let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
+        if !turn.tools.is_null() {
+            prompt["tools"] = turn.tools.clone();
+        }
+        self.continuing = false;
+        if let Some(row) = matched
+            .map(|i| &self.rows[i])
+            .filter(|r| r["finish_reason"] == "done")
+        {
+            if let Some(segment) = row["segments"].as_array().and_then(|a| a.last()) {
+                prompt["tokens"] = segment["tokens"].clone();
+                prompt["preserve_thinking"] = turn.preserve.into();
+                prompt = json!({"continue":prompt});
+                self.continuing = true;
+            }
+        }
+        let mut request = turn.request.clone();
+        request["prompts"] = json!([prompt]);
+        request
+    }
+
+    pub fn record(&mut self, turn: &Turn, op: &Value, group: &Value) -> Result<()> {
+        let prompt = bytes(&group["prompt_tokens"])?;
+        let mut new = Vec::new();
+        let samples = group["samples"].as_array().ok_or_else(Problem::internal)?;
+        for (index, sample) in samples.iter().enumerate() {
+            let tokens = bytes(&sample["tokens"])?;
+            let logs = bytes(&sample["logprobs"])?;
+            if tokens.len() != logs.len() {
+                return Err(Problem::internal());
+            }
+            let mut row=self.head.map(|i|self.rows[i].clone()).unwrap_or_else(||json!({
+                "session_id":turn.name,"turns":0,"usage":{"prompt_tokens":0,"completion_tokens":0,"cost_usd":0.0},
+                "tools":turn.tools,"segments":[],"metrics":{},"sampling":turn.request
+            }));
+            if index > 0 || self.head.is_none() {
+                row["rollout_id"] = format!("ep_{}", Uuid::new_v4().simple()).into();
+            }
+            let step = row["turns"].as_i64().unwrap_or_default() as i32;
+            let mut messages = turn.messages.clone();
+            messages.push(
+                turn.answers
+                    .get(index)
+                    .ok_or_else(Problem::internal)?
+                    .clone(),
+            );
+            row["messages"] = Value::Array(messages);
+            row["turns"] = (step + 1).into();
+            row["finish_reason"] = if sample["finish_reason"] == "stop" {
+                "done".into()
+            } else {
+                sample["finish_reason"].clone()
+            };
+            row["policy"] = turn.policy.clone();
+            for (field, size) in [
+                ("prompt_tokens", prompt.len()),
+                ("completion_tokens", tokens.len()),
+            ] {
+                row["usage"][field] =
+                    (row["usage"][field].as_u64().unwrap_or_default() + (size / 4) as u64).into();
+            }
+            row["usage"]["cost_usd"] = (row["usage"]["cost_usd"].as_f64().unwrap_or_default()
+                + op["usage"]["cost_usd"].as_f64().unwrap_or_default() / samples.len() as f64)
+                .into();
+            let last = row["segments"].as_array().and_then(|a| a.last());
+            let prior = if self.continuing && group["reset"] != true {
+                last.filter(|seg| bytes(&seg["tokens"]).is_ok_and(|v| prompt.starts_with(&v)))
+                    .cloned()
+            } else {
+                None
+            };
+            let mut weights = Vec::new();
+            let mut probabilities = Vec::new();
+            let mut turns = Vec::new();
+            if let Some(seg) = prior {
+                weights = bytes(&seg["weights"])?;
+                probabilities = bytes(&seg["sampling_logprobs"])?;
+                turns = bytes(&seg["turn_ids"])?;
+                row["segments"].as_array_mut().unwrap().pop();
+            } else if last.is_some() {
+                let key = if self.continuing {
+                    "template_resets"
+                } else {
+                    "compactions"
+                };
+                row["metrics"][key] = (row["metrics"][key].as_u64().unwrap_or_default() + 1).into();
+            }
+            weights.resize(prompt.len(), 0);
+            probabilities.resize(prompt.len(), 0);
+            turns.resize(prompt.len(), 255);
+            probabilities.extend(logs);
+            for _ in 0..tokens.len() / 4 {
+                weights.extend(1f32.to_le_bytes());
+                turns.extend(step.to_le_bytes());
+            }
+            let mut all = prompt.clone();
+            all.extend(tokens);
+            let pack =
+                |dtype: &str, data: Vec<u8>| json!({"dtype":dtype,"b64":STANDARD.encode(data)});
+            row["segments"].as_array_mut().unwrap().push(json!({
+                "tokens":pack("int32",all),"weights":pack("float32",weights),
+                "sampling_logprobs":pack("float32",probabilities),"turn_ids":pack("int32",turns)
+            }));
+            new.push(row);
+        }
+        if let Some(i) = self.head {
+            self.rows.remove(i);
+        }
+        new.append(&mut self.rows);
+        new.truncate(1024);
+        self.rows = new;
+        Ok(())
+    }
+}

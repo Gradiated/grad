@@ -31,6 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+qlora = ["bitsandbytes==0.51.0"]
 dev = ["coverage==7.17.4"]
 
 [project.scripts]

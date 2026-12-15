@@ -20,7 +20,18 @@ on:
       - main
     paths:
       - server/api/**
-      - auth/typescript/**
+      - auth/rust/**
+      - server/rust/**
+      - tests/harness/**
+      - server/store/**
+      - core/**
+      - cli/**
+      - sdks/rust/**
+      - sdks/python/grad/validators.py
+      - sdks/python/grad/_errors.py
+      - spec/openapi.yaml
+      - Cargo.toml
+      - Cargo.lock
       - server/ui/**
       - sdks/typescript/src/**
       - server/trainer/**

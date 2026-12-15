@@ -1,4 +1,4 @@
-"""grad-dev-inference: the CPU OpenAI-compatible service of ``grad local up`` (its grad-dev-inference pane) (torch)."""
+"""grad-dev-inference: the CPU OpenAI-compatible development service (torch)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ KEY = "grad_local_test_key"
 
 
 def judge_prompt(response: str, reference: str | None) -> list[dict[str, Any]]:
-    """The layout of grad's judge prompt (server/api/src/services/evals/scoring.ts buildJudgeMessages)."""
+    """The layout of grad's judge prompt (server/rust/src/evals/scoring.rs)."""
     content = "\n\n".join(
         [
             "Criteria:\nIs it right?",
@@ -53,9 +53,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 400)
 
     def test_matches_the_judge_prompt_the_eval_worker_sends(self) -> None:
-        scoring = (REPO / "server" / "api" / "src" / "services" / "evals" / "scoring.ts").read_text()
-        for line in ("`Response:\\n${", "`Reference answer:\\n${input.reference ?? \"(none)\"}`", '.join("\\n\\n")'):
-            self.assertIn(line, scoring)
+        prompts = json.loads((REPO / "tests" / "fixtures" / "wire" / "judge-prompts.json").read_text())
+        for case in prompts:
+            self.assertEqual(dev_inference.judge_score(case["messages"]), case["score"])
 
 
 class FakeGradServer:
@@ -260,7 +260,7 @@ class ServiceTests(TorchCase):
             self.assertEqual(art_status, 200, art_out)
             self.assertEqual(art_out["model"], "small-sft@1")
 
-    def test_dev_models_context_length_parity_with_dev_models_yml_and_cache_rebuild(self) -> None:
+    def test_dev_models_context_length_parity_with_catalog_and_cache_rebuild(self) -> None:
         import os
         import shutil
         import tempfile
@@ -268,10 +268,9 @@ class ServiceTests(TorchCase):
 
         from grad_trainer import dev_models
 
-        compose = (REPO / "cli" / "assets" / "dev-models.yml").read_text()
-        start = compose.index("[{")
-        extras = json.loads(compose[start : compose.index("}]", start) + 2].replace("\n", " "))
-        by_id = {entry["id"]: entry for entry in extras}
+        models = json.loads((REPO / "core" / "data" / "catalog.json").read_text())
+        by_id = {model["id"]: model for model in models if model["dev"]}
+        self.assertEqual(set(by_id), set(dev_models.DEV_MODELS))
         self.assertIn("rl", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
         self.assertIn("decision", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
 

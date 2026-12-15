@@ -1,0 +1,182 @@
+use crate::{Store, StoreError};
+use deadpool_postgres::tokio_postgres::Transaction;
+use futures_util::{stream::BoxStream, StreamExt};
+use object_store::{path::Path, ObjectMeta};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub struct JobPolicy {
+    pub max_attempts: i32,
+    pub max_preemptions: i32,
+    pub event_days: i32,
+    pub orphan_days: i32,
+}
+
+impl Default for JobPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 10,
+            max_preemptions: 20,
+            event_days: 90,
+            orphan_days: 7,
+        }
+    }
+}
+
+impl Store {
+    pub fn with_job_policy(mut self, policy: JobPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub async fn maintain_jobs(&self) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "DELETE FROM grad_job_events WHERE seq IN (
+                SELECT seq FROM grad_job_events WHERE created_at < now() - make_interval(days => $1)
+                ORDER BY created_at LIMIT 5000 FOR UPDATE SKIP LOCKED
+            )",
+                &[&self.policy.event_days],
+            )
+            .await?;
+        client
+            .execute(
+                "WITH expired AS (
+                    UPDATE grad_jobs SET worker_id=NULL,worker_key=NULL,lease_expires_at=NULL
+                    WHERE id IN (SELECT id FROM grad_jobs WHERE kind='train' AND status='cancelled'
+                        AND lease_expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)
+                    RETURNING id
+                )
+                UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0
+                WHERE id IN (SELECT id FROM expired)",
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// Keep one listing open between ticks. Repeatedly listing just the first page
+/// would permanently hide orphans behind long-lived releases.
+#[derive(Default)]
+pub struct Sweep {
+    listing: Option<BoxStream<'static, object_store::Result<ObjectMeta>>>,
+    next_pass: Option<Instant>,
+}
+
+fn owned_key(key: &str) -> bool {
+    let parts: Vec<_> = key.split('/').collect();
+    let digest = match parts.as_slice() {
+        ["artifacts" | "uploads", ws, sha] if !ws.is_empty() => sha,
+        ["ws", ws, "jobs", id, attempt, sha]
+            if !ws.is_empty() && !id.is_empty() && attempt.parse::<u32>().is_ok() =>
+        {
+            sha
+        }
+        _ => return false,
+    };
+    digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(crate) async fn protect_blob(tx: &Transaction<'_>, key: &str) -> Result<(), StoreError> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))",
+        &[&format!("blob:{key}")],
+    )
+    .await?;
+    Ok(())
+}
+
+impl Store {
+    pub async fn sweep_objects(&self, sweep: &mut Sweep) -> Result<(), StoreError> {
+        let objects = self.objects()?;
+        // A tombstone preserves trainer state history. Removing the bytes is
+        // retryable independently of the metadata change.
+        let expired = self
+            .client()
+            .await?
+            .query(
+                "UPDATE grad_artifacts a SET expired_at=now() WHERE (workspace_id,id) IN
+                (SELECT workspace_id,id FROM grad_artifacts WHERE kind='checkpoint'
+                 AND expired_at IS NULL AND expires_at<=now() ORDER BY expires_at
+                 LIMIT 64 FOR UPDATE SKIP LOCKED) RETURNING storage_key",
+                &[],
+            )
+            .await?;
+        for row in expired {
+            let key: &str = row.try_get(0)?;
+            if owned_key(key) {
+                self.collect_blob(key, None).await?;
+            }
+        }
+        if sweep.next_pass.is_some_and(|at| at > Instant::now()) {
+            return Ok(());
+        }
+        if sweep.listing.is_none() {
+            let client = objects.client()?;
+            let listing =
+                ["uploads", "ws", "artifacts"].map(|prefix| client.list(Some(&Path::from(prefix))));
+            sweep.listing = Some(futures_util::stream::iter(listing).flatten().boxed());
+        }
+        let cutoff = time::OffsetDateTime::now_utc().unix_timestamp()
+            - i64::from(self.policy.orphan_days) * 86400;
+        for _ in 0..128 {
+            match sweep.listing.as_mut().unwrap().next().await {
+                Some(Ok(meta)) => {
+                    let key = meta.location.as_ref();
+                    if meta.last_modified.timestamp() < cutoff && owned_key(key) {
+                        self.collect_blob(key, Some(cutoff)).await?;
+                    }
+                }
+                Some(Err(_)) => {
+                    sweep.listing = None;
+                    return Err(StoreError::Storage);
+                }
+                None => {
+                    sweep.listing = None;
+                    sweep.next_pass = Some(Instant::now() + Duration::from_secs(3600));
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn collect_blob(&self, key: &str, before: Option<i64>) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let locked: bool = tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))",
+                &[&format!("blob:{key}")],
+            )
+            .await?
+            .try_get(0)?;
+        if !locked {
+            return Ok(());
+        }
+        let referenced: bool = tx
+            .query_one(include_str!("referenced.sql"), &[&key])
+            .await?
+            .try_get(0)?;
+        if !referenced {
+            let objects = self.objects()?;
+            // A new PUT may have reused the same digest while listing was in progress.
+            if let Some(cutoff) = before {
+                match objects.client()?.head(&crate::Objects::path(key)?).await {
+                    Ok(meta) if meta.last_modified.timestamp() >= cutoff => return Ok(()),
+                    Ok(_) => (),
+                    Err(object_store::Error::NotFound { .. }) => return Ok(()),
+                    Err(_) => return Err(StoreError::Storage),
+                }
+            }
+            match objects.delete(key).await {
+                Ok(()) | Err(StoreError::NotFound) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}

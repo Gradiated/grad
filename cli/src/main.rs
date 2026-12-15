@@ -4,6 +4,7 @@
 mod agent;
 mod cli;
 mod commands;
+mod direct;
 mod docs;
 mod local;
 mod oauth;
@@ -35,6 +36,13 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Import(a) => data::import(ctx, a).await,
         Command::Imports { action } => data::imports(ctx, action).await,
         Command::Render(a) => data::render(ctx, a).await,
+        Command::Serve { bundle, port } => {
+            direct::run(
+                ctx,
+                serde_json::json!({"action":"serve","bundle":bundle,"port":port}),
+            )
+            .await
+        }
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -48,8 +56,16 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor { project_name } => doctor::doctor(ctx, &project_name).await,
-        Command::Local { action } => local::local(ctx, action).await,
+        Command::Doctor => doctor::doctor(ctx).await,
+        Command::Local {
+            action: Some(action),
+            ..
+        } => local::local(ctx, action).await,
+        Command::Local {
+            action: None,
+            port,
+            device,
+        } => local::native(ctx, port, device).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
         Command::InternalTelemetrySend => {
@@ -152,14 +168,16 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
             }
             if json_requested {
                 let msg = e.render().to_string();
-                let first = msg
-                    .lines()
-                    .next()
-                    .unwrap_or("")
+                // Clap puts missing argument names on the following lines.
+                let detail = msg
                     .trim_start_matches("error: ")
-                    .to_string();
+                    .lines()
+                    .take_while(|line| !line.trim().is_empty())
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 print_error(
-                    &CliError::usage(first).hint("Run with --help for usage."),
+                    &CliError::usage(detail).hint("Run with --help for usage."),
                     true,
                 );
                 return ExitCode::from(output::EXIT_USAGE as u8);
@@ -196,17 +214,22 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     }
 
     let plain = cli.global.plain;
-    let ctx = Ctx::new(cli.global.clone(), Out::new(json));
+    let mut global = cli.global.clone();
+    if matches!(&cli.command, Command::Train(args) if args.cloud) && global.profile.is_none() {
+        // Preserve environment-only authentication on machines without a saved login.
+        let default = grad_sdk::config::DEFAULT_PROFILE;
+        if grad_sdk::ConfigFile::default_path()
+            .and_then(|path| grad_sdk::ConfigFile::load(&path).ok())
+            .is_some_and(|file| file.profiles.contains_key(default))
+        {
+            global.profile = Some(default.into());
+        }
+    }
+    let ctx = Ctx::new(global, Out::new(json));
     let started = std::time::Instant::now();
     let telemetry_session =
         telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain || json_errors);
-    let result = tokio::select! {
-        r = dispatch(cli, &ctx) => r,
-        _ = tokio::signal::ctrl_c() => {
-            let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
-            Err(CliError::interrupted(msg))
-        }
-    };
+    let result = run_command(cli, &ctx).await;
     oauth::drain_in_flight_refreshes().await;
     let exit_code = match &result {
         Ok(()) => ExitCode::SUCCESS,
@@ -226,4 +249,42 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
         session.finish(started.elapsed(), &result);
     }
     exit_code
+}
+
+#[cfg(not(unix))]
+async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
+    tokio::select! {
+        r = dispatch(cli, &ctx) => r,
+        _ = tokio::signal::ctrl_c() => {
+            let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
+            Err(CliError::interrupted(msg))
+        }
+    }
+}
+
+// Register before dispatch, including before the first child can start. Most
+// commands can be cancelled immediately. Native runtimes must drain first.
+#[cfg(unix)]
+async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
+    use rustix::process::Signal;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let command = dispatch(cli, ctx);
+    tokio::pin!(command);
+    loop {
+        let signal = tokio::select! {
+            result = &mut command => return result,
+            _ = interrupt.recv() => Signal::INT,
+            _ = terminate.recv() => Signal::TERM,
+        };
+        if ctx.shutdown.send(signal).is_err() {
+            if signal == Signal::TERM {
+                return Err(CliError::silent_exit(143));
+            }
+            let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
+            return Err(CliError::interrupted(msg));
+        }
+    }
 }

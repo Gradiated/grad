@@ -2056,11 +2056,6 @@ def configure_device(worker: TrainerWorker) -> None:
         from .devices import select
 
         device = select(requested or "auto")
-        portable = {"mps", "rocm", "xpu"}
-        if device.backend in portable and "train" not in worker.kinds and requested in (None, "auto"):
-            _log("Interactive sessions require CUDA or CPU. Using CPU.", "warn")
-            os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
-            device = select("cpu")
         if worker._gpu is True:
             # Preserve CUDA catalog thresholds using driver capacity. The torch
             # allocator can see less memory than the device's reported total.
@@ -2071,16 +2066,6 @@ def configure_device(worker: TrainerWorker) -> None:
                 driver = None
             worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
-        if device.backend in portable:
-            if "trainer" in worker.kinds:
-                _log("Portable GPUs support SFT only. Use a CPU or CUDA worker for interactive sessions.", "warn")
-            worker.kinds = [kind for kind in worker.kinds if kind != "trainer"]
-            if "train" not in worker.kinds:
-                raise ValueError("Portable accelerator workers require train jobs")
-            if worker.recipes and "sft" not in worker.recipes:
-                raise ValueError("Portable accelerator workers require the sft recipe")
-            worker.recipes = ["sft"]
-            worker.device_caps.append("portable_sft_v1")
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")
     if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
         worker.device_caps.append("local_cpu_fallback")

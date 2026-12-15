@@ -46,11 +46,18 @@ pub fn interrupt_message() -> Option<String> {
 pub struct Ctx {
     pub global: Global,
     pub out: Out,
+    #[cfg(unix)]
+    pub shutdown: tokio::sync::broadcast::Sender<rustix::process::Signal>,
 }
 
 impl Ctx {
     pub fn new(global: Global, out: Out) -> Self {
-        Ctx { global, out }
+        Ctx {
+            global,
+            out,
+            #[cfg(unix)]
+            shutdown: tokio::sync::broadcast::Sender::new(2),
+        }
     }
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.

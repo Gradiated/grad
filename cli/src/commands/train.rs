@@ -294,19 +294,7 @@ fn print_plan(
         ),
         (
             "duration",
-            format!(
-                "~{}{}",
-                fmt_duration(plan.estimated_duration_s),
-                // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-                plan.min_gpu_memory_gb
-                    .map(|gb| {
-                        format!(
-                            " {}",
-                            paint.dim(format!("on one GPU (needs {} GB of GPU memory)", num(gb)))
-                        )
-                    })
-                    .unwrap_or_default()
-            ),
+            format!("~{}", fmt_duration(plan.estimated_duration_s)),
         ),
     ];
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
@@ -434,6 +422,23 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.cloud
+        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+    {
+        return Err(CliError::usage(
+            "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
+        ));
+    }
+    if a.direct {
+        let request = build_request(&a.spec)?;
+        if request.max_cost_usd.is_some() {
+            return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
+        }
+        return crate::direct::run(
+            ctx,
+            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+        ).await;
+    }
     if a.plan {
         return plan(ctx, a.spec, true).await;
     }

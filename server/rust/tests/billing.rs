@@ -1,0 +1,223 @@
+//! Exercise Cloud billing against a local service fixture and a disposable
+//! PostgreSQL schema. No external credentials or network calls are used.
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use grad_server::{migrate, serve_on, Config};
+use reqwest::{Client, RequestBuilder};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+#[derive(Default)]
+struct Fixture {
+    allowed: AtomicBool,
+    checks: Mutex<Vec<Value>>,
+    events: Mutex<Vec<Value>>,
+}
+
+async fn check(State(fixture): State<Arc<Fixture>>, Json(input): Json<Value>) -> Json<Value> {
+    fixture.checks.lock().unwrap().push(input);
+    Json(json!({"allowed":fixture.allowed.load(Ordering::SeqCst)}))
+}
+
+async fn ingest(
+    State(fixture): State<Arc<Fixture>>,
+    Json(input): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let events = input["events"].as_array().unwrap();
+    if let Some(bad) = events.iter().find(|r| r["subject_id"] == "bad") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"event_id":bad["event_id"],"code":"invalid_price"})),
+        );
+    }
+    fixture
+        .events
+        .lock()
+        .unwrap()
+        .extend(events.iter().cloned());
+    (StatusCode::OK, Json(json!({})))
+}
+
+async fn response(request: RequestBuilder, expected: u16) -> Value {
+    let response = request.send().await.unwrap();
+    let code = response.status().as_u16();
+    let data: Value = response.json().await.unwrap();
+    assert_eq!(code, expected, "{data}");
+    data
+}
+fn synthetic() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+#[tokio::test]
+async fn price_check_usage_and_heartbeat() {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let schema = format!("grad_billing_test_{}", synthetic());
+    db.batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let delim = if url.contains('?') { '&' } else { '?' };
+    let isolated = format!("{url}{delim}options=-csearch_path%3D{schema}");
+    let result = tokio::spawn(exercise(isolated)).await;
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+async fn exercise(url: String) {
+    migrate(&url).await.unwrap();
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute("INSERT INTO grad_usage (workspace_id,kind,idempotency_key,ref_id,attempt,tokens,tokens_from,tokens_through,cost_usd,
+          price_version,created_at,amount_nano_usd,billed_by)
+          SELECT 'local','run',id,id,1,1,0,1,0.000001,'fixture-0',now(),1000,CASE WHEN id='third' THEN 'gateway' ELSE 'grad' END
+          FROM unnest(ARRAY['ok','bad','third']) id").await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = Arc::new(Fixture::default());
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let billing_url = format!("http://{}", endpoint.local_addr().unwrap());
+    let routes=Router::new().route("/check",post(check)).route("/usage-events",post(ingest)).route("/prices",get(||async{
+        Json(json!({"price_version":"fixture-1","skus":[{"sku":"train:test/tiny-qwen3","price_nano_usd_per_mtok":1250000000}]}))
+    })).with_state(Arc::clone(&fixture));
+    let mock = tokio::spawn(async move { axum::serve(endpoint, routes).await.unwrap() });
+    let key = synthetic();
+    let worker = synthetic();
+    for var in [
+        "GRAD_INFERENCE_BASE_URL",
+        "GRAD_JUDGE_BASE_URL",
+        "GRAD_CLOUD_GATEWAY_URL",
+        "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS",
+        "TRAINER_API_KEY",
+        "TRAINER_KEYS_JSON",
+        "INTERNAL_PORT",
+        "GRAD_ORCHESTRATOR_KEYS_JSON",
+    ] {
+        std::env::remove_var(var);
+    }
+    std::env::set_var("AUTH_MODE", "api_key");
+    std::env::set_var("GRAD_WORKER_AUTH", "static");
+    std::env::set_var("BILLING_MODE", "cloud");
+    std::env::set_var("GRAD_CLOUD_PRICES_URL", format!("{billing_url}/prices"));
+    std::env::set_var("GRAD_CLOUD_BILLING_URL", &billing_url);
+    std::env::set_var("CLOUD_SERVICE_TOKEN", synthetic());
+    std::env::set_var("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&key)));
+    std::env::set_var("TRAINER_API_KEY_HASH", hex::encode(Sha256::digest(&worker)));
+    let config = Config::local_from_env(url)
+        .unwrap()
+        .with_worker(false)
+        .with_dev_models(true)
+        .with_storage_dir(temp.path().to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_on(listener, config));
+    let client = Client::new();
+    let send = |path: &str, body: &Value| {
+        client
+            .post(format!("{root}/{path}"))
+            .bearer_auth(&key)
+            .json(body)
+    };
+    let list = response(
+        client.get(format!("{root}/base-models")).bearer_auth(&key),
+        200,
+    )
+    .await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["price_per_million_tokens_usd"], 1.25);
+    response(send("datasets", &json!({"name":"train"})), 201).await;
+    response(
+        send(
+            "datasets/train/records",
+            &json!({"records":[{"prompt":"q","completion":"a"},{"prompt":"two","completion":"2"}]}),
+        ),
+        200,
+    )
+    .await;
+    let input =
+        json!({"name":"train","dataset":"train","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let plan = response(send("runs/plan", &input), 200).await;
+    assert_eq!(plan["price_per_million_tokens"], 1.25);
+    assert!(plan.get("price_version").is_none());
+    assert_eq!(
+        response(send("runs", &input), 403).await["code"],
+        "billing_denied"
+    );
+    fixture.allowed.store(true, Ordering::SeqCst);
+    let run = response(send("runs", &input), 202).await;
+    let id = run["id"].as_str().unwrap();
+    let action = |path: &str, body: &Value| {
+        client
+            .post(format!("{root}/trainer-jobs/{path}"))
+            .bearer_auth(&worker)
+            .json(body)
+    };
+    let claim = response(
+        action("claim", &json!({"worker_id":"test","kinds":["train"]})),
+        200,
+    )
+    .await;
+    assert_eq!(claim["job"]["id"], id);
+    let mut lease = json!({"worker_id":"test","attempt":claim["job"]["attempt"]});
+    fixture.allowed.store(false, Ordering::SeqCst);
+    let stop = response(action(&format!("{id}/heartbeat"), &lease), 200).await;
+    assert_eq!(stop["stop_reason"], "insufficient_balance");
+    lease["metric"] = json!({"step":1,"tokens":7});
+    for _ in 0..2 {
+        response(action(&format!("{id}/progress"), &lease), 200).await;
+    }
+    let usage = db
+        .query(
+            "SELECT amount_nano_usd,price_version,sku FROM grad_usage WHERE ref_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].get::<_, i64>(0), 8750);
+    assert_eq!(usage[0].get::<_, &str>(1), "fixture-1");
+    assert_eq!(usage[0].get::<_, &str>(2), "train:test/tiny-qwen3");
+    let done = json!({"worker_id":"test","attempt":claim["job"]["attempt"],"status":"stopped_budget",
+        "stop_reason":"insufficient_balance","tokens_processed":10});
+    let closed = response(action(&format!("{id}/complete"), &done), 200).await;
+    assert_eq!(closed["status"], "stopped_balance");
+    let totals=db.query_one("SELECT sum(tokens)::int8,sum(amount_nano_usd)::int8,count(*) FROM grad_usage WHERE ref_id=$1",&[&id]).await.unwrap();
+    assert_eq!(totals.get::<_, i64>(0), 10);
+    assert_eq!(totals.get::<_, i64>(1), 12500);
+    assert_eq!(totals.get::<_, i64>(2), 2);
+    let parked = db
+        .query_one("SELECT parked_code FROM grad_usage WHERE ref_id='bad'", &[])
+        .await
+        .unwrap();
+    assert_eq!(parked.get::<_, Option<&str>>(0), Some("invalid_price"));
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event_id"], "training:ok");
+    let checks = fixture.checks.lock().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[2]["estimated_amount_nano_usd"], 0);
+    assert_eq!(
+        checks[0]["estimated_amount_nano_usd"],
+        (plan["estimated_cost_usd"].as_f64().unwrap() * 1e9).round() as u64
+    );
+    server.abort();
+    mock.abort();
+}

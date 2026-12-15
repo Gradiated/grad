@@ -1,8 +1,8 @@
-"""Live integration tests against the shared harness stack (tests/harness/stack.ts).
+"""Live integration tests against the shared harness stack (grad-test-stack).
 
 They run the docs quickstart snippets nearly verbatim, with only the base URL, key and
 models swapped for the harness and its tiny test models. They skip cleanly when
-``server/api/node_modules`` is missing or ``GRAD_SKIP_LIVE=1``; the Cloud torch-worker tests
+``grad-test-stack`` is missing or ``GRAD_SKIP_LIVE=1``; the Cloud torch-worker tests
 also needs ``GRAD_TRAINER_PYTHON`` (a Python with torch, transformers and peft).
 
 Run them with ``PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -24,6 +25,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
+
+import httpx
 
 from _stack import Stack, live_skip_reason
 
@@ -131,7 +134,11 @@ class SelfHostedLiveTests(_LiveCase):
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        self.assertEqual(len(blocks), 7)
+        self.assertEqual(len(blocks), 8)
+        # Direct training has its own CPU smoke test. The server quickstart follows it.
+        local_example = blocks.pop(0)
+        self.assertIn("local.train(", local_example)
+        compile(local_example, "README.md", "exec")
         cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, cwd)
@@ -173,6 +180,43 @@ class SelfHostedLiveTests(_LiveCase):
         with self.assertLogs("grad.router", "WARNING"):
             pick = client.router("support-router", fallback="openai/gpt-5.5").select([{"role": "user", "content": "hi"}], timeout=5)
         self.assertTrue(pick.fallback)
+
+    def test_presigned_put_binds_length_and_checksum(self) -> None:
+        payload = json.dumps(SQL_RECORDS[0]).encode() + b"\n"
+        digest = hashlib.sha256(payload)
+        with Grad() as client, httpx.Client() as storage:
+            ticket = client.wire.create_upload({
+                "purpose": "dataset_import",
+                "filename": "records.jsonl",
+                "size_bytes": len(payload),
+                "sha256": digest.hexdigest(),
+            })
+            url, headers = ticket["url"], ticket["headers"]
+            # Exercise the actual S3 endpoint without sending it Grad credentials.
+            self.assertTrue(url.startswith(self.stack.info["s3"]["endpoint"] + "/"))
+            self.assertIn("X-Amz-Signature", httpx.URL(url).params)
+            self.assertEqual(headers["content-length"], str(len(payload)))
+            checksum = base64.b64encode(digest.digest()).decode()
+            self.assertEqual(headers["x-amz-checksum-sha256"], checksum)
+            changed = payload[:-1] + b"!"
+            changed_checksum = base64.b64encode(hashlib.sha256(changed).digest()).decode()
+            for reason, body, sent in [
+                ("wrong bytes", changed, headers),
+                ("changed checksum", changed, {"x-amz-checksum-sha256": changed_checksum}),
+                ("missing checksum", payload, {}),
+                ("wrong length", payload[:-1], {"x-amz-checksum-sha256": checksum}),
+            ]:
+                with self.subTest(reason=reason):
+                    self.assertTrue(storage.put(url, content=body, headers=sent).is_client_error)
+
+            # A client can safely retry the same PUT after losing a response.
+            for _ in range(2):
+                self.assertEqual(storage.put(url, content=payload, headers=headers).status_code, 200)
+            dataset = client.datasets.create("signed-upload")
+            source = {"kind": "upload", "upload_id": ticket["upload_id"], "format": "jsonl"}
+            job = client.wire.create_dataset_import(dataset.name, {"source": source, "connector": "auto"})
+            self.assertEqual(client.imports.get(job["id"]).wait(timeout=60).status, "completed")
+            self.assertEqual(client.datasets.get(dataset.name).count(), 1)
 
     def test_import_file_render_and_records(self) -> None:
         # docs: training/index.mdx "import your traces", trajectories.mdx render
@@ -442,7 +486,7 @@ class CloudTorchLiveTests(_LiveCase):
         repo = Path(__file__).resolve().parents[3]
         readme = (repo / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        quickstart = blocks[0]
+        quickstart = next(code for code in blocks if "RouterRecipe(" in code)
         self.assertIn('RouterRecipe(rubric="resolved")', quickstart)
         code = quickstart.replace('RouterRecipe(rubric="resolved")', f'RouterRecipe(model="{LLM}", rubric="resolved")')
         code = code.replace("./examples/support_traces.jsonl", str(repo / "examples" / "support_traces.jsonl"))
@@ -455,7 +499,7 @@ class CloudTorchLiveTests(_LiveCase):
         assert run.eval_report is not None
         self.assertIsNotNone(run.eval_report.pareto_summary["cost_savings_pct"], "the sample traces carry metrics.cost_usd")
         self.assertEqual(scope["dataset"].count(), 96)
-        for block in blocks[1:3]:
+        for block in blocks:
             compile(block, "README.md", "exec")
 
     def test_distill_and_reward_model(self) -> None:

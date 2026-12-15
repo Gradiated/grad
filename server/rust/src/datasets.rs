@@ -1,0 +1,664 @@
+#[path = "dataset_views.rs"]
+mod views;
+use std::collections::BTreeSet;
+
+use axum::{
+    extract::{Path, Query, RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    Extension, Json,
+};
+use grad_store::{Store, StoreError};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+
+use crate::{
+    common::{check_slug, cursor, idempotency, position, List},
+    error::{Problem, Result},
+    tickets::timestamp,
+    AppState, Principal,
+};
+
+pub(crate) fn start_recovery(store: Store) -> tokio_util::task::AbortOnDropHandle<()> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            if let Err(e) = store.recover_pending_datasets().await {
+                eprintln!("Could not finish pending dataset folds ({e}). Retrying in 30 seconds.");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    }))
+}
+
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    Ok(crate::console::Resource::Dataset.json(
+        state
+            .store
+            .datasets(user.require("datasets:read")?, &query.query()?)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NewDataset {
+    name: String,
+    #[serde(default)]
+    metadata: Map<String, Value>,
+}
+
+pub(super) async fn create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let ws = user.require("datasets:write")?;
+    let body: NewDataset = serde_json::from_slice(&raw)
+        .map_err(|_| Problem::invalid("Expected dataset name and optional metadata."))?;
+    check_slug(&body.name)?;
+    let key = idempotency(&headers)?;
+    let path = query.map(|q| format!("?{q}")).unwrap_or_default();
+    let digest = hex::encode(
+        Sha256::new()
+            .chain_update(format!("POST /v1/datasets{path}\n"))
+            .chain_update(&raw)
+            .finalize(),
+    );
+    let (dataset, replayed) = state
+        .store
+        .create_dataset_once(
+            ws,
+            &body.name,
+            &Value::Object(body.metadata),
+            key.map(|key| (key, digest.as_str())),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        replay_headers(replayed),
+        crate::console::Resource::Dataset.json(dataset),
+    ))
+}
+
+fn replay_headers(replayed: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if replayed {
+        headers.insert(
+            "idempotent-replayed",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    headers
+}
+
+fn missing(name: &str) -> Problem {
+    Problem::missing("dataset", "dataset_not_found", name)
+}
+
+pub(super) async fn get(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let ws = user.require("datasets:read")?;
+    check_slug(&name)?;
+    Ok(crate::console::Resource::Dataset.json(
+        state
+            .store
+            .dataset(ws, &name)
+            .await?
+            .ok_or_else(|| missing(&name))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Records {
+    version: Option<u64>,
+    id: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+pub(super) async fn records(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(name): Path<String>,
+    Query(q): Query<Records>,
+) -> Result<Json<Value>> {
+    let ws = user.require("datasets:read")?;
+    check_slug(&name)?;
+    if q.id.is_some() && q.cursor.is_some() {
+        return Err(Problem::invalid("Pass either id or cursor, not both."));
+    }
+    let start = position(q.cursor.as_deref())?;
+    let limit = q.limit.unwrap_or(100).min(1000);
+    if limit == 0 {
+        return Err(Problem::invalid("limit must be positive."));
+    }
+    let dataset = state
+        .store
+        .dataset_records(ws, &name, q.version)
+        .await?
+        .ok_or_else(|| missing(&name))?;
+    let mut records = dataset.records;
+    if let Some(id) = q.id {
+        records.retain(|record| record["id"] == id);
+    }
+    let total = records.len();
+    let mut page: Vec<_> = records.into_iter().skip(start).take(limit).collect();
+    if !q.include_raw {
+        for record in &mut page {
+            if let Some(fields) = record.as_object_mut() {
+                fields.remove("raw");
+            }
+        }
+    }
+    let next = start.saturating_add(page.len());
+    Ok(Json(
+        json!({"dataset":dataset.name,"version":dataset.version,"total":total,"data":page,
+        "next_cursor":(next<total).then(||cursor(next as u64))}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Push {
+    records: Option<Vec<Value>>,
+    upload_id: Option<String>,
+    format: Option<String>,
+    #[serde(default)]
+    metadata: Map<String, Value>,
+}
+
+pub(super) async fn push(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(name): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Result<(HeaderMap, Json<Value>)> {
+    let ws = user.require("datasets:write")?;
+    check_slug(&name)?;
+    let key = idempotency(&headers)?;
+    let digest = key.map(|_| {
+        let suffix = query
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("?{s}"))
+            .unwrap_or_default();
+        hex::encode(
+            Sha256::new()
+                .chain_update(format!("POST /v1/datasets/{name}/records{suffix}\n"))
+                .chain_update(&raw)
+                .finalize(),
+        )
+    });
+    if let Some((key, digest)) = key.zip(digest.as_deref()) {
+        if let Some(dataset) = state.store.replay_push(ws, &name, key, digest).await? {
+            return Ok((
+                replay_headers(true),
+                crate::console::Resource::Dataset.json(dataset),
+            ));
+        }
+    }
+    let Json(body) = Json::<Push>::from_bytes(&raw)
+        .map_err(|_| Problem::invalid("Expected dataset records or an upload."))?;
+    let records = match (body.records, body.upload_id, body.format.as_deref()) {
+        (Some(records), None, None) if records.len() <= 50_000 => records,
+        (None, Some(sha), fmt @ (None | Some("jsonl" | "jsonl.gz"))) => {
+            crate::uploads::read_records(&state, ws, &sha, fmt).await?
+        }
+        _ => {
+            return Err(Problem::invalid(
+                "Provide 1 to 50,000 inline records or a staged JSONL upload.",
+            ))
+        }
+    };
+    let records = validate(records).await?;
+    let (dataset, replayed) = state
+        .store
+        .push_batch(
+            ws,
+            &name,
+            &records,
+            Value::Object(body.metadata),
+            (key, digest.as_deref()),
+        )
+        .await?;
+    Ok((
+        replay_headers(replayed),
+        crate::console::Resource::Dataset.json(dataset),
+    ))
+}
+
+async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
+    if records.is_empty() || records.len() > 200_000 {
+        return Err(Problem::invalid("Provide 1 to 200,000 records."));
+    }
+    tokio::task::spawn_blocking(move || {
+        for (i, record) in records.iter_mut().enumerate() {
+            if let Some(scores) = record.get_mut("scores").and_then(Value::as_object_mut) {
+                for score in scores.values_mut() {
+                    if let Some(boolean) = score.as_bool() {
+                        *score = Value::from(u8::from(boolean));
+                    }
+                }
+            }
+            grad_core::validate_record(record)
+                .map_err(|detail| Problem::invalid(format!("Record {}: {detail}", i + 1)))?;
+        }
+        Ok(records)
+    })
+    .await
+    .map_err(|_| Problem::internal())?
+}
+
+async fn ensure_dataset(
+    store: &Store,
+    ws: &str,
+    name: &str,
+    metadata: Map<String, Value>,
+) -> Result<()> {
+    if store.dataset(ws, name).await?.is_some() {
+        if !metadata.is_empty() {
+            return Err(Problem::unsupported(
+                "Metadata updates on existing datasets are unavailable.",
+            ));
+        }
+        return Ok(());
+    }
+    let empty = metadata.is_empty();
+    match store
+        .create_dataset(ws, name, &Value::Object(metadata))
+        .await
+    {
+        Ok(_) => Ok(()),
+        // A concurrent implicit create won the race.
+        Err(StoreError::Conflict) if empty => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Import {
+    connector: Option<String>,
+    source: Value,
+}
+
+pub(super) async fn import(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Import>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let ws = user.require("datasets:write")?;
+    check_slug(&name)?;
+    let connector = body.connector.as_deref().unwrap_or("auto");
+    let key = idempotency(&headers)?;
+    if !matches!(
+        connector,
+        "auto"
+            | "grad_trajectories"
+            | "openai_chat"
+            | "gradiated"
+            | "otel"
+            | "langfuse"
+            | "posthog"
+            | "braintrust"
+            | "langsmith"
+    ) {
+        return Err(Problem::invalid("Unknown connector."));
+    }
+    // Import workers detect provider formats, report dropped rows and process
+    // large uploads in parts. Only workerless local stores need an inline fallback.
+    let local_fallback = matches!(state.store.objects()?, grad_store::Objects::Local(_))
+        && !state
+            .workers
+            .iter()
+            .any(|w| w.kinds.iter().any(|k| k == "import"));
+    if !local_fallback
+        || body.source["kind"] != "upload"
+        || !matches!(connector, "auto" | "grad_trajectories" | "openai_chat")
+    {
+        return remote_import(&state, ws, &name, connector, body.source, key).await;
+    }
+    let sha = body.source["upload_id"]
+        .as_str()
+        .ok_or_else(|| Problem::invalid("An upload_id is required."))?;
+    let format = body.source["format"].as_str().unwrap_or("auto");
+    let records =
+        validate(crate::uploads::read_records(&state, ws, sha, Some(format)).await?).await?;
+    ensure_dataset(&state.store, ws, &name, Map::new()).await?;
+    let target = state
+        .store
+        .dataset(ws, &name)
+        .await?
+        .ok_or_else(|| missing(&name))?;
+    let digest = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(ws, &target["id"], sha)).unwrap(),
+    ));
+    let id = format!("imp_{}", &digest[..24]);
+    if let Some(existing) = state.store.import(ws, &id).await? {
+        return Ok((StatusCode::ACCEPTED, Json(existing)));
+    }
+    let scores: BTreeSet<_> = records
+        .iter()
+        .filter_map(|row| row["scores"].as_object())
+        .flat_map(|s| s.keys())
+        .collect();
+    let dataset = state
+        .store
+        .append_records(
+            ws,
+            target["id"].as_str().ok_or_else(Problem::internal)?,
+            &records,
+            Some(&id),
+        )
+        .await?;
+    let now = timestamp(OffsetDateTime::now_utc())?;
+    let job = json!({
+        "id":id,"workspace_id":ws,"dataset":name,"status":"completed",
+        "source":{"kind":"upload","sha256":sha,"format":format},"connector":connector,
+        "attempt":1,"imported_count":records.len(),"dropped_count":0,"detected_scores":scores,"drop_reasons":[],
+        "dataset_version":dataset["version"],"error":null,"created_at":now,"updated_at":now,
+    });
+    state.store.save_import(ws, &job).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImportQuery {
+    dataset: Option<String>,
+    limit: Option<u32>,
+    status: Option<String>,
+    cursor: Option<String>,
+}
+
+pub(super) async fn imports(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<ImportQuery>,
+) -> Result<Json<Value>> {
+    let ws = user.require("datasets:read")?;
+    if let Some(name) = &query.dataset {
+        check_slug(name)?;
+    }
+    let filter = List {
+        q: query.dataset,
+        limit: query.limit,
+        status: query.status,
+        cursor: query.cursor,
+        ..List::default()
+    }
+    .query()?;
+    if filter
+        .status
+        .iter()
+        .any(|v| !matches!(v.as_str(), "queued" | "running" | "completed" | "failed"))
+    {
+        return Err(Problem::invalid("Unknown import status."));
+    }
+    Ok(Json(state.store.imports(ws, &filter).await?))
+}
+
+pub(super) async fn get_import(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        state
+            .store
+            .import_record(user.require("datasets:read")?, &id, false)
+            .await?
+            .ok_or_else(|| Problem::missing("import", "import_not_found", &id))?,
+    ))
+}
+
+pub(crate) fn routes() -> axum::Router<crate::AppState> {
+    use crate::{artifacts, uploads};
+    use axum::routing::{get as read, post};
+    axum::Router::new()
+        .route(
+            "/environments",
+            read(crate::environments::list).post(crate::environments::create),
+        )
+        .route(
+            "/environments/{id}",
+            read(crate::environments::get).delete(crate::environments::delete),
+        )
+        .route("/media", post(crate::media::upload))
+        .route("/media/{id}", read(crate::media::get))
+        .route("/uploads", post(uploads::ticket))
+        .route("/datasets", read(list).post(create))
+        .route("/datasets/{name}", read(get).delete(views::delete))
+        .route("/datasets/{name}/versions", read(views::versions))
+        .route("/datasets/{name}/render", post(views::render))
+        .route("/datasets/{name}/filter", post(views::filter))
+        .route("/datasets/{name}/exports", post(views::export))
+        .route("/datasets/{name}/exports/{id}", read(views::get_export))
+        .route("/datasets/{name}/records", read(records).post(push))
+        .route("/datasets/{name}/imports", post(import))
+        .route("/imports", read(imports))
+        .route("/imports/{id}", read(get_import))
+        .route(
+            "/artifact-imports",
+            read(artifacts::imports).post(artifacts::create_import),
+        )
+        .route("/artifact-imports/{id}", read(artifacts::get_import))
+        .route("/artifacts", read(artifacts::list))
+        .route("/artifacts/{reference}", read(artifacts::get))
+        .route(
+            "/artifacts/{reference}/download-url",
+            read(artifacts::download_url),
+        )
+        .route("/artifacts/{reference}/download", read(artifacts::download))
+}
+
+pub(crate) fn internal() -> axum::Router<AppState> {
+    axum::Router::new().route(
+        "/trainer-jobs/{id}/parts",
+        axum::routing::post(register_part),
+    )
+}
+async fn register_part(
+    State(s): State<AppState>,
+    Extension(w): Extension<crate::auth::Worker>,
+    Path(id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Result<Json<Value>> {
+    w.require("import")?;
+    if !body.is_object() {
+        return Err(Problem::invalid("Expected part metadata."));
+    }
+    body["worker_key"] = json!(w.key);
+    Ok(Json(s.store.import_part(&id, &body).await?))
+}
+pub(crate) async fn claim_import(s: &AppState, req: &Value) -> Result<Option<Value>> {
+    let Some(mut job) = s.store.claim_import(req).await? else {
+        return Ok(None);
+    };
+    if let Err(error) = prepare_import(s, &mut job).await {
+        // A missing binding or staged file must not strand an import lease.
+        let mut outcome = json!({"worker_key":req["worker_key"],"worker_id":req["worker_id"],"attempt":job["attempt"],
+            "error":"Unable to prepare this import. Check the source, integration and staged uploads.",
+            "error_code":"source_unavailable","status":"failed"});
+        if error.status.is_server_error() {
+            outcome["status"] = json!("abandoned");
+        }
+        s.store
+            .import_complete(job["id"].as_str().ok_or_else(Problem::internal)?, &outcome)
+            .await?;
+        if error.status.is_server_error() {
+            return Err(error);
+        }
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
+async fn prepare_import(s: &AppState, job: &mut Value) -> Result<()> {
+    let field = if job["artifact_import"].is_object() {
+        "artifact_import"
+    } else {
+        "import"
+    };
+    let spec = &mut job[field];
+    if spec["source"]["kind"] == "upload" {
+        if spec["source"]["sha256"].is_null() {
+            spec["source"]["sha256"] = spec["source"]["upload_id"].clone();
+        }
+        let key = crate::uploads::staging(
+            spec["workspace_id"]
+                .as_str()
+                .ok_or_else(Problem::internal)?,
+            spec["source"]["sha256"]
+                .as_str()
+                .ok_or_else(Problem::internal)?,
+        )?;
+        spec["source"]["download_url"] = json!(crate::uploads::get_url(s, &key).await?);
+        spec["source"]["size_bytes"] = json!(s.store.objects()?.head(&key).await?);
+    }
+    crate::sources::resolve_claim(s, spec).await?;
+    Ok(())
+}
+pub(crate) async fn dataset_plan(
+    s: &AppState,
+    ws: &str,
+    id: &str,
+    version: u64,
+    labels: Option<&str>,
+) -> Result<Value> {
+    let mut plan = match labels {
+        Some(label_id) => s.store.label_plan(ws, id, version, label_id).await?,
+        None => s.store.dataset_plan(ws, id, version).await?,
+    };
+    for field in ["base", "deltas"] {
+        for link in plan[field].as_array_mut().into_iter().flatten() {
+            let key = link
+                .as_object_mut()
+                .and_then(|l| l.remove("key"))
+                .ok_or_else(Problem::internal)?;
+            link["url"] = json!(
+                crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?
+            );
+        }
+    }
+    Ok(plan)
+}
+
+pub(crate) fn validate_repo(source: &Value) -> Result<&str> {
+    let repo = source["repo"]
+        .as_str()
+        .ok_or_else(|| Problem::invalid("Expected a repository ID."))?;
+    let valid = |text: &str| {
+        text.as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && !text.contains("..")
+            && text
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    if repo.len() > 200
+        || repo.split('/').count() > 2
+        || !repo.split('/').all(valid)
+        || source.get("revision").is_some_and(|r| {
+            !r.as_str()
+                .is_some_and(|s| s.len() <= 128 && s.split('/').all(valid))
+        })
+        || source.as_object().is_none_or(|m| {
+            m.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "kind"
+                        | "repo"
+                        | "revision"
+                        | "integration"
+                        | "split"
+                        | "config"
+                        | "columns"
+                        | "metadata_columns"
+                        | "keep_extra_metadata"
+                        | "limit"
+                )
+            })
+        })
+    {
+        return Err(Problem::invalid(
+            "Invalid repository, revision or source options.",
+        ));
+    }
+    Ok(repo)
+}
+
+async fn remote_import(
+    s: &AppState,
+    ws: &str,
+    name: &str,
+    connector: &str,
+    mut source: Value,
+    key: Option<&str>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let upload = match source["kind"].as_str() {
+        Some("upload") => {
+            let sha = source["upload_id"]
+                .as_str()
+                .ok_or_else(|| Problem::invalid("Expected an upload_id."))?;
+            let key = crate::uploads::staging(ws, sha)?;
+            source = json!({"kind":"upload","sha256":sha,"format":source["format"].as_str().unwrap_or("auto"),"size_bytes":s.store.objects()?.head(&key).await?});
+            Some(key)
+        }
+        Some("hf") => {
+            validate_repo(&source)?;
+            crate::sources::bind_hf(&s.store, ws, &mut source).await?;
+            if source.get("split").is_none() {
+                source["split"] = json!("train");
+            }
+            if source.get("columns").is_none() {
+                source["columns"] = json!({});
+            }
+            None
+        }
+        Some("benchmark") => {
+            let name = source["benchmark"]
+                .as_str()
+                .ok_or_else(|| Problem::invalid("Expected benchmark name."))?;
+            let mut selected = grad_store::benchmark(name)
+                .ok_or_else(|| Problem::invalid("Unknown benchmark."))?;
+            if let Some(v) = source.get("limit") {
+                let limit = v
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| Problem::invalid("Expected a positive record limit."))?;
+                selected["limit"] = json!(limit);
+            }
+            source = selected;
+            None
+        }
+        _ => return Err(Problem::invalid("Invalid import source.")),
+    };
+    ensure_dataset(&s.store, ws, name, Map::new()).await?;
+    let dataset = s
+        .store
+        .dataset(ws, name)
+        .await?
+        .ok_or_else(|| missing(name))?;
+    let payload = json!({"source":source,"upload_key":upload,"dataset":name,"dataset_id":dataset["id"],"connector":connector,
+        "imported_count":0,"dropped_count":0,"detected_scores":[],"drop_reasons":[],"dataset_version":null});
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(s.store.queue_import(ws, &payload, key).await?),
+    ))
+}
