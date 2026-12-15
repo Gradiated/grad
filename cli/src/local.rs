@@ -35,10 +35,15 @@ pub(crate) fn metal_running(project: &str) -> bool {
     device::project_directory(project).is_ok_and(|dir| device::alive(&dir))
 }
 
-fn remove_native_env(args: &ComposeArgs) -> CliResult {
+fn remove_native_env(ctx: &Ctx, args: &ComposeArgs) -> CliResult {
     let venv = device::directory(args)?.join("venv");
     if venv.exists() {
-        std::fs::remove_dir_all(venv)?;
+        if let Err(error) = std::fs::remove_dir_all(&venv) {
+            ctx.out.warn(format!(
+                "Could not remove the cached Metal environment at {}: {error}",
+                venv.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -1250,7 +1255,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             }
             run_with(ctx, cmd, "down", true).await?;
             if volumes {
-                remove_native_env(&args)?;
+                remove_native_env(ctx, &args)?;
             }
             out.line(if volumes {
                 "✓ Stopped grad and deleted its data"
@@ -1265,7 +1270,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             cmd.arg("ps");
             run(ctx, cmd, "ps").await?;
             let dir = device::directory(&args)?;
-            let native = device::alive(&dir).then(|| {
+            let native = device::native_running(&args).await?.then(|| {
                 let pid = std::fs::read_to_string(dir.join("active"))
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok());
@@ -1330,6 +1335,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
         } => {
             if service.as_deref() == Some("metal")
                 || (service.as_deref() == Some("grad-trainer-gpu")
+                    && args.file.is_empty()
                     && device::native_running(&args).await?)
             {
                 let log = device::directory(&args)?.join("trainer.log");
@@ -1345,7 +1351,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                 };
                 if !out.json {
                     let mut cmd = tokio::process::Command::new("tail");
-                    cmd.arg("-n").arg(lines);
+                    cmd.kill_on_drop(true).arg("-n").arg(lines);
                     if follow {
                         on_interrupt("stopped following logs");
                         cmd.arg("-f");
@@ -1393,7 +1399,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
             device::stop_native(&args).await?;
             cmd.arg("down").arg("--volumes").arg("--remove-orphans");
             run_with(ctx, cmd, "down", true).await?;
-            remove_native_env(&args)?;
+            remove_native_env(ctx, &args)?;
             save_profile(profile, |p| {
                 p.api_key = None;
                 p.extra.remove("trainer_key");

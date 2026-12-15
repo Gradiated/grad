@@ -2092,8 +2092,6 @@ def lock_local_worker(marker: str) -> BinaryIO:
     active = Path(marker).with_name("active").open("ab")
     fcntl.flock(active, fcntl.LOCK_EX)
     active.truncate(0)  # Clear any stale pre-lock PID only after taking ownership.
-    active.write(str(os.getpid()).encode())
-    active.flush()
     return active
 
 
@@ -2113,6 +2111,8 @@ def main() -> None:
             active.close()
             return
 
+        active.write(str(os.getpid()).encode())
+        active.flush()
         parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
 
         def supervise() -> None:

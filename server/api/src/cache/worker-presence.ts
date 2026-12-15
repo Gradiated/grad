@@ -273,6 +273,9 @@ local nowMs = tonumber(ARGV[3])
 local staleCutoff = tonumber(ARGV[4])
 local keyTtl = tonumber(ARGV[5])
 
+-- A heartbeat may refresh only the sighting it read. A newer claim or
+-- withdrawal already recorded the current capabilities and timestamp.
+if ARGV[6] and redis.call("HGET", infoKey, workerId) ~= ARGV[6] then return 0 end
 redis.call("HSET", infoKey, workerId, payload)
 redis.call("ZADD", seenKey, nowMs, workerId)
 
@@ -303,6 +306,20 @@ export const createRedisWorkerPresence = (
   const infoKey = `${prefix}workers:info`;
   const seenKey = `${prefix}workers:seen`;
   const statsKey = (jobId: string) => `${prefix}job-stats:${jobId}`;
+
+  const writeSighting = (record: OnlineWorker, previous?: string) =>
+    client.eval(
+      SEE_WORKER_LUA,
+      2,
+      infoKey,
+      seenKey,
+      record.id,
+      JSON.stringify(record),
+      String(record.lastSeenAtMs),
+      String(record.lastSeenAtMs - WORKER_STALE_PRUNE_SECONDS * 1_000),
+      String(WORKER_STALE_PRUNE_SECONDS * 2),
+      ...(previous === undefined ? [] : [previous]),
+    );
 
   const parseWorker = (raw: string | null): OnlineWorker | null => {
     if (!raw) return null;
@@ -385,20 +402,8 @@ export const createRedisWorkerPresence = (
         recipes,
         lastSeenAtMs: nowMs,
       };
-      const staleCutoff = nowMs - WORKER_STALE_PRUNE_SECONDS * 1_000;
-
       try {
-        await client.eval(
-          SEE_WORKER_LUA,
-          2,
-          infoKey,
-          seenKey,
-          id,
-          JSON.stringify(record),
-          String(nowMs),
-          String(staleCutoff),
-          String(WORKER_STALE_PRUNE_SECONDS * 2),
-        );
+        await writeSighting(record);
       } catch (error) {
         log("warn", "redis worker presence seeWorker failed", {
           error: sanitizeRedisError(error),
@@ -410,15 +415,10 @@ export const createRedisWorkerPresence = (
       const nowMs = now.getTime();
       try {
         const raw = await client.hget(infoKey, id);
+        if (!raw) return;
         const existing = parseWorker(raw);
         if (!existing) return;
-        existing.lastSeenAtMs = nowMs;
-        const pipe = client.pipeline();
-        pipe.hset(infoKey, id, JSON.stringify(existing));
-        pipe.zadd(seenKey, nowMs, id);
-        pipe.expire(infoKey, WORKER_STALE_PRUNE_SECONDS * 2);
-        pipe.expire(seenKey, WORKER_STALE_PRUNE_SECONDS * 2);
-        await pipe.exec();
+        await writeSighting({ ...existing, lastSeenAtMs: nowMs }, raw);
       } catch (error) {
         log("warn", "redis worker presence touchWorker failed", {
           error: sanitizeRedisError(error),

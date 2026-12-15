@@ -482,7 +482,7 @@ export const createJobQueue = (
 
   return {
     claim: async (principal, input) => {
-      await expireLeases(clock.now());
+      if (input.kinds.length > 0) await expireLeases(clock.now());
       const worker: ClaimWorker = { gpu: input.gpu ?? null };
       // A lease token's gpu_memory_gb caps what the worker may be given.
       const gpuMemoryGb = claimGpuMemoryGb(principal, input.gpu?.memory_gb);

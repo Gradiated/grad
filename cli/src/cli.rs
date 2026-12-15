@@ -607,7 +607,11 @@ Examples:
   grad doctor
   grad --profile local doctor
   grad doctor --json")]
-    Doctor,
+    Doctor {
+        /// Compose project to inspect for Docker and native workers
+        #[arg(long, env = "COMPOSE_PROJECT_NAME", default_value = "grad-local")]
+        project_name: String,
+    },
 
     /// Generate shell completions
     #[command(

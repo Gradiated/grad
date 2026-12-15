@@ -48,7 +48,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Integrations { action } => integrations::integrations(ctx, action).await,
         Command::Sources { action } => sources::sources(ctx, action).await,
         Command::Ui(a) => ui::ui(ctx, a).await,
-        Command::Doctor => doctor::doctor(ctx).await,
+        Command::Doctor { project_name } => doctor::doctor(ctx, &project_name).await,
         Command::Local { action } => local::local(ctx, action).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),

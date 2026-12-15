@@ -621,7 +621,8 @@ impl Live {
             if matches!(p.phase, RunPhase::Queued | RunPhase::WaitingForCompute) {
                 let since = parse_ts(&p.meta.timestamp);
                 let changed = self.waiting.as_ref().is_none_or(|(w, _)| {
-                    w.workers_online != p.workers_online
+                    w.phase != p.phase
+                        || w.workers_online != p.workers_online
                         || w.autoscaling != p.autoscaling
                         || w.message != p.message
                 });

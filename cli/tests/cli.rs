@@ -5238,6 +5238,8 @@ esac
     std::fs::write(&active, "1234").unwrap();
     let lock = std::fs::File::open(&active).unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let other = grad(&["doctor", "--project-name", "other"]);
+    assert!(!other.stdout.contains("native trainer running"));
     let doctor = grad(&["doctor"]);
     assert!(
         doctor

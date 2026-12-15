@@ -287,11 +287,7 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), text))
 }
 
-fn compose_project() -> String {
-    std::env::var("COMPOSE_PROJECT_NAME").unwrap_or_else(|_| "grad-local".into())
-}
-
-async fn check_docker(targeting_local: bool) -> Check {
+async fn check_docker(targeting_local: bool, project: &str) -> Check {
     let docker = std::env::var("GRAD_DOCKER")
         .ok()
         .filter(|s| !s.is_empty())
@@ -326,7 +322,6 @@ async fn check_docker(targeting_local: bool) -> Check {
             }
         };
 
-    let project = compose_project();
     let running = match run_cmd(
         &docker,
         &[
@@ -453,7 +448,7 @@ fn evaluate_host(
     }
 }
 
-async fn check_host() -> Check {
+async fn check_host(project: &str) -> Check {
     let disk = run_cmd("df", &["-Pk", "."])
         .await
         .filter(|(ok, _)| *ok)
@@ -484,7 +479,7 @@ async fn check_host() -> Check {
     .unwrap_or_default();
 
     let nvidia = !gpus.is_empty();
-    if crate::local::metal_running(&compose_project()) {
+    if crate::local::metal_running(project) {
         gpus.push("Apple Metal (native trainer running)".into());
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         gpus.push("Apple Silicon (native Metal trainer stopped)".into());
@@ -525,7 +520,7 @@ async fn check_python_sdk() -> Check {
     evaluate_python_sdk(ver.as_deref(), CLI_VERSION)
 }
 
-pub async fn doctor(ctx: &Ctx) -> CliResult {
+pub async fn doctor(ctx: &Ctx, project: &str) -> CliResult {
     let refresh_res = oauth::ensure_fresh_token(ctx).await;
     let client_res = build_doctor_client(ctx);
     let targeting_local = client_res
@@ -535,8 +530,8 @@ pub async fn doctor(ctx: &Ctx) -> CliResult {
     let cfg_check = check_config(&client_res, &refresh_res);
     let (srv_check, docker_check, host_check, py_check) = tokio::join!(
         check_server(&client_res),
-        check_docker(targeting_local),
-        check_host(),
+        check_docker(targeting_local, project),
+        check_host(project),
         check_python_sdk(),
     );
     let checks = vec![cfg_check, srv_check, docker_check, host_check, py_check];
