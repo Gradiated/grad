@@ -4,23 +4,36 @@ use crate::{Store, StoreError};
 use serde_json::Value;
 use std::future::Future;
 
+#[derive(Clone, Copy)]
+pub struct UsageBacklog {
+    pub oldest_seconds: f64,
+    pub pending: i64,
+    pub parked: i64,
+}
+
 impl Store {
-    /// Age of the next unexported event and count of permanent rejections.
-    /// Keep this off the queue depth path used by autoscalers.
-    pub async fn usage_backlog(&self) -> Result<(f64, i64), StoreError> {
-        let client = self.client().await?;
-        // Use the same ordered cursor and partial indexes as the exporter.
-        let usage = client
+    /// Retrying a parked event changes its transaction ID, not its creation time.
+    /// Bound work on PostgreSQL even if the caller times out during a scrape.
+    pub async fn usage_backlog(&self) -> Result<UsageBacklog, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute("SET LOCAL statement_timeout = '400ms'")
+            .await?;
+        let row = tx
             .query_one(
-                "SELECT coalesce((
-            SELECT greatest(0,extract(epoch FROM now()-u.created_at))::float8
-            FROM grad_usage_export c JOIN grad_usage u ON (u.txid,u.seq)>(c.txid,c.seq)
-            WHERE c.name='cloud' AND u.billed_by='grad' ORDER BY u.txid,u.seq LIMIT 1
-        ),0), (SELECT count(*) FROM grad_usage WHERE parked_at IS NOT NULL)",
+                "SELECT greatest(0,extract(epoch FROM now()-min(u.created_at)))::float8,
+                    count(*), (SELECT count(*) FROM grad_usage WHERE parked_at IS NOT NULL)
+             FROM grad_usage_export c JOIN grad_usage u ON (u.txid,u.seq)>(c.txid,c.seq)
+             WHERE c.name='cloud' AND u.billed_by='grad'",
                 &[],
             )
             .await?;
-        Ok((usage.try_get(0)?, usage.try_get(1)?))
+        tx.commit().await?;
+        Ok(UsageBacklog {
+            oldest_seconds: row.try_get(0)?,
+            pending: row.try_get(1)?,
+            parked: row.try_get(2)?,
+        })
     }
 
     pub async fn billing_workspace(&self, id: &str) -> Result<String, StoreError> {

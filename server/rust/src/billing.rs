@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -39,6 +42,7 @@ struct Cloud {
     prices: Mutex<Cache>,
     // Scrapes must never wait for the in-flight HTTP request holding prices.
     confirmed: tokio::sync::watch::Sender<Option<Instant>>,
+    export_failures: AtomicU64,
     balances: Mutex<HashMap<String, (Instant, bool)>>,
 }
 #[derive(Default)]
@@ -311,6 +315,7 @@ impl Billing {
             prices_url: url("GRAD_CLOUD_PRICES_URL")?,
             prices: Default::default(),
             confirmed: tokio::sync::watch::Sender::new(None),
+            export_failures: AtomicU64::default(),
             balances: Default::default(),
         });
         let worker = Arc::clone(&cloud);
@@ -322,6 +327,7 @@ impl Billing {
                     failures = 0;
                     15
                 } else {
+                    worker.export_failures.fetch_add(1, Ordering::Relaxed);
                     let seconds = (15u64 << failures.min(5)).min(300);
                     failures = failures.saturating_add(1);
                     eprintln!("Cloud usage export failed. Retrying in {seconds}s.");
@@ -336,14 +342,18 @@ impl Billing {
         })
     }
 
-    pub(crate) fn price_age(&self) -> Option<f64> {
-        let cloud = self.cloud.as_ref()?;
-        Some(
-            cloud
-                .confirmed
-                .borrow()
-                .map_or(0.0, |at| at.elapsed().as_secs_f64()),
-        )
+    pub(crate) fn price_age(&self) -> Option<Duration> {
+        self.cloud
+            .as_ref()?
+            .confirmed
+            .borrow()
+            .map(|at| at.elapsed())
+    }
+
+    pub(crate) fn export_failures(&self) -> u64 {
+        self.cloud
+            .as_ref()
+            .map_or(0, |cloud| cloud.export_failures.load(Ordering::Relaxed))
     }
 
     pub(crate) fn enabled(&self) -> bool {

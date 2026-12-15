@@ -91,6 +91,17 @@ async fn exercise(url: String) {
           price_version,created_at,amount_nano_usd,billed_by)
           SELECT 'local','run',id,id,1,1,0,1,0.000001,'fixture-0',now(),1000,CASE WHEN id='third' THEN 'gateway' ELSE 'grad' END
           FROM unnest(ARRAY['ok','bad','third']) id").await.unwrap();
+    // A requeued event can have a newer transaction ID and an older creation time.
+    db.batch_execute(
+        "UPDATE grad_usage SET created_at=now()-interval '2 hours',
+        txid=pg_current_xact_id() WHERE ref_id='bad'",
+    )
+    .await
+    .unwrap();
+    let store = grad_store::Store::connect_lazy(&url).unwrap();
+    let backlog = store.usage_backlog().await.unwrap();
+    assert_eq!(backlog.pending, 2);
+    assert!(backlog.oldest_seconds >= 7200.);
     let temp = tempfile::tempdir().unwrap();
     let fixture = Arc::new(Fixture::default());
     let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -211,8 +222,29 @@ async fn exercise(url: String) {
         .await
         .unwrap();
     assert_eq!(parked.get::<_, Option<&str>>(0), Some("invalid_price"));
+    let metrics_url = format!("{}/metrics", root.trim_end_matches("/v1"));
+    db.batch_execute("BEGIN; LOCK grad_usage_export IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let degraded = client
+        .get(&metrics_url)
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(degraded.contains("grad_jobs_open{"));
+    assert!(degraded.contains("grad_price_list_confirmed 1"));
+    assert!(!degraded.contains("grad_usage_export_lag_seconds"));
+    db.batch_execute("ROLLBACK").await.unwrap();
+    // The failed sample must expire, even when the queue sample succeeded.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let metrics = client
-        .get(format!("{}/metrics", root.trim_end_matches("/v1")))
+        .get(&metrics_url)
         .send()
         .await
         .unwrap()
@@ -227,7 +259,11 @@ async fn exercise(url: String) {
             .parse::<f64>()
             .unwrap()
     };
+    assert_eq!(metric("grad_price_list_confirmed "), 1.);
+    assert!(metric("grad_price_list_age_seconds ").is_finite());
     assert!(metric("grad_price_list_age_seconds ") > 0.);
+    assert_eq!(metric("grad_usage_export_failures_total "), 0.);
+    assert_eq!(metric("grad_usage_export_pending_rows "), 2.);
     assert_eq!(metric("grad_usage_parked_rows "), 1.);
     assert!(metric("grad_usage_export_lag_seconds ") >= 0.);
     let events = fixture.events.lock().unwrap();

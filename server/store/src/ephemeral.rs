@@ -28,6 +28,16 @@ impl Updates {
     }
 }
 
+fn valkey_error(error: redis::RedisError) -> StoreError {
+    if error.kind() == redis::ErrorKind::AuthenticationFailed
+        || matches!(error.code(), Some("NOAUTH" | "WRONGPASS" | "NOPERM"))
+    {
+        StoreError::ValkeyConfiguration
+    } else {
+        StoreError::Valkey
+    }
+}
+
 impl Store {
     /// Never expose the URL or server-supplied errors in diagnostics.
     pub async fn with_redis(mut self, url: &str) -> Result<Self, StoreError> {
@@ -74,11 +84,8 @@ impl Store {
         let mut connection = client
             .get_connection_manager_with_config(config)
             .await
-            .map_err(|_| StoreError::Valkey)?;
-        connection
-            .subscribe(CHANNEL)
-            .await
-            .map_err(|_| StoreError::Valkey)?;
+            .map_err(valkey_error)?;
+        connection.subscribe(CHANNEL).await.map_err(valkey_error)?;
         self.redis = Some((client, connection));
         self.check_valkey().await?;
         Ok(self)
@@ -113,8 +120,8 @@ impl Store {
 
     async fn check_valkey(&self) -> Result<(), StoreError> {
         if let Some(mut connection) = self.redis() {
-            if connection.ping().await.map_err(|_| StoreError::Valkey)? != "PONG" {
-                return Err(StoreError::Valkey);
+            if connection.ping().await.map_err(valkey_error)? != "PONG" {
+                return Err(StoreError::ValkeyConfiguration);
             }
         }
         Ok(())

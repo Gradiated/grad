@@ -3466,7 +3466,7 @@
       "type": "timeseries",
       "id": 61,
       "title": "Price list age",
-      "description": "Cloud: since the price list was last confirmed; past 24 h new runs and evals are refused (503 billing_unavailable).",
+      "description": "The oldest price confirmation across replicas. An infinite age means at least one replica has never loaded prices. New work requires prices confirmed within 24 hours.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3485,14 +3485,25 @@
           },
           "refId": "A",
           "expr": "max(grad_price_list_age_seconds{namespace=~\"$namespace\"})",
-          "legendFormat": "oldest replica",
+          "legendFormat": "oldest replica (s)",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "refId": "B",
+          "expr": "sum(grad_price_list_confirmed{namespace=~\"$namespace\"} == bool 0)",
+          "legendFormat": "unconfirmed replicas",
           "range": true,
           "instant": false
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
