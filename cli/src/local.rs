@@ -7,7 +7,7 @@ use crate::commands::Ctx;
 use crate::output::{CliError, CliResult};
 use grad_sdk::ConfigFile;
 use serde_json::json;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -270,7 +270,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                         "`grad local reset` deletes local data. Pass --yes to confirm.",
                     ));
                 }
-                eprint!("Delete the local database and artifacts? [y/N] ");
+                write!(
+                    std::io::stderr().lock(),
+                    "Delete the local database and artifacts? [y/N] "
+                )?;
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim(), "y" | "Y" | "yes") {

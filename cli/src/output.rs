@@ -513,7 +513,7 @@ impl Out {
                 w.push(s);
             }
         } else {
-            eprintln!("warning: {}", s);
+            let _ = writeln!(std::io::stderr().lock(), "warning: {s}");
         }
     }
 
@@ -634,8 +634,10 @@ pub fn format_error_lines(e: &CliError, paint: crate::tui::inline::Paint) -> Vec
 /// Print an error to stderr with native ANSI styling when stderr is an interactive TTY
 /// and `plain` is false.
 pub fn print_error_styled(e: &CliError, json_mode: bool, plain: bool) {
+    let mut stderr = std::io::stderr().lock();
     if json_mode {
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "{}",
             serde_json::to_string_pretty(&e.envelope()).unwrap_or_default()
         );
@@ -644,7 +646,7 @@ pub fn print_error_styled(e: &CliError, json_mode: bool, plain: bool) {
     let out = Out::new(false);
     let paint = crate::tui::inline::Paint::for_stderr(&out, plain);
     for line in format_error_lines(e, paint) {
-        eprintln!("{}", line);
+        let _ = writeln!(stderr, "{line}");
     }
 }
 

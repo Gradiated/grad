@@ -56,6 +56,16 @@ fn installed(bin: &Path) -> bool {
         .all(|exe| bin.join(exe).is_file())
 }
 
+async fn lock_package(cache: &Path, package: &str) -> std::io::Result<File> {
+    let path = cache.join(format!(".{package}.lock"));
+    tokio::task::spawn_blocking(move || {
+        let lock = File::options().create(true).append(true).open(path)?;
+        lock.lock()?;
+        Ok(lock)
+    })
+    .await?
+}
+
 async fn install(dir: &Path) -> Result<PathBuf> {
     let (platform, digest) = package(std::env::consts::OS, std::env::consts::ARCH)?;
     let package = format!("pg-{VERSION}-{platform}");
@@ -67,7 +77,13 @@ async fn install(dir: &Path) -> Result<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.to_owned());
     fs::create_dir_all(&cache)?;
-    let dest = cache.join(package);
+    let dest = cache.join(&package);
+    if installed(&dest.join("bin")) {
+        return Ok(dest.join("bin"));
+    }
+
+    // Different clusters can share a cache. Recheck after the previous publisher exits.
+    let _guard = lock_package(&cache, &package).await?;
     if installed(&dest.join("bin")) {
         return Ok(dest.join("bin"));
     }
@@ -75,8 +91,18 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     let url = format!(
         "https://registry.npmjs.org/@embedded-postgres/{platform}/-/{platform}-{VERSION}.tgz"
     );
-    // Reset also discards interrupted downloads. Only publish verified binaries.
-    let temp = tempfile::tempdir_in(dir)?;
+    // Publish by same-filesystem rename. Only this package's lock holder may
+    // clean up staging directories left by an interrupted download.
+    let prefix = format!(".{package}.partial-");
+    for entry in fs::read_dir(&cache)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    let temp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in(&cache)?;
     let archive = temp.path().join("postgres.tgz");
     let mut file = File::create_new(&archive)?;
     let mut hash = Sha512::new();
@@ -121,6 +147,9 @@ async fn install(dir: &Path) -> Result<PathBuf> {
     restore_links(&native)?;
     if !installed(&native.join("bin")) {
         return Err("Incomplete PostgreSQL package".into());
+    }
+    if installed(&dest.join("bin")) {
+        return Ok(dest.join("bin"));
     }
     if dest.try_exists()? {
         fs::rename(&dest, temp.path().join("incomplete"))?;
@@ -292,6 +321,24 @@ impl Drop for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_installers_serialize_per_package() {
+        let cache = tempfile::tempdir().unwrap();
+        let owner = lock_package(cache.path(), "pg-test").await.unwrap();
+        let second = File::options()
+            .append(true)
+            .open(cache.path().join(".pg-test.lock"))
+            .unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let _other = lock_package(cache.path(), "pg-other").await.unwrap();
+        drop(owner);
+        second.try_lock().unwrap();
+    }
+
     /// Downloads the pinned native package once. CI runs as an ordinary user.
     #[cfg(unix)]
     #[tokio::test]

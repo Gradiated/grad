@@ -589,6 +589,25 @@ exit 1
 }
 
 #[test]
+fn closed_stderr_preserves_the_error_exit_code() {
+    let home = tempfile::tempdir().unwrap();
+    for json in [false, true] {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut cli = grad(&home);
+        if json {
+            cli.arg("--json");
+        }
+        let status = cli
+            .args(["local", "up", "--port", "invalid"])
+            .stderr(std::os::fd::OwnedFd::from(writer))
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+    }
+}
+
+#[test]
 fn failed_detached_launch_is_reported_with_logs_and_cleanup() {
     let home = tempfile::tempdir().unwrap();
     let server = home.path().join("server");
