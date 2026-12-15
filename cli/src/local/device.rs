@@ -61,13 +61,35 @@ pub(super) async fn stop_native(args: &ComposeArgs) -> CliResult {
     drain(&directory(args)?).await
 }
 
+// Pre-lock builds wrote a PID. Only wait for this project's worker,
+// since a stale PID can belong to a different process after a reboot.
+fn legacy_worker(dir: &Path) -> bool {
+    let Some(pid) = fs::read_to_string(dir.join("active"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|id| *id > 1)
+    else {
+        return false;
+    };
+    let expected = format!(
+        "{} -m grad_trainer.worker",
+        dir.join("venv/bin/python").display()
+    );
+    std::process::Command::new("/bin/ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == expected
+        })
+}
+
 async fn drain(dir: &Path) -> CliResult {
     let path = dir.join("generation");
     if path.exists() {
         fs::remove_file(path)?;
     }
     let deadline = Instant::now() + Duration::from_secs(40);
-    while alive(dir) {
+    while alive(dir) || legacy_worker(dir) {
         if Instant::now() >= deadline {
             return Err(CliError::general("trainer_drain", format!("Native trainer did not drain within 40 seconds. Check {} before stopping the stack.", dir.join("trainer.log").display())));
         }
@@ -280,42 +302,56 @@ pub(super) async fn docker(
         "train,trainer"
     };
     let staged = dir.join("device.next.yaml");
-    fs::write(&staged, format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n"))?;
-    files.push(staged.clone());
-    let mut probe = compose(args, files);
-    probe
-        .envs(env.iter().cloned())
-        .args(["run", "--rm", "--no-deps"]);
-    if build {
-        probe.arg("--build");
+    let overlay = format!("services:\n  grad-trainer-gpu:\n    {allocation}\n    environment:\n      GRAD_DEV_MODELS: '1'\n      GRAD_WORKER_KINDS: {kinds}\n      GRAD_TRAINER_DEVICE: {backend}\n");
+    let result = async {
+        fs::write(&staged, overlay)?;
+        let mut candidate = files.clone();
+        candidate.push(staged.clone());
+        let mut probe = compose(args, &candidate);
+        probe
+            .envs(env.iter().cloned())
+            .args(["run", "--rm", "--no-deps"]);
+        if build {
+            probe.arg("--build");
+        }
+        probe.args([
+            "grad-trainer-gpu",
+            "python",
+            "-m",
+            "grad_trainer.devices",
+            backend,
+        ]);
+        if !probe.stdout(Stdio::null()).status().await?.success() {
+            return Err(CliError::general("gpu_probe", "GPU container probe failed"));
+        }
+        let mut up = compose(args, &candidate);
+        up.envs(env.iter().cloned())
+            .args(["up", "-d", "--no-deps", "grad-trainer-gpu"]);
+        if !up.stdout(Stdio::null()).status().await?.success() {
+            return Err(CliError::general(
+                "gpu_start",
+                "GPU trainer failed to start",
+            ));
+        }
+        if let Err(error) = fs::rename(&staged, &path) {
+            // Do not leave an untracked worker after a successful Compose up.
+            let _ = compose(args, &candidate)
+                .envs(env.iter().cloned())
+                .args(["stop", "grad-trainer-gpu"])
+                .status()
+                .await;
+            return Err(error.into());
+        }
+        Ok(())
     }
-    probe.args([
-        "grad-trainer-gpu",
-        "python",
-        "-m",
-        "grad_trainer.devices",
-        backend,
-    ]);
-    if !probe.stdout(Stdio::null()).status().await?.success() {
-        files.pop();
-        fs::remove_file(&staged)?;
-        return Err(CliError::general("gpu_probe", "GPU container probe failed"));
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
     }
-    let mut up = compose(args, files);
-    up.envs(env.iter().cloned())
-        .args(["up", "-d", "--no-deps", "grad-trainer-gpu"]);
-    if !up.stdout(Stdio::null()).status().await?.success() {
-        files.pop();
-        fs::remove_file(&staged)?;
-        return Err(CliError::general(
-            "gpu_start",
-            "GPU trainer failed to start",
-        ));
+    if path.is_file() {
+        files.push(path);
     }
-    fs::rename(staged, &path)?;
-    files.pop();
-    files.push(path);
-    Ok(())
+    result
 }
 
 #[test]
@@ -367,6 +403,21 @@ fi
     let active = dir.join("active");
     fs::write(&active, std::process::id().to_string()).unwrap();
     assert!(!alive(&dir));
+    assert!(!legacy_worker(&dir));
+    // Simulate the command line left by a PID-only build.
+    use std::os::unix::process::CommandExt;
+    let mut old = std::process::Command::new("/bin/cat")
+        .arg0(format!(
+            "{} -m grad_trainer.worker",
+            dir.join("venv/bin/python").display()
+        ))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(&active, old.id().to_string()).unwrap();
+    assert!(legacy_worker(&dir));
+    old.wait().unwrap();
+    assert!(!legacy_worker(&dir));
     let lock = fs::File::open(&active).unwrap();
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
     assert!(alive(&dir));

@@ -2047,13 +2047,13 @@ def _fold_progress(spec: dict[str, Any], every_s: float = 30.0) -> Callable[[dic
 
 
 def configure_device(worker: TrainerWorker) -> None:
-    requested = os.environ.get("GRAD_TRAINER_DEVICE")
+    requested = os.environ.get("GRAD_TRAINER_DEVICE") or None
     if {"train", "trainer"}.intersection(worker.kinds) and (requested or importlib.util.find_spec("torch")):
         from .devices import select
 
         device = select(requested or "auto")
         portable = {"mps", "rocm", "xpu"}
-        if device.backend in portable and "train" not in worker.kinds and not requested:
+        if device.backend in portable and "train" not in worker.kinds and requested in (None, "auto"):
             _log("Interactive sessions require CUDA or CPU. Using CPU.", "warn")
             os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
             device = select("cpu")

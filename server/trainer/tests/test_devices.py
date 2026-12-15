@@ -33,12 +33,15 @@ class Devices(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)
     @patch("grad_trainer.devices.select")
     def test_auto_interactive_uses_cpu_on_portable_hosts(self, select):
-        select.side_effect = [Device("mps", "mps", "Metal", 8 * 2**30), Device("cpu", "cpu", "CPU", 0)]
-        worker = worker_from_env({"GRAD_WORKER_KINDS": "trainer"})
-        configure_device(worker)
-        self.assertEqual(worker.kinds, ["trainer"])
-        self.assertIsNone(worker._gpu_info())
-        self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cpu")
+        for requested in (None, "", "auto"):
+            if requested is not None:
+                os.environ["GRAD_TRAINER_DEVICE"] = requested
+            select.side_effect = [Device("mps", "mps", "Metal", 8 * 2**30), Device("cpu", "cpu", "CPU", 0)]
+            worker = worker_from_env({"GRAD_WORKER_KINDS": "trainer"})
+            configure_device(worker)
+            self.assertEqual(worker.kinds, ["trainer"])
+            self.assertIsNone(worker._gpu_info())
+            self.assertEqual(os.environ["GRAD_TRAINER_DEVICE"], "cpu")
 
     def test_cuda_fp32_memory(self):
         cuda = self.torch.cuda
