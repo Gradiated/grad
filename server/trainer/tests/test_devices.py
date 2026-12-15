@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from grad_trainer.devices import Device, probe, resolve
+from grad_trainer.telemetry import gpu_stats
 from grad_trainer.worker import ProtocolClient, configure_device, worker_from_env
 
 
@@ -39,6 +40,14 @@ class Devices(unittest.TestCase):
                 resolve(self.torch, name)
         with self.assertRaises(ValueError):
             resolve(self.torch, "cuda:-1")
+
+    @patch.dict(os.environ, GRAD_TRAINER_DEVICE="cpu")
+    @patch("grad_trainer.telemetry._nvml", return_value=None)
+    def test_cpu_ignores_available_metal_memory(self, _nvml):
+        self.torch.backends.mps.is_available.return_value = True
+        self.torch.mps.current_allocated_memory.return_value = 1024
+        with patch.dict("sys.modules", torch=self.torch):
+            self.assertEqual(gpu_stats(), [])
 
     def test_metal(self):
         self.torch.backends.mps.is_available.return_value = True

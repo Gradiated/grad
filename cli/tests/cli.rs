@@ -5111,7 +5111,9 @@ fn local_training_devices_preserve_running_containers_and_session_support() {
             .env("GRAD_TRAINER_DEVICE", device);
         run(cmd, &["local", "up", "--no-wait", "-d"])
     };
-    expect(&up("cuda:2"), 0);
+    let cuda_up = up("cuda:2");
+    expect(&cuda_up, 0);
+    assert!(cuda_up.stdout.contains("running in the background"));
     let dir = std::fs::read_dir(sb.path("data/gradiated/local"))
         .unwrap()
         .flatten()
@@ -5166,7 +5168,9 @@ fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
     )
     .unwrap();
     let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).current_dir("/");
+    c.env("GRAD_DOCKER", &shim)
+        .env("GRAD_TRAINER_DEVICE", "")
+        .current_dir("/");
     let r = run(c, &["local", "up", "--port", &port, "--timeout", "10"]);
     expect(&r, 0);
     assert!(

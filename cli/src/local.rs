@@ -985,7 +985,10 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                     files = std::iter::once(source).chain(overrides).collect();
                 }
             }
-            let requested = std::env::var("GRAD_TRAINER_DEVICE").unwrap_or_else(|_| "auto".into());
+            let requested = std::env::var("GRAD_TRAINER_DEVICE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "auto".into());
             let device = if requested == "auto"
                 && (!args.file.is_empty() || std::env::var_os("GRAD_TRAINER_IMAGE").is_some())
             {
@@ -1090,8 +1093,7 @@ pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
                  artifacts are test-only), e.g. grad train --model test/tiny-qwen3 ...",
             );
             out.line(
-                "  Only the core services run in the background: dev inference for evals, the GPU trainer and \
-                 Grafana are panes in `grad local up` (in a terminal, with mprocs).",
+                "  The stack is running in the background. Use `grad local logs` for container logs.",
             );
             out.line("  Next:");
             if !is_default {
