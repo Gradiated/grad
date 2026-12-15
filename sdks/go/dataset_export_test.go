@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	grad "github.com/Gradiated/grad/sdks/go"
 )
@@ -213,5 +214,69 @@ func TestDownloadFetchesEachFilesURLFreshAfterTheFirst(t *testing.T) {
 	}
 	if f.count("GET", "/files/b-expired") != 0 || f.count("GET", "/files/a2") != 0 {
 		t.Fatalf("used a stale or unneeded URL: %v", f.requests())
+	}
+}
+
+func TestConcurrentDownloadsStageTheirFilesIndependently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	partTwoRequested := make(chan struct{})
+	resumePartTwo := make(chan struct{})
+	start := gzipped(t, "{\"id\":\"first\",\"part\":1}\n")
+	finish := gzipped(t, "{\"id\":\"first\",\"part\":2}\n")
+	second := gzipped(t, "{\"id\":\"second\"}\n")
+	routes := map[string]route{
+		"GET /files/first-1": raw(start),
+		"GET /files/first-2": func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			close(partTwoRequested)
+			select {
+			case <-resumePartTwo:
+				_, _ = w.Write(finish)
+			case <-r.Context().Done():
+			}
+		},
+		"GET /files/second": raw(second),
+	}
+	f := newFake(t, routes)
+	export := func(name string, parts ...string) route {
+		files := make([]map[string]any, 0, len(parts))
+		for _, part := range parts {
+			files = append(files, map[string]any{"url": f.srv.URL + "/files/" + part, "bytes": 1, "rows": 1})
+		}
+		return jsonValue(200, map[string]any{
+			"id": "dse_" + name, "dataset": name, "version": 1, "format": "jsonl", "status": "completed",
+			"files": files, "error": nil, "created_at": "x", "finished_at": nil,
+		})
+	}
+	routes["POST /v1/datasets/first/exports"] = export("first", "first-1", "first-2")
+	routes["GET /v1/datasets/first/exports/dse_first"] = export("first", "first-1", "first-2")
+	routes["POST /v1/datasets/second/exports"] = export("second", "second")
+	c, _ := f.client()
+	path := filepath.Join(t.TempDir(), "logs.jsonl")
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Datasets.Download(ctx, "first", path, grad.DownloadOptions{})
+		done <- err
+	}()
+	select {
+	case <-partTwoRequested:
+	case <-ctx.Done():
+		t.Fatal("first download did not reach its second part")
+	}
+	_, err := c.Datasets.Download(ctx, "second", path, grad.DownloadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "{\"id\":\"second\"}\n" {
+		t.Fatalf("second download: got %q, err %v", got, err)
+	}
+	close(resumePartTwo)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != "{\"id\":\"first\",\"part\":1}\n{\"id\":\"first\",\"part\":2}\n" {
+		t.Fatalf("last completed download: got %q, err %v", got, err)
 	}
 }

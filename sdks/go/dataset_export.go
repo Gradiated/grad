@@ -164,8 +164,15 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("grad: %w", err)
 	}
-	tmp := path + ".part"
-	_ = os.Remove(tmp)
+	f, err := os.CreateTemp(filepath.Dir(path), ".grad-export-*")
+	if err != nil {
+		return fmt.Errorf("grad: %w", err)
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("grad: %w", err)
+	}
 	// gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
 	gunzip := format == DownloadJSONL && !strings.HasSuffix(path, ".gz")
 	for i := 0; i < count; i++ {
@@ -174,16 +181,8 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 			err = s.fetchInto(ctx, u, tmp, gunzip)
 		}
 		if err != nil {
-			_ = os.Remove(tmp)
 			return err
 		}
-	}
-	if count == 0 {
-		f, err := os.Create(tmp)
-		if err != nil {
-			return fmt.Errorf("grad: %w", err)
-		}
-		f.Close()
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("grad: %w", err)
