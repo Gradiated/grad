@@ -40,16 +40,16 @@ async fn maintain_jobs(store: Store, period: Duration, health: Arc<Health>) {
     loop {
         timer.tick().await;
         let jobs = store.maintain_jobs().await;
+        if let Err(e) = &jobs {
+            health.jobs.fetch_add(1, Relaxed);
+            eprintln!("Job maintenance failed: {e}");
+        }
         let trainers = store.maintain_trainers().await;
         if jobs.is_ok() && trainers.is_ok() {
             health.tick.store(
                 time::OffsetDateTime::now_utc().unix_timestamp() as u64,
                 Relaxed,
             );
-        }
-        if let Err(e) = jobs {
-            health.jobs.fetch_add(1, Relaxed);
-            eprintln!("Job maintenance failed: {e}");
         }
         if let Err(e) = trainers {
             health.trainers.fetch_add(1, Relaxed);

@@ -73,6 +73,14 @@ spec:
             runbook_url: {{ $runbook }}#gradjobfailureratehigh
             summary: "{{ "{{" }} $value | humanizePercentage {{ "}}" }} of {{ "{{" }} $labels.kind {{ "}}" }} jobs failed in the last 30 minutes."
             description: grad_job_failures_total's error_code says why (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error); the worker logs carry the stack, keyed by job_id.
+        - alert: GradUsageBacklogUnavailable
+          expr: min(avg_over_time(grad_usage_backlog_sample_up{ {{- $sel }}}[10m])) < 0.9
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            runbook_url: {{ $runbook }}#gradusagebacklogunavailable
+            summary: Grad cannot reliably measure the billing backlog.
+            description: Check ledger query latency and locks. Usage lag and parked row gauges are omitted on failed samples.
         - alert: GradUsagePushLagging
           expr: max(grad_usage_export_lag_seconds{ {{- $sel }}}) > {{ $r.usagePushLagSeconds }}
           for: 10m

@@ -175,6 +175,26 @@ async fn exercise(url: String) {
         response(send("runs", &input), 403).await["code"],
         "billing_denied"
     );
+    // Wait for the seed batch, then hold the cursor so the exporter skips
+    // this fixture's new events throughout the cache recovery assertion.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while db
+            .query_opt(
+                "SELECT 1 FROM grad_usage WHERE ref_id='bad' AND parked_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    db.batch_execute("BEGIN; SELECT 1 FROM grad_usage_export WHERE name='cloud' FOR UPDATE")
+        .await
+        .unwrap();
     fixture.allowed.store(true, Ordering::SeqCst);
     let run = response(send("runs", &input), 202).await;
     let id = run["id"].as_str().unwrap();
@@ -223,7 +243,7 @@ async fn exercise(url: String) {
         .unwrap();
     assert_eq!(parked.get::<_, Option<&str>>(0), Some("invalid_price"));
     let metrics_url = format!("{}/metrics", root.trim_end_matches("/v1"));
-    db.batch_execute("BEGIN; LOCK grad_usage_export IN ACCESS EXCLUSIVE MODE")
+    db.batch_execute("SAVEPOINT sampling; LOCK grad_usage_export IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
     let degraded = client
@@ -240,7 +260,10 @@ async fn exercise(url: String) {
     assert!(degraded.contains("grad_jobs_open{"));
     assert!(degraded.contains("grad_price_list_confirmed 1"));
     assert!(!degraded.contains("grad_usage_export_lag_seconds"));
-    db.batch_execute("ROLLBACK").await.unwrap();
+    assert!(degraded.contains("grad_usage_backlog_sample_up 0"));
+    db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
+        .await
+        .unwrap();
     // The failed sample must expire, even when the queue sample succeeded.
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let metrics = client
@@ -259,6 +282,8 @@ async fn exercise(url: String) {
             .parse::<f64>()
             .unwrap()
     };
+    db.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(metric("grad_usage_backlog_sample_up "), 1.);
     assert_eq!(metric("grad_price_list_confirmed "), 1.);
     assert!(metric("grad_price_list_age_seconds ").is_finite());
     assert!(metric("grad_price_list_age_seconds ") > 0.);

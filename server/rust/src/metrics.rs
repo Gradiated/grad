@@ -478,6 +478,11 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             "# TYPE grad_usage_export_failures_total counter\ngrad_usage_export_failures_total {}",
             state.billing.export_failures()
         );
+        gauge(
+            &mut body,
+            "grad_usage_backlog_sample_up",
+            u8::from(backlog.is_some()),
+        );
         if let Some(usage) = backlog {
             gauge(
                 &mut body,

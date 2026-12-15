@@ -380,6 +380,9 @@ Jobs have queued for 15 minutes without a lease of that kind. Source syncs use i
 #### GradJobFailureRateHigh
 More than 25% of jobs failed over 30 min (≥ 3 failures). Break down `grad_job_failures_total` by `error_code`: `attempts_exhausted` (check worker logs by `job_id`, often OOM), `preemptions_exhausted` (tune `GRAD_RECLAIM_GRACE_SECONDS` or checkpoint cadence), `invalid_artifact`, `source_unavailable`, or `job_error`.
 
+#### GradUsageBacklogUnavailable
+A Cloud API replica has been missing more than 10% of billing samples over ten minutes. Check PostgreSQL pool saturation, locks on `grad_usage_export` and the size of the pending ledger. A failed sample reports `grad_usage_backlog_sample_up 0` and omits the backlog gauges. Queue metrics continue independently.
+
 #### GradUsagePushLagging
 Cloud mode: usage export lagged > 30 min. Rows stay safely in Postgres. Check `grad_usage_export_failures_total`, API logs for `"usage export"`, and `pg_stat_activity` for long-running open transactions holding back the export cursor.
 

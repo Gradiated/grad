@@ -4,6 +4,26 @@
 rule_files: [alerts.yml]
 evaluation_interval: 1m
 tests:
+  - interval: 1m
+    input_series:
+      - series: 'grad_usage_backlog_sample_up{namespace="t", service="g-grad-api", pod="a"}'
+        values: '0x10 1x15'
+      - series: 'grad_usage_backlog_sample_up{namespace="t", service="g-grad-api", pod="b"}'
+        values: '1x26'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: GradUsageBacklogUnavailable
+      - eval_time: 8m
+        alertname: GradUsageBacklogUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Grad cannot reliably measure the billing backlog.
+              description: Check ledger query latency and locks. Usage lag and parked row gauges are omitted on failed samples.
+              runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradusagebacklogunavailable
+      - eval_time: 24m
+        alertname: GradUsageBacklogUnavailable
+
   # Train jobs queued (seen by both replicas), no train worker online: one alert, not one per replica.
   - interval: 1m
     input_series:
