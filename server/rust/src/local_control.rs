@@ -5,10 +5,21 @@ use serde_json::json;
 use std::{env, fs, io, path::Path, time::Duration};
 use tokio::{io::AsyncReadExt, net::UnixListener};
 
+// A child forked on another thread can briefly hold a copy of this file
+// description until exec. Release the lock when the server closes its socket,
+// even if that copy is still open.
+struct Owner(fs::File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 pub struct Control {
     socket: UnixListener,
     _directory: tempfile::TempDir,
-    _owner: fs::File,
+    _owner: Owner,
 }
 
 impl Control {
@@ -17,6 +28,7 @@ impl Control {
         let owner = fs::File::create(root.join("server.lock"))?;
         flock(&owner, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| io::Error::other("Another Grad server owns this data directory"))?;
+        let owner = Owner(owner);
         // Use a short path even when XDG_DATA_HOME exceeds UNIX_PATH_MAX.
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::Builder::new()
@@ -91,8 +103,12 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), control.shutdown())
             .await
             .unwrap();
+        let inherited = control._owner.0.try_clone().unwrap();
         drop(control);
         assert!(!socket.exists());
-        assert!(Control::start(&root).is_ok());
+        let next = Control::start(&root).unwrap();
+        drop(inherited);
+        assert!(Control::start(&root).is_err());
+        drop(next);
     }
 }
