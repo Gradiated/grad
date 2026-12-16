@@ -265,9 +265,11 @@ async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
     Ok(())
 }
 
+/// Closes the attempt. The worker's key stays, so only that worker's retried
+/// completion is answered (`closed_fold`), as in v0.4.2.
 async fn finish(tx: &Transaction<'_>, id: &str, status: &str, error: Option<&str>) -> Result<()> {
     tx.execute(
-        "UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+        "UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,lease_expires_at=NULL,
            updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
         &[&id, &status, &error],
     )
@@ -649,11 +651,18 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                "UPDATE grad_jobs SET lease_expires_at=now()+make_interval(secs=>lease_seconds),updated_at=now()
+                "UPDATE grad_jobs SET lease_seconds=coalesce($5,lease_seconds),
+                   lease_expires_at=now()+make_interval(secs=>coalesce($5::int,lease_seconds)),updated_at=now()
                  WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3
                    AND worker_key=$4 AND lease_expires_at>now()
                  RETURNING to_jsonb(lease_expires_at)",
-                &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
+                &[
+                    &id,
+                    &small(req, "attempt")?,
+                    &text(req, "worker_id")?,
+                    &text(req, "worker_key")?,
+                    &req.get("lease_seconds").map(|_| small(req, "lease_seconds")).transpose()?,
+                ],
             )
             .await?
             .ok_or(StoreError::Conflict)?;
@@ -714,7 +723,11 @@ impl Store {
         let status = text(req, "status")?;
         let ws = match self.fold_lease(id, req).await {
             Ok(ws) => ws,
-            Err(StoreError::Conflict) => return self.closed_fold(id, attempt).await,
+            Err(StoreError::Conflict) => {
+                return self
+                    .closed_fold(id, attempt, text(req, "worker_key")?)
+                    .await
+            }
             Err(e) => return Err(e),
         };
         let result = req
@@ -737,7 +750,10 @@ impl Store {
             Ok(job) => job,
             Err(StoreError::Conflict) => {
                 drop(tx);
-                return self.closed_fold(id, attempt).await;
+                drop(client);
+                return self
+                    .closed_fold(id, attempt, text(req, "worker_key")?)
+                    .await;
             }
             Err(e) => return Err(e),
         };
@@ -752,9 +768,10 @@ impl Store {
         let mut continuing = false;
         let status = match (status, input, result) {
             ("completed", Some(input), Some(result)) if !invalid => {
-                for f in &written {
-                    crate::maintenance::protect_blob(&tx, &f.key).await?;
-                }
+                // The orphan sweep keeps a running attempt's uploads, and this
+                // transaction closes the job and records its files together,
+                // so they need no lock of their own (one per file filled
+                // PostgreSQL's lock table).
                 let commit = tx.transaction().await?;
                 finish(&commit, id, "completed", None).await?;
                 match commit_fold(&commit, &input, id, result, written).await {
@@ -858,14 +875,14 @@ impl Store {
 
     /// A retried completion of an attempt that already closed answers as the
     /// first one did.
-    async fn closed_fold(&self, id: &str, attempt: i32) -> Result<Value> {
+    async fn closed_fold(&self, id: &str, attempt: i32, key: &str) -> Result<Value> {
         let row = self
             .client()
             .await?
             .query_opt(
                 "SELECT status FROM grad_jobs WHERE id=$1 AND kind='dataset' AND attempt=$2
-                   AND status IN ('completed','failed','queued') AND worker_id IS NULL",
-                &[&id, &attempt],
+                   AND status IN ('completed','failed') AND worker_id IS NULL AND worker_key=$3",
+                &[&id, &attempt, &key],
             )
             .await?
             .ok_or(StoreError::Conflict)?;
@@ -913,19 +930,20 @@ async fn commit_fold(
     {
         return Err(StoreError::InvalidRecord);
     }
-    // A base names the buckets it rewrote; the files of the rest are kept.
+    // A base that keeps buckets names the ones it rewrote; otherwise
+    // `rewritten` defaults to none, as the wire schema says.
+    let keeps = kind == "base" && input.base.as_ref().is_some_and(|b| b.bucket_bits == bits);
     let rewritten = match result.get("rewritten") {
         Some(Value::Array(r)) => r
             .iter()
             .map(|b| b.as_i64().ok_or(StoreError::InvalidRecord))
             .collect::<Result<Vec<_>>>()?,
-        None if kind == "delta" => Vec::new(),
+        None if !keeps => Vec::new(),
         _ => return Err(StoreError::InvalidRecord),
     };
     // Every file is in a bucket of the fold, once; a base that keeps buckets
     // writes files only for the ones it rewrote.
     let buckets = 1i64 << bits;
-    let keeps = kind == "base" && input.base.as_ref().is_some_and(|b| b.bucket_bits == bits);
     let mut seen = std::collections::HashSet::new();
     if rewritten.iter().any(|b| !(0..buckets).contains(b))
         || written.iter().any(|f| {
@@ -987,7 +1005,11 @@ async fn commit_fold(
     let rows = if kind == "base" {
         all.iter().map(|f| f.rows).sum()
     } else {
-        integer(result, "rows")?
+        // Optional in the wire schema, default 0.
+        match result.get("rows") {
+            None => 0,
+            Some(_) => integer(result, "rows")?,
+        }
     };
     let fold = new_id("fld");
     tx.execute(

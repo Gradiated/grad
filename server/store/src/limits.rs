@@ -33,7 +33,8 @@ impl Default for QueueLimits {
 
 impl QueueLimits {
     pub(crate) fn running(self) -> Value {
-        json!({"train":self.train,"import":self.import,"eval":self.eval,"trainer":self.trainer})
+        json!({"train":self.train,"import":self.import,"eval":self.eval,"trainer":self.trainer,
+            "dataset":self.import})
     }
 }
 

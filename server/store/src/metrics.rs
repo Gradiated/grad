@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub workspaces: Vec<(String, String, String, i64)>,
     pub sources: Vec<Source>,
     pub lag: f64,
+    /// Seconds the oldest dataset version with parts has waited for its fold.
+    pub unfolded_age: f64,
 }
 
 impl Store {
@@ -152,6 +154,16 @@ impl Store {
             FROM grad_sources GROUP BY provider",&[]).await?{
             snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
         }
+        // As v0.4.2: a view's empty version waits for its filter, not a fold.
+        snapshot.unfolded_age = client
+            .query_one(
+                "SELECT coalesce(extract(epoch FROM now()-min(v.created_at)),0)::float8 FROM grad_dataset_versions v
+                 WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
+                   WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
         drop(client);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
             leased

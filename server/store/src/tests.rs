@@ -2253,8 +2253,17 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         s.fold_lease(&job, &lease("first", 1)).await,
         Err(StoreError::Conflict)
     ));
-    let beat = s.fold_heartbeat(&job, &lease("second", 2)).await.unwrap();
+    let mut renew = lease("second", 2);
+    renew["lease_seconds"] = json!(300);
+    let beat = s.fold_heartbeat(&job, &renew).await.unwrap();
     assert_eq!(beat["status"], "running");
+    let leased: i32 = client
+        .query_one("SELECT lease_seconds FROM grad_jobs WHERE id=$1", &[&job])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leased, 300, "a heartbeat may ask for a longer lease");
+    assert!(s.metrics_snapshot(false).await.unwrap().unfolded_age > 0.);
     assert!(matches!(
         s.fold_heartbeat(&job, &lease("first", 1)).await,
         Err(StoreError::Conflict)
@@ -2289,6 +2298,15 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
             (Some("dataset"), Some("completed"))
         );
     }
+    let mut stranger = done("second", 2);
+    stranger["worker_key"] = json!("other");
+    assert!(
+        matches!(
+            s.fold_complete(&job, &stranger).await,
+            Err(StoreError::Conflict)
+        ),
+        "only the worker that closed it gets its result again"
+    );
     let plan = s.folded_plan("a", &id, 2).await.unwrap().unwrap();
     assert_eq!(plan["record_count"], 1);
     assert_eq!(
@@ -2761,7 +2779,8 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     );
     let job = held["id"].as_str().unwrap();
     let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
-        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":1,"records":1,"files":[]}});
+        "fold":{"kind":"delta","bucket_bits":0,"records":1,"files":[]}});
+    // `rows` and `rewritten` are optional in the wire schema.
     assert_eq!(
         s.fold_complete(job, &done).await.unwrap()["status"],
         "completed"

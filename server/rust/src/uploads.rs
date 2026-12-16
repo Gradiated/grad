@@ -314,7 +314,13 @@ pub(crate) async fn receive_get(
     ))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
-    if let Some(url) = state.store.objects()?.signed_get(key).await? {
+    get_url_for(state, key, 3600).await
+}
+
+/// A download URL valid for `seconds` where storage signs them (local read
+/// tickets keep their own lifetime).
+pub(crate) async fn get_url_for(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
         return Ok(url);
     }
     let (token, _) = state.uploads.read_tickets.issue(key.to_owned())?;
