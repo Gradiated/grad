@@ -1042,7 +1042,9 @@ class RouterTask(PooledLMTask):
         return max(self.candidates, key=lambda m: (mean_quality(m), m))
 
     def _encode(self, group: dict[str, Any], *, held_out: bool) -> dict[str, Any]:
-        rendered = self.render(group["prompt"], group["key"], train_on="last", **self.chat_template_kwargs())
+        # Assistant history is input, not a supervised target. Only the generation
+        # header follows the configured thinking mode via chat_template_kwargs.
+        rendered = self.render(group["prompt"], group["key"], train_on="last", thinking="auto", **self.chat_template_kwargs())
         raw_ids = self.tokenize(rendered, None).input_ids
         raw_len = int(len(raw_ids))
         self._raw_token_lengths.append(raw_len)
@@ -1492,7 +1494,7 @@ class RouterTask(PooledLMTask):
         """SHA-256 of ``RENDER_PROBE`` rendered as this run renders prompts (see ``_encode``)."""
         digest = hashlib.sha256()
         for index, messages in enumerate(RENDER_PROBE):
-            rendered = self.render(list(messages), f"probe-{index}", train_on="last", **self.chat_template_kwargs())
+            rendered = self.render(list(messages), f"probe-{index}", train_on="last", thinking="auto", **self.chat_template_kwargs())
             digest.update(rendered.text.encode() + b"\x1e")
         return digest.hexdigest()
 

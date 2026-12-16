@@ -100,6 +100,8 @@ class PooledLMTask(TorchTask):
             "add_generation_prompt": self.add_generation_prompt,
             "enable_thinking": self.spec.thinking != "off",
         }
+        if self.spec.preserve_thinking:
+            options["preserve_thinking"] = True
         if self.spec.reasoning_effort is not None:
             options["reasoning_effort"] = self.spec.reasoning_effort
         return options

@@ -710,6 +710,33 @@ class EnvEvalClient(unittest.TestCase):
 
 
 class EnvEvalCLI(unittest.TestCase):
+    def test_cli_forwards_only_configured_or_restored_effort(self) -> None:
+        from test_policies import completion, endpoint
+
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        transport, sent = endpoint([completion({"role": "assistant", "content": "2"})])
+
+        def policy(model: str, **kwargs: Any) -> OpenAI:
+            return OpenAI(model, transport=transport, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("grad.client.Grad", return_value=client),
+            mock.patch("grad.cli.load_env", return_value=calc_env()),
+            mock.patch("grad.policies.OpenAI", side_effect=policy),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            args = ["env-eval", "--env", "calc:env", "--models", "m", "--inference-url", "http://inf.test/v1", "--json"]
+            self.assertEqual(grad_cli.main([*args, "--dataset", "calc"]), 0)
+            self.assertNotIn("reasoning_effort", json.loads(sent[-1].content))
+            self.assertEqual(grad_cli.main([*args, "--dataset", "calc", "--reasoning-effort", "low"]), 0)
+            self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "low")
+            with OpenAI("m", base_url="http://inf.test/v1", forward_reasoning_effort=True) as base:
+                saved = client.evals.create(env=calc_env(), models=[base], dataset="calc", reasoning_effort="medium")
+            self.assertEqual(grad_cli.main([*args, "--resume", saved.id]), 0)
+            self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "medium")
+
     def test_cli_step_summary_json_github_run_id_and_exit_codes(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS]
         server = FakeEnvEvalServer(datasets={"calc": records})

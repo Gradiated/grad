@@ -179,6 +179,14 @@ class ServiceTests(TorchCase):
         loaded = dev_inference.LoadedModel(model, tokenizer, template_revision="qwen3.8@1", reasoning_effort="low")
         dev_inference.generate(loaded, [{"role": "user", "content": "Hi"}], tools=None, max_tokens=4, temperature=0)
         self.assertIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
+        store = Mock()
+        store.get.return_value = loaded
+        service = dev_inference.Service(store)
+        body = {"model": "m", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4}
+        service.chat({**body, "reasoning_effort": "medium"}, None)
+        self.assertNotIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
+        service.chat(body, None)
+        self.assertIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
 
     def test_serves_tools_conversations(self) -> None:
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
