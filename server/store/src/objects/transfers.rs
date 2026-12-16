@@ -1,58 +1,36 @@
 use crate::{Store, StoreError};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-
-fn digest(method: &str, token: &str) -> String {
-    hex::encode(
-        Sha256::new()
-            .chain_update(method)
-            .chain_update(b":")
-            .chain_update(token)
-            .finalize(),
-    )
-}
 
 impl Store {
-    /// Issue the entire input list with one database round trip. Only token
-    /// hashes cross the database boundary, including in query parameters.
-    pub async fn issue_local_transfers(
+    /// Each filesystem API process registers at most once per day. Retain
+    /// previous public keys until the last link they signed has expired.
+    pub async fn register_transfer_signer(
         &self,
-        method: &str,
-        grants: &[Value],
+        public_key: &[u8],
         expires_at: i64,
-    ) -> Result<Vec<String>, StoreError> {
-        if grants.is_empty() {
-            return Ok(Vec::new());
-        }
-        let tokens: Vec<_> = grants
-            .iter()
-            .map(|_| uuid::Uuid::new_v4().simple().to_string())
-            .collect();
-        let hashes: Vec<_> = tokens.iter().map(|t| digest(method, t)).collect();
+    ) -> Result<(), StoreError> {
         self.client().await?.execute(
-            "INSERT INTO grad_local_transfers (digest, grant_data, expires_at)
-             SELECT h,g,to_timestamp($3::bigint) FROM unnest($1::text[], $2::jsonb[]) AS grants(h,g)",
-            &[&hashes,&grants,&expires_at],
+            "WITH retired AS (DELETE FROM grad_local_transfer_signers WHERE expires_at <= now())
+             INSERT INTO grad_local_transfer_signers (public_key, expires_at)
+             VALUES ($1, to_timestamp($2::bigint))",
+            &[&public_key, &expires_at],
         ).await?;
-        Ok(tokens)
+        Ok(())
     }
 
-    pub async fn local_transfer(
+    pub async fn transfer_signer_valid(
         &self,
-        method: &str,
-        token: &str,
-    ) -> Result<Option<Value>, StoreError> {
-        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(None);
-        }
+        public_key: &[u8],
+        until: i64,
+    ) -> Result<bool, StoreError> {
         Ok(self
             .client()
             .await?
             .query_opt(
-                "SELECT grant_data FROM grad_local_transfers WHERE digest=$1 AND expires_at>now()",
-                &[&digest(method, token)],
+                "SELECT 1 FROM grad_local_transfer_signers WHERE public_key=$1
+             AND expires_at >= to_timestamp($2::bigint) AND expires_at > now()",
+                &[&public_key, &until],
             )
             .await?
-            .map(|row| row.get(0)))
+            .is_some())
     }
 }

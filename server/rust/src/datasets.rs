@@ -570,31 +570,19 @@ pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> 
 pub(crate) const FOLD_INPUT_SECONDS: u64 = 7 * 24 * 3600;
 
 pub(crate) async fn sign_fold_links(s: &AppState, links: &mut [Value]) -> Result<()> {
-    let objects = s.store.objects()?;
-    let keys = links
-        .iter_mut()
-        .map(|link| {
-            link.as_object_mut()
-                .and_then(|l| l.remove("key"))
-                .filter(Value::is_string)
-                .ok_or_else(Problem::internal)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if matches!(objects, grad_store::Objects::Local(_)) {
-        let urls = crate::uploads::local_read_urls(s, &keys, FOLD_INPUT_SECONDS).await?;
-        for (link, url) in links.iter_mut().zip(urls) {
-            link["url"] = json!(url);
-        }
-    } else {
-        for (link, key) in links.iter_mut().zip(keys) {
-            link["url"] = json!(objects
-                .signed_get_for(
-                    key.as_str().ok_or_else(Problem::internal)?,
-                    FOLD_INPUT_SECONDS
-                )
-                .await?
-                .ok_or_else(Problem::internal)?);
-        }
+    for link in links {
+        let key = link
+            .as_object_mut()
+            .and_then(|l| l.remove("key"))
+            .ok_or_else(Problem::internal)?;
+        link["url"] = json!(
+            crate::uploads::fold_url(
+                s,
+                key.as_str().ok_or_else(Problem::internal)?,
+                FOLD_INPUT_SECONDS
+            )
+            .await?
+        );
     }
     Ok(())
 }

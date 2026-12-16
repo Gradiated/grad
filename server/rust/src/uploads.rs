@@ -1,5 +1,6 @@
 //! Local equivalent of a short-lived, checksum-bound PUT URL. A ticket grants
 //! write access only to the exact bytes requested by the authenticated caller.
+mod transfer;
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -26,6 +27,7 @@ const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Uploads {
     directory: PathBuf,
+    signers: transfer::Signers,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,6 +52,7 @@ impl Uploads {
     pub fn new(root: PathBuf) -> Self {
         Self {
             directory: root.join("uploads"),
+            signers: Default::default(),
         }
     }
 
@@ -199,11 +202,10 @@ async fn issue(
     let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(15);
     let expires_at = crate::tickets::timestamp(until)?;
     let token = state
-        .store
-        .issue_local_transfers("PUT", &[json!(grant)], until.unix_timestamp())
-        .await?
-        .pop()
-        .ok_or_else(Problem::internal)?;
+        .uploads
+        .signers
+        .sign(&state.store, "PUT", &grant, until.unix_timestamp())
+        .await?;
     Ok(
         json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
     )
@@ -250,14 +252,7 @@ pub(super) async fn receive(
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
         return Err(invalid());
     }
-    let ticket: Ticket = serde_json::from_value(
-        state
-            .store
-            .local_transfer("PUT", &token)
-            .await?
-            .ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())?;
+    let ticket: Ticket = transfer::open(&state.store, "PUT", &token).await?;
     let directory = &state.uploads.directory;
     tokio::fs::create_dir_all(directory)
         .await
@@ -314,41 +309,60 @@ pub(crate) async fn receive_get(
     if !matches!(objects, grad_store::Objects::Local(_)) {
         return Err(invalid());
     }
-    let key: String = serde_json::from_value(
-        state
-            .store
-            .local_transfer("GET", &token)
-            .await?
-            .ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())?;
+    let key: String = transfer::open(&state.store, "GET", &token).await?;
     Ok(Body::from_stream(objects.stream(&key).await?))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     if let Some(url) = state.store.objects()?.signed_get(key).await? {
         return Ok(url);
     }
-    local_read_urls(state, &[json!(key)], 900)
-        .await?
-        .pop()
-        .ok_or_else(Problem::internal)
+    local_read_url(state, key, 900).await
 }
 
-pub(crate) async fn local_read_urls(
-    state: &AppState,
-    keys: &[Value],
-    seconds: u64,
-) -> Result<Vec<String>> {
-    let until = time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds);
-    let origin = state.public_url.as_deref().unwrap_or_default();
-    let tokens = state
-        .store
-        .issue_local_transfers("GET", keys, until.unix_timestamp())
+pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
+        return Ok(url);
+    }
+    local_read_url(state, key, seconds).await
+}
+
+async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    let until = time::OffsetDateTime::now_utc().unix_timestamp() + seconds as i64;
+    let token = state
+        .uploads
+        .signers
+        .sign(&state.store, "GET", &key, until)
         .await?;
-    Ok(tokens
-        .into_iter()
-        .map(|token| format!("{origin}/objects/{token}"))
-        .collect())
+    let origin = state.public_url.as_deref().unwrap_or_default();
+    Ok(format!("{origin}/objects/{token}"))
+}
+
+#[cfg(test)]
+pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> String {
+    let signers = transfer::Signers::default();
+    let until = time::OffsetDateTime::now_utc().unix_timestamp()
+        + crate::datasets::FOLD_INPUT_SECONDS as i64;
+    let token = signers.sign(store, "GET", &key, until).await.unwrap();
+    for i in 1..8192 {
+        signers
+            .sign(store, "GET", &format!("parts/{i}"), until)
+            .await
+            .unwrap();
+    }
+    let client = store.client().await.unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(transfer::open::<String>(store, "PUT", &token)
+        .await
+        .is_err());
+    assert!(transfer::open::<String>(store, "GET", &token[1..])
+        .await
+        .is_err());
+    token
 }
 
 pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {

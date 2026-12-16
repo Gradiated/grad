@@ -261,14 +261,18 @@ async fn exercise_upload(url: String, schema: String) {
         .put("parts/test", b"data".to_vec())
         .await
         .unwrap();
-    let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
-    let tokens = store
-        .issue_local_transfers("GET", &[json!("parts/test")], expires)
+    let client = store.client().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_local_transfer_signers VALUES ($1,now()-interval '1 day')",
+            &[&&[0u8; 32][..]],
+        )
         .await
         .unwrap();
+    let token = uploads::test_read_link(&store, "parts/test").await;
     let response = fixture
         .send(
-            Request::get(format!("/objects/{}", tokens[0]))
+            Request::get(format!("/objects/{token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -278,6 +282,18 @@ async fn exercise_upload(url: String, schema: String) {
         to_bytes(response.into_body(), 32).await.unwrap().as_ref(),
         b"data"
     );
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    let revoked = fixture
+        .send(
+            Request::get(format!("/objects/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
     let contents = "{}\n";
     let sha = hex::encode(Sha256::digest(contents));
     let req = json!({"filename":"demo.jsonl","purpose":"dataset_import","size_bytes":contents.len(),"sha256":sha});
