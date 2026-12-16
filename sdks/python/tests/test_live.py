@@ -301,6 +301,9 @@ class SelfHostedLiveTests(_LiveCase):
 
         seen: list[tuple[str, str, Any, str | None]] = []  # (tracker, path, body, Authorization)
 
+        mlflow_finished = threading.Event()
+        wandb_finished = threading.Event()
+
         def tracker(name: str, reply: Any) -> str:
             class Handler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *_a: Any) -> None:
@@ -330,11 +333,15 @@ class SelfHostedLiveTests(_LiveCase):
                 return {"error_code": "RESOURCE_DOES_NOT_EXIST"}, 404
             if path.endswith("experiments/create"):
                 return {"experiment_id": "1"}, 200
+            if path.endswith("runs/update"):
+                mlflow_finished.set()
             if path.endswith("runs/create"):
                 return {"run": {"info": {"run_id": "r1"}}}, 200
             return {}, 200
 
         def wandb(path: str, body: Any) -> tuple[Any, int]:
+            if path.endswith("/file_stream") and body.get("complete"):
+                wandb_finished.set()
             if path == "/graphql" and "viewer" in body["query"]:
                 return {"data": {"viewer": {"entity": "team-ml"}}}, 200
             if path == "/graphql":
@@ -365,6 +372,10 @@ class SelfHostedLiveTests(_LiveCase):
         self.assertTrue(run.checkpoint_evals)
         self.assertTrue(all(e["status"] == "failed" and "can't serve" in e["error"] for e in run.checkpoint_evals))
 
+        # The worker posts run completion before it finalizes the external trackers.
+        # Wait for both callbacks before taking a snapshot of their requests.
+        self.assertTrue(mlflow_finished.wait(10), "MLflow did not receive runs/update")
+        self.assertTrue(wandb_finished.wait(10), "W&B did not receive the final file stream update")
         mlflow_calls = [(p, b, a) for t, p, b, a in seen if t == "mlflow"]
         self.assertEqual({a for _, _, a in mlflow_calls}, {"Bearer mlflow-live-0123456789"})
         self.assertIn(("/api/2.0/mlflow/experiments/create", {"name": "sql"}), [(p, b) for p, b, _ in mlflow_calls])
