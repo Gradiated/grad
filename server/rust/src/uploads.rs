@@ -401,9 +401,19 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         .await
         .unwrap();
     // An ordinary request joining a rotation must use the replacement key.
-    let (fold, issued) = tokio::join!(biased;
+    // Allow the lookup but hold registration beyond the 100ms warm wait.
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN SHARE MODE")
+        .await
+        .unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        lock.rollback().await.unwrap();
+    };
+    let (fold, issued, ()) = tokio::join!(biased;
         signers.prepare_fold(store),
-        signers.sign(store, "GET", &key, ttl)
+        signers.sign(store, "GET", &key, ttl),
+        release
     );
     fold.unwrap();
     let (new_token, _) = issued.unwrap();

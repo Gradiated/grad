@@ -42,11 +42,14 @@ impl CachedSigner {
     }
 }
 
-pub(super) struct FoldSigner(Arc<Signer>);
+pub(super) struct FoldSigner {
+    signer: Arc<Signer>,
+    issued_at: i64,
+}
 
 impl FoldSigner {
     pub(super) fn token(&self, key: &str, seconds: u64) -> Result<String> {
-        Signers::issue(&self.0, "GET", &key, seconds).map(|(token, _)| token)
+        Signers::issue(&self.signer, self.issued_at, "GET", &key, seconds).map(|(token, _)| token)
     }
 }
 
@@ -119,9 +122,9 @@ impl Signers {
     }
 
     pub(super) async fn prepare_fold(&self, store: &Store) -> Result<FoldSigner> {
-        self.current(store, OffsetDateTime::now_utc().unix_timestamp(), true)
-            .await
-            .map(FoldSigner)
+        let issued_at = OffsetDateTime::now_utc().unix_timestamp();
+        let signer = self.current(store, issued_at, true).await?;
+        Ok(FoldSigner { signer, issued_at })
     }
 
     async fn ordinary_fallback(&self, now: i64) -> Result<Arc<Signer>> {
@@ -165,11 +168,21 @@ impl Signers {
             }
         }
         let gate = self.refresh_gate.clone().lock_owned();
-        let Ok(guard) = tokio::time::timeout_at(wait_until, gate).await else {
-            if force {
-                return Err(Problem::unavailable());
+        tokio::pin!(gate);
+        let guard = match tokio::time::timeout_at(wait_until, &mut gate).await {
+            Ok(guard) => guard,
+            Err(_) if wait_until < deadline => {
+                if let Ok(signer) = self.ordinary_fallback(now).await {
+                    return Ok(signer);
+                }
+                // A rotation cleared the old key. Keep our queue position
+                // until the replacement arrives or the request expires.
+                wait_until = deadline;
+                tokio::time::timeout_at(deadline, gate)
+                    .await
+                    .map_err(|_| Problem::unavailable())?
             }
-            return self.ordinary_fallback(now).await;
+            Err(_) => return Err(Problem::unavailable()),
         };
         {
             let current = self.cache.lock().await;
@@ -194,15 +207,25 @@ impl Signers {
         if wait_until < deadline {
             let signers = self.clone();
             let store = store.clone();
-            let task = tokio::spawn(async move {
+            let mut task = tokio::spawn(async move {
                 let _guard = guard;
                 signers.verify(&store, now, deadline).await
             });
-            match tokio::time::timeout_at(wait_until, task).await {
-                Ok(Ok(Ok(signer))) => return Ok(signer),
-                Ok(Err(_)) => return Err(Problem::internal()),
-                _ => return self.ordinary_fallback(now).await,
-            }
+            let result = match tokio::time::timeout_at(wait_until, &mut task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    if let Ok(signer) = self.ordinary_fallback(now).await {
+                        return Ok(signer);
+                    }
+                    tokio::time::timeout_at(deadline, task)
+                        .await
+                        .map_err(|_| Problem::unavailable())?
+                }
+            };
+            return match result.map_err(|_| Problem::internal())? {
+                Ok(signer) => Ok(signer),
+                Err(_) => self.ordinary_fallback(now).await,
+            };
         }
         self.verify(store, now, deadline).await
     }
@@ -286,16 +309,16 @@ impl Signers {
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let signer = self.current(store, now, false).await?;
-        Self::issue(&signer, method, grant, seconds)
+        Self::issue(&signer, now, method, grant, seconds)
     }
 
     fn issue(
         signer: &Signer,
+        now: i64,
         method: &str,
         grant: &impl Serialize,
         seconds: u64,
     ) -> Result<(String, OffsetDateTime)> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
         if now >= signer.rotate_at || !(1..=MAX_TTL).contains(&seconds) {
             return Err(Problem::unavailable());
         }
