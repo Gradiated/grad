@@ -3270,6 +3270,80 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
 }
 
 #[tokio::test]
+async fn fold_preparation_failures_are_bounded_and_recover_after_backoff() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "deltas", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
+             UPDATE grad_datasets SET ready_version=0 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let mut job = String::new();
+    for attempt in 1..=3 {
+        let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+        assert_eq!(claim["attempt"], attempt);
+        job = claim["id"].as_str().unwrap().to_owned();
+        let req = json!({"worker_id":"w","worker_key":"key","attempt":attempt});
+        s.fold_unclaim(&job, &req).await.unwrap();
+        s.fold_unclaim(&job, &req).await.unwrap();
+        let row = client
+            .query_one(
+                "SELECT status,failed_attempts,last_error,finished_at IS NOT NULL,max_attempts
+             FROM grad_jobs WHERE id=$1",
+                &[&job],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            row.get::<_, String>(0),
+            if attempt == 3 { "failed" } else { "queued" }
+        );
+        assert_eq!(row.get::<_, i32>(1), attempt);
+        assert!(row.get::<_, String>(2).contains("fold input links"));
+        assert_eq!(row.get::<_, bool>(3), attempt == 3);
+        assert_eq!(row.get::<_, i32>(4), 3 + attempt.min(2));
+        assert!(!s.needs_worker().await.unwrap());
+        assert!(s.claim_fold(&worker).await.unwrap().is_none());
+        client
+            .execute(
+                "UPDATE grad_jobs SET payload=payload-'retry_at' WHERE id=$1",
+                &[&job],
+            )
+            .await
+            .unwrap();
+    }
+    s.recover_pending_datasets().await.unwrap();
+    assert!(s.claim_fold(&worker).await.unwrap().is_none());
+    client
+        .execute(
+            "UPDATE grad_jobs SET finished_at=now()-interval '2 minutes' WHERE id=$1",
+            &[&job],
+        )
+        .await
+        .unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    assert!(s.needs_worker().await.unwrap());
+    let next = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_ne!(next["id"], job);
+    assert_eq!(next["attempt"], 1);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     let Some(db) = Database::new().await else {
         return;
@@ -3334,6 +3408,10 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
         .await
         .unwrap();
     let abandon = json!({"worker_id":"w","worker_key":"key","attempt":2,"status":"abandoned"});
+    assert_eq!(
+        s.fold_complete(&job, &abandon).await.unwrap()["status"],
+        "queued"
+    );
     assert_eq!(
         s.fold_complete(&job, &abandon).await.unwrap()["status"],
         "queued"
