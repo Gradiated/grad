@@ -398,24 +398,42 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             .unwrap(),
         key
     );
-    // Two batches fill all eight signer slots. The cold check queues
-    // behind them for longer than the old two-second lookup timeout.
-    let lock = client.transaction().await.unwrap();
-    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
-        .await
-        .unwrap();
-    let queued = futures_util::future::join_all((0..16).map(|_| store.transfer_signer(&[1; 32])));
-    let release = async {
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-        lock.rollback().await.unwrap();
-    };
-    let checks = async {
-        signers.check_queued_deadline(store).await;
-        signers.simulate_idle().await;
-        signers.prepare_fold(store).await
-    };
-    let (_, check, ()) = tokio::join!(biased; queued, checks, release);
-    check.expect("waiting for a permit must not count as a failed signer check");
+    // Fill all eight slots for over two seconds. Exercise both a cold
+    // check and a warm fold whose registration disappeared on failover.
+    for failover in [false, true] {
+        let lock = client.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        if failover {
+            lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+                .await
+                .unwrap();
+        }
+        let queued =
+            futures_util::future::join_all((0..16).map(|_| store.transfer_signer(&[1; 32])));
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(2350)).await;
+            lock.commit().await.unwrap();
+        };
+        let checks = async {
+            signers.check_queued_deadline(store).await;
+            if !failover {
+                signers.simulate_idle().await;
+            }
+            signers.prepare_fold(store).await
+        };
+        let (_, check, ()) = tokio::join!(biased; queued, checks, release);
+        check.expect("waiting for a permit must not count as a failed signer check");
+    }
+    let (rotated, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &rotated)
+            .await
+            .unwrap(),
+        key
+    );
 
     // A stalled lookup must not make every queued fold wait for its own
     // timeout or stop unrelated uploads from using the verified signer.
