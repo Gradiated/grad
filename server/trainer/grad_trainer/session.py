@@ -363,6 +363,25 @@ def _effective_sample_max_len(engine: LoraEngine, required_tokens: int = 0, pref
     return int(engine.max_len)
 
 
+@dataclass(eq=False)
+class _QueuedSample:
+    op: dict[str, Any]
+    request: dict[str, Any]
+    prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]]
+    key: tuple[Any, ...]
+    minimum: int
+
+
+def _next_sample_batch(pending: list[_QueuedSample], limit: int) -> list[_QueuedSample]:
+    """Select compatible ops against the live cache, preserving order among runnable ops."""
+    first = next((op for op in pending if op.minimum <= limit), None)
+    if first is None:
+        # Only requests needing more space remain. Let the smallest one
+        # try growth, then reconsider every remaining op at the new size.
+        return [min(pending, key=lambda op: op.minimum)]
+    return [op for op in pending if op.key == first.key and op.minimum <= limit]
+
+
 class Session:
     """One trainer's engine and the ops it runs. ``applied_seq`` is the last op applied (a
     saved state records it, and a resume checks it)."""
@@ -431,10 +450,14 @@ class Session:
         )
 
     def validate_sample_prompts(
-        self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]]
-    ) -> None:
-        """Validate one sample request's rendered prompts and generation parameters before batching,
-        so a single bad prompt/op never poisons healthy sibling ops in a sample batch."""
+        self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]],
+        *, check_capacity: bool = True,
+    ) -> int:
+        """Validate one op and return the context needed to start generation.
+
+        At claim time check the trainer limit only. Worker placement and cache
+        profiling belong to dispatch, after earlier scoring ops have run.
+        """
         e = self.engine
         wire = request["prompts"]
         if len(prompts) != len(wire):
@@ -458,11 +481,12 @@ class Session:
         # A continuation with no space may finish with context_full. Don't
         # restart a working sampler for it while validating other requests.
         if all("continue" in p for p in wire):
-            return
+            first = min((len(tokens) + 1 for tokens, _, _ in prompts), default=0)
+            return first if asked and first <= e.max_len else 0
         # Zero-token prompt scoring runs solely in PyTorch.
         sample_limit = e.max_len
+        required = preferred = 0
         if asked > 0:
-            required = preferred = 0
             for p, (tokens, _, _) in zip(wire, prompts):
                 if "continue" in p:
                     continue
@@ -471,7 +495,7 @@ class Session:
                     preferred = max(preferred, min(len(tokens) + asked, e.max_len))
                 else:
                     required = max(required, len(tokens) + asked)
-            if required <= e.max_len:
+            if check_capacity and required <= e.max_len:
                 sample_limit = _effective_sample_max_len(e, required, preferred)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
@@ -491,6 +515,8 @@ class Session:
                 raise RecipeDataError(
                     f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over {limit_desc}."
                 )
+
+        return required
 
     def _sample(
         self,
@@ -513,7 +539,7 @@ class Session:
             if pre_prompts is None
             else pre_prompts
         )
-        self.validate_sample_prompts(request, prompts)
+        minimum = self.validate_sample_prompts(request, prompts)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
@@ -529,9 +555,8 @@ class Session:
         sample_limit = e.max_len
         if asked > 0:
             if all("continue" in p for p in wire):
-                first_token = min((len(tokens) + 1 for tokens, _, _ in prompts), default=e.max_len + 1)
-                if first_token <= e.max_len:
-                    sample_limit = _effective_sample_max_len(e, first_token)
+                if minimum:
+                    sample_limit = _effective_sample_max_len(e, minimum)
             else:
                 sample_limit = _effective_sample_max_len(e)
         budgets = [
@@ -1287,17 +1312,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
         # Download, render, and validate each op's prompts individually so one bad continue,
         # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
-        grouped: dict[
-            Any,
-            tuple[
-                int,
-                str,
-                list[dict[str, Any]],
-                list[dict[str, Any]],
-                list[tuple[list[int], bool, tuple[MediaItem, ...]]],
-            ],
-        ] = {}
-        validated = []
+        pending: list[_QueuedSample] = []
         for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
@@ -1305,7 +1320,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 _prepare_hotswap(sop)
                 resolver = _resolver_for(sop)
                 rendered_prompts = [session.prompt(p, media_resolver=resolver) for p in req["prompts"]]
-                session.validate_sample_prompts(req, rendered_prompts)
+                minimum = session.validate_sample_prompts(req, rendered_prompts, check_capacity=False)
                 snap_seq = int(sop.get("snapshot_seq") or 0)
                 weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
                 sampler = getattr(engine, "_sampler", None)
@@ -1321,13 +1336,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
                 )
                 isolate = bool(req.get("stream", False)) or needs_hf_overflow
-                first_token = 0
-                if asked > 0 and getattr(sampler, "strict", False) and all("continue" in p for p in req["prompts"]):
-                    first_token = min((len(t) + 1 for t, _, _ in rendered_prompts), default=0)
-                    if first_token > engine.max_len:
-                        first_token = 0
-                key = (snap_seq, weights, _generation_key(req), idx if isolate else None)
-                validated.append((key, first_token, sop, req, rendered_prompts))
+                key = (snap_seq, weights, _generation_key(req), idx if isolate else None, minimum == 0)
+                pending.append(_QueuedSample(sop, req, rendered_prompts, key, minimum))
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -1335,51 +1345,34 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
                 )
                 continue
-        # Later validations can change the active cache. Partition against
-        # the final limit and run continuation groups shortest first, so even
-        # a subsequent shrink leaves runnable groups ahead of optional growth.
-        sampler = getattr(engine, "_sampler", None)
-        limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
-        for key, first_token, sop, req, rendered_prompts in sorted(validated, key=lambda item: item[1]):
-            stalled = isinstance(limit, int) and first_token > limit
-            gkey = (key, bool(first_token), stalled)
-            if gkey not in grouped:
-                grouped[gkey] = (key[0], key[1], [], [], [])
-            _, _, g_ops, g_reqs, g_prompts = grouped[gkey]
-            g_ops.append(sop)
-            g_reqs.append(req)
-            g_prompts.extend(rendered_prompts)
 
-        # A later op can trigger vLLM recovery with a smaller cache. Recheck
-        # affected groups one op at a time so an earlier oversized request
-        # cannot fail its healthy siblings during merged validation.
-        pending = collections.deque(grouped.values())
         while pending:
-            group = pending.popleft()
-            snap_seq, weights, valid_ops, valid_reqs, valid_prompts = group
-            sampler = getattr(engine, "_sampler", None)
-            limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
-            asked = int(valid_reqs[0]["max_tokens"])
-            if len(valid_ops) > 1 and asked > 0 and isinstance(limit, int) and (
-                not getattr(sampler, "worker_ready", True)
-                or any(
-                    len(tokens) + asked > limit and "continue" not in p and ("messages" not in p or len(tokens) >= limit)
-                    for p, (tokens, _, _) in zip((p for req in valid_reqs for p in req["prompts"]), valid_prompts)
-                )
-            ):
-                end = len(valid_prompts)
-                for op, req in zip(reversed(valid_ops), reversed(valid_reqs)):
-                    start = end - len(req["prompts"])
-                    pending.appendleft((snap_seq, weights, [op], [req], valid_prompts[start:end]))
-                    end = start
-                continue
-
             _sync(device)
             started = time.monotonic()
             chunk_sender: _ChunkSender | None = None
-            if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
-                chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
+            batch = pending[:1]
             try:
+                sampler = getattr(engine, "_sampler", None)
+                strict = getattr(sampler, "strict", False)
+                cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
+                limit = min(cap, sampler.max_model_len) if strict else cap
+                batch = _next_sample_batch(pending, limit)
+                need = batch[0].minimum
+                if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
+                    # Profile once at dispatch. A cold start may shrink the
+                    # cache, or growth may make more queued ops runnable.
+                    if need > limit:
+                        limit = _effective_sample_max_len(engine, need)
+                    else:
+                        sampler.ensure_ready()
+                        limit = min(cap, sampler.max_model_len)
+                    batch = _next_sample_batch(pending, limit)
+                valid_ops = [item.op for item in batch]
+                valid_reqs = [item.request for item in batch]
+                valid_prompts = [prompt for item in batch for prompt in item.prompts]
+                snap_seq, weights = batch[0].key[:2]
+                if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
+                    chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
                 outcomes = session.sample_batch(
                     snap_seq,
                     valid_reqs,
@@ -1394,9 +1387,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 fetcher.close()
                 settle()
-                for _, _, rem_ops, _, _ in (group, *pending):
-                    for sop in rem_ops:
-                        post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
+                for item in pending:
+                    post_sample(str(item.op["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
                 fetcher = _Fetcher(take, state.stop)
                 return True
             except Exception as exc:
@@ -1404,6 +1396,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 batch_ms = _elapsed_ms(started, device)
                 err = failed_op("sample", exc, device)
+                valid_ops = [item.op for item in batch]
                 k = len(valid_ops)
                 for i, sop in enumerate(valid_ops):
                     share = batch_ms // k + (1 if i < batch_ms % k else 0)
@@ -1430,6 +1423,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                             "compute_ms": share,
                         },
                     )
+            completed = set(batch)
+            pending = [item for item in pending if item not in completed]
         worker._phase(state, "waiting")
         idle_since = time.monotonic()
         return False

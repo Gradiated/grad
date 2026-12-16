@@ -1047,6 +1047,13 @@ class VLLMSampler:
         return self._plan.max_model_len(self.engine)
 
     @property
+    def context_cap(self) -> int:
+        """Hard limit independent of worker startup or the last measured cache."""
+        if os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip():
+            return min(self.engine.max_len, self._plan.max_model_len(self.engine))
+        return self.engine.max_len
+
+    @property
     def worker_ready(self) -> bool:
         return self._proc is not None and self._proc.poll() is None and self._sock is not None
 
@@ -1497,23 +1504,23 @@ class VLLMSampler:
         if required_tokens > solo_limit or solo_limit <= self.max_model_len:
             return
 
-        if early and self._solo_context.last is None:
-            # The first probe found room for this request. Retry at the
-            # measured size while retaining the original growth target.
-            assert self._solo_probe_limit is not None
-            self._solo_context = _ContextProfile(self._solo_probe_limit, solo_limit, self._solo_retry_after)
         self._early_probe_used = early
         self._solo_then_shared(max(required_tokens, (self._known_max_model_len or 0) + 1))
 
     def _try_solo(self, minimum: int, *, warm_failed: bool) -> str | None:
         """Commit a solo switch only after startup succeeds. Return a failure reason otherwise."""
         warm_plan, previous_solo = self._plan, self._solo_context
+        retry_limit = self._solo_probe_limit if self._early_probe_used else None
         self._switch_to_solo(warm_failed=warm_failed)
         self._solo_probe_limit = None
         accepted = False
         try:
             self.engine.release_torch_model()
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
+            if retry_limit is not None and previous_solo.last is None and minimum <= retry_limit:
+                # The first measured size is provisional until this retry succeeds.
+                target = self._plan.max_model_len(self.engine)
+                self._solo_context = _ContextProfile(retry_limit, target, self._solo_retry_after)
             self._start_worker()
             if self.max_model_len >= minimum:
                 # A usable solo worker is not a failed probe. Only its growth
@@ -1535,11 +1542,10 @@ class VLLMSampler:
                 self._use_plan(warm_plan)
                 # A rejected probe cannot lower the last usable size, but
                 # its growth cooldown still applies to an early retry.
-                if self._solo_probe_limit is not None:
-                    if previous_solo.last is None:
-                        self._solo_context = previous_solo
-                    elif self._solo_probe_limit < previous_solo.last:
-                        self._solo_context = replace(self._solo_context, last=previous_solo.last)
+                if previous_solo.last is None:
+                    self._solo_context = previous_solo
+                elif self._solo_probe_limit is not None and self._solo_probe_limit < previous_solo.last:
+                    self._solo_context = replace(self._solo_context, last=previous_solo.last)
                 self._vllm_only = False
                 self._warm_retry_after = 0.0
                 self._solo_retry_after = time.monotonic() + _INIT_BACKOFF_S

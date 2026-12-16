@@ -888,6 +888,9 @@ class LoraEngine:
         if sampler is not None and bool(getattr(sampler, "strict", False)):
             ensure = getattr(sampler, "ensure_ready", None)
             if required_tokens or preferred_tokens:
+                cap = getattr(sampler, "context_cap", self.max_len)
+                if required_tokens > cap:
+                    return cap
                 # Plan first so a known-short shared worker need not be started.
                 # A restarted worker must then report its actual KV capacity
                 # before we validate raw prompts or clamp chat completions.

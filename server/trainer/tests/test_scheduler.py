@@ -429,8 +429,12 @@ class WorkerSchedulerTests(TorchCase):
 
         ensure_tiny_models()
         ops = [
-            {"id": "stalled", "snapshot_seq": 1, "request": {"prompts": [{"continue": {}}], "max_tokens": 2}},
-            {"id": "short", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 2}},
+            {"id": "score", "snapshot_seq": 1, "request": {
+                "prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 0, "prompt_logprobs": True,
+            }},
+            {"id": "short", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 20}}], "max_tokens": 2}},
+            {"id": "stalled", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 150}}], "max_tokens": 2}},
+            {"id": "second", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 40}}], "max_tokens": 2}},
             {"id": "other", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 9, "int32")}], "max_tokens": 3}},
         ]
         results: dict[str, str] = {}
@@ -460,30 +464,46 @@ class WorkerSchedulerTests(TorchCase):
 
         render = Session.prompt
         sample = HFSampler.sample_many
+        dispatch = Session.sample_batch
 
         def prompt(session: Session, wire: Any, **kwargs: Any) -> Any:
-            return ([5] * 150, False, ()) if "continue" in wire else render(session, wire, **kwargs)
+            if "continue" in wire:
+                return [5] * wire["continue"]["size"], False, ()
+            return render(session, wire, **kwargs)
+
+        def score_first(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
+            if requests[0]["max_tokens"] == 0:
+                events.append("score")
+            return dispatch(session, snapshot_seq, requests, **kwargs)
+
+        def ready(sampler: Any) -> bool:
+            if not sampler.worker_ready:
+                events.append("profile")
+                sampler.max_model_len = 128
+                sampler.worker_ready = True
+            return True
 
         def capacity(sampler: Any, required: int, preferred: int) -> None:
-            # The continuation looked runnable at 192. Validating the next
-            # op shrinks the cache, so it must move behind both short ops.
-            sampler.max_model_len = 128
             if max(required, preferred) > 128:
                 events.append("growth")
                 raise RuntimeError("restart failed")
 
         def generate(sampler: Any, items: Any, **kwargs: Any) -> Any:
-            events.append("generate")
+            events.append(f"generate {len(items)}")
             return sample(sampler, items, **kwargs)
 
         with mock.patch.object(Session, "prompt", prompt), mock.patch.object(
-            HFSampler, "strict", True, create=True
-        ), mock.patch.object(HFSampler, "max_model_len", 192, create=True), mock.patch.object(
-            HFSampler, "ensure_capacity", capacity, create=True
-        ), mock.patch.object(HFSampler, "sample_many", generate):
+            Session, "sample_batch", score_first
+        ), mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
+            HFSampler, "worker_ready", False, create=True
+        ), mock.patch.object(HFSampler, "ensure_ready", ready, create=True), mock.patch.object(
+            HFSampler, "max_model_len", 192, create=True
+        ), mock.patch.object(HFSampler, "ensure_capacity", capacity, create=True), mock.patch.object(
+            HFSampler, "sample_many", generate
+        ):
             serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
-        self.assertEqual(events, ["generate", "generate", "growth"])
-        self.assertEqual(results, {"stalled": "failed", "short": "done", "other": "done"})
+        self.assertEqual(events, ["score", "profile", "generate 2", "generate 1", "growth"])
+        self.assertEqual(results, {"score": "done", "stalled": "failed", "short": "done", "second": "done", "other": "done"})
 
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
         """A fatal error in the background result poster (e.g. non-413 ServerError) must surface
