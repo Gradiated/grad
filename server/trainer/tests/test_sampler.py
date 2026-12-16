@@ -78,7 +78,10 @@ while True:
         if mode == "solo_short" and not warm:
             send_msg(sock, {"ok": True, "max_model_len": 512})
             continue
-        if mode == "fail_init" or (mode == "warm_oom" and warm) or (mode == "solo_oom" and not warm):
+        if mode == "solo_oom_shrink" and warm and msg["max_model_len"] > 900:
+            send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 900})
+            break
+        if mode == "fail_init" or (mode == "warm_oom" and warm) or (mode.startswith("solo_oom") and not warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
         if mode == "warm_first" and warm and msg["max_model_len"] > 1024:
@@ -1981,7 +1984,7 @@ class SampleOnlyLazyTorchTests(TorchCase):
 
         from grad_trainer.backends import torch_common as tc
         from grad_trainer.engine import LoraEngine
-        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.errors import RecipeConfigError, RecipeDataError
         from grad_trainer.models import resolve_model
         from grad_trainer.sampler import _GiB, _VLLMPlan
         from grad_trainer.session import Session
@@ -2017,18 +2020,50 @@ class SampleOnlyLazyTorchTests(TorchCase):
                     session.validate_sample_prompts(req, [(long_prompt, False, ())])
             self.assertIs(eng._sampler._proc, worker)
             self.assertIs(eng.model, model)
-            for failure in ("solo_oom", "solo_short"):
+            sampler = eng._sampler
+            sampler._solo_known_max_model_len = 2048
+            for failure in ("solo_oom", "solo_short", "solo_oom_shrink"):
+                sampler._solo_retry_after = 0.0  # expire the previous probe's backoff
                 with self.subTest(failure=failure), mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": failure}):
                     with self.assertRaises(RecipeDataError):
                         session.validate_sample_prompts(req, [(long_prompt, False, ())])
                     self.assertIsNot(eng._sampler._proc, worker)
                     worker = eng._sampler._proc
                     self.assertIsNotNone(eng.model)
-                    self.assertEqual(eng.sample_max_len(), 1024)
-                    self.assertIsNone(eng._sampler._init_error)
+                    limit = 900 if failure == "solo_oom_shrink" else 1024
+                    self.assertEqual(eng.sample_max_len(), limit)
+                    self.assertIsNone(sampler._init_error)
+                    self.assertEqual(sampler._solo_known_max_model_len, 2048)
+                    self.assertGreater(sampler._solo_retry_after, time.monotonic())
+                    # Batch validation and execution may ask for the same budget twice.
+                    with self.assertRaises(RecipeDataError):
+                        session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                    chat = {"prompts": [{"messages": []}], "max_tokens": 2}
+                    rendered = [([prompt[0]] * (limit - 1), False, ())]
+                    session.validate_sample_prompts(chat, rendered)
+                    result = session._sample(chat, weights="current", abort=None, seed=3, pre_prompts=rendered)
+                    self.assertEqual(result[0][2], 1)
                     samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
                     self.assertEqual(len(samples[0][0]["tokens"]), 2)
                     self.assertIs(eng._sampler._proc, worker)
+
+            # Even a failed shared restart must not cascade into a second solo
+            # attempt or set the session-wide initialization error.
+            sampler._solo_retry_after = 0.0
+            log = self.tmpdir() / "failures.jsonl"
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init", "FAKE_VLLM_LOG": str(log)}):
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+            self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75])
+            self.assertIsNone(sampler._init_error)
+            self.assertFalse(sampler._warm_failed)
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIsNotNone(eng.model)
+            sampler._solo_retry_after = 0.0
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 2048)
+            self.assertIsNone(eng.model)
 
     def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:
         import torch
