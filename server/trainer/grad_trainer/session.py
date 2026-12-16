@@ -35,6 +35,7 @@ from .engine import STATE_DIR, AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 from .multimodal import (
+    MAX_MEDIA_BYTES_PER_OP,
     MediaCache,
     MediaItem,
     MediaResolver,
@@ -379,7 +380,32 @@ def _next_sample_batch(pending: list[_QueuedSample], limit: int) -> list[_Queued
         # Only requests needing more space remain. Let the smallest one
         # try growth, then reconsider every remaining op at the new size.
         return [min(pending, key=lambda op: op.minimum)]
-    return [op for op in pending if op.key == first.key and op.minimum <= limit]
+    batch: list[_QueuedSample] = []
+    remaining = MAX_MEDIA_BYTES_PER_OP
+    for op in pending:
+        if op.key != first.key or op.minimum > limit:
+            continue
+        # A full continuation requesting prompt logprobs needs a separate
+        # PyTorch scoring pass. Keep a loader failure local to that op.
+        if op.request.get("prompt_logprobs") and any(
+            "continue" in wire and len(tokens) >= limit
+            for wire, (tokens, _, _) in zip(op.request["prompts"], op.prompts)
+        ):
+            if op is first:
+                return [op]
+            continue
+        # Individual requests were checked at claim time. The merged call
+        # also has to fit the decoded media budget.
+        size = sum(len(item.raw_bytes) for _, _, media in op.prompts for item in media)
+        if size <= remaining:
+            batch.append(op)
+            remaining -= size
+    return batch
+
+
+def _dispatch_limit(sampler: Any, cap: int) -> int:
+    measured = getattr(sampler, "max_model_len", None)
+    return min(cap, measured) if isinstance(measured, int) and measured > 0 else cap
 
 
 class Session:
@@ -492,7 +518,10 @@ class Session:
                     continue
                 if "messages" in p:
                     required = max(required, len(tokens) + 1)
-                    preferred = max(preferred, min(len(tokens) + asked, e.max_len))
+                    # A preferred-only resize could invalidate other prompts
+                    # already admitted to a batch. Clamp those completions.
+                    if len(wire) == 1:
+                        preferred = min(len(tokens) + asked, e.max_len)
                 else:
                     required = max(required, len(tokens) + asked)
             if check_capacity and required <= e.max_len:
@@ -1355,7 +1384,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 sampler = getattr(engine, "_sampler", None)
                 strict = getattr(sampler, "strict", False)
                 cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
-                limit = min(cap, sampler.max_model_len) if strict else cap
+                limit = _dispatch_limit(sampler, cap) if strict else cap
                 batch = _next_sample_batch(pending, limit)
                 need = batch[0].minimum
                 if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
@@ -1365,7 +1394,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                         limit = _effective_sample_max_len(engine, need)
                     else:
                         sampler.ensure_ready()
-                        limit = min(cap, sampler.max_model_len)
+                        limit = _dispatch_limit(sampler, cap)
                     batch = _next_sample_batch(pending, limit)
                 valid_ops = [item.op for item in batch]
                 valid_reqs = [item.request for item in batch]

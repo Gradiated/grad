@@ -423,6 +423,27 @@ class WorkerSchedulerTests(TorchCase):
         self.assertEqual(sample_results["smp_long_chat"]["status"], "failed")
         self.assertEqual(sample_results["smp_long_chat"]["error"]["code"], "invalid_datum")
 
+    def test_sample_batches_account_for_media_and_full_prompt_scoring(self) -> None:
+        from grad_trainer.multimodal import MediaItem
+        from grad_trainer.session import _QueuedSample, _next_sample_batch
+
+        image = MediaItem("image", "image/png", b"abc")
+        prompts = [([5], False, (image, image))]
+        first = _QueuedSample({}, {"prompts": [{"tokens": []}]}, prompts, (), 3)
+        second = _QueuedSample({}, {"prompts": [{"continue": {}}]}, prompts, (), 2)
+        small = _QueuedSample({}, {"prompts": [{"tokens": []}]}, [([5], False, ())], (), 3)
+        with mock.patch("grad_trainer.session.MAX_MEDIA_BYTES_PER_OP", 10):
+            self.assertEqual(_next_sample_batch([first, second, small], 128), [first, small])
+
+        mixed = _QueuedSample(
+            {}, {"prompts": [{"continue": {}}, {"continue": {}}], "prompt_logprobs": True},
+            [([5], False, ()), ([5] * 128, False, ())], (), 2,
+        )
+        small.request["prompt_logprobs"] = True
+        self.assertEqual(_next_sample_batch([small, mixed], 128), [small])
+        self.assertEqual(_next_sample_batch([mixed, small], 128), [mixed])
+        self.assertEqual(_next_sample_batch([mixed, small], 256), [mixed, small])
+
     def test_stalled_continuation_runs_after_claimed_requests_that_fit(self) -> None:
         from grad_trainer.sampler import HFSampler
         from grad_trainer.session import Session

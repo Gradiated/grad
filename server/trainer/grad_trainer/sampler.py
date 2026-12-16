@@ -1505,12 +1505,14 @@ class VLLMSampler:
             return
 
         self._early_probe_used = early
-        self._solo_then_shared(max(required_tokens, (self._known_max_model_len or 0) + 1))
+        self._solo_then_shared(
+            max(required_tokens, (self._known_max_model_len or 0) + 1),
+            retry_limit=self._solo_probe_limit if early else None,
+        )
 
-    def _try_solo(self, minimum: int, *, warm_failed: bool) -> str | None:
+    def _try_solo(self, minimum: int, *, warm_failed: bool, retry_limit: int | None = None) -> str | None:
         """Commit a solo switch only after startup succeeds. Return a failure reason otherwise."""
         warm_plan, previous_solo = self._plan, self._solo_context
-        retry_limit = self._solo_probe_limit if self._early_probe_used else None
         self._switch_to_solo(warm_failed=warm_failed)
         self._solo_probe_limit = None
         accepted = False
@@ -1550,8 +1552,8 @@ class VLLMSampler:
                 self._warm_retry_after = 0.0
                 self._solo_retry_after = time.monotonic() + _INIT_BACKOFF_S
 
-    def _solo_then_shared(self, minimum: int = 1) -> None:
-        reason = self._try_solo(minimum, warm_failed=False)
+    def _solo_then_shared(self, minimum: int = 1, *, retry_limit: int | None = None) -> None:
+        reason = self._try_solo(minimum, warm_failed=False, retry_limit=retry_limit)
         if reason is None:
             return
         logs.log("warn", f"Solo vLLM unavailable ({reason}). Restoring shared worker.", sampler="vllm")

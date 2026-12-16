@@ -2084,6 +2084,28 @@ class SampleOnlyLazyTorchTests(TorchCase):
             with self.assertRaises(RecipeDataError):
                 eng.sample([long_prompt[:1050]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertIs(sampler._proc, worker)
+            # The failed early retry consumed its one opportunity. A later
+            # shared startup failure should use the normal solo launch plan.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_oom"}):
+                sampler.ensure_ready()
+            self.assertTrue(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_merged_chat_clamps_without_disrupting_raw_sibling(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            worker = eng._sampler._proc
+            requests = [
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+                {"prompts": [{"tokens": prompt}], "max_tokens": 100, "stop": []},
+            ]
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom_shrink"}):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current", abort=None,
+                    pre_prompts=[(long_prompt[:950], False, ()), (prompt, False, ())],
+                )
+            self.assertEqual([outcome.sampled_tokens for outcome in outcomes], [74, 100])
+            self.assertIs(eng._sampler._proc, worker)
 
     def test_strict_budgets_use_the_restarted_worker_profile(self) -> None:
         from grad_trainer.errors import RecipeDataError
