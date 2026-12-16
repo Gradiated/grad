@@ -170,6 +170,9 @@ serviceAccount:
 # enabled=false makes every API replica migrate at boot (under an advisory lock).
 migrations:
   enabled: true
+  # Optional existing Secret in this namespace with a database-url key for
+  # the migration hook only. Empty uses the API Secret as before.
+  databaseSecretName: ""
   backoffLimit: 3
   resources:
     requests:

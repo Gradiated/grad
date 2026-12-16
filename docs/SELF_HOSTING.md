@@ -290,6 +290,16 @@ Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave
 
 ### 1. Create the Secret
 
+By default the migration Job reads the API's `database-url`. To separate
+schema changes from runtime access, set `migrations.databaseSecretName` to
+an existing Secret in the release namespace. Provision its `database-url`
+before the install or upgrade hook runs. Both URLs must point to the same
+database and use the configured CA. The migration role needs to apply the
+schema and preserve the API role's access to new objects. Verify an upgrade
+and the API's runtime permissions before retiring any existing grants.
+This setting changes only the Job's Secret reference. It requires
+`migrations.enabled=true` and does not create database roles or grants.
+
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
 ```bash

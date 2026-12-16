@@ -118,6 +118,9 @@ capabilities:
 
 {{/* Fails the render on values that cannot work (values.schema.json checks keys and types). */}}
 {{- define "grad.validate" -}}
+{{- if and .Values.migrations.databaseSecretName (not .Values.migrations.enabled) -}}
+{{- fail "migrations.databaseSecretName requires migrations.enabled=true. With the hook disabled the API migrates at boot using its own database URL." -}}
+{{- end -}}
 {{- if and .Values.evals.workerImageTag (ne (default "" .Values.evals.workerImageTagChartVersion) .Chart.Version) -}}
 {{- fail (printf "evals.workerImageTag requires evals.workerImageTagChartVersion to match chart %s. Clear both settings or review worker compatibility before renewing the pin." .Chart.Version) -}}
 {{- end -}}

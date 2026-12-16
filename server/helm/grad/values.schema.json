@@ -311,6 +311,11 @@
         "enabled": {
           "type": "boolean"
         },
+        "databaseSecretName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
         "backoffLimit": {
           "type": "integer"
         },
