@@ -353,11 +353,15 @@ class WorkerSchedulerTests(TorchCase):
     def test_sample_batch_isolates_oversized_chat_and_bad_vocab_prompts_from_healthy_siblings(self) -> None:
         """One op with an out-of-vocab token id or an oversized chat prompt inside a claimed sample
         batch must fail ONLY that op (invalid_datum) without poisoning healthy sibling ops."""
+        from grad_trainer.sampler import HFSampler
+        from grad_trainer.session import Session
+
         ensure_tiny_models()
         train_queue = [{"seq": 1, "type": "snapshot", "request": {}}]
         # max_seq_len=256 in _job(); a 300-word chat exceeds 256 tokens, and token 999999 is OOV.
         sample_batch = [
             {"id": "smp_good_1", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[0][:1]}], "max_tokens": 4, "num_samples": 1}},
+            {"id": "smp_before_shrink", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 200, "int32")}], "max_tokens": 4}},
             {"id": "smp_oov", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5, 999999], "int32")}], "max_tokens": 4, "num_samples": 1}},
             {
                 "id": "smp_long_chat",
@@ -365,6 +369,7 @@ class WorkerSchedulerTests(TorchCase):
                 "request": {"prompts": [{"messages": [{"role": "user", "content": "word " * 400}]}], "max_tokens": 4, "num_samples": 1},
             },
             {"id": "smp_good_2", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[1][:1]}], "max_tokens": 4, "num_samples": 1}},
+            {"id": "smp_trigger", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 220, "int32")}], "max_tokens": 4}},
         ]
         sample_results: dict[str, dict[str, Any]] = {}
         snap1_live = False
@@ -393,11 +398,26 @@ class WorkerSchedulerTests(TorchCase):
                 return {"accepted": True}
             raise AssertionError(f"unexpected call {suffix}")
 
+        # Emulate strict vLLM recovering at 128 after the 200-token op has
+        # already passed validation. The two shorter requests must still run.
+        validate = Session.validate_sample_prompts
+
+        def shrink_on_last(session: Session, request: Any, prompts: Any) -> None:
+            if len(prompts[0][0]) == 220:
+                session.engine._sampler.max_model_len = 128
+            validate(session, request, prompts)
+
         worker = _FakeTrainerWorker(handle)
-        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        with mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
+            HFSampler, "max_model_len", 256, create=True
+        ), mock.patch.object(Session, "validate_sample_prompts", shrink_on_last):
+            out = serve(worker, self._job(), _FakeState(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(sample_results["smp_good_1"]["status"], "done", sample_results["smp_good_1"])
         self.assertEqual(sample_results["smp_good_2"]["status"], "done", sample_results["smp_good_2"])
+        for op_id in ("smp_before_shrink", "smp_trigger"):
+            self.assertEqual(sample_results[op_id]["status"], "failed")
+            self.assertIn("128", sample_results[op_id]["error"]["message"])
         self.assertEqual(sample_results["smp_oov"]["status"], "failed")
         self.assertEqual(sample_results["smp_oov"]["error"]["code"], "invalid_datum")
         self.assertEqual(sample_results["smp_long_chat"]["status"], "failed")

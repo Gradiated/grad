@@ -1280,6 +1280,10 @@ class VLLMSampler:
             if self._known_max_model_len is not None and allow_retry
             else self._plan.max_model_len(self.engine)
         )
+        # A recovered worker can run with a smaller cache. Report its actual
+        # capacity while it runs, but try the previous size on the next launch.
+        if allow_retry and self._solo_plan is not None and self._warm_known_max_model_len is not None:
+            max_model_len = max(max_model_len, self._warm_known_max_model_len)
         initial_max_len = max_model_len
         if max_model_len < int(self.engine.max_len):
             logs.log(
@@ -1350,7 +1354,10 @@ class VLLMSampler:
                         and 0 < retry_len < max_model_len
                         # During recovery prefer a smaller shared cache to retrying
                         # a solo plan that just failed.
-                        and (recovering or self._solo_plan is None or self._known_max_model_len is None)
+                        and (
+                            recovering or self._solo_plan is None or self._known_max_model_len is None
+                            or retry_len >= self._known_max_model_len
+                        )
                     ):
                         logs.log(
                             "info",
@@ -1401,6 +1408,10 @@ class VLLMSampler:
 
     def ensure_capacity(self, required_tokens: int, preferred_tokens: int = 0) -> None:
         """Try solo vLLM only if it can meet the minimum and improve the usable budget."""
+        if self._solo_plan is None:
+            return
+        if self._init_error is not None:
+            self.ensure_ready()
         if self._solo_plan is None or time.monotonic() < self._solo_retry_after:
             return
         target = max(required_tokens, preferred_tokens)
@@ -1425,6 +1436,10 @@ class VLLMSampler:
             if self.max_model_len >= required_tokens and self.max_model_len > (self._warm_known_max_model_len or 0):
                 accepted = True
                 return
+            # Replace an untested estimate with the first measurement. Keep a
+            # previously working launch size across temporary memory pressure.
+            if self._solo_known_max_model_len is None:
+                self._solo_known_max_model_len = self.max_model_len
             reason = f"profiled context {self.max_model_len} cannot improve this request"
         except Exception as exc:
             reason = str(exc)
@@ -1447,7 +1462,7 @@ class VLLMSampler:
             self._solo_retry_after = time.monotonic() + _INIT_BACKOFF_S
 
     def _recover_shared_worker(self) -> None:
-        """Restart only the shared worker, without retrying solo or caching a session-wide failure."""
+        """Restart only the shared worker. Throttle startup only if both plans failed."""
         try:
             self.engine.ensure_torch_model(replan_sampler=False)
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
@@ -1455,7 +1470,12 @@ class VLLMSampler:
                 torch.cuda.empty_cache()
             self._start_worker(recovering=True)
         except Exception as exc:
-            raise RecipeConfigError(f"Shared vLLM worker recovery failed: {exc}") from exc
+            # No worker remains. Keep the message without retaining the traceback
+            # (a failed model load can still own GPU allocations).
+            message = f"Shared vLLM worker recovery failed: {exc}"
+            self._init_error = RecipeConfigError(message)
+            self._init_error_until = time.monotonic() + _INIT_BACKOFF_S
+            raise RecipeConfigError(message) from exc
 
     def _ensure_worker_or_fallback(self) -> bool:
         """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
@@ -1463,14 +1483,21 @@ class VLLMSampler:
             return False
         if self._proc is not None and self._proc.poll() is None and self._sock is not None:
             return True
-        if self.strict and self._init_error is not None and time.monotonic() < self._init_error_until:
-            raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
+        if self.strict and self._init_error is not None:
+            if time.monotonic() < self._init_error_until:
+                raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
+            self._init_error = None
         if (self._vllm_only or self._solo_plan is not None) and self.engine._sampler is not self:
             raise RuntimeError("Cannot restart a replaced vLLM sampler.")
         if self._solo_plan is not None:
-            if time.monotonic() < self._solo_retry_after or self.engine.model is None:
+            if time.monotonic() < self._solo_retry_after:
                 self._recover_shared_worker()
                 return True
+            if self.engine.model is None:
+                # The rollback could not load PyTorch. After backoff generation
+                # can run alone again without depending on that loader.
+                self._switch_to_solo(warm_failed=False)
+        if self._solo_plan is not None:
             # The memory estimate alone cannot guarantee that the smaller KV cache
             # supports the context already advertised to this session. Try it before
             # any generation RPC, while the original plan can still serve this batch.

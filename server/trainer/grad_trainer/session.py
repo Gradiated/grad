@@ -1328,7 +1328,27 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             g_reqs.append(req)
             g_prompts.extend(rendered_prompts)
 
-        groups_list = list(grouped.values())
+        # A later op can trigger vLLM recovery with a smaller cache. Recheck
+        # affected groups one op at a time so an earlier oversized request
+        # cannot fail its healthy siblings during merged validation.
+        groups_list = []
+        sampler = getattr(engine, "_sampler", None)
+        limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
+        for group in grouped.values():
+            snap, weights, ops, reqs, rendered = group
+            asked = int(reqs[0]["max_tokens"])
+            if len(ops) > 1 and asked > 0 and isinstance(limit, int) and any(
+                len(tokens) + asked > limit and "continue" not in p and ("messages" not in p or len(tokens) >= limit)
+                for p, (tokens, _, _) in zip((p for req in reqs for p in req["prompts"]), rendered)
+            ):
+                offset = 0
+                for op, req in zip(ops, reqs):
+                    end = offset + len(req["prompts"])
+                    groups_list.append((snap, weights, [op], [req], rendered[offset:end]))
+                    offset = end
+            else:
+                groups_list.append(group)
+
         for g_pos, (snap_seq, weights, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
             _sync(device)
             started = time.monotonic()

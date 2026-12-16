@@ -886,10 +886,13 @@ class LoraEngine:
         over vLLM's limit route to HFSampler so the full ``self.max_len`` remains available."""
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):
+            ensure = getattr(sampler, "ensure_ready", None)
+            # If both plans failed, no previous profile is currently usable.
+            if callable(ensure) and getattr(sampler, "_init_error", None) is not None:
+                ensure()
             ensure_capacity = getattr(sampler, "ensure_capacity", None)
             if (required_tokens or preferred_tokens) and callable(ensure_capacity):
                 ensure_capacity(required_tokens, preferred_tokens)
-            ensure = getattr(sampler, "ensure_ready", None)
             if callable(ensure) and getattr(sampler, "_known_max_model_len", None) is None:
                 # A limit query after scoring can reuse the previous solo profile.
                 solo = getattr(sampler, "_solo_known_max_model_len", None)

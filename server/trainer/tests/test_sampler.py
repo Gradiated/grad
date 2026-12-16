@@ -2021,6 +2021,19 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.assertIs(eng._sampler._proc, worker)
             self.assertIs(eng.model, model)
             sampler = eng._sampler
+            # A first solo profile should replace the estimate. Retrying an
+            # impossible request after backoff must not tear down the model.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_short"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertEqual(sampler._solo_known_max_model_len, 512)
+            worker = sampler._proc
+            sampler._solo_retry_after = 0.0
+            with self.assertRaises(RecipeDataError):
+                session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertIs(sampler._proc, worker)
+
+            # A previous successful solo launch is stronger evidence than an estimate.
             sampler._solo_known_max_model_len = 2048
             for failure in ("solo_oom", "solo_short", "solo_oom_shrink"):
                 sampler._solo_retry_after = 0.0  # expire the previous probe's backoff
@@ -2047,23 +2060,52 @@ class SampleOnlyLazyTorchTests(TorchCase):
                     self.assertEqual(len(samples[0][0]["tokens"]), 2)
                     self.assertIs(eng._sampler._proc, worker)
 
-            # Even a failed shared restart must not cascade into a second solo
-            # attempt or set the session-wide initialization error.
+            # The recovered 900-token limit applies only to that worker.
+            sampler.close()
             sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 1024)
+
+            # When neither worker started, repeated queries must not report
+            # stale limits or launch another worker until backoff expires.
             log = self.tmpdir() / "failures.jsonl"
             with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init", "FAKE_VLLM_LOG": str(log)}):
                 with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
                     session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    eng.sample_max_len()
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
             self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75])
-            self.assertIsNone(sampler._init_error)
             self.assertFalse(sampler._warm_failed)
+            self.assertGreater(sampler._init_error_until, time.monotonic())
+            sampler._init_error_until = 0.0
             eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIsNone(sampler._init_error)
             self.assertIsNotNone(eng.model)
             sampler._solo_retry_after = 0.0
             eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertEqual(eng.sample_max_len(), 2048)
             self.assertIsNone(eng.model)
+
+            # A broken PyTorch reload must not prevent solo generation once
+            # startup can be retried.
+            eng.device = torch.device("cuda", 0)
+            eng.ensure_torch_model()
+            eng.device = torch.device("cpu")
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom"}), mock.patch.object(
+                eng.runtime.adapter, "load", side_effect=RuntimeError("torch unavailable")
+            ):
+                with self.assertRaisesRegex(RecipeConfigError, "torch unavailable"):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertIsNone(eng.model)
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            with mock.patch.object(eng.runtime.adapter, "load", side_effect=AssertionError("unexpected torch reload")):
+                samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(len(samples[0][0]["tokens"]), 2)
+            self.assertTrue(sampler._vllm_only)
 
     def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:
         import torch
