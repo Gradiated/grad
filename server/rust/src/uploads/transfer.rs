@@ -32,7 +32,16 @@ struct Signer {
 struct CachedSigner {
     signer: Arc<Signer>,
     verified: Instant,
-    next_check: Instant,
+    retry_after: Option<Instant>,
+}
+
+impl CachedSigner {
+    fn during_outage(&self) -> Result<Arc<Signer>> {
+        if self.verified.elapsed() >= RECHECK * 2 {
+            return Err(Problem::unavailable());
+        }
+        Ok(self.signer.clone())
+    }
 }
 
 #[derive(Default, Clone)]
@@ -52,10 +61,17 @@ impl Signers {
     }
 
     async fn refresh(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
+        // Concurrent fold preparations share the lookup that completed while
+        // they waited. A later fold still checks before issuing long links.
+        let requested = Instant::now();
         let mut current = self.0.lock().await;
         if let Some(cache) = current.as_mut().filter(|c| now < c.signer.rotate_at) {
             let signer = &cache.signer;
-            if !force && Instant::now() < cache.next_check {
+            if let Some(retry) = cache.retry_after {
+                if Instant::now() < retry {
+                    return cache.during_outage();
+                }
+            } else if cache.verified > requested || (!force && cache.verified.elapsed() < RECHECK) {
                 return Ok(signer.clone());
             }
             let lookup = store.transfer_signer(signer.key.public_key().as_ref());
@@ -69,20 +85,15 @@ impl Signers {
                                 == Some(signer.payload_key.as_slice())
                     }) {
                         cache.verified = Instant::now();
-                        cache.next_check = cache.verified + RECHECK;
+                        cache.retry_after = None;
                         return Ok(signer.clone());
                     }
                 }
                 Ok(Err(_)) | Err(_) => {
                     // A failed lookup is not a revocation. Limit stale use to
                     // one extra check interval, and keep retrying during it.
-                    let deadline = cache.verified + RECHECK * 2;
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(Problem::unavailable());
-                    }
-                    cache.next_check = deadline.min(now + Duration::from_secs(2));
-                    return Ok(signer.clone());
+                    cache.retry_after = Some(Instant::now() + Duration::from_secs(2));
+                    return cache.during_outage();
                 }
             }
         }
@@ -109,7 +120,7 @@ impl Signers {
         *current = Some(CachedSigner {
             signer: signer.clone(),
             verified,
-            next_check: verified + RECHECK,
+            retry_after: None,
         });
         Ok(signer)
     }
@@ -145,8 +156,11 @@ impl Signers {
             .concat(),
         );
         if token.len() > MAX_TOKEN {
-            return Err(Problem::invalid(
-                "The object key is too long for a local transfer link.",
+            return Err(Problem::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "transfer_link_too_long",
+                "Transfer link too long",
+                "The stored object key exceeds the local transfer link limit.",
             ));
         }
         Ok((
@@ -170,7 +184,11 @@ impl Signers {
         signature::UnparsedPublicKey::new(&signature::ED25519, public)
             .verify(payload, sig)
             .map_err(|_| invalid())?;
-        let Some(signer) = store.transfer_signer(public).await? else {
+        let Some(signer) =
+            tokio::time::timeout(Duration::from_secs(5), store.transfer_signer(public))
+                .await
+                .map_err(|_| Problem::unavailable())??
+        else {
             let mut cache = self.0.lock().await;
             if cache
                 .as_ref()
