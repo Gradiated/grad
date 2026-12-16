@@ -366,6 +366,7 @@ async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<Str
 #[cfg(test)]
 pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> String {
     let signers = transfer::Signers::default();
+    signers.check_short_registration(store).await;
     use base64::Engine;
     let ttl = crate::datasets::FOLD_INPUT_SECONDS;
     let (token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
@@ -407,6 +408,9 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         .await
         .unwrap();
     let release = async {
+        // The biased join has polled both callers. Model a concurrent
+        // redemption observing revocation without racing the lookup latency.
+        signers.simulate_revocation().await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         lock.rollback().await.unwrap();
     };
