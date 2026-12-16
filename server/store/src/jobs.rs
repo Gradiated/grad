@@ -581,8 +581,12 @@ impl Store {
                 crate::workspace_key(&claim.workspace_id),
                 staged.meta.sha256
             );
-            self.renew_while(claim, objects.put_file(&key, path))
-                .await?;
+            let size = u64::try_from(staged.meta.bytes).map_err(|_| StoreError::InvalidRecord)?;
+            self.renew_while(
+                claim,
+                objects.put_file_verified(&key, path, size, &staged.meta.sha256),
+            )
+            .await?;
             staged.meta.key = key;
         }
         let mut client = self.client().await?;
