@@ -113,6 +113,20 @@ async fn claim(
             allowed.retain(|k| *k == kind);
         }
     }
+    // Folds and imports share workers: the older queued job goes first.
+    if let (Some(i), Some(d)) = (
+        allowed.iter().position(|k| k == "import"),
+        allowed.iter().position(|k| k == "dataset"),
+    ) {
+        if (d > i) == s.store.fold_first().await? {
+            allowed.swap(i, d);
+        }
+    }
+    // A fold reads provider-pending rows and snapshot scores: only a worker
+    // that declares it handles them gets one.
+    let snapshots = body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c == "dataset_provider_snapshots"));
     let mut job = None;
     for kind in allowed {
         job = match kind.as_str() {
@@ -120,7 +134,7 @@ async fn claim(
             "train" => s.store.claim_training(&claim).await?,
             "eval" => evals::claim_worker(&s, &body).await?,
             "import" => datasets::claim_import(&s, &body).await?,
-            "dataset" => s.store.claim_fold(&body).await?,
+            "dataset" if snapshots => s.store.claim_fold(&body).await?,
             _ => None,
         };
         if let Some(ref mut job) = job {
@@ -164,8 +178,12 @@ async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
     if kind == "dataset" {
         let spec = &mut job["dataset_job"];
         for field in ["base", "delta", "parts"] {
-            datasets::sign_links(s, spec[field].as_array_mut().ok_or_else(Problem::internal)?)
-                .await?;
+            datasets::sign_links_for(
+                s,
+                spec[field].as_array_mut().ok_or_else(Problem::internal)?,
+                datasets::FOLD_INPUT_SECONDS,
+            )
+            .await?;
         }
         return Ok(());
     }
@@ -222,9 +240,10 @@ async fn dataset(
         // A long major fold signs its base again.
         let mut plan = s.store.fold_inputs(&id, q.attempt, &w.key).await?;
         for field in ["base", "deltas"] {
-            datasets::sign_links(
+            datasets::sign_links_for(
                 &s,
                 plan[field].as_array_mut().ok_or_else(Problem::internal)?,
+                datasets::FOLD_INPUT_SECONDS,
             )
             .await?;
         }
