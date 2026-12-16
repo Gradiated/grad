@@ -2870,7 +2870,7 @@ async fn a_fold_overtaken_by_an_inline_publish_keeps_its_read_plan() {
 }
 
 #[tokio::test]
-async fn local_folds_sign_a_bounded_number_of_inputs_and_need_their_uploads() {
+async fn local_folds_accept_more_than_256_inputs_and_need_their_uploads() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -2896,7 +2896,7 @@ async fn local_folds_sign_a_bounded_number_of_inputs_and_need_their_uploads() {
             claim["dataset_job"]["version"].as_i64(),
             claim["dataset_job"]["parts"].as_array().unwrap().len()
         ),
-        (Some(256), 256)
+        (Some(600), 600)
     );
     // A completion naming a file the worker never uploaded fails the attempt.
     let missing = "0".repeat(64);

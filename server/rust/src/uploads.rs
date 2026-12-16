@@ -29,10 +29,8 @@ pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
     read_tickets: Tickets<String>,
-    /// Fold inputs on local storage: their own registry, so a fold neither
-    /// crowds out other downloads nor outlives its links (a worker reads a
-    /// chunk's files one after another).
-    fold_tickets: Tickets<String>,
+    // Stateless local fold grants use a dedicated key, separate from PUT grants.
+    fold_cipher: std::sync::Arc<aes_gcm::Aes256Gcm>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,7 +57,7 @@ impl Uploads {
             directory,
             tickets: Tickets::new(),
             read_tickets: Tickets::new(),
-            fold_tickets: Tickets::with(std::time::Duration::from_secs(4 * 3600), 8192),
+            fold_cipher: std::sync::Arc::new(transfer::fold_cipher()),
         }
     }
 
@@ -317,7 +315,7 @@ pub(crate) async fn receive_get(
         .uploads
         .read_tickets
         .resolve(&token)
-        .or_else(|_| state.uploads.fold_tickets.resolve(&token))?;
+        .or_else(|_| transfer::decrypt(&state.uploads.fold_cipher, &token))?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
@@ -333,14 +331,16 @@ pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     ))
 }
 
-/// A fold input's download URL, valid for `seconds` on S3. On local storage
-/// it is a fold ticket, the one already issued for the file when it has half
-/// its life left, so re-signing doesn't pile them up.
+/// Local grants last as long as S3 links without retaining per-file state.
 pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
         return Ok(url);
     }
-    let (token, _) = state.uploads.fold_tickets.issue_reused(key.to_owned())?;
+    let (token, _) = transfer::seal(
+        &state.uploads.fold_cipher,
+        &key,
+        time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
+    )?;
     Ok(format!(
         "{}/objects/{token}",
         state.public_url.as_deref().unwrap_or_default()
@@ -397,6 +397,17 @@ mod transfer {
     }
     pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
         let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
+        seal(cipher, ticket, until)
+    }
+    pub(super) fn fold_cipher() -> Aes256Gcm {
+        use aes_gcm::aead::OsRng;
+        Aes256Gcm::new(&Aes256Gcm::generate_key(&mut OsRng))
+    }
+    pub(super) fn seal(
+        cipher: &Aes256Gcm,
+        ticket: &impl Serialize,
+        until: OffsetDateTime,
+    ) -> Result<(String, String)> {
         let payload = serde_json::to_vec(&(until.unix_timestamp(), ticket))
             .map_err(|_| Problem::internal())?;
         let mut nonce = [0u8; 12];
@@ -408,6 +419,12 @@ mod transfer {
         Ok((token, crate::tickets::timestamp(until)?))
     }
     pub(super) fn open(cipher: &Aes256Gcm, token: &str) -> Result<Ticket> {
+        decrypt(cipher, token)
+    }
+    pub(super) fn decrypt<T: serde::de::DeserializeOwned>(
+        cipher: &Aes256Gcm,
+        token: &str,
+    ) -> Result<T> {
         if token.len() > 4096 {
             return Err(invalid());
         }
@@ -416,12 +433,25 @@ mod transfer {
         let bytes = cipher
             .decrypt(Nonce::from_slice(nonce), payload)
             .map_err(|_| invalid())?;
-        let (expiry, ticket): (i64, Ticket) =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let (expiry, ticket): (i64, T) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         if expiry <= OffsetDateTime::now_utc().unix_timestamp() {
             return Err(invalid());
         }
         Ok(ticket)
+    }
+    #[test]
+    fn local_fold_grants_are_stateless_and_expire() {
+        let key = fold_cipher();
+        let now = OffsetDateTime::now_utc();
+        let until = now + std::time::Duration::from_secs(crate::datasets::FOLD_INPUT_SECONDS);
+        let (first, _) = seal(&key, &"first", until).unwrap();
+        for i in 0..8192 {
+            seal(&key, &i.to_string(), until).unwrap();
+        }
+        assert_eq!(decrypt::<String>(&key, &first).unwrap(), "first");
+        assert!(open(&cipher(&[7; 32]), &first).is_err());
+        let (expired, _) = seal(&key, &"old", now).unwrap();
+        assert!(decrypt::<String>(&key, &expired).is_err());
     }
     #[test]
     fn cross_replica_upload_tickets() {

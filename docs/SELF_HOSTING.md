@@ -77,6 +77,8 @@ Public multi-arch container images are published on Docker Hub (no login require
 
 Mirror container images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
 
+For dataset imports, keep at least one Python worker polling with `import` enabled. The v0.4.2 and v0.5.0 workers also request `dataset` jobs and advertise `dataset_provider_snapshots`. Upgrade older or custom workers to support both before rolling out the API. Without a compatible worker, Parquet versions stay pending. Monitor `grad_dataset_unfolded_age_seconds` and check that `ready_version` catches up to the imported version. The API does not merge a Parquet backlog on timeout because that can exhaust its memory.
+
 When upgrading to eval workers that send `retry_after_seconds`, upgrade **all API replicas first**. Older replicas can ignore a rate limit delay on completion or claim the job early. Keep the existing eval worker image pinned until the API rollout finishes, then roll the workers. Reverse this order for a rollback.
 
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
