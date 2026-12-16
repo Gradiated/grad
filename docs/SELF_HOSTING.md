@@ -315,11 +315,19 @@ Before the first install or upgrade with a separate migration login:
    those objects to the migration role or ensure it inherits the owning role's
    rights. Table grants alone cannot authorize ownership changes or DDL such
    as altering a table or creating an index.
-4. Preserve the API's runtime permissions on existing tables and sequences.
-   Configure default privileges for the role creating future objects so the
-   API can read migration history and use new tables and sequences. Rehearse
-   the upgrade and verify API startup and runtime reads and writes before
-   retiring any prior access.
+4. Preserve the API's `SELECT` on migration history and the operations it
+   uses on each application table (`SELECT`, `INSERT`, `UPDATE`, `DELETE`)
+   and sequence (`USAGE`). Check the creating role's default privileges and
+   any per-object grants for future migrations. Rehearse startup, uploads
+   and transfers before retiring prior access. Uploads and transfers lock
+   `grad_local_transfer_signers` and signer cleanup requires `DELETE` on it.
+   Startup alone does not exercise those permissions.
+
+With Argo CD, ensure the migration Secret and its `database-url` key exist
+before PreSync. An ExternalSecret first applied in the following Sync phase arrives
+too late. A missing Secret or key can leave the hook Pod waiting with
+`CreateContainerConfigError` until the deployment times out or the dependency
+becomes available.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
@@ -333,7 +341,7 @@ kubectl -n grad create secret generic grad \
 
 | Secret key | Used by | Purpose |
 | --- | --- | --- |
-| `database-url` | API, migrations | PostgreSQL 17 connection string (required) |
+| `database-url` | API and migrations unless `migrations.databaseSecretName` overrides the Job | PostgreSQL 17 connection string (required) |
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
 | `redis-url` | API | Shared Valkey/Redis URL, required for multiple replicas unless supplied through `redis.url` or `redis.existingSecret` |
