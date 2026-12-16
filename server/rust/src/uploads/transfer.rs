@@ -32,36 +32,21 @@ struct Signer {
 
 struct CachedSigner {
     signer: Arc<Signer>,
-    verified: Option<Instant>,
-    fallback: Option<Fallback>,
-}
-
-struct Fallback {
-    at: Instant,
-    database_error: bool,
-    forced: bool,
+    grace_end: Instant,
+    failed_at: Option<Instant>,
 }
 
 impl CachedSigner {
-    fn share_fallback(&self, requested: Instant, force: bool) -> bool {
-        self.fallback.as_ref().is_some_and(|last| {
-            // A short ordinary timeout must not cancel a forced check.
-            if last.at >= requested && (!force || last.forced || last.database_error) {
-                return true;
-            }
-            // A new fold must recheck even immediately after a failed lookup.
-            // Only ordinary transfers can reuse the short retry window.
-            !force
-                && last.at.elapsed() < RETRY
-                && self.verified.is_some_and(|t| t.elapsed() < RECHECK * 2)
-        })
+    fn remaining(&self) -> Duration {
+        self.grace_end.saturating_duration_since(Instant::now())
     }
+}
 
-    fn during_outage(&self) -> Result<Arc<Signer>> {
-        if self.verified.is_none_or(|t| t.elapsed() >= RECHECK * 2) {
-            return Err(Problem::unavailable());
-        }
-        Ok(self.signer.clone())
+pub(super) struct FoldSigner(Arc<Signer>);
+
+impl FoldSigner {
+    pub(super) fn token(&self, key: &str, seconds: u64) -> Result<String> {
+        Signers::issue(&self.0, "GET", &key, seconds).map(|(token, _)| token)
     }
 }
 
@@ -76,37 +61,46 @@ impl Signers {
     pub(super) async fn simulate_idle(&self) {
         let mut current = self.cache.lock().await;
         let cache = current.as_mut().expect("test signer must be initialized");
-        cache.verified = None;
-        cache.fallback = None;
+        cache.grace_end = Instant::now();
+        cache.failed_at = None;
     }
 
     #[cfg(test)]
     pub(super) async fn check_grace_deadline(&self, store: &Store) {
-        let _gate = self.refresh_gate.lock().await;
+        let gate = self.refresh_gate.lock().await;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         assert!(self.refresh(store, now, true, deadline).await.is_err());
-        for age in [35, 56] {
-            // Some monotonic clocks start at boot.
-            let Some(before) = Instant::now().checked_sub(Duration::from_secs(age)) else {
-                continue;
-            };
-            self.cache.lock().await.as_mut().unwrap().verified = Some(before);
+        for age in [35, 56, 59] {
+            let before = Instant::now() + Duration::from_secs(60 - age);
+            self.cache.lock().await.as_mut().unwrap().grace_end = before;
             let upload = self.sign(store, "PUT", &"warm", 900);
             tokio::time::timeout(Duration::from_secs(3), upload)
                 .await
                 .expect("ordinary signing must leave room for grace")
                 .unwrap();
-            assert_eq!(
-                self.cache.lock().await.as_ref().unwrap().verified,
-                Some(before)
-            );
+            assert_eq!(self.cache.lock().await.as_ref().unwrap().grace_end, before);
         }
+        drop(gate);
+
+        // A slow query must still renew the cache after its caller used grace.
+        let mut client = store.client().await.unwrap();
+        let lock = client.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        self.cache.lock().await.as_mut().unwrap().grace_end =
+            Instant::now() + Duration::from_secs(1);
+        self.sign(store, "PUT", &"warm", 900).await.unwrap();
+        assert!(self.refresh_gate.try_lock().is_err());
+        lock.rollback().await.unwrap();
+        let _finished = self.refresh_gate.lock().await;
+        assert!(self.cache.lock().await.as_ref().unwrap().remaining() > RECHECK);
     }
 
     #[cfg(test)]
     pub(super) async fn check_queued_deadline(&self, store: &Store) {
-        let before = self.cache.lock().await.as_ref().unwrap().verified;
+        let before = self.cache.lock().await.as_ref().unwrap().grace_end;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let first = self.refresh(store, now, true, deadline);
@@ -116,18 +110,28 @@ impl Signers {
         let (result, queued, issued) = tokio::time::timeout(Duration::from_secs(1), burst)
             .await
             .expect("queued callers must share the first deadline");
-        assert!(result.is_ok() && issued.is_ok());
-        assert!(queued.iter().all(Result::is_ok));
+        assert!(result.is_err() && issued.is_ok());
+        assert!(queued.iter().all(Result::is_err));
         let current = self.cache.lock().await;
         let cache = current.as_ref().unwrap();
-        assert_eq!(cache.verified, before);
-        assert!(cache.fallback.as_ref().is_some_and(|f| !f.database_error));
+        assert_eq!(cache.grace_end, before);
+        assert!(cache.failed_at.is_some());
     }
 
-    pub(super) async fn prepare_fold(&self, store: &Store) -> Result<()> {
+    pub(super) async fn prepare_fold(&self, store: &Store) -> Result<FoldSigner> {
         self.current(store, OffsetDateTime::now_utc().unix_timestamp(), true)
-            .await?;
-        Ok(())
+            .await
+            .map(FoldSigner)
+    }
+
+    async fn ordinary_fallback(&self, now: i64) -> Result<Arc<Signer>> {
+        self.cache
+            .lock()
+            .await
+            .as_ref()
+            .filter(|c| now < c.signer.rotate_at && !c.remaining().is_zero())
+            .map(|c| c.signer.clone())
+            .ok_or_else(Problem::unavailable)
     }
 
     async fn current(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
@@ -142,47 +146,80 @@ impl Signers {
         force: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Arc<Signer>> {
-        // Concurrent fold preparations share the lookup that completed while
-        // they waited. A later fold still checks before issuing long links.
         let requested = Instant::now();
-        // A warm ordinary caller briefly joins any verification already in
-        // progress. Never shorten a fold or cold start to the fallback budget.
-        let warm = !force
-            && self.cache.lock().await.as_ref().is_some_and(|c| {
-                now < c.signer.rotate_at && c.verified.is_some_and(|t| t.elapsed() < RECHECK * 2)
-            });
-        let lookup_deadline = if warm {
-            deadline.min(tokio::time::Instant::now() + RETRY)
-        } else {
-            deadline
-        };
-        let Ok(_gate) = tokio::time::timeout_at(lookup_deadline, self.refresh_gate.lock()).await
-        else {
+        let mut wait_until = deadline;
+        if !force {
+            let current = self.cache.lock().await;
+            if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
+                let left = cache.remaining();
+                if !left.is_zero() {
+                    // Briefly join a rotation for a fresh key. For older keys
+                    // reserve enough grace to sign if verification stalls.
+                    let limit = if left > RECHECK {
+                        Duration::from_millis(100)
+                    } else {
+                        RETRY
+                    };
+                    wait_until = deadline.min(tokio::time::Instant::now() + limit.min(left / 2));
+                }
+            }
+        }
+        let gate = self.refresh_gate.clone().lock_owned();
+        let Ok(guard) = tokio::time::timeout_at(wait_until, gate).await else {
             if force {
                 return Err(Problem::unavailable());
             }
-            let current = self.cache.lock().await;
-            return current
-                .as_ref()
-                .filter(|c| now < c.signer.rotate_at)
-                .ok_or_else(Problem::unavailable)?
-                .during_outage();
+            return self.ordinary_fallback(now).await;
         };
+        {
+            let current = self.cache.lock().await;
+            if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
+                if cache.failed_at.is_some_and(|t| t >= requested) {
+                    if force || cache.remaining().is_zero() {
+                        return Err(Problem::unavailable());
+                    }
+                    return Ok(cache.signer.clone());
+                }
+                let verified_while_waiting = cache.grace_end >= requested + RECHECK * 2;
+                let remaining = cache.remaining();
+                let backing_off =
+                    !remaining.is_zero() && cache.failed_at.is_some_and(|t| t.elapsed() < RETRY);
+                if verified_while_waiting || (!force && (remaining > RECHECK || backing_off)) {
+                    return Ok(cache.signer.clone());
+                }
+            }
+        }
+        // Only the gate owner can start a refresh. Its bounded lookup can
+        // finish and renew the cache after an ordinary caller takes grace.
+        if wait_until < deadline {
+            let signers = self.clone();
+            let store = store.clone();
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                signers.verify(&store, now, deadline).await
+            });
+            match tokio::time::timeout_at(wait_until, task).await {
+                Ok(Ok(Ok(signer))) => return Ok(signer),
+                Ok(Err(_)) => return Err(Problem::internal()),
+                _ => return self.ordinary_fallback(now).await,
+            }
+        }
+        self.verify(store, now, deadline).await
+    }
+
+    // Called with the refresh gate held. A fold never receives an unchecked key.
+    async fn verify(
+        &self,
+        store: &Store,
+        now: i64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<Signer>> {
         let mut current = self.cache.lock().await;
         if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
-            if cache
-                .verified
-                .is_some_and(|t| t >= requested || (!force && t.elapsed() < RECHECK))
-            {
-                return Ok(cache.signer.clone());
-            }
-            if cache.share_fallback(requested, force) {
-                return cache.during_outage();
-            }
             let signer = cache.signer.clone();
             drop(current);
             let lookup = store.transfer_signer(signer.key.public_key().as_ref());
-            let result = tokio::time::timeout_at(lookup_deadline, lookup).await;
+            let result = tokio::time::timeout_at(deadline, lookup).await;
             current = self.cache.lock().await;
             // Redemption can clear a revoked signer while the lookup runs.
             // Only the refresh gate holder can install a new one.
@@ -196,20 +233,14 @@ impl Signers {
                                 && key.as_ref().map(|k| k.as_slice())
                                     == Some(signer.payload_key.as_slice())
                         }) {
-                            cache.verified = Some(Instant::now());
-                            cache.fallback = None;
+                            cache.grace_end = Instant::now() + RECHECK * 2;
+                            cache.failed_at = None;
                             return Ok(signer.clone());
                         }
                     }
                     Err(_) | Ok(Err(_)) => {
-                        // A failed lookup is not a revocation. Limit stale use to
-                        // one extra check interval, and keep retrying during it.
-                        cache.fallback = Some(Fallback {
-                            at: Instant::now(),
-                            database_error: result.is_ok(),
-                            forced: force,
-                        });
-                        return cache.during_outage();
+                        cache.failed_at = Some(Instant::now());
+                        return Err(Problem::unavailable());
                     }
                 }
             }
@@ -235,11 +266,10 @@ impl Signers {
             payload_key,
             rotate_at,
         });
-        let verified = Instant::now();
         *self.cache.lock().await = Some(CachedSigner {
             signer: signer.clone(),
-            verified: Some(verified),
-            fallback: None,
+            grace_end: Instant::now() + RECHECK * 2,
+            failed_at: None,
         });
         Ok(signer)
     }
@@ -255,8 +285,21 @@ impl Signers {
             return Err(Problem::internal());
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let until = now + seconds as i64;
         let signer = self.current(store, now, false).await?;
+        Self::issue(&signer, method, grant, seconds)
+    }
+
+    fn issue(
+        signer: &Signer,
+        method: &str,
+        grant: &impl Serialize,
+        seconds: u64,
+    ) -> Result<(String, OffsetDateTime)> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if now >= signer.rotate_at || !(1..=MAX_TTL).contains(&seconds) {
+            return Err(Problem::unavailable());
+        }
+        let until = now + seconds as i64;
         let plain = serde_json::to_vec(&(method, until, grant)).map_err(|_| Problem::internal())?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|_| Problem::internal())?;
