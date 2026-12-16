@@ -306,18 +306,25 @@ async fn load_fold(tx: &Transaction<'_>, id: Option<String>) -> Result<Option<Fo
 
 /// A pending version below a ready one is covered by it (an inline merge read
 /// its parts too), so it never folds: supersede it.
-async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
+pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
     // The published ready version counts too: its row is ready, whatever it said.
+    // Persist terminal failures with the version change. Both upload dedupe
+    // and the public endpoint must agree that a fresh attempt is possible.
     tx.execute(
-        "UPDATE grad_dataset_versions v SET
-           state=CASE WHEN v.version=d.ready_version THEN 'ready' ELSE 'superseded' END,
-           ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
-         FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
-           AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
-             WHERE dataset_id=$1 AND state='ready'))",
+        "WITH changed AS (
+           UPDATE grad_dataset_versions v SET
+             state=CASE WHEN v.version=d.ready_version THEN 'ready' ELSE 'superseded' END,
+             ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
+           FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
+             AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
+               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state)
+         UPDATE grad_jobs j SET status='failed',updated_at=now(),
+            last_error='Import version superseded before publication. Check the latest dataset version.'
+         FROM changed c JOIN grad_dataset_parts p ON p.dataset_id=$1 AND p.version=c.version
+         WHERE c.state='superseded' AND j.id=p.job_id AND j.kind='import' AND j.status='completed'
+           AND j.payload->>'dataset_id'=$1 AND j.payload->>'dataset_version'=c.version::text",
         &[&dataset],
-    )
-    .await?;
+    ).await?;
     Ok(())
 }
 
@@ -1228,11 +1235,6 @@ async fn commit_fold(
         &[&input.dataset_id, &input.version, &records, &base, &delta],
     )
     .await?;
-    tx.execute(
-        "UPDATE grad_dataset_versions SET state='superseded' WHERE dataset_id=$1 AND version<$2 AND state='pending'",
-        &[&input.dataset_id, &input.version],
-    )
-    .await?;
     crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
         "UPDATE grad_datasets SET ready_version=greatest(ready_version,$2),
@@ -1240,6 +1242,7 @@ async fn commit_fold(
         &[&input.dataset_id, &input.version, &records],
     )
     .await?;
+    supersede_covered(tx, &input.dataset_id).await?;
     Ok(true)
 }
 

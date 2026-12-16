@@ -101,6 +101,53 @@ impl Objects {
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
     }
+    /// Compatibility for workers predating validation at upload. Stream to
+    /// temporary storage, then decode small batches off the async executor.
+    pub(crate) async fn validate_legacy_upload(
+        &self,
+        key: &str,
+        digest: &str,
+        rows: i64,
+    ) -> Result<(), StoreError> {
+        use futures_util::TryStreamExt;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = SLOT.acquire().await.map_err(|_| StoreError::Unavailable)?;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let mut hash = Sha256::new();
+        let stream = self.stream(key).await?;
+        tokio::pin!(stream);
+        while let Some(bytes) = stream.try_next().await.map_err(err)? {
+            hash.update(&bytes);
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+        if hex::encode(hash.finalize()) != digest {
+            return Err(StoreError::InvalidRecord);
+        }
+        let file = file.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|_| StoreError::InvalidRecord)?
+                .with_batch_size(1024)
+                .build()
+                .map_err(|_| StoreError::InvalidRecord)?;
+            let mut seen = 0i64;
+            for batch in reader {
+                seen += batch.map_err(|_| StoreError::InvalidRecord)?.num_rows() as i64;
+            }
+            if seen != rows {
+                return Err(StoreError::InvalidRecord);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| StoreError::Storage)?
+    }
+
     /// Validate the worker's Parquet envelope before staging, without reading data pages.
     pub(crate) async fn check_import_part(
         &self,

@@ -1785,6 +1785,7 @@ class TrainerWorker:
                 {
                     "seq": part.seq,
                     "upload_id": upload_id,
+                    "validated_upload_sha256": part.upload_sha256,
                     "sha256": part.sha256,
                     "count": part.count,
                     "resets": part.resets,

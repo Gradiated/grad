@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 
+const LEGACY_ERROR: &str = "Cannot append to legacy JSONL data. Reimport into a new dataset or replace the dataset with a full import.";
 const IMPORT: &str = include_str!("import.sql");
 const ARTIFACT_IMPORT: &str = include_str!("artifact_import.sql");
 type Result<T> = std::result::Result<T, StoreError>;
@@ -139,6 +140,32 @@ impl Store {
                 id
             }
         };
+        // Avoid downloading a whole source just to reject a legacy append.
+        // A full provider sync starts with a reset and needs no prior parts.
+        if !replay {
+            if let Some(row) = tx.query_opt(
+                "SELECT j.workspace_id,j.payload FROM grad_jobs j JOIN grad_datasets d
+                   ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+                 WHERE j.id=$1 AND NOT (j.payload ? 'artifact')
+                   AND NOT (coalesce(j.payload->'source'->>'kind','')='provider' AND coalesce(j.payload->'source'->>'full','false')='true')
+                   AND EXISTS (SELECT FROM grad_dataset_parts p WHERE p.dataset_id=d.id AND p.format='jsonl'
+                     AND p.key IS NOT NULL AND p.version<=d.version
+                     AND NOT EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=d.id AND r.resets
+                       AND r.version<=d.version AND (r.version,coalesce(r.batch,2147483647),r.id)>
+                          (p.version,coalesce(p.batch,2147483647),p.id))
+                     AND NOT EXISTS (SELECT FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.version>=p.version
+                       AND v.state IN ('ready','superseded') AND (v.base_fold IS NOT NULL OR v.delta_fold IS NOT NULL))
+                     AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                       AND f.status='completed' AND f.payload->>'dataset_id'=d.id AND (f.payload#>>'{result,version}')::int>=p.version))",
+                &[&id]).await? {
+                tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                    worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&LEGACY_ERROR]).await?;
+                crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
+                    &json!({"error_code":"legacy_dataset","error":LEGACY_ERROR}), "failed", self.policy.max_attempts).await?;
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         // Read a consistent pin without waiting on the dataset row while holding
         // the queue lock. Completion checks it again under the dataset lock.
         let mut pin: Option<i32> = None;
@@ -209,7 +236,8 @@ impl Store {
     pub async fn import_part(&self, id: &str, req: &Value) -> Result<Value> {
         let ws = self.import_lease(id, req).await?;
         let attempt = integer(req, "attempt")?;
-        let key = job_blob(&ws, id, attempt, &digest(req, "upload_id")?);
+        let upload = digest(req, "upload_id")?;
+        let key = job_blob(&ws, id, attempt, &upload);
         let size = self.objects()?.head(&key).await? as i64;
         let scores: Vec<String> =
             serde_json::from_value(req.get("detected_scores").cloned().unwrap_or(json!([])))
@@ -223,6 +251,13 @@ impl Store {
         self.objects()?
             .check_import_part(&key, size as u64, rows)
             .await?;
+        // A trusted import worker validates all pages before the
+        // checksum-bound PUT. Older workers omit the validation digest.
+        if req["validated_upload_sha256"].as_str() != Some(upload.as_str()) {
+            self.objects()?
+                .validate_legacy_upload(&key, &upload, rows)
+                .await?;
+        }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
@@ -324,7 +359,7 @@ impl Store {
                         && self.fold_blocked(&stage,&ds).await? {
                         stage.rollback().await?;
                         status = "failed";
-                        error = Some("Cannot append to legacy JSONL data. Reimport into a new dataset or replace the dataset with a full import.");
+                        error = Some(LEGACY_ERROR);
                         break 'dataset;
                     }
                     stage.commit().await?;
@@ -375,7 +410,7 @@ impl Store {
              &[&id,&status,&payload,&error]).await?;
         let failure;
         let outcome = if status == "failed" && req["status"] == "completed" {
-            failure = json!({"status":"failed","error":error});
+            failure = json!({"status":"failed","error":error,"error_code":"legacy_dataset"});
             &failure
         } else {
             req

@@ -913,30 +913,9 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         .await
         .unwrap();
     let timeout = s.import_record("a", id, false).await.unwrap().unwrap();
-    assert_eq!(timeout["status"], "failed");
-    assert!(timeout["error"].as_str().unwrap().contains("timed out"));
+    assert_eq!(timeout["status"], "running");
+    assert!(timeout["error"].as_str().unwrap().contains("still pending"));
     assert!(timeout["dataset_version"].is_null());
-    client
-        .execute("UPDATE grad_jobs SET finished_at=now() WHERE id=$1", &[&id])
-        .await
-        .unwrap();
-    client
-        .execute(
-            "UPDATE grad_dataset_versions SET state='superseded' WHERE version=2",
-            &[],
-        )
-        .await
-        .unwrap();
-    let superseded = s.import_record("a", id, false).await.unwrap().unwrap();
-    assert_eq!(superseded["status"], "failed");
-    assert!(superseded["dataset_version"].is_null());
-    client
-        .execute(
-            "UPDATE grad_dataset_versions SET state='pending' WHERE version=2",
-            &[],
-        )
-        .await
-        .unwrap();
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -973,6 +952,15 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
 
 #[tokio::test]
 async fn overlapping_imports_each_publish_a_readable_version() {
+    overlapping_imports(false).await;
+}
+
+#[tokio::test]
+async fn superseded_upload_can_be_retried_after_a_reset() {
+    overlapping_imports(true).await;
+}
+
+async fn overlapping_imports(reset: bool) {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -981,9 +969,13 @@ async fn overlapping_imports_each_publish_a_readable_version() {
     let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
     let mut ids = Vec::new();
     let mut rows = Vec::new();
+    let first = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"upload","sha256":"a".repeat(64)}});
     for n in 1..=2 {
         let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
-        let job = s.queue_import("a", &payload, None).await.unwrap();
+        let job = s
+            .queue_import("a", if n == 1 { &first } else { &payload }, None)
+            .await
+            .unwrap();
         let id = job["id"].as_str().unwrap();
         ids.push(id.to_owned());
         let mut req = json!({"worker_key":"key","worker_id":"importer","attempt":1});
@@ -996,10 +988,25 @@ async fn overlapping_imports_each_publish_a_readable_version() {
             .put(&crate::queue::job_blob("a", id, 1, &sha), bytes)
             .await
             .unwrap();
-        let part = json!({"worker_key":"key","worker_id":"importer","attempt":1,"seq":0,"sha256":sha,"upload_id":sha,"count":1,"records":1});
+        let part = json!({"worker_key":"key","worker_id":"importer","attempt":1,"seq":0,"resets":reset && n==2,"sha256":sha,"upload_id":sha,"count":1,"records":1});
         s.import_part(id, &part).await.unwrap();
         req["status"] = json!("completed");
         s.import_complete(id, &req).await.unwrap();
+    }
+    if reset {
+        assert_eq!(
+            fold_as_worker(s, &rows[1..], 1).await["status"],
+            "completed"
+        );
+        let failed = s.import_record("a", &ids[0], false).await.unwrap().unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert!(failed["dataset_version"].is_null());
+        assert_ne!(
+            s.queue_import("a", &first, None).await.unwrap()["id"],
+            ids[0]
+        );
+        db.cleanup().await;
+        return;
     }
     for n in 1..=2 {
         assert_eq!(
@@ -1040,7 +1047,29 @@ async fn an_import_never_sends_legacy_parts_to_api_recovery() {
         let job = s.queue_import("a", &payload, None).await.unwrap();
         let id = job["id"].as_str().unwrap();
         let mut req = json!({"worker_key":"key","worker_id":"importer","attempt":1});
+        if !reset {
+            assert!(s.claim_import(&req).await.unwrap().is_none());
+            let failed = s.import_record("a", id, false).await.unwrap().unwrap();
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["error"].as_str().unwrap().contains("JSONL"));
+            continue;
+        }
+        // A legacy part can become visible after the claim. A reset still works.
+        client
+            .execute(
+                "UPDATE grad_dataset_parts SET format='parquet' WHERE version=1",
+                &[],
+            )
+            .await
+            .unwrap();
         s.claim_import(&req).await.unwrap().unwrap();
+        client
+            .execute(
+                "UPDATE grad_dataset_parts SET format='jsonl' WHERE version=1",
+                &[],
+            )
+            .await
+            .unwrap();
         let bytes = segments::encode(&[json!({"id":"a","prompt":"x"})], false).unwrap();
         let sha = blobs::hash(&bytes);
         s.objects()
@@ -1052,18 +1081,8 @@ async fn an_import_never_sends_legacy_parts_to_api_recovery() {
         s.import_part(id, &part).await.unwrap();
         req["status"] = json!("completed");
         let done = s.import_complete(id, &req).await.unwrap();
-        if reset {
-            assert_eq!(done["import"]["status"], "running");
-            assert!(s.fold_first().await.unwrap());
-        } else {
-            assert_eq!(done["import"]["status"], "failed");
-            assert!(done["import"]["error"].as_str().unwrap().contains("JSONL"));
-            assert_eq!(
-                s.dataset("a", "legacy").await.unwrap().unwrap()["version"],
-                1
-            );
-            assert!(!s.fold_first().await.unwrap());
-        }
+        assert_eq!(done["import"]["status"], "running");
+        assert!(s.fold_first().await.unwrap());
     }
     drop(client);
     db.cleanup().await;
@@ -1093,7 +1112,7 @@ async fn a_push_cannot_merge_a_pending_import_in_the_api() {
     assert!(matches!(
         s.append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
             .await,
-        Err(StoreError::Conflict)
+        Err(StoreError::DatasetBusy)
     ));
     let versions = s
         .versions("a", "mixed", &RunQuery::default())
@@ -1151,6 +1170,21 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     s.objects().unwrap().put(&bad_key, truncated).await.unwrap();
     invalid["upload_id"] = json!(bad_sha);
     invalid["sha256"] = json!(bad_sha);
+    assert!(matches!(
+        s.import_part(id, &invalid).await,
+        Err(StoreError::InvalidRecord)
+    ));
+    // An older worker omits the validation digest. A valid footer alone
+    // must not let a damaged data page through the compatibility path.
+    let mut broken = s.objects().unwrap().get(&key).await.unwrap();
+    broken[4..12].fill(0);
+    let digest = blobs::hash(&broken);
+    s.objects()
+        .unwrap()
+        .put(&crate::queue::job_blob("a", id, 1, &digest), broken)
+        .await
+        .unwrap();
+    invalid["upload_id"] = json!(digest);
     assert!(matches!(
         s.import_part(id, &invalid).await,
         Err(StoreError::InvalidRecord)
@@ -2522,6 +2556,52 @@ async fn eval_preemption_limit_is_independent_of_failure_budget() {
         "SELECT jsonb_build_array(status,failed_attempts,preemptions) FROM grad_jobs WHERE id='eval'",
         &[]).await.unwrap().get(0);
     assert_eq!(state, json!(["failed", 0, limit]));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn busy_score_writeback_retries_with_the_same_lease_and_report() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let lease = claim_eval_attempt(s, 1).await;
+    let guard = evals::Guard::Worker(&lease);
+    let report = json!({"summary":{},"scores":[],"gate":null,"patches":[{"id":"x","metadata":{"score_update":true},"scores":{"q":1.0}}]});
+    let client = s.client().await.unwrap();
+    client
+        .batch_execute("UPDATE grad_evals SET mode='score'; UPDATE grad_datasets SET version=2")
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.transition_eval("eval", &guard, "completed", None, Some(&report))
+            .await,
+        Err(StoreError::DatasetBusy)
+    ));
+    assert_eq!(
+        s.heartbeat_eval("eval", &lease, None).await.unwrap()["should_stop"],
+        false
+    );
+    client
+        .batch_execute("UPDATE grad_datasets SET ready_version=2")
+        .await
+        .unwrap();
+    s.transition_eval("eval", &guard, "completed", None, Some(&report))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT scored_dataset_version FROM grad_evals WHERE id='eval'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        3
+    );
+    drop(client);
     db.cleanup().await;
 }
 

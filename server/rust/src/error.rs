@@ -171,6 +171,12 @@ impl From<StoreError> for Problem {
                 "Source removed",
                 "The source no longer owns this sync.",
             ),
+            StoreError::DatasetBusy => Self::new(
+                StatusCode::CONFLICT,
+                "dataset_busy",
+                "Dataset is being published",
+                "A dataset version is being published. Retry this write after publication.",
+            ).retry_after(Some(5)),
             StoreError::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 "conflict",

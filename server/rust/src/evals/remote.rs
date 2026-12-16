@@ -194,6 +194,17 @@ impl Remote {
             if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
                 continue;
             }
+            if status.as_u16() == 409 && path.ends_with("/complete") {
+                if response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .is_some_and(|body| body["code"] == "dataset_busy")
+                {
+                    return Err(StoreError::DatasetBusy.into());
+                }
+                return Err(Problem::unavailable());
+            }
             if !status.is_success() {
                 return Err(Problem::unavailable());
             }
@@ -325,8 +336,22 @@ impl Remote {
                 body
             }
         };
-        self.post(job, "complete", final_state).await?;
-        Ok(true)
+        // The outputs are already durable. Renew the lease and retry just
+        // completion while the import publishes, without repeating scoring.
+        loop {
+            match self.post(job, "complete", final_state.clone()).await {
+                Err(e) if e.code() == "dataset_busy" => {
+                    tokio::select! {
+                        _ = stop.cancelled() => return Ok(true),
+                        _ = tokio::time::sleep(Duration::from_secs(5).min(self.settings.renew())) => {}
+                    }
+                    if self.post(job, "heartbeat", json!({})).await?["should_stop"] == true {
+                        return Ok(true);
+                    }
+                }
+                result => return result.map(|_| true),
+            }
+        }
     }
 }
 

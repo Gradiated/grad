@@ -146,7 +146,7 @@ impl Store {
         let mut replayed = false;
         if previous.is_empty() {
             if current != row.try_get::<_, i32>(1)? {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
                 if !r.is_object() {

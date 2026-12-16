@@ -232,6 +232,10 @@ pub(crate) async fn finish_sync(
             enqueue(tx, ws, id, source.clone(), max_attempts).await?;
             return Ok(());
         }
+    } else if req["error_code"] == "legacy_dataset" {
+        tx.execute("UPDATE grad_sources SET last_error=$2,last_error_at=now(),updated_at=now() WHERE id=$1",
+            &[&id,&req["error"].as_str()]).await?;
+        return Ok(());
     } else if req["status"] == "abandoned" && req["error_code"] == "source_dataset_busy" {
         // Exhausting retries due to competing writes must not pause a healthy source.
         tx.execute(

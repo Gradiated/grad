@@ -250,12 +250,7 @@ impl Store {
             )
             .await?;
         }
-        tx.execute(
-            "UPDATE grad_dataset_versions SET state='superseded'
-             WHERE dataset_id=$1 AND version<$2 AND state='pending'",
-            &[&id, &version],
-        )
-        .await?;
+        super::folds::supersede_covered(&tx, id).await?;
         if let Some(job) = fold {
             tx.execute(
                 "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),
