@@ -330,12 +330,18 @@ impl Store {
         }
         // A fold builds on the last version a fold wrote. Versions this server
         // made ready by merging inline have no files to build on: folds catch
-        // them up in bounded chunks, each giving the version it ends at files.
+        // them up in bounded chunks, each recording its files on its job, so a
+        // ready version's read plan never changes under its readers.
         let folded = tx
             .query_opt(
-                "SELECT version,base_fold,delta_fold FROM grad_dataset_versions
-                 WHERE dataset_id=$1 AND state IN ('ready','superseded')
-                   AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL)
+                "SELECT version,base_fold,delta_fold FROM (
+                   SELECT version,base_fold,delta_fold FROM grad_dataset_versions
+                   WHERE dataset_id=$1 AND state IN ('ready','superseded')
+                     AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL)
+                   UNION ALL
+                   SELECT (payload#>>'{result,version}')::int,payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'
+                   FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
+                     AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL) c
                  ORDER BY version DESC LIMIT 1",
                 &[&dataset],
             )
@@ -827,9 +833,10 @@ fn fold_response(id: &str, status: &str) -> Value {
     json!({"job_id":id,"kind":"dataset","status":status,"run":null,"artifact":null,"import":null})
 }
 
-/// Records a completed fold and makes its pending version ready, or gives a
-/// version made ready inline the files later folds build on. One fold writes a
-/// version's files: a stale one (another fold's, since) changes nothing.
+/// Records a completed fold and makes its pending version ready. For a version
+/// made ready inline it only records the files later folds build on (on the
+/// job: the version's read plan stays). One fold writes a version's files: a
+/// stale one (another fold's, since) changes nothing.
 async fn commit_fold(
     tx: &Transaction<'_>,
     input: &FoldInput,
@@ -884,7 +891,15 @@ async fn commit_fold(
     else {
         return Ok(false);
     };
-    if !target.try_get::<_, bool>(1)? {
+    let caught_up: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
+               AND status='completed' AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int=$2)",
+            &[&input.dataset_id, &input.version],
+        )
+        .await?
+        .try_get(0)?;
+    if !target.try_get::<_, bool>(1)? || caught_up {
         return Ok(false);
     }
     let pending: bool = target.try_get(0)?;
@@ -950,10 +965,12 @@ async fn commit_fold(
         )
     };
     if !pending {
-        // Made ready (or superseded) inline: its state and exact count stay.
+        // Made ready (or superseded) inline: the version keeps its state, count
+        // and read plan; the next fold finds these files on this job.
         tx.execute(
-            "UPDATE grad_dataset_versions SET base_fold=$3,delta_fold=$4 WHERE dataset_id=$1 AND version=$2",
-            &[&input.dataset_id, &input.version, &base, &delta],
+            "UPDATE grad_jobs SET payload=payload||jsonb_build_object('result',
+               jsonb_build_object('version',$2::int,'base_fold',$3::text,'delta_fold',$4::text)) WHERE id=$1",
+            &[&job, &input.version, &base, &delta],
         )
         .await?;
         return Ok(true);
