@@ -21,6 +21,7 @@ import builtins
 import contextlib
 import math
 import time
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -29,7 +30,7 @@ from . import _helpers as h
 from ._errors import GradError
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
-from .policies import check_policies, label_of
+from .policies import OpenAI, check_policies, label_of
 from .recipes import _reasoning_effort, _thinking
 from .records import Task, Trajectory
 from .rubrics import Rubric
@@ -159,6 +160,26 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     check_policies(out)
     _check_unique_labels([label_of(p) for p in out])
     return out, owned
+
+
+def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
+    # Creation can also return an existing eval when an idempotency key is reused.
+    config = ev.raw.get("env")
+    saved = _reasoning_effort(config.get("reasoning_effort")) if isinstance(config, Mapping) else None
+    if requested is not None and requested != saved:
+        raise ValueError(f"Eval {ev.id} was created with reasoning_effort={saved!r}.")
+    if saved is not None:
+        for policy in policies:
+            if isinstance(policy, OpenAI):
+                extra = policy.extra_body or {}
+                effective = extra.get("reasoning_effort", saved if policy.forward_reasoning_effort else None)
+                if effective != saved:
+                    warnings.warn(
+                        f"OpenAI policy {policy.label!r} will not use the eval's reasoning_effort={saved!r}. "
+                        "Set forward_reasoning_effort=True on compatible endpoints and check extra_body overrides.",
+                        stacklevel=3,
+                    )
+    return saved
 
 
 def _labels(policies: Sequence[Any]) -> list[str]:
@@ -304,7 +325,7 @@ def create_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
-            reasoning_effort=effort,
+            reasoning_effort=_eval_effort(ev, effort, policies),
         )
         return ev
     except BaseException:
@@ -341,10 +362,6 @@ def resume_env_eval(
             raise ValueError(f"Eval {eval_id} is mode {ev.raw.get('mode')!r}, not an agent eval ('env').")
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
-        saved_effort = _reasoning_effort(env_info.get("reasoning_effort"))
-        if effort is not None and saved_effort is not None and saved_effort != effort:
-            raise ValueError(f"Eval {eval_id} was created with reasoning_effort={saved_effort!r}.")
-        effort = saved_effort or effort
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
@@ -359,7 +376,7 @@ def resume_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
-            reasoning_effort=effort,
+            reasoning_effort=_eval_effort(ev, effort, policies),
         )
         return ev
     except BaseException:

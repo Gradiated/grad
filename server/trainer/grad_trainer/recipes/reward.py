@@ -63,6 +63,7 @@ class RewardTask(PooledLMTask):
     kind = "reward"
     artifact_format = "reward_bundle"
     head_file = "reward_head.safetensors"
+    add_generation_prompt = False  # The input already includes the answer to score.
 
     def __init__(self, spec: TrainSpec, train: list[dict[str, Any]], held_out: list[dict[str, Any]], workdir: Path) -> None:
         super().__init__(spec, workdir)
@@ -271,12 +272,6 @@ class RewardTask(PooledLMTask):
             "format": self.artifact_format,
             "format_version": FORMAT_VERSIONS[self.artifact_format],
             **self.backbone_manifest(),
-            # The input is the whole conversation, answer included: no generation header.
-            "chat_template_kwargs": {
-                "add_generation_prompt": False,
-                "enable_thinking": True,
-                **({"reasoning_effort": self.spec.reasoning_effort} if self.spec.reasoning_effort is not None else {}),
-            },
             "input_format": "chat template over the whole conversation (prompt + the answer to score)",
             "head_file": self.head_file,
             "score": "sigmoid",

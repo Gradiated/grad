@@ -24,6 +24,7 @@ from ..multimodal import MediaItem, build_mm_inputs, load_processor
 class PooledLMTask(TorchTask):
     head_file = "head.safetensors"
     default_adapter_kind = "lora"
+    add_generation_prompt = True
     #: Prompts are text only: no multimodal processor is loaded.
     text_only = False
 
@@ -104,7 +105,11 @@ class PooledLMTask(TorchTask):
             "input_format": "chat_template + assistant generation header",
             # How the prompt is rendered and cut: the base model's chat template with these
             # arguments, tokenized without special tokens, keeping the last max_seq_len tokens.
-            "chat_template_kwargs": {"add_generation_prompt": True, "enable_thinking": True},
+            "chat_template_kwargs": {
+                "add_generation_prompt": self.add_generation_prompt,
+                "enable_thinking": self.spec.thinking != "off",
+                **({"reasoning_effort": self.spec.reasoning_effort} if self.spec.reasoning_effort is not None else {}),
+            },
             "truncation_side": "left",
             "hidden_size": self.hidden_size,
             "max_seq_len": self.max_len,

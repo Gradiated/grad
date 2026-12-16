@@ -22,7 +22,7 @@ import grad
 from grad import Environment, Gate, GateResult, Judge, Observation, Rubric, Scorer, Task, Trajectory, environments
 from grad import cli as grad_cli
 from grad._env_evals import EXIT_ERROR_RATE, EXIT_REGRESSION
-from grad.policies import TurnRequest, TurnResult
+from grad.policies import OpenAI, TurnRequest, TurnResult
 
 
 class FakeEnvEvalServer:
@@ -372,6 +372,25 @@ class EnvEvalClient(unittest.TestCase):
             client.evals.resume(ev2.id, env=calc_env(), models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "agent evals"):
             client.evals.create(models=["m1"], dataset="calc", thinking="off")
+
+    def test_eval_effort_cannot_change_from_default_on_resume_or_retry(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="same")
+        with self.assertRaisesRegex(ValueError, "reasoning_effort=None"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], reasoning_effort="low")
+        with self.assertRaisesRegex(ValueError, "reasoning_effort=None"):
+            client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="same", reasoning_effort="low")
+
+    def test_eval_warns_when_openai_drops_effort(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        with OpenAI("m", base_url="http://x/v1") as policy:
+            with self.assertWarnsRegex(UserWarning, "forward_reasoning_effort"):
+                ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], reasoning_effort="low")
+            with self.assertWarnsRegex(UserWarning, "forward_reasoning_effort"):
+                client.evals.resume(ev.id, env=calc_env(), models=[policy])
 
     def test_group_scorer_in_env_evals(self) -> None:
         records = [

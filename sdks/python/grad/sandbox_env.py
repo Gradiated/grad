@@ -798,6 +798,9 @@ class HarnessEnvironment(SandboxEnvironment):
         metadata: Mapping[str, str] | None = None,
     ) -> Trajectory:
         """Execute one full external-harness rollout for ``task`` against ``policy``."""
+        from .recipes import _reasoning_effort
+
+        reasoning_effort = _reasoning_effort(reasoning_effort)
         rid = rollout_id or f"ro_{uuid.uuid4().hex[:16]}"
         effective_timeout = self.agent_timeout_s if timeout_s is None else float(timeout_s)
         token = f"grad_sbx_{secrets.token_hex(16)}"

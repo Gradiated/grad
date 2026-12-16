@@ -676,11 +676,15 @@ class RouterTrainingTests(TorchCase):
         self.assertNotIn("adapter_config.json", {p.name for p in out.artifact_dir.iterdir()})
         priced = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "recipe_params": {"rubric": "ok", "pricing": {"cheap/m": 1, "strong/m": 5}}},
+            {**CONFIG, "epochs": 1, "thinking": "off", "reasoning_effort": "low", "recipe_params": {"rubric": "ok", "pricing": {"cheap/m": 1, "strong/m": 5}}},
             records,
             self.tmpdir(),
         )
-        self.assertEqual(json.loads((priced.artifact_dir / "router_config.json").read_text())["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
+        config = json.loads((priced.artifact_dir / "router_config.json").read_text())
+        self.assertEqual(config["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
+        self.assertEqual(config["chat_template_kwargs"], {
+            "add_generation_prompt": True, "enable_thinking": False, "reasoning_effort": "low",
+        })
         self.assertFalse(math.isnan(priced.eval_report["pareto_summary"]["offload_rate"]))
 
     def test_truncation_warning_and_unpriced_threshold_policy(self) -> None:
