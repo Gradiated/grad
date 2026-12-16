@@ -10,7 +10,7 @@ struct Migration {
     version: &'static str,
     name: &'static str,
     sql: &'static str,
-    concurrent_index: Option<&'static str>,
+    concurrent_index: Option<(&'static str, &'static str)>,
 }
 
 const MIGRATIONS: &[Migration] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
@@ -114,19 +114,24 @@ async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), E
     // advisory lock still serializes migrations. A cancelled build can leave
     // an invalid index, and a crash before recording success can leave a valid one.
     let index = migration.concurrent_index;
-    if let Some(name) = index {
+    if let Some((name, table)) = index {
         // Old snapshots may outlive the short lock budget for blocking DDL.
         client.batch_execute("SET lock_timeout = 0").await?;
-        if client
+        // A later search-path schema may contain an unrelated index of
+        // the same name. Resolve the table first and qualify any cleanup.
+        if let Some(row) = client
             .query_opt(
-                "SELECT 1 FROM pg_index WHERE indexrelid=to_regclass($1) AND NOT indisvalid",
-                &[&name],
+                "SELECT format('%I.%I', n.nspname, c.relname)
+                 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+                 JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE i.indrelid=to_regclass($1) AND c.relname=$2 AND NOT i.indisvalid",
+                &[&table, &name],
             )
             .await?
-            .is_some()
         {
+            let qualified: String = row.try_get(0)?;
             client
-                .batch_execute(&format!("DROP INDEX CONCURRENTLY {name}"))
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY {qualified}"))
                 .await?;
         }
         client.batch_execute(migration.sql).await?;

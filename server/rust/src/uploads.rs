@@ -33,7 +33,7 @@ pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
     // Stateless local download grants use a dedicated key, separate from PUT grants.
-    read_keys: Arc<OnceLock<Result<transfer::ReadKeys>>>,
+    read_keys: Arc<OnceLock<transfer::ReadKeys>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,11 +65,8 @@ impl Uploads {
 
     // Only local reads need this key. An invalid optional key must not
     // prevent startup or disable S3-backed installations.
-    fn read_keys(&self) -> Result<&transfer::ReadKeys> {
-        self.read_keys
-            .get_or_init(transfer::read_keys)
-            .as_ref()
-            .map_err(Clone::clone)
+    fn read_keys(&self) -> &transfer::ReadKeys {
+        self.read_keys.get_or_init(transfer::read_keys)
     }
 
     fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
@@ -322,7 +319,7 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key: String = state.uploads.read_keys()?.open(&token)?;
+    let key: String = state.uploads.read_keys().open(&token)?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
@@ -344,7 +341,7 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
 
 fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     let (token, _) = transfer::seal(
-        &state.uploads.read_keys()?.current,
+        &state.uploads.read_keys().current,
         &key,
         time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
     )?;
@@ -419,16 +416,16 @@ mod transfer {
         previous: Vec<Aes256Gcm>,
     }
     impl ReadKeys {
-        fn new(current: Option<[u8; 32]>, old: &str) -> Result<Self> {
+        fn new(current: Option<[u8; 32]>, old: &str) -> Self {
             let previous = old
                 .split(',')
                 .filter(|v| !v.trim().is_empty())
-                .map(|v| decode_key(v).map(|key| download_key(Some(key))))
-                .collect::<Result<_>>()?;
-            Ok(Self {
+                .filter_map(|v| decode_key(v).ok().map(|key| download_key(Some(key))))
+                .collect();
+            Self {
                 current: download_key(current),
                 previous,
-            })
+            }
         }
         pub(super) fn open(&self, token: &str) -> Result<String> {
             std::iter::once(&self.current)
@@ -437,9 +434,11 @@ mod transfer {
                 .ok_or_else(invalid)
         }
     }
-    pub(super) fn read_keys() -> Result<ReadKeys> {
+    // Startup already warns about malformed integration keys. Local GETs
+    // can still use a process-local cipher without opening credential access.
+    pub(super) fn read_keys() -> ReadKeys {
         ReadKeys::new(
-            configured_key()?,
+            configured_key().unwrap_or_default(),
             &std::env::var("GRAD_SECRETS_KEYS_OLD").unwrap_or_default(),
         )
     }
@@ -505,17 +504,22 @@ mod transfer {
         assert!(decrypt::<String>(&key, &expired).is_err());
     }
     #[test]
+    fn local_downloads_work_without_usable_shared_keys() {
+        let local = ReadKeys::new(None, "invalid-placeholder");
+        let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
+        let (token, _) = seal(&local.current, &"part", until).unwrap();
+        assert_eq!(local.open(&token).unwrap(), "part");
+        assert!(ReadKeys::new(None, "").open(&token).is_err());
+    }
+    #[test]
     fn rotating_download_keys_preserves_unexpired_links_only() {
-        let before = ReadKeys::new(Some([7; 32]), "").unwrap();
-        let after = ReadKeys::new(Some([8; 32]), &STANDARD.encode([7; 32])).unwrap();
+        let before = ReadKeys::new(Some([7; 32]), "");
+        let after = ReadKeys::new(Some([8; 32]), &STANDARD.encode([7; 32]));
         let now = OffsetDateTime::now_utc();
         let until = now + time::Duration::days(7);
         let (old, _) = seal(&before.current, &"part", until).unwrap();
         assert_eq!(after.open(&old).unwrap(), "part");
-        assert!(ReadKeys::new(Some([8; 32]), "")
-            .unwrap()
-            .open(&old)
-            .is_err());
+        assert!(ReadKeys::new(Some([8; 32]), "").open(&old).is_err());
         assert!(after
             .open(&seal(&before.current, &"part", now).unwrap().0)
             .is_err());
