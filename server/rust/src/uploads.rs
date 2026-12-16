@@ -398,6 +398,8 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             .unwrap(),
         key
     );
+    signers.check_grace_deadline(store).await;
+    signers.prepare_fold(store).await.unwrap();
     // Fill all eight slots for over two seconds. Exercise both a cold
     // check and a warm fold whose registration disappeared on failover.
     for failover in [false, true] {
@@ -449,7 +451,13 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             result.unwrap();
         }
         issued.unwrap();
-        signers.prepare_fold(store).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            signers.prepare_fold(store),
+        )
+        .await
+        .expect("sequential folds must share a database error")
+        .unwrap();
         signers.sign(store, "GET", &key, ttl).await.unwrap().0
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
