@@ -251,6 +251,18 @@ async fn load_fold(tx: &Transaction<'_>, id: Option<String>) -> Result<Option<Fo
     }))
 }
 
+/// A pending version below a ready one is covered by it (an inline merge read
+/// its parts too), so it never folds: supersede it.
+async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE grad_dataset_versions SET state='superseded' WHERE dataset_id=$1 AND state='pending'
+           AND version<(SELECT max(version) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready')",
+        &[&dataset],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn finish(tx: &Transaction<'_>, id: &str, status: &str, error: Option<&str>) -> Result<()> {
     tx.execute(
         "UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
@@ -318,6 +330,7 @@ impl Store {
             &[&dataset, &head],
         )
         .await?;
+        supersede_covered(tx, dataset).await?;
         let ready: i32 = tx
             .query_one(
                 "SELECT coalesce(max(version),0) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready'",
@@ -352,11 +365,12 @@ impl Store {
         };
         let mut base = load_fold(tx, base).await?;
         let mut delta = load_fold(tx, delta).await?;
-        // The order the server's own readers merge in (load_parts).
+        // The order the server's own readers merge in, resets on parts without
+        // a file included (load_parts).
         let mut parts = tx
             .query(
                 "SELECT version,key,coalesce(rows,0),coalesce(bytes,0),resets,format='parquet' FROM grad_dataset_parts
-                 WHERE dataset_id=$1 AND version>$2 AND version<=$3 AND key IS NOT NULL
+                 WHERE dataset_id=$1 AND version>$2 AND version<=$3
                  ORDER BY version,batch,id",
                 &[&dataset, &after, &head],
             )
@@ -364,9 +378,10 @@ impl Store {
             .into_iter()
             .map(|r| {
                 Ok((
+                    r.try_get::<_, Option<String>>(1)?,
                     Part {
                         version: r.try_get(0)?,
-                        key: r.try_get(1)?,
+                        key: String::new(),
                         rows: r.try_get(2)?,
                         bytes: r.try_get(3)?,
                         resets: r.try_get(4)?,
@@ -376,17 +391,23 @@ impl Store {
             })
             .collect::<Result<Vec<_>>>()?;
         // A full resync since: the fold starts over from its resetting part.
-        if let Some(reset) = parts.iter().rposition(|(p, _)| p.resets) {
+        if let Some(reset) = parts.iter().rposition(|(_, p, _)| p.resets) {
             parts.drain(..reset);
             base = None;
             delta = None;
             after = 0;
         }
         // Only a part the fold reads can block it.
-        if parts.iter().any(|(_, parquet)| !parquet) {
+        if parts
+            .iter()
+            .any(|(key, _, parquet)| key.is_some() && !parquet)
+        {
             return Ok(Window::Unsupported);
         }
-        let mut parts: Vec<Part> = parts.into_iter().map(|(p, _)| p).collect();
+        let mut parts: Vec<Part> = parts
+            .into_iter()
+            .filter_map(|(key, p, _)| key.map(|key| Part { key, ..p }))
+            .collect();
         // A chunk is at least the base's size, so a major fold's base at least
         // doubles, and at most max_chunk_rows, so its inputs fit a worker's disk.
         let max_rows = SETTINGS
@@ -417,6 +438,7 @@ impl Store {
         dataset: &str,
         continuing: bool,
     ) -> Result<bool> {
+        supersede_covered(tx, dataset).await?;
         let Some(row) = tx
             .query_opt(
                 "SELECT d.workspace_id,d.version>coalesce((SELECT max(version) FROM grad_dataset_versions v
@@ -669,22 +691,16 @@ impl Store {
         let result = req
             .get("fold")
             .filter(|f| f.is_object() && status == "completed");
+        // A result that isn't its plan fails the attempt (below): another
+        // attempt of the same worker would write the same.
+        let mut invalid = false;
         let mut written = Vec::new();
-        for f in result.map_or(Ok(&Vec::new()), |r| {
-            r["files"].as_array().ok_or(StoreError::InvalidRecord)
-        })? {
-            let key = job_blob(&ws, id, attempt, &digest(f, "upload_id")?);
-            let bytes = self.objects()?.head(&key).await? as i64;
-            written.push(FoldFile {
-                bucket: small(f, "bucket")?,
-                ordinal: small(f, "ordinal")?,
-                key,
-                rows: integer(f, "rows")?,
-                records: integer(f, "records")?,
-                bytes,
-                min_ts: f["min_ts"].as_str().map(String::from),
-                max_ts: f["max_ts"].as_str().map(String::from),
-            });
+        if let Some(r) = result {
+            match self.fold_files(&ws, id, attempt, r).await {
+                Ok(files) => written = files,
+                Err(StoreError::InvalidRecord) => invalid = true,
+                Err(e) => return Err(e),
+            }
         }
         let mut client = self.client().await?;
         let mut tx = client.transaction().await?;
@@ -706,15 +722,30 @@ impl Store {
         let error = req["error"].as_str();
         let mut continuing = false;
         let status = match (status, input, result) {
-            ("completed", Some(input), Some(result)) => {
+            ("completed", Some(input), Some(result)) if !invalid => {
                 for f in &written {
                     crate::maintenance::protect_blob(&tx, &f.key).await?;
                 }
-                finish(&tx, id, "completed", None).await?;
-                // A backlog's next chunk starts at once.
-                continuing = commit_fold(&tx, &input, id, result, written).await?
-                    && input.head > input.version;
-                "completed"
+                let commit = tx.transaction().await?;
+                finish(&commit, id, "completed", None).await?;
+                match commit_fold(&commit, &input, id, result, written).await {
+                    Ok(applied) => {
+                        commit.commit().await?;
+                        // A backlog's next chunk starts at once.
+                        continuing = applied && input.head > input.version;
+                        "completed"
+                    }
+                    Err(e) if mismatch(&e) => {
+                        commit.rollback().await?;
+                        finish(&tx, id, "failed", Some(MISMATCH)).await?;
+                        "failed"
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            ("completed", Some(_), Some(_)) => {
+                finish(&tx, id, "failed", Some(MISMATCH)).await?;
+                "failed"
             }
             ("completed", ..) => {
                 finish(
@@ -762,6 +793,35 @@ impl Store {
         Ok(fold_response(id, status))
     }
 
+    /// A completed fold's files, at its attempt's upload keys.
+    async fn fold_files(
+        &self,
+        ws: &str,
+        id: &str,
+        attempt: i32,
+        result: &Value,
+    ) -> Result<Vec<FoldFile>> {
+        let mut written = Vec::new();
+        for f in result["files"]
+            .as_array()
+            .ok_or(StoreError::InvalidRecord)?
+        {
+            let key = job_blob(ws, id, attempt, &digest(f, "upload_id")?);
+            let bytes = self.objects()?.head(&key).await? as i64;
+            written.push(FoldFile {
+                bucket: small(f, "bucket")?,
+                ordinal: small(f, "ordinal")?,
+                key,
+                rows: integer(f, "rows")?,
+                records: integer(f, "records")?,
+                bytes,
+                min_ts: f["min_ts"].as_str().map(String::from),
+                max_ts: f["max_ts"].as_str().map(String::from),
+            });
+        }
+        Ok(written)
+    }
+
     /// A retried completion of an attempt that already closed answers as the
     /// first one did.
     async fn closed_fold(&self, id: &str, attempt: i32) -> Result<Value> {
@@ -776,6 +836,18 @@ impl Store {
             .await?
             .ok_or(StoreError::Conflict)?;
         Ok(fold_response(id, row.try_get(0)?))
+    }
+}
+
+const MISMATCH: &str = "The fold's result does not match its plan.";
+
+/// A result the plan refuses, or one Postgres can't store (a malformed
+/// timestamp: SQLSTATE class 22, data exception).
+fn mismatch(e: &StoreError) -> bool {
+    match e {
+        StoreError::InvalidRecord => true,
+        StoreError::Query(code) => code.starts_with("22"),
+        _ => false,
     }
 }
 

@@ -6,10 +6,21 @@ use crate::{segments, Store, StoreError};
 impl Store {
     pub async fn recover_pending_datasets(&self) -> Result<(), StoreError> {
         self.retire_legacy_scans().await?;
-        // request_fold applies the view guard, the split throttle and the back-off.
-        let ids = self
-            .client()
-            .await?
+        let client = self.client().await?;
+        // A fold whose last attempt's lease expired fails here, not only when a
+        // worker next polls, so its back-off starts and a new fold can follow.
+        client
+            .execute(
+                "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
+                   worker_key=NULL,worker_id=NULL,last_error='Dataset worker lease expired'
+                 WHERE kind='dataset' AND payload->>'op'='fold' AND status='running'
+                   AND attempt>=max_attempts AND lease_expires_at<=now()",
+                &[],
+            )
+            .await?;
+        // Only datasets a fold can be queued for now, so ones that can't fill
+        // none of the batch. request_fold checks the same and the throttle.
+        let ids = client
             .query(
                 "SELECT v.dataset_id FROM grad_dataset_versions v JOIN grad_datasets d ON d.id=v.dataset_id
                  WHERE v.state='pending'
@@ -23,10 +34,28 @@ impl Store {
                        AND j.payload->>'op'='filter' AND j.payload->>'dataset_id'=v.dataset_id
                        ORDER BY j.created_at DESC,j.id COLLATE \"C\" DESC LIMIT 1) f
                      WHERE f.status<>'completed'))
+                   -- A fold that keeps failing backs off (1 min, doubling, at most an hour).
+                   AND NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS n,max(j.finished_at) AS last FROM grad_jobs j
+                     WHERE j.kind='dataset' AND j.payload->>'op'='fold' AND j.status='failed'
+                       AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
+                         (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id),
+                         'epoch'::timestamptz)) b
+                     WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,b.n-1),3600)))
                  GROUP BY v.dataset_id ORDER BY min(v.created_at) LIMIT 100",
                 &[],
             )
             .await?;
+        // A fold nobody has claimed for 10 minutes, of a dataset no fold can
+        // read (JSONL, say one an older writer queued): merge it here.
+        let unclaimed = client
+            .query(
+                "SELECT DISTINCT payload->>'dataset_id' FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
+                   AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+                   AND updated_at<now()-interval '10 minutes' AND payload->>'dataset_id' IS NOT NULL LIMIT 100",
+                &[],
+            )
+            .await?;
+        drop(client);
         let mut result = Ok(());
         for row in ids {
             // A missing object in one dataset must not stall the others.
@@ -34,7 +63,24 @@ impl Store {
                 result = Err(e);
             }
         }
+        for row in unclaimed {
+            if let Err(e) = self.merge_if_blocked(row.try_get(0)?).await {
+                result = Err(e);
+            }
+        }
         result
+    }
+
+    async fn merge_if_blocked(&self, id: &str) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let blocked = self.fold_blocked(&tx, id).await?;
+        tx.commit().await?;
+        drop(client);
+        if blocked {
+            return self.recover_dataset(id).await;
+        }
+        Ok(())
     }
 
     async fn fold_pending(&self, id: &str) -> Result<(), StoreError> {
