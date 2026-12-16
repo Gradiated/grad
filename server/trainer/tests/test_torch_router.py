@@ -734,12 +734,36 @@ class RouterTrainingTests(TorchCase):
         self.assertNotIn("adapter_config.json", {p.name for p in out.artifact_dir.iterdir()})
         priced = run_recipe(
             "router",
-            {**CONFIG, "epochs": 1, "recipe_params": {"rubric": "ok", "pricing": {"cheap/m": 1, "strong/m": 5}}},
+            {**CONFIG, "epochs": 1, "thinking": "off", "preserve_thinking": True, "reasoning_effort": "low", "recipe_params": {"rubric": "ok", "pricing": {"cheap/m": 1, "strong/m": 5}}},
             records,
             self.tmpdir(),
         )
-        self.assertEqual(json.loads((priced.artifact_dir / "router_config.json").read_text())["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
+        config = json.loads((priced.artifact_dir / "router_config.json").read_text())
+        self.assertEqual(config["pricing"], {"cheap/m": 1.0, "strong/m": 5.0})
+        self.assertEqual(config["chat_template_kwargs"], {
+            "add_generation_prompt": True, "enable_thinking": False, "preserve_thinking": True, "reasoning_effort": "low",
+        })
         self.assertFalse(math.isnan(priced.eval_report["pareto_summary"]["offload_rate"]))
+        self.assertEqual(config["render_sha256"], self._exported_render_hash(config))
+        enabled = run_recipe("router", {**CONFIG, "epochs": 1, "thinking": "on"}, records, self.tmpdir())
+        enabled_config = json.loads((enabled.artifact_dir / "router_config.json").read_text())
+        self.assertEqual(enabled_config["render_sha256"], self._exported_render_hash(enabled_config))
+        self.assertNotEqual(config["render_sha256"], enabled_config["render_sha256"])
+
+    @staticmethod
+    def _exported_render_hash(config: dict) -> str:
+        import hashlib
+
+        from grad_trainer.recipes.router import RENDER_PROBE
+        from grad_trainer.templates import render_chat
+
+        digest = hashlib.sha256()
+        for messages in RENDER_PROBE:
+            rendered = render_chat(
+                list(messages), template_revision=config["template_revision"], **config["chat_template_kwargs"]
+            )
+            digest.update(rendered.text.encode() + b"\x1e")
+        return digest.hexdigest()
 
     def test_truncation_warning_and_unpriced_threshold_policy(self) -> None:
         # Tiny max_seq_len forces >5% left-truncation; unpriced records trigger policy="threshold".

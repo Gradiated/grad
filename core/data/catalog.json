@@ -1,0 +1,358 @@
+[
+  {
+    "id": "qwen/qwen3.5-0.8b",
+    "hf_repo": "Qwen/Qwen3.5-0.8B",
+    "family": "llm",
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 0.2,
+    "max_context_tokens": 262144,
+    "template_revision": "qwen3.5@1",
+    "calibrated_lrs": {
+      "sft": 0.0008,
+      "rl": 0.00005,
+      "grpo": 0.00005,
+      "dpo": 0.00003,
+      "distill": 0.0003,
+      "reward": 0.00015
+    },
+    "min_gpu_memory_gb": 12,
+    "recipes": [
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 0.8,
+    "chars_per_token": 4.5,
+    "profile": {
+      "weights_gb": 1.7,
+      "train_tokens_per_s": 15600,
+      "load_s": 25,
+      "checkpoint_s": 1
+    }
+  },
+  {
+    "id": "qwen/qwen3.5-2b",
+    "hf_repo": "Qwen/Qwen3.5-2B",
+    "family": "llm",
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [
+      "router"
+    ],
+    "price_per_million_tokens_usd": 0.4,
+    "max_context_tokens": 262144,
+    "template_revision": "qwen3.5@1",
+    "calibrated_lrs": {
+      "sft": 0.0007,
+      "rl": 0.00004,
+      "grpo": 0.00004,
+      "dpo": 0.00003,
+      "distill": 0.00025,
+      "reward": 0.00012,
+      "router": 0.0005
+    },
+    "min_gpu_memory_gb": 16,
+    "recipes": [
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "router",
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 2,
+    "chars_per_token": 4.5,
+    "profile": {
+      "weights_gb": 4.5,
+      "train_tokens_per_s": 13200,
+      "load_s": 20,
+      "checkpoint_s": 1
+    }
+  },
+  {
+    "id": "qwen/qwen3.5-4b",
+    "hf_repo": "Qwen/Qwen3.5-4B",
+    "family": "llm",
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [
+      "distill"
+    ],
+    "price_per_million_tokens_usd": 0.8,
+    "max_context_tokens": 262144,
+    "template_revision": "qwen3.5@1",
+    "calibrated_lrs": {
+      "sft": 0.0006,
+      "rl": 0.00003,
+      "grpo": 0.00003,
+      "dpo": 0.000025,
+      "distill": 0.0002,
+      "reward": 0.0001
+    },
+    "min_gpu_memory_gb": 28,
+    "recipes": [
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 4,
+    "chars_per_token": 4.5,
+    "profile": {
+      "weights_gb": 9.3,
+      "train_tokens_per_s": 6200,
+      "load_s": 25,
+      "checkpoint_s": 1
+    }
+  },
+  {
+    "id": "qwen/qwen3.5-9b",
+    "hf_repo": "Qwen/Qwen3.5-9B",
+    "family": "llm",
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [
+      "sft",
+      "dpo",
+      "reward",
+      "grpo"
+    ],
+    "price_per_million_tokens_usd": 1.5,
+    "max_context_tokens": 262144,
+    "template_revision": "qwen3.5@1",
+    "calibrated_lrs": {
+      "sft": 0.0005,
+      "rl": 0.000025,
+      "grpo": 0.000025,
+      "dpo": 0.00002,
+      "distill": 0.0002,
+      "reward": 0.0001
+    },
+    "min_gpu_memory_gb": 40,
+    "recipes": [
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 9,
+    "chars_per_token": 4.5,
+    "profile": {
+      "weights_gb": 19.3,
+      "train_tokens_per_s": 4900,
+      "load_s": 35,
+      "checkpoint_s": 1
+    }
+  },
+  {
+    "id": "qwen/qwen3.8-27b",
+    "hf_repo": "Qwen/Qwen3.8-27B",
+    "family": "llm",
+    "modalities": [
+      "text",
+      "image"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 4.2,
+    "max_context_tokens": 262144,
+    "template_revision": "qwen3.8@1",
+    "calibrated_lrs": {
+      "sft": 0.0003,
+      "rl": 0.000015,
+      "grpo": 0.000015,
+      "dpo": 0.00001,
+      "distill": 0.0001,
+      "reward": 0.00006
+    },
+    "min_gpu_memory_gb": 76,
+    "recipes": [
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 27,
+    "chars_per_token": 4.5,
+    "profile": {
+      "weights_gb": 55.6,
+      "train_tokens_per_s": 1650,
+      "load_s": 85,
+      "checkpoint_s": 3
+    }
+  },
+  {
+    "id": "gradiated/linden-1",
+    "hf_repo": "gradiated/linden-1",
+    "family": "llm",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "frozen_head"
+    ],
+    "default_for": [
+      "decision"
+    ],
+    "price_per_million_tokens_usd": 0.5,
+    "max_context_tokens": 32768,
+    "template_revision": "gemma4@1",
+    "calibrated_lrs": {
+      "decision": 0.0003
+    },
+    "min_gpu_memory_gb": 78,
+    "recipes": [
+      "decision"
+    ],
+    "dev": false,
+    "param_billions": 31,
+    "chars_per_token": 4,
+    "profile": {
+      "weights_gb": 62.5,
+      "train_tokens_per_s": 1350,
+      "load_s": 200,
+      "checkpoint_s": 1
+    }
+  },
+  {
+    "id": "test/tiny-qwen3",
+    "hf_repo": null,
+    "family": "llm",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "lora",
+      "prefix_kv"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 1,
+    "max_context_tokens": 2048,
+    "template_revision": "qwen3@3",
+    "calibrated_lrs": {
+      "sft": 0.001,
+      "rl": 0.0001,
+      "grpo": 0.0001,
+      "dpo": 0.0001,
+      "router": 0.001,
+      "decision": 0.001,
+      "cartridge": 0.01,
+      "distill": 0.001,
+      "reward": 0.001
+    },
+    "min_gpu_memory_gb": 1,
+    "recipes": [
+      "cartridge",
+      "decision",
+      "distill",
+      "dpo",
+      "grpo",
+      "reward",
+      "router",
+      "sft"
+    ],
+    "dev": true,
+    "chars_per_token": 1.5,
+    "profile": {
+      "weights_gb": 0.01,
+      "train_tokens_per_s": 20000,
+      "load_s": 8,
+      "checkpoint_s": 0
+    }
+  },
+  {
+    "id": "test/tiny-qwen3-teacher",
+    "hf_repo": null,
+    "family": "llm",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "lora",
+      "prefix_kv"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 2,
+    "max_context_tokens": 2048,
+    "template_revision": "qwen3@3",
+    "calibrated_lrs": {
+      "sft": 0.001
+    },
+    "min_gpu_memory_gb": 1,
+    "recipes": [
+      "sft"
+    ],
+    "dev": true,
+    "chars_per_token": 1.5,
+    "profile": {
+      "weights_gb": 0.01,
+      "train_tokens_per_s": 20000,
+      "load_s": 8,
+      "checkpoint_s": 0
+    }
+  },
+  {
+    "id": "test/tiny-bert",
+    "hf_repo": null,
+    "family": "encoder",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "encoder_full"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 0.5,
+    "max_context_tokens": 512,
+    "template_revision": "bge@1",
+    "calibrated_lrs": {
+      "embedding": 0.0001
+    },
+    "min_gpu_memory_gb": 1,
+    "recipes": [
+      "embedding"
+    ],
+    "dev": true,
+    "chars_per_token": 4,
+    "profile": {
+      "weights_gb": 0.01,
+      "train_tokens_per_s": 20000,
+      "load_s": 8,
+      "checkpoint_s": 0
+    }
+  }
+]

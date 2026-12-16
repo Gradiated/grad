@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Re-captures the shared wire fixtures from a live stack (tests/harness/stack.ts
+ * Re-captures the shared wire fixtures from a live stack (grad-test-stack
  * with the reference worker), so SDK unit tests replay real server shapes.
  *
- *   node tests/fixtures/wire/capture.mjs        # needs `pnpm -C server/api install`
+ *   node tests/fixtures/wire/capture.mjs        # needs `cargo build --bin grad-server --bin grad-test-stack`
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,14 +14,15 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "../../..");
-const apiDir = path.join(repo, "server", "api");
+const stack = process.env.GRAD_TEST_STACK ?? path.resolve(repo, process.env.CARGO_TARGET_DIR ?? "target", "debug", "grad-test-stack");
 
 const bootStack = (args) =>
   new Promise((resolve, reject) => {
-    const child = spawn(path.join(apiDir, "node_modules", ".bin", "tsx"), ["../../tests/harness/stack.ts", ...args], {
-      cwd: apiDir,
+    const child = spawn(stack, args, {
+      cwd: repo,
       stdio: ["pipe", "pipe", "inherit"],
     });
+    child.once("error", reject);
     const lines = createInterface({ input: child.stdout });
     lines.once("line", (line) => resolve({ child, info: JSON.parse(line) }));
     child.once("exit", (code) => reject(new Error(`stack exited ${code}`)));

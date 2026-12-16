@@ -1,0 +1,221 @@
+"""Local execution of the same plan and recipe as a queued run."""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import asdict
+import json
+import logging
+import os
+import signal
+from pathlib import Path
+import sys
+import tempfile
+from uuid import uuid4
+import warnings
+
+from .gpu import ALLOC_CONF
+from .placement import Device, preview_metal, resolve_device
+
+
+def _omit_missing(value):
+    """Arrow fills absent optional fields with null, including nested message fields."""
+    if isinstance(value, dict):
+        return {key: _omit_missing(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_omit_missing(item) for item in value]
+    return value
+
+
+def fetch(dataset: str, path: Path) -> None:
+    from datasets import load_dataset
+
+    repo, _, revision = dataset.removeprefix("hf://").partition("@")
+    rows = load_dataset(repo, revision=revision or None, split="train")
+    with path.open("x", encoding="utf-8") as stream:
+        for row in rows:
+            print(json.dumps(_omit_missing(row), allow_nan=False), file=stream)
+
+
+def plan(resolved: dict, device: Device) -> dict:
+    resolved["execution"] = "direct"
+    resolved["device"] = asdict(device)
+    if resolved.get("resolved_config", {}).get("adapter", {}).get("quantization") == "nf4" and not device.id.startswith("cuda:"):
+        raise ValueError("QLoRA requires a CUDA device. Omit --qlora to train with a full-precision base.")
+    minimum = resolved.get("min_gpu_memory_gb")
+    if minimum and device.memory_gib is not None and device.memory_gib < minimum:
+        resolved["warnings"].append(
+            f"{device.id} has {device.memory_gib} GiB, below the estimated {minimum} GiB required."
+        )
+    resolved["warnings"].insert(0, "Cost and duration estimates are for Cloud. This local run incurs no Grad charges.")
+    return resolved
+
+
+def _step_summary(metric: dict, total: int | None) -> str:
+    step = metric["step"]
+    fields = [f"step {step}/{total}" if total else f"step {step}"]
+    for label, value in (
+        ("loss", metric.get("loss")),
+        ("eval", (metric.get("eval_metrics") or {}).get("eval_loss")),
+        ("lr", metric.get("lr")),
+    ):
+        if value is not None:
+            fields.append(f"{label} {value:.5g}")
+    if "tokens" in metric:
+        fields.append(f"tokens {metric['tokens']:,}")
+    return "  ".join(fields)
+
+
+def train(args: dict, device: Device, stdout) -> dict:
+    queued = args["action"] == "execute"
+    if queued:
+        config = args["config"]
+        run_id = args["run_id"]
+        directory = Path(args["directory"])
+    else:
+        resolved = plan(args["resolved"], device)
+        if args["plan"]:
+            return resolved
+        config = resolved["resolved_config"]
+        run_id = "run_" + uuid4().hex
+        directory = Path(".grad/runs") / run_id
+        from .local_state import LocalRun
+
+        local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        print(f"Run directory: {directory}", file=sys.stderr)
+
+    from .bundles import bundle_run
+    from .recipes import get_recipe_runner
+    from .runner_types import Budget, RunCallbacks
+
+    print(f"Training on {device.id} · {device.name}", file=sys.stderr)
+    runner = get_recipe_runner(config["recipe_kind"])
+    records = json.loads(Path(args["records_path"]).read_text())
+    bundle = directory / "artifact.grad.tar.gz"
+
+    with tempfile.TemporaryDirectory(dir=directory) as work, (directory / "metrics.jsonl").open("w") as metrics:
+
+        def log(metric):
+            line = json.dumps(metric)
+            print(line, file=metrics, flush=True)
+            if queued:
+                print(line, file=stdout, flush=True)
+            else:
+                print(_step_summary(metric, resolved.get("estimated_steps")), file=sys.stderr, flush=True)
+            return False
+
+        output = runner.run(
+            config, records, budget=Budget(args.get("max_cost_usd"), args.get("price", 0)),
+            callbacks=RunCallbacks(on_step=log, on_checkpoint=None if queued else local.save),
+            workdir=Path(work), resume=None if queued else local.resume,
+        )
+        if queued and output.status == "stopped_budget":
+            raise SystemExit(42)
+        if output.status != "completed":
+            raise ValueError(f"Training ended with status {output.status}")
+        info = bundle_run(output, Path(work) / bundle.name, run_id)
+        info.path.rename(bundle)
+        if not queued:
+            local.finish()
+    result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
+    if fmt := args.get("export"):
+        from .exporter import export
+
+        print(f"Saved {bundle}", file=sys.stderr)
+        result["export"] = export(bundle, fmt, directory / fmt)
+    return result
+
+
+def main():
+    # Unwind temporary export and serving directories on supervisor shutdown.
+    # A worker installs its own lease handoff handlers once it starts polling.
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    # Keep the protocol stream private. Native libraries and subprocesses can
+    # write directly to fd 1, bypassing Python's redirect_stdout.
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as stdout:
+        os.dup2(2, 1)
+        _run(stdout)
+
+
+def _run(stdout):
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", ALLOC_CONF)
+    args = json.load(sys.stdin)
+    # This process runs one CLI request. Torch imports distributed logging even
+    # for single-device training, and PEFT still probes the old property name.
+    if sys.platform == "darwin":
+        logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").addFilter(
+            lambda event: event.getMessage() != "NOTE: Redirects are currently not supported in MacOs."
+        )
+    warnings.filterwarnings(
+        "ignore", message="`is_gradient_checkpointing` is deprecated", category=FutureWarning,
+        module=r"transformers\.modeling_utils",
+    )
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            if args["action"] == "fetch":
+                fetch(args["dataset"], Path(args["path"]))
+                print("{}", file=stdout)
+                return
+            selector = os.environ.get("GRAD_TRAINER_DEVICE") or "auto"
+            if args["action"] == "train" and args.get("plan") and "--metal-preview" in sys.argv[2:]:
+                device = preview_metal(selector)
+                if device.id == "mps":
+                    args["resolved"]["warnings"].append(
+                        "Memory is estimated from macOS. Training verifies PyTorch support before the first step."
+                    )
+            else:
+                device = resolve_device(selector)
+            device.activate()
+            if args["action"] == "device":
+                print(json.dumps(asdict(device)), file=stdout)
+                return
+            if args["action"] in ("probe", "worker", "local_worker"):
+                from . import worker  # Check the host dependencies before changing Compose.
+
+                if args["action"] == "probe":
+                    print(json.dumps({"device": asdict(device)}), file=stdout)
+                    return
+                embedded = args["action"] == "local_worker"
+                default_kinds = "train,trainer,import" if embedded else "train,trainer"
+                os.environ.update(
+                    GRAD_SERVER_URL=args["url"],
+                    GRAD_WORKER_TOKEN=args.pop("key"),
+                    GRAD_WORKER_KINDS=os.environ.get("GRAD_WORKER_KINDS", "").strip() or default_kinds,
+                )
+                if embedded:
+                    return worker.main()
+                os.environ["GRAD_LOCAL_STORAGE_PORT"] = str(args["s3_port"])
+                if args.get("marker"):
+                    os.environ.update(
+                        GRAD_LOCAL_WORKER_MARKER=args["marker"],
+                        GRAD_LOCAL_WORKER_GENERATION=args["generation"],
+                    )
+                print(f"Host trainer on {device.id} · {device.name}", file=sys.stderr)
+                return worker.main()
+            if args["action"] in ("train", "execute"):
+                result = train(args, device, stdout)
+                if args["action"] == "execute":
+                    return
+            elif args["action"] == "serve":
+                from .exporter import serve
+
+                return serve(Path(args["bundle"]), args["port"])
+            else:
+                from .exporter import export
+
+                result = {"export": export(Path(args["bundle"]), args["format"], Path(args["output"]), args["quant"])}
+                if repo := args.get("push_to"):
+                    from huggingface_hub import HfApi
+
+                    api = HfApi()
+                    api.create_repo(repo_id=repo, private=True, exist_ok=False)
+                    api.upload_folder(repo_id=repo, folder_path=result["export"])
+                    result["repo"] = repo
+        print(json.dumps(result, indent=2), file=stdout)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as error:
+        sys.exit(f"Grad {args['action']} failed: {error}")

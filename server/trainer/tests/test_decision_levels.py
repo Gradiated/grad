@@ -52,7 +52,7 @@ class DecisionLevelTests(unittest.TestCase):
 
 
     def test_the_shared_label_table(self) -> None:
-        # spec/fixtures/score_labels.json: planner.test.ts checks the same table against records.ts.
+        # spec/fixtures/score_labels.json: core/src/decision.rs checks the same cases.
         import json
         from pathlib import Path
 

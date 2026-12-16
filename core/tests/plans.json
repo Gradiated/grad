@@ -1,0 +1,2743 @@
+[
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "test/tiny-qwen3"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 23,
+      "estimated_cost_usd": 0.000023,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.087,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000023,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "test/tiny-qwen3",
+        "thinking": "off",
+        "epochs": 3,
+        "lr_scale": 2,
+        "adapter": {
+          "kind": "lora",
+          "alpha": 4
+        },
+        "train_on": "all_assistant",
+        "loss": {
+          "kind": "cross_entropy",
+          "reduction": "per_token"
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "add",
+              "description": "Sum"
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "system",
+            "content": "Calculate."
+          },
+          {
+            "role": "user",
+            "content": "Add 3+4"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "add",
+                  "arguments": {
+                    "a": 3,
+                    "b": 4
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "7"
+          },
+          {
+            "role": "assistant",
+            "content": "7"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 4,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.0005,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 3,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "all_assistant",
+        "thinking": "off",
+        "preserve_thinking": false,
+        "reduction": "per_token",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 3,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 3,
+      "estimated_tokens": 1176,
+      "estimated_cost_usd": 0.001176,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.1301,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.001176,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch (3 over 3 epochs), below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "train_on": "all_assistant",
+        "optimizer": {
+          "grad_clip": 2
+        },
+        "eval_every": 9
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "add",
+              "description": "Sum"
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "system",
+            "content": "Calculate."
+          },
+          {
+            "role": "user",
+            "content": "Add 3+4"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "add",
+                  "arguments": {
+                    "a": 3,
+                    "b": 4
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "7"
+          },
+          {
+            "role": "assistant",
+            "content": "7"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "qwen/qwen3.5-9b",
+        "template_revision": "qwen3.5@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000125,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.5-9b at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "all_assistant",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 9,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 2
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 259,
+      "estimated_cost_usd": 0.000389,
+      "estimated_duration_s": 37,
+      "min_gpu_memory_gb": 40,
+      "price_per_million_tokens": 1.5,
+      "trained_token_fraction": 0.0927,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000389,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "Training thinking model 'qwen/qwen3.5-9b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size.",
+        "eval_every=9 is more than the 1 estimated steps; the held-out split is evaluated only at the end."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "qwen/qwen3.8-27b"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "☀"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>🌡</think>\n1"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "qwen/qwen3.8-27b",
+        "template_revision": "qwen3.8@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000075,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.8-27b at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 62,
+      "estimated_cost_usd": 0.00026,
+      "estimated_duration_s": 89,
+      "min_gpu_memory_gb": 76,
+      "price_per_million_tokens": 4.2,
+      "trained_token_fraction": 0.0645,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.00026,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "dpo",
+        "model": "test/tiny-qwen3",
+        "beta": 0.2
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "A",
+        "chosen": "B",
+        "rejected": "C"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "dpo",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_group",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "loss": {
+            "kind": "dpo",
+            "beta": 0.2
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 32,
+      "estimated_cost_usd": 0.000032,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.125,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000032,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "reward",
+        "model": "test/tiny-qwen3",
+        "rubric": "answer"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6",
+        "scores": {
+          "answer": 0.5
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "reward",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_group",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "rubric": "answer"
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 23,
+      "estimated_cost_usd": 0.000023,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.087,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000023,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "embedding",
+        "model": "test/tiny-bert",
+        "matryoshka_dims": [
+          64,
+          16
+        ],
+        "query_prefix": "query:",
+        "pool": {
+          "kind": "cls"
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "query": "search",
+        "positive": "hit",
+        "negatives": [
+          "miss"
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "embedding",
+        "model": "test/tiny-bert",
+        "template_revision": "bge@1",
+        "adapter": {
+          "kind": "encoder_full"
+        },
+        "lr": 0.0001,
+        "lr_source": "auto@2: calibrated for test/tiny-bert at batch 128, sqrt batch scaling",
+        "batch_size": 128,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "loss": {
+            "kind": "infonce",
+            "temp": 0.05
+          },
+          "pool": "cls",
+          "matryoshka_dims": [
+            16,
+            64
+          ],
+          "query_prefix": "query:"
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 11,
+      "estimated_cost_usd": 0.000005,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 0.5,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000005,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 128 is 1 step per epoch, below the 100 steps we recommend; add more epochs or more training examples (contrastive InfoNCE needs in-batch negatives; keep batch_size >= 16)."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "cartridge",
+        "model": "test/tiny-qwen3",
+        "context_text": "The number is 6",
+        "num_tokens": 16
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "cartridge",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "prefix_kv",
+          "num_tokens": 16
+        },
+        "lr": 0.0025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "context_text": "The number is 6",
+          "num_tokens": 16,
+          "loss": {
+            "kind": "top_k_kl_distill",
+            "top_k": 20
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 23,
+      "estimated_cost_usd": 0.000023,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.087,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000023,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "distill",
+        "model": "test/tiny-qwen3",
+        "teacher": "test/tiny-qwen3-teacher",
+        "epochs": 2
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6"
+      },
+      {
+        "prompt": "Hello",
+        "completion": "Hi"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "distill",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 2,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 2,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "teacher": "test/tiny-qwen3-teacher",
+          "rollout": {
+            "kind": "on_policy",
+            "max_new_tokens": 32
+          },
+          "loss": {
+            "kind": "top_k_kl_distill",
+            "top_k": 32
+          },
+          "teacher_token_weight": 2
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 2,
+      "total_records": 2,
+      "estimated_steps": 2,
+      "estimated_tokens": 544,
+      "estimated_cost_usd": 0.000544,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 4,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.15,
+      "labeling": null,
+      "teacher": {
+        "model": "test/tiny-qwen3-teacher",
+        "price_per_million_tokens": 2,
+        "estimated_tokens": 184,
+        "estimated_cost_usd": 0.000368
+      },
+      "cost_breakdown": {
+        "train_usd": 0.000176,
+        "teacher_usd": 0.000368,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "1 training example at batch 8 is 1 step per epoch (2 over 2 epochs), below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "grpo",
+        "model": "test/tiny-qwen3",
+        "max_steps": 1,
+        "kl_coef": 0,
+        "loss": {
+          "kind": "grpo",
+          "clip_high": 0.28
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "grpo",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.0000177,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 4,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "validator": "exact_match",
+          "group_size": 8,
+          "max_tokens": 1024,
+          "temperature": 1,
+          "advantage": "group_std",
+          "kl_coef": 0,
+          "skip_zero_var": true,
+          "max_steps": 1,
+          "loss": {
+            "kind": "grpo",
+            "clip_low": 0.2,
+            "clip_high": 0.28
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 16640,
+      "estimated_cost_usd": 0.01664,
+      "estimated_duration_s": 12,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.9846,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.01664,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "grpo",
+        "validator": "math",
+        "system_prompt": "Hi",
+        "group_size": 4,
+        "max_tokens": 35
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "What is 4+2?",
+        "completion": "6"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "grpo",
+        "model": "qwen/qwen3.5-9b",
+        "template_revision": "qwen3.5@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00000442,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.5-9b at batch 128, sqrt batch scaling",
+        "batch_size": 4,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "validator": "math_equivalence",
+          "system_prompt": "Hi",
+          "group_size": 4,
+          "max_tokens": 35,
+          "temperature": 1,
+          "advantage": "group_std",
+          "kl_coef": 0.04,
+          "skip_zero_var": true,
+          "loss": {
+            "kind": "grpo",
+            "clip_low": 0.2,
+            "clip_high": 0.2
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 576,
+      "estimated_cost_usd": 0.000864,
+      "estimated_duration_s": 37,
+      "min_gpu_memory_gb": 40,
+      "price_per_million_tokens": 1.5,
+      "trained_token_fraction": 0.7292,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000864,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 4 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "router",
+        "model": "test/tiny-qwen3"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "go",
+        "scores": {
+          "x/a": 1,
+          "x/b": 0.2
+        }
+      },
+      {
+        "prompt": "do",
+        "scores": {
+          "x/a": 0,
+          "x/b": 0.8
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "router",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "frozen_head"
+        },
+        "lr": 0.00025,
+        "lr_source": "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.15,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "max_seq_len": 2048,
+          "models": [
+            "x/a",
+            "x/b"
+          ]
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 2,
+      "total_records": 2,
+      "estimated_steps": 1,
+      "estimated_tokens": 10,
+      "estimated_cost_usd": 0.00001,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.00001,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": {
+        "sampled": false,
+        "total_groups": 2,
+        "complete_groups": 2,
+        "partial_groups": 0,
+        "fallback_model": "x/a",
+        "missing_fallback_groups": 0,
+        "missing_cost_records": 2,
+        "all_candidates_priced": false,
+        "per_model": {
+          "x/a": {
+            "records": 2,
+            "groups": 2,
+            "mean_score": 0.5,
+            "missing_cost_records": 2
+          },
+          "x/b": {
+            "records": 2,
+            "groups": 2,
+            "mean_score": 0.5,
+            "missing_cost_records": 2
+          }
+        },
+        "split_counts": {
+          "train_groups": 1,
+          "selection_groups": 1,
+          "heldout_groups": 0
+        },
+        "session_skew": null,
+        "estimated_prompt_tokens": {
+          "p50": 9,
+          "p95": 9,
+          "max": 9,
+          "estimated_truncated_groups": 0,
+          "max_seq_len": 2048,
+          "truncation_side": "left",
+          "estimation_method": "chars_div_4"
+        }
+      },
+      "warnings": [
+        "No per-request serving price for x/a, x/b (pass recipe.pricing, or log metrics.cost_usd on your records): cost-aware routing falls back to an offload-only threshold and cost_savings_pct is null.",
+        "Router held-out calibration/evaluation folds are small (1 selection groups, 0 held-out groups; recommend at least 30 each). Add more scored prompt groups or raise split.eval_fraction."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "router",
+        "model": "test/tiny-qwen3",
+        "rubric": "ok",
+        "pricing": {
+          "x/a": 0.01,
+          "x/b": 0.03
+        },
+        "fallback": "x/b",
+        "max_quality_drop": 0.05
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "demo0",
+        "metadata": {
+          "model": "x/a"
+        },
+        "scores": {
+          "ok": 0.25
+        }
+      },
+      {
+        "prompt": "demo0",
+        "metadata": {
+          "model": "x/b"
+        },
+        "scores": {
+          "ok": 0.5
+        }
+      },
+      {
+        "prompt": "demo1",
+        "metadata": {
+          "model": "x/a"
+        },
+        "scores": {
+          "ok": 0.75
+        }
+      },
+      {
+        "prompt": "demo1",
+        "metadata": {
+          "model": "x/b"
+        },
+        "scores": {
+          "ok": 1
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "router",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "frozen_head"
+        },
+        "lr": 0.00025,
+        "lr_source": "unused: the router's MLP head trains at its own learning rates (3e-4 and 1e-3, early-stopped)",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.15,
+          "seed": 42,
+          "train_records": 2,
+          "eval_records": 2
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "pricing": {
+            "x/a": 0.01,
+            "x/b": 0.03
+          },
+          "fallback": "x/b",
+          "max_quality_drop": 0.05,
+          "max_seq_len": 2048,
+          "rubric": "ok",
+          "models": [
+            "x/a",
+            "x/b"
+          ]
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 4,
+      "total_records": 4,
+      "estimated_steps": 1,
+      "estimated_tokens": 12,
+      "estimated_cost_usd": 0.000012,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000012,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": {
+        "sampled": false,
+        "total_groups": 2,
+        "complete_groups": 2,
+        "partial_groups": 0,
+        "fallback_model": "x/b",
+        "missing_fallback_groups": 0,
+        "missing_cost_records": 4,
+        "all_candidates_priced": true,
+        "per_model": {
+          "x/a": {
+            "records": 2,
+            "groups": 2,
+            "mean_score": 0.5,
+            "missing_cost_records": 2
+          },
+          "x/b": {
+            "records": 2,
+            "groups": 2,
+            "mean_score": 0.75,
+            "missing_cost_records": 2
+          }
+        },
+        "split_counts": {
+          "train_groups": 1,
+          "selection_groups": 1,
+          "heldout_groups": 0
+        },
+        "session_skew": null,
+        "estimated_prompt_tokens": {
+          "p50": 10,
+          "p95": 10,
+          "max": 10,
+          "estimated_truncated_groups": 0,
+          "max_seq_len": 2048,
+          "truncation_side": "left",
+          "estimation_method": "chars_div_4"
+        }
+      },
+      "warnings": [
+        "Router held-out calibration/evaluation folds are small (1 selection groups, 0 held-out groups; recommend at least 30 each). Add more scored prompt groups or raise split.eval_fraction."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "decision",
+        "model": "test/tiny-qwen3",
+        "questions": {
+          "ok": {
+            "type": "noul"
+          }
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "state": {
+          "id": "abc"
+        },
+        "expected_output": {
+          "ok": true
+        }
+      },
+      {
+        "state": {
+          "id": "def"
+        },
+        "expected_output": {
+          "ok": false
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "decision",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "frozen_head"
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.15,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "max_seq_len": 2048,
+          "questions": {
+            "ok": {
+              "type": "noul"
+            }
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 2,
+      "total_records": 2,
+      "estimated_steps": 1,
+      "estimated_tokens": 164,
+      "estimated_cost_usd": 0.000164,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000164,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": []
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "decision",
+        "model": "test/tiny-qwen3"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "state": {
+          "id": "a"
+        },
+        "questions": {
+          "label": {
+            "type": "choice",
+            "criteria": [
+              "yes",
+              "no"
+            ]
+          }
+        },
+        "expected_output": {
+          "label": "no"
+        }
+      },
+      {
+        "state": {
+          "id": "b"
+        },
+        "questions": {
+          "label": {
+            "type": "choice",
+            "criteria": [
+              "yes",
+              "no"
+            ]
+          }
+        },
+        "expected_output": {
+          "label": "yes"
+        }
+      },
+      {
+        "state": {
+          "id": "c"
+        },
+        "questions": {
+          "label": {
+            "type": "choice",
+            "criteria": [
+              "yes",
+              "no"
+            ]
+          }
+        },
+        "expected_output": {
+          "label": "no"
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "decision",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "frozen_head"
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.15,
+          "seed": 42,
+          "train_records": 2,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "max_seq_len": 2048
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 3,
+      "total_records": 3,
+      "estimated_steps": 1,
+      "estimated_tokens": 396,
+      "estimated_cost_usd": 0.000396,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000396,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": []
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "test/tiny-qwen3",
+        "optimizer": {
+          "betas": [
+            0.85,
+            0.93
+          ],
+          "grad_clip": 0.3,
+          "weight_decay": 0.5
+        },
+        "lr": 0.00001,
+        "epochs": 4,
+        "batch_size": 1,
+        "checkpoint_ttl_days": 60,
+        "schedule": "cosine",
+        "warmup": 0.05
+      },
+      "name": "trial",
+      "dataset": "local",
+      "split": {
+        "seed": 15,
+        "strategy": "by_group",
+        "eval_fraction": 0.4
+      },
+      "max_cost_usd": 0.000001
+    },
+    "records": [
+      {
+        "id": "alpha",
+        "group_id": "h",
+        "prompt": "Q",
+        "completion": "alpha"
+      },
+      {
+        "id": "beta",
+        "group_id": "g",
+        "prompt": "Q",
+        "completion": "beta"
+      },
+      {
+        "id": "gamma",
+        "group_id": "g",
+        "prompt": "Q",
+        "completion": "gamma"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00001,
+        "lr_source": "explicit",
+        "batch_size": 1,
+        "epochs": 4,
+        "schedule": "cosine",
+        "warmup": 0.05,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 4,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.85,
+            0.93
+          ],
+          "weight_decay": 0.5,
+          "grad_clip": 0.3
+        },
+        "checkpoint_ttl_days": 60,
+        "split": {
+          "strategy": "by_group",
+          "eval_fraction": 0.4,
+          "seed": 15,
+          "train_records": 1,
+          "eval_records": 2
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 3,
+      "total_records": 3,
+      "estimated_steps": 4,
+      "estimated_tokens": 76,
+      "estimated_cost_usd": 0.000076,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.2632,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000076,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 1 is 1 step per epoch (4 over 4 epochs), below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size.",
+        "Estimated training cost ($0.000076) exceeds max_cost_usd ($0.0000010); the run will stop early with status stopped_budget."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "thinking": "on",
+        "preserve_thinking": true
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "go"
+          },
+          {
+            "role": "assistant",
+            "reasoning_content": "think now",
+            "content": "reply 1"
+          },
+          {
+            "role": "user",
+            "content": "ok?"
+          },
+          {
+            "role": "assistant",
+            "content": "<think>yes</think>yep"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "template_revision": "qwen3.5@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000175,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "on",
+        "preserve_thinking": true,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 26,
+      "estimated_cost_usd": 0.00001,
+      "estimated_duration_s": 22,
+      "min_gpu_memory_gb": 16,
+      "price_per_million_tokens": 0.4,
+      "trained_token_fraction": 0.1538,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.00001,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "test/tiny-qwen3",
+        "train_on": "all_assistant"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "tell me"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "get",
+                  "arguments": "{\"x\":true}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "result"
+          },
+          {
+            "role": "assistant",
+            "content": "okay"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "all_assistant",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 84,
+      "estimated_cost_usd": 0.000084,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.5833,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000084,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "train_on": "all_assistant"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": "tell me"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "get",
+                  "arguments": "{\"x\":true}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "content": "result"
+          },
+          {
+            "role": "assistant",
+            "content": "okay"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "template_revision": "qwen3.5@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000175,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "all_assistant",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 40,
+      "estimated_cost_usd": 0.000016,
+      "estimated_duration_s": 22,
+      "min_gpu_memory_gb": 16,
+      "price_per_million_tokens": 0.4,
+      "trained_token_fraction": 0.45,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000016,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "Training thinking model 'qwen/qwen3.5-2b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "adapter": {
+          "kind": "lora",
+          "train_multimodal_projector": true
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "what color?"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOlsAAAAASUVORK5CYII="
+                }
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "white"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "qwen/qwen3.5-2b",
+        "template_revision": "qwen3.5@1",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": true
+        },
+        "lr": 0.000175,
+        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 528,
+      "estimated_cost_usd": 0.000211,
+      "estimated_duration_s": 22,
+      "min_gpu_memory_gb": 16,
+      "price_per_million_tokens": 0.4,
+      "trained_token_fraction": 0.0057,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000211,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "Training thinking model 'qwen/qwen3.5-2b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "cartridge",
+        "model": "test/tiny-qwen3",
+        "context_text": "The number is 6",
+        "teacher": "test/tiny-qwen3-teacher",
+        "loss": {
+          "kind": "top_k_kl_distill",
+          "top_k": 7
+        },
+        "max_new_tokens": 5,
+        "slot_token": "<|fim_pad|>"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "Which number?"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "cartridge",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "prefix_kv",
+          "num_tokens": 256
+        },
+        "lr": 0.0025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "context_text": "The number is 6",
+          "teacher": "test/tiny-qwen3-teacher",
+          "max_new_tokens": 5,
+          "slot_token": "<|fim_pad|>",
+          "loss": {
+            "kind": "top_k_kl_distill",
+            "top_k": 7
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 14,
+      "estimated_cost_usd": 0.000014,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 4,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000014,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "decision",
+        "questions": {
+          "ok": {
+            "type": "score",
+            "criteria": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "levels": [
+              1,
+              3,
+              7
+            ]
+          }
+        }
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "state": {
+          "id": "abc"
+        },
+        "expected_output": {
+          "ok": 1
+        }
+      },
+      {
+        "state": {
+          "id": "def"
+        },
+        "expected_output": {
+          "ok": 7
+        }
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "decision",
+        "model": "gradiated/linden-1",
+        "template_revision": "gemma4@1",
+        "adapter": {
+          "kind": "frozen_head"
+        },
+        "lr": 0.000075,
+        "lr_source": "auto@2: calibrated for gradiated/linden-1 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.15,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "max_seq_len": 8192,
+          "questions": {
+            "ok": {
+              "type": "score",
+              "criteria": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "levels": [
+                1,
+                3,
+                7
+              ]
+            }
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 2,
+      "total_records": 2,
+      "estimated_steps": 1,
+      "estimated_tokens": 168,
+      "estimated_cost_usd": 0.000084,
+      "estimated_duration_s": 202,
+      "min_gpu_memory_gb": 78,
+      "price_per_million_tokens": 0.5,
+      "trained_token_fraction": 1,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000084,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": []
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "dpo",
+        "model": "test/tiny-qwen3"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "chosen": [
+          {
+            "role": "user",
+            "content": "Do this."
+          },
+          {
+            "role": "assistant",
+            "content": "good"
+          }
+        ],
+        "rejected": [
+          {
+            "role": "user",
+            "content": "Do this."
+          },
+          {
+            "role": "assistant",
+            "content": "bad"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "dpo",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.000025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_group",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 0
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {
+          "loss": {
+            "kind": "dpo",
+            "beta": 0.1
+          }
+        }
+      },
+      "dataset_version": 1,
+      "usable_records": 1,
+      "total_records": 1,
+      "estimated_steps": 1,
+      "estimated_tokens": 45,
+      "estimated_cost_usd": 0.000045,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.1556,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000045,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  },
+  {
+    "request": {
+      "recipe": {
+        "kind": "sft",
+        "model": "test/tiny-qwen3"
+      },
+      "name": "trial",
+      "dataset": "local"
+    },
+    "records": [
+      {
+        "prompt": "Question",
+        "expected_output": {
+          "answer": 42
+        }
+      },
+      {
+        "prompt": "Other",
+        "expected_output": "response"
+      }
+    ],
+    "expected": {
+      "resolved_config": {
+        "rule_version": "auto@2",
+        "dataset": "local",
+        "dataset_version": 1,
+        "name": "trial",
+        "recipe_kind": "sft",
+        "model": "test/tiny-qwen3",
+        "template_revision": "qwen3@3",
+        "adapter": {
+          "kind": "lora",
+          "rank": 32,
+          "alpha": 32,
+          "merge_on_export": false,
+          "train_multimodal_projector": false
+        },
+        "lr": 0.00025,
+        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "batch_size": 8,
+        "epochs": 1,
+        "schedule": "linear",
+        "warmup": 0.03,
+        "train_on": "last",
+        "thinking": "auto",
+        "preserve_thinking": false,
+        "reduction": "per_example",
+        "select": "best",
+        "checkpoint_every_steps": 1,
+        "eval_every_steps": 1,
+        "optimizer": {
+          "kind": "adamw",
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "weight_decay": 0,
+          "grad_clip": 1
+        },
+        "checkpoint_ttl_days": 30,
+        "split": {
+          "strategy": "by_session",
+          "eval_fraction": 0.1,
+          "seed": 42,
+          "train_records": 1,
+          "eval_records": 1
+        },
+        "label_eval_id": null,
+        "base_artifact": null,
+        "recipe_params": {}
+      },
+      "dataset_version": 1,
+      "usable_records": 2,
+      "total_records": 2,
+      "estimated_steps": 1,
+      "estimated_tokens": 24,
+      "estimated_cost_usd": 0.000024,
+      "estimated_duration_s": 9,
+      "min_gpu_memory_gb": 1,
+      "price_per_million_tokens": 1,
+      "trained_token_fraction": 0.2917,
+      "labeling": null,
+      "teacher": null,
+      "cost_breakdown": {
+        "train_usd": 0.000024,
+        "teacher_usd": 0,
+        "eval_usd": 0
+      },
+      "router_summary": null,
+      "warnings": [
+        "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
+        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+      ]
+    }
+  }
+]

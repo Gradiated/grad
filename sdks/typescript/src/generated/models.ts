@@ -368,6 +368,7 @@ export interface CreateTrainerEndpointTokenRequest {
   thinking?: "auto" | "on" | "off" | undefined;
   /** Default preserve_thinking flag applied to multi-turn continuations authenticated with this token. */
   preserveThinking?: boolean | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
 }
 
 export interface CreateTrainerRequest {
@@ -536,6 +537,7 @@ export type Datum = {
   /** Which assistant turns get weight 1 (the rest of the chat is context), as in recipes. */
   trainOn?: "last" | "all_assistant" | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
 };
 
 export interface DecisionAnswer {
@@ -759,6 +761,7 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
+  reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
   fingerprint?: string | undefined;
 }
@@ -1025,7 +1028,7 @@ export interface EvalRun {
   scoredDatasetVersion: number | null;
   /** Why the eval failed; null otherwise. */
   error: string | null;
-  /** While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise. */
+  /** Reason model calls are delayed, or null. A queued eval waiting for an endpoint's Retry-After interval reports rate_limited until it becomes eligible for another attempt. */
   waitingReason: ("capacity_unavailable" | "rate_limited" | "inference_unavailable") | null;
   /** When the last client output was received in `env` mode; null otherwise. */
   lastOutputAt: string | null;
@@ -1694,6 +1697,11 @@ export interface PushDatasetRequest {
   metadata?: Record<string, unknown> | undefined;
 }
 
+/** Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted). */
+export type ReasoningEffort = "low" | "medium" | "xhigh";
+
+export const ReasoningEffortValues = ["low", "medium", "xhigh"] as const;
+
 export interface RecipeEval {
   dataset: string;
   /** Dataset version (default: the current one, pinned at plan time). */
@@ -1726,6 +1734,7 @@ export interface RecipeSpec {
   thinking?: "auto" | "on" | "off" | undefined;
   /** Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only). */
   preserveThinking?: boolean | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
   /** Default per_example (LLM recipes only). */
   reduction?: "per_example" | "per_token" | undefined;
   select?: "best" | "last" | undefined;
@@ -1810,6 +1819,7 @@ export interface RenderDatasetRequest {
   trainOn?: "last" | "all_assistant" | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
   preserveThinking?: boolean | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
   limit?: number | undefined;
 }
 
@@ -1890,6 +1900,7 @@ export interface ResolvedRunConfig {
   thinking: "auto" | "on" | "off";
   /** Whether earlier assistant turns keep their reasoning in the prompt. */
   preserveThinking: boolean;
+  reasoningEffort?: ReasoningEffort | undefined;
   /** How the loss averages: per example, then across the batch, or per token. */
   reduction: "per_example" | "per_token";
   /** Which checkpoint becomes the artifact: the best by the held-out metric, or the last. */
@@ -2261,6 +2272,7 @@ export interface SampleContinuation {
   thinking?: "auto" | "on" | "off" | undefined;
   /** Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it. */
   preserveThinking?: boolean | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
 }
 
 /** Prompt tokens, a chat rendered with the generation header, or the `continue` of a multi-turn rollout (the result's `prompt_tokens` are what to train on). */
@@ -2271,6 +2283,7 @@ export type SamplePrompt = {
   messages: Array<ChatMessage>;
   tools?: Array<Record<string, unknown>> | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
+  reasoningEffort?: ReasoningEffort | undefined;
 } | {
   continue: SampleContinuation;
 };
@@ -2801,6 +2814,7 @@ export interface TrainerRenderRequest {
     /** Which assistant turns get weight 1 (the rest of the chat is context), as in recipes. */
     trainOn?: "last" | "all_assistant" | undefined;
     thinking?: "auto" | "on" | "off" | undefined;
+    reasoningEffort?: ReasoningEffort | undefined;
   }>;
 }
 

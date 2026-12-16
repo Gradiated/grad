@@ -1,0 +1,620 @@
+mod recovery;
+use crate::{blobs::hash, segments, workspace_key};
+use crate::{new_id, text, RunQuery, Store, StoreError};
+use deadpool_postgres::tokio_postgres::Transaction;
+use serde_json::{json, Value};
+
+pub struct DatasetRecords {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub records: Vec<Value>,
+}
+
+const DATASET: &str = "SELECT jsonb_build_object(
+    'id', id, 'name', name, 'workspace_id', workspace_id, 'version', version, 'ready_version', ready_version,
+    'record_count', record_count, 'metadata', metadata, 'created_at',created_at, 'updated_at',updated_at
+) FROM grad_datasets j WHERE true";
+
+impl Store {
+    pub async fn dataset(
+        &self,
+        workspace: &str,
+        reference: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let sql = format!(
+            "{DATASET} AND workspace_id=$1 AND (id=$2 OR name=$2) ORDER BY (id=$2) DESC LIMIT 1"
+        );
+        Ok(self
+            .client()
+            .await?
+            .query_opt(&sql, &[&workspace, &reference])
+            .await?
+            .map(|r| r.try_get(0))
+            .transpose()?)
+    }
+
+    pub async fn datasets(&self, workspace: &str, query: &RunQuery) -> Result<Value, StoreError> {
+        self.page(workspace, query, DATASET, crate::page::Filter::Any)
+            .await
+    }
+
+    pub async fn create_dataset(
+        &self,
+        workspace: &str,
+        name: &str,
+        metadata: &Value,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .create_dataset_once(workspace, name, metadata, None)
+            .await?
+            .0)
+    }
+
+    /// The unique name and request-key constraints serialize simultaneous retries.
+    pub async fn create_dataset_once(
+        &self,
+        workspace: &str,
+        name: &str,
+        metadata: &Value,
+        request: Option<(&str, &str)>,
+    ) -> Result<(Value, bool), StoreError> {
+        let id = new_id("ds");
+        let (key, fingerprint) = request.unzip();
+        let client = self.client().await?;
+        let created=client.execute("INSERT INTO grad_datasets(id,workspace_id,name,metadata,idempotency_key,request_hash,created_at,updated_at)
+            VALUES($1,$2,$3,$4,$5,$6,now(),now()) ON CONFLICT DO NOTHING",&[&id,&workspace,&name,&metadata,&key,&fingerprint]).await?;
+        let replayed = created == 0;
+        let id = if replayed {
+            let existing=client.query_opt("SELECT id,request_hash FROM grad_datasets WHERE workspace_id=$1 AND idempotency_key=$2",
+                &[&workspace,&key]).await?.ok_or(StoreError::Conflict)?;
+            if existing.try_get::<_, Option<&str>>(1)? != fingerprint {
+                return Err(StoreError::IdempotencyReused);
+            }
+            existing.try_get(0)?
+        } else {
+            id
+        };
+        drop(client);
+        Ok((
+            self.dataset(workspace, &id)
+                .await?
+                .ok_or(StoreError::NotFound)?,
+            replayed,
+        ))
+    }
+
+    pub async fn append_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        records: &[Value],
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, StoreError> {
+        if records.is_empty() {
+            return Err(StoreError::InvalidRecord);
+        }
+        let dataset = self
+            .dataset(workspace, reference)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let id = text(&dataset, "id")?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let result = self
+            .append_in(&tx, workspace, id, records, idempotency_key)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn append_in(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        id: &str,
+        records: &[Value],
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .append_batch(tx, workspace, id, records, (idempotency_key, None))
+            .await?
+            .0)
+    }
+
+    async fn append_batch(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        id: &str,
+        records: &[Value],
+        (idempotency_key, request_hash): (Option<&str>, Option<&str>),
+    ) -> Result<(Value, bool), StoreError> {
+        let row=tx.query_opt("SELECT version,ready_version FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
+            &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
+        let current: i32 = row.try_get(0)?;
+        let mut data = records.to_vec();
+        let fingerprint = hash(serde_json::to_vec(&data).map_err(|_| StoreError::InvalidRecord)?);
+        let previous = tx
+            .query(
+                "SELECT push_sha256,idempotency_key,request_hash FROM grad_dataset_parts WHERE dataset_id=$1
+            AND (idempotency_key=$2 OR push_sha256=$3)",
+                &[&id, &idempotency_key, &fingerprint],
+            )
+            .await?;
+        let mut replayed = false;
+        if previous.is_empty() {
+            if current != row.try_get::<_, i32>(1)? {
+                return Err(StoreError::Conflict);
+            }
+            for (i, r) in data.iter_mut().enumerate() {
+                if !r.is_object() {
+                    return Err(StoreError::InvalidRecord);
+                }
+                if r.get("id").is_none() {
+                    r["id"] = json!(format!("rec_{}", &hash(format!("{fingerprint}:{i}"))[..16]));
+                }
+            }
+            let mut rows = self.load_parts(tx, workspace, id, current).await?;
+            let version = current.checked_add(1).ok_or(StoreError::Conflict)?;
+            let n = data.len() as i64;
+            let updates = data
+                .iter()
+                .filter(|r| r["metadata"]["score_update"] == true)
+                .count() as i64;
+            let (bytes, content) = tokio::task::spawn_blocking(move || {
+                let bytes = segments::encode(&data, false)?;
+                let content = records_sha(&data);
+                rows.extend(data);
+                Ok::<_, StoreError>((bytes, (content, segments::merge(rows).len() as i64)))
+            })
+            .await
+            .map_err(|_| StoreError::Storage)??;
+            let (sha, total) = content;
+            let key = match self.objects()? {
+                crate::Objects::Local(_) => format!("{}/{}.parquet", hash(workspace), hash(&bytes)),
+                crate::Objects::S3(_) => format!(
+                    "ws/{}/datasets/{id}/{}.parquet",
+                    workspace_key(workspace),
+                    hash(&bytes)
+                ),
+            };
+            tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
+                   &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
+            tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
+            tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
+                SELECT id,version,'ready',record_count,now(),now() FROM grad_datasets WHERE id=$1",&[&id]).await?;
+            self.objects()?.put(&key, bytes).await?;
+        } else if let Some(hit) = previous.iter().find(|r| {
+            idempotency_key.is_some()
+                && r.get::<_, Option<&str>>("idempotency_key") == idempotency_key
+        }) {
+            // Previous native writers persisted only the record digest.
+            let matches = match (
+                request_hash,
+                hit.try_get::<_, Option<&str>>("request_hash")?,
+            ) {
+                (Some(expected), Some(stored)) => expected == stored,
+                _ => hit.try_get::<_, Option<&str>>("push_sha256")? == Some(fingerprint.as_str()),
+            };
+            if !matches {
+                return Err(if request_hash.is_some() {
+                    StoreError::IdempotencyReused
+                } else {
+                    StoreError::Conflict
+                });
+            }
+            replayed = true;
+        }
+        let result = tx
+            .query_one(&format!("{DATASET} AND id=$1"), &[&id])
+            .await?
+            .try_get(0)?;
+        Ok((result, replayed))
+    }
+
+    pub(crate) async fn load_parts(
+        &self,
+        tx: &Transaction<'_>,
+        ws: &str,
+        id: &str,
+        version: i32,
+    ) -> Result<Vec<Value>, StoreError> {
+        let rows=tx.query("SELECT key,sha256,format,resets FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+                  &[&id,&version]).await?;
+        let mut records = Vec::new();
+        let offset = rows
+            .iter()
+            .rposition(|r| r.get::<_, bool>("resets"))
+            .unwrap_or_default();
+        for row in rows.into_iter().skip(offset) {
+            let Some(key) = row.try_get::<_, Option<String>>("key")? else {
+                continue;
+            };
+            match row.try_get::<_, &str>("format")? {
+                "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
+                    records.extend(
+                        self.read_parts(ws, vec![(key, row.try_get("sha256")?)])
+                            .await?,
+                    );
+                }
+                "jsonl" => {
+                    let bytes = self.objects()?.get(&key).await?;
+                    let gzip = flate2::read::MultiGzDecoder::new(bytes.as_slice());
+                    for item in serde_json::Deserializer::from_reader(gzip).into_iter::<Value>() {
+                        records.push(item.map_err(|_| StoreError::Storage)?);
+                    }
+                }
+                "parquet" => {
+                    records.extend(segments::decode(self.objects()?.get(&key).await?).await?)
+                }
+                _ => return Err(StoreError::Unsupported),
+            }
+        }
+        Ok(records)
+    }
+
+    pub async fn dataset_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        let Some(dataset) = self.dataset(workspace, reference).await? else {
+            return Ok(None);
+        };
+        let id = text(&dataset, "id")?.to_owned();
+        let name = text(&dataset, "name")?.to_owned();
+        let ready = dataset["ready_version"]
+            .as_u64()
+            .ok_or(StoreError::InvalidRecord)?;
+        let version = version.unwrap_or(ready);
+        if version > ready {
+            return Ok(None);
+        }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let records = segments::merge(self.load_parts(&tx, workspace, &id, version as i32).await?);
+        tx.commit().await?;
+        Ok(Some(DatasetRecords {
+            id,
+            name,
+            version,
+            records,
+        }))
+    }
+
+    pub async fn save_import(&self, workspace: &str, import: &Value) -> Result<(), StoreError> {
+        let dataset = self
+            .dataset(workspace, text(import, "dataset")?)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let mut payload = import.clone();
+        payload["dataset_id"] = dataset["id"].clone();
+        self.client().await?.execute(
+            "INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+             VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING",
+            &[&text(import,"id")?, &workspace,&text(import,"status")?,&payload]
+        ).await?;
+        Ok(())
+    }
+
+    pub async fn import(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
+        // Only serve the public projection of this store's own synchronous imports.
+        let row = self.client().await?.query_opt(
+            "SELECT payload - 'dataset_id' FROM grad_jobs WHERE workspace_id=$1 AND id=$2 AND kind='import'
+             AND payload->>'id'=id AND payload->>'workspace_id'=workspace_id", &[&workspace,&id]
+        ).await?;
+        Ok(row.map(|row| row.try_get(0)).transpose()?)
+    }
+}
+
+fn records_sha(rows: &[Value]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    for row in rows {
+        sha.update(row.to_string());
+        sha.update(b"\n");
+    }
+    hex::encode(sha.finalize())
+}
+
+impl Store {
+    /// A ready fold already describes an immutable worker snapshot. Return only
+    /// the segment manifest, in bucket and file order, without reading any objects.
+    pub async fn folded_plan(
+        &self,
+        ws: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<Option<Value>, StoreError> {
+        let version = i32::try_from(version).map_err(|_| StoreError::NotFound)?;
+        let plan=self.client().await?.query_opt(
+            "SELECT jsonb_build_object(
+                'format','grad.dataset/2','version',v.version,'record_count',v.record_count,
+                'bucket_bits',coalesce(b.bucket_bits,d.bucket_bits),
+                'base',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                     'bucket',f.bucket,'key',f.key,'rows',f.rows,'bytes',f.bytes)
+                     ORDER BY f.bucket,f.ordinal)
+                    FROM grad_dataset_fold_files f WHERE f.fold_id=b.id),'[]'::jsonb),
+                'deltas',coalesce((SELECT jsonb_agg(jsonb_build_object(
+                     'bucket',f.bucket,'key',f.key,'rows',f.rows,'bytes',f.bytes)
+                     ORDER BY f.bucket,f.ordinal)
+                    FROM grad_dataset_fold_files f WHERE f.fold_id=d.id),'[]'::jsonb))
+             FROM grad_dataset_versions v JOIN grad_datasets ds ON ds.id=v.dataset_id
+             LEFT JOIN grad_dataset_folds b ON b.id=v.base_fold AND b.dataset_id=v.dataset_id AND b.kind='base'
+             LEFT JOIN grad_dataset_folds d ON d.id=v.delta_fold AND d.dataset_id=v.dataset_id AND d.kind='delta'
+             WHERE ds.workspace_id=$1 AND ds.id=$2 AND v.version=$3 AND v.state='ready'
+               AND (v.base_fold IS NOT NULL OR v.delta_fold IS NOT NULL)
+               AND v.base_fold IS NOT DISTINCT FROM b.id AND v.delta_fold IS NOT DISTINCT FROM d.id",
+            &[&ws,&id,&version]).await?;
+        Ok(plan.map(|row| row.try_get(0)).transpose()?)
+    }
+
+    pub async fn dataset_plan(
+        &self,
+        ws: &str,
+        id: &str,
+        version: u64,
+    ) -> Result<Value, StoreError> {
+        if let Some(plan) = self.folded_plan(ws, id, version).await? {
+            return Ok(plan);
+        }
+        let ds = self
+            .dataset_records(ws, id, Some(version))
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        self.snapshot_plan(ws, &ds.id, version, ds.records).await
+    }
+
+    pub async fn label_plan(
+        &self,
+        ws: &str,
+        id: &str,
+        version: u64,
+        label_id: &str,
+    ) -> Result<Value, StoreError> {
+        let records = self.label_records(ws, label_id).await?;
+        self.snapshot_plan(ws, id, version, records).await
+    }
+
+    async fn snapshot_plan(
+        &self,
+        ws: &str,
+        id: &str,
+        version: u64,
+        records: Vec<Value>,
+    ) -> Result<Value, StoreError> {
+        let n = records.len();
+        let mut base = Vec::new();
+        if n > 0 {
+            let bytes = tokio::task::spawn_blocking(move || segments::encode(&records, false))
+                .await
+                .map_err(|_| StoreError::Storage)??;
+            let key = format!(
+                "ws/{}/datasets/{}/plans/{}.parquet",
+                workspace_key(ws),
+                id,
+                hash(&bytes)
+            );
+            let size = bytes.len();
+            self.objects()?.put(&key, bytes).await?;
+            base.push(json!({"bucket":0,"key":key,"rows":n,"bytes":size}));
+        }
+        Ok(
+            json!({"format":"grad.dataset/2","record_count":n,"version":version,"bucket_bits":0,"base":base,"deltas":[]}),
+        )
+    }
+    pub async fn delete_dataset(&self, ws: &str, name: &str) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT id FROM grad_datasets WHERE name=$1 AND workspace_id=$2 FOR UPDATE",
+                &[&name, &ws],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let id: &str = row.try_get(0)?;
+        if tx.query_opt("SELECT id FROM grad_jobs WHERE kind IN ('dataset','import') AND status IN ('queued','running') AND payload->>'dataset_id'=$1 LIMIT 1",&[&id]).await?.is_some(){return Err(StoreError::Conflict);}
+        tx.execute("DELETE FROM grad_datasets WHERE id=$1", &[&id])
+            .await
+            .map_err(|e| {
+                if e.code().is_some_and(|s| s.code() == "23503") {
+                    StoreError::Conflict
+                } else {
+                    e.into()
+                }
+            })?;
+        tx.commit().await?;
+        Ok(true)
+    }
+    pub async fn versions(&self, ws: &str, name: &str, q: &RunQuery) -> Result<Value, StoreError> {
+        let dataset = self.dataset(ws, name).await?.ok_or(StoreError::NotFound)?;
+        let id = text(&dataset, "id")?;
+        let before = q
+            .cursor
+            .as_ref()
+            .map(|s| {
+                s.parse::<i32>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or(StoreError::InvalidCursor)
+            })
+            .transpose()?;
+        if q.limit == 0 {
+            return Err(StoreError::InvalidFilter);
+        }
+        let limit = q.limit.min(200) as usize;
+        let rows = self
+            .client()
+            .await?
+            .query(
+                include_str!("versions.sql"),
+                &[&id, &before, &((limit + 1) as i64)],
+            )
+            .await?;
+        let data = rows
+            .iter()
+            .take(limit)
+            .map(|row| row.try_get(0))
+            .collect::<Result<Vec<Value>, _>>()?;
+        let next = (rows.len() > limit).then(|| data[limit - 1]["version"].to_string());
+        Ok(json!({"data":data,"next_cursor":next}))
+    }
+}
+
+impl Store {
+    pub async fn save_view(
+        &self,
+        ws: &str,
+        name: &str,
+        view: &Value,
+        records: &[Value],
+    ) -> Result<(bool, Value), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let id = new_id("ds");
+        let n=tx.execute("INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
+            VALUES($1,$2,$3,jsonb_build_object('view',$4::jsonb),now(),now()) ON CONFLICT(workspace_id,name) DO NOTHING",
+            &[&id,&ws,&name,&view]).await?;
+        let dataset = if n == 0 {
+            let value: Value = tx
+                .query_one(
+                    &format!("{DATASET} AND workspace_id=$1 AND name=$2"),
+                    &[&ws, &name],
+                )
+                .await?
+                .try_get(0)?;
+            if value["metadata"]["view"] != *view {
+                return Err(StoreError::Conflict);
+            }
+            value
+        } else {
+            self.append_in(&tx, ws, &id, records, None).await?
+        };
+        tx.commit().await?;
+        Ok((n == 1, dataset))
+    }
+
+    pub async fn push_records(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        key: Option<&str>,
+    ) -> Result<Value, StoreError> {
+        Ok(self
+            .push_batch(ws, name, records, metadata, (key, None))
+            .await?
+            .0)
+    }
+
+    /// Staged files can expire after acceptance. Resolve their retries before reading storage.
+    pub async fn replay_push(
+        &self,
+        ws: &str,
+        name: &str,
+        key: &str,
+        digest: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let row=self.client().await?.query_opt(&format!(
+            "SELECT p.request_hash, ({DATASET} AND j.id=p.dataset_id)
+             FROM grad_dataset_parts p JOIN grad_datasets d ON d.id=p.dataset_id
+             WHERE d.workspace_id=$1 AND d.name=$2 AND p.idempotency_key=$3 AND p.request_hash IS NOT NULL"),
+            &[&ws,&name,&key]).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.try_get::<_, &str>(0)? != digest {
+            return Err(StoreError::IdempotencyReused);
+        }
+        Ok(Some(row.try_get(1)?))
+    }
+
+    pub async fn push_batch(
+        &self,
+        ws: &str,
+        name: &str,
+        records: &[Value],
+        metadata: Value,
+        identity: (Option<&str>, Option<&str>),
+    ) -> Result<(Value, bool), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
+            VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
+            &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
+        let (mut result, replayed) = self.append_batch(&tx, ws, &id, records, identity).await?;
+        if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
+            result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
+        }
+        tx.commit().await?;
+        Ok((result, replayed))
+    }
+
+    pub async fn create_export(
+        &self,
+        ws: &str,
+        mut ds: DatasetRecords,
+        format: &str,
+        include_raw: bool,
+    ) -> Result<Value, StoreError> {
+        use std::io::Write;
+        let parquet = match format {
+            "parquet" => true,
+            "jsonl" => false,
+            _ => return Err(StoreError::InvalidRecord),
+        };
+        let rows = ds.records.len();
+        let data = tokio::task::spawn_blocking(move || {
+            if !include_raw {
+                for record in &mut ds.records {
+                    if let Some(m) = record.as_object_mut() {
+                        m.remove("raw");
+                    }
+                }
+            }
+            if parquet {
+                return segments::encode(&ds.records, true);
+            }
+            let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            for record in &ds.records {
+                serde_json::to_writer(&mut writer, record).map_err(|_| StoreError::Storage)?;
+                writer.write_all(b"\n")?;
+            }
+            Ok(writer.finish()?)
+        })
+        .await
+        .map_err(|_| StoreError::Storage)??;
+        let id = new_id("djob");
+        let key = crate::queue::job_blob(ws, &id, 1, &hash(&data));
+        let payload = json!({"op":"export","dataset_id":ds.id,"params":{"source_dataset_id":ds.id,
+            "version":ds.version,"format":format,"include_raw":include_raw},
+            "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
+        self.objects()?.put(&key, data).await?;
+        self.client().await?.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+            VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now())",&[&id,&ws,&payload]).await?;
+        self.export(ws, &ds.name, &id)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+    pub async fn export(
+        &self,
+        ws: &str,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        let row=self.client().await?.query_opt("SELECT jsonb_build_object('id',j.id,'dataset',d.name,'version',j.payload->'params'->'version',
+            'format',j.payload->'params'->'format','include_raw',coalesce(j.payload->'params'->'include_raw','false'),
+            'status',j.status,'files',coalesce(j.payload->'result'->'files','[]'),'error',j.last_error,
+            'created_at',j.created_at,'finished_at',j.finished_at)
+            FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+            WHERE j.id=$1 AND j.workspace_id=$2 AND d.name=$3 AND j.kind='dataset' AND j.payload->>'op'='export'",&[&id,&ws,&name]).await?;
+        Ok(row.map(|row| row.try_get(0)).transpose()?)
+    }
+}

@@ -1,0 +1,382 @@
+use grad_core::{models, plan, preview};
+use serde_json::{json, Value};
+
+fn request(recipe: Value) -> Value {
+    json!({"name":"example","dataset":"local","recipe":recipe})
+}
+
+fn record() -> Value {
+    json!({"prompt":"What is two plus two?","completion":"Four."})
+}
+
+#[test]
+fn public_catalog_hides_calibrations_and_dev_models() {
+    let public = models(false);
+    assert!(!public.is_empty());
+    assert!(public
+        .iter()
+        .all(|m| !m["id"].as_str().unwrap().starts_with("test/")));
+    let all = models(true);
+    assert!(all.len() > public.len());
+    for model in all {
+        for internal in ["profile", "dev", "chars_per_token", "param_billions"] {
+            assert!(model.get(internal).is_none());
+        }
+    }
+}
+
+#[test]
+fn split_groups_stay_together_and_snapshot_version_survives() {
+    let records = ["a", "b", "a", "b"].map(|s| json!({"session_id":s,"prompt":"Q","completion":s}));
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"seed":75,"eval_fraction":0.1});
+    let p = plan(&req, &records, 7).unwrap();
+    let config = &p["resolved_config"];
+    assert_eq!(p["dataset_version"], 7);
+    assert_eq!(config["dataset_version"], 7);
+    assert_eq!(config["split"]["eval_records"], 2);
+    assert_eq!(config["split"]["train_records"], 2);
+    assert_eq!(p, plan(&req, &records, 7).unwrap());
+}
+
+#[test]
+fn preview_mask_matches_the_plan_and_explicit_turn_overrides() {
+    let row = json!({"messages":[
+        {"role":"system","content":"Be brief."},
+        {"role":"user","content":"Hi."},
+        {"role":"assistant","content":"hello","train":true},
+        {"role":"user","content":"Bye."},
+        {"role":"assistant","content":"goodbye","train":false}
+    ]});
+    for model in ["test/tiny-qwen3", "qwen/qwen3.5-2b", "qwen/qwen3.8-27b"] {
+        let view = preview(&row, model).unwrap();
+        let segments = view["segments"].as_array().unwrap();
+        assert!(segments[0]["text"].as_str().unwrap().contains("Be brief."));
+        let trained: String = segments
+            .iter()
+            .filter(|s| s["train"] == true)
+            .map(|s| s["text"].as_str().unwrap())
+            .collect();
+        assert!(trained.contains("hello"));
+        assert!(!trained.contains("goodbye"));
+        let sum: u64 = segments
+            .iter()
+            .map(|s| s["estimated_tokens"].as_u64().unwrap())
+            .sum();
+        let trained: u64 = segments
+            .iter()
+            .filter(|s| s["train"] == true)
+            .map(|s| s["estimated_tokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, view["estimated_tokens"]);
+        assert_eq!(trained, view["estimated_trained_tokens"]);
+        let p = plan(
+            &request(json!({"kind":"sft","model":model})),
+            std::slice::from_ref(&row),
+            1,
+        )
+        .unwrap();
+        assert_eq!(p["estimated_tokens"], sum);
+    }
+    assert!(preview(&json!({"prompt":"No response"}), "").is_err());
+}
+
+#[test]
+fn image_preview_counts_one_image_and_omits_payload() {
+    fn image(url: &str) -> Value {
+        json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]},{"role":"assistant","content":"white"}]})
+    }
+    let row = image("data:image/png;base64,ABCD");
+    let view = preview(&row, "qwen/qwen3.5-2b").unwrap();
+    assert!(view["estimated_tokens"].as_u64().unwrap() >= 512);
+    assert!(!view.to_string().contains("ABCD"));
+    assert!(preview(&row, "test/tiny-qwen3").is_err());
+    for url in [
+        "https://example.test/x.png",
+        "data:image/jpg;base64,...=",
+        "data:image/png;base64,=",
+    ] {
+        assert!(preview(&image(url), "qwen/qwen3.5-2b").is_err());
+    }
+    let mut bad_role = row.clone();
+    bad_role["messages"][0]["role"] = json!("assistant");
+    assert!(preview(&bad_role, "qwen/qwen3.5-2b").is_err());
+    let mut too_many = row.clone();
+    too_many["messages"][0]["content"] =
+        Value::Array(vec![row["messages"][0]["content"][0].clone(); 9]);
+    assert!(preview(&too_many, "qwen/qwen3.5-2b").is_err());
+}
+
+#[test]
+fn nf4_is_opt_in_and_does_not_claim_measured_memory() {
+    let ordinary = plan(&request(json!({"kind":"sft"})), &[record()], 1).unwrap();
+    assert!(ordinary["resolved_config"]["adapter"]
+        .get("quantization")
+        .is_none());
+    assert!(ordinary["min_gpu_memory_gb"].is_number());
+    let req = request(json!({"kind":"sft","adapter":{"kind":"lora","quantization":"nf4"}}));
+    let p = plan(&req, &[record()], 1).unwrap();
+    assert_eq!(p["resolved_config"]["adapter"]["quantization"], "nf4");
+    assert!(p["min_gpu_memory_gb"].is_null());
+    assert!(p["warnings"].to_string().contains("NF4"));
+    assert_eq!(p["estimated_tokens"], ordinary["estimated_tokens"]);
+}
+
+#[test]
+fn malformed_recipes_are_never_silently_downgraded() {
+    let cases = [
+        json!({"kind":"unknown"}),
+        json!({"kind":"sft","model":"typo"}),
+        json!({"kind":"sft","extra":false}),
+        json!({"kind":"sft","lr":null}),
+        json!({"kind":"sft","lr":0}),
+        json!({"kind":"sft","epochs":0}),
+        json!({"kind":"sft","batch_size":4097}),
+        json!({"kind":"sft","optimizer":{"betas":[0.9,1]}}),
+        json!({"kind":"sft","checkpoint_ttl_days":0}),
+        json!({"kind":"sft","warmup":0.55}),
+        json!({"kind":"sft","eval_every":"never"}),
+        json!({"kind":"sft","train_on":"everything"}),
+        json!({"kind":"sft","thinking":"on"}),
+        json!({"kind":"sft","adapter":{"kind":"lora","rank":0}}),
+        json!({"kind":"sft","adapter":{"kind":"lora","quantization":"nf8"}}),
+        json!({"kind":"sft","adapter":{"kind":"lora","quantization":"nf4","merge_on_export":true}}),
+        json!({"kind":"dpo","adapter":{"kind":"lora","quantization":"nf4"}}),
+        json!({"kind":"sft","beta":0.1}),
+        json!({"kind":"sft","query_prefix":"query:"}),
+        json!({"kind":"sft","teacher":"test/tiny-qwen3-teacher"}),
+        json!({"kind":"sft","loss":{"kind":"dpo"}}),
+        json!({"kind":"dpo","beta":0.1,"loss":{"kind":"dpo","beta":0.2}}),
+        json!({"kind":"reward","rubric":""}),
+        json!({"kind":"grpo","validator":"regex","validator_pattern":"["}),
+        json!({"kind":"grpo","group_size":1}),
+        json!({"kind":"grpo","max_tokens":9000}),
+        json!({"kind":"grpo","kl_coef":-1}),
+        json!({"kind":"distill","model":"test/tiny-qwen3","teacher":"test/tiny-qwen3"}),
+        json!({"kind":"cartridge","model":"test/tiny-qwen3","num_tokens":1}),
+        json!({"kind":"decision","questions":{"ok":{"type":"choice","criteria":["only"]}}}),
+        json!({"kind":"router","score_range":[1,0]}),
+        json!({"kind":"embedding","model":"test/tiny-bert","matryoshka_dims":[32,32]}),
+    ];
+    for recipe in cases {
+        let req = request(recipe);
+        let err = plan(&req, &[record()], 1).expect_err(&req.to_string());
+        assert!(!err.is_unsupported(), "{req}");
+    }
+}
+
+#[test]
+fn registry_and_service_only_requests_are_explicit() {
+    for recipe in [
+        json!({"kind":"sft","model":"example@latest"}),
+        json!({"kind":"sft","evals":[{"name":"quality"}]}),
+        json!({"kind":"distill","model":"test/tiny-qwen3","rollout":{"kind":"off_policy"}}),
+    ] {
+        assert!(plan(&request(recipe), &[record()], 1)
+            .unwrap_err()
+            .is_unsupported());
+    }
+}
+
+fn trajectory(role: &str, answer: &str) -> Value {
+    json!({
+        "group_id":"pair",
+        "role":role,
+        "input":{"messages":[{"role":"user","content":"How many?"}]},
+        "output":{"turns":[{"role":"assistant","content":answer}]}
+    })
+}
+
+#[test]
+fn preference_groups_require_both_sides_and_scored_answers_require_a_target() {
+    let chosen = trajectory("chosen", "Two");
+    let rejected = trajectory("rejected", "One");
+    let dpo = request(json!({"kind":"dpo"}));
+    assert!(plan(&dpo, std::slice::from_ref(&chosen), 1).is_err());
+    let planned = plan(&dpo, &[chosen, rejected], 1).unwrap();
+    assert_eq!(planned["usable_records"], 1);
+    assert!(planned["estimated_tokens"].as_u64().unwrap() > 0);
+    let reward = request(json!({"kind":"reward","rubric":"grade"}));
+    for row in [
+        json!({"prompt":"Q","scores":{"grade":0.2}}),
+        json!({"prompt":"Q","scores":{"grade":1.1},"completion":"A"}),
+        record(),
+    ] {
+        assert!(plan(&reward, &[row], 1).is_err());
+    }
+}
+
+#[test]
+fn preference_pairs_strip_a_repeated_prompt_before_estimation() {
+    let req = request(json!({"kind":"dpo"}));
+    let simple = json!({"prompt":"Q","chosen":"yes","rejected":"no"});
+    let repeated = json!({
+        "prompt":"Q",
+        "chosen":[{"role":"user","content":"Q"},{"role":"assistant","content":"yes"}],
+        "rejected":[{"role":"user","content":"Q"},{"role":"assistant","content":"no"}]
+    });
+    let p = plan(&req, &[simple], 1).unwrap();
+    assert_eq!(p, plan(&req, &[repeated], 1).unwrap());
+    assert!(plan(
+        &req,
+        &[json!({"prompt":"Q","chosen":"yes","rejected":"yes"})],
+        1
+    )
+    .is_err());
+}
+
+#[test]
+fn mixed_inputs_report_skipped_rows_and_infer_targets() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0});
+    let records = [
+        json!({"prompt":"Q","expected_output":42}),
+        json!({"prompt":"Q","expected_output":{"content":"yes"}}),
+        json!({"prompt":"Q","expected_output":{"label":"A"}}),
+        json!({"prompt":"Q","expected_output":{"messages":[{"role":"assistant","content":"A"}]}}),
+        trajectory("chosen", "Two"),
+        json!({"id":"missing","prompt":"No target"}),
+        json!({"messages":[{"role":"assistant","content":"No prompt"}]}),
+    ];
+    let p = plan(&req, &records, 1).unwrap();
+    assert_eq!(p["usable_records"], 5);
+    assert!(p["warnings"].to_string().contains("2 of 7 records"));
+    assert!(p["warnings"].to_string().contains("missing"));
+    assert!(plan(&req, &records[5..], 1).is_err());
+}
+
+#[test]
+fn grpo_uses_references_across_record_shapes_and_caps_steps() {
+    let mut req =
+        request(json!({"kind":"grpo","batch_size":1,"max_steps":2,"system_prompt":"Be precise."}));
+    req["split"] = json!({"eval_fraction":0});
+    let records = [
+        json!({"prompt":"Q","expected_output":42}),
+        json!({"prompt":"Q","expected_output":{"label":"A"}}),
+        json!({"prompt":"Q","expected_output":{"target":"A"}}),
+        trajectory("chosen", "Two"),
+        json!({"messages":[{"role":"system","content":"Help."},{"role":"user","content":"Q"},{"role":"assistant","content":"A"}]}),
+        json!({"prompt":"No reference"}),
+        json!({"messages":[{"role":"system","content":"No user."}]}),
+    ];
+    let limited = plan(&req, &records, 1).unwrap();
+    assert_eq!(limited["usable_records"], 5);
+    assert_eq!(limited["estimated_steps"], 2);
+    req["recipe"]["max_steps"] = json!(100);
+    let all = plan(&req, &records, 1).unwrap();
+    assert!(all["estimated_tokens"].as_u64() > limited["estimated_tokens"].as_u64());
+}
+
+#[test]
+fn decision_tasks_check_label_ranges_schema_conflicts_and_missing_answers() {
+    let questions = json!({"rating":{"type":"score","score_range":[1,5]}});
+    let req = request(json!({"kind":"decision"}));
+    let row = json!({"questions":questions,"state":{"case":1},"expected_output":{"rating":4}});
+    assert_eq!(
+        plan(&req, std::slice::from_ref(&row), 1).unwrap()["usable_records"],
+        1
+    );
+    for invalid in [
+        json!({"questions":questions,"state":{},"expected_output":{"rating":6}}),
+        json!({"questions":questions,"state":{},"expected_output":{"other":true}}),
+        json!({"questions":questions,"state":{},"expected_output":"no"}),
+        json!({"questions":{"rating":{"type":"noul"}},"state":{},"expected_output":{"rating":true}}),
+        json!({"questions":{"rating":{"type":"score","score_range":[1,150]}},"state":{},"expected_output":{"rating":2}}),
+    ] {
+        assert!(plan(&req, &[row.clone(), invalid], 1).is_err());
+    }
+    let schema = request(json!({"kind":"decision","questions":{
+        "score":{"type":"score","criteria":["bad","good"]},
+        "tag":{"type":"choice","instructions":"Pick one","criteria":["x","y"]},
+        "ok":{"type":"noul"}
+    }}));
+    let partial = json!({"state":{},"expected_output":{"score":1,"tag":"x"}});
+    let p = plan(&schema, &[partial], 1).unwrap();
+    assert!(p["warnings"].to_string().contains("answers are missing"));
+    for question in [
+        json!({"type":"score","criteria":["a","b"],"levels":[1,"1"]}),
+        json!({"type":"score","criteria":["a","b"],"levels":[false,"ok"]}),
+        json!({"type":"choice","levels":["a","b"]}),
+        json!({"type":"noul","criteria":{"other":"unknown"}}),
+        json!({"type":"noul","typo":1}),
+        json!({"type":"invalid"}),
+    ] {
+        let schema = request(json!({"kind":"decision","questions":{"rating":question}}));
+        assert!(plan(&schema, std::slice::from_ref(&row), 1).is_err());
+    }
+}
+
+#[test]
+fn router_reports_missing_fallback_scores_and_session_skew() {
+    let mut req = request(json!({
+        "kind":"router","model":"test/tiny-qwen3","candidates":["m/a","m/b"],
+        "fallback":"m/b","score_range":[1,5],"batch_size":1,"epochs":2,"lr":0.001
+    }));
+    req["split"] = json!({"eval_fraction":0});
+    let rows = [
+        json!({"prompt":"Q","group_id":"1","session_id":"x","metadata":{"model":"m/a"},"scores":{"quality":4}}),
+        json!({"prompt":"R","group_id":"2","session_id":"y","scores":{"m/a":3,"m/b":5}}),
+    ];
+    let p = plan(&req, &rows, 1).unwrap();
+    let summary = &p["router_summary"];
+    assert_eq!(summary["missing_fallback_groups"], 1);
+    assert_eq!(summary["partial_groups"], 1);
+    assert_eq!(summary["session_skew"]["unique_sessions"], 2);
+    assert!(p["warnings"].to_string().contains("ignores"));
+    req["recipe"]["fallback"] = json!("not-a-candidate");
+    assert!(plan(&req, &rows, 1).is_err());
+}
+
+#[test]
+fn off_policy_prices_only_the_student_and_never_reserves_a_teacher_gpu() {
+    let mut req = request(json!({"kind":"distill","model":"test/tiny-qwen3",
+        "teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":8}}));
+    req["split"] = json!({"eval_fraction":0});
+    let records = [json!({"prompt":"What is two?"})];
+    assert!(plan(&req, &records, 2).unwrap_err().is_unsupported());
+    let p = grad_core::plan_with_labels(req, &records, 2).unwrap();
+    assert!(p["teacher"].is_null());
+    assert_eq!(p["cost_breakdown"]["teacher_usd"], 0.);
+    assert_eq!(
+        p["resolved_config"]["recipe_params"]["rollout"],
+        json!({"kind":"off_policy","max_new_tokens":8})
+    );
+    assert!(p["resolved_config"]["recipe_params"]["teacher_token_weight"].is_null());
+    let model = models(true)
+        .into_iter()
+        .find(|m| m["id"] == "test/tiny-qwen3")
+        .unwrap();
+    assert_eq!(p["min_gpu_memory_gb"], model["min_gpu_memory_gb"]);
+}
+
+#[test]
+fn label_recipes_reject_incompatible_settings() {
+    for recipe in [
+        json!({"kind":"distill","model":"test/tiny-qwen3","teacher":"external/teacher","rollout":{"kind":"off_policy","max_new_tokens":"auto"}}),
+        json!({"kind":"router","model":"test/tiny-qwen3","models":["a","b"],"rubric":[{"kind":"validator","validator":"non_empty"}],"score_range":[1,5]}),
+    ] {
+        let err = grad_core::plan_with_labels(request(recipe), &[record()], 2).unwrap_err();
+        assert!(!err.is_unsupported());
+    }
+}
+
+#[test]
+fn effort_reaches_training_and_preview_without_changing_defaults() {
+    let row = json!({"messages":[{"role":"user","content":"Hi."},
+        {"role":"assistant","reasoning_content":"Think.","content":"Hello."}]});
+    let mut recipe = json!({"kind":"sft","model":"qwen/qwen3.8-27b","thinking":"on"});
+    let default = grad_core::preview_options(&row, &recipe).unwrap();
+    let rows = [row.clone(), row.clone()];
+    let config =
+        |r: &Value| plan(&request(r.clone()), &rows, 1).unwrap()["resolved_config"].clone();
+    assert!(config(&recipe).get("reasoning_effort").is_none());
+    for effort in ["low", "medium", "xhigh"] {
+        recipe["reasoning_effort"] = json!(effort);
+        assert_eq!(config(&recipe)["reasoning_effort"], effort);
+        let preview = grad_core::preview_options(&row, &recipe).unwrap();
+        assert_eq!(preview == default, effort == "xhigh");
+    }
+    recipe["reasoning_effort"] = json!("high");
+    assert!(grad_core::preview_options(&row, &recipe).is_err());
+    assert!(plan(&request(recipe), &rows, 1).is_err());
+}

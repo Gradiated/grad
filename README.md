@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <a href="https://gradiated.com/docs/training/"><img alt="Docs" src="https://img.shields.io/badge/docs-gradiated.com-bb5b16.svg"></a>
   <a href="#sdks-and-cli"><img alt="SDKs: Python, TypeScript, Go, Rust" src="https://img.shields.io/badge/SDKs-Python%20%C2%B7%20TypeScript%20%C2%B7%20Go%20%C2%B7%20Rust-211d17.svg"></a>
-  <a href="#self-hosting"><img alt="Self-host: Postgres + S3 + Redis" src="https://img.shields.io/badge/self--host-Postgres%20%2B%20S3%20%2B%20Redis-336791.svg"></a>
+  <a href="#self-hosting"><img alt="Self-host: Postgres + S3" src="https://img.shields.io/badge/self--host-Postgres%20%2B%20S3-336791.svg"></a>
   <a href="https://discord.gg/RbpyBCX29q"><img alt="Discord" src="https://img.shields.io/badge/Discord-join%20the%20community-5865F2.svg?logo=discord&logoColor=white"></a>
 </p>
 
@@ -34,7 +34,7 @@ A small model (100M-27B parameters) trained on the right context outperforms Ast
 
 `grad` makes training and deploying these models easy. It does that by providing a CLI to manage training jobs, and recipes you can apply to your production data to turn them into useful models.
 
-You can run it locally (`grad local up`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
+You can run it locally (`grad local`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
 
 > **Beta:** `grad` is in active development and currently in beta. APIs, CLI flags, and recipes may change between releases. If you hit a bug or have feedback, please [open an issue](https://github.com/Gradiated/grad/issues).
 
@@ -219,6 +219,24 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 | `EmbeddingRecipe` *(coming soon)* | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
 | `DistillRecipe` *(coming soon)* | Small LoRA student trained from a larger teacher | Prompts + `teacher` model |
 
+### Train a router from local traces
+
+The sample support traces include cost and quality scores. This example estimates the cost of training a router, then submits a run with a $20 cap to the active profile.
+
+```python
+from grad import Grad
+from grad.recipes import RouterRecipe
+
+client = Grad()
+dataset = client.datasets.push("support-prod", "./examples/support_traces.jsonl")
+recipe = RouterRecipe(rubric="resolved")
+print(client.runs.plan(dataset=dataset, name="support-router", recipe=recipe))
+run = client.runs.create(
+    dataset=dataset, name="support-router", recipe=recipe, max_cost_usd=20
+).wait()
+print(run.eval_report)
+```
+
 ## Interactive trainers and RL
 
 When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/trainer-api/).
@@ -252,26 +270,84 @@ We've implemented popular training methods for you using the Trainer API:
 
 See more in the [paper library](https://gradiated.com/papers).
 
+## Train locally
+
+Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.
+
+Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
+
+For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. Grad omits uncalibrated memory estimates for this mode. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
+
+Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.
+
+```bash
+echo '{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}' > demo.jsonl
+grad datasets inspect demo.jsonl
+grad datasets validate demo.jsonl --recipe sft --model test/tiny-qwen3
+grad datasets preview demo.jsonl --model test/tiny-qwen3 --limit 1
+grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --plan
+grad train --local --dataset demo.jsonl --recipe sft --name demo --model test/tiny-qwen3 --export peft_dir
+```
+
+Pass a JSONL file of Grad records or `hf://owner/dataset@revision` for the default configuration's train split. Records must fit in memory. Server-side labeling, checkpoint eval jobs and Cloud budgets require a queued run. The plan reports Cloud estimates for comparison. Direct training incurs no Grad charges.
+
+The trainer prints the run directory before starting. After an interruption, repeat the same command with `--resume .grad/runs/<run-id>`. Grad checks the resolved configuration and ordered records, then starts a new run from the latest complete checkpoint. The original run stays intact. A successful export of the canonical bundle releases the new run's optimizer checkpoint.
+
+Every completed run writes `plan.json`, `metrics.jsonl` and a canonical `artifact.grad.tar.gz` under `.grad/runs/<run-id>/`. Copy the printed archive path into `BUNDLE`. For a LoRA bundle, merging or serving also needs access to its base weights.
+
+```bash
+grad serve "$BUNDLE"                       # loopback /v1/chat/completions, model local
+grad artifacts export "$BUNDLE" --format merged_hf --output ./merged
+grad artifacts export support@latest --format peft_dir --output ./adapter
+grad artifacts export "$BUNDLE" --format ollama --quant q4_k_m --output ./ollama
+```
+
+The development server accepts non-streaming text requests on port 8000 by default. It uses a 512-token context and generates up to 64 tokens. Exports read a local bundle or a registry reference and write a new directory. `gguf` and `ollama` need llama.cpp's executable `convert_hf_to_gguf.py` and `llama-quantize` on PATH. Ollama exports include a Modelfile. To publish an export, add `--push-to owner/new-repo` with Hugging Face authentication configured. This creates a new private repo and uploads the exported files.
+
+The managed macOS training environment requires Apple silicon. Intel Macs can use the CLI, dashboard, and Cloud.
+
+Set `GRAD_TRAINER_PYTHON` to the absolute path of an existing trainer interpreter to bypass uv.
+
+### Run a local queue and dashboard
+
+The release archives and Homebrew formula include `grad`, `grad-server` and a private Valkey server. You can run the CLI and dashboard without Docker or Node.js. Start the server in a terminal as a regular user. The first launch downloads a checksum-verified PostgreSQL 17 distribution on supported Linux and macOS systems. PostgreSQL and Valkey use private Unix sockets. Ctrl-C stops all three processes and preserves their data.
+
+```bash
+grad local --device cpu    # omit --device to detect hardware
+```
+
+From a second terminal in the directory containing `demo.jsonl`, run
+
+```bash
+export GRADIATED_PROFILE=local
+grad import ./demo.jsonl --dataset mini
+grad train --dataset mini --recipe sft --model test/tiny-qwen3 --name demo --wait
+grad ui
+grad artifacts export demo@latest --format peft_dir --output ./adapter
+```
+
+The Rust server serves the prebuilt dashboard at the API origin. It stores runs and datasets locally, starts a trainer on demand, and supports queued training, interactive sessions, evaluations, metrics, cancellation and artifact downloads. Some evaluations need an inference endpoint. Direct runs stay in the current project.
+
+Set `GRAD_DATABASE_URL` to use your own dedicated PostgreSQL database. Grad applies migrations there and leaves the database running on shutdown. Keep the local data directory (`$XDG_DATA_HOME/gradiated/local/native`, default `~/.local/share/gradiated/local/native`) with the database since it holds dataset and artifact files. Use a separate database from other Grad installations.
+
+For a source build, run `cargo build --bin grad --bin grad-server` and `scripts/build-valkey target/debug` (Linux needs musl-tools). You can also use `valkey-server` on PATH or set `GRAD_VALKEY_BIN`. To include the dashboard, first build `server/ui` with `pnpm -C server/ui install --frozen-lockfile` and `pnpm -C server/ui exec vite build`. Only the UI build needs Node.js for this path. A CLI-only Cargo installation needs a matching `grad-server` beside it or `GRAD_SERVER_BIN` set to its path for `grad local`.
+
+To leave the server running in the background, use these commands.
+
+```bash
+grad local up -d
+grad local status
+grad local logs --tail 50
+grad local down
+```
+
 ## Self-hosting
 
 Self-hosted `grad` keeps all prompts, traces, checkpoints, and weights inside your own infrastructure.
 
-We try to keep the external infrastructure dependencies to a minimum to keep things simple - the `grad` stack depends on Postgres, S3 and Redis.
+The self-hosted server uses PostgreSQL and S3-compatible storage. Configure shared Valkey for multiple API replicas. The trainer runs in Python.
 
 Read through the [self-hosting guide](https://gradiated.com/docs/training/self-hosting/) to get `grad` set up in your Kubernetes cluster. We want to make this as easy as possible to do, so if you run into any problems please file an issue in the repo.
-
-### Local development
-
-```bash
-grad local up                    # start the stack in mprocs (one pane per service)
-grad local up -d                 # start core services in the background (for CI, scripts or agents)
-export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
-grad doctor                      # verify the local stack and auth
-```
-
-Core services (API, CPU trainer, eval worker, Postgres, S3, Valkey) start automatically, with optional panes for extra services. If no default profile exists yet, `grad local up` sets `local` as your default profile automatically.
-
-Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-bert`) and a Web UI and Playground (`grad ui`). To run the [quickstart](#quickstart) locally without a GPU, run `grad local up` instead of `grad login`, pass `--model test/tiny-qwen3` to `grad train`, and download the adapter with `grad artifacts download` (larger models also run on CPU when no GPU is available, but will be slow).
 
 ## SDKs and CLI
 
@@ -281,7 +357,7 @@ Every local stack includes tiny CPU test models (`test/tiny-qwen3`, `test/tiny-b
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.4.2`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.5.0`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 
@@ -297,7 +373,7 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 | [Integrations](https://gradiated.com/docs/training/integrations/) | Sync traces and feedback from Langfuse, LangSmith, Braintrust, and PostHog |
 | [Deploying](https://gradiated.com/docs/training/deploying/) | Deploy to Gradiated Cloud or download weights for vLLM and SGLang |
 | [Trainer API](https://gradiated.com/docs/training/trainer-api/) | Custom training loops, sampling, RL losses, distillation, and checkpoints |
-| [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` locally with Docker Compose or on Kubernetes with Helm |
+| [Self-hosting](https://gradiated.com/docs/training/self-hosting/) | Run `grad` natively or on Kubernetes with Helm |
 | [Paper library](https://gradiated.com/papers/) | Runnable implementations of GRPO, DAPO, Dr. GRPO, GKD, SDFT, and more |
 | [CLI reference](https://gradiated.com/docs/reference/cli/) | Commands for datasets, runs, trainers, integrations, and artifacts |
 
@@ -305,13 +381,13 @@ The CLI is designed to be agent friendly, all commands support `--json` for scri
 
 If you're a fan, the number one way you contribute is to give us feedback! What was good, what was bad, what was missing, and what was broken. See community section below.
 
-Else PRs (and issues) are welcome - see [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, codegen, and test commands.
+We welcome ideas, bug reports, and feature requests via [issues](https://github.com/Gradiated/grad/issues) — we prefer an issue over a PR as it's easier to review. See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, codegen, and test commands.
 
 Release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Community
 
-PRs and issues are welcome - just raise one on the repo. If you want to ship a huge PR then it may be worth you talking to us first.
+Ideas, feedback, and bug reports are welcome — [open an issue](https://github.com/Gradiated/grad/issues) on the repo. We prefer an issue over a PR as it's easier to review.
 
 [Community discord](https://discord.gg/RbpyBCX29q) - to chat to us informally, give us feedback, feature requests or just to meet others using the platform
 

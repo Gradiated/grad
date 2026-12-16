@@ -1,6 +1,9 @@
 //! `grad models`, `grad datasets`, `grad import`, `grad imports`, `grad render`.
 
 mod csv;
+mod local;
+
+pub(crate) use local::read_records;
 
 use grad_sdk::{
     recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
@@ -212,6 +215,7 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
                 model: a.model.clone(),
                 train_on: a.train_on.as_deref().map(Into::into),
                 thinking: a.thinking.as_deref().map(Into::into),
+                reasoning_effort: a.reasoning_effort.as_deref().map(Into::into),
                 preserve_thinking: a.preserve_thinking.then_some(true),
                 limit: Some(a.limit),
             },
@@ -366,7 +370,21 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             )?;
             out.done(&res)
         }
-        DatasetsCmd::Get { name } => {
+        DatasetsCmd::Inspect { input } if local::is_path(&input) => {
+            local::inspect(out, input.as_ref())
+        }
+        DatasetsCmd::Validate {
+            file,
+            recipe,
+            model,
+        } => local::validate(out, &file, recipe.as_deref(), model.as_deref()),
+        DatasetsCmd::Preview {
+            file,
+            recipe,
+            model,
+            limit,
+        } => local::preview(out, &file, &recipe, model.as_deref(), limit as usize),
+        DatasetsCmd::Get { name } | DatasetsCmd::Inspect { input: name } => {
             let c = ctx.client().await?;
             let d = c.datasets().get(&name).await?;
             print_dataset(out, &d);

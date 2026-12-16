@@ -82,6 +82,10 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     set("batch_size", a.batch_size.map(|x| json!(x)));
     set("train_on", a.train_on.clone().map(Value::String));
     set("thinking", a.thinking.clone().map(Value::String));
+    set(
+        "reasoning_effort",
+        a.reasoning_effort.clone().map(Value::String),
+    );
     set("beta", positive(a.beta, "--beta")?.map(|x| json!(x)));
     set(
         "max_quality_drop",
@@ -294,19 +298,7 @@ fn print_plan(
         ),
         (
             "duration",
-            format!(
-                "~{}{}",
-                fmt_duration(plan.estimated_duration_s),
-                // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-                plan.min_gpu_memory_gb
-                    .map(|gb| {
-                        format!(
-                            " {}",
-                            paint.dim(format!("on one GPU (needs {} GB of GPU memory)", num(gb)))
-                        )
-                    })
-                    .unwrap_or_default()
-            ),
+            format!("~{}", fmt_duration(plan.estimated_duration_s)),
         ),
     ];
     if let Ok(adapter) = serde_json::to_value(&rc.adapter) {
@@ -434,6 +426,23 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
 }
 
 pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.cloud
+        && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
+    {
+        return Err(CliError::usage(
+            "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
+        ));
+    }
+    if a.direct {
+        let request = build_request(&a.spec)?;
+        if request.max_cost_usd.is_some() {
+            return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
+        }
+        return crate::direct::run(
+            ctx,
+            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+        ).await;
+    }
     if a.plan {
         return plan(ctx, a.spec, true).await;
     }
@@ -559,7 +568,7 @@ pub(crate) fn event_line(ev: &RunEvent) -> Option<String> {
     match ev {
         RunEvent::Phase(p) => match p.phase {
             RunPhase::Starting => Some(match &p.gpu {
-                Some(g) => format!("  ▸ Starting on {} ({:.0} GB)", g.name, g.memory_gb),
+                Some(g) => format!("  ▸ {}", tui::gpu_starting_label(&g.name, g.memory_gb)),
                 None => "  ▸ Starting".to_string(),
             }),
             RunPhase::LoadingModel => Some("  ▸ Loading the model".into()),
@@ -621,7 +630,8 @@ impl Live {
             if matches!(p.phase, RunPhase::Queued | RunPhase::WaitingForCompute) {
                 let since = parse_ts(&p.meta.timestamp);
                 let changed = self.waiting.as_ref().is_none_or(|(w, _)| {
-                    w.workers_online != p.workers_online
+                    w.phase != p.phase
+                        || w.workers_online != p.workers_online
                         || w.autoscaling != p.autoscaling
                         || w.message != p.message
                 });
@@ -813,7 +823,7 @@ async fn follow_lines(
         ));
     }
     let mut live = Live {
-        tty: out.tty,
+        tty: out.tty && !ctx.global.plain,
         json: out.json || progress_jsonl,
         progress_jsonl,
         last_print: None,
@@ -2351,6 +2361,7 @@ mod tests {
             lr: Some("0.001".into()),
             adapter_rank: Some(16),
             thinking: Some("off".into()),
+            reasoning_effort: Some("low".into()),
             split: Some("random".into()),
             eval_fraction: Some(0.2),
             set: vec!["warmup=0.1".into()],
@@ -2359,6 +2370,7 @@ mod tests {
         };
         let req = build_request(&a).unwrap();
         let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["recipe"]["reasoning_effort"], "low");
         assert_eq!(v["recipe"]["models"], json!(["a", "b"]));
         assert_eq!(v["recipe"]["lr"], json!(0.001));
         assert_eq!(v["recipe"]["adapter"], json!({"kind": "lora", "rank": 16}));

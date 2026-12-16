@@ -1,0 +1,575 @@
+mod upload;
+pub use upload::SignedUpload;
+
+use crate::{Store, StoreError};
+use object_store::{
+    aws::{AmazonS3, AmazonS3Builder},
+    path::Path,
+    ObjectStore,
+};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone)]
+pub enum Objects {
+    Local(PathBuf),
+    S3(Arc<S3Clients>),
+}
+
+/// Sign URLs against their destination. Rewriting the hostname after signing
+/// invalidates SigV4, even when both origins point to the same storage.
+pub struct S3Clients {
+    region: String,
+    internal: Arc<AmazonS3>,
+    public: Arc<AmazonS3>,
+    http: reqwest::Client,
+}
+impl S3Clients {
+    fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
+        let region = builder
+            .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
+            .unwrap_or_else(|| "us-east-1".to_owned());
+        let http = build_http_client(&builder)?;
+        let internal = Arc::new(
+            builder
+                .clone()
+                .build()
+                .map_err(|_| StoreError::Configuration)?,
+        );
+        let public = match public_endpoint.filter(|v| !v.is_empty()) {
+            Some(endpoint) => Arc::new(
+                builder
+                    .with_allow_http(endpoint.starts_with("http://"))
+                    .with_endpoint(endpoint)
+                    .build()
+                    .map_err(|_| StoreError::Configuration)?,
+            ),
+            None => internal.clone(),
+        };
+        Ok(Self {
+            region,
+            internal,
+            public,
+            http,
+        })
+    }
+}
+
+fn build_http_client(builder: &AmazonS3Builder) -> Result<reqwest::Client, StoreError> {
+    use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
+    use std::time::Duration;
+
+    let get = |key| builder.get_config_value(&AmazonS3ConfigKey::Client(key));
+    let mut http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90));
+    if get(ClientConfigKey::AllowInvalidCertificates)
+        .map(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "y" | "on"
+            )
+        })
+        .unwrap_or(false)
+    {
+        http = http.danger_accept_invalid_certs(true);
+    }
+    if let Some(proxy_url) = get(ClientConfigKey::ProxyUrl).filter(|v| !v.is_empty()) {
+        let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|_| StoreError::Configuration)?;
+        if let Some(excludes) = get(ClientConfigKey::ProxyExcludes).filter(|v| !v.is_empty()) {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&excludes));
+        }
+        http = http.proxy(proxy);
+    }
+    http.build().map_err(|_| StoreError::Configuration)
+}
+impl Store {
+    pub fn objects(&self) -> Result<&Objects, StoreError> {
+        self.objects.as_ref().ok_or(StoreError::Storage)
+    }
+    pub fn with_object_env(mut self) -> Result<Self, StoreError> {
+        if let Ok(bucket) = std::env::var("S3_BUCKET") {
+            if !bucket.trim().is_empty() {
+                let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+                if let Ok(region) = std::env::var("S3_REGION") {
+                    builder = builder.with_region(region);
+                }
+                if let Ok(endpoint) = std::env::var("S3_ENDPOINT") {
+                    builder = builder
+                        .with_allow_http(endpoint.starts_with("http://"))
+                        .with_endpoint(endpoint);
+                }
+                let clients = S3Clients::new(builder, std::env::var("S3_PUBLIC_ENDPOINT").ok())?;
+                self.objects = Some(Objects::S3(Arc::new(clients)));
+            }
+        }
+        Ok(self)
+    }
+}
+fn err(e: object_store::Error) -> StoreError {
+    match e {
+        object_store::Error::NotFound { .. } => StoreError::NotFound,
+        _ => StoreError::Storage,
+    }
+}
+impl Objects {
+    pub fn local(root: PathBuf) -> Self {
+        Self::Local(root)
+    }
+    pub(crate) fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
+        match self {
+            Self::S3(s) => Ok(s.internal.clone()),
+            Self::Local(dir) => {
+                std::fs::create_dir_all(dir)?;
+                Ok(Arc::new(
+                    object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(err)?,
+                ))
+            }
+        }
+    }
+    pub(crate) fn path(key: &str) -> Result<Path, StoreError> {
+        if key.is_empty() || key.starts_with('/') || key.contains('\\') {
+            return Err(StoreError::InvalidRecord);
+        }
+        Path::parse(key).map_err(|_| StoreError::InvalidRecord)
+    }
+    pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
+        Ok(self
+            .client()?
+            .get(&Self::path(key)?)
+            .await
+            .map_err(err)?
+            .bytes()
+            .await
+            .map_err(err)?
+            .to_vec())
+    }
+    pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
+        self.client()?
+            .put(&Self::path(key)?, data.into())
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+    pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.client()?.delete(&Self::path(key)?).await.map_err(err)
+    }
+    pub async fn head(&self, key: &str) -> Result<u64, StoreError> {
+        Ok(self
+            .client()?
+            .head(&Self::path(key)?)
+            .await
+            .map_err(err)?
+            .size)
+    }
+}
+
+/// Keep object names compatible with the original encodeURIComponent layout.
+pub fn workspace_key(ws: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const ALLOWED: percent_encoding::AsciiSet = NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~')
+        .remove(b'!')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    utf8_percent_encode(ws, &ALLOWED).to_string()
+}
+
+impl Objects {
+    pub async fn stream(
+        &self,
+        key: &str,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<bytes::Bytes, object_store::Error>> + Send + 'static,
+        StoreError,
+    > {
+        Ok(self
+            .client()?
+            .get(&Self::path(key)?)
+            .await
+            .map_err(err)?
+            .into_stream())
+    }
+    pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
+        if matches!(self, Self::S3(_)) {
+            let meta = tokio::fs::metadata(file).await?;
+            if meta.len() > S3_SINGLE_PUT_MAX_BYTES {
+                return Err(StoreError::InvalidRecord);
+            }
+            let (size, sha256) = hash_file(file).await?;
+            return self.put_file_verified(key, file, size, &sha256).await;
+        }
+        self.put_file_multipart(key, file).await
+    }
+
+    pub async fn put_file_verified(
+        &self,
+        key: &str,
+        file: &std::path::Path,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(), StoreError> {
+        // S3 only stores a FULL_OBJECT SHA-256 checksum on single-part PutObject
+        // (up to 5 GiB). Multipart uploads via BufWriter omit SHA-256 or store
+        // COMPOSITE, which Cloud's HeadObject checksum verification rejects.
+        if let Self::S3(clients) = self {
+            if size > S3_SINGLE_PUT_MAX_BYTES {
+                return Err(StoreError::InvalidRecord);
+            }
+            return self
+                .put_file_s3_single(clients, key, file, size, sha256)
+                .await;
+        }
+        self.put_file_multipart(key, file).await
+    }
+
+    async fn put_file_multipart(
+        &self,
+        key: &str,
+        file: &std::path::Path,
+    ) -> Result<(), StoreError> {
+        use tokio::io::AsyncReadExt;
+        let mut reader = tokio::fs::File::open(file).await?;
+        let mut writer = object_store::buffered::BufWriter::new(self.client()?, Self::path(key)?);
+        let mut buf = vec![0; 1024 * 1024];
+        loop {
+            let count = reader.read(&mut buf).await?;
+            if count == 0 {
+                break;
+            }
+            writer
+                .put(bytes::Bytes::copy_from_slice(&buf[..count]))
+                .await
+                .map_err(err)?;
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+        Ok(())
+    }
+
+    async fn put_file_s3_single(
+        &self,
+        clients: &S3Clients,
+        key: &str,
+        file: &std::path::Path,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(), StoreError> {
+        use std::time::Duration;
+
+        let upload = self
+            .signed_put(key, sha256, size, false)
+            .await?
+            .ok_or(StoreError::Storage)?;
+        // Bound each attempt so a stalled connection cannot hang renew_while indefinitely.
+        let attempt_timeout = Duration::from_secs(120 + size / (1024 * 1024));
+        const MAX_ATTEMPTS: u32 = 6;
+
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                let backoff_ms = 200u64
+                    .saturating_mul(1u64 << (attempt - 1).min(5))
+                    .min(5_000);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            let handle = tokio::fs::File::open(file).await?;
+            let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
+            let mut req = clients
+                .http
+                .put(&upload.url)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream");
+            for (name, value) in &upload.headers {
+                req = req.header(*name, value);
+            }
+            let send = tokio::time::timeout(
+                attempt_timeout,
+                req.body(reqwest::Body::wrap_stream(stream)).send(),
+            )
+            .await;
+            match send {
+                Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let body = read_error_body(resp).await;
+                    // Older S3-compatible backends without flexible checksum support
+                    // return 501 Not Implemented; AWS S3 always supports SHA256.
+                    if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+                        eprintln!(
+                            "S3 PUT {key} returned 501 Not Implemented; falling back to multipart upload."
+                        );
+                        return self.put_file_multipart(key, file).await;
+                    }
+                    let retryable = status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || (status == reqwest::StatusCode::BAD_REQUEST
+                            && (body.contains("RequestTimeout") || body.contains("SlowDown")));
+                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!("S3 PUT {key} failed ({status}): {body}");
+                    return Err(StoreError::Storage);
+                }
+                Ok(Err(error)) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!("S3 PUT {key} failed: {error}");
+                    return Err(StoreError::Storage);
+                }
+                Err(_) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!(
+                        "S3 PUT {key} timed out after {}s",
+                        attempt_timeout.as_secs()
+                    );
+                    return Err(StoreError::Storage);
+                }
+            }
+        }
+        Err(StoreError::Storage)
+    }
+    pub async fn signed_get(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.signed_get_for(key, 3600).await
+    }
+    pub async fn signed_get_for(
+        &self,
+        key: &str,
+        seconds: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let Self::S3(s) = self else { return Ok(None) };
+        Self::sign(&s.internal, key, seconds).await
+    }
+    pub async fn public_get(&self, key: &str, seconds: u64) -> Result<Option<String>, StoreError> {
+        let Self::S3(s) = self else { return Ok(None) };
+        Self::sign(&s.public, key, seconds).await
+    }
+    async fn sign(
+        client: &AmazonS3,
+        key: &str,
+        seconds: u64,
+    ) -> Result<Option<String>, StoreError> {
+        use object_store::signer::Signer;
+        let url = client
+            .signed_url(
+                http::Method::GET,
+                &Self::path(key)?,
+                std::time::Duration::from_secs(seconds),
+            )
+            .await
+            .map_err(err)?;
+        Ok(Some(url.to_string()))
+    }
+}
+
+const S3_SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = chunk.len().min(4096usize.saturating_sub(out.len()));
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_owned()
+}
+
+async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        size = size.checked_add(n as u64).ok_or(StoreError::Storage)?;
+        hash.update(&buf[..n]);
+    }
+    Ok((size, hex::encode(hash.finalize())))
+}
+
+impl Objects {
+    pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        self.client()?
+            .copy(&Self::path(from)?, &Self::path(to)?)
+            .await
+            .map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn presigned_links_use_the_callers_endpoint() {
+        let b = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint("http://internal.test:8333");
+        let clients = S3Clients::new(b, Some("http://127.0.0.1:18786".into())).unwrap();
+        let objects = Objects::S3(Arc::new(clients));
+        let key = "ws/team/data.parquet";
+        let worker = objects.signed_get(key).await.unwrap().unwrap();
+        let user = objects.public_get(key, 900).await.unwrap().unwrap();
+        assert!(worker.starts_with("http://internal.test:8333/grad/ws/team/data.parquet?"));
+        assert!(user.starts_with("http://127.0.0.1:18786/grad/ws/team/data.parquet?"));
+        assert!(worker.contains("X-Amz-Signature="));
+        assert!(user.contains("X-Amz-Expires=900"));
+    }
+
+    #[tokio::test]
+    async fn presigned_uploads_bind_both_headers_and_scope_to_the_correct_endpoint() {
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_token("temporary")
+            .with_region("eu-central-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint("http://internal.test:8333");
+        let clients = S3Clients::new(builder, Some("https://external.test".into())).unwrap();
+        let objects = Objects::S3(Arc::new(clients));
+        let digest = "00".repeat(32);
+        for (public, host, prefix) in [
+            (true, "https://external.test", "uploads/team%2Fproject"),
+            (
+                false,
+                "http://internal.test:8333",
+                "ws/team%2Fproject/jobs/run_1/1",
+            ),
+        ] {
+            let key = format!("{prefix}/{digest}");
+            let upload = objects
+                .signed_put(&key, &digest, 17, public)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(upload.headers["content-length"], "17");
+            assert_eq!(
+                upload.headers["x-amz-checksum-sha256"],
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            );
+            let url = url::Url::parse(&upload.url).unwrap();
+            assert_eq!(url.origin().ascii_serialization(), host);
+            assert_eq!(url.path(), format!("/grad/{}", key.replace('%', "%25")));
+            let query = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                query["X-Amz-SignedHeaders"],
+                "content-length;host;x-amz-checksum-sha256"
+            );
+            assert_eq!(query["X-Amz-Expires"], "21600");
+            assert_eq!(query["X-Amz-Security-Token"], "temporary");
+            assert!(query["X-Amz-Credential"].ends_with("/eu-central-1/s3/aws4_request"));
+            assert_eq!(query["X-Amz-Signature"].len(), 64);
+        }
+    }
+
+    #[tokio::test]
+    async fn put_file_sends_single_part_sha256_put_to_s3() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut payload = vec![0u8; 128 * 1024 + 37];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected_sha_b64 = STANDARD.encode(Sha256::digest(&payload));
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&payload).unwrap();
+        file.flush().unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let header_end = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8(raw[..header_end].to_vec()).unwrap();
+            let content_length: usize = head
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap())
+                })
+                .expect("missing content-length header");
+            let mut body = raw[header_end..].to_vec();
+            while body.len() < content_length {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading body");
+                body.extend_from_slice(&buf[..n]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            (head, body)
+        });
+
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint(format!("http://{addr}"));
+        let objects = Objects::S3(Arc::new(S3Clients::new(builder, None).unwrap()));
+        objects
+            .put_file("artifacts/ws_1/deadbeef", file.path())
+            .await
+            .unwrap();
+
+        let (head, body) = server.await.unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert!(
+            request_line.starts_with("PUT /grad/artifacts/ws_1/deadbeef?"),
+            "unexpected request line: {request_line}"
+        );
+        assert!(
+            !request_line.contains("uploads") && !request_line.contains("partNumber"),
+            "put_file must not use multipart upload: {request_line}"
+        );
+        let headers: std::collections::BTreeMap<String, String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        assert_eq!(headers["content-length"], payload.len().to_string());
+        assert_eq!(headers["x-amz-checksum-sha256"], expected_sha_b64);
+        assert_eq!(headers["content-type"], "application/octet-stream");
+        assert!(!headers.contains_key("transfer-encoding"));
+        assert_eq!(body, payload);
+    }
+}

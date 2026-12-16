@@ -298,7 +298,7 @@ ROUTER_HEAD = "mlp"
 class ModelNames:
     """Candidate model names keep their case (provider IDs can be case-sensitive), while spellings
     that differ only in case are one model: the canonical spelling is the one in ``models`` when
-    given, else the first one seen. ``server/api/src/records.ts`` matches names the same way."""
+    given, else the first one seen. ``core/src/records.rs`` matches names the same way."""
 
     def __init__(self, given: list[str] | None = None) -> None:
         self.by_key = {m.strip().lower(): m.strip() for m in given or []}
@@ -1063,7 +1063,9 @@ class RouterTask(PooledLMTask):
         return max(self.candidates, key=lambda m: (mean_quality(m), m))
 
     def _encode(self, group: dict[str, Any], *, held_out: bool) -> dict[str, Any]:
-        rendered = self.render(group["prompt"], group["key"], add_generation_prompt=True, train_on="last")
+        # Assistant history is input, not a supervised target. Only the generation
+        # header follows the configured thinking mode via chat_template_kwargs.
+        rendered = self.render(group["prompt"], group["key"], train_on="last", thinking="auto", **self.chat_template_kwargs())
         raw_ids = self.tokenize(rendered, None).input_ids
         raw_len = int(len(raw_ids))
         self._raw_token_lengths.append(raw_len)
@@ -1517,7 +1519,7 @@ class RouterTask(PooledLMTask):
         """SHA-256 of ``RENDER_PROBE`` rendered as this run renders prompts (see ``_encode``)."""
         digest = hashlib.sha256()
         for index, messages in enumerate(RENDER_PROBE):
-            rendered = self.render(list(messages), f"probe-{index}", add_generation_prompt=True, train_on="last")
+            rendered = self.render(list(messages), f"probe-{index}", train_on="last", thinking="auto", **self.chat_template_kwargs())
             digest.update(rendered.text.encode() + b"\x1e")
         return digest.hexdigest()
 

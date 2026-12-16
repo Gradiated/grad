@@ -694,16 +694,29 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
     }
 }
 
-/// Save a profile (used by `grad local reset`).
-pub fn save_profile(name: &str, f: impl FnOnce(&mut Profile)) -> CliResult<PathBuf> {
+/// Update a local profile and preserve its previous settings on a backend change.
+pub fn save_profile<T>(
+    name: &str,
+    backup: bool,
+    update: impl FnOnce(&mut Profile) -> T,
+) -> CliResult<T> {
     let path = config_path()?;
     let _lock = ConfigFile::lock(&path)?;
     let mut file = ConfigFile::load(&path)?;
-    let entry = file.profiles.entry(name.to_string()).or_default();
-    f(entry);
+    if let Some(previous) = file.profiles.get(name).filter(|_| backup) {
+        let mut archive = format!("{name}-compose");
+        let mut suffix = 1;
+        while file.profiles.get(&archive).is_some_and(|p| p != previous) {
+            suffix += 1;
+            archive = format!("{name}-compose-{suffix}");
+        }
+        let previous = previous.clone();
+        file.profiles.entry(archive).or_insert(previous);
+    }
+    let value = update(file.profiles.entry(name.to_string()).or_default());
     file.save(&path)?;
     tighten_config_dir(&path);
-    Ok(path)
+    Ok(value)
 }
 
 /// Set `default_profile` to `name` when no default profile is configured yet

@@ -33,7 +33,7 @@ with a pure-JS Parquet reader (`hyparquet`) using S3 range reads.
 
 ## Records and the merge rule
 
-A `DatasetRecord` (`server/api/src/contracts/datasets.ts`) can include versioned provider data in
+A `DatasetRecord` (`spec/openapi.yaml`) can include versioned provider data in
 `raw`. Stored rows are of two kinds:
 
 - `record`: a full record (content plus optional `scores` and `expected_output`).
@@ -304,16 +304,7 @@ stays above 15 minutes.
 
 ## Reading
 
-**TypeScript** (`server/api/src/segments/read.ts`, shared by the API and the eval worker):
-1. For each bucket, the delta's heads: `id`, `kind`, `scores` and `expected_output`, never
-   payloads.
-2. The base files of the bucket in order. A row the delta replaces is skipped, and delta
-   scores and `expected_output` are overlaid on the rest.
-3. The delta's record rows, as the delta has them (no base lookup; see Provisional reads).
-
-Pages use keyset cursors `(bucket, phase, file, row)`. `total` is the version's
-`record_count`. Reads go through `hyparquet` with `useOffsetIndex`, over S3 range reads in
-the API and presigned range GETs in the eval worker, which writes nothing to disk.
+**Rust** (`server/store/src/segments.rs`). The API decodes Parquet segments and merges updates in ingestion order. Paths that materialize the full dataset need enough memory for the decoded rows, including recovery of pre-upgrade versions.
 
 **Python** (`grad_trainer/dataset_sql.py`): the same overlay in SQL, per bucket. Filters on
 merged columns are pushed into the base scan where that is correct. The trainer materializes

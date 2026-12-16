@@ -110,7 +110,7 @@ class SegmentCodecTest(unittest.TestCase):
         self.assertEqual(segments.bucket_range(1, 2), (1 << 62, 2 << 62))
 
     def test_reads_segments_the_api_writes(self) -> None:
-        # Written by server/api/test/segments.test.ts (hyparquet-writer, snappy).
+        # Legacy writer fixture (hyparquet-writer, snappy).
         expected = json.loads((FIXTURES / "ts_records.json").read_text())
         self.assertEqual(segments.read_records(FIXTURES / "ts_segment.parquet"), expected)
 

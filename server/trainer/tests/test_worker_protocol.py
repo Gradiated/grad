@@ -22,6 +22,7 @@ from fixtures.stub_runners import StubImporter, StubRunner
 
 from grad_trainer import worker as worker_module
 from grad_trainer.bundles import bundle_directory, extract_bundle
+from grad_trainer.devices import Device
 from grad_trainer.worker import (
     FileToken,
     ProtocolClient,
@@ -333,6 +334,29 @@ class WorkerProtocolTests(unittest.TestCase):
         # The run stops at the next step: no final eval or export for another attempt's job.
         self.assertEqual(runner.exports, 0)
 
+    def test_lease_lost_during_progress_skips_export(self) -> None:
+        reporting = threading.Event()
+
+        def progress(_: int) -> dict[str, Any]:
+            # Hold the first step report until the heartbeat revokes this attempt.
+            state = worker._current
+            assert state is not None
+            reporting.set()
+            state.stop.wait(5)
+            return {}
+
+        srv = self.server(
+            jobs=[train_job()],
+            progress_reply=progress,
+            heartbeat_reply=lambda _: (409, {}) if reporting.is_set() else (200, {}),
+        )
+        runner = StubRunner(steps=1, checkpoint_at=None)
+        worker = self.worker(srv, runner)
+        worker.background_report_max_step_s = 0.0
+        self.assertEqual(worker.run_once(), {"job_id": "run_1", "status": "lease_lost"})
+        self.assertEqual(runner.exports, 0)
+        self.assertEqual(srv.bodies("complete"), [])
+
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}
         thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()))
@@ -497,6 +521,27 @@ class WorkerProtocolTests(unittest.TestCase):
         self.worker(cpu, gpu=None).run_once()
         self.assertEqual(cpu.bodies("claim")[0]["device"], "cpu")
         self.assertNotIn("gpu", cpu.bodies("claim")[0])
+
+    def test_interactive_worker_dispatches_on_each_accelerator(self) -> None:
+        for backend, target in (("mps", "mps"), ("rocm", "cuda:0"), ("xpu", "xpu:0")):
+            device = Device(backend, target, "accelerator", 8 * 2**30)
+            job = {"id": "trn_1", "kind": "trainer", "attempt": 1}
+            srv = self.server(jobs=[job])
+            worker = self.worker(srv, kinds=["trainer"])
+            serve = mock.Mock(return_value={"status": "completed"})
+            with (
+                self.subTest(backend=backend),
+                mock.patch.dict(os.environ, GRAD_TRAINER_DEVICE=backend),
+                mock.patch("grad_trainer.devices.select", return_value=device),
+                mock.patch.dict("sys.modules", {"grad_trainer.session": mock.Mock(serve=serve)}),
+            ):
+                worker_module.configure_device(worker)
+                self.assertEqual(worker.run_once(), {"status": "completed"})
+                self.assertEqual(serve.call_args.args[:2], (worker, job))
+                claim = srv.bodies("claim")[0]
+                self.assertEqual(claim["kinds"], ["trainer"])
+                self.assertEqual(claim["gpu"], device.gpu())
+                self.assertIn(f"backend_{backend}", claim["capabilities"])
 
     def test_out_of_memory_retries_once_with_half_the_micro_batch(self) -> None:
         srv = self.server(jobs=[train_job()])

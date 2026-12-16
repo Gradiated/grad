@@ -1,0 +1,444 @@
+//! Estimate tokens from emitted chat-template pieces. The trainer tokenizes
+//! the original records at execution time.
+mod gemma;
+
+use crate::{invalid, request::Recipe, unsupported, Result};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::fmt::Write;
+use std::sync::LazyLock;
+
+const QWEN35_TOOLS: &str = concat!(
+    "# Tools\n\nYou have access to the following functions:\n\n<tools>{tools}\n</tools>\n\nIf you choose to call a ",
+    "function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n",
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for ",
+    "the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\n",
+    "Reminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be ",
+    "nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide ",
+    "optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If ",
+    "there is no function call available, answer the question like normal with your current knowledge and do not ",
+    "tell the user about function calls\n</IMPORTANT>",
+);
+const QWEN38_REASONING: &str = concat!(
+    "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider ",
+    "plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+);
+
+pub fn array(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn text_tokens(text: &str, cpt: f64) -> usize {
+    // The existing planning contract counts UTF-16 code units.
+    (text.trim().encode_utf16().count() as f64 / cpt).ceil() as usize
+}
+
+pub fn text(m: &Value) -> String {
+    m["content"].as_str().map_or_else(
+        || {
+            array(&m["content"])
+                .iter()
+                .filter_map(|p| {
+                    if p["type"] == "image_url" {
+                        Some(crate::media::IMAGE)
+                    } else {
+                        p["text"].as_str()
+                    }
+                })
+                .collect()
+        },
+        str::to_owned,
+    )
+}
+
+fn reasoning<'a>(message: &'a Value, content: &'a str) -> (&'a str, &'a str) {
+    if let Some(s) = message["reasoning_content"]
+        .as_str()
+        .or_else(|| message["reasoning"].as_str())
+    {
+        return (s, content);
+    }
+    let Some((before, _)) = content.split_once("</think>") else {
+        return ("", content);
+    };
+    let thought = before
+        .trim_end_matches('\n')
+        .rsplit("<think>")
+        .next()
+        .unwrap();
+    let answer = content.rsplit("</think>").next().unwrap();
+    (
+        thought.trim_start_matches('\n'),
+        answer.trim_start_matches('\n'),
+    )
+}
+
+pub(super) fn json_text(v: &Value) -> String {
+    match v {
+        Value::Array(values) => format!(
+            "[{}]",
+            values.iter().map(json_text).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(object) => format!(
+            "{{{}}}",
+            object
+                .iter()
+                .map(|(key, value)| format!("{}: {}", Value::from(key.as_str()), json_text(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => v.to_string(),
+    }
+}
+
+fn tools_intro(tools: &[Value], modern: bool) -> String {
+    let listed = tools
+        .iter()
+        .map(|t| format!("\n{}", json_text(t)))
+        .collect::<String>();
+    if modern {
+        QWEN35_TOOLS.replace("{tools}", &listed)
+    } else {
+        format!(concat!(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n",
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>{}\n</tools>\n\n",
+            "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n",
+            "<tool_call>\n{{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>"
+        ),listed)
+    }
+}
+
+fn emit_calls(body: &mut String, calls: &[Value], version: u8) -> Result<()> {
+    for (i, call) in calls.iter().enumerate() {
+        if !call.is_object() {
+            return Err(invalid("tool_calls entries must be objects"));
+        }
+        let f = call.get("function").unwrap_or(call);
+        let name = f["name"].as_str().unwrap_or_default();
+        let args = &f["arguments"];
+        if !body.is_empty() {
+            body.push('\n');
+            if version >= 35 && i == 0 {
+                body.push('\n')
+            }
+        }
+        if version < 35 {
+            let args = match args {
+                Value::String(s) => s.clone(),
+                Value::Null => "{}".to_owned(),
+                v => json_text(v),
+            };
+            write!(
+                body,
+                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>"
+            )
+            .unwrap();
+        } else {
+            let parsed;
+            let args = match args.as_str() {
+                Some(t) if !t.trim().is_empty() => {
+                    parsed = serde_json::from_str::<Value>(t)
+                        .map_err(|_| invalid("Tool call arguments are not JSON"))?;
+                    &parsed
+                }
+                _ => args,
+            };
+            writeln!(body, "<tool_call>\n<function={name}>").unwrap();
+            if let Some(object) = args.as_object() {
+                for (key, value) in object {
+                    let shown = match value {
+                        Value::String(v) => v.to_owned(),
+                        Value::Bool(v) if version == 35 => if *v { "True" } else { "False" }.into(),
+                        Value::Null if version == 35 => "None".into(),
+                        v => json_text(v),
+                    };
+                    writeln!(body, "<parameter={key}>\n{shown}\n</parameter>").unwrap();
+                }
+            }
+            body.push_str("</function>\n</tool_call>");
+        }
+    }
+    Ok(())
+}
+
+enum Template {
+    Qwen(u8),
+    Gemma { small: bool },
+    Encoder,
+}
+
+pub struct Renderer<'a> {
+    template: Template,
+    pub cpt: f64,
+    recipe: &'a Recipe,
+}
+
+#[derive(Default)]
+pub struct Tokens {
+    pub total: usize,
+    pub trained: usize,
+    pub assistants: usize,
+    pub reasoning: bool,
+    pub segments: Option<Vec<Value>>,
+}
+
+impl Tokens {
+    fn emit(&mut self, text: &str, n: usize, train: bool) {
+        if let Some(segments) = &mut self.segments {
+            segments.push(json!({"text":text,"estimated_tokens":n,"train":train}));
+        }
+        self.total += n;
+        if train {
+            self.trained += n;
+        }
+    }
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(recipe: &'a Recipe, model: &Value) -> Result<Self> {
+        let template = match model["template_revision"].as_str() {
+            Some("qwen3@3") => Template::Qwen(3),
+            Some("qwen3.5@1") => Template::Qwen(35),
+            Some("qwen3.6@1") => Template::Qwen(36),
+            Some("qwen3.8@1") => Template::Qwen(38),
+            Some("gemma4@1") => Template::Gemma { small: false },
+            Some("gemma4-e@1") => Template::Gemma { small: true },
+            Some("bge@1") if recipe.kind == "embedding" => Template::Encoder,
+            _ => {
+                return Err(unsupported(format!(
+                    "Unsupported template {}",
+                    model["template_revision"]
+                )))
+            }
+        };
+        Ok(Self {
+            template,
+            cpt: model["chars_per_token"].as_f64().unwrap(),
+            recipe,
+        })
+    }
+
+    fn piece(&self, s: &str) -> usize {
+        static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"<\|[a-z_"]*\|?>|<[a-z_]+\|>|<bos>|</?think>|</?tool_call>|</?tool_response>"#,
+            )
+            .unwrap()
+        });
+        let marks = SPECIAL.find_iter(s).count();
+        marks
+            + 511 * (s.matches("<|image_pad|>").count() + s.matches("<|image|>").count())
+            + 255 * s.matches("<|audio|>").count()
+            + text_tokens(&SPECIAL.replace_all(s, ""), self.cpt)
+    }
+
+    pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Tokens> {
+        self.render(messages, tools, false)
+    }
+
+    pub fn render(&self, messages: &[Value], tools: &[Value], preview: bool) -> Result<Tokens> {
+        let version = match self.template {
+            Template::Qwen(version) => version,
+            Template::Gemma { small } => return self.gemma(messages, tools, preview, small),
+            Template::Encoder => {
+                return Err(unsupported("Encoder models do not use chat templates"))
+            }
+        };
+        let modern = version >= 35;
+        let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
+        let preserve = self.recipe.preserve_thinking.unwrap_or(false);
+        let all = self.recipe.train_on.as_deref() == Some("all_assistant")
+            && !matches!(self.recipe.kind.as_str(), "grpo" | "router");
+        let last = messages.iter().rposition(|m| m["role"] == "assistant");
+        let mut tokens = Tokens {
+            segments: preview.then(Vec::new),
+            ..Tokens::default()
+        };
+        let mut last_query = None;
+        let mut contents = Vec::with_capacity(messages.len());
+        for (i, m) in messages.iter().enumerate() {
+            let s = text(m);
+            if m["role"] == "user" && (modern || m["content"].is_string()) {
+                let t = if modern { s.trim() } else { &s };
+                if !(t.starts_with("<tool_response>") && t.ends_with("</tool_response>")) {
+                    last_query = Some(i);
+                }
+            }
+            contents.push(s);
+        }
+        if modern && last_query.is_none() {
+            return Err(invalid("Record has no user message"));
+        }
+        let last_query = last_query.unwrap_or_else(|| messages.len().saturating_sub(1));
+        let mut thinking_on = thinking == "on";
+        for (i, m) in messages.iter().enumerate() {
+            let role = m["role"].as_str().unwrap_or_default();
+            if m["train"] == true && role != "assistant" {
+                return Err(invalid("Only assistant turns can be trained"));
+            }
+            let content = &contents[i];
+            let message = if modern { content.trim() } else { content };
+            match role {
+                "system" if i == 0 => {}
+                "system" if modern => return Err(invalid("A system message must come first")),
+                "user" | "system" => {
+                    let piece = format!("<|im_start|>{role}\n{message}<|im_end|>\n");
+                    tokens.emit(
+                        &piece,
+                        if modern {
+                            self.piece(&piece)
+                        } else {
+                            5 + text_tokens(message, self.cpt)
+                        },
+                        false,
+                    );
+                }
+                "tool" => {
+                    if (i == 0 && !modern) || (i > 0 && messages[i - 1]["role"] != "tool") {
+                        tokens.emit(
+                            "<|im_start|>user",
+                            if modern {
+                                self.piece("<|im_start|>user")
+                            } else {
+                                2
+                            },
+                            false,
+                        );
+                    }
+                    let piece = format!("\n<tool_response>\n{message}\n</tool_response>");
+                    tokens.emit(
+                        &piece,
+                        if modern {
+                            self.piece(&piece)
+                        } else {
+                            5 + text_tokens(message, self.cpt)
+                        },
+                        false,
+                    );
+                    if messages
+                        .get(i + 1)
+                        .is_none_or(|next| next["role"] != "tool")
+                    {
+                        tokens.emit("<|im_end|>\n", if modern { 1 } else { 2 }, false);
+                    }
+                }
+                "assistant" => {
+                    let train = m["train"].as_bool().unwrap_or(all || last == Some(i));
+                    let (reason, answer) = reasoning(m, content);
+                    let has_reason = !reason.trim().is_empty();
+                    tokens.assistants += 1;
+                    tokens.reasoning |=
+                        has_reason || content.contains("<think>") || content.contains("</think>");
+                    if train && thinking == "off" && has_reason {
+                        return Err(invalid(format!(
+                            "Message {i} contains reasoning but thinking='off'"
+                        )));
+                    }
+                    if train && thinking == "on" && !has_reason {
+                        return Err(invalid(format!(
+                            "Message {i} has no <think> reasoning but thinking='on'"
+                        )));
+                    }
+                    thinking_on |= train && has_reason;
+                    let calls = array(&m["tool_calls"]);
+                    if modern {
+                        tokens.emit(
+                            "<|im_start|>assistant\n",
+                            self.piece("<|im_start|>assistant\n"),
+                            false,
+                        );
+                        if i > last_query || preserve || version >= 38 {
+                            if train && has_reason {
+                                tokens.emit("<think>\n", 1, false);
+                                let piece = format!("{}\n</think>\n\n", reason.trim());
+                                tokens.emit(&piece, self.piece(&piece), true);
+                            } else {
+                                let piece = format!("<think>\n{}\n</think>\n\n", reason.trim());
+                                tokens.emit(&piece, self.piece(&piece), false);
+                            }
+                        }
+                        let mut body = answer.trim().to_owned();
+                        emit_calls(&mut body, calls, version)?;
+                        body.push_str("<|im_end|>");
+                        tokens.emit(&body, self.piece(&body), train);
+                        tokens.emit("\n", 0, false);
+                    } else {
+                        tokens.emit("<|im_start|>assistant\n", 3, false);
+                        let show = (i > last_query
+                            && (i + 1 == messages.len() || !reason.is_empty()))
+                            || (preserve && has_reason);
+                        if show {
+                            tokens.emit(
+                                &format!("<think>\n{reason}\n</think>\n\n"),
+                                4 + text_tokens(reason, self.cpt),
+                                train && has_reason,
+                            );
+                        }
+                        let mut body = if show {
+                            answer.trim_start_matches('\n')
+                        } else {
+                            answer
+                        }
+                        .to_owned();
+                        emit_calls(&mut body, calls, version)?;
+                        let n = text_tokens(&body, self.cpt) + 1;
+                        body.push_str("<|im_end|>");
+                        tokens.emit(&body, n, train);
+                        tokens.emit("\n", 1, false);
+                    }
+                }
+                _ => return Err(invalid(format!("Unknown role '{role}'"))),
+            }
+        }
+        let first_is_system = messages.first().is_some_and(|m| m["role"] == "system");
+        let mut system = if first_is_system {
+            contents[0].to_owned()
+        } else {
+            String::new()
+        };
+        if modern {
+            system = system.trim().to_owned();
+        }
+        let mut blocks = Vec::new();
+        if version >= 38 && thinking_on {
+            match self.recipe.reasoning_effort.as_deref() {
+                Some("low") => blocks.push(
+                    concat!(
+                        "Reasoning effort is set to low. Keep your thinking brief and focused, ",
+                        "moving directly to the conclusion without unnecessary elaboration."
+                    )
+                    .to_owned(),
+                ),
+                // The pinned template adds no instruction at medium effort.
+                Some("medium") => {}
+                _ => blocks.push(QWEN38_REASONING.to_owned()),
+            }
+        }
+        if !tools.is_empty() && modern {
+            blocks.push(tools_intro(tools, true));
+        }
+        if !system.is_empty() {
+            blocks.push(system);
+        }
+        if !tools.is_empty() && !modern {
+            blocks.push(tools_intro(tools, false));
+        }
+        if !blocks.is_empty() || (first_is_system && version < 38) {
+            let body = blocks.join("\n\n");
+            let piece = format!("<|im_start|>system\n{body}<|im_end|>\n");
+            let n = if modern {
+                self.piece(&piece)
+            } else {
+                5 + text_tokens(&body, self.cpt)
+            };
+            tokens.emit(&piece, n, false);
+            if let Some(segments) = &mut tokens.segments {
+                segments.rotate_right(1);
+            }
+        }
+        Ok(tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests;

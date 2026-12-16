@@ -29,7 +29,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_GATEWAY_TOKEN` | eval workers | Service credential for the inference gateway (provided to eval workers only). |
 | `INTERNAL_PORT` | workspace hooks, pins | ClusterIP-only internal listener port (Helm: `api.internalPort`, Service `<fullname>-internal`). Serves Cloud internal routes and/or lease-token minting. |
 | `GRAD_WORKSPACE_PURGE_DELAY_SECONDS` | | Grace period before purging a deleted workspace (default 7 days). |
-| `GRAD_CONSOLE_URL` | the console | The console's training pages (e.g. `https://console.example.com/training`; Helm `cloud.consoleUrl`). Adds `console_url` links to runs, trainers, evals, datasets, artifacts, checkpoints and `GET /v1/whoami` (the runs page). `grad ui` and `grad <resource> view` open exactly those links on Cloud, signed in by the browser's console session with no key in the URL. The paths under it live in one place, `consolePath` in `server/api/src/deps.ts`: when the console's routes change, change them there; the CLI builds none. |
+| `GRAD_CONSOLE_URL` | the console | The console's training pages (e.g. `https://console.example.com/training`; Helm `cloud.consoleUrl`). Adds `console_url` links to runs, trainers, evals, datasets, artifacts, checkpoints and `GET /v1/whoami` (the runs page). `grad ui` and `grad <resource> view` open exactly those links on Cloud, signed in by the browser's console session with no key in the URL. The paths under it live in one place, `console_path` in `server/rust/src/console.rs`: when the console's routes change, change them there; the CLI builds none. |
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
 | `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 
@@ -155,7 +155,10 @@ A 401 from a channel drops grad's cached token and retries once with a new one.
 With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD_GATEWAY_URL}/chat/completions` with `Authorization: Bearer <GRAD_CLOUD_GATEWAY_TOKEN>`, `X-Gradiated-Workspace`, `X-Gradiated-Source: eval`, and `X-Gradiated-Eval-Id`.
 
 - **Artifact targets:** creating an eval against an artifact calls `POST {CLOUD_INTERNAL_API_URL}/api/internal/v1/training/eval-versions` to publish an eval-only version (up to 10 min timeout for first-time bundle copy; idempotent per workspace and artifact).
-- **Cold pools and rate limits:** workers sleep `Retry-After` and wait in place up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (default 720 s), surfacing `waiting_reason` (`capacity_unavailable`, `rate_limited`, or `inference_unavailable`) without storing error outputs or burning attempts.
+- **Upgrade order** — Deploy every API replica before rolling out eval workers that send `retry_after_seconds`. Older replicas may ignore the delay when completing or claiming a job.
+- Workers start retries during `GRAD_EVAL_CAPACITY_WAIT_SECONDS` (default 720 s). Requests started in time keep their normal timeout, including generation time before the first response header. An explicit cold-pool response at expiry ends the evaluation with `capacity_unavailable`. A transport failure or generic gateway error remains retryable.
+- At zero, HTTP 429 still gets ordinary retries for delays up to 120 seconds each. A longer rate limit requeues the evaluation with `waiting_reason: rate_limited` for up to 24 hours. This counts toward the attempt limit. A worker shutting down preserves the delay and reports a preemption instead.
+- During a rate limit, workers stop taking new rows. In-flight generation has five seconds to finish. A dedicated judge can finish grading those rows for up to another 120 seconds. A shared judge respects the same quota. During an ordinary outage or shutdown, the worker can finish grading an accepted generation but stops retrying the affected endpoint. Shutdown limits the entire drain of inference calls to ten seconds.
 - **Checkpoint evals:** `recipe.evals` during training is unsupported in Cloud mode (`422 checkpoint_evals_unsupported_on_cloud`); evaluate the final or promoted artifact instead.
 - **Billing:** gateway-billed eval rows appear in `/v1/usage` with `billed_by: "gateway"` and are not re-exported by `grad`.
 
@@ -200,6 +203,10 @@ Deploy the main API's integration routes before a grad release with this behavio
 Rolling back to a release before migration 0026 can't read integration credentials set after it: roll forward only.
 
 ## Secrets on KMS
+
+The server image includes the AWS KMS integration. For a source build, run
+`cargo build --locked --release -p grad-server --features kms`. The desktop
+release omits the AWS KMS client and uses the local key configuration.
 
 With `GRAD_SECRETS_KMS_KEY_ID`, each integration's credentials are envelope-encrypted (AES-256-GCM) under a unique KMS data key (`GenerateDataKey` with encryption context `{grad_workspace, grad_secret}`).
 

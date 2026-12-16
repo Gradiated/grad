@@ -48,6 +48,8 @@ def _adapter(adapter: Mapping[str, Any] | None) -> str:
     kind = adapter.get("kind")
     if kind == "lora":
         text = f"LoRA(rank={adapter.get('rank', 32)}, alpha={adapter.get('alpha', 32)})"
+        if adapter.get("quantization") == "nf4":
+            text = f"Q{text} · NF4"
         if adapter.get("train_multimodal_projector"):
             text += " · projector"
         return text + " · merge_on_export" if adapter.get("merge_on_export") else text
@@ -58,7 +60,7 @@ def _adapter(adapter: Mapping[str, Any] | None) -> str:
     return str(kind)
 
 
-def format_plan(plan: Any, max_cost_usd: float | None = None) -> str:
+def format_plan(plan: Any, max_cost_usd: float | None = None, *, device: str | None = None) -> str:
     """The ``runs.plan(...)`` readout: resolved defaults, split, estimate and warnings."""
     cfg: Mapping[str, Any] = plan.resolved_config or {}
     split: Mapping[str, Any] = cfg.get("split") or {}
@@ -110,12 +112,9 @@ def format_plan(plan: Any, max_cost_usd: float | None = None) -> str:
             f"Breakdown   train ~{_usd(parts.get('train_usd', 0))} · teacher ~{_usd(parts.get('teacher_usd', 0))} · "
             f"evals ~{_usd(parts.get('eval_usd', 0))} (held-out evals during training aren't billed)"
         )
-    gpu = getattr(plan, "min_gpu_memory_gb", None)
-    lines.append(
-        f"Duration    ~{_duration(getattr(plan, 'estimated_duration_s', None))}"
-        # "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-        + (f" on one GPU · needs {_num(gpu)} GB of GPU memory" if gpu is not None else "")
-    )
+    lines.append(f"Duration    ~{_duration(getattr(plan, 'estimated_duration_s', None))}")
+    if device:
+        lines.append(f"Device      {device}")
     teacher = getattr(plan, "teacher", None)
     if teacher:
         lines.append(

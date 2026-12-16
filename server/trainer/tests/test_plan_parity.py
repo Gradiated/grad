@@ -1,13 +1,14 @@
 """runs.plan against what the trainer bills: tokens within 25%, optimizer steps exactly (torch).
 
-Each case is planned by server/api/src/planner.ts (through tsx, against the dev-model catalog
-of ``grad local up``), then trained on its resolved config with the tiny dev
+Each case is planned by grad-core using the development catalog, then trained on its resolved config with the tiny dev
 models. The run's ``tokens_processed`` is what it bills; ``total_steps`` is what it reports.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -15,8 +16,8 @@ from pathlib import Path
 from helpers import BERT_ID, QWEN_ID, TorchCase, run_recipe
 
 REPO = Path(__file__).resolve().parents[3]
-TSX = REPO / "server" / "api" / "node_modules" / ".bin" / "tsx"
-SCRIPT = Path(__file__).resolve().parent / "fixtures" / "plan_parity.mts"
+TARGET = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
+PLANNER = TARGET / "debug" / "examples" / "plan"
 
 TRACES = [json.loads(line) for line in (REPO / "examples" / "support_traces.jsonl").read_text().splitlines()]
 CHAT = [{**r, "id": f"r{i}"} for i, r in enumerate(TRACES)]
@@ -111,15 +112,20 @@ CASES = [
 EMBEDDING_CASE = case("embedding", {"kind": "embedding", "model": BERT_ID, "batch_size": 16, "epochs": 2}, TRIPLETS[:40])
 
 
-@unittest.skipUnless(TSX.exists(), "server/api node_modules not installed")
+@unittest.skipUnless(shutil.which("cargo") or PLANNER.exists(), "Rust planner unavailable")
 class PlanParityTests(TorchCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
+        if shutil.which("cargo"):
+            subprocess.run(
+                ["cargo", "build", "--locked", "-p", "grad-core", "--example", "plan"],
+                cwd=REPO, check=True, timeout=600,
+            )
         result = subprocess.run(
-            [str(TSX), str(SCRIPT), str(REPO)],
+            [str(PLANNER)],
             input=json.dumps({"cases": CASES}),
-            cwd=REPO / "server" / "api",
+            cwd=REPO,
             capture_output=True,
             text=True,
             timeout=120,
@@ -150,9 +156,9 @@ class PlanParityTests(TorchCase):
 
     def test_embedding_plan_matches_steps_and_trained_fraction(self) -> None:
         result = subprocess.run(
-            [str(TSX), str(SCRIPT), str(REPO)],
+            [str(PLANNER)],
             input=json.dumps({"cases": [EMBEDDING_CASE]}),
-            cwd=REPO / "server" / "api",
+            cwd=REPO,
             capture_output=True,
             text=True,
             timeout=120,

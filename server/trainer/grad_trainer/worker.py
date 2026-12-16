@@ -1397,19 +1397,19 @@ class TrainerWorker:
                 state.step_seconds = took if state.step_seconds is None else 0.7 * state.step_seconds + 0.3 * took
             state.last_step_at = now
             state.step = int(metric.get("step") or state.step)
-            if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
+            stop = state.stop.is_set()
+            if state.handed_back or state.lease_lost:
                 raise LeaseLost()
-            reported = False
+            if stop and state.reclaim_deadline is None:
+                return True
+            stop = self._report_step(state, trackers, metric)
+            # A heartbeat can revoke the lease during the progress POST.
+            # Returning a normal stop would let the recipe evaluate and export.
+            if state.handed_back or state.lease_lost:
+                raise LeaseLost()
             if state.reclaim_deadline is None:
-                if state.stop.is_set():
-                    return True
-                stop = self._report_step(state, trackers, metric)
-                if state.reclaim_deadline is None:  # (a notice may land during the report)
-                    return stop
-                reported = True
+                return stop
             # Compute is being reclaimed: keep this step (billed), then save it if there's time.
-            if not reported:
-                self._report_step(state, trackers, metric)
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
                 state.emergency = True
                 self._note(
@@ -2056,11 +2056,6 @@ def configure_device(worker: TrainerWorker) -> None:
         from .devices import select
 
         device = select(requested or "auto")
-        portable = {"mps", "rocm", "xpu"}
-        if device.backend in portable and "train" not in worker.kinds and requested in (None, "auto"):
-            _log("Interactive sessions require CUDA or CPU. Using CPU.", "warn")
-            os.environ["GRAD_TRAINER_DEVICE"] = "cpu"
-            device = select("cpu")
         if worker._gpu is True:
             # Preserve CUDA catalog thresholds using driver capacity. The torch
             # allocator can see less memory than the device's reported total.
@@ -2071,16 +2066,6 @@ def configure_device(worker: TrainerWorker) -> None:
                 driver = None
             worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
-        if device.backend in portable:
-            if "trainer" in worker.kinds:
-                _log("Portable GPUs support SFT only. Use a CPU or CUDA worker for interactive sessions.", "warn")
-            worker.kinds = [kind for kind in worker.kinds if kind != "trainer"]
-            if "train" not in worker.kinds:
-                raise ValueError("Portable accelerator workers require train jobs")
-            if worker.recipes and "sft" not in worker.recipes:
-                raise ValueError("Portable accelerator workers require the sft recipe")
-            worker.recipes = ["sft"]
-            worker.device_caps.append("portable_sft_v1")
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")
     if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
         worker.device_caps.append("local_cpu_fallback")
@@ -2111,6 +2096,8 @@ def main() -> None:
             active.close()
             return
 
+        active.write(str(os.getpid()).encode())
+        active.flush()
         parent = int(os.environ.get("GRAD_LOCAL_PARENT_PID", "0"))
 
         def supervise() -> None:
@@ -2138,7 +2125,19 @@ def main() -> None:
         sys.exit(worker.serve_forever())
     finally:
         if active:
-            active.close()
+            _log("Native trainer shutting down")
+            try:
+                # A final empty poll releases CPU fallback immediately. Older
+                # servers reject it and expire the last sighting normally.
+                worker.client.timeout_s = 2
+                worker.client.post_json(
+                    "/v1/trainer-jobs/claim", {"worker_id": worker.worker_id, "kinds": []}, attempts=1
+                )
+            except Exception:
+                _log("Could not withdraw worker availability; waiting for presence expiry", "warn")
+            finally:
+                active.truncate(0)
+                active.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,537 @@
+use std::{convert::Infallible, time::Duration};
+
+use axum::{
+    extract::{Path, Query, RawQuery, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    Extension, Json,
+};
+use grad_store::{DatasetRecords, Store, StoreError};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    common::{check_slug, cursor, idempotency, List},
+    console::Resource,
+    error::{Problem, Result},
+    evals::Labeling,
+    AppState, Principal,
+};
+
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:read")?;
+    Ok(Resource::Run.json(state.store.runs(ws, &query.query()?).await?))
+}
+
+pub(super) async fn trainers(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:read")?;
+    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.query()?).await?))
+}
+
+pub(super) async fn evals(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:read")?;
+    let filter = query.query()?;
+    if filter.status.iter().any(|v| {
+        !matches!(
+            v.as_str(),
+            "queued"
+                | "running"
+                | "awaiting_outputs"
+                | "awaiting_scores"
+                | "completed"
+                | "failed"
+                | "cancelled"
+        )
+    }) {
+        return Err(Problem::invalid("Unknown evaluation status."));
+    }
+    Ok(Resource::Eval.json(state.store.evals(ws, &filter).await?))
+}
+
+pub(super) async fn checkpoints(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:read")?;
+    Ok(Resource::Checkpoint.json(
+        state
+            .store
+            .run_checkpoints(ws, &id, &query.query()?)
+            .await?
+            .ok_or_else(|| missing(&id))?,
+    ))
+}
+
+pub(super) async fn counts(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Query(query): Query<List>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        state
+            .store
+            .run_counts(user.require("runs:read")?, query.q.as_deref())
+            .await?,
+    ))
+}
+
+fn missing(id: &str) -> Problem {
+    Problem::missing("run", "run_not_found", id)
+}
+
+pub(super) async fn get(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Resource::Run.json(
+        state
+            .store
+            .run(user.require("runs:read")?, &id)
+            .await?
+            .ok_or_else(|| missing(&id))?,
+    ))
+}
+
+pub(super) async fn cancel(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Resource::Run.json(
+        state
+            .store
+            .cancel_run(user.require("runs:write")?, &id)
+            .await?
+            .ok_or_else(|| missing(&id))?,
+    ))
+}
+
+// Managed workers do not advertise the CUDA extension needed for NF4.
+// The shared planner still supports it for direct execution.
+pub(super) fn check_managed_adapter(adapter: &Value) -> Result<()> {
+    if !adapter["quantization"].is_null() {
+        return Err(Problem::invalid(
+            "Managed runs do not support quantized adapters. For NF4 QLoRA, use `grad train --qlora` directly on a CUDA device.",
+        ));
+    }
+    Ok(())
+}
+
+// Plan outside the HTTP reactor. Creation must pin this exact dataset version,
+// even when another upload finishes while the CPU-bound planner is running.
+async fn resolve(
+    state: &AppState,
+    ws: &str,
+    mut request: Value,
+    legacy_version: Option<u64>,
+) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    check_managed_adapter(&request["recipe"]["adapter"])?;
+    let name = request["dataset"]
+        .as_str()
+        .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
+    check_slug(name)?;
+    let dataset = state
+        .store
+        .dataset_records(ws, name, legacy_version)
+        .await?
+        .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    let budget = request["max_cost_usd"].as_f64();
+    let recipe = request["recipe"]
+        .as_object_mut()
+        .ok_or_else(|| Problem::invalid("A recipe is required."))?;
+    let base = crate::continuation::pin(state, ws, recipe).await?;
+    let loggers = recipe.remove("loggers");
+    let evals = recipe.remove("evals");
+    let labels = Labeling::prepare(state, ws, &request, dataset.version).await?;
+    let labelled = labels.is_some();
+    let catalog = state.catalog.clone();
+    let (dataset, plan) = tokio::task::spawn_blocking(move || {
+        let plan = if labelled {
+            catalog.plan_with_labels(request, &dataset.records, dataset.version)
+        } else {
+            catalog.plan(&request, &dataset.records, dataset.version)
+        };
+        (dataset, plan)
+    })
+    .await
+    .map_err(|_| Problem::internal())?;
+    let mut plan = plan.map_err(|e| {
+        if e.is_unsupported() {
+            Problem::unsupported(e.to_string())
+        } else {
+            Problem::invalid(e.to_string())
+        }
+    })?;
+    if !state
+        .models
+        .iter()
+        .any(|m| m["id"] == plan["resolved_config"]["model"])
+    {
+        return Err(Problem::invalid(
+            "This model is unavailable on this server.",
+        ));
+    }
+    // Billing estimates are not part of a legacy run's resolved identity.
+    if legacy_version.is_none() {
+        state.billing.prices().await?.training(&mut plan, budget)?;
+        if let Some(labels) = &labels {
+            labels.add_cost(&mut plan)?;
+        }
+    }
+    if let Some(base) = base {
+        plan["resolved_config"]["base_artifact"] = base;
+    }
+    if let Some(loggers) = loggers {
+        plan["resolved_config"]["loggers"] = loggers;
+        crate::sources::bind_loggers(&state.store, ws, &mut plan["resolved_config"]).await?;
+    }
+    if let Some(specs) = evals {
+        checkpoint_evals(state, ws, &mut plan, specs).await?;
+    }
+    if let Some(notice) = &state.local_notice {
+        let warnings = plan["warnings"]
+            .as_array_mut()
+            .ok_or_else(Problem::internal)?;
+        warnings.insert(0, Value::from(notice.as_ref()));
+    }
+    Ok((dataset, plan, labels))
+}
+
+pub(super) async fn plan(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>> {
+    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request, None).await?;
+    if let Some(loggers) = plan["resolved_config"]
+        .get_mut("loggers")
+        .and_then(Value::as_array_mut)
+    {
+        for entry in loggers {
+            if let Some(spec) = entry.as_object_mut() {
+                spec.remove("integration_id");
+            }
+        }
+    }
+    plan.as_object_mut()
+        .ok_or_else(Problem::internal)?
+        .remove("price_version");
+    Ok(Json(plan))
+}
+
+pub(super) async fn create(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+    let ws = user.require("runs:write")?;
+    let key = idempotency(&headers)?;
+    // Match the request hashes already persisted by the previous server, including
+    // query and original JSON bytes, not a reserialized or resolved training plan.
+    let suffix = query
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let digest = hex::encode(
+        Sha256::new()
+            .chain_update(format!("POST /v1/runs{suffix}\n"))
+            .chain_update(&raw)
+            .finalize(),
+    );
+    let accepted = |run, replayed| {
+        let mut headers = HeaderMap::new();
+        if replayed {
+            headers.insert(
+                "idempotent-replayed",
+                header::HeaderValue::from_static("true"),
+            );
+        }
+        (StatusCode::ACCEPTED, headers, Resource::Run.json(run))
+    };
+    if let Some(key) = key {
+        if let Some(run) = replay(&state, ws, key, &digest, &raw).await? {
+            return Ok(accepted(run, true));
+        }
+    }
+    let Json(request) = Json::<Value>::from_bytes(&raw)
+        .map_err(|_| Problem::invalid("Expected a JSON run request."))?;
+    match submit(&state, ws, request, (key, Some(&digest))).await {
+        Ok((run, replayed)) => Ok(accepted(run, replayed)),
+        Err(error) => {
+            // Another replica may have committed while we were planning or checking balance.
+            if let Some(key) = key {
+                if let Some(run) = replay(&state, ws, key, &digest, &raw).await? {
+                    return Ok(accepted(run, true));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn replay(
+    state: &AppState,
+    ws: &str,
+    key: &str,
+    digest: &str,
+    raw: &[u8],
+) -> Result<Option<Value>> {
+    match state.store.replay_run(ws, key, digest).await {
+        Err(StoreError::IdempotencyReused) => (),
+        other => return Ok(other?),
+    }
+    // Older native servers hashed the resolved plan. Reconstruct only that
+    // identity, without admitting another job or publishing label artifacts.
+    let conflict = || Problem::from(StoreError::IdempotencyReused);
+    let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
+    let version = state
+        .store
+        .legacy_run_version(ws, key, &request)
+        .await?
+        .ok_or_else(conflict)?;
+    let budget = request["max_cost_usd"].as_f64();
+    // The pinned fields match. A server outage during verification does not
+    // establish a conflict, and the caller must be able to retry the same key.
+    let (dataset, plan, labels) =
+        resolve(state, ws, request, Some(version))
+            .await
+            .map_err(|error| {
+                if error.status.is_client_error()
+                    && !matches!(error.status.as_u16(), 408 | 425 | 429)
+                    && error.retry_after_seconds().is_none()
+                {
+                    conflict()
+                } else {
+                    error
+                }
+            })?;
+    let legacy =
+        Store::resolved_run_hash(&dataset, &plan, budget, labels.as_ref().map(Labeling::spec));
+    Ok(state.store.replay_run(ws, key, &legacy).await?)
+}
+
+async fn submit(
+    state: &AppState,
+    ws: &str,
+    request: Value,
+    identity: (Option<&str>, Option<&str>),
+) -> Result<(Value, bool)> {
+    let budget = request["max_cost_usd"].as_f64();
+    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
+    let eval = plan["cost_breakdown"]["eval_usd"]
+        .as_f64()
+        .unwrap_or_default();
+    let train = (plan["estimated_cost_usd"]
+        .as_f64()
+        .ok_or_else(Problem::internal)?
+        - eval)
+        .max(0.);
+    state
+        .billing
+        .start_job(ws, train.min(budget.unwrap_or(train)) + eval)
+        .await?;
+    let labels = match labels {
+        Some(labels) => Some(labels.publish(ws).await?),
+        None => None,
+    };
+    Ok(state
+        .store
+        .create_run_once(ws, &dataset, &plan, budget, identity, labels.as_ref())
+        .await?)
+}
+
+#[derive(Deserialize)]
+pub(super) struct History {
+    cursor: Option<String>,
+    limit: Option<u32>,
+    after_step: Option<i64>,
+    max_points: Option<u32>,
+}
+
+impl History {
+    fn limit(&self) -> Result<u32> {
+        match self.limit {
+            None => Ok(1000),
+            Some(0) => Err(Problem::invalid("limit must be positive.")),
+            Some(l) => Ok(l.min(5000)),
+        }
+    }
+}
+
+pub(super) async fn metrics(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<History>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:read")?;
+    if q.after_step.is_some_and(|s| s < -1) {
+        return Err(Problem::invalid("after_step must be >= -1."));
+    }
+    let cursor = q.cursor.as_deref();
+    let page = match q.max_points {
+        Some(points @ 2..=5000) => {
+            state
+                .store
+                .metric_curve(ws, &id, cursor, points, q.after_step)
+                .await?
+        }
+        Some(_) => return Err(Problem::invalid("max_points must be between 2 and 5000.")),
+        None => {
+            state
+                .store
+                .run_metrics(ws, &id, cursor, q.limit()?, q.after_step)
+                .await?
+        }
+    };
+    Ok(Json(page.ok_or_else(|| missing(&id))?))
+}
+
+pub(super) async fn events(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<History>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let ws = user.require("runs:read")?;
+    let limit = q.limit()?;
+    if !headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"))
+    {
+        let page = state
+            .store
+            .run_events(ws, &id, q.cursor.as_deref(), limit)
+            .await?
+            .ok_or_else(|| missing(&id))?;
+        return Ok(Json(page).into_response());
+    }
+    let seq = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_default();
+    let page = state
+        .store
+        .run_events(ws, &id, Some(&cursor(seq)), 256)
+        .await?
+        .ok_or_else(|| missing(&id))?;
+    Ok(follow(state.store, user.workspace, id, page))
+}
+
+// Resume at the last persisted event. Each store page already appends the
+// terminal event only after the remaining history has been drained.
+fn follow(store: Store, ws: String, id: String, mut page: Value) -> Response {
+    let stream = async_stream::stream! {
+        let mut updates = store.updates(&id);
+        while let Some(events) = page["data"].as_array() {
+            for event in events {
+                let Some(kind) = event["type"].as_str() else { continue; };
+                let frame = Event::default().event(kind).data(event.to_string());
+                if kind == "completed" {
+                    yield Ok::<_,Infallible>(frame);
+                    return;
+                }
+                yield Ok(frame.id(event["seq"].to_string()));
+            }
+            if page["next_cursor"].is_null() {
+                updates.wait(Duration::from_millis(500)).await;
+            }
+            let Some(tail) = page["tail_cursor"].as_str() else { break; };
+            let Ok(Some(next)) = store.run_events(&ws, &id, Some(tail), 256).await else { break; };
+            page = next;
+        }
+    };
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
+}
+
+async fn checkpoint_evals(
+    state: &AppState,
+    ws: &str,
+    plan: &mut Value,
+    specs: Value,
+) -> Result<()> {
+    use serde_json::json;
+    let specs = specs
+        .as_array()
+        .filter(|v| !v.is_empty() && v.len() <= 16)
+        .ok_or_else(|| Problem::invalid("Expected checkpoint evaluations."))?;
+    if state.cloud.is_some() || state.billing.enabled() {
+        return Err(Problem::unsupported(
+            "Cloud evaluations require a published artifact.",
+        ));
+    }
+    let mut pinned = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut cost = 0.;
+    for spec in specs {
+        let name = spec
+            .get("name")
+            .unwrap_or(&spec["dataset"])
+            .as_str()
+            .ok_or_else(|| Problem::invalid("Expected an evaluation dataset."))?;
+        if !names.insert(name) {
+            return Err(Problem::invalid(
+                "Checkpoint evaluation names must be unique.",
+            ));
+        }
+        let request = json!({"name":name,"models":[plan["resolved_config"]["model"]],"dataset":spec["dataset"],
+            "dataset_version":spec["version"],"rubric":spec["rubric"],"limit":spec["limit"],"samples":1,"temperature":0});
+        let (estimate, config) = crate::evals::plan::prepare(state, ws, request, false).await?;
+        if config["local_scorers"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+            || estimate["estimated_tasks"] == 0
+        {
+            return Err(Problem::invalid(
+                "Checkpoint evaluations need records and server-side scorers.",
+            ));
+        }
+        pinned.push(json!({"name":name,"dataset":config["dataset_name"],"dataset_version":config["dataset_version"],"rubric":config["rubric"],"limit":spec["limit"]}));
+        cost += estimate["estimated_cost_usd"].as_f64().unwrap_or_default();
+    }
+    let every = plan["resolved_config"]["eval_every_steps"]
+        .as_u64()
+        .unwrap_or(1)
+        .max(1);
+    let points = plan["estimated_steps"]
+        .as_u64()
+        .unwrap_or_default()
+        .div_ceil(every)
+        .max(1);
+    let add = |v: &Value| {
+        json!(((v.as_f64().unwrap_or_default() + cost * points as f64) * 1e6).round() / 1e6)
+    };
+    plan["cost_breakdown"]["eval_usd"] = add(&plan["cost_breakdown"]["eval_usd"]);
+    plan["estimated_cost_usd"] = add(&plan["estimated_cost_usd"]);
+    plan["warnings"].as_array_mut().ok_or_else(Problem::internal)?.push(json!(format!("Evaluating about {points} checkpoints at an estimated ${cost:.4} each. Evaluations are billed separately from max_cost_usd.")));
+    plan["resolved_config"]["checkpoint_evals"] = Value::Array(pinned);
+    Ok(())
+}

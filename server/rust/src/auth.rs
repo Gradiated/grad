@@ -1,0 +1,245 @@
+use axum::{
+    extract::{Request, State},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    middleware::Next,
+    response::Response,
+};
+use gradiated_auth::{parse_bearer, Bearer, TokenKind};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::{
+    error::{Problem, Result},
+    AppState,
+};
+
+#[derive(Clone)]
+pub(crate) struct Principal {
+    pub actor: String,
+    pub workspace_name: Option<String>,
+    pub workspace: String,
+    pub(crate) scopes: Vec<String>,
+}
+
+impl Principal {
+    pub fn require(&self, scope: &'static str) -> Result<&str> {
+        let resource = scope.strip_suffix(":read");
+        if self.scopes.iter().any(|grant| {
+            grant == "admin"
+                || grant == scope
+                || resource.is_some_and(|r| grant.strip_suffix(":write") == Some(r))
+        }) {
+            Ok(&self.workspace)
+        } else {
+            Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Insufficient scope",
+                format!("This endpoint requires the '{scope}' scope."),
+            ))
+        }
+    }
+}
+
+pub(crate) fn unauthorized() -> Problem {
+    Problem::new(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Authentication required",
+        "Provide a valid API key as 'Authorization: Bearer <key>' (SDKs read GRADIATED_API_KEY).",
+    )
+}
+
+fn key_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
+    let mut keys = headers.get_all(AUTHORIZATION).iter();
+    let value = keys.next().ok_or_else(unauthorized)?;
+    if keys.next().is_some() {
+        return Err(unauthorized());
+    }
+    let Bearer::Token(token) = parse_bearer(&[value.as_bytes()], &[], &[]) else {
+        return Err(unauthorized());
+    };
+    if matches!(token.kind, TokenKind::Access | TokenKind::Refresh) {
+        return Err(unauthorized());
+    }
+    Ok(Sha256::digest(token.secret.as_bytes()).into())
+}
+
+pub(crate) async fn authenticate(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response> {
+    let principal = principal(&state, request.headers()).await?;
+    request.extensions_mut().insert(principal);
+    Ok(next.run(request).await)
+}
+
+pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<Principal> {
+    if let Some(cloud) = &state.cloud {
+        return cloud.authenticate(headers).await;
+    }
+    if state.local_unauthed {
+        return Ok(Principal {
+            actor: "local-dev".into(),
+            workspace_name: None,
+            workspace: state.workspace.to_string(),
+            scopes: vec!["admin".into()],
+        });
+    }
+    let hash = key_hash(headers)?;
+    let principal = if bool::from(state.admin_hash.ct_eq(&hash)) {
+        Principal {
+            actor: "bootstrap-admin".into(),
+            workspace_name: None,
+            workspace: state.workspace.to_string(),
+            scopes: vec!["admin".into()],
+        }
+    } else {
+        let key = state
+            .store
+            .key_by_hash(&hex::encode(hash))
+            .await?
+            .ok_or_else(unauthorized)?;
+        Principal {
+            actor: format!("key:{}", key.name),
+            workspace_name: None,
+            workspace: key.workspace_id,
+            scopes: key.scopes,
+        }
+    };
+    Ok(principal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn run_grants_apply_within_their_resource_only() {
+        let user = Principal {
+            actor: "example".into(),
+            workspace_name: None,
+            workspace: "example".into(),
+            scopes: vec!["runs:write".into(), "datasets:read".into()],
+        };
+        assert_eq!(user.require("runs:read").unwrap(), "example");
+        assert_eq!(user.require("runs:write").unwrap(), "example");
+        assert_eq!(
+            user.require("datasets:write").unwrap_err().status,
+            StatusCode::FORBIDDEN
+        );
+        assert!(user.require("artifacts:read").is_err());
+    }
+}
+
+pub(crate) struct WorkerKey {
+    pub(crate) hash: [u8; 32],
+    pub(crate) kinds: Vec<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Worker {
+    pub grant_fingerprint: Option<String>,
+    pub host: Option<String>,
+    pub gpu_memory_gb: Option<f64>,
+    pub key: String,
+    pub kinds: Vec<String>,
+}
+
+impl Worker {
+    pub fn require(&self, kind: &str) -> Result<()> {
+        if self.kinds.iter().any(|k| k == kind) {
+            Ok(())
+        } else {
+            Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "job_kind_forbidden",
+                "Forbidden",
+                "Worker is not authorized for this job kind.",
+            ))
+        }
+    }
+}
+
+pub(crate) fn worker_keys(
+    value: &impl Fn(&str) -> Option<String>,
+) -> std::result::Result<Vec<WorkerKey>, crate::ServerError> {
+    use crate::ServerError::Configuration;
+    const KINDS: [&str; 5] = ["train", "trainer", "eval", "import", "dataset"];
+    #[derive(serde::Deserialize)]
+    struct Grant {
+        sha256: String,
+        kinds: Vec<String>,
+    }
+    let invalid = || Configuration("Invalid trainer key configuration");
+    let mut keys = Vec::new();
+    let hash = match (value("TRAINER_API_KEY_HASH"), value("TRAINER_API_KEY")) {
+        (Some(_), Some(_)) => return Err(invalid()),
+        (Some(raw), None) => Some(decode_hash(&raw).ok_or_else(invalid)?),
+        (None, Some(secret)) if !secret.trim().is_empty() => {
+            Some(Sha256::digest(secret.as_bytes()).into())
+        }
+        _ => None,
+    };
+    if let Some(hash) = hash {
+        keys.push(WorkerKey {
+            hash,
+            kinds: KINDS.into_iter().map(String::from).collect(),
+        });
+    }
+    if let Some(raw) = value("TRAINER_KEYS_JSON") {
+        for grant in serde_json::from_str::<Vec<Grant>>(&raw).map_err(|_| invalid())? {
+            let hash = decode_hash(&grant.sha256).ok_or_else(invalid)?;
+            if grant.kinds.is_empty()
+                || grant.kinds.iter().any(|k| !KINDS.contains(&k.as_str()))
+                || keys.iter().any(|k| k.hash == hash)
+            {
+                return Err(invalid());
+            }
+            keys.push(WorkerKey {
+                hash,
+                kinds: grant.kinds,
+            });
+        }
+    }
+    Ok(keys)
+}
+
+fn decode_hash(value: &str) -> Option<[u8; 32]> {
+    let mut hash = [0; 32];
+    hex::decode_to_slice(value, &mut hash).ok()?;
+    Some(hash)
+}
+
+pub(crate) async fn worker(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response> {
+    let worker = state
+        .worker_auth
+        .authenticate(&state, req.headers())
+        .await?;
+    if let Some(id) = req
+        .uri()
+        .path()
+        .split("/trainer-jobs/")
+        .nth(1)
+        .and_then(|v| v.split('/').next())
+    {
+        let kind = match id.split_once('_').map(|p| p.0) {
+            Some("run") => "train",
+            Some("trn") => "trainer",
+            Some("imp") => "import",
+            Some("dsj") => "dataset",
+            Some("eval") => "eval",
+            _ if id == "claim" => "",
+            _ => return Err(Problem::missing("job", "job_not_found", id)),
+        };
+        if !kind.is_empty() {
+            worker.require(kind)?;
+        }
+    }
+    req.extensions_mut().insert(worker);
+    Ok(next.run(req).await)
+}

@@ -1,7 +1,7 @@
 """Python SDK half of the compose smoke test (run by tests/compose/smoke.sh).
 
-Uses the 'local' profile that `grad local up` wrote, so it exercises the
-config-file fallback too. Trains on the tiny model with the CPU torch worker,
+Uses the smoke test's isolated profile to exercise config-file discovery.
+Trains on the tiny model with the CPU torch worker,
 then evals the artifact on grad-dev-inference with a validator, a code scorer
 and the test/tiny-judge judge.
 """

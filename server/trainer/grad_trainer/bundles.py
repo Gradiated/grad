@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import IO, Any, Iterator
 
 from . import artifact_formats
+from .runner_types import RunOutput
 
 SCHEMA = "grad.artifact/1"
 RESERVED = ("manifest.json", "eval_report.json")
@@ -39,7 +40,7 @@ MAX_BUNDLE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024  # in-memory reads
 MAX_EXTRACT_BYTES = 512 * 1024**3  # on-disk extraction (imports of large local models)
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024  # manifest.json is JSON metadata; never OOM on extract
 MAX_BUNDLE_MEMBERS = 1024
-# grad-server's cap on one upload (MAX_UPLOAD_BYTES in server/api/src/contracts/datasets.ts):
+# grad-server's cap on one upload (MAX_UPLOAD_BYTES in spec/openapi.yaml):
 # a bundle goes to storage as a single PutObject, which S3 limits to 5 GiB.
 MAX_UPLOAD_BYTES = 5 * 1024**3
 _CHUNK = 1024 * 1024
@@ -177,6 +178,20 @@ def bundle_directory(
                         with open(content, "rb") as fh:
                             tf.addfile(_tarinfo(name, content.stat().st_size), fh)
     return BundleInfo(path=out_path, sha256=_sha256_file(out_path), size_bytes=out_path.stat().st_size, manifest=enriched)
+
+
+def bundle_run(output: RunOutput, path: Path, run_id: str) -> BundleInfo:
+    """One final artifact contract for direct runs and queued workers."""
+    return bundle_directory(
+        output.artifact_dir,
+        path,
+        manifest={
+            **output.manifest,
+            "format": output.artifact_format,
+            "provenance": {"source": "run", "run_id": run_id},
+        },
+        eval_report=output.eval_report or None,
+    )
 
 
 def _members(tf: tarfile.TarFile, max_members: int, max_bytes: int) -> Iterator[tarfile.TarInfo]:
