@@ -93,7 +93,7 @@ class RewardTask(PooledLMTask):
     def _encode_conversation(
         self, messages: list[dict[str, Any]], rid: str
     ) -> tuple[list[int], tuple[MediaItem, ...], bool]:
-        rendered = self.render(messages, rid, train_on="all_assistant")
+        rendered = self.render(messages, rid, train_on="all_assistant", **self.chat_template_kwargs())
         if rendered.media:
             tok = tokenize_multimodal(rendered, self.processor, self.tokenizer, max_len=None)
             ids = tok.input_ids

@@ -99,6 +99,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset-version", type=int)
     p.add_argument("--inference-url", help="OpenAI-compatible endpoint serving the models (ends in /v1)")
     p.add_argument("--inference-key-env", help="Environment variable holding the endpoint's API key")
+    p.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"), help="Reasoning effort sent to all models at the eval endpoint")
     p.add_argument("--name", help="Eval name")
     p.add_argument("--baseline", help="One of --models to compare the others against")
     p.add_argument("--baseline-eval", help="A completed eval to compare against: ID[@MODEL] or name:NAME[@MODEL] (newest completed eval with that name)")
@@ -221,7 +222,7 @@ def env_eval(argv: Sequence[str]) -> int:
     client = Grad()
     baseline_eval = _baseline_eval(client, args.baseline_eval, models) if args.baseline_eval else None
     key = args.idempotency_key or os.environ.get("GITHUB_RUN_ID")
-    pols = [policies.OpenAI(m, base_url=args.inference_url, api_key=api_key) for m in models]
+    pols = [policies.OpenAI(m, base_url=args.inference_url, api_key=api_key, forward_reasoning_effort=True) for m in models]
 
     def progress(done: int, total: int) -> None:
         if not args.json and (done == total or done % 10 == 0):
@@ -238,6 +239,7 @@ def env_eval(argv: Sequence[str]) -> int:
                 max_concurrency=args.max_concurrency,
                 timeout_s=args.timeout_s,
                 seed=args.seed,
+                reasoning_effort=args.reasoning_effort,
             )
         else:
             ev = client.evals.create(
@@ -257,6 +259,7 @@ def env_eval(argv: Sequence[str]) -> int:
                 max_concurrency=args.max_concurrency,
                 timeout_s=args.timeout_s,
                 seed=args.seed,
+                reasoning_effort=args.reasoning_effort,
                 idempotency_key=key,
             )
         if not args.json:

@@ -686,6 +686,22 @@ class RouterTrainingTests(TorchCase):
             "add_generation_prompt": True, "enable_thinking": False, "reasoning_effort": "low",
         })
         self.assertFalse(math.isnan(priced.eval_report["pareto_summary"]["offload_rate"]))
+        self.assertEqual(config["render_sha256"], self._exported_render_hash(config))
+
+    @staticmethod
+    def _exported_render_hash(config: dict) -> str:
+        import hashlib
+
+        from grad_trainer.recipes.router import RENDER_PROBE
+        from grad_trainer.templates import render_chat
+
+        digest = hashlib.sha256()
+        for messages in RENDER_PROBE:
+            rendered = render_chat(
+                list(messages), template_revision=config["template_revision"], **config["chat_template_kwargs"]
+            )
+            digest.update(rendered.text.encode() + b"\x1e")
+        return digest.hexdigest()
 
     def test_truncation_warning_and_unpriced_threshold_policy(self) -> None:
         # Tiny max_seq_len forces >5% left-truncation; unpriced records trigger policy="threshold".

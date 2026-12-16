@@ -1921,6 +1921,9 @@ pub struct EvalRunArgs {
     /// Agent eval: your environment, module:attr or path/to/env.py:attr (runs here, in ${GRAD_PYTHON:-python3})
     #[arg(long, value_name = "MODULE:ATTR", help_heading = "Agent evals (--env)")]
     pub env: Option<String>,
+    /// Reasoning effort for all models at the agent eval endpoint
+    #[arg(long, requires = "env", value_parser = ["low", "medium", "xhigh"], help_heading = "Agent evals (--env)")]
+    pub reasoning_effort: Option<String>,
     /// OpenAI-compatible endpoint serving --models (ends in /v1)
     #[arg(
         long,

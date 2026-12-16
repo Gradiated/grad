@@ -729,6 +729,7 @@ class EnvEvalCLI(unittest.TestCase):
             summary_file = Path(tmp) / "summary.md"
 
             def fake_openai(model: str, **_kw: Any) -> CalcPolicy:
+                self.assertTrue(_kw["forward_reasoning_effort"])
                 pol = CalcPolicy(wrong={"all"} if model == "cand" else None)
                 pol.label = model
                 return pol
@@ -760,6 +761,8 @@ class EnvEvalCLI(unittest.TestCase):
                         "http://inf.test/v1",
                         "--inference-key-env",
                         "INFERENCE_KEY",
+                        "--reasoning-effort",
+                        "low",
                         "--baseline",
                         "base",
                         "--max-drop",
@@ -779,6 +782,7 @@ class EnvEvalCLI(unittest.TestCase):
             self.assertEqual(doc["error"]["regressed"], ["cand"])
             self.assertEqual(doc["gate"]["exit_code"], EXIT_REGRESSION)
             self.assertIn("gh-run-999", server.by_key)
+            self.assertEqual(server.evals[server.by_key["gh-run-999"]]["env"]["reasoning_effort"], "low")
             md = summary_file.read_text(encoding="utf-8")
             self.assertIn("**regressed**", md)
             self.assertIn("| cand ✗ |", md)
