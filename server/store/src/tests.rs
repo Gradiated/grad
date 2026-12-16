@@ -78,6 +78,53 @@ fn plan(name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn stalled_transfer_burst_leaves_two_pool_slots_for_other_requests() {
+    use tokio::time::{timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let capacity = s.pool.status().max_size;
+    let mut warm = Vec::new();
+    for _ in 0..capacity {
+        warm.push(s.client().await.unwrap());
+    }
+    drop(warm);
+    let mut admin = db.admin.client().await.unwrap();
+    let lock = admin.transaction().await.unwrap();
+    lock.batch_execute(&format!(
+        "LOCK TABLE {}.grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE",
+        db.schema
+    ))
+    .await
+    .unwrap();
+    let other = s.clone();
+    let key = [1; 32];
+    let burst =
+        futures_util::future::join_all((0..capacity * 2).map(|_| other.transfer_signer(&key)));
+    let probe = async {
+        let first = s.client().await.unwrap();
+        let second = s.client().await.unwrap();
+        first.simple_query("SELECT 1").await.unwrap();
+        second.simple_query("SELECT 1").await.unwrap();
+        (
+            s.signer_slots.available_permits(),
+            s.pool.status().available,
+        )
+    };
+    // Poll all transfer callers first, then probe through the same pool.
+    let outcome = tokio::select! {
+        biased;
+        _=burst=>None,
+        result=timeout(Duration::from_millis(800),probe)=>result.ok(),
+    };
+    lock.rollback().await.unwrap();
+    db.cleanup().await;
+    assert_eq!(outcome, Some((0, 0)));
+}
+
+#[tokio::test]
 async fn cancelled_signer_lookup_releases_pool_capacity_while_locked() {
     use tokio::time::{timeout, Duration};
     let Some(db) = Database::new().await else {

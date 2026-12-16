@@ -53,7 +53,8 @@ impl Signers {
     pub(super) async fn simulate_idle(&self) {
         let mut current = self.0.lock().await;
         let cache = current.as_mut().expect("test signer must be initialized");
-        cache.verified = None;
+        cache.verified = Instant::now().checked_sub(RECHECK * 3);
+        cache.failed_at = None;
         cache.retry_after = None;
     }
 
