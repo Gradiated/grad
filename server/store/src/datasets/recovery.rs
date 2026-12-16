@@ -21,7 +21,7 @@ impl Store {
         // Datasets a fold can be queued for now, 100 a pass, taken in turn
         // from where the last pass stopped: ones that keep failing can't hold
         // back the rest. request_fold checks the same conditions.
-        let cursor = self
+        let (cursor, jobs) = self
             .fold_cursor
             .lock()
             .map(|c| c.clone())
@@ -61,23 +61,29 @@ impl Store {
             _ => String::new(),
         };
         if let Ok(mut c) = self.fold_cursor.lock() {
-            *c = next;
+            c.0 = next;
         }
-        // A fold nobody has claimed for 10 minutes, of a dataset with JSONL
-        // parts (one an older writer queued, say): merge it here if no fold can
-        // read it. Only datasets with such parts, so Parquet folds waiting for
-        // a worker can't fill the batch.
+        // Folds nobody has claimed for 10 minutes, 100 a pass in turn: one no
+        // fold can read (JSONL, say one an older writer queued) merges here,
+        // and one with nothing left to fold (an inline publish made its head
+        // ready) closes. Others wait for a worker.
         let unclaimed = client
             .query(
-                "SELECT j.payload->>'dataset_id' FROM grad_jobs j WHERE j.kind='dataset' AND j.payload->>'op'='fold'
+                "SELECT j.id,j.payload->>'dataset_id' FROM grad_jobs j WHERE j.kind='dataset' AND j.payload->>'op'='fold'
                    AND (j.status='queued' OR (j.status='running' AND j.lease_expires_at<=now()))
-                   AND j.updated_at<now()-interval '10 minutes'
-                   AND EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.dataset_id=j.payload->>'dataset_id'
-                     AND p.key IS NOT NULL AND p.format<>'parquet')
-                 ORDER BY j.updated_at LIMIT 100",
-                &[],
+                   AND j.updated_at<now()-interval '10 minutes' AND j.payload->>'dataset_id' IS NOT NULL
+                   AND j.id COLLATE \"C\">$1
+                 ORDER BY j.id COLLATE \"C\" LIMIT 100",
+                &[&jobs],
             )
             .await?;
+        let next = match unclaimed.last() {
+            Some(last) if unclaimed.len() == 100 => last.try_get::<_, String>(0)?,
+            _ => String::new(),
+        };
+        if let Ok(mut c) = self.fold_cursor.lock() {
+            c.1 = next;
+        }
         drop(client);
         let mut result = Ok(());
         for row in ids {
@@ -87,22 +93,34 @@ impl Store {
             }
         }
         for row in unclaimed {
-            if let Err(e) = self.merge_if_blocked(row.try_get(0)?).await {
+            if let Err(e) = self
+                .settle_unclaimed(row.try_get(0)?, row.try_get(1)?)
+                .await
+            {
                 result = Err(e);
             }
         }
         result
     }
 
-    async fn merge_if_blocked(&self, id: &str) -> Result<(), StoreError> {
+    async fn settle_unclaimed(&self, job: &str, id: &str) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let blocked = self.fold_blocked(&tx, id).await?;
-        tx.commit().await?;
-        drop(client);
-        if blocked {
+        if self.fold_blocked(&tx, id).await? {
+            tx.commit().await?;
+            drop(client);
             return self.recover_dataset(id).await;
         }
+        if self.fold_input(&tx, id).await?.is_none() {
+            tx.execute(
+                "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),worker_id=NULL,
+                   lease_expires_at=NULL,last_error=NULL
+                 WHERE id=$1 AND kind='dataset' AND (status='queued' OR (status='running' AND lease_expires_at<=now()))",
+                &[&job],
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

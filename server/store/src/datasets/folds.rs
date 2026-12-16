@@ -866,12 +866,12 @@ impl Store {
             Err(e) => return Err(e),
         };
         let payload: Value = job.try_get(0)?;
+        // A plan this server can't read (one an older server stored) still
+        // lets its worker fail or abandon the attempt; only a commit needs it.
         let input = payload
             .get("fold")
             .filter(|f| !f.is_null())
-            .map(|f| serde_json::from_value::<FoldInput>(f.clone()))
-            .transpose()
-            .map_err(|_| StoreError::InvalidRecord)?;
+            .and_then(|f| serde_json::from_value::<FoldInput>(f.clone()).ok());
         let error = req["error"].as_str();
         let mut continuing = false;
         let status = match (status, input, result) {
@@ -1049,25 +1049,26 @@ async fn commit_fold(
     {
         return Err(StoreError::InvalidRecord);
     }
-    // A base that keeps buckets names the ones it rewrote; otherwise
-    // `rewritten` defaults to none, as the wire schema says.
+    // A base that keeps buckets names the ones it rewrote (none when omitted,
+    // as the wire schema says).
     let keeps = kind == "base" && input.base.as_ref().is_some_and(|b| b.bucket_bits == bits);
     let rewritten = match result.get("rewritten") {
         Some(Value::Array(r)) => r
             .iter()
             .map(|b| b.as_i64().ok_or(StoreError::InvalidRecord))
             .collect::<Result<Vec<_>>>()?,
-        None if !keeps => Vec::new(),
+        None => Vec::new(),
         _ => return Err(StoreError::InvalidRecord),
     };
-    // Every file is in a bucket of the fold, once; a base that keeps buckets
+    // Every file is in a bucket of the fold: a delta's one a bucket (the read
+    // plan's rule), a base's once per ordinal; a base that keeps buckets
     // writes files only for the ones it rewrote.
     let buckets = 1i64 << bits;
     let mut seen = std::collections::HashSet::new();
     if rewritten.iter().any(|b| !(0..buckets).contains(b))
         || written.iter().any(|f| {
             !(0..buckets).contains(&i64::from(f.bucket))
-                || !seen.insert((f.bucket, f.ordinal))
+                || !seen.insert((f.bucket, if kind == "delta" { 0 } else { f.ordinal }))
                 || (keeps && !rewritten.contains(&i64::from(f.bucket)))
         })
     {
