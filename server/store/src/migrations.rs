@@ -10,6 +10,7 @@ struct Migration {
     version: &'static str,
     name: &'static str,
     sql: &'static str,
+    concurrent_index: Option<&'static str>,
 }
 
 const MIGRATIONS: &[Migration] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
@@ -112,12 +113,7 @@ async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), E
     // A concurrent index build cannot run inside a transaction. The session
     // advisory lock still serializes migrations. A cancelled build can leave
     // an invalid index, and a crash before recording success can leave a valid one.
-    let index = match migration.version {
-        "0035" => Some("grad_jobs_dataset_fold_history_idx"),
-        "0036" => Some("grad_dataset_versions_base_fold_idx"),
-        "0037" => Some("grad_dataset_versions_delta_fold_idx"),
-        _ => None,
-    };
+    let index = migration.concurrent_index;
     if let Some(name) = index {
         // Old snapshots may outlive the short lock budget for blocking DDL.
         client.batch_execute("SET lock_timeout = 0").await?;

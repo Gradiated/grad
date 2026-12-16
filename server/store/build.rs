@@ -4,7 +4,7 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let dir = PathBuf::from("../api/migrations");
     println!("cargo:rerun-if-changed={}", dir.display());
-    let mut names = fs::read_dir(dir)
+    let mut names = fs::read_dir(&dir)
         .expect("read Grad migrations")
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name.ends_with(".sql"))
@@ -34,8 +34,39 @@ fn main() {
             Some(version),
             "duplicate migration {version}"
         );
+        // Online migrations contain one retryable statement. Validate the
+        // identifier here because interrupted builds may need DROP INDEX.
+        let sql = fs::read_to_string(dir.join(name)).expect("read migration SQL");
+        let words = sql
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>();
+        let concurrent_index = if words.iter().any(|w| w.eq_ignore_ascii_case("CONCURRENTLY")) {
+            let prefix = ["CREATE", "INDEX", "CONCURRENTLY", "IF", "NOT", "EXISTS"];
+            assert!(
+                words.len() > prefix.len()
+                    && prefix
+                        .iter()
+                        .zip(&words)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b)),
+                "expected CREATE INDEX CONCURRENTLY IF NOT EXISTS in {name}"
+            );
+            Some(words[prefix.len()])
+        } else {
+            None
+        };
+        if let Some(index) = concurrent_index {
+            assert!(
+                index
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                    && sql.matches(';').count() == 1,
+                "invalid concurrent index migration {name}"
+            );
+        }
         source.push_str(&format!(
-            "Migration {{ version: {version:?}, name: {name:?}, sql: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../api/migrations/{name}\")) }},\n"
+            "Migration {{ version: {version:?}, name: {name:?}, concurrent_index: {concurrent_index:?}, sql: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../api/migrations/{name}\")) }},\n"
         ));
     }
     source.push(']');
