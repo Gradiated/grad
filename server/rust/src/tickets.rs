@@ -22,51 +22,21 @@ pub(super) fn timestamp(at: OffsetDateTime) -> Result<String> {
 #[derive(Clone)]
 pub(super) struct Tickets<T> {
     entries: Arc<Mutex<HashMap<String, (Instant, T)>>>,
-    ttl: Duration,
-    max: usize,
 }
 
 impl<T: Clone> Tickets<T> {
     pub fn new() -> Self {
-        Self::with(TTL, MAX_TICKETS)
-    }
-
-    /// A registry whose tickets live `ttl`, at most `max` at a time.
-    pub fn with(ttl: Duration, max: usize) -> Self {
         Self {
             entries: Default::default(),
-            ttl,
-            max,
         }
-    }
-
-    /// `issue`, but an outstanding ticket for the same value with at least
-    /// half its life left is handed out again instead of a new one.
-    pub fn issue_reused(&self, value: T) -> Result<(String, String)>
-    where
-        T: PartialEq,
-    {
-        let now = Instant::now();
-        {
-            let tickets = self.entries.lock().map_err(|_| Problem::internal())?;
-            if let Some((token, (deadline, _))) = tickets
-                .iter()
-                .find(|(_, (deadline, v))| *v == value && *deadline >= now + self.ttl / 2)
-            {
-                let left =
-                    time::Duration::try_from(*deadline - now).map_err(|_| Problem::internal())?;
-                return Ok((token.clone(), timestamp(OffsetDateTime::now_utc() + left)?));
-            }
-        }
-        self.issue(value)
     }
 
     pub fn issue(&self, value: T) -> Result<(String, String)> {
         let now = Instant::now();
-        let expires_at = timestamp(OffsetDateTime::now_utc() + self.ttl)?;
+        let expires_at = timestamp(OffsetDateTime::now_utc() + TTL)?;
         let mut tickets = self.entries.lock().map_err(|_| Problem::internal())?;
         tickets.retain(|_, (deadline, _)| *deadline > now);
-        if tickets.len() >= self.max {
+        if tickets.len() >= MAX_TICKETS {
             return Err(Problem::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_tickets",
@@ -75,7 +45,7 @@ impl<T: Clone> Tickets<T> {
             ));
         }
         let token = Uuid::new_v4().simple().to_string();
-        tickets.insert(token.clone(), (now + self.ttl, value));
+        tickets.insert(token.clone(), (now + TTL, value));
         Ok((token, expires_at))
     }
 

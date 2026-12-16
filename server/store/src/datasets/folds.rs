@@ -19,8 +19,6 @@ const MAX_BITS: i32 = 12;
 /// Rows per base file: a bucket spans a few files sorted by time.
 const FOLD_FILE_ROWS: i64 = 256_000;
 const FOLD_ATTEMPTS: i32 = 3;
-/// The most inputs (base, delta and part files) a fold signs on local storage.
-const LOCAL_INPUTS: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FoldSettings {
@@ -476,33 +474,7 @@ impl Store {
             mode: String::new(),
             bucket_bits: 0,
         };
-        let deltas = input.delta.as_ref().map_or(0, |d| d.files.len());
-        let bases = input.base.as_ref().map_or(0, |b| b.files.len());
-        match self.objects()? {
-            crate::Objects::S3(_) => {
-                chunk(tx, &mut input, from, max_rows, SETTINGS.max_parts).await?;
-            }
-            // Local storage signs each input with a ticket from a bounded,
-            // shared registry: a fold signs at most LOCAL_INPUTS. A minor fold
-            // never reads the base. A version too large for that folds inline.
-            crate::Objects::Local(_) => {
-                let room = LOCAL_INPUTS.saturating_sub(deltas);
-                chunk(tx, &mut input, from, max_rows, room).await?;
-                if fold_plan(&input, &SETTINGS).0 == "major" {
-                    chunk(tx, &mut input, from, max_rows, room.saturating_sub(bases)).await?;
-                }
-                let signed = input.parts.len()
-                    + deltas
-                    + if fold_plan(&input, &SETTINGS).0 == "major" {
-                        bases
-                    } else {
-                        0
-                    };
-                if signed > LOCAL_INPUTS {
-                    return Ok(Window::Unsupported);
-                }
-            }
-        }
+        chunk(tx, &mut input, from, max_rows, SETTINGS.max_parts).await?;
         Ok(Window::Input(Box::new(input)))
     }
 
