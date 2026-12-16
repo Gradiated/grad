@@ -118,8 +118,15 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
+        Self::connect_lazy_with_pool_size(url, 10)
+    }
+
+    pub fn connect_lazy_with_pool_size(url: &str, max_size: usize) -> Result<Self, StoreError> {
+        if !(1..=10).contains(&max_size) {
+            return Err(StoreError::Configuration);
+        }
         Ok(Self {
-            pool: connection::pool(url)?,
+            pool: connection::pool(url, max_size)?,
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],

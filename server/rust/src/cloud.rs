@@ -86,9 +86,14 @@ impl Cloud {
             keys: keys.clone(),
             legacy_users: flag("GRAD_CLOUD_LEGACY_USER_JWTS")?,
             legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
-            db: Store::connect_lazy(
+            db: Store::connect_lazy_with_pool_size(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
                     .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
+                get("GRAD_CLOUD_AUTH_POOL_SIZE")
+                    .map(|s| s.parse::<usize>())
+                    .transpose()
+                    .map_err(|_| ServerError::Configuration("Invalid cloud auth pool size"))?
+                    .unwrap_or(10),
             )?,
             verifier: Verifier::new(keys, Expected::new(issuer, audience)),
             clients: get("GRAD_CLOUD_USER_CLIENTS")
@@ -264,6 +269,27 @@ pub(crate) fn is_session(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_auth_pool_limits() {
+        for size in [
+            None,
+            Some("1"),
+            Some("10"),
+            Some("0"),
+            Some("11"),
+            Some("bad"),
+        ] {
+            let config = Cloud::read(&|key| match key {
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                "GRAD_CLOUD_AUTH_POOL_SIZE" => size.map(str::to_owned),
+                _ => None,
+            });
+            assert_eq!(config.is_ok(), matches!(size, None | Some("1" | "10")));
+        }
+    }
+
     #[test]
     fn cloud_channels_require_trusted_origins() {
         for url in [

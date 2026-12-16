@@ -2123,3 +2123,27 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     drop(client);
     db.cleanup().await;
 }
+
+#[test]
+fn bounded_pool_size() {
+    let url = "postgres://localhost/unused";
+    assert_eq!(
+        crate::Store::connect_lazy(url)
+            .unwrap()
+            .pool
+            .status()
+            .max_size,
+        10
+    );
+    assert_eq!(
+        crate::Store::connect_lazy_with_pool_size(url, 1)
+            .unwrap()
+            .pool
+            .status()
+            .max_size,
+        1
+    );
+    for size in [0, 11] {
+        assert!(crate::Store::connect_lazy_with_pool_size(url, size).is_err());
+    }
+}
