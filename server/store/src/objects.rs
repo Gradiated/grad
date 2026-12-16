@@ -61,12 +61,16 @@ fn build_http_client(builder: &AmazonS3Builder) -> Result<reqwest::Client, Store
     let get = |key| builder.get_config_value(&AmazonS3ConfigKey::Client(key));
     let mut http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
         .pool_idle_timeout(Duration::from_secs(90));
-    if matches!(
-        get(ClientConfigKey::AllowInvalidCertificates).as_deref(),
-        Some("true" | "1" | "yes")
-    ) {
+    if get(ClientConfigKey::AllowInvalidCertificates)
+        .map(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "y" | "on"
+            )
+        })
+        .unwrap_or(false)
+    {
         http = http.danger_accept_invalid_certs(true);
     }
     if let Some(proxy_url) = get(ClientConfigKey::ProxyUrl).filter(|v| !v.is_empty()) {
