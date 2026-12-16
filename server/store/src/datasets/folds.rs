@@ -335,8 +335,8 @@ async fn lock(
     req: &Value,
 ) -> Result<deadpool_postgres::tokio_postgres::Row> {
     tx.query_opt(
-        "SELECT payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='dataset' AND status='running'
-           AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
+        "SELECT payload,max_attempts FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
+           AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now() FOR UPDATE",
         &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
     )
     .await?
@@ -698,26 +698,35 @@ impl Store {
             .client()
             .await?
             .query_one(
-                "WITH f AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-                   AND waiting_on IS NULL AND (status='queued'
-                     OR (status='running' AND lease_expires_at<=now() AND attempt<max_attempts))),
-                 i AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='import' AND waiting_on IS NULL
-                   AND (status='queued' OR (status='running' AND lease_expires_at<=now() AND attempt<max_attempts)))
+                "WITH c AS (SELECT j.kind,j.created_at FROM grad_jobs j
+                   WHERE j.kind IN ('dataset','import') AND j.waiting_on IS NULL
+                     AND (j.kind<>'dataset' OR j.payload->>'op'='fold')
+                     AND (j.status='queued' OR (j.status='running' AND j.lease_expires_at<=now()
+                       AND j.attempt<j.max_attempts))
+                     AND (j.payload->>'retry_at' IS NULL OR (j.payload->>'retry_at')::timestamptz<=now())
+                     -- Only workspaces with room, as candidate.sql decides.
+                     AND (SELECT count(*) FROM grad_jobs a WHERE a.kind=j.kind AND a.workspace_id=j.workspace_id
+                       AND a.status='running' AND a.lease_expires_at>now())<$1::int),
+                 f AS (SELECT min(created_at) AS t FROM c WHERE kind='dataset'),
+                 i AS (SELECT min(created_at) AS t FROM c WHERE kind='import')
                  SELECT coalesce(f.t<i.t, f.t IS NOT NULL) FROM f,i",
-                &[],
+                &[&self.limits.import],
             )
             .await?
             .try_get(0)?)
     }
 
     /// Hands back a fold the server couldn't prepare (its inputs couldn't be
-    /// signed) without spending an attempt: the worker never saw it.
+    /// signed) without spending a try: the worker never saw it. The attempt
+    /// number still rises at the next claim, so an old plan can't pass the
+    /// fence, and the fold waits a minute so it can't win every poll.
     pub async fn fold_unclaim(&self, id: &str, req: &Value) -> Result<()> {
         self.client()
             .await?
             .execute(
-                "UPDATE grad_jobs SET status='queued',attempt=attempt-1,worker_id=NULL,worker_key=NULL,
-                   lease_expires_at=NULL,updated_at=now()
+                "UPDATE grad_jobs SET status='queued',max_attempts=max_attempts+1,worker_id=NULL,worker_key=NULL,
+                   lease_expires_at=NULL,updated_at=now(),
+                   payload=payload||jsonb_build_object('retry_at',now()+interval '1 minute')
                  WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4",
                 &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
             )
@@ -733,8 +742,8 @@ impl Store {
             .query_opt(
                 "UPDATE grad_jobs SET lease_seconds=coalesce($5,lease_seconds),
                    lease_expires_at=now()+make_interval(secs=>coalesce($5::int,lease_seconds)),updated_at=now()
-                 WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3
-                   AND worker_key=$4 AND lease_expires_at>now()
+                 WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold' AND status='running' AND attempt=$2
+                   AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()
                  RETURNING to_jsonb(lease_expires_at)",
                 &[
                     &id,
@@ -761,8 +770,8 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='dataset' AND status='running'
-                   AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()",
+                "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
+                   AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()",
                 &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
             )
             .await?
@@ -777,8 +786,8 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                "SELECT payload->'fold' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND attempt=$2
-                   AND worker_key=$3 AND status='running' AND lease_expires_at>now()",
+                "SELECT payload->'fold' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
+                   AND attempt=$2 AND worker_key=$3 AND status='running' AND lease_expires_at>now()",
                 &[&id, &attempt, &key],
             )
             .await?
@@ -1107,9 +1116,10 @@ async fn commit_fold(
     let rows = if kind == "base" {
         all.iter().map(|f| f.rows).sum()
     } else {
-        // Optional in the wire schema, default 0.
+        // Optional in the wire schema: the files' rows when omitted, so the
+        // delta's size still decides when it folds into the base.
         match result.get("rows") {
-            None => 0,
+            None => all.iter().map(|f| f.rows).sum(),
             Some(_) => integer(result, "rows")?,
         }
     };

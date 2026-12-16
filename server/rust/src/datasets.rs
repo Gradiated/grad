@@ -554,23 +554,35 @@ pub(crate) async fn dataset_plan(
 
 /// Replaces each link's storage `key` with a download `url`.
 pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> {
-    sign_links_for(s, links, 3600).await
+    for link in links {
+        let key = link
+            .as_object_mut()
+            .and_then(|l| l.remove("key"))
+            .ok_or_else(Problem::internal)?;
+        link["url"] =
+            json!(crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?);
+    }
+    Ok(())
 }
 
 /// A fold's inputs stay readable for a week, as in v0.4.2: a worker downloads
 /// a large chunk's changes one file after another.
 pub(crate) const FOLD_INPUT_SECONDS: u64 = 7 * 24 * 3600;
 
-/// `sign_links`, with URLs valid for `seconds`.
-pub(crate) async fn sign_links_for(s: &AppState, links: &mut [Value], seconds: u64) -> Result<()> {
+/// `sign_links`, for a fold's inputs (`uploads::fold_url`).
+pub(crate) async fn sign_fold_links(s: &AppState, links: &mut [Value]) -> Result<()> {
     for link in links {
         let key = link
             .as_object_mut()
             .and_then(|l| l.remove("key"))
             .ok_or_else(Problem::internal)?;
         link["url"] = json!(
-            crate::uploads::get_url_for(s, key.as_str().ok_or_else(Problem::internal)?, seconds)
-                .await?
+            crate::uploads::fold_url(
+                s,
+                key.as_str().ok_or_else(Problem::internal)?,
+                FOLD_INPUT_SECONDS
+            )
+            .await?
         );
     }
     Ok(())

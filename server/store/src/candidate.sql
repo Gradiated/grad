@@ -15,7 +15,9 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
       OR (j.payload->>'eval_retry_at')::timestamptz<=now())
   AND (NOT $5 OR j.payload->>'executor'='local')
   -- Workers run only dataset folds; the recovery loop retires legacy filters and exports.
-  AND (j.kind<>'dataset' OR j.payload->>'op'='fold')
+  -- A fold the server couldn't prepare waits until its retry_at.
+  AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND (j.payload->>'retry_at' IS NULL
+      OR (j.payload->>'retry_at')::timestamptz<=now())))
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (
       SELECT FROM grad_runs r WHERE r.id=j.id AND ($3::text[] IS NULL OR r.recipe_kind=ANY($3))

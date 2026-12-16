@@ -29,6 +29,10 @@ pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
     read_tickets: Tickets<String>,
+    /// Fold inputs on local storage: their own registry, so a fold neither
+    /// crowds out other downloads nor outlives its links (a worker reads a
+    /// chunk's files one after another).
+    fold_tickets: Tickets<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,6 +59,7 @@ impl Uploads {
             directory,
             tickets: Tickets::new(),
             read_tickets: Tickets::new(),
+            fold_tickets: Tickets::with(std::time::Duration::from_secs(4 * 3600), 8192),
         }
     }
 
@@ -308,22 +313,34 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key = state.uploads.read_tickets.resolve(&token)?;
+    let key = state
+        .uploads
+        .read_tickets
+        .resolve(&token)
+        .or_else(|_| state.uploads.fold_tickets.resolve(&token))?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
-    get_url_for(state, key, 3600).await
-}
-
-/// A download URL valid for `seconds` where storage signs them (local read
-/// tickets keep their own lifetime).
-pub(crate) async fn get_url_for(state: &AppState, key: &str, seconds: u64) -> Result<String> {
-    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
+    if let Some(url) = state.store.objects()?.signed_get(key).await? {
         return Ok(url);
     }
     let (token, _) = state.uploads.read_tickets.issue(key.to_owned())?;
+    Ok(format!(
+        "{}/objects/{token}",
+        state.public_url.as_deref().unwrap_or_default()
+    ))
+}
+
+/// A fold input's download URL, valid for `seconds` on S3. On local storage
+/// it is a fold ticket, the one already issued for the file when it has half
+/// its life left, so re-signing doesn't pile them up.
+pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
+        return Ok(url);
+    }
+    let (token, _) = state.uploads.fold_tickets.issue_reused(key.to_owned())?;
     Ok(format!(
         "{}/objects/{token}",
         state.public_url.as_deref().unwrap_or_default()

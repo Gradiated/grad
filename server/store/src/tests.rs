@@ -2820,23 +2820,38 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     assert!(request_fold(s, &mut client, &id).await);
     let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
     let first = s.claim_fold(&worker).await.unwrap().unwrap();
-    // A claim the server couldn't prepare goes back without spending an attempt.
+    // A claim the server couldn't prepare goes back without spending a try:
+    // its attempt number stays (the next claim raises it), and it waits a minute.
     let unclaim = json!({"worker_id":"w","worker_key":"key","attempt":1});
     s.fold_unclaim(first["id"].as_str().unwrap(), &unclaim)
         .await
         .unwrap();
     let row = client
         .query_one(
-            "SELECT status,attempt FROM grad_jobs WHERE id=$1",
+            "SELECT status,attempt,max_attempts FROM grad_jobs WHERE id=$1",
             &[&first["id"].as_str().unwrap()],
         )
         .await
         .unwrap();
     assert_eq!(
-        (row.get::<_, String>(0), row.get::<_, i32>(1)),
-        ("queued".into(), 0)
+        (
+            row.get::<_, String>(0),
+            row.get::<_, i32>(1),
+            row.get::<_, i32>(2)
+        ),
+        ("queued".into(), 1, 4)
     );
+    assert!(s.claim_fold(&worker).await.unwrap().is_none(), "it waits");
+    assert!(!s.fold_first().await.unwrap(), "and doesn't jump the queue");
+    client
+        .execute(
+            "UPDATE grad_jobs SET payload=payload-'retry_at' WHERE id=$1",
+            &[&first["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
     let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["attempt"], 2, "attempt numbers only rise");
     let job = claim["id"].as_str().unwrap().to_owned();
     // A plan in a shape this server can't read still lets the worker hand it back.
     client
@@ -2846,7 +2861,7 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
         )
         .await
         .unwrap();
-    let abandon = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"abandoned"});
+    let abandon = json!({"worker_id":"w","worker_key":"key","attempt":2,"status":"abandoned"});
     assert_eq!(
         s.fold_complete(&job, &abandon).await.unwrap()["status"],
         "queued"
@@ -2854,7 +2869,7 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     let again = s.claim_fold(&worker).await.unwrap().unwrap();
     assert_eq!(
         (again["id"].as_str(), again["attempt"].as_i64()),
-        (Some(job.as_str()), Some(2))
+        (Some(job.as_str()), Some(3))
     );
     // Two delta files for one bucket: the read plan allows one.
     let mut files = Vec::new();
@@ -2863,12 +2878,12 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
         let sha = crate::blobs::hash(&bytes);
         s.objects()
             .unwrap()
-            .put(&crate::queue::job_blob("a", &job, 2, &sha), bytes)
+            .put(&crate::queue::job_blob("a", &job, 3, &sha), bytes)
             .await
             .unwrap();
         files.push(json!({"upload_id":sha,"bucket":0,"ordinal":ordinal,"rows":1,"records":1,"min_ts":null,"max_ts":null}));
     }
-    let done = json!({"worker_id":"w","worker_key":"key","attempt":2,"status":"completed",
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":3,"status":"completed",
         "fold":{"kind":"delta","bucket_bits":0,"records":2,"files":files}});
     assert_eq!(
         s.fold_complete(&job, &done).await.unwrap()["status"],

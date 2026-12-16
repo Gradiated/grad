@@ -46,7 +46,7 @@ impl Store {
                        AND j.payload->>'dataset_id'=v.dataset_id AND j.finished_at>coalesce(
                          (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id),
                          'epoch'::timestamptz)) b
-                     WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,b.n-1),3600)))
+                     WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,least(b.n-1,6)),3600)))
                    -- A split dataset (a base of 4M rows or more) folds at most every 2 minutes.
                    AND NOT EXISTS (SELECT 1 FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id
                      AND f.created_at>now()-interval '120 seconds' AND EXISTS (SELECT 1 FROM grad_dataset_folds b
@@ -106,6 +106,19 @@ impl Store {
     async fn settle_unclaimed(&self, job: &str, id: &str) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        // The job first, as a claim locks it: a worker claiming it meanwhile
+        // takes it, and this pass leaves it alone.
+        let unclaimed = tx
+            .query_opt(
+                "SELECT 1 FROM grad_jobs WHERE id=$1 AND kind='dataset'
+                   AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+                 FOR UPDATE SKIP LOCKED",
+                &[&job],
+            )
+            .await?;
+        if unclaimed.is_none() {
+            return Ok(());
+        }
         if self.fold_blocked(&tx, id).await? {
             tx.commit().await?;
             drop(client);
