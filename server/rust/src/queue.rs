@@ -193,6 +193,7 @@ async fn heartbeat(
         "trainer" => s.store.trainer_heartbeat(&id, &req).await?,
         "eval" => evals::heartbeat_worker(&s.store, &id, &req).await?,
         "import" => s.store.import_heartbeat(&id, &req).await?,
+        "dataset" => s.store.fold_heartbeat(&id, &req).await?,
         _ => s.store.training_heartbeat(&id, &req).await?,
     };
     s.store.record_heartbeat(&id, &req).await;

@@ -578,21 +578,36 @@ impl Store {
             return Ok(None);
         }
         let dataset = text(&payload, "dataset_id")?.to_owned();
-        let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
-            finish(&tx, &id, "completed", None).await?;
-            tx.commit().await?;
-            return Ok(None);
+        // A replayed claim gets the fold its attempt already holds: planning it
+        // again could name a later version than the one the worker is folding.
+        let planned = payload
+            .get("fold")
+            .filter(|f| replay && !f.is_null())
+            .map(|f| serde_json::from_value::<FoldInput>(f.clone()))
+            .transpose()
+            .map_err(|_| StoreError::InvalidRecord)?;
+        let input = match planned {
+            Some(input) => input,
+            None => {
+                let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
+                    finish(&tx, &id, "completed", None).await?;
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                let (mode, bits) = fold_plan(&input, &SETTINGS);
+                input.mode = mode.into();
+                input.bucket_bits = bits;
+                let fold = serde_json::to_value(&input).map_err(|_| StoreError::InvalidRecord)?;
+                tx.execute(
+                    "UPDATE grad_jobs SET payload=payload||jsonb_build_object('fold',$2::jsonb) WHERE id=$1",
+                    &[&id, &fold],
+                )
+                .await?;
+                input
+            }
         };
-        let (mode, bits) = fold_plan(&input, &SETTINGS);
-        input.mode = mode.into();
-        input.bucket_bits = bits;
-        let fold = serde_json::to_value(&input).map_err(|_| StoreError::InvalidRecord)?;
-        tx.execute(
-            "UPDATE grad_jobs SET payload=payload||jsonb_build_object('fold',$2::jsonb) WHERE id=$1",
-            &[&id, &fold],
-        )
-        .await?;
         tx.commit().await?;
+        let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
         let base = input.base.as_ref();
         let spec = json!({
             "id": id, "workspace_id": ws, "dataset_id": dataset, "op": "fold",
@@ -611,6 +626,26 @@ impl Store {
             "artifact_import": null, "dataset_job": spec, "price_per_million_tokens": null,
             "max_cost_usd": null, "dataset": null, "resume": null, "base": null,
         })))
+    }
+
+    /// Extends the lease of a fold the worker still holds.
+    pub async fn fold_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "UPDATE grad_jobs SET lease_expires_at=now()+make_interval(secs=>lease_seconds),updated_at=now()
+                 WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3
+                   AND worker_key=$4 AND lease_expires_at>now()
+                 RETURNING to_jsonb(lease_expires_at)",
+                &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
+            )
+            .await?
+            .ok_or(StoreError::Conflict)?;
+        Ok(
+            json!({"status":"running","lease_expires_at":row.try_get::<_, Value>(0)?,
+            "should_stop":false,"stop_reason":null}),
+        )
     }
 
     /// The workspace of a fold the worker still leases.
@@ -705,29 +740,16 @@ impl Store {
             .transpose()
             .map_err(|_| StoreError::InvalidRecord)?;
         let error = req["error"].as_str();
+        let mut continuing = false;
         let status = match (status, input, result) {
             ("completed", Some(input), Some(result)) => {
                 for f in &written {
                     crate::maintenance::protect_blob(&tx, &f.key).await?;
                 }
                 finish(&tx, id, "completed", None).await?;
-                if commit_fold(&tx, &input, id, result, written).await? {
-                    // Versions committed while it ran fold next, queued in this
-                    // transaction; a backlog's next chunk starts at once. A
-                    // failure rolls back to its savepoint, not the fold.
-                    let next = tx.transaction().await?;
-                    let continuing = input.head > input.version;
-                    match self
-                        .request_fold(&next, &input.dataset_id, continuing)
-                        .await
-                    {
-                        Ok(_) => next.commit().await?,
-                        Err(e) => eprintln!(
-                            "Could not queue the next fold of {} ({e}).",
-                            input.dataset_id
-                        ),
-                    }
-                }
+                // A backlog's next chunk starts at once.
+                continuing = commit_fold(&tx, &input, id, result, written).await?
+                    && input.head > input.version;
                 "completed"
             }
             ("completed", ..) => {
@@ -761,6 +783,17 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         };
+        // Versions committed while it ran fold next, queued in this transaction
+        // whether or not it committed: their own requests found it active. A
+        // failure rolls back to its savepoint, not the completion.
+        if status != "queued" {
+            let dataset = text(&payload, "dataset_id")?;
+            let next = tx.transaction().await?;
+            match self.request_fold(&next, dataset, continuing).await {
+                Ok(_) => next.commit().await?,
+                Err(e) => eprintln!("Could not queue the next fold of {dataset} ({e})."),
+            }
+        }
         tx.commit().await?;
         Ok(fold_response(id, status))
     }
@@ -795,15 +828,28 @@ async fn commit_fold(
     result: &Value,
     written: Vec<FoldFile>,
 ) -> Result<bool> {
+    // The result must be the fold it was planned as: a major fold writes a base.
     let kind = text(result, "kind")?;
-    if !matches!(kind, "base" | "delta") {
+    let bits = small(result, "bucket_bits")?;
+    if kind
+        != if input.mode == "major" {
+            "base"
+        } else {
+            "delta"
+        }
+        || bits != input.bucket_bits
+    {
         return Err(StoreError::InvalidRecord);
     }
-    let bits = small(result, "bucket_bits")?;
-    let rewritten = result["rewritten"]
-        .as_array()
-        .map(|r| r.iter().filter_map(Value::as_i64).collect::<Vec<_>>())
-        .unwrap_or_default();
+    // A base names the buckets it rewrote; the files of the rest are kept.
+    let rewritten = match result.get("rewritten") {
+        Some(Value::Array(r)) => r
+            .iter()
+            .map(|b| b.as_i64().ok_or(StoreError::InvalidRecord))
+            .collect::<Result<Vec<_>>>()?,
+        None if kind == "delta" => Vec::new(),
+        _ => return Err(StoreError::InvalidRecord),
+    };
     let records = integer(result, "records")?;
     let state = tx
         .query_opt(
