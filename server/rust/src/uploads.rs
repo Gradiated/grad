@@ -398,17 +398,26 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             .unwrap(),
         key
     );
-    // A real failed lookup should not rotate or strand the current key.
+    // A stalled lookup must not make every queued fold wait for its own
+    // timeout or stop unrelated uploads from using the verified signer.
     client
-        .batch_execute("ALTER TABLE grad_local_transfer_signers RENAME TO unavailable_signers")
+        .batch_execute("BEGIN; LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    signers.prepare_fold(store).await.unwrap();
-    let (during, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
-    client
-        .batch_execute("ALTER TABLE unavailable_signers RENAME TO grad_local_transfer_signers")
-        .await
-        .unwrap();
+    let burst = async {
+        let folds = futures_util::future::join_all((0..8).map(|_| signers.prepare_fold(store)));
+        let upload = signers.sign(store, "PUT", &key, 900);
+        let (results, issued) = tokio::join!(biased; folds, upload);
+        for result in results {
+            result.unwrap();
+        }
+        issued.unwrap();
+        signers.prepare_fold(store).await.unwrap();
+        signers.sign(store, "GET", &key, ttl).await.unwrap().0
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
+    client.batch_execute("ROLLBACK").await.unwrap();
+    let during = result.expect("folds must share the failed lookup and its backoff");
     assert_eq!(
         signers.open::<String>(store, "GET", &during).await.unwrap(),
         key
