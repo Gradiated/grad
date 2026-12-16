@@ -455,37 +455,24 @@ class Session:
         )
         check_op_media_bytes((media for _, _, media in prompts), where="sample")
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
-        if all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts)):
+        # A continuation with no space may finish with context_full. Don't
+        # restart a working sampler for it while validating other requests.
+        if all("continue" in p for p in wire):
             return
-        # Zero-token prompt scoring runs solely in PyTorch. Validating it must
-        # not start vLLM or evict the model that will score the request.
+        # Zero-token prompt scoring runs solely in PyTorch.
         sample_limit = e.max_len
         if asked > 0:
-            # Raw prompts need the full budget. Messages and continuations can
-            # use any extra space up to the trainer limit before being clamped.
             required = preferred = 0
             for p, (tokens, _, _) in zip(wire, prompts):
-                if "messages" in p or "continue" in p:
-                    if "messages" in p:
-                        required = max(required, len(tokens) + 1)
-                    if len(tokens) < e.max_len:
-                        preferred = max(preferred, min(len(tokens) + asked, e.max_len))
+                if "continue" in p:
+                    continue
+                if "messages" in p:
+                    required = max(required, len(tokens) + 1)
+                    preferred = max(preferred, min(len(tokens) + asked, e.max_len))
                 else:
                     required = max(required, len(tokens) + asked)
             if required <= e.max_len:
                 sample_limit = _effective_sample_max_len(e, required, preferred)
-                if sample_limit < preferred:
-                    # An optional continuation must not prevent a raw prompt
-                    # from fitting. Once mandatory budgets are planned, grow
-                    # for the first missing continuation token, never just to
-                    # extend output that already has room to start.
-                    first_token = min(
-                        (len(tokens) + 1 for p, (tokens, _, _) in zip(wire, prompts)
-                         if "continue" in p and sample_limit <= len(tokens) < e.max_len),
-                        default=None,
-                    )
-                    if first_token is not None:
-                        sample_limit = _effective_sample_max_len(e, max(required, first_token), preferred)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len
@@ -537,8 +524,16 @@ class Session:
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
-        all_full_continue = all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts))
-        sample_limit = e.max_len if asked == 0 or all_full_continue else _effective_sample_max_len(e)
+        # Only grow for continuations at dispatch, when no prompt can
+        # already generate. A mixed request uses the mandatory prompts' limit.
+        sample_limit = e.max_len
+        if asked > 0:
+            if all("continue" in p for p in wire):
+                first_token = min((len(tokens) + 1 for tokens, _, _ in prompts), default=e.max_len + 1)
+                if first_token <= e.max_len:
+                    sample_limit = _effective_sample_max_len(e, first_token)
+            else:
+                sample_limit = _effective_sample_max_len(e)
         budgets = [
             min(asked, sample_limit - len(tokens)) if ("continue" in p or "messages" in p) else asked
             for p, (tokens, _, _) in zip(wire, prompts)
@@ -1325,7 +1320,15 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
                 )
                 isolate = bool(req.get("stream", False)) or needs_hf_overflow
-                gkey: Any = (snap_seq, weights, _generation_key(req), idx if isolate else None)
+                # Keep stalled continuations in a separate group so their
+                # optional restart runs after work the current worker can serve.
+                limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
+                deferred = (
+                    asked > 0 and isinstance(limit, int)
+                    and all("continue" in p for p in req["prompts"])
+                    and limit <= min((len(t) for t, _, _ in rendered_prompts), default=engine.max_len) < engine.max_len
+                )
+                gkey: Any = (deferred, snap_seq, weights, _generation_key(req), idx if isolate else None)
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -1343,7 +1346,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         # A later op can trigger vLLM recovery with a smaller cache. Recheck
         # affected groups one op at a time so an earlier oversized request
         # cannot fail its healthy siblings during merged validation.
-        pending = collections.deque(grouped.values())
+        pending = collections.deque(grouped[key] for key in sorted(grouped, key=lambda key: key[0]))
         while pending:
             group = pending.popleft()
             snap_seq, weights, valid_ops, valid_reqs, valid_prompts = group

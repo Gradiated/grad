@@ -2108,6 +2108,28 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.assertEqual(resume(1500, eng.max_len), [2, 0])
             self.assertEqual(eng.sample_max_len(), 2048)
 
+    def test_optional_continuation_does_not_restart_a_worker_needed_by_other_prompts(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            worker = sampler._proc
+            continuation = {"continue": {}}
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                session.validate_sample_prompts(
+                    {"prompts": [continuation], "max_tokens": 2}, [(long_prompt, False, ())]
+                )
+                for short in ({"tokens": long_prompt[:1300]}, {"messages": []}, continuation):
+                    results = session._sample(
+                        {"prompts": [short, continuation], "max_tokens": 2},
+                        weights="current", abort=None, seed=3,
+                        pre_prompts=[(long_prompt[:1300], False, ()), (long_prompt, False, ())],
+                    )
+                    self.assertEqual([sampled for _, _, sampled in results], [2, 0])
+                    self.assertEqual(results[1][0]["samples"][0]["finish_reason"], "context_full")
+            self.assertIs(sampler._proc, worker)
+
     def test_failed_growth_and_restart_back_off_independently(self) -> None:
         from grad_trainer.errors import RecipeConfigError
 

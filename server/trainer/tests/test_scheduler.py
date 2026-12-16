@@ -423,6 +423,65 @@ class WorkerSchedulerTests(TorchCase):
         self.assertEqual(sample_results["smp_long_chat"]["status"], "failed")
         self.assertEqual(sample_results["smp_long_chat"]["error"]["code"], "invalid_datum")
 
+    def test_stalled_continuation_runs_after_claimed_requests_that_fit(self) -> None:
+        from grad_trainer.sampler import HFSampler
+        from grad_trainer.session import Session
+
+        ensure_tiny_models()
+        ops = [
+            {"id": "stalled", "snapshot_seq": 1, "request": {"prompts": [{"continue": {}}], "max_tokens": 2}},
+            {"id": "short", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 2}},
+            {"id": "other", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 9, "int32")}], "max_tokens": 3}},
+        ]
+        results: dict[str, str] = {}
+        events: list[str] = []
+        snapshot_ready = False
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal snapshot_ready
+            if suffix == "ready":
+                return {}
+            if suffix == "states":
+                return {"checkpoint_id": "ckpt", "step": payload["step"]}
+            if suffix == "ops/next":
+                op = {"seq": 1, "type": "snapshot", "request": {}} if not payload["after_seq"] else None
+                return {"op": op, "close": op is None and not ops, "samples": len(ops) if snapshot_ready else 0, "snapshots": [1]}
+            if suffix == "ops/1/result":
+                snapshot_ready = True
+                return {"accepted": True}
+            if suffix == "samples/claim":
+                claimed = list(ops)
+                ops.clear()
+                return {"ops": claimed}
+            if suffix.startswith("samples/") and suffix.endswith("/result"):
+                results[suffix.split("/")[1]] = payload["status"]
+                return {"accepted": True}
+            raise AssertionError(suffix)
+
+        render = Session.prompt
+        sample = HFSampler.sample_many
+
+        def prompt(session: Session, wire: Any, **kwargs: Any) -> Any:
+            return ([5] * 150, False, ()) if "continue" in wire else render(session, wire, **kwargs)
+
+        def capacity(sampler: Any, required: int, preferred: int) -> None:
+            if max(required, preferred) > 128:
+                events.append("growth")
+                raise RuntimeError("restart failed")
+
+        def generate(sampler: Any, items: Any, **kwargs: Any) -> Any:
+            events.append("generate")
+            return sample(sampler, items, **kwargs)
+
+        with mock.patch.object(Session, "prompt", prompt), mock.patch.object(
+            HFSampler, "strict", True, create=True
+        ), mock.patch.object(HFSampler, "max_model_len", 128, create=True), mock.patch.object(
+            HFSampler, "ensure_capacity", capacity, create=True
+        ), mock.patch.object(HFSampler, "sample_many", generate):
+            serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
+        self.assertEqual(events, ["generate", "generate", "growth"])
+        self.assertEqual(results, {"stalled": "failed", "short": "done", "other": "done"})
+
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
         """A fatal error in the background result poster (e.g. non-413 ServerError) must surface
         on the next loop iteration instead of silently running the rest of a long queue."""
