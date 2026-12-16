@@ -969,11 +969,13 @@ class VLLMSampler:
         self._init_error: Exception | None = None
         self._init_error_until: float = 0.0
         self.strict = strict
+        self._vllm_only = getattr(engine, "lm", None) is None and getattr(engine, "sample_only", False)
         self._worker_script = worker_script or Path(__file__).with_name("_vllm_worker.py")
         self._shm_dir = shm_dir
         self._hf_sample_batch_tokens = engine.sample_batch_tokens
         if total_vram >= _VLLM_LARGE_GPU_BYTES:
             engine.sample_batch_tokens = max(engine.sample_batch_tokens, _VLLM_LARGE_GPU_BATCH_TOKENS)
+        self._vllm_batch_tokens = engine.sample_batch_tokens
 
         self._proc: subprocess.Popen[Any] | None = None
         self._sock: socket.socket | None = None
@@ -1369,6 +1371,12 @@ class VLLMSampler:
                 self._cleanup_worker(graceful=False)
                 raise
 
+    def _hf_budget(self) -> int:
+        # A lazy load replaces the checkpoint-size estimate with the actual parameter count.
+        if getattr(self, "_vllm_only", False):
+            return self.engine.runtime.backend.sample_budget(self.engine.micro_batch_tokens)
+        return self._hf_sample_batch_tokens
+
     def _ensure_worker_or_fallback(self) -> bool:
         """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
         if self._fallback is not None:
@@ -1377,6 +1385,9 @@ class VLLMSampler:
             return True
         if self.strict and self._init_error is not None and time.monotonic() < self._init_error_until:
             raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
+        if self._vllm_only:
+            self.engine.release_torch_model()
+            self.engine.sample_batch_tokens = self._vllm_batch_tokens
         try:
             self._start_worker()
             self._init_error = None
@@ -1396,7 +1407,7 @@ class VLLMSampler:
             )
             if hasattr(self.engine, "ensure_torch_model"):
                 self.engine.ensure_torch_model(replan_sampler=False)
-            self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+            self.engine.sample_batch_tokens = self._hf_budget()
             self._fallback = HFSampler(self.engine)
             return False
 
@@ -1476,14 +1487,19 @@ class VLLMSampler:
                 )
             # Run this call in-process on HFSampler without tearing down the warm vLLM worker
             # when PyTorch weights are already resident; otherwise release vLLM first to free VRAM.
-            if getattr(self.engine, "model", None) is None:
-                self._cleanup_worker(graceful=True)
+            if self.engine.lm is None:
+                self.engine.ensure_torch_model()
             else:
                 self.on_train_start()
-            hf = HFSampler(self.engine)
-            if on_chunk is not None:
-                return hf.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
-            return hf.sample_many(items, weights=weights, abort=abort)
+            saved_batch_tokens = self.engine.sample_batch_tokens
+            self.engine.sample_batch_tokens = self._hf_budget()
+            try:
+                hf = HFSampler(self.engine)
+                if on_chunk is not None:
+                    return hf.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
+                return hf.sample_many(items, weights=weights, abort=abort)
+            finally:
+                self.engine.sample_batch_tokens = saved_batch_tokens
         if abort is not None and abort():
             raise OpAborted()
         if not items:
@@ -1539,6 +1555,7 @@ class VLLMSampler:
 
         if not active_items:
             return results
+
         def _run_hf_overflow(overflow: list[tuple[int, SampleItem]], limit_used: int | None) -> None:
             if not overflow:
                 return
@@ -1550,7 +1567,9 @@ class VLLMSampler:
                 overflow_count=len(overflow),
             )
             if self._proc is not None:
-                if self.memory_mode == "sleep":
+                if getattr(self.engine, "model", None) is None:
+                    self._cleanup_worker(graceful=True)
+                elif self.memory_mode == "sleep":
                     if not self._asleep:
                         try:
                             self._rpc({"cmd": "sleep", "level": 1})
@@ -1567,8 +1586,8 @@ class VLLMSampler:
                     )
                     max_need_tokens = max(len(it.prompt_tokens) + it.max_tokens for _, it in overflow)
                     need_vram = max_need_tokens * est_kv + 4 * _GiB
-                    stop_worker = getattr(self.engine, "model", None) is None
-                    if not stop_worker and self.engine.device.type == "cuda":
+                    stop_worker = False
+                    if self.engine.device.type == "cuda":
                         try:
                             _, free_vram = _cuda_memory_bytes(self.engine.device)
                             stop_worker = free_vram < need_vram
@@ -1599,7 +1618,7 @@ class VLLMSampler:
             # In coresident mode the warm vLLM worker stays loaded alongside HF; chunk overflow
             # one prompt at a time (bounded by _hf_sample_batch_tokens) so HF never over-batches.
             self.engine.sample_batch_tokens = (
-                1 if (self._proc is not None and self.memory_mode != "sleep") else self._hf_sample_batch_tokens
+                1 if (self._proc is not None and self.memory_mode != "sleep") else self._hf_budget()
             )
             try:
                 hf_sampler = HFSampler(self.engine)
@@ -1810,7 +1829,7 @@ class VLLMSampler:
                         fallback="hf",
                     )
                     self._cleanup_worker(graceful=False)
-                    self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+                    self.engine.sample_batch_tokens = self._hf_budget()
                     self.engine.ensure_torch_model(replan_sampler=False)
                     self._fallback = HFSampler(self.engine)
                     if rng is not None:

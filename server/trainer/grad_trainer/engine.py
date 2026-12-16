@@ -23,9 +23,10 @@ a hand-written ``forward_backward`` + ``optim_step`` give the same losses:
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
-import os
 import math
+import os
 import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -95,7 +96,8 @@ class LoraEngine:
         model_config: Any = None,
         generation_config: Any = None,
         initial_adapter_dir: Path | None = None,
-        seed: int = 0,
+        initial_adapter: dict[str, Any] | None = None,
+        auto_batch: bool = False,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
@@ -108,7 +110,8 @@ class LoraEngine:
         self.model_config = self.lm.config if self.lm is not None else model_config
         self.generation_config = getattr(self.lm, "generation_config", None) if self.lm is not None else generation_config
         self._initial_adapter_dir = initial_adapter_dir
-        self._seed = seed
+        self._initial_adapter = dict(initial_adapter) if initial_adapter is not None else lora
+        self._auto_batch = auto_batch
         self.lora = lora
         self.device = device
         self.max_len = max_len
@@ -167,13 +170,19 @@ class LoraEngine:
         self.sample_batch_tokens = self.runtime.backend.sample_budget(self.micro_batch_tokens)
         if self.device.type == "cuda" and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
-        with setup_step("model_load"):
-            base = self.runtime.adapter.load(self.resolved, self.runtime.backend, packed=True)
-        torch.manual_seed(self._seed)
-        with setup_step("adapter"):
-            model, lora = self.runtime.adapter.attach(
-                base, self.resolved, self.lora, self._initial_adapter_dir, False, sample_only=True
-            )
+        rng = tc.rng_state()
+        try:
+            with setup_step("model_load"):
+                base = self.runtime.adapter.load(self.resolved, self.runtime.backend, packed=True)
+            if self._auto_batch:
+                self.micro_batch_tokens = tc.default_micro_batch_tokens(base)
+                self.sample_batch_tokens = self.runtime.backend.sample_budget(self.micro_batch_tokens)
+            with setup_step("adapter"):
+                model, lora = self.runtime.adapter.attach(
+                    base, self.resolved, self._initial_adapter, self._initial_adapter_dir, False, sample_only=True
+                )
+        finally:
+            tc.set_rng_state(rng)
         self.model = model
         self.lm = tc.base_causal_lm(model)
         self.model_config = self.lm.config
@@ -184,18 +193,28 @@ class LoraEngine:
         for p in model.parameters():
             p.requires_grad_(False)
         model.eval()
-        if replan_sampler:
-            try:
-                self._sampler = make_sampler(self)
-            except RecipeConfigError:
-                # A strict vLLM plan may no longer fit. Release the torch copy
-                # before a later request can restart the original worker.
-                self.model = self.lm = None
-                self.params = {}
-                raise
+        # Strict sessions reuse their original vLLM-only plan. The next worker
+        # start evicts this read-only copy, so scoring never requires both to fit.
+        if replan_sampler and not getattr(self._sampler, "strict", False):
+            self._sampler = make_sampler(self)
         for seq in list(self.snapshots):
             if not self.snapshots[seq] and self.params:
                 self.snapshots[seq] = {n: p.detach().clone() for n, p in self.params.items()}
+
+    def release_torch_model(self) -> None:
+        """Free a lazy read-only copy before restarting its vLLM-only worker."""
+        if self.model is None:
+            return
+        assert self.sample_only
+        self.params = {}
+        # Lazy sessions have immutable weights and no restored snapshots.
+        # Each snapshot is the starting adapter, which remains on disk.
+        self.snapshots = {seq: {} for seq in self.snapshots}
+        self.model = self.lm = None
+        self.varlen = False
+        gc.collect()
+        if self.device.type == "cuda" and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
 
     @classmethod
     def load(
@@ -227,24 +246,29 @@ class LoraEngine:
             raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
         tokenizer = tc.load_tokenizer(resolved)
         processor = load_processor(resolved, tokenizer=tokenizer)
+        config = None
+        est_bytes = 0
         if (
             sample_only
             and tc.nvidia(device)
             and not (adapter_dir and any((adapter_dir / STATE_DIR / "snapshots").glob("*/weights.safetensors")))
             and os.environ.get("GRAD_SAMPLER", "auto").strip().lower() != "hf"
         ):
-            from types import SimpleNamespace
-
             from transformers import AutoConfig
 
             config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
-            gen_config: Any = config
+            est_bytes = _estimate_base_bytes_from_path(Path(resolved.path), config)
+        # Without both hints, let the eager path inspect the model class and parameter count.
+        if config is not None and getattr(config, "architectures", None) and est_bytes > 0:
+            from transformers import GenerationConfig
+
+            gen_config = GenerationConfig.from_model_config(config)
             gen_cfg_path = Path(resolved.path) / "generation_config.json"
             if gen_cfg_path.is_file():
                 try:
                     raw_gen = json.loads(gen_cfg_path.read_text())
-                    if isinstance(raw_gen, dict) and "eos_token_id" in raw_gen:
-                        gen_config = SimpleNamespace(eos_token_id=raw_gen["eos_token_id"])
+                    if isinstance(raw_gen, dict) and raw_gen.get("eos_token_id") is not None:
+                        gen_config.eos_token_id = raw_gen["eos_token_id"]
                 except (OSError, json.JSONDecodeError):
                     pass
             lora_preview = (
@@ -253,10 +277,7 @@ class LoraEngine:
                 else tc.validate_lora_adapter_dir(adapter_dir, adapter, resolved)
             )
             max_len = tc.text_max_len(config, max_seq_len)
-            est_bytes = _estimate_base_bytes_from_path(Path(resolved.path), config)
-            mbt = micro_batch_tokens or (
-                tc.default_micro_batch_tokens_for_params(est_bytes // 2) if est_bytes > 0 else 4096
-            )
+            mbt = micro_batch_tokens or tc.default_micro_batch_tokens_for_params(est_bytes // 2)
             torch.manual_seed(seed)
             engine = cls(
                 runtime=runtime,
@@ -267,7 +288,8 @@ class LoraEngine:
                 model_config=config,
                 generation_config=gen_config,
                 initial_adapter_dir=adapter_dir,
-                seed=seed,
+                initial_adapter=adapter,
+                auto_batch=micro_batch_tokens is None,
                 lora=lora_preview,
                 device=device,
                 max_len=max_len,
@@ -303,7 +325,6 @@ class LoraEngine:
             work_dir=work_dir,
             sample_only=sample_only,
             initial_adapter_dir=adapter_dir,
-            seed=seed,
         )
         if adapter_dir is not None and not sample_only:
             engine.initial = {n: p.detach().to("cpu", copy=True) for n, p in engine.params.items()}

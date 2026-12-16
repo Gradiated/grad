@@ -236,8 +236,9 @@ in-process sampling.
   checkpoint metadata and read the starting adapter directly from disk. This leaves up to
   90% of GPU memory for vLLM. A forward pass, scaled prompt scoring or a Hugging Face
   fallback shuts down the worker before loading PyTorch. Subsequent sampling can use
-  Hugging Face if both copies no longer fit. Checkpoints with saved snapshots still load
-  PyTorch on startup.
+  Hugging Face if both copies no longer fit. Strict vLLM sessions release PyTorch
+  before restarting the worker. Checkpoints with saved snapshots or missing architecture
+  or weight metadata load PyTorch on startup.
 - **Memory modes:** `VLLMSampler` selects `coresident` (trainer and vLLM stay resident side by
   side) when the GPU has room for both, and `sleep` (`sleep(level=1)` before training, `wake_up()`
   before sampling) on tighter GPUs or larger models.
