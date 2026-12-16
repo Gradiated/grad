@@ -711,6 +711,54 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
 }
 
 #[tokio::test]
+async fn a_push_after_an_import_supersedes_its_pending_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "mixed", &json!({})).await.unwrap();
+    for prompt in ["imported", "pushed"] {
+        s.append_records("a", "mixed", &[json!({"id":prompt,"prompt":prompt})], None)
+            .await
+            .unwrap();
+    }
+    // Both parts become version 1: an import still waiting for its fold.
+    let client = s.client().await.unwrap();
+    client.batch_execute(
+        "DELETE FROM grad_dataset_versions WHERE version=2;
+         UPDATE grad_dataset_parts SET version=1 WHERE version=2;
+         UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
+         UPDATE grad_datasets SET version=1,ready_version=0,record_count=2 WHERE name='mixed';"
+    ).await.unwrap();
+    let pushed = s
+        .append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            pushed["version"].as_i64(),
+            pushed["ready_version"].as_i64(),
+            pushed["record_count"].as_i64()
+        ),
+        (Some(2), Some(2), Some(3))
+    );
+    let versions = s
+        .versions("a", "mixed", &RunQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            versions["data"][0]["state"].as_str(),
+            versions["data"][1]["state"].as_str()
+        ),
+        (Some("ready"), Some("superseded"))
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     let Some(db) = Database::new().await else {
         return;
