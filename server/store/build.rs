@@ -45,21 +45,23 @@ fn main() {
         let concurrent_index = if words.iter().any(|w| w.eq_ignore_ascii_case("CONCURRENTLY")) {
             let prefix = ["CREATE", "INDEX", "CONCURRENTLY", "IF", "NOT", "EXISTS"];
             assert!(
-                words.len() > prefix.len()
+                words.len() > prefix.len() + 2
+                    && words[prefix.len() + 1].eq_ignore_ascii_case("ON")
                     && prefix
                         .iter()
                         .zip(&words)
                         .all(|(a, b)| a.eq_ignore_ascii_case(b)),
                 "expected CREATE INDEX CONCURRENTLY IF NOT EXISTS in {name}"
             );
-            Some(words[prefix.len()])
+            Some((words[prefix.len()], words[prefix.len() + 2]))
         } else {
             None
         };
-        if let Some(index) = concurrent_index {
+        if let Some((index, table)) = concurrent_index {
             assert!(
                 index
                     .bytes()
+                    .chain(table.bytes())
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
                     && sql.matches(';').count() == 1,
                 "invalid concurrent index migration {name}"
