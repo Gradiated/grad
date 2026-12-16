@@ -86,9 +86,20 @@ impl Cloud {
             keys: keys.clone(),
             legacy_users: flag("GRAD_CLOUD_LEGACY_USER_JWTS")?,
             legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
-            db: Store::connect_lazy(
+            db: Store::connect_auth_lazy(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
                     .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
+                get("GRAD_CLOUD_AUTH_POOL_SIZE")
+                    .filter(|s| !s.trim().is_empty())
+                    .as_deref()
+                    .unwrap_or("10")
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=10).contains(n))
+                    .ok_or(ServerError::Configuration(
+                        "GRAD_CLOUD_AUTH_POOL_SIZE must be an integer from 1 to 10",
+                    ))?,
             )?,
             verifier: Verifier::new(keys, Expected::new(issuer, audience)),
             clients: get("GRAD_CLOUD_USER_CLIENTS")
@@ -124,9 +135,9 @@ impl Cloud {
                 if !direct && !mcp {
                     return Err(unauthorized());
                 }
-                let row=self.db.client().await?.query_opt(&format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
+                let row=self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
                     WHERE organization_id=$3::text::uuid AND user_id=$1::text::uuid AND workspace_id=$2::text::uuid LIMIT 1",self.schema),
-                    &[&user.to_string(),&ws.to_string(),&org.to_string()]).await.map_err(|_|Problem::unavailable())?;
+                    [user.to_string(),ws.to_string(),org.to_string()]).await?;
                 (row, mcp)
             }
             TokenKind::Refresh => return Err(unauthorized()),
@@ -149,8 +160,8 @@ impl Cloud {
             }
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
-                (self.db.client().await?.query_opt(&format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
-                    WHERE expires_at IS NULL OR expires_at>now() LIMIT 1",self.schema),&[&digest]).await.map_err(|_|Problem::unavailable())?,false)
+                (self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
+                    WHERE expires_at IS NULL OR expires_at>statement_timestamp() LIMIT 1",self.schema),[digest]).await?,false)
             }
         };
         let row = row.ok_or_else(unauthorized)?;
@@ -264,6 +275,35 @@ pub(crate) fn is_session(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_auth_pool_limits() {
+        for size in [
+            None,
+            Some("1"),
+            Some(" 5 "),
+            Some(" "),
+            Some("10"),
+            Some("0"),
+            Some("11"),
+            Some("bad"),
+        ] {
+            let config = Cloud::read(&|key| match key {
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                "GRAD_CLOUD_AUTH_POOL_SIZE" => size.map(str::to_owned),
+                _ => None,
+            });
+            if matches!(size, Some("0" | "11" | "bad")) {
+                assert!(
+                    matches!(config, Err(ServerError::Configuration(message)) if message.contains("GRAD_CLOUD_AUTH_POOL_SIZE"))
+                );
+            } else {
+                assert!(config.is_ok());
+            }
+        }
+    }
+
     #[test]
     fn cloud_channels_require_trusted_origins() {
         for url in [

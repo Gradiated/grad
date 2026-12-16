@@ -7,6 +7,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Helm users can set a deadline for the migration Job.
+
+- Helm migrations can use a separate PostgreSQL Secret from the API.
+
+- Warn when binary router evaluation folds are too small to resolve the requested quality tolerance.
 - GPU orchestrators can check replacement readiness and retire an idle training lease atomically. Retirement permanently closes that host and lease ID pair. Ordinary token revocation still permits rotation.
 
 - Sampling-only trainers can use vLLM without a second copy of the base model on NVIDIA GPUs. Thanks to @andyzzhao ([#184](https://github.com/Gradiated/grad/pull/184)).

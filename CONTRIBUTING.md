@@ -1,8 +1,8 @@
 # Contributing to grad
 
-Thanks for checking out the repo. Bug reports, fixes, docs improvements, and new cookbook examples are all welcome.
+Thanks for checking out the repo. We welcome ideas, bug reports, docs improvements, and feature requests via [GitHub issues](https://github.com/Gradiated/grad/issues).
 
-If you're thinking about a bigger change, [open an issue](https://github.com/Gradiated/grad/issues) first so we can talk through the idea before you spend time building it.
+We prefer an issue over a pull request as it's easier to review and discuss before anyone spends time writing code. If you do submit a PR (for example for a small fix or after discussing an issue), see the setup and guidelines below.
 
 All contributions are licensed under the [MIT License](LICENSE).
 
@@ -179,6 +179,8 @@ A few other generated files to watch out for:
 - Never commit credentials, API keys, or customer data, including in test fixtures.
 
 ## Pull requests
+
+We prefer [opening an issue](https://github.com/Gradiated/grad/issues) over a pull request for most ideas and changes, as issues are easier to review. If you are submitting a PR:
 
 - Keep each PR focused on one change, with tests for what you added or fixed.
 - We generally use [Conventional Commits](https://www.conventionalcommits.org) (`fix(sdk-go): ...`, `feat(api): ...`, `docs: ...`). Common scopes are `api`, `trainer`, `ui`, `codegen`, `cli`, `helm`, `sdk-python`, `sdk-ts`, `sdk-go`, and `sdk-rust`.

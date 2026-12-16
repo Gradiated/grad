@@ -16,6 +16,9 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
+  {{- with .Values.migrations.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ . | int64 }}
+  {{- end }}
   template:
     metadata:
       labels:
@@ -32,7 +35,11 @@ spec:
           imagePullPolicy: {{ .Values.api.image.pullPolicy }}
           args: ["grad-server", "migrate"]
           env:
-            {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (include "grad.secretName" .) .Values.migrations.databaseSecretName | quote }}
+                  key: database-url
             {{- if $ca }}
             # verify-full against database.caBundle (server/store/src/connection.rs).
             - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}

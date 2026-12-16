@@ -34,6 +34,58 @@ CONFIG = {
 
 
 class RoutingMathTests(TorchCase):
+    def test_quality_resolution_warning_uses_complete_binary_prompts(self) -> None:
+        from grad_trainer.recipes.router import quality_resolution_warning
+
+        candidates = ["cheap", "strong"]
+        row = ({"cheap": 0.7, "strong": 0.9}, {"cheap": 0.0, "strong": 1.0})
+        for fold, n, points in (("Selection", 16, "6.25"), ("Report", 6, "16.7")):
+            with self.subTest(fold=fold):
+                # Incomplete prompts do not affect the denominator or the binary-score check.
+                rows = [row] * n + [({}, {"cheap": 0.5})] * 50
+                warning = quality_resolution_warning(fold, rows, candidates, 0.02)
+                self.assertIn(f"{fold} fold has {n} fully scored prompts with binary scores", warning)
+                self.assertIn(f"one net extra failure changes quality by 1/{n} (about {points} percentage points)", warning)
+                self.assertIn("max_quality_drop=0.02 (2 percentage points)", warning)
+                self.assertIn("Add more fully scored prompts", warning)
+
+    def test_quality_resolution_warning_preserves_exact_increment(self) -> None:
+        from grad_trainer.recipes.router import quality_resolution_warning
+
+        candidates = ["cheap", "strong"]
+        rows = [({}, {"cheap": 0.0, "strong": 1.0})] * 12
+        warning = quality_resolution_warning("Selection", rows, candidates, 0.08332)
+        self.assertIn("one net extra failure changes quality by 1/12 (about 8.33 percentage points)", warning)
+        self.assertIn("max_quality_drop=0.08332 (8.332 percentage points)", warning)
+        self.assertIsNone(quality_resolution_warning("Selection", rows, candidates, 0.08334))
+
+    def test_quality_resolution_warning_boundaries(self) -> None:
+        from grad_trainer.recipes.router import quality_resolution_warning
+
+        candidates = ["cheap", "strong"]
+        row = ({"cheap": 0.7}, {"cheap": 0.0, "strong": 1.0})
+        for n, tolerance, warns in ((49, 0.02, True), (50, 0.02, False), (51, 0.02, False), (6, 0.0, False), (0, 0.02, False)):
+            with self.subTest(n=n, tolerance=tolerance):
+                self.assertEqual(quality_resolution_warning("Report", [row] * n, candidates, tolerance) is not None, warns)
+        self.assertIsNone(quality_resolution_warning("Selection", [row] * 50, candidates, 0.02 - 1e-13))
+        self.assertIsNone(quality_resolution_warning("Selection", [({}, {"cheap": 1.0})], candidates, 0.02))
+
+    def test_quality_resolution_warning_skips_fractional_observed_scores(self) -> None:
+        from grad_trainer.recipes.router import collect_groups, quality_resolution_warning
+
+        candidates = ["cheap", "strong"]
+        for scores in ({"cheap": 0.5, "strong": 1.0}, {"cheap": 0.0, "strong": 0.5}):
+            with self.subTest(scores=scores):
+                self.assertIsNone(quality_resolution_warning("Report", [({}, scores)], candidates, 0.02))
+        # Binary responses can become fractional when repeated generations are averaged per prompt.
+        groups, candidates, _ = collect_groups(
+            [{"prompt": "p", "scores": {"cheap": 0.0, "strong": 1.0}}, {"prompt": "p", "scores": {"cheap": 1.0, "strong": 1.0}}],
+            candidates,
+            None,
+        )
+        self.assertEqual(groups[0]["scores"]["cheap"], 0.5)
+        self.assertIsNone(quality_resolution_warning("Report", [({}, g["scores"]) for g in groups], candidates, 0.02))
+
     def test_policy_and_threshold_selection(self) -> None:
         from grad_trainer.recipes.router import NEVER, choose_threshold, evaluate_policy, route
 
@@ -350,6 +402,12 @@ class RouterTrainingTests(TorchCase):
         # Small folds (< 30) emit small-sample warnings.
         self.assertTrue(any("Small selection fold" in w for w in report["warnings"]), report["warnings"])
         self.assertTrue(any("Small report fold" in w for w in report["warnings"]), report["warnings"])
+        for fold, count in (("Selection", report["selection_examples"]), ("Report", report["eval_examples"])):
+            self.assertEqual(
+                0 < CONFIG["recipe_params"]["max_quality_drop"] < 1 / count,
+                any(w.startswith(f"{fold} fold has {count} fully scored prompts with binary scores") for w in report["warnings"]),
+                report["warnings"],
+            )
         # A report fold that misses the target says so.
         missed = summary["quality_drop"] > CONFIG["recipe_params"]["max_quality_drop"]
         self.assertEqual(missed, any("more than max_quality_drop" in w for w in report["warnings"]), report["warnings"])

@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::StoreError;
 
-pub(crate) fn pool(url: &str) -> Result<Pool, StoreError> {
+pub(crate) fn pool(url: &str, max_size: usize) -> Result<Pool, StoreError> {
     let ca = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -22,7 +22,7 @@ pub(crate) fn pool(url: &str) -> Result<Pool, StoreError> {
     let timeout = Some(Duration::from_secs(10));
     Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)
-        .max_size(10)
+        .max_size(max_size)
         .wait_timeout(timeout)
         .recycle_timeout(timeout)
         .create_timeout(timeout)
