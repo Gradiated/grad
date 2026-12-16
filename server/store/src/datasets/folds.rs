@@ -955,35 +955,41 @@ impl Store {
         attempt: i32,
         result: &Value,
     ) -> Result<Vec<FoldFile>> {
-        use futures_util::{StreamExt, TryStreamExt};
         let files = result["files"]
             .as_array()
             .ok_or(StoreError::InvalidRecord)?;
         // Checked 32 at a time, in order: a base of thousands of files must
         // finish well within the fold's lease.
-        futures_util::stream::iter(files)
-            .map(|f| async move {
-                let key = job_blob(ws, id, attempt, &digest(f, "upload_id")?);
-                // A file the worker never uploaded is a result that can't commit.
-                let bytes = match self.objects()?.head(&key).await {
-                    Ok(size) => size as i64,
-                    Err(StoreError::NotFound) => return Err(StoreError::InvalidRecord),
-                    Err(e) => return Err(e),
-                };
-                Ok(FoldFile {
-                    bucket: small(f, "bucket")?,
-                    ordinal: small(f, "ordinal")?,
-                    key,
-                    rows: integer(f, "rows")?,
-                    records: integer(f, "records")?,
-                    bytes,
-                    min_ts: f["min_ts"].as_str().map(String::from),
-                    max_ts: f["max_ts"].as_str().map(String::from),
-                })
-            })
-            .buffered(32)
-            .try_collect()
-            .await
+        let mut written = Vec::with_capacity(files.len());
+        for batch in files.chunks(32) {
+            written.extend(
+                futures_util::future::try_join_all(
+                    batch.iter().map(|f| self.fold_file(ws, id, attempt, f)),
+                )
+                .await?,
+            );
+        }
+        Ok(written)
+    }
+
+    async fn fold_file(&self, ws: &str, id: &str, attempt: i32, f: &Value) -> Result<FoldFile> {
+        let key = job_blob(ws, id, attempt, &digest(f, "upload_id")?);
+        // A file the worker never uploaded is a result that can't commit.
+        let bytes = match self.objects()?.head(&key).await {
+            Ok(size) => size as i64,
+            Err(StoreError::NotFound) => return Err(StoreError::InvalidRecord),
+            Err(e) => return Err(e),
+        };
+        Ok(FoldFile {
+            bucket: small(f, "bucket")?,
+            ordinal: small(f, "ordinal")?,
+            key,
+            rows: integer(f, "rows")?,
+            records: integer(f, "records")?,
+            bytes,
+            min_ts: f["min_ts"].as_str().map(String::from),
+            max_ts: f["max_ts"].as_str().map(String::from),
+        })
     }
 
     /// A retried completion of an attempt that already closed answers as the
