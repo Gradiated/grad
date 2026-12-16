@@ -3,7 +3,7 @@
 mod csv;
 mod local;
 
-pub(crate) use local::read_records;
+pub(crate) use local::{is_path, read_records};
 
 use grad_sdk::{
     recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
@@ -29,6 +29,40 @@ use crate::tui::inline::{
 };
 
 /// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
+/// `grad datasets push`, also used by `grad train` to push a local file first.
+pub(crate) async fn push_file(
+    out: &Out,
+    c: &Client,
+    name: &str,
+    file: &std::path::Path,
+    batch_size: usize,
+) -> CliResult<grad_sdk::Dataset> {
+    let opts = PushOptions {
+        batch_records: batch_size,
+        ..Default::default()
+    };
+    let json_mode = out.json;
+    let d = c
+        .datasets()
+        .push_file(name, file, &opts, |p| {
+            if !json_mode {
+                eprintln!(
+                    "  pushed {} records ({} batches)",
+                    thousands(p.records_sent as i64),
+                    p.batches_sent
+                );
+            }
+        })
+        .await?;
+    out.line(format!(
+        "✓ Dataset {}: {} records (version {})",
+        d.name,
+        thousands(d.record_count),
+        d.version
+    ));
+    Ok(d)
+}
+
 fn score_condition(spec: &str) -> CliResult<(String, Value)> {
     let at = spec
         .find(['>', '<', '=', '!'])
@@ -451,33 +485,11 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             file,
             batch_size,
         } => {
-            let c = ctx.client().await?;
             if batch_size == 0 || batch_size > 50_000 {
                 return Err(CliError::usage("--batch-size must be between 1 and 50000"));
             }
-            let opts = PushOptions {
-                batch_records: batch_size,
-                ..Default::default()
-            };
-            let json_mode = out.json;
-            let d = c
-                .datasets()
-                .push_file(&name, &file, &opts, |p| {
-                    if !json_mode {
-                        eprintln!(
-                            "  pushed {} records ({} batches)",
-                            thousands(p.records_sent as i64),
-                            p.batches_sent
-                        );
-                    }
-                })
-                .await?;
-            out.line(format!(
-                "✓ Dataset {}: {} records (version {})",
-                d.name,
-                thousands(d.record_count),
-                d.version
-            ));
+            let c = ctx.client().await?;
+            let d = push_file(out, &c, &name, &file, batch_size).await?;
             out.done(&d)
         }
         DatasetsCmd::Records {

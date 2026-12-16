@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `grad train` and `grad runs plan` with a local file as `--dataset` offer to push it first in a terminal, and otherwise print the `grad datasets push` command to run, instead of a dataset name error. `grad train --local` with a dataset name says to leave out `--local`.
 - Helm users can set a deadline for the migration Job.
 
 - Helm migrations can use a separate PostgreSQL Secret from the API.
