@@ -33,7 +33,7 @@ pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
     // Stateless local download grants use a dedicated key, separate from PUT grants.
-    read_cipher: Arc<OnceLock<Result<aes_gcm::Aes256Gcm>>>,
+    read_keys: Arc<OnceLock<Result<transfer::ReadKeys>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,15 +59,15 @@ impl Uploads {
         Self {
             directory,
             tickets: Tickets::new(),
-            read_cipher: Default::default(),
+            read_keys: Default::default(),
         }
     }
 
     // Only local reads need this key. An invalid optional key must not
     // prevent startup or disable S3-backed installations.
-    fn read_cipher(&self) -> Result<&aes_gcm::Aes256Gcm> {
-        self.read_cipher
-            .get_or_init(transfer::read_cipher)
+    fn read_keys(&self) -> Result<&transfer::ReadKeys> {
+        self.read_keys
+            .get_or_init(transfer::read_keys)
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -322,7 +322,7 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key: String = transfer::decrypt(state.uploads.read_cipher()?, &token)?;
+    let key: String = state.uploads.read_keys()?.open(&token)?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
@@ -344,7 +344,7 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
 
 fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     let (token, _) = transfer::seal(
-        state.uploads.read_cipher()?,
+        &state.uploads.read_keys()?.current,
         &key,
         time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
     )?;
@@ -401,19 +401,47 @@ mod transfer {
         else {
             return Ok(None);
         };
-        let key: [u8; 32] = STANDARD
+        decode_key(&key).map(Some)
+    }
+    fn decode_key(key: &str) -> Result<[u8; 32]> {
+        STANDARD
             .decode(key.trim())
             .ok()
             .and_then(|b| b.try_into().ok())
-            .ok_or_else(Problem::unavailable)?;
-        Ok(Some(key))
+            .ok_or_else(Problem::unavailable)
     }
     pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
         let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
         seal(cipher, ticket, until)
     }
-    pub(super) fn read_cipher() -> Result<Aes256Gcm> {
-        Ok(download_key(configured_key()?))
+    pub(super) struct ReadKeys {
+        pub(super) current: Aes256Gcm,
+        previous: Vec<Aes256Gcm>,
+    }
+    impl ReadKeys {
+        fn new(current: Option<[u8; 32]>, old: &str) -> Result<Self> {
+            let previous = old
+                .split(',')
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| decode_key(v).map(|key| download_key(Some(key))))
+                .collect::<Result<_>>()?;
+            Ok(Self {
+                current: download_key(current),
+                previous,
+            })
+        }
+        pub(super) fn open(&self, token: &str) -> Result<String> {
+            std::iter::once(&self.current)
+                .chain(&self.previous)
+                .find_map(|cipher| decrypt(cipher, token).ok())
+                .ok_or_else(invalid)
+        }
+    }
+    pub(super) fn read_keys() -> Result<ReadKeys> {
+        ReadKeys::new(
+            configured_key()?,
+            &std::env::var("GRAD_SECRETS_KEYS_OLD").unwrap_or_default(),
+        )
     }
     fn download_key(key: Option<[u8; 32]>) -> Aes256Gcm {
         if let Some(key) = key {
@@ -475,6 +503,25 @@ mod transfer {
         assert!(decrypt::<String>(&download_key(None), &first).is_err());
         let (expired, _) = seal(&key, &"old", now).unwrap();
         assert!(decrypt::<String>(&key, &expired).is_err());
+    }
+    #[test]
+    fn rotating_download_keys_preserves_unexpired_links_only() {
+        let before = ReadKeys::new(Some([7; 32]), "").unwrap();
+        let after = ReadKeys::new(Some([8; 32]), &STANDARD.encode([7; 32])).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let until = now + time::Duration::days(7);
+        let (old, _) = seal(&before.current, &"part", until).unwrap();
+        assert_eq!(after.open(&old).unwrap(), "part");
+        assert!(ReadKeys::new(Some([8; 32]), "")
+            .unwrap()
+            .open(&old)
+            .is_err());
+        assert!(after
+            .open(&seal(&before.current, &"part", now).unwrap().0)
+            .is_err());
+        assert!(before
+            .open(&seal(&after.current, &"part", until).unwrap().0)
+            .is_err());
     }
     #[test]
     fn cross_replica_upload_tickets() {
