@@ -41,6 +41,9 @@ pub(crate) async fn publish_benchmark(
             "SELECT j.payload->'source'->>'benchmark' FROM grad_dataset_parts p
         JOIN grad_jobs j ON j.id=p.job_id WHERE p.dataset_id=$1 AND p.version>$2 AND p.version<=$3
         AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+        AND NOT EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=p.dataset_id AND r.resets
+            AND r.version<= $3 AND (r.version,coalesce(r.batch,2147483647),r.id)>
+                (p.version,coalesce(p.batch,2147483647),p.id))
         AND NOT EXISTS (SELECT FROM grad_jobs newer WHERE newer.kind='import'
             AND newer.payload->>'dataset_id'=$1 AND newer.status='completed'
             AND (newer.payload->>'benchmark_override_version')::int >= p.version)
@@ -204,7 +207,7 @@ impl Store {
         // A full provider sync starts with a reset and needs no prior parts.
         if !replay {
             if let Some(row) = tx.query_opt(
-                "SELECT j.workspace_id,j.payload,p.id,p.key,p.sha256 FROM grad_jobs j JOIN grad_datasets d
+                "SELECT j.workspace_id,j.payload,p.id,p.key,p.sha256,j.attempt FROM grad_jobs j JOIN grad_datasets d
                    ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
                  JOIN grad_dataset_parts p ON p.dataset_id=d.id AND p.format='jsonl'
                  WHERE j.id=$1 AND NOT (j.payload ? 'artifact')
@@ -236,13 +239,27 @@ impl Store {
                     tx.commit().await?;
                     return Ok(None);
                 }
-                if tx.query_opt("SELECT 1 FROM grad_jobs WHERE id=$1 AND status='queued'
+                if tx.query_opt("SELECT 1 FROM grad_jobs WHERE id=$1 AND attempt=$3
+                    AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
                     AND EXISTS (SELECT FROM grad_dataset_parts WHERE id=$2 AND format='jsonl') FOR UPDATE",
-                    &[&id,&part]).await?.is_none() {return Ok(None);}
+                    &[&id,&part,&row.try_get::<_,i32>(5)?]).await?.is_none() {return Ok(None);}
+                let transient=matches!(converted,Err(StoreError::Storage));
+                if transient {
+                    let retries=payload["conversion_retries"].as_i64().unwrap_or(0);
+                    if retries<3 {
+                        tx.execute("UPDATE grad_jobs SET status='queued',worker_key=NULL,worker_id=NULL,
+                            lease_expires_at=NULL,updated_at=now(),payload=payload||jsonb_build_object(
+                            'conversion_retries',$2::bigint,'retry_at',now()+interval '30 seconds') WHERE id=$1",
+                            &[&id,&(retries+1)]).await?;
+                        tx.commit().await?;
+                        return Ok(None);
+                    }
+                }
+                let error=if transient {"Could not read or store a legacy dataset part after retries."} else {LEGACY_ERROR};
                 tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
-                    worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&LEGACY_ERROR]).await?;
+                    worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
                 crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
-                    &json!({"error_code":"dataset_input","error":LEGACY_ERROR}), "failed", self.policy.max_attempts).await?;
+                    &json!({"error_code":"dataset_input","error":error}), "failed", self.policy.max_attempts).await?;
                 tx.commit().await?;
                 return Ok(None);
             }
@@ -256,7 +273,9 @@ impl Store {
                  FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),
                  greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
                      WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
-                     <=now()-interval '15 minutes'
+                     <=now()-interval '15 minutes' AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                     AND f.payload->>'dataset_id'=d.id AND (f.status='queued'
+                     OR (f.status='running' AND f.lease_expires_at>now())))
                  FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
                  WHERE j.id=$1 AND j.payload->'source'->>'kind'='provider'", &[&id]).await? {
                 let head: i32 = row.try_get(2)?;
@@ -328,6 +347,32 @@ impl Store {
         let updates = req["score_updates"].as_i64().unwrap_or_default();
         if size < 8 || count > rows || updates < 0 || updates > rows || scores.len() > 1000 {
             return Err(StoreError::InvalidRecord);
+        }
+        // A lost acknowledgement must not cause another full object scan.
+        if self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM grad_dataset_parts WHERE job_id=$1
+            AND attempt=$2 AND batch=$3 AND key=$4 AND sha256=$5 AND rows=$6 AND count=$7
+            AND resets=$8 AND updates=$9 AND score_names=$10 AND version IS NULL",
+                &[
+                    &id,
+                    &attempt,
+                    &integer(req, "seq")?,
+                    &key,
+                    &digest(req, "sha256")?,
+                    &rows,
+                    &count,
+                    &req["resets"].as_bool().unwrap_or(false),
+                    &updates,
+                    &scores,
+                ],
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(json!({"staged":false}));
         }
         self.objects()?
             .validate_upload(&key, &upload, rows, size as u64)
@@ -410,14 +455,8 @@ impl Store {
                 // Account for the previous delta and all still-unfolded parts.
                 // A reset discards both, so needs only its own inputs.
                 if !parts.is_empty() && !parts.iter().any(|r| r.get::<_, bool>(2)) {
-                    let prior:i64=tx.query_one("WITH last_fold AS (
-                        SELECT version,delta_fold FROM grad_dataset_versions WHERE dataset_id=$1
-                          AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL) ORDER BY version DESC LIMIT 1)
-                        SELECT (coalesce((SELECT bytes FROM grad_dataset_folds WHERE id=(SELECT delta_fold FROM last_fold)),0)
-                          + coalesce(sum(bytes),0))::bigint FROM grad_dataset_parts
-                          WHERE dataset_id=$1 AND version>coalesce((SELECT version FROM last_fold),0)",
-                        &[&ds]).await?.try_get(0)?;
-                    bytes = bytes.saturating_add(prior);
+                    bytes =
+                        bytes.saturating_add(crate::datasets::pending_input_bytes(&tx, &ds).await?);
                 }
                 if !crate::datasets::import_fits(parts.len(), rows, bytes) {
                     status = "failed";

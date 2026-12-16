@@ -17,7 +17,7 @@ SELECT jsonb_build_object(
     'created_at',j.created_at, 'updated_at',j.updated_at, 'completed_at',CASE WHEN publication.status <> 'running' THEN j.finished_at END
 )
 FROM grad_jobs j JOIN grad_evals e USING (id)
-LEFT JOIN grad_dataset_versions v ON v.dataset_id=e.dataset_id AND v.version=e.scored_dataset_version
+LEFT JOIN grad_dataset_versions v ON v.dataset_id=e.dataset_id AND v.version=e.scored_dataset_version AND e.scored_dataset_version IS DISTINCT FROM e.dataset_version
 CROSS JOIN LATERAL (SELECT CASE
     WHEN j.status='completed' AND v.state='pending' THEN 'running'
     WHEN j.status='completed' AND v.state='superseded' THEN 'failed'

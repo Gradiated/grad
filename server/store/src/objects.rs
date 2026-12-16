@@ -209,6 +209,13 @@ impl Objects {
                         return Err(StoreError::InvalidRecord);
                     }
                 }
+                let seq = batch
+                    .column_by_name("seq")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::Int64Array>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                if seq.values().iter().any(|v| !(0..rows).contains(v)) {
+                    return Err(StoreError::InvalidRecord);
+                }
                 for name in ["score_filter", "expected_output", "payload"] {
                     let values = batch
                         .column_by_name(name)

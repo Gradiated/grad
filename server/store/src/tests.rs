@@ -1093,6 +1093,15 @@ async fn an_import_never_sends_legacy_parts_to_api_recovery() {
         let id = job["id"].as_str().unwrap();
         let mut req = json!({"worker_key":"key","worker_id":"importer","attempt":1});
         if !reset {
+            // Simulate an older server losing its lease before conversion.
+            client
+                .execute(
+                    "UPDATE grad_jobs SET status='running',attempt=1,worker_id='gone',
+                worker_key='expired',lease_expires_at=now()-interval '1 minute' WHERE id=$1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
             assert!(s.claim_import(&req).await.unwrap().is_none());
             let failed = s.import_record("a", id, false).await.unwrap().unwrap();
             assert_eq!(failed["status"], "failed");
@@ -1403,6 +1412,19 @@ async fn stale_source_attempt_cannot_publish_staged_rows_or_advance_checkpoint()
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn preview_charges_repeated_payloads_across_parts() {
+    let rows = vec![json!({"id":"one","prompt":"x".repeat(8192)}); 8];
+    let bytes = segments::encode(&rows, false).unwrap();
+    let (_, left) = segments::preview_rows(bytes.clone(), 100_000)
+        .await
+        .unwrap();
+    assert!(matches!(
+        segments::preview_rows(bytes, left).await,
+        Err(StoreError::PreviewTooLarge)
+    ));
+}
+
 #[test]
 fn single_import_has_hard_fold_limits() {
     use crate::datasets::import_fits;
@@ -1491,6 +1513,21 @@ async fn a_source_sync_waits_for_its_dataset_to_fold() {
         "queued"
     );
     client.execute("UPDATE grad_dataset_versions SET created_at=now()-interval '16 minutes' WHERE state='pending'", &[]).await.unwrap();
+    client.batch_execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at,lease_expires_at)
+        SELECT 'slow-fold',workspace_id,'dataset','running',3,jsonb_build_object('dataset_id',id,'op','fold'),now(),now(),now()+interval '1 minute' FROM grad_datasets WHERE name='traces'").await.unwrap();
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .query_one("SELECT status FROM grad_jobs WHERE kind='import'", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "queued"
+    );
+    client
+        .batch_execute("DELETE FROM grad_jobs WHERE id='slow-fold'")
+        .await
+        .unwrap();
     assert!(s.claim_import(&req).await.unwrap().is_none());
     assert_eq!(
         client

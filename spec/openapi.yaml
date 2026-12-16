@@ -12787,6 +12787,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Dataset"
+        "202":
+          description: The push is saved. Wait for ready_version to reach version before reading the new records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Dataset"
         "400":
           description: Malformed request.
           content:

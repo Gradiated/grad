@@ -32,20 +32,41 @@ pub async fn decode(bytes: Vec<u8>) -> Result<Vec<Value>> {
 /// Folded files are already in the worker's traversal order. Only raw
 /// ingest segments need reordering by their original arrival sequence.
 pub async fn decode_fold_segment(bytes: Vec<u8>) -> Result<Vec<Value>> {
-    tokio::task::spawn_blocking(move || decode_rows(bytes, false))
+    tokio::task::spawn_blocking(move || decode_rows(bytes, false, &mut None))
         .await
         .map_err(bad)?
 }
 
 pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
-    decode_rows(bytes, true)
+    decode_rows(bytes, true, &mut None)
 }
 
-fn decode_rows(bytes: Vec<u8>, arrival_order: bool) -> Result<Vec<Value>> {
+pub(crate) async fn preview_rows(bytes: Vec<u8>, remaining: usize) -> Result<(Vec<Value>, usize)> {
+    tokio::task::spawn_blocking(move || {
+        let mut budget = Some(remaining);
+        let rows = decode_rows(bytes, true, &mut budget)?;
+        Ok((rows, budget.unwrap_or_default()))
+    })
+    .await
+    .map_err(bad)?
+}
+
+fn decode_rows(
+    bytes: Vec<u8>,
+    arrival_order: bool,
+    budget: &mut Option<usize>,
+) -> Result<Vec<Value>> {
     let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).map_err(bad)?;
     let mut rows = Vec::new();
     for row in file.get_row_iter(None).map_err(bad)? {
         let row = row.map_err(bad)?.to_json_value();
+        // Dictionary-encoded payloads can expand far beyond the file size.
+        // Charge every occurrence before retaining its parsed JSON tree.
+        if let Some(left) = budget {
+            *left = left
+                .checked_sub(serde_json::to_vec(&row).map_err(bad)?.len())
+                .ok_or(StoreError::PreviewTooLarge)?;
+        }
         if row.get("id_hash").is_none() || row.get("payload").is_none() {
             rows.push((rows.len() as i64, row));
             continue;

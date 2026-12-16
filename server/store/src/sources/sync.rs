@@ -245,7 +245,8 @@ pub(crate) async fn finish_sync(
             &[&id, &(source["full"] == true)],
         )
         .await?;
-        return Ok(());
+        // Preserve a full sync explicitly requested during this attempt.
+        // The common tail enqueues it once, without retrying this attempt.
     } else {
         let failures = row.try_get::<_, i32>(2)? + 1;
         let paused = failures >= 10;

@@ -6,6 +6,27 @@ use crate::{new_id, text, RunQuery, Store, StoreError};
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
+/// Only the delta and the ordered suffix since the latest checkpoint or reset
+/// occupy the worker's change-input directory. The base streams separately.
+pub(crate) async fn pending_input_bytes(tx: &Transaction<'_>, id: &str) -> Result<i64, StoreError> {
+    Ok(tx.query_one("WITH last_fold AS (
+        SELECT version,delta_fold FROM (
+            SELECT version,delta_fold FROM grad_dataset_versions WHERE dataset_id=$1
+                AND state IN ('ready','superseded') AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL)
+            UNION ALL
+            SELECT (payload#>>'{result,version}')::int,payload#>>'{result,delta_fold}'
+            FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
+                AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL
+        ) f ORDER BY version DESC LIMIT 1),
+        parts AS (SELECT version,coalesce(batch,2147483647) AS batch,id,bytes,resets FROM grad_dataset_parts
+            WHERE dataset_id=$1 AND version>coalesce((SELECT version FROM last_fold),0)),
+        reset AS (SELECT version,batch,id FROM parts WHERE resets ORDER BY version DESC,batch DESC,id DESC LIMIT 1)
+        SELECT (CASE WHEN EXISTS(SELECT FROM reset) THEN 0 ELSE
+          coalesce((SELECT bytes FROM grad_dataset_folds WHERE id=(SELECT delta_fold FROM last_fold)),0) END
+          + coalesce(sum(bytes),0))::bigint FROM parts p LEFT JOIN reset r ON true
+          WHERE r.id IS NULL OR (p.version,p.batch,p.id)>=(r.version,r.batch,r.id)",&[&id]).await?.try_get(0)?)
+}
+
 pub struct DatasetRecords {
     pub id: String,
     pub name: String,
@@ -156,7 +177,9 @@ impl Store {
             }
             // Never fold through a placeholder view or legacy recovery. A Parquet
             // import can accept another version while its worker is busy.
-            if pending && (row.try_get::<_, bool>(2)? || self.fold_blocked(tx, id).await?) {
+            if pending
+                && ((ready == 0 && row.try_get::<_, bool>(2)?) || self.fold_blocked(tx, id).await?)
+            {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -198,6 +221,17 @@ impl Store {
                     hash(&bytes)
                 ),
             };
+            if pending
+                && !import_fits(
+                    1,
+                    n,
+                    pending_input_bytes(tx, id)
+                        .await?
+                        .saturating_add(bytes.len() as i64),
+                )
+            {
+                return Err(StoreError::DatasetBusy);
+            }
             tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
                    &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
@@ -214,7 +248,13 @@ impl Store {
                 )
                 .await?;
                 tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&id,&version]).await?;
-                self.request_fold(tx, id, false).await?;
+                tx.batch_execute("SAVEPOINT enqueue_append").await?;
+                if let Err(e) = self.request_fold(tx, id, false).await {
+                    tx.batch_execute("ROLLBACK TO SAVEPOINT enqueue_append")
+                        .await?;
+                    eprintln!("Could not queue fold for {id} ({e}). Maintenance retries it.");
+                }
+                tx.batch_execute("RELEASE SAVEPOINT enqueue_append").await?;
             }
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
@@ -252,6 +292,17 @@ impl Store {
         id: &str,
         version: i32,
     ) -> Result<Vec<Value>, StoreError> {
+        self.read_parts_for_version(tx, ws, id, version, None).await
+    }
+
+    async fn read_parts_for_version(
+        &self,
+        tx: &Transaction<'_>,
+        ws: &str,
+        id: &str,
+        version: i32,
+        mut budget: Option<usize>,
+    ) -> Result<Vec<Value>, StoreError> {
         let rows=tx.query("SELECT key,sha256,format,resets FROM grad_dataset_parts WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
                   &[&id,&version]).await?;
         let mut records = Vec::new();
@@ -264,6 +315,38 @@ impl Store {
                 continue;
             };
             match row.try_get::<_, &str>("format")? {
+                "jsonl" if budget.is_some() => {
+                    use std::io::Read;
+                    let limit = budget.unwrap_or_default();
+                    let local = key.ends_with(".jsonl.gz") && !key.contains('/');
+                    let digest: Option<String> = row.try_get("sha256")?;
+                    let bytes = if local {
+                        let path = self.object_path(
+                            ws,
+                            digest.as_deref().ok_or(StoreError::Storage)?,
+                            &key,
+                            "jsonl.gz",
+                        )?;
+                        tokio::fs::read(path).await?
+                    } else {
+                        self.objects()?.get(&key).await?
+                    };
+                    let mut raw = Vec::new();
+                    flate2::read::MultiGzDecoder::new(bytes.as_slice())
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut raw)?;
+                    budget = Some(
+                        limit
+                            .checked_sub(raw.len())
+                            .ok_or(StoreError::PreviewTooLarge)?,
+                    );
+                    if local && Some(hash(&raw)) != digest {
+                        return Err(StoreError::Storage);
+                    }
+                    for item in serde_json::Deserializer::from_slice(&raw).into_iter::<Value>() {
+                        records.push(item.map_err(|_| StoreError::Storage)?);
+                    }
+                }
                 "jsonl" if key.ends_with(".jsonl.gz") && !key.contains('/') => {
                     records.extend(
                         self.read_parts(ws, vec![(key, row.try_get("sha256")?)])
@@ -278,7 +361,14 @@ impl Store {
                     }
                 }
                 "parquet" => {
-                    records.extend(segments::decode(self.objects()?.get(&key).await?).await?)
+                    let bytes = self.objects()?.get(&key).await?;
+                    if let Some(left) = budget {
+                        let (part, remaining) = segments::preview_rows(bytes, left).await?;
+                        budget = Some(remaining);
+                        records.extend(part);
+                    } else {
+                        records.extend(segments::decode(bytes).await?)
+                    }
                 }
                 _ => return Err(StoreError::Unsupported),
             }
@@ -343,7 +433,16 @@ impl Store {
                 return Err(StoreError::PreviewTooLarge);
             }
         }
-        let records = segments::merge(self.load_parts(&tx, workspace, &id, version as i32).await?);
+        let records = segments::merge(
+            self.read_parts_for_version(
+                &tx,
+                workspace,
+                &id,
+                version as i32,
+                preview.then_some(32 * 1024 * 1024),
+            )
+            .await?,
+        );
         tx.commit().await?;
         Ok(Some(DatasetRecords {
             id,
