@@ -47,7 +47,7 @@ import pyarrow as pa
 from . import artifact_import
 from . import bulk_import
 from . import dataset_jobs
-from . import limits, logs
+from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
@@ -466,6 +466,8 @@ class _JobState:
     setup_notice_at: float | None = None
     setup_notice_count: int = 0
     triton_cache_cold: bool = False
+    # Triton cache entries when the first step started: more later means it is compiling kernels.
+    triton_entries: int | None = None
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
@@ -489,27 +491,9 @@ def _triton_installed() -> bool:
     return importlib.util.find_spec("triton") is not None
 
 
-def _triton_cache_is_cold(env: Mapping[str, str] | None = None) -> bool:
-    """Whether Triton's compiled kernel cache looks empty on this worker.
-
-    Honors ``TRITON_CACHE_DIR`` and ``TRITON_HOME`` and returns ``False`` when the home
-    directory cannot be resolved (so missing ``HOME`` / passwd entries never fail setup).
-    """
-    source = os.environ if env is None else env
-    raw = source.get("TRITON_CACHE_DIR", "").strip()
-    if raw:
-        cache_dir = Path(raw)
-    else:
-        triton_home = source.get("TRITON_HOME", "").strip()
-        try:
-            base = Path(triton_home) if triton_home else Path.home()
-        except RuntimeError:
-            return False
-        cache_dir = base / ".triton" / "cache"
-    try:
-        return not cache_dir.is_dir() or next(cache_dir.iterdir(), None) is None
-    except OSError:
-        return False
+def _triton_entries() -> int | None:
+    """Entries in Triton's kernel cache; None when it cannot be read (never fails setup)."""
+    return prewarm.cache_entries(prewarm.triton_cache_dir())
 
 
 def _now_iso() -> str:
@@ -633,6 +617,7 @@ class TrainerWorker:
         max_jobs: int | None = None,
         setup_notice_s: float = 15.0,
         setup_progress_interval_s: float = 30.0,
+        prewarm_kernels: bool = False,
     ) -> None:
         unknown = sorted(set(kinds) - set(JOB_KINDS))
         if not kinds or unknown:
@@ -691,6 +676,9 @@ class TrainerWorker:
         # Steps shorter than this report in the background (see _report_step).
         self.background_report_max_step_s = 10.0
         self.give_up_s = UNANSWERED_GIVE_UP_S
+        # Compile GPU kernels in the background while idle (see prewarm.py).
+        self.prewarm_kernels = prewarm_kernels
+        self._prewarm: prewarm.Prewarm | None = None
 
     # -- public API ---------------------------------------------------------
 
@@ -823,15 +811,17 @@ class TrainerWorker:
             _log(f"event not reported: {exc}", "warn")
 
     def _phase(self, state: _JobState, phase: str, step: int | None = None) -> None:
+        if phase != "loading_model":
+            self._stop_prewarm()  # the job is past its download and load: the GPU is its own
         # Probe Triton's cache outside self._lock so filesystem I/O never blocks SIGTERM/heartbeats.
-        triton_cold = (
+        first_step = (
             phase == "training"
             and state.kind == "train"
             and state.setup is not None
             and isinstance(self._gpu, dict)
             and _triton_installed()
-            and _triton_cache_is_cold()
         )
+        triton_entries = _triton_entries() if first_step else None
         setup_progress: _SetupProgress | None = None
         with self._lock:
             if state.phase == phase:
@@ -841,7 +831,8 @@ class TrainerWorker:
             state.setup_notice_at = None
             state.setup_notice_count = 0
             if phase == "training" and state.setup is not None:
-                state.triton_cache_cold = triton_cold
+                state.triton_cache_cold = triton_entries == 0
+                state.triton_entries = triton_entries
             setup_progress = state.setup_progress
         if setup_progress is not None:
             setup_progress.signal()
@@ -878,6 +869,10 @@ class TrainerWorker:
 
     def _maybe_report_setup_progress(self, state: _JobState, now: float) -> None:
         """Emit periodic log events while a slow model load or cold first-step kernel compile runs."""
+        # Outside self._lock, like _phase: new cache entries since the first step began mean
+        # Triton is compiling, even when the cache held other kernels already.
+        baseline = state.triton_entries
+        entries = _triton_entries() if baseline is not None else None
         message: str | None = None
         phase: str | None = None
         seq = 0
@@ -912,7 +907,8 @@ class TrainerWorker:
             step = state.step
             secs = max(1, int(round(elapsed)))
             if phase == "training":
-                if state.triton_cache_cold:
+                compiling = entries is not None and baseline is not None and entries > baseline
+                if state.triton_cache_cold or compiling:
                     if first_for_phase:
                         message = (
                             f"Compiling GPU kernels for the first step ({secs} s elapsed; "
@@ -1064,6 +1060,10 @@ class TrainerWorker:
             return None
 
         kind = str(job.get("kind") or "train")
+        if kind != "train":
+            # A train job keeps it through its download and load (see _phase); a trainer session
+            # sizes its sampler by free GPU memory, so it starts on a GPU of its own.
+            self._stop_prewarm()
         state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind)
         owner = job.get("run") or job.get("import") or job.get("artifact_import") or {}
         run = job.get("run") or {}
@@ -1154,6 +1154,7 @@ class TrainerWorker:
             job_lock.close()
             # The runner, its model and outputs are out of scope now: give the GPU back.
             release_gpu_memory()
+            self._stop_prewarm()
             if state.auth_error is not None:
                 raise state.auth_error
 
@@ -1170,6 +1171,13 @@ class TrainerWorker:
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
         sweep_stale_job_dirs(self.workdir)
+        self._start_prewarm()
+        try:
+            return self._serve()
+        finally:
+            self._stop_prewarm()
+
+    def _serve(self) -> int:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
@@ -1214,6 +1222,22 @@ class TrainerWorker:
                 )
                 return 0
         return 0
+
+    def _start_prewarm(self) -> None:
+        if not self.prewarm_kernels or not {"train", "trainer"} & set(self.kinds):
+            return
+        gpu = self._gpu_info()
+        if gpu is None:
+            return
+        try:
+            self._prewarm = prewarm.Prewarm.start(str(gpu["name"]))
+        except Exception as exc:  # never keeps the worker from taking jobs
+            _log(f"GPU kernel prewarm did not start ({exc})", "warn")
+
+    def _stop_prewarm(self) -> None:
+        running, self._prewarm = self._prewarm, None
+        if running is not None:
+            running.stop()
 
     # -- shared helpers -------------------------------------------------------
 
@@ -2024,6 +2048,8 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         termination_notice=env.get("GRAD_TERMINATION_NOTICE") or None,
         gpu=_gpu_from_env(env.get("GRAD_WORKER_GPU")),
         max_jobs=int(env["GRAD_MAX_JOBS"]) if env.get("GRAD_MAX_JOBS", "").strip() else None,
+        # Not for local workers: they start for a run, and the user's GPU is not ours to keep busy.
+        prewarm_kernels=env.get("GRAD_KERNEL_PREWARM", "1").strip() != "0" and not env.get("GRAD_LOCAL_WORKER_MARKER"),
     )
 
 

@@ -1290,9 +1290,72 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(any("Compiling GPU kernels" in m for m in logs2), logs2)
         self.assertTrue(any(m.startswith("Ready to train in ") for m in logs2), logs2)
 
-        # Unresolvable home directory never crashes cache detection.
-        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
-            self.assertFalse(worker_module._triton_cache_is_cold({}))
+
+    def test_first_step_reports_compiling_when_a_warm_cache_grows(self) -> None:
+        # The cache already holds other kernels (another model's, a stopped prewarm's): new
+        # entries during the first step still mean Triton is compiling.
+        counts = iter(range(5, 1000))
+        srv = self.server(jobs=[train_job()])
+        with (
+            mock.patch.object(worker_module, "_triton_installed", return_value=True),
+            mock.patch.object(worker_module, "_triton_entries", side_effect=lambda: next(counts)),
+        ):
+            worker = self.worker(
+                srv,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.3),
+                gpu={"name": "NVIDIA H200", "memory_gb": 140.0},
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.1,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(worker.run_once()["status"], "completed")
+        logs = [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+        self.assertTrue(any("Compiling GPU kernels for the first step" in m for m in logs), logs)
+        self.assertFalse(any("Preparing the first training step" in m for m in logs), logs)
+
+    def test_kernel_prewarm_keeps_running_through_a_train_jobs_load(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        prewarm = mock.Mock()
+        worker = self.worker(srv, StubRunner(steps=1), gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+        phases: list[str | None] = []
+        prewarm.stop.side_effect = lambda: phases.append(worker._current.phase if worker._current else None)
+        with mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=prewarm) as start:
+            worker._start_prewarm()
+        start.assert_called_once_with("NVIDIA H100")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(phases, ["loading_model"])  # stopped once, as the job left its load for its first step
+        self.assertIsNone(worker._prewarm)
+
+    def test_kernel_prewarm_stops_before_other_jobs(self) -> None:
+        srv = self.server(jobs=[import_job({"kind": "upload", "upload_id": "upl_x", "format": "jsonl", "download_url": "/blobs/objects?key=raw"})])
+        srv.blobs["/blobs/objects?key=raw"] = b'{"messages": [{"role": "user", "content": "hi"}]}\n'
+        prewarm = mock.Mock()
+        worker = self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+        running: list[bool] = []
+        prewarm.stop.side_effect = lambda: running.append(worker._current is not None)
+        worker._prewarm = prewarm
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.run_once()
+        self.assertEqual(running, [False])
+
+    def test_kernel_prewarm_needs_a_gpu_and_training_kinds(self) -> None:
+        srv = self.server()
+        with mock.patch.object(worker_module.prewarm.Prewarm, "start") as start:
+            self.worker(srv, gpu=None, prewarm_kernels=True)._start_prewarm()
+            self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0})._start_prewarm()
+            self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True, kinds=["import"])._start_prewarm()
+            start.assert_not_called()
+            start.side_effect = OSError("no python")
+            worker = self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                worker._start_prewarm()
+        self.assertIn("GPU kernel prewarm did not start (no python)", out.getvalue())
+        self.assertIsNone(worker._prewarm)
+        self.assertTrue(worker_from_env({"GRAD_SERVER_URL": "http://x"}).prewarm_kernels)
+        self.assertFalse(worker_from_env({"GRAD_SERVER_URL": "http://x", "GRAD_KERNEL_PREWARM": "0"}).prewarm_kernels)
+        self.assertFalse(worker_from_env({"GRAD_SERVER_URL": "http://x", "GRAD_LOCAL_WORKER_MARKER": "/tmp/m"}).prewarm_kernels)
 
     def test_blocked_setup_events_do_not_delay_heartbeats(self) -> None:
         srv = self.server(jobs=[train_job()])

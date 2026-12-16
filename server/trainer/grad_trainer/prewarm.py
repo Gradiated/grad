@@ -1,0 +1,228 @@
+"""Compile the GPU kernels the first training step needs before a job arrives.
+
+Qwen3.5+ models run their Gated DeltaNet layers on flash-linear-attention's (``fla-core``) Triton
+kernels. Triton compiles and autotunes them the first time a process uses each shape, which
+holds a cold worker's first step for about two minutes. Its cache (``TRITON_CACHE_DIR``,
+including fla's autotuning results) persists on the worker's cache volume, so one
+compilation per worker is enough.
+
+``grad-trainer`` starts ``python -m grad_trainer.prewarm`` in the background when a GPU worker
+starts (see ``Prewarm``). The subprocess runs a tiny Qwen3.5 text model (transformers' code, random
+weights, the catalog's head layouts) forward and backward the way training does (bf16, padded
+rows), then writes a marker so later starts on the same cache skip it. The worker keeps polling
+for jobs while it runs. A train job lets it go on through the model download and load and stops it
+at the first step, so a job never trains beside it. A stopped prewarm leaves every kernel it
+finished in the cache.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from . import logs
+
+Shape = tuple[int, int, int, int]
+
+#: (linear_num_key_heads, linear_num_value_heads, linear_key_head_dim, linear_value_head_dim) of
+#: the catalog's Gated DeltaNet models: 16/16 (Qwen3.5-0.8B, 2B), 16/32 (Qwen3.5-4B, 9B) and
+#: 16/48 (Qwen3.8-27B). The kernels compile per head layout, not per hidden size.
+SHAPES: tuple[Shape, ...] = ((16, 16, 128, 128), (16, 32, 128, 128), (16, 48, 128, 128))
+
+#: Measured on an H100 (fla-core 0.6.0, Triton 3.9.0), cold, what compiles where:
+#: - every kernel, per head layout: about 2 minutes, and the state kernels again (about 35 s) with
+#:   the recurrent-state output transformers adds when the text config's ``use_cache`` is on (the
+#:   default, unless gradient checkpointing turns it off);
+#: - the q/k L2 norm, per ``ceil(tokens * key heads / 65536)``: about 20 s each. A micro-batch holds
+#:   at most 16,384 tokens (default_micro_batch_tokens) and every catalog model has 16 key heads,
+#:   so 1 to 4;
+#: - the gate cumsum, per number of rows and value heads: about 3 s each.
+#: The sequence length itself never recompiles.
+ROWS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32)
+L2NORM_TOKENS: tuple[int, ...] = (8192, 12288, 16384)
+
+
+Run = tuple[Shape, int, int, bool]
+
+
+def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
+    """(head layout, rows, tokens per row, use_cache) to run, most costly first, so a warm-up stopped
+    part way (a job arrived) has done what saves the most."""
+    runs = [(shape, 2, 512, use_cache) for shape in shapes for use_cache in (True, False)]
+    runs += [(shapes[0], 1, tokens, False) for tokens in L2NORM_TOKENS]
+    runs += [(shape, rows, 64, False) for shape in shapes for rows in ROWS if rows != 2]
+    return runs
+
+#: Bump to rewarm every worker when the warm-up itself changes.
+VERSION = 1
+
+_PACKAGES = ("torch", "triton", "fla-core", "transformers")
+_STOP_WAIT_S = 5.0
+
+
+def triton_cache_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Triton's kernel cache directory (``TRITON_CACHE_DIR``, else ``$TRITON_HOME/.triton/cache``,
+    else ``~/.triton/cache``); None when the home directory cannot be resolved."""
+    source = os.environ if env is None else env
+    raw = source.get("TRITON_CACHE_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    triton_home = source.get("TRITON_HOME", "").strip()
+    try:
+        base = Path(triton_home) if triton_home else Path.home()
+    except RuntimeError:
+        return None
+    return base / ".triton" / "cache"
+
+
+def cache_entries(cache_dir: Path | None) -> int | None:
+    """How many entries Triton's cache holds (one directory per compiled kernel); None if unreadable."""
+    if cache_dir is None:
+        return None
+    try:
+        return sum(1 for _ in cache_dir.iterdir()) if cache_dir.is_dir() else 0
+    except OSError:
+        return None
+
+
+def marker_name(gpu_name: str, versions: Mapping[str, str | None] | None = None) -> str:
+    """The marker a finished warm-up leaves in the cache: it names everything the compiled
+    kernels depend on, so a new image, GPU model or shape list warms again."""
+    if versions is None:
+        versions = {name: _version(name) for name in _PACKAGES}
+    key = json.dumps(
+        {"version": VERSION, "gpu": gpu_name, "packages": dict(versions), "passes": passes()},
+        sort_keys=True,
+    )
+    return f"grad-prewarm-{hashlib.sha256(key.encode()).hexdigest()[:16]}.done"
+
+
+def _version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def needed(gpu_name: str, env: Mapping[str, str] | None = None) -> bool:
+    """Whether this worker should warm up: fla-core is installed (the GPU image) and the cache
+    has no marker for this image and GPU."""
+    if _version("fla-core") is None:
+        return False
+    cache_dir = triton_cache_dir(env)
+    return cache_dir is not None and not (cache_dir / marker_name(gpu_name)).exists()
+
+
+def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -> None:
+    """Runs a two-layer Qwen3.5 text model (transformers' code, random weights: one Gated DeltaNet
+    layer, one attention layer) forward and backward as training does (bf16, right-padded rows),
+    for each run of ``runs`` (default: ``passes()``)."""
+    import torch
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    models: dict[Shape, Any] = {}
+    for shape, rows, tokens, use_cache in passes() if runs is None else runs:
+        if shape not in models:
+            key_heads, value_heads, key_dim, value_dim = shape
+            config = Qwen3_5TextConfig(
+                vocab_size=64,
+                hidden_size=hidden,
+                intermediate_size=hidden,
+                num_hidden_layers=2,
+                layer_types=["linear_attention", "full_attention"],  # a cache needs an attention layer
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=64,
+                linear_num_key_heads=key_heads,
+                linear_num_value_heads=value_heads,
+                linear_key_head_dim=key_dim,
+                linear_value_head_dim=value_dim,
+            )
+            models[shape] = Qwen3_5TextModel(config).to(device=device, dtype=dtype).train()
+        embeds = torch.randn(rows, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.ones(rows, tokens, device=device, dtype=torch.long)
+        mask[1:, tokens // 2 :] = 0  # right padding, as collate_packed pads rows
+        out = models[shape](inputs_embeds=embeds, attention_mask=mask, use_cache=use_cache)
+        out.last_hidden_state.float().square().mean().backward()
+        del embeds, mask, out
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def main() -> int:
+    """``python -m grad_trainer.prewarm GPU_NAME``: warm the kernels, then write the marker."""
+    logs.install()
+    gpu_name = sys.argv[1] if len(sys.argv) > 1 else ""
+    cache_dir = triton_cache_dir()
+    if cache_dir is None:
+        return 0
+    started = time.monotonic()
+    import torch
+
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        return 0
+    before = cache_entries(cache_dir) or 0
+    try:
+        warm(torch.device("cuda"))
+    except Exception:
+        logs.log("warn", "GPU kernel prewarm failed; the first training step compiles them instead", exc=True)
+        return 1
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / marker_name(gpu_name)).write_text(_now_iso())
+    logs.log(
+        "info",
+        f"prewarmed GPU kernels in {time.monotonic() - started:.0f} s",
+        duration_s=round(time.monotonic() - started, 1),
+        compiled=(cache_entries(cache_dir) or 0) - before,
+    )
+    return 0
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+class Prewarm:
+    """The background warm-up subprocess of an idle worker."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        self.process = process
+
+    @classmethod
+    def start(cls, gpu_name: str, env: Mapping[str, str] | None = None) -> "Prewarm | None":
+        """Starts the warm-up if this worker needs one (see ``needed``)."""
+        if not needed(gpu_name, env):
+            return None
+        process = subprocess.Popen(
+            [sys.executable, "-m", "grad_trainer.prewarm", gpu_name],
+            env=dict(os.environ if env is None else env),
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
+        )
+        logs.log("info", "prewarming GPU kernels in the background while waiting for a job", pid=process.pid)
+        return cls(process)
+
+    def stop(self) -> None:
+        """Stops a warm-up still running (a job was claimed, or the worker is exiting)."""
+        if self.process.poll() is not None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(_STOP_WAIT_S)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        logs.log("info", "stopped the GPU kernel prewarm; a job compiles whatever it had not")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
