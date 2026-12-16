@@ -199,13 +199,12 @@ async fn issue(
         sha: sha256.to_owned(),
         size,
     };
-    let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(15);
-    let expires_at = crate::tickets::timestamp(until)?;
-    let token = state
+    let (token, until) = state
         .uploads
         .signers
-        .sign(&state.store, "PUT", &grant, until.unix_timestamp())
+        .sign(&state.store, "PUT", &grant, 900)
         .await?;
+    let expires_at = crate::tickets::timestamp(until)?;
     Ok(
         json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
     )
@@ -327,11 +326,10 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
 }
 
 async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
-    let until = time::OffsetDateTime::now_utc().unix_timestamp() + seconds as i64;
-    let token = state
+    let (token, _) = state
         .uploads
         .signers
-        .sign(&state.store, "GET", &key, until)
+        .sign(&state.store, "GET", &key, seconds)
         .await?;
     let origin = state.public_url.as_deref().unwrap_or_default();
     Ok(format!("{origin}/objects/{token}"))
@@ -340,12 +338,21 @@ async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<Str
 #[cfg(test)]
 pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> String {
     let signers = transfer::Signers::default();
-    let until = time::OffsetDateTime::now_utc().unix_timestamp()
-        + crate::datasets::FOLD_INPUT_SECONDS as i64;
-    let token = signers.sign(store, "GET", &key, until).await.unwrap();
+    use base64::Engine;
+    let ttl = crate::datasets::FOLD_INPUT_SECONDS;
+    let (token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    assert!(!raw.windows(key.len()).any(|part| part == key.as_bytes()));
+    assert!(signers.sign(store, "GET", &key, ttl + 1).await.is_err());
+    assert!(signers
+        .sign(store, "GET", &"x".repeat(8192), ttl)
+        .await
+        .is_err());
     for i in 1..8192 {
         signers
-            .sign(store, "GET", &format!("parts/{i}"), until)
+            .sign(store, "GET", &format!("parts/{i}"), ttl)
             .await
             .unwrap();
     }
@@ -362,7 +369,16 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     assert!(transfer::open::<String>(store, "GET", &token[1..])
         .await
         .is_err());
-    token
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    signers.force_recheck().await;
+    let (new_token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    assert!(transfer::open::<String>(store, "GET", &token)
+        .await
+        .is_err());
+    new_token
 }
 
 pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {

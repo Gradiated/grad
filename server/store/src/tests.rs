@@ -100,6 +100,7 @@ async fn signer_migration_upgrades_all_preview_schemas() {
         let s = &db.store;
         s.migrate().await.unwrap();
         let client = s.client().await.unwrap();
+        client.batch_execute("DELETE FROM grad_schema_migrations WHERE version='0040'; ALTER TABLE grad_local_transfer_signers DROP COLUMN payload_key").await.unwrap();
         client
             .execute(
                 "UPDATE grad_schema_migrations SET version='0038', name=$1 WHERE version='0039'",
@@ -113,7 +114,13 @@ async fn signer_migration_upgrades_all_preview_schemas() {
             .as_secs() as i64
             + 900;
         if previous.is_empty() {
-            s.register_transfer_signer(&[1; 32], until).await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO grad_local_transfer_signers VALUES ($1,to_timestamp($2::bigint))",
+                    &[&&[1u8; 32][..], &until],
+                )
+                .await
+                .unwrap();
         } else {
             client
                 .batch_execute("DROP TABLE grad_local_transfer_signers")
@@ -125,14 +132,20 @@ async fn signer_migration_upgrades_all_preview_schemas() {
             s.ready().await,
             Err(StoreError::PendingMigrations)
         ));
-        assert_eq!(s.migrate().await.unwrap(), ["0039"]);
+        assert_eq!(s.migrate().await.unwrap(), ["0039", "0040"]);
         s.ready().await.unwrap();
         assert_eq!(
-            s.transfer_signer_valid(&[1; 32], until).await.unwrap(),
+            s.transfer_signer(&[1; 32])
+                .await
+                .unwrap()
+                .is_some_and(|r| r.payload_key.is_none()),
             previous.is_empty()
         );
-        s.register_transfer_signer(&[2; 32], until).await.unwrap();
-        assert!(s.transfer_signer_valid(&[2; 32], until).await.unwrap());
+        assert!(client.query_one("SELECT to_regclass('grad_local_transfers') IS NULL AND to_regclass('grad_local_transfer_key') IS NULL",&[]).await.unwrap().get::<_,bool>(0));
+        s.register_transfer_signer(&[2; 32], until, &[3; 32])
+            .await
+            .unwrap();
+        assert!(s.transfer_signer(&[2; 32]).await.unwrap().is_some());
         assert!(s.migrate().await.unwrap().is_empty());
         drop(client);
         db.cleanup().await;
