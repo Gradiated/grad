@@ -2406,6 +2406,105 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn bounded_auth_query_releases_only_slot() {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect_auth_lazy(&url, 1).unwrap();
+    let probe = || store.auth_query_opt::<i32, 0>("SELECT pg_backend_pid()".into(), []);
+    let pid: i32 = probe().await.unwrap().unwrap().get(0);
+    let setting = store
+        .auth_query_opt::<i32, 0>("SHOW statement_timeout".into(), [])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(setting.get::<_, &str>(0), "2500ms");
+    let idle = store
+        .auth_query_opt::<i32, 0>("SHOW idle_in_transaction_session_timeout".into(), [])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle.get::<_, &str>(0), "3s");
+    let stalled = store.auth_query_opt::<i32, 0>("SELECT pg_sleep(4)".into(), []);
+    assert!(matches!(stalled.await, Err(StoreError::Unavailable)));
+    assert_eq!(probe().await.unwrap().unwrap().get::<_, i32>(0), pid);
+
+    // Block a lookup on a transaction lock until the caller has disconnected.
+    let mut observer = Store::connect_lazy(&url).unwrap().client().await.unwrap();
+    let tx = observer.transaction().await.unwrap();
+    tx.query_one("SELECT pg_advisory_xact_lock($1, 0)", &[&pid])
+        .await
+        .unwrap();
+    let db = store.clone();
+    let caller = tokio::spawn(async move {
+        db.auth_query_opt("SELECT pg_advisory_xact_lock($1, 0)".into(), [pid])
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !tx
+            .query_one(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                &[&pid],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(store.pool.status().size, 1);
+    assert_eq!(store.pool.status().available, 0);
+    tx.rollback().await.unwrap();
+    let row = tokio::time::timeout(std::time::Duration::from_secs(2), probe())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), pid);
+
+    // Force the transport deadline before the database statement deadline.
+    let expired = store
+        .auth_query_with_deadline::<i32, 0>(
+            "SELECT pg_sleep(0.5)".into(),
+            [],
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+    assert!(matches!(expired, Err(StoreError::Unavailable)));
+    assert_eq!(store.pool.status().size, 0);
+    assert_ne!(probe().await.unwrap().unwrap().get::<_, i32>(0), pid);
+}
+
+#[test]
+fn bounded_pool_size() {
+    let url = "postgres://localhost/unused";
+    assert_eq!(
+        crate::Store::connect_lazy(url)
+            .unwrap()
+            .pool
+            .status()
+            .max_size,
+        10
+    );
+    assert_eq!(
+        crate::Store::connect_auth_lazy(url, 1)
+            .unwrap()
+            .pool
+            .status()
+            .max_size,
+        1
+    );
+    for size in [0, 11] {
+        assert!(crate::Store::connect_auth_lazy(url, size).is_err());
+    }
+}
+
 async fn request_fold(s: &Store, client: &mut deadpool_postgres::Client, id: &str) -> bool {
     let tx = client.transaction().await.unwrap();
     let queued = s.request_fold(&tx, id, false).await.unwrap();

@@ -121,7 +121,18 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
-        let pool = connection::pool(url)?;
+        Self::from_pool(connection::pool(url, 10)?)
+    }
+
+    /// Dedicated Cloud lookup pool. Never use this for jobs or transfers.
+    pub fn connect_auth_lazy(url: &str, max_size: usize) -> Result<Self, StoreError> {
+        if !(1..=10).contains(&max_size) {
+            return Err(StoreError::Configuration);
+        }
+        Self::from_pool(connection::pool(url, max_size)?)
+    }
+
+    fn from_pool(pool: Pool) -> Result<Self, StoreError> {
         // Leave capacity for health checks and ordinary requests even when
         // all transfer queries are waiting on stalled database connections.
         let slots = pool.status().max_size.saturating_sub(2).max(1);
@@ -156,6 +167,74 @@ impl Store {
 
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
+    }
+
+    /// Checkout before spawning so cancelled waiters never enqueue background work.
+    /// Once started, the task owns the slot through transaction cleanup even if
+    /// the HTTP request is cancelled.
+    pub async fn auth_query_opt<T, const N: usize>(
+        &self,
+        sql: String,
+        params: [T; N],
+    ) -> Result<Option<tokio_postgres::Row>, StoreError>
+    where
+        T: tokio_postgres::types::ToSql + Sync + Send + 'static,
+    {
+        self.auth_query_with_deadline(sql, params, std::time::Duration::from_secs(3))
+            .await
+    }
+
+    async fn auth_query_with_deadline<T, const N: usize>(
+        &self,
+        sql: String,
+        params: [T; N],
+        deadline: std::time::Duration,
+    ) -> Result<Option<tokio_postgres::Row>, StoreError>
+    where
+        T: tokio_postgres::types::ToSql + Sync + Send + 'static,
+    {
+        let client = self.client().await?;
+        tokio::spawn(async move {
+            let mut reusable = false;
+            let lookup = async {
+                // Install both limits in the BEGIN round trip. If the socket
+                // disappears before ROLLBACK, PostgreSQL releases idle locks.
+                client
+                    .batch_execute(
+                        "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3s';
+                     SET LOCAL statement_timeout = '2500ms'",
+                    )
+                    .await?;
+                let args = params
+                    .each_ref()
+                    .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
+                let result = client.query_opt(&sql, &args).await;
+                // Preserve query errors even if cleanup also fails.
+                let cleanup = client.batch_execute("ROLLBACK").await;
+                reusable = cleanup.is_ok();
+                let row = result?;
+                cleanup?;
+                Ok::<_, tokio_postgres::Error>(row)
+            };
+            let result = tokio::time::timeout(deadline, lookup).await;
+            if !reusable {
+                drop(Client::take(client));
+            }
+            match result {
+                Ok(Ok(row)) => Ok(row),
+                Ok(Err(err)) => {
+                    let code = err.code().map_or("transport", |code| code.code());
+                    eprintln!("Cloud auth lookup failed ({code})");
+                    Err(StoreError::Unavailable)
+                }
+                Err(_) => {
+                    eprintln!("Cloud auth lookup deadline exceeded");
+                    Err(StoreError::Unavailable)
+                }
+            }
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
     }
 
     /// Readiness follows durable storage. A Valkey outage degrades live
