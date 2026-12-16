@@ -157,9 +157,7 @@ async fn claim(
                     "trainer" => {
                         s.store.trainer_complete(id, &outcome).await?;
                     }
-                    "dataset" => {
-                        s.store.fold_complete(id, &outcome).await?;
-                    }
+                    "dataset" => s.store.fold_unclaim(id, &outcome).await?,
                     _ => (),
                 }
                 return Err(error);
