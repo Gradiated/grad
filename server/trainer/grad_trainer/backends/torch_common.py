@@ -193,14 +193,19 @@ def parameter_count(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def default_micro_batch_tokens(model: torch.nn.Module) -> int:
-    """Tokens per forward/backward chunk at the defaults, by base model size (measured on 80 GB)."""
-    billions = parameter_count(model) / 1e9
+def default_micro_batch_tokens_for_params(param_count: int) -> int:
+    """Tokens per forward/backward chunk at the defaults, by base parameter count (measured on 80 GB)."""
+    billions = param_count / 1e9
     if billions <= 16:
         return 16384
     if billions <= 24:
         return 8192
     return 4096
+
+
+def default_micro_batch_tokens(model: torch.nn.Module) -> int:
+    """Tokens per forward/backward chunk at the defaults, by base model size (measured on 80 GB)."""
+    return default_micro_batch_tokens_for_params(parameter_count(model))
 
 
 # -- varlen attention -----------------------------------------------------------------------
@@ -343,11 +348,22 @@ def multimodal_projector_modules(model: Any, decoder: str | None = None) -> list
     return sorted(out)
 
 
+def targets_have_projector_submodules(targets: Iterable[str]) -> bool:
+    """Heuristic check for multimodal projector/merger target names without loading model weights."""
+    return any(
+        part in MULTIMODAL_PROJECTOR_SUBMODULES
+        for t in targets
+        for part in str(t).split(".")
+    )
+
+
 def adapter_has_projector_targets(model: Any, targets: Iterable[str]) -> bool:
     """Whether ``targets`` includes any multimodal projector/merger module of ``model``."""
     target_set = {str(t) for t in targets}
     if not target_set:
         return False
+    if model is None:
+        return targets_have_projector_submodules(target_set)
     return bool(target_set & set(multimodal_projector_modules(model)))
 
 
@@ -420,16 +436,14 @@ def language_model_prefix(model: Any) -> str:
     return next(name for name, module in model.named_modules() if module is decoder)
 
 
-def load_lora(
-    model: Any, adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, gradient_checkpointing: bool = False
-) -> tuple[Any, dict[str, Any]]:
-    """Continued training: load a saved PEFT LoRA adapter onto its base model, trainable.
+def validate_lora_adapter_dir(
+    adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, *, model: Any = None
+) -> dict[str, Any]:
+    """Validate an adapter directory's ``adapter_config.json`` against ``adapter`` and ``resolved``.
 
-    Returns the model and the adapter's LoRA settings (rank, alpha, target modules and
-    train_multimodal_projector).
+    Works with ``model=None`` so ``sample_only`` vLLM sessions can validate a starting adapter
+    before deciding whether PyTorch weights need to be loaded.
     """
-    from peft import PeftModel
-
     try:
         config = json.loads((adapter_dir / "adapter_config.json").read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -453,16 +467,30 @@ def load_lora(
             f"The starting adapter has train_multimodal_projector={has_projector}, "
             f"not {bool(adapter['train_multimodal_projector'])}."
         )
+    return {
+        **expected,
+        "target_modules": saved_targets,
+        "train_multimodal_projector": has_projector,
+    }
+
+
+def load_lora(
+    model: Any, adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, gradient_checkpointing: bool = False
+) -> tuple[Any, dict[str, Any]]:
+    """Continued training: load a saved PEFT LoRA adapter onto its base model, trainable.
+
+    Returns the model and the adapter's LoRA settings (rank, alpha, target modules and
+    train_multimodal_projector).
+    """
+    from peft import PeftModel
+
+    resolved_lora = validate_lora_adapter_dir(adapter_dir, adapter, resolved, model=model)
     if gradient_checkpointing:
         _enable_gradient_checkpointing(model)
     peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
     if gradient_checkpointing:
         peft_model.train()
-    return peft_model, {
-        **expected,
-        "target_modules": saved_targets,
-        "train_multimodal_projector": has_projector,
-    }
+    return peft_model, resolved_lora
 
 
 def use_gradient_checkpointing(spec: TrainSpec, device: torch.device) -> bool:

@@ -956,7 +956,7 @@ def collapse_mm_placeholders(
     """
     if not prompt_tokens or processor is None:
         return [int(t) for t in prompt_tokens]
-    cfg = getattr(lm, "config", None) if lm is not None else None
+    cfg = getattr(lm, "config", lm) if lm is not None else None
 
     def _opt_id(attr: str) -> int | None:
         val = getattr(processor, attr, None)

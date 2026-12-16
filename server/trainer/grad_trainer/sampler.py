@@ -226,6 +226,8 @@ class HFSampler:
         from .engine import OpAborted
 
         e = self.engine
+        if hasattr(e, "ensure_torch_model"):
+            e.ensure_torch_model()
         if not items:
             with e._weights(weights):
                 return []
@@ -512,9 +514,20 @@ def _allowed_vllm_archs() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _model_config(engine: LoraEngine) -> Any:
+    if getattr(engine, "lm", None) is not None:
+        return engine.lm.config
+    return getattr(engine, "model_config", None)
+
+
 def _model_architectures(engine: LoraEngine) -> list[str]:
-    archs = list(getattr(engine.lm.config, "architectures", None) or [])
-    return [str(a) for a in archs] if archs else [type(engine.lm).__name__]
+    cfg = _model_config(engine)
+    archs = list(getattr(cfg, "architectures", None) or [])
+    if archs:
+        return [str(a) for a in archs]
+    if getattr(engine, "lm", None) is not None:
+        return [type(engine.lm).__name__]
+    return [type(cfg).__name__ if cfg is not None else "unknown"]
 
 
 def _vllm_max_model_len(
@@ -528,6 +541,7 @@ def _vllm_max_model_len(
     """Return vLLM ``max_model_len`` from the model/engine context limit, capped to what fits
     in the GPU's vLLM KV-cache budget when VRAM info is available, and respecting an explicit
     ``GRAD_VLLM_MAX_MODEL_LEN`` override if set."""
+    cfg = _model_config(engine)
     raw = os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip()
     if raw:
         try:
@@ -536,13 +550,13 @@ def _vllm_max_model_len(
             raise RecipeConfigError(f"GRAD_VLLM_MAX_MODEL_LEN must be a positive integer, not {raw!r}.") from exc
         if override < 1:
             raise RecipeConfigError(f"GRAD_VLLM_MAX_MODEL_LEN must be >= 1, not {override}.")
-        model_pos = tc.text_max_len(engine.lm.config, override, cap=override)
+        model_pos = tc.text_max_len(cfg, override, cap=override)
         return min(model_pos, override)
-    model_pos = tc.text_max_len(engine.lm.config, None)
+    model_pos = tc.text_max_len(cfg, None)
     limit = min(int(engine.max_len), model_pos)
     if total_vram > 0 and gpu_memory_utilization > 0.0:
         est_base = _estimate_base_bytes(engine) if base_bytes is None else base_bytes
-        est_kv = _estimate_kv_bytes_per_token(engine.lm.config) if kv_per_tok is None else kv_per_tok
+        est_kv = _estimate_kv_bytes_per_token(cfg) if kv_per_tok is None else kv_per_tok
         vllm_budget = int(total_vram * gpu_memory_utilization)
         kv_budget = int((vllm_budget - est_base - _VLLM_OVERHEAD_BYTES) * _VLLM_KV_SAFETY_FACTOR)
         if est_kv > 0:
@@ -703,12 +717,42 @@ def _cuda_memory_bytes(device: torch.device) -> tuple[int, int]:
     return total, int(free)
 
 
+def _estimate_base_bytes_from_path(model_path: Path, config: Any = None) -> int:
+    """Estimate bf16 base-model weight bytes from checkpoint files on disk without loading weights."""
+    total = 0
+    index_path = model_path / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            meta = json.loads(index_path.read_text()).get("metadata") or {}
+            raw = int(meta.get("total_size") or 0)
+            if raw > 0:
+                total = raw
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    if total <= 0 and model_path.is_dir():
+        st_files = list(model_path.glob("*.safetensors"))
+        if st_files:
+            total = sum(p.stat().st_size for p in st_files if p.is_file())
+        else:
+            bin_files = list(model_path.glob("*.bin"))
+            total = sum(p.stat().st_size for p in bin_files if p.is_file())
+    if total > 0 and config is not None:
+        dtype_str = str(getattr(config, "dtype", None) or getattr(config, "torch_dtype", None) or "").lower()
+        if "float32" in dtype_str or dtype_str == "fp32":
+            total //= 2
+    return total
+
+
 def _estimate_base_bytes(engine: LoraEngine) -> int:
-    params_fn = getattr(engine.lm, "parameters", None)
-    if not callable(params_fn):
-        return 0
-    frozen = sum(p.numel() * 2 for p in params_fn() if not p.requires_grad)
-    return frozen if frozen > 0 else sum(p.numel() * 2 for p in params_fn())
+    if getattr(engine, "lm", None) is not None:
+        params_fn = getattr(engine.lm, "parameters", None)
+        if callable(params_fn):
+            frozen = sum(p.numel() * 2 for p in params_fn() if not p.requires_grad)
+            return frozen if frozen > 0 else sum(p.numel() * 2 for p in params_fn())
+    resolved = getattr(engine, "resolved", None)
+    if resolved is not None and getattr(resolved, "path", None) is not None:
+        return _estimate_base_bytes_from_path(Path(resolved.path), _model_config(engine))
+    return 0
 
 
 def _positive_int(obj: Any, name: str) -> int | None:
@@ -767,11 +811,18 @@ def _select_memory_mode(
     kv_per_tok: int,
     avail_host_ram: int | None,
     sample_only: bool = False,
+    model_resident: bool = True,
 ) -> tuple[str | None, float, str]:
     """Return ``(memory_mode, gpu_memory_utilization, reason)`` per §3.1 auto-policy."""
     min_kv_bytes = max(4 * _GiB, min(8 * _GiB, 32768 * kv_per_tok))
     min_vllm_bytes = base_bytes + 3 * _GiB + min_kv_bytes
-    if sample_only:
+    if sample_only and not model_resident:
+        train_delta_est = 0
+        train_peak_est = 0
+        headroom = 2 * _GiB
+        coresident_cap = 0.90
+        sleep_cap = 0.90
+    elif sample_only:
         train_delta_est = 0
         train_peak_est = base_bytes
         headroom = 2 * _GiB
@@ -845,7 +896,9 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
         return None, f"unable to query CUDA memory: {exc}"
 
     base_bytes = _estimate_base_bytes(engine)
-    kv_per_tok = _estimate_kv_bytes_per_token(engine.lm.config)
+    if base_bytes <= 0 and getattr(engine, "model", None) is None:
+        return None, "unable to estimate base model weights from the checkpoint"
+    kv_per_tok = _estimate_kv_bytes_per_token(_model_config(engine))
     avail_ram = _available_host_ram_bytes()
     memory_mode, util, reason = _select_memory_mode(
         total_vram=total_vram,
@@ -854,6 +907,7 @@ def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
         kv_per_tok=kv_per_tok,
         avail_host_ram=avail_ram,
         sample_only=getattr(engine, "sample_only", False),
+        model_resident=getattr(engine, "model", None) is not None,
     )
     if memory_mode is None:
         return None, reason
@@ -932,6 +986,7 @@ class VLLMSampler:
         self._external_loras: dict[str, tuple[int, Path]] = {}
         self._current_lora: tuple[int, int, Path] | None = None  # (weights_version, lora_id, path)
         self._initial_lora: tuple[int, int, Path] | None = None  # (initial_version, lora_id, path)
+        self._static_adapter_lora: tuple[int, Path] | None = None  # (lora_id, initial_adapter_dir) when model is None
         self._finalizer: weakref.finalize | None = None
 
     @property
@@ -1060,7 +1115,19 @@ class VLLMSampler:
             lid = self._next_id()
             self._external_loras[weights] = (lid, ext_path)
             return {"id": lid, "name": f"ext-{lid}", "path": str(ext_path)}
-        if not self.engine.params or weights == "base":
+        if weights == "base":
+            return None
+        if getattr(self.engine, "model", None) is None:
+            init_dir = getattr(self.engine, "_initial_adapter_dir", None)
+            if init_dir is None:
+                return None
+            if self._static_adapter_lora is not None and self._static_adapter_lora[1] == init_dir:
+                lid, path = self._static_adapter_lora
+                return {"id": lid, "name": f"initial-{lid}", "path": str(path)}
+            lid = self._next_id()
+            self._static_adapter_lora = (lid, init_dir)
+            return {"id": lid, "name": f"initial-{lid}", "path": str(init_dir)}
+        if not self.engine.params:
             return None
         if weights == "initial":
             if getattr(self.engine, "sample_only", False):
@@ -1161,6 +1228,7 @@ class VLLMSampler:
         self._external_loras.clear()
         self._current_lora = None
         self._initial_lora = None
+        self._static_adapter_lora = None
 
     def _rpc(self, msg: dict[str, Any]) -> dict[str, Any]:
         sock = self._sock
@@ -1326,6 +1394,8 @@ class VLLMSampler:
                 fallback="hf",
                 memory_mode=self.memory_mode,
             )
+            if hasattr(self.engine, "ensure_torch_model"):
+                self.engine.ensure_torch_model(replan_sampler=False)
             self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
             self._fallback = HFSampler(self.engine)
             return False
@@ -1404,8 +1474,12 @@ class VLLMSampler:
                 raise RecipeConfigError(
                     f"Hot-swap adapter '{weights}' targets multimodal projector layers and cannot run under GRAD_SAMPLER=vllm."
                 )
-            # Run this call in-process on HFSampler without tearing down the warm vLLM worker.
-            self.on_train_start()
+            # Run this call in-process on HFSampler without tearing down the warm vLLM worker
+            # when PyTorch weights are already resident; otherwise release vLLM first to free VRAM.
+            if getattr(self.engine, "model", None) is None:
+                self._cleanup_worker(graceful=True)
+            else:
+                self.on_train_start()
             hf = HFSampler(self.engine)
             if on_chunk is not None:
                 return hf.sample_many(items, weights=weights, abort=abort, on_chunk=on_chunk)
@@ -1465,7 +1539,6 @@ class VLLMSampler:
 
         if not active_items:
             return results
-
         def _run_hf_overflow(overflow: list[tuple[int, SampleItem]], limit_used: int | None) -> None:
             if not overflow:
                 return
@@ -1490,12 +1563,12 @@ class VLLMSampler:
                     est_kv = (
                         self._kv_per_tok
                         if self._kv_per_tok is not None
-                        else _estimate_kv_bytes_per_token(self.engine.lm.config)
+                        else _estimate_kv_bytes_per_token(_model_config(self.engine))
                     )
                     max_need_tokens = max(len(it.prompt_tokens) + it.max_tokens for _, it in overflow)
                     need_vram = max_need_tokens * est_kv + 4 * _GiB
-                    stop_worker = False
-                    if self.engine.device.type == "cuda":
+                    stop_worker = getattr(self.engine, "model", None) is None
+                    if not stop_worker and self.engine.device.type == "cuda":
                         try:
                             _, free_vram = _cuda_memory_bytes(self.engine.device)
                             stop_worker = free_vram < need_vram
@@ -1520,6 +1593,8 @@ class VLLMSampler:
                     on_chunk([{**c, "index": local_to_global.get(int(c["index"]), int(c["index"]))} for c in chunks])
 
                 hf_cb = _remap_chunks
+            if getattr(self.engine, "model", None) is None:
+                self.engine.ensure_torch_model()
             saved_batch_tokens = self.engine.sample_batch_tokens
             # In coresident mode the warm vLLM worker stays loaded alongside HF; chunk overflow
             # one prompt at a time (bounded by _hf_sample_batch_tokens) so HF never over-batches.
@@ -1648,7 +1723,11 @@ class VLLMSampler:
                 prompt_tokens = list(item.prompt_tokens)
                 wire_entry: dict[str, Any] = {
                     "prompt_tokens": (
-                        collapse_mm_placeholders(prompt_tokens, self.engine.processor, self.engine.lm)
+                        collapse_mm_placeholders(
+                            prompt_tokens,
+                            self.engine.processor,
+                            self.engine.lm if self.engine.lm is not None else _model_config(self.engine),
+                        )
                         if item.media
                         else prompt_tokens
                     ),
@@ -1732,6 +1811,7 @@ class VLLMSampler:
                     )
                     self._cleanup_worker(graceful=False)
                     self.engine.sample_batch_tokens = self._hf_sample_batch_tokens
+                    self.engine.ensure_torch_model(replan_sampler=False)
                     self._fallback = HFSampler(self.engine)
                     if rng is not None:
                         tc.set_rng_state(rng)
