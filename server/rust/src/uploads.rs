@@ -49,16 +49,11 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(root: PathBuf, local: bool) -> std::io::Result<Self> {
-        let transfer_keys = if local {
-            Some(Arc::new(transfer::load(&root.join(".grad-private"))?))
-        } else {
-            None
-        };
-        Ok(Self {
+    pub fn new(root: PathBuf, local_key: Option<&[u8; 32]>) -> Self {
+        Self {
             directory: root.join("uploads"),
-            transfer_keys,
-        })
+            transfer_keys: local_key.map(|key| Arc::new(transfer::keys(key))),
+        }
     }
 
     fn transfer_keys(&self) -> Result<&transfer::TransferKeys> {
@@ -384,50 +379,11 @@ mod transfer {
         pub(super) download: Aes256Gcm,
     }
 
-    // Only replicas sharing the local volume serve these grants. Publish a
-    // fully written private file once, even when several replicas start at once.
-    pub(super) fn load(directory: &std::path::Path) -> std::io::Result<TransferKeys> {
-        use std::io::{Error, ErrorKind, Write};
-        use zeroize::Zeroizing;
-        std::fs::create_dir_all(directory)?;
-        let path = directory.join("transfer-key");
-        if !path.try_exists()? {
-            let mut tmp = NamedTempFile::new_in(directory)?;
-            let mut random = Zeroizing::new([0u8; 32]);
-            getrandom::fill(&mut *random)
-                .map_err(|_| Error::other("transfer key generation failed"))?;
-            tmp.write_all(&*random)?;
-            tmp.as_file().sync_all()?;
-            if let Err(e) = tmp.persist_noclobber(&path) {
-                if e.error.kind() != ErrorKind::AlreadyExists {
-                    return Err(e.error);
-                }
-            }
+    pub(super) fn keys(key: &[u8; 32]) -> TransferKeys {
+        TransferKeys {
+            upload: cipher(key),
+            download: download_key(key),
         }
-        let mut key = Zeroizing::new([0u8; 32]);
-        let mut file = std::fs::File::open(path)?;
-        let meta = file.metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    "local transfer key must be owner-only",
-                ));
-            }
-        }
-        if !meta.is_file() || meta.len() != 32 {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "invalid local transfer key",
-            ));
-        }
-        file.read_exact(&mut *key)?;
-        Ok(TransferKeys {
-            upload: cipher(&key),
-            download: download_key(&key),
-        })
     }
 
     fn download_key(key: &[u8; 32]) -> Aes256Gcm {
@@ -488,18 +444,16 @@ mod transfer {
         assert!(decrypt::<String>(&key, &expired).is_err());
     }
     #[test]
-    fn replicas_share_transfer_keys_only_on_the_same_volume() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let first = load(dir.path()).unwrap();
+    fn replicas_share_transfer_keys_only_with_the_same_database_key() {
+        let first = keys(&[7; 32]);
         let until = OffsetDateTime::now_utc() + time::Duration::days(7);
         let (token, _) = seal(&first.download, &"part", until).unwrap();
-        let restarted = load(dir.path()).unwrap();
+        let restarted = keys(&[7; 32]);
         assert_eq!(
             decrypt::<String>(&restarted.download, &token).unwrap(),
             "part"
         );
-        assert!(decrypt::<String>(&load(other.path()).unwrap().download, &token).is_err());
+        assert!(decrypt::<String>(&keys(&[8; 32]).download, &token).is_err());
         let ticket = Ticket {
             key: "test".into(),
             sha: "a".repeat(64),

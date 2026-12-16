@@ -51,6 +51,19 @@ impl S3Clients {
     }
 }
 impl Store {
+    pub async fn local_transfer_key(&self) -> Result<[u8; 32], StoreError> {
+        self.client()
+            .await?
+            .query_one(
+                "SELECT material FROM grad_local_transfer_key WHERE singleton",
+                &[],
+            )
+            .await?
+            .try_get::<_, &[u8]>(0)?
+            .try_into()
+            .map_err(|_| StoreError::Configuration)
+    }
+
     pub fn objects(&self) -> Result<&Objects, StoreError> {
         self.objects.as_ref().ok_or(StoreError::Storage)
     }
@@ -98,16 +111,7 @@ impl Objects {
         if key.is_empty() || key.starts_with('/') || key.contains('\\') {
             return Err(StoreError::InvalidRecord);
         }
-        let path = Path::parse(key).map_err(|_| StoreError::InvalidRecord)?;
-        if path
-            .as_ref()
-            .split('/')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".grad-private"))
-        {
-            return Err(StoreError::InvalidRecord);
-        }
-        Ok(path)
+        Path::parse(key).map_err(|_| StoreError::InvalidRecord)
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         Ok(self
@@ -234,10 +238,6 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn private_transfer_state_is_not_an_object() {
-        assert!(Objects::path(".grad-private/transfer-key").is_err());
-    }
     #[tokio::test]
     async fn presigned_links_use_the_callers_endpoint() {
         let b = AmazonS3Builder::new()
