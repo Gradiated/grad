@@ -1397,19 +1397,19 @@ class TrainerWorker:
                 state.step_seconds = took if state.step_seconds is None else 0.7 * state.step_seconds + 0.3 * took
             state.last_step_at = now
             state.step = int(metric.get("step") or state.step)
-            if state.handed_back or state.lease_lost:  # not ours any more: no final eval or export
+            stop = state.stop.is_set()
+            if state.handed_back or state.lease_lost:
                 raise LeaseLost()
-            reported = False
+            if stop and state.reclaim_deadline is None:
+                return True
+            stop = self._report_step(state, trackers, metric)
+            # A heartbeat can revoke the lease during the progress POST.
+            # Returning a normal stop would let the recipe evaluate and export.
+            if state.handed_back or state.lease_lost:
+                raise LeaseLost()
             if state.reclaim_deadline is None:
-                if state.stop.is_set():
-                    return True
-                stop = self._report_step(state, trackers, metric)
-                if state.reclaim_deadline is None:  # (a notice may land during the report)
-                    return stop
-                reported = True
+                return stop
             # Compute is being reclaimed: keep this step (billed), then save it if there's time.
-            if not reported:
-                self._report_step(state, trackers, metric)
             if time.monotonic() + (state.checkpoint_seconds or 0.0) <= state.reclaim_deadline:
                 state.emergency = True
                 self._note(

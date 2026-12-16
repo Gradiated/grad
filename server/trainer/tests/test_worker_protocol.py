@@ -334,6 +334,29 @@ class WorkerProtocolTests(unittest.TestCase):
         # The run stops at the next step: no final eval or export for another attempt's job.
         self.assertEqual(runner.exports, 0)
 
+    def test_lease_lost_during_progress_skips_export(self) -> None:
+        reporting = threading.Event()
+
+        def progress(_: int) -> dict[str, Any]:
+            # Hold the first step report until the heartbeat revokes this attempt.
+            state = worker._current
+            assert state is not None
+            reporting.set()
+            state.stop.wait(5)
+            return {}
+
+        srv = self.server(
+            jobs=[train_job()],
+            progress_reply=progress,
+            heartbeat_reply=lambda _: (409, {}) if reporting.is_set() else (200, {}),
+        )
+        runner = StubRunner(steps=1, checkpoint_at=None)
+        worker = self.worker(srv, runner)
+        worker.background_report_max_step_s = 0.0
+        self.assertEqual(worker.run_once(), {"job_id": "run_1", "status": "lease_lost"})
+        self.assertEqual(runner.exports, 0)
+        self.assertEqual(srv.bodies("complete"), [])
+
     def _run_until_progress(self, worker: TrainerWorker, srv: FakeProtocolServer, n: int) -> tuple[threading.Thread, dict]:
         out: dict = {}
         thread = threading.Thread(target=lambda: out.setdefault("result", worker.run_once()))
