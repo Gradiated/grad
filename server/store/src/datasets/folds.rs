@@ -99,6 +99,12 @@ pub(crate) struct FoldInput {
     bucket_bits: i32,
 }
 
+enum Window {
+    Nothing,
+    Unsupported,
+    Input(Box<FoldInput>),
+}
+
 /// A major fold's bucket bits for `rows` rows.
 pub(crate) fn split_bits(rows: i64) -> i32 {
     if rows <= SPLIT_ROWS {
@@ -277,6 +283,22 @@ impl Store {
         tx: &Transaction<'_>,
         dataset: &str,
     ) -> Result<Option<FoldInput>> {
+        Ok(match self.fold_window(tx, dataset).await? {
+            Window::Input(input) => Some(*input),
+            Window::Nothing | Window::Unsupported => None,
+        })
+    }
+
+    /// Whether the dataset's pending versions hold a part that no fold reads
+    /// (JSONL, written before Parquet datasets).
+    pub(crate) async fn fold_blocked(&self, tx: &Transaction<'_>, dataset: &str) -> Result<bool> {
+        Ok(matches!(
+            self.fold_window(tx, dataset).await?,
+            Window::Unsupported
+        ))
+    }
+
+    async fn fold_window(&self, tx: &Transaction<'_>, dataset: &str) -> Result<Window> {
         let Some(row) = tx
             .query_opt(
                 "SELECT workspace_id,version FROM grad_datasets WHERE id=$1",
@@ -284,11 +306,11 @@ impl Store {
             )
             .await?
         else {
-            return Ok(None);
+            return Ok(Window::Nothing);
         };
         let head: i32 = row.try_get(1)?;
         if head == 0 {
-            return Ok(None);
+            return Ok(Window::Nothing);
         }
         // A version committed without a state row becomes pending, so a fold can make it ready.
         tx.execute(
@@ -309,7 +331,7 @@ impl Store {
             None => (0, None, None),
         };
         if ready >= head {
-            return Ok(None);
+            return Ok(Window::Nothing);
         }
         let mut base = load_fold(tx, base).await?;
         let mut delta = load_fold(tx, delta).await?;
@@ -330,7 +352,7 @@ impl Store {
             )
             .await?;
         if rows.iter().any(|r| !r.get::<_, bool>(5)) {
-            return Ok(None);
+            return Ok(Window::Unsupported);
         }
         let mut parts = rows
             .into_iter()
@@ -359,7 +381,7 @@ impl Store {
             .min(SETTINGS.max_chunk_rows);
         let version = chunk_end(&parts, head, max_rows, SETTINGS.max_parts).max(floor);
         parts.retain(|p| p.version <= version);
-        Ok(Some(FoldInput {
+        Ok(Window::Input(Box::new(FoldInput {
             dataset_id: dataset.into(),
             workspace_id: row.try_get(0)?,
             version,
@@ -370,7 +392,7 @@ impl Store {
             parts,
             mode: String::new(),
             bucket_bits: 0,
-        }))
+        })))
     }
 
     /// Queues a fold of the dataset's pending versions unless one is queued or
@@ -458,6 +480,56 @@ impl Store {
         )
         .await?;
         Ok(true)
+    }
+
+    /// The dataset for a reader of its latest version. A small dataset (no
+    /// base yet: its folds take seconds) waits up to `wait` for a fold already
+    /// queued or running, so a read right after an import sees it. A large one
+    /// serves its last ready version at once. A read never queues a fold.
+    pub async fn settled_dataset(
+        &self,
+        ws: &str,
+        reference: &str,
+        wait: std::time::Duration,
+    ) -> Result<Option<Value>> {
+        let Some(dataset) = self.dataset(ws, reference).await? else {
+            return Ok(None);
+        };
+        let head = dataset["version"].as_i64().unwrap_or_default();
+        if dataset["ready_version"].as_i64() >= Some(head) {
+            return Ok(Some(dataset));
+        }
+        let id = text(&dataset, "id")?.to_owned();
+        let waits: bool = self
+            .client()
+            .await?
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
+                   AND status IN ('queued','running') AND payload->>'dataset_id'=$1)
+                 AND NOT EXISTS(SELECT 1 FROM grad_dataset_versions v JOIN grad_datasets d ON d.id=v.dataset_id
+                   WHERE d.id=$1 AND v.version=d.ready_version AND v.base_fold IS NOT NULL)",
+                &[&id],
+            )
+            .await?
+            .try_get(0)?;
+        let deadline = tokio::time::Instant::now() + wait;
+        while waits && tokio::time::Instant::now() < deadline {
+            let ready: i32 = self
+                .client()
+                .await?
+                .query_one(
+                    "SELECT ready_version FROM grad_datasets WHERE id=$1",
+                    &[&id],
+                )
+                .await?
+                .try_get(0)?;
+            if i64::from(ready) >= head {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Read it again either way: a fold may have finished since the first read.
+        self.dataset(ws, &id).await
     }
 
     /// Leases a fold to a dataset worker with its input as storage keys; the

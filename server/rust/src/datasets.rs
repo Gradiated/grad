@@ -112,10 +112,23 @@ pub(super) async fn get(
     Ok(crate::console::Resource::Dataset.json(
         state
             .store
-            .dataset(ws, &name)
+            .settled_dataset(ws, &name, read_wait())
             .await?
             .ok_or_else(|| missing(&name))?,
     ))
+}
+
+/// How long a read of a small dataset's latest version waits for its fold.
+fn read_wait() -> std::time::Duration {
+    static WAIT: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
+        let seconds = std::env::var("GRAD_DATASET_READ_WAIT_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|s| (0. ..=60.).contains(s))
+            .unwrap_or(10.);
+        std::time::Duration::from_secs_f64(seconds)
+    });
+    *WAIT
 }
 
 #[derive(Deserialize)]

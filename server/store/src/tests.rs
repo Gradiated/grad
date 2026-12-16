@@ -592,6 +592,124 @@ async fn snapshots_merge_score_patches_and_export_the_pinned_version() {
     db.cleanup().await;
 }
 
+/// Runs the queued fold as a worker would, reporting `records` visible records.
+async fn fold_as_worker(s: &Store, rows: &[Value], records: usize) -> Value {
+    let claim = json!({"worker_id":"folder","worker_key":"key","lease_seconds":60});
+    let job = s.claim_fold(&claim).await.unwrap().expect("a queued fold");
+    let id = job["id"].as_str().unwrap();
+    let attempt = job["attempt"].as_i64().unwrap();
+    let ws = job["dataset_job"]["workspace_id"].as_str().unwrap();
+    let bytes = segments::encode(rows, false).unwrap();
+    let sha = blobs::hash(&bytes);
+    let key = crate::queue::job_blob(ws, id, attempt as i32, &sha);
+    s.objects().unwrap().put(&key, bytes).await.unwrap();
+    let file = json!({"upload_id":sha,"bucket":0,"ordinal":0,"rows":rows.len(),"records":records,
+        "min_ts":null,"max_ts":null});
+    let done = json!({"worker_id":"folder","worker_key":"key","attempt":attempt,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":rows.len(),"records":records,"files":[file]}});
+    s.fold_complete(id, &done).await.unwrap()
+}
+
+#[tokio::test]
+async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "big", &json!({})).await.unwrap();
+    let existing = [
+        json!({"id":"one","prompt":"a"}),
+        json!({"id":"two","prompt":"b"}),
+    ];
+    s.append_records("a", "big", &existing, None).await.unwrap();
+    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let job = s.queue_import("a", &payload, None).await.unwrap();
+    let id = job["id"].as_str().unwrap();
+    let mut request = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
+    s.claim_import(&request).await.unwrap().unwrap();
+    request["attempt"] = json!(1);
+    let rows = vec![
+        json!({"id":"two","prompt":"c"}),
+        json!({"id":"three","prompt":"d"}),
+    ];
+    let bytes = segments::encode(&rows, false).unwrap();
+    let sha = blobs::hash(&bytes);
+    let key = crate::queue::job_blob("a", id, 1, &sha);
+    s.objects().unwrap().put(&key, bytes).await.unwrap();
+    let mut part = request.clone();
+    for (k, v) in [
+        ("seq", json!(0)),
+        ("sha256", json!(sha)),
+        ("upload_id", json!(sha)),
+        ("count", json!(2)),
+        ("records", json!(2)),
+    ] {
+        part[k] = v;
+    }
+    s.import_part(id, &part).await.unwrap();
+    // Completing reads no object: neither the existing parts nor the new one.
+    for entry in std::fs::read_dir(db.blobs.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    request["status"] = json!("completed");
+    let result = s.import_complete(id, &request).await.unwrap();
+    assert_eq!(result["import"]["dataset_version"], 2);
+    let dataset = s.dataset("a", "big").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            dataset["version"].as_i64(),
+            dataset["ready_version"].as_i64()
+        ),
+        (Some(2), Some(1))
+    );
+    let versions = s.versions("a", "big", &RunQuery::default()).await.unwrap();
+    assert_eq!(versions["data"][0]["state"], "pending");
+    let client = s.client().await.unwrap();
+    let queued = "SELECT count(*) FROM grad_jobs WHERE kind='dataset' AND status='queued' AND payload->>'op'='fold'";
+    assert_eq!(
+        client
+            .query_one(queued, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    // A small dataset's read waits (bounded) for that fold, then serves the last ready version.
+    let started = std::time::Instant::now();
+    let read = s
+        .settled_dataset("a", "big", std::time::Duration::from_millis(300))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+    assert_eq!(read["ready_version"], 1);
+
+    let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
+    assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
+    let dataset = s.dataset("a", "big").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            dataset["ready_version"].as_i64(),
+            dataset["record_count"].as_i64()
+        ),
+        (Some(2), Some(3))
+    );
+    let plan = s
+        .folded_plan("a", ds["id"].as_str().unwrap(), 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan["record_count"], 3);
+    drop(client);
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     let Some(db) = Database::new().await else {
@@ -641,6 +759,14 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     request["status"] = json!("completed");
     let result = s.import_complete(id, &request).await.unwrap();
     assert_eq!(result["import"]["dataset_version"], 1);
+    assert!(
+        s.dataset_records("a", "remote", Some(1))
+            .await
+            .unwrap()
+            .is_none(),
+        "pending"
+    );
+    assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
     assert_eq!(
         s.dataset_records("a", "remote", Some(1))
             .await
@@ -765,6 +891,54 @@ async fn stale_source_attempt_cannot_publish_staged_rows_or_advance_checkpoint()
         s.import_complete(id, &req).await,
         Err(StoreError::SourceRemoved)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_source_sync_waits_for_its_dataset_to_fold() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let input = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = s.add_source("a", "traces", &input, None).await.unwrap();
+    let source_id = source["id"].as_str().unwrap();
+    s.push_records(
+        "a",
+        "traces",
+        &[json!({"id":"x","prompt":"one"})],
+        json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    // An import's version 2 waits for its fold.
+    let client = s.client().await.unwrap();
+    client.batch_execute(
+        "UPDATE grad_datasets SET version=2 WHERE name='traces';
+         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) SELECT id,2,now() FROM grad_datasets WHERE name='traces';"
+    ).await.unwrap();
+    s.sync_source("a", source_id, json!({})).await.unwrap();
+    let req = json!({"worker_id":"test","worker_key":"test"});
+    assert!(
+        s.claim_import(&req).await.unwrap().is_none(),
+        "it would pin a version behind the head"
+    );
+    client
+        .execute(
+            "UPDATE grad_datasets SET ready_version=2 WHERE name='traces'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let job = s.claim_import(&req).await.unwrap().unwrap();
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(
+        s.source_worker_spec("a", id).await.unwrap()["dataset_version"],
+        2
+    );
+    drop(client);
     db.cleanup().await;
 }
 
@@ -1282,7 +1456,7 @@ async fn legacy_dataset_scans_retire_without_stealing_live_leases_or_dropping_da
 }
 
 #[tokio::test]
-async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
+async fn recovery_queues_folds_for_pending_versions_without_reading_parts() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -1307,44 +1481,78 @@ async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
              now(),now(),CASE WHEN name='running' THEN now()+interval '1 hour' END
            FROM grad_datasets WHERE name<>'unscheduled';"
     ).await.unwrap();
+    // No part can be read: a pass that queues folds never needs one.
+    for entry in std::fs::read_dir(db.blobs.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    // A version written before Parquet datasets has a part no fold reads.
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(b"{\"id\":\"one\",\"prompt\":\"jsonl\"}\n")
+        .unwrap();
+    s.objects()
+        .unwrap()
+        .put("ws/a/legacy.jsonl.gz", gz.finish().unwrap())
+        .await
+        .unwrap();
+    client.batch_execute(
+        "UPDATE grad_datasets SET version=1 WHERE name='legacy';
+         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) SELECT id,1,now() FROM grad_datasets WHERE name='legacy';
+         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+           SELECT id,1,'ws/a/legacy.jsonl.gz',1,now(),'jsonl' FROM grad_datasets WHERE name='legacy';"
+    ).await.unwrap();
     let (a, b) = tokio::join!(s.recover_pending_datasets(), s.recover_pending_datasets());
     a.unwrap();
     b.unwrap();
-    for name in ["queued", "unscheduled"] {
-        let data = s.dataset_records("a", name, None).await.unwrap().unwrap();
-        assert_eq!(data.version, 2);
-        assert_eq!(data.records, [json!({"id":"one","prompt":"new"})]);
-        let versions = s.versions("a", name, &RunQuery::default()).await.unwrap();
-        assert_eq!(versions["data"][0]["state"], "ready");
-        assert_eq!(versions["data"][0]["record_count"], 1);
-        assert_eq!(versions["data"][1]["state"], "superseded");
-    }
-    for name in ["running", "unfinished-view"] {
+    let folds = |name: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .query(
+                    "SELECT j.status FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id'
+                     WHERE d.name=$1 AND j.kind='dataset' AND j.payload->>'op'='fold' ORDER BY j.status",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(folds("unscheduled").await, ["queued"]);
+    assert_eq!(folds("queued").await, ["queued"]);
+    assert_eq!(folds("running").await, ["running"]);
+    assert!(
+        folds("unfinished-view").await.is_empty(),
+        "a view folds after its filter"
+    );
+    for name in ["queued", "running", "unscheduled", "unfinished-view"] {
+        let dataset = s.dataset("a", name).await.unwrap().unwrap();
         assert_eq!(
-            s.dataset("a", name).await.unwrap().unwrap()["ready_version"],
-            0
+            (
+                dataset["version"].as_i64(),
+                dataset["ready_version"].as_i64()
+            ),
+            (Some(2), Some(0))
         );
     }
-    client
-        .execute(
-            "UPDATE grad_jobs SET lease_expires_at=now() WHERE id='running'",
-            &[],
-        )
+    let legacy = s
+        .dataset_records("a", "legacy", None)
         .await
+        .unwrap()
         .unwrap();
-    s.recover_pending_datasets().await.unwrap();
-    let updated = s
-        .append_records(
-            "a",
-            "running",
-            &[json!({"id":"two","prompt":"another"})],
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(updated["record_count"], 2);
-    assert!(s.delete_dataset("a", "queued").await.unwrap());
-    assert!(s.delete_dataset("a", "running").await.unwrap());
+    assert_eq!(
+        (legacy.version, legacy.records),
+        (1, vec![json!({"id":"one","prompt":"jsonl"})])
+    );
+    assert!(folds("legacy").await.is_empty());
+    drop(client);
     db.cleanup().await;
 }
 

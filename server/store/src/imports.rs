@@ -180,7 +180,7 @@ impl Store {
 
     pub async fn import_complete(&self, id: &str, req: &Value) -> Result<Value> {
         let mut client = self.client().await?;
-        let tx = client.transaction().await?;
+        let mut tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
         let ws: &str = job.try_get("workspace_id")?;
         let mut payload: Value = job.try_get("payload")?;
@@ -249,24 +249,22 @@ impl Store {
                     scores.extend(p.try_get::<_, Vec<String>>(4)?);
                 }
                 if !parts.is_empty() {
-                    let mut records = if reset {
-                        Vec::new()
-                    } else {
-                        self.load_parts(&tx, ws, &ds, version).await?
-                    };
-                    for p in &parts {
-                        if p.try_get::<_, bool>(2)? {
-                            records.clear();
-                        }
-                        let bytes = self.objects()?.get(p.try_get(1)?).await?;
-                        records.extend(crate::segments::decode(bytes).await?);
-                    }
-                    let merged = crate::segments::merge(records);
-                    let total = merged.len() as i64;
+                    // The version is pending until a worker folds it; its count
+                    // is the parts' (approximate while ids repeat) until then.
+                    let existing: i64 = row.try_get(1)?;
+                    let total = if reset { count } else { existing + count };
                     version += 1;
                     tx.execute("UPDATE grad_dataset_parts SET version=$3 WHERE job_id=$1 AND attempt=$2 AND version IS NULL",&[&id,&attempt,&version]).await?;
-                    tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&ds,&version,&total]).await?;
-                    tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at) VALUES($1,$2,'ready',$3,now(),now())",&[&ds,&version,&total]).await?;
+                    tx.execute("UPDATE grad_datasets SET version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&ds,&version,&total]).await?;
+                    tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&ds,&version]).await?;
+                    // A failure (another replica's fold) rolls back to its savepoint, not the import.
+                    let fold = tx.transaction().await?;
+                    match self.request_fold(&fold, &ds, false).await {
+                        Ok(_) => fold.commit().await?,
+                        Err(e) => eprintln!(
+                            "Could not queue a fold of {ds} ({e}). Maintenance retries it."
+                        ),
+                    }
                 }
                 if let Some(metadata) = payload["source"]["benchmark"]
                     .as_str()
