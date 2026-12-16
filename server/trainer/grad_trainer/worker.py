@@ -1779,22 +1779,25 @@ class TrainerWorker:
             upload_id = self._until_answered(
                 "records upload", lambda: self._upload(state, "records", part.path, part.upload_sha256, part.size)
             )
-            self._post(
-                state,
-                "parts",
-                {
-                    "seq": part.seq,
-                    "upload_id": upload_id,
-                    "sha256": part.sha256,
-                    "count": part.count,
-                    "resets": part.resets,
-                    "records": part.records,
-                    "score_updates": part.score_updates,
-                    "detected_scores": part.scores[:1000],
-                    "min_ts": part.min_ts,
-                    "max_ts": part.max_ts,
-                },
-                attempts=5,
+            self._until_answered(
+                "part registration",
+                lambda: self._post(
+                    state,
+                    "parts",
+                    {
+                        "seq": part.seq,
+                        "upload_id": upload_id,
+                        "sha256": part.sha256,
+                        "count": part.count,
+                        "resets": part.resets,
+                        "records": part.records,
+                        "score_updates": part.score_updates,
+                        "detected_scores": part.scores[:1000],
+                        "min_ts": part.min_ts,
+                        "max_ts": part.max_ts,
+                    },
+                    attempts=5,
+                ),
             )
 
         parts = PartWriter(job_dir, upload_part, id_prefix=f"{state.job_id}:{state.attempt}")

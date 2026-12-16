@@ -41,6 +41,9 @@ pub(crate) async fn publish_benchmark(
             "SELECT j.payload->'source'->>'benchmark' FROM grad_dataset_parts p
         JOIN grad_jobs j ON j.id=p.job_id WHERE p.dataset_id=$1 AND p.version>$2 AND p.version<=$3
         AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+        AND NOT EXISTS (SELECT FROM grad_jobs newer WHERE newer.kind='import'
+            AND newer.payload->>'dataset_id'=$1 AND newer.status='completed'
+            AND (newer.payload->>'benchmark_override_version')::int >= p.version)
         ORDER BY p.version DESC LIMIT 1",
             &[&ds, &previous, &version],
         )
@@ -119,6 +122,63 @@ impl Store {
     pub async fn artifact_imports(&self, ws: &str, q: &RunQuery) -> Result<Value> {
         self.page(ws, q, ARTIFACT_IMPORT, Filter::Status).await
     }
+    async fn convert_legacy_part(
+        &self,
+        ws: &str,
+        dataset: &str,
+        key: &str,
+        sha: Option<&str>,
+    ) -> Result<(String, i64, i64)> {
+        use std::io::Read;
+        const MAX: u64 = 32 * 1024 * 1024;
+        static CONVERSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = CONVERSIONS
+            .try_acquire()
+            .map_err(|_| StoreError::Unavailable)?;
+        let local = key.ends_with(".jsonl.gz") && !key.contains('/');
+        let bytes = if local {
+            let path =
+                self.object_path(ws, sha.ok_or(StoreError::InvalidRecord)?, key, "jsonl.gz")?;
+            if tokio::fs::metadata(&path).await?.len() > MAX {
+                return Err(StoreError::InvalidRecord);
+            }
+            tokio::fs::read(path).await?
+        } else {
+            if self.objects()?.head(key).await? > MAX {
+                return Err(StoreError::InvalidRecord);
+            }
+            self.objects()?.get(key).await?
+        };
+        let expected = sha.map(str::to_owned);
+        let (encoded, rows) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut raw = Vec::new();
+            flate2::read::MultiGzDecoder::new(bytes.as_slice())
+                .take(MAX + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > MAX || (local && Some(hash(&raw)) != expected) {
+                return Err(StoreError::InvalidRecord);
+            }
+            let rows = serde_json::Deserializer::from_slice(&raw)
+                .into_iter::<Value>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| StoreError::InvalidRecord)?;
+            Ok((crate::segments::encode(&rows, false)?, rows.len() as i64))
+        })
+        .await
+        .map_err(|_| StoreError::Storage)??;
+        let size = encoded.len() as i64;
+        let dest = match self.objects()? {
+            crate::Objects::Local(_) => format!("{}/{}.parquet", hash(ws), hash(&encoded)),
+            crate::Objects::S3(_) => format!(
+                "ws/{}/datasets/{dataset}/{}.parquet",
+                workspace_key(ws),
+                hash(&encoded)
+            ),
+        };
+        self.objects()?.put(&dest, encoded).await?;
+        Ok((dest, size, rows))
+    }
     pub async fn claim_import(&self, req: &Value) -> Result<Option<Value>> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
@@ -144,11 +204,11 @@ impl Store {
         // A full provider sync starts with a reset and needs no prior parts.
         if !replay {
             if let Some(row) = tx.query_opt(
-                "SELECT j.workspace_id,j.payload FROM grad_jobs j JOIN grad_datasets d
+                "SELECT j.workspace_id,j.payload,p.id,p.key,p.sha256 FROM grad_jobs j JOIN grad_datasets d
                    ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+                 JOIN grad_dataset_parts p ON p.dataset_id=d.id AND p.format='jsonl'
                  WHERE j.id=$1 AND NOT (j.payload ? 'artifact')
                    AND NOT (coalesce(j.payload->'source'->>'kind','')='provider' AND coalesce(j.payload->'source'->>'full','false')='true')
-                   AND EXISTS (SELECT FROM grad_dataset_parts p WHERE p.dataset_id=d.id AND p.format='jsonl'
                      AND p.key IS NOT NULL AND p.version<=d.version
                      AND NOT EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=d.id AND r.resets
                        AND r.version<=d.version AND (r.version,coalesce(r.batch,2147483647),r.id)>
@@ -156,8 +216,29 @@ impl Store {
                      AND NOT EXISTS (SELECT FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.version>=p.version
                        AND v.state IN ('ready','superseded') AND (v.base_fold IS NOT NULL OR v.delta_fold IS NOT NULL))
                      AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
-                       AND f.status='completed' AND f.payload->>'dataset_id'=d.id AND (f.payload#>>'{result,version}')::int>=p.version))",
+                       AND f.status='completed' AND f.payload->>'dataset_id'=d.id AND (f.payload#>>'{result,version}')::int>=p.version) ORDER BY p.id LIMIT 1",
                 &[&id]).await? {
+                // Convert one historical part per poll. Release the queue lock
+                // and connection before doing any storage I/O.
+                tx.commit().await?;
+                drop(client);
+                let ws:&str=row.try_get(0)?;
+                let payload:Value=row.try_get(1)?;
+                let part:i64=row.try_get(2)?;
+                let old:&str=row.try_get(3)?;
+                let converted=self.convert_legacy_part(ws,text(&payload,"dataset_id")?,old,row.try_get(4)?).await;
+                if matches!(converted,Err(StoreError::Unavailable)) {return Ok(None);}
+                let mut client=self.client().await?;
+                let tx=client.transaction().await?;
+                if let Ok((key,bytes,rows))=converted {
+                    tx.execute("UPDATE grad_dataset_parts SET key=$2,bytes=$3,rows=$4,format='parquet'
+                        WHERE id=$1 AND format='jsonl' AND key=$5", &[&part,&key,&bytes,&rows,&old]).await?;
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+                if tx.query_opt("SELECT 1 FROM grad_jobs WHERE id=$1 AND status='queued'
+                    AND EXISTS (SELECT FROM grad_dataset_parts WHERE id=$2 AND format='jsonl') FOR UPDATE",
+                    &[&id,&part]).await?.is_none() {return Ok(None);}
                 tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                     worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&LEGACY_ERROR]).await?;
                 crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
@@ -326,6 +407,18 @@ impl Store {
                     bytes = bytes.saturating_add(part.try_get(1)?);
                     rows = rows.saturating_add(part.try_get(5)?);
                 }
+                // Account for the previous delta and all still-unfolded parts.
+                // A reset discards both, so needs only its own inputs.
+                if !parts.is_empty() && !parts.iter().any(|r| r.get::<_, bool>(2)) {
+                    let prior:i64=tx.query_one("WITH last_fold AS (
+                        SELECT version,delta_fold FROM grad_dataset_versions WHERE dataset_id=$1
+                          AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL) ORDER BY version DESC LIMIT 1)
+                        SELECT (coalesce((SELECT bytes FROM grad_dataset_folds WHERE id=(SELECT delta_fold FROM last_fold)),0)
+                          + coalesce(sum(bytes),0))::bigint FROM grad_dataset_parts
+                          WHERE dataset_id=$1 AND version>coalesce((SELECT version FROM last_fold),0)",
+                        &[&ds]).await?.try_get(0)?;
+                    bytes = bytes.saturating_add(prior);
+                }
                 if !crate::datasets::import_fits(parts.len(), rows, bytes) {
                     status = "failed";
                     error=Some("Import exceeds the worker fold input limit. Split it into smaller imports or increase the worker disk budget.");
@@ -378,7 +471,8 @@ impl Store {
                     .as_str()
                     .and_then(benchmark_metadata)
                 {
-                    // There is no new version for a fold to publish.
+                    // A later fold of this head must not overwrite this no-op import.
+                    payload["benchmark_override_version"] = json!(version);
                     tx.execute(
                         "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
                         &[&ds, &metadata],

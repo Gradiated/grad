@@ -232,7 +232,7 @@ pub(crate) async fn finish_sync(
             enqueue(tx, ws, id, source.clone(), max_attempts).await?;
             return Ok(());
         }
-    } else if req["error_code"] == "dataset_input" {
+    } else if req["error_code"] == "dataset_input" && row.try_get::<_, bool>(0)? {
         tx.execute("UPDATE grad_sources SET last_error=$2,last_error_at=now(),updated_at=now() WHERE id=$1",
             &[&id,&req["error"].as_str()]).await?;
         // A requested full sync may replace the legacy input. Fall through

@@ -146,7 +146,7 @@ pub(super) async fn records(
     }
     let dataset = state
         .store
-        .dataset_records(ws, &name, q.version)
+        .preview_records(ws, &name, q.version)
         .await?
         .ok_or_else(|| missing(&name))?;
     let mut records = dataset.records;

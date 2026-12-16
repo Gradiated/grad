@@ -52,12 +52,15 @@ pub(crate) const SETTINGS: FoldSettings = FoldSettings {
 /// A version is indivisible. Reject oversized imports before advancing the head.
 /// The default byte budget is the documented 128M-row scratch estimate.
 pub(crate) fn import_fits(parts: usize, rows: i64, bytes: i64) -> bool {
-    let budget = std::env::var("GRAD_DATASET_FOLD_MAX_INPUT_BYTES")
+    parts <= SETTINGS.max_parts && rows <= SETTINGS.max_chunk_rows && bytes <= input_budget()
+}
+
+fn input_budget() -> i64 {
+    std::env::var("GRAD_DATASET_FOLD_MAX_INPUT_BYTES")
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(57_600_000_000);
-    parts <= SETTINGS.max_parts && rows <= SETTINGS.max_chunk_rows && bytes <= budget
+        .unwrap_or(57_600_000_000)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -182,13 +185,21 @@ async fn chunk(
 ) -> Result<()> {
     const WINDOW: &str = "dataset_id=$1 AND version<=$2 AND key IS NOT NULL
         AND (version,coalesce(batch,2147483647),id)>=($3::int4,$4::int4,$5::int8)";
+    let remaining = input_budget().saturating_sub(
+        input
+            .delta
+            .iter()
+            .flat_map(|d| &d.files)
+            .map(|f| f.bytes)
+            .sum::<i64>(),
+    );
     let row = tx
         .query_one(
             &format!(
-                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n,
+                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n,sum(coalesce(bytes,0)) AS b,
                    bool_or((job_id IS NOT NULL OR push_sha256 IS NOT NULL) AND version>$8::int4) AS publish
                    FROM grad_dataset_parts WHERE {WINDOW} GROUP BY version),
-                 c AS (SELECT version,publish,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AS fits FROM v
+                 c AS (SELECT version,publish,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AND sum(b) OVER w<=$9::int8 AS fits FROM v
                    WINDOW w AS (ORDER BY version))
                  -- Publish each pending import or append separately so it gets a readable version.
                  SELECT least(min(version) FILTER (WHERE publish),
@@ -204,6 +215,7 @@ async fn chunk(
                 &max_rows,
                 &(max_parts as i64),
                 &published,
+                &remaining,
             ],
         )
         .await?;

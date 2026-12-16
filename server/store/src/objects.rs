@@ -112,11 +112,11 @@ impl Objects {
     ) -> Result<(), StoreError> {
         use std::time::Duration;
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
-        let permit = tokio::time::timeout(Duration::from_secs(5), SLOTS.acquire())
+        let permit = tokio::time::timeout(Duration::from_secs(30), SLOTS.acquire())
             .await
             .map_err(|_| StoreError::Unavailable)?
             .map_err(|_| StoreError::Unavailable)?;
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(60 + size / 524_288), async {
             self.check_import_part(key, size, rows).await?;
             self.decode_upload(key, digest, rows, permit).await
         })
@@ -175,6 +175,16 @@ impl Objects {
                         .is_none_or(|c| c.null_count() != 0)
                     {
                         return Err(StoreError::InvalidRecord);
+                    }
+                }
+                for name in ["score_filter", "expected_output", "payload"] {
+                    let values = batch
+                        .column_by_name(name)
+                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                        .ok_or(StoreError::InvalidRecord)?;
+                    for value in values.iter().flatten() {
+                        serde_json::from_str::<serde::de::IgnoredAny>(value)
+                            .map_err(|_| StoreError::InvalidRecord)?;
                     }
                 }
                 seen += batch.num_rows() as i64;

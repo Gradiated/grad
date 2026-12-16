@@ -171,6 +171,10 @@ impl From<StoreError> for Problem {
                 "Source removed",
                 "The source no longer owns this sync.",
             ),
+            StoreError::PreviewTooLarge => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY, "dataset_preview_too_large", "Dataset preview unavailable",
+                "This version exceeds the preview limit of 100,000 input rows or 32 MiB of stored parts.",
+            ),
             StoreError::DatasetBusy => Self::new(
                 StatusCode::CONFLICT,
                 "dataset_busy",

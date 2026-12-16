@@ -119,7 +119,7 @@ impl Store {
         idempotency_key: Option<&str>,
     ) -> Result<Value, StoreError> {
         Ok(self
-            .append_batch(tx, workspace, id, records, (idempotency_key, None))
+            .append_batch(tx, workspace, id, records, (idempotency_key, None), false)
             .await?
             .0)
     }
@@ -131,6 +131,7 @@ impl Store {
         id: &str,
         records: &[Value],
         (idempotency_key, request_hash): (Option<&str>, Option<&str>),
+        push: bool,
     ) -> Result<(Value, bool), StoreError> {
         let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
@@ -146,7 +147,13 @@ impl Store {
             .await?;
         let mut replayed = false;
         if previous.is_empty() {
-            let pending = current != row.try_get::<_, i32>(1)?;
+            let ready = row.try_get::<_, i32>(1)?;
+            let pending = current != ready;
+            // Each accepted write can pin its own version. Bound the outstanding
+            // queue rather than silently skipping versions promised to callers.
+            if current.saturating_sub(ready) >= 32 && push {
+                return Err(StoreError::DatasetBusy);
+            }
             // Never fold through a placeholder view or legacy recovery. A Parquet
             // import can accept another version while its worker is busy.
             if pending && (row.try_get::<_, bool>(2)? || self.fold_blocked(tx, id).await?) {
@@ -279,11 +286,34 @@ impl Store {
         Ok(records)
     }
 
+    /// The HTTP preview still merges raw parts. Check its working set
+    /// before fetching anything, including for single-record lookups.
+    pub async fn preview_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        self.read_dataset_records(workspace, reference, version, true)
+            .await
+    }
+
     pub async fn dataset_records(
         &self,
         workspace: &str,
         reference: &str,
         version: Option<u64>,
+    ) -> Result<Option<DatasetRecords>, StoreError> {
+        self.read_dataset_records(workspace, reference, version, false)
+            .await
+    }
+
+    async fn read_dataset_records(
+        &self,
+        workspace: &str,
+        reference: &str,
+        version: Option<u64>,
+        preview: bool,
     ) -> Result<Option<DatasetRecords>, StoreError> {
         let Some(dataset) = self.dataset(workspace, reference).await? else {
             return Ok(None);
@@ -299,6 +329,20 @@ impl Store {
         }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        if preview {
+            let large: bool = tx.query_one(
+                "WITH active AS (SELECT version,batch,id,bytes,rows,count,resets FROM grad_dataset_parts
+                   WHERE dataset_id=$1 AND version<=$2),
+                 reset AS (SELECT version,coalesce(batch,2147483647) AS batch,id FROM active WHERE resets
+                   ORDER BY version DESC,2 DESC,id DESC LIMIT 1)
+                 SELECT coalesce(sum(greatest(rows,count)),0)>100000 OR coalesce(sum(bytes),0)>33554432
+                 FROM active a LEFT JOIN reset r ON true WHERE r.id IS NULL OR
+                   (a.version,coalesce(a.batch,2147483647),a.id)>=(r.version,r.batch,r.id)",
+                &[&id,&(version as i32)]).await?.try_get(0)?;
+            if large {
+                return Err(StoreError::PreviewTooLarge);
+            }
+        }
         let records = segments::merge(self.load_parts(&tx, workspace, &id, version as i32).await?);
         tx.commit().await?;
         Ok(Some(DatasetRecords {
@@ -573,7 +617,9 @@ impl Store {
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
             &[&new_id("ds"),&ws,&name,&metadata]).await?.try_get(0)?;
-        let (mut result, replayed) = self.append_batch(&tx, ws, &id, records, identity).await?;
+        let (mut result, replayed) = self
+            .append_batch(&tx, ws, &id, records, identity, true)
+            .await?;
         if !replayed && metadata.as_object().is_some_and(|m| !m.is_empty()) {
             result["metadata"]=tx.query_one("UPDATE grad_datasets SET metadata=metadata || $2 WHERE id=$1 RETURNING metadata", &[&id,&metadata]).await?.try_get(0)?;
         }

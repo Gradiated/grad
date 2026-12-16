@@ -1030,6 +1030,51 @@ async fn overlapping_imports(reset: bool) {
 }
 
 #[tokio::test]
+async fn a_legacy_append_converts_the_existing_part_before_claim() {
+    use std::io::Write;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "old", &json!({})).await.unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    writeln!(gz, "{}", json!({"id":"one","prompt":"before"})).unwrap();
+    s.objects()
+        .unwrap()
+        .put("ws/a/old.jsonl.gz", gz.finish().unwrap())
+        .await
+        .unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute("UPDATE grad_datasets SET version=1,ready_version=1,record_count=1 WHERE name='old';
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at) SELECT id,1,'ready',now(),now() FROM grad_datasets;
+        INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,'ws/a/old.jsonl.gz',1,now(),'jsonl' FROM grad_datasets;").await.unwrap();
+    s.queue_import("a",&json!({"dataset":"old","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}}),None).await.unwrap();
+    let req = json!({"worker_key":"k","worker_id":"w"});
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    assert!(s.claim_import(&req).await.unwrap().is_some());
+    assert_eq!(
+        s.preview_records("a", "old", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .records[0]["prompt"],
+        "before"
+    );
+    client
+        .batch_execute("UPDATE grad_dataset_parts SET rows=100001,key='must-not-read'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.preview_records("a", "old", None).await,
+        Err(StoreError::PreviewTooLarge)
+    ));
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn an_import_never_sends_legacy_parts_to_api_recovery() {
     let Some(db) = Database::new().await else {
         return;
@@ -2648,6 +2693,21 @@ async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
         s.dataset("a", "demo").await.unwrap().unwrap()["ready_version"],
         1
     );
+    let pending = s.eval_by_id("a", "eval").await.unwrap();
+    assert_eq!(pending["status"], "running");
+    assert!(pending["scored_dataset_version"].is_null());
+    assert!(pending["completed_at"].is_null());
+    client
+        .batch_execute("UPDATE grad_dataset_versions SET state='superseded' WHERE version=3")
+        .await
+        .unwrap();
+    let superseded = s.eval_by_id("a", "eval").await.unwrap();
+    assert_eq!(superseded["status"], "failed");
+    assert!(superseded["scored_dataset_version"].is_null());
+    client
+        .batch_execute("UPDATE grad_dataset_versions SET state='pending' WHERE version=3")
+        .await
+        .unwrap();
     assert!(s.fold_first().await.unwrap());
     drop(client);
     db.cleanup().await;
