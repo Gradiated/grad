@@ -1,30 +1,45 @@
-//! Older writers leave versions pending until a fold job merges their parts.
-//! Native readers merge those same parts directly. Publish their count and
-//! retire obsolete folds, including leases that expire after the cutover.
+//! Pending versions wait for a worker's fold job (`folds.rs`). Queue one for
+//! each dataset that has none, as v0.4.2's maintenance tick did. Only versions
+//! that hold a part no fold reads (JSONL) are still merged here.
 use crate::{segments, Store, StoreError};
 
 impl Store {
     pub async fn recover_pending_datasets(&self) -> Result<(), StoreError> {
         self.retire_legacy_scans().await?;
+        // request_fold applies the view guard, the split throttle and the back-off.
         let ids = self
             .client()
             .await?
             .query(
-                "SELECT dataset_id FROM grad_dataset_versions WHERE state='pending'
-             UNION SELECT payload->>'dataset_id' FROM grad_jobs
-                WHERE kind='dataset' AND payload->>'op'='fold'
-                  AND status IN ('queued','running') AND payload->>'dataset_id' IS NOT NULL",
+                "SELECT v.dataset_id FROM grad_dataset_versions v WHERE v.state='pending'
+                   AND NOT EXISTS (SELECT 1 FROM grad_jobs j WHERE j.kind='dataset'
+                     AND j.status IN ('queued','running') AND j.payload->>'op'='fold'
+                     AND j.payload->>'dataset_id'=v.dataset_id)
+                 GROUP BY v.dataset_id ORDER BY min(v.created_at) LIMIT 100",
                 &[],
             )
             .await?;
         let mut result = Ok(());
         for row in ids {
             // A missing object in one dataset must not stall the others.
-            if let Err(e) = self.recover_dataset(row.try_get(0)?).await {
+            if let Err(e) = self.fold_pending(row.try_get(0)?).await {
                 result = Err(e);
             }
         }
         result
+    }
+
+    async fn fold_pending(&self, id: &str) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        let queued = self.request_fold(&tx, id, false).await?;
+        let blocked = !queued && self.fold_blocked(&tx, id).await?;
+        tx.commit().await?;
+        drop(client);
+        if blocked {
+            return self.recover_dataset(id).await;
+        }
+        Ok(())
     }
 
     /// The native server runs these operations inline. An old worker may
@@ -63,6 +78,7 @@ impl Store {
         Ok(())
     }
 
+    /// Merges a dataset's pending JSONL versions in memory, as 0.5.0 did.
     async fn recover_dataset(&self, id: &str) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;

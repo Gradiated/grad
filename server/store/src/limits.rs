@@ -43,7 +43,8 @@ pub(crate) enum Pool<'a> {
     Import,
     Eval,
     Trainer(&'a crate::WorkerCapabilities),
-    /// Dataset folds share the import workers and their cap.
+    /// Dataset folds run on the import workers, with a per-workspace cap of
+    /// the same size as imports' (counted separately).
     Dataset,
 }
 

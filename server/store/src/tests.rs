@@ -1282,7 +1282,7 @@ async fn legacy_dataset_scans_retire_without_stealing_live_leases_or_dropping_da
 }
 
 #[tokio::test]
-async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
+async fn recovery_queues_folds_for_pending_versions_without_reading_parts() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -1307,44 +1307,78 @@ async fn reconciles_pending_dataset_heads_and_retires_only_inactive_folds() {
              now(),now(),CASE WHEN name='running' THEN now()+interval '1 hour' END
            FROM grad_datasets WHERE name<>'unscheduled';"
     ).await.unwrap();
+    // No part can be read: a pass that queues folds never needs one.
+    for entry in std::fs::read_dir(db.blobs.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    // A version written before Parquet datasets has a part no fold reads.
+    s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(b"{\"id\":\"one\",\"prompt\":\"jsonl\"}\n")
+        .unwrap();
+    s.objects()
+        .unwrap()
+        .put("ws/a/legacy.jsonl.gz", gz.finish().unwrap())
+        .await
+        .unwrap();
+    client.batch_execute(
+        "UPDATE grad_datasets SET version=1 WHERE name='legacy';
+         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) SELECT id,1,now() FROM grad_datasets WHERE name='legacy';
+         INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+           SELECT id,1,'ws/a/legacy.jsonl.gz',1,now(),'jsonl' FROM grad_datasets WHERE name='legacy';"
+    ).await.unwrap();
     let (a, b) = tokio::join!(s.recover_pending_datasets(), s.recover_pending_datasets());
     a.unwrap();
     b.unwrap();
-    for name in ["queued", "unscheduled"] {
-        let data = s.dataset_records("a", name, None).await.unwrap().unwrap();
-        assert_eq!(data.version, 2);
-        assert_eq!(data.records, [json!({"id":"one","prompt":"new"})]);
-        let versions = s.versions("a", name, &RunQuery::default()).await.unwrap();
-        assert_eq!(versions["data"][0]["state"], "ready");
-        assert_eq!(versions["data"][0]["record_count"], 1);
-        assert_eq!(versions["data"][1]["state"], "superseded");
-    }
-    for name in ["running", "unfinished-view"] {
+    let folds = |name: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .query(
+                    "SELECT j.status FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id'
+                     WHERE d.name=$1 AND j.kind='dataset' AND j.payload->>'op'='fold' ORDER BY j.status",
+                    &[&name],
+                )
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(folds("unscheduled").await, ["queued"]);
+    assert_eq!(folds("queued").await, ["queued"]);
+    assert_eq!(folds("running").await, ["running"]);
+    assert!(
+        folds("unfinished-view").await.is_empty(),
+        "a view folds after its filter"
+    );
+    for name in ["queued", "running", "unscheduled", "unfinished-view"] {
+        let dataset = s.dataset("a", name).await.unwrap().unwrap();
         assert_eq!(
-            s.dataset("a", name).await.unwrap().unwrap()["ready_version"],
-            0
+            (
+                dataset["version"].as_i64(),
+                dataset["ready_version"].as_i64()
+            ),
+            (Some(2), Some(0))
         );
     }
-    client
-        .execute(
-            "UPDATE grad_jobs SET lease_expires_at=now() WHERE id='running'",
-            &[],
-        )
+    let legacy = s
+        .dataset_records("a", "legacy", None)
         .await
+        .unwrap()
         .unwrap();
-    s.recover_pending_datasets().await.unwrap();
-    let updated = s
-        .append_records(
-            "a",
-            "running",
-            &[json!({"id":"two","prompt":"another"})],
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(updated["record_count"], 2);
-    assert!(s.delete_dataset("a", "queued").await.unwrap());
-    assert!(s.delete_dataset("a", "running").await.unwrap());
+    assert_eq!(
+        (legacy.version, legacy.records),
+        (1, vec![json!({"id":"one","prompt":"jsonl"})])
+    );
+    assert!(folds("legacy").await.is_empty());
+    drop(client);
     db.cleanup().await;
 }
 
@@ -2230,13 +2264,18 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         s.fold_complete(&job, &done("first", 1)).await,
         Err(StoreError::Conflict)
     ));
-    // A result that isn't the planned fold (a base for a minor fold) is refused.
+    // A result that isn't the planned fold is refused: a base for a minor
+    // fold, or a file outside its buckets.
     let mut wrong = done("second", 2);
     wrong["fold"]["kind"] = json!("base");
-    assert!(matches!(
-        s.fold_complete(&job, &wrong).await,
-        Err(StoreError::InvalidRecord)
-    ));
+    let mut outside = done("second", 2);
+    outside["fold"]["files"][0]["bucket"] = json!(1);
+    for result in [wrong, outside] {
+        assert!(matches!(
+            s.fold_complete(&job, &result).await,
+            Err(StoreError::InvalidRecord)
+        ));
+    }
     for _ in 0..2 {
         // A retried completion answers as the first one did.
         let result = s.fold_complete(&job, &done("second", 2)).await.unwrap();
@@ -2269,7 +2308,7 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         "nothing left to fold"
     );
 
-    // A fold of a version that became ready meanwhile changes nothing.
+    // A fold of a version another fold wrote meanwhile changes nothing.
     s.append_records("a", "folded", &[json!({"id":"two","prompt":"x"})], None)
         .await
         .unwrap();
@@ -2288,10 +2327,12 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         "it folds onto the delta"
     );
     assert_eq!(third["dataset_job"]["parts"].as_array().unwrap().len(), 1);
-    // Version 3 is made ready elsewhere, and version 4 is committed while it runs.
+    // Another fold writes version 3, and version 4 is committed while it runs.
     client
         .batch_execute(&format!(
-            "UPDATE grad_dataset_versions SET state='ready',record_count=2,ready_at=now() WHERE version=3;
+            "INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+               VALUES('other','{id}','delta',3,0,0,2,0,now());
+             UPDATE grad_dataset_versions SET state='ready',record_count=2,ready_at=now(),delta_fold='other' WHERE version=3;
              UPDATE grad_datasets SET version=4 WHERE id='{id}';
              INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('{id}',4,now());
              INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
@@ -2306,11 +2347,15 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         json!({"kind":"delta","bucket_bits":0,"rewritten":[],"rows":0,"records":0,"files":[]});
     let result = s.fold_complete(&job, &req).await.unwrap();
     assert_eq!(result["status"], "completed");
+    let mine = "SELECT count(*) FROM grad_dataset_folds WHERE job_id=$1";
     assert_eq!(
-        client.query_one(count, &[]).await.unwrap().get::<_, i64>(0),
-        1
+        client
+            .query_one(mine, &[&job])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
     );
-    assert!(s.folded_plan("a", &id, 3).await.unwrap().is_none());
     let queued = "SELECT count(*) FROM grad_jobs WHERE kind='dataset' AND status='queued'";
     assert_eq!(
         client
@@ -2320,6 +2365,78 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
             .get::<_, i64>(0),
         1,
         "version 4 folds next, though this fold changed nothing"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn folds_catch_up_inline_versions_in_bounded_chunks() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "inline", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    for n in 0..4 {
+        s.append_records(
+            "a",
+            "inline",
+            &[json!({"id":format!("r{n}"),"prompt":"a"})],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    // Versions 1-3 were merged inline (no fold files), and each part stands
+    // for 10M rows; version 4 waits for a fold.
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_parts SET rows=10000000 WHERE dataset_id='{id}';
+             UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=4;
+             UPDATE grad_datasets SET ready_version=3 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let first = s.claim_fold(&worker).await.unwrap().unwrap();
+    let spec = &first["dataset_job"];
+    assert_eq!(
+        (
+            spec["version"].as_i64(),
+            spec["mode"].as_str(),
+            spec["parts"].as_array().unwrap().len()
+        ),
+        (Some(1), Some("major"), 1),
+        "a chunk within the row limit, not every inline version at once"
+    );
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"base","bucket_bits":spec["bucket_bits"],"rewritten":[],"rows":0,"records":1,"files":[]}});
+    let job = first["id"].as_str().unwrap();
+    assert_eq!(
+        s.fold_complete(job, &done).await.unwrap()["status"],
+        "completed"
+    );
+    // Version 1 keeps its state and count, and gains the files to build on.
+    let v1 = client
+        .query_one(&format!("SELECT state,record_count,base_fold IS NOT NULL FROM grad_dataset_versions WHERE dataset_id='{id}' AND version=1"), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            v1.get::<_, String>(0),
+            v1.get::<_, Option<i64>>(1),
+            v1.get::<_, bool>(2)
+        ),
+        ("ready".into(), Some(1), true)
+    );
+    let next = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(
+        next["dataset_job"]["version"], 2,
+        "the next chunk builds on version 1"
     );
     drop(client);
     db.cleanup().await;

@@ -19,7 +19,6 @@ const MAX_BITS: i32 = 12;
 /// Rows per base file: a bucket spans a few files sorted by time.
 const FOLD_FILE_ROWS: i64 = 256_000;
 const FOLD_ATTEMPTS: i32 = 3;
-const RETIRED: &str = "Dataset operation interrupted by a server upgrade. Retry the request.";
 
 #[derive(Clone, Copy)]
 pub(crate) struct FoldSettings {
@@ -97,6 +96,12 @@ pub(crate) struct FoldInput {
     mode: String,
     #[serde(default)]
     bucket_bits: i32,
+}
+
+enum Window {
+    Nothing,
+    Unsupported,
+    Input(Box<FoldInput>),
 }
 
 /// A major fold's bucket bits for `rows` rows.
@@ -277,6 +282,22 @@ impl Store {
         tx: &Transaction<'_>,
         dataset: &str,
     ) -> Result<Option<FoldInput>> {
+        Ok(match self.fold_window(tx, dataset).await? {
+            Window::Input(input) => Some(*input),
+            Window::Nothing | Window::Unsupported => None,
+        })
+    }
+
+    /// Whether the dataset's pending versions hold a part that no fold reads
+    /// (JSONL, written before Parquet datasets).
+    pub(crate) async fn fold_blocked(&self, tx: &Transaction<'_>, dataset: &str) -> Result<bool> {
+        Ok(matches!(
+            self.fold_window(tx, dataset).await?,
+            Window::Unsupported
+        ))
+    }
+
+    async fn fold_window(&self, tx: &Transaction<'_>, dataset: &str) -> Result<Window> {
         let Some(row) = tx
             .query_opt(
                 "SELECT workspace_id,version FROM grad_datasets WHERE id=$1",
@@ -284,11 +305,11 @@ impl Store {
             )
             .await?
         else {
-            return Ok(None);
+            return Ok(Window::Nothing);
         };
         let head: i32 = row.try_get(1)?;
         if head == 0 {
-            return Ok(None);
+            return Ok(Window::Nothing);
         }
         // A version committed without a state row becomes pending, so a fold can make it ready.
         tx.execute(
@@ -297,80 +318,89 @@ impl Store {
             &[&dataset, &head],
         )
         .await?;
-        let ready = tx
+        let ready: i32 = tx
+            .query_one(
+                "SELECT coalesce(max(version),0) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready'",
+                &[&dataset],
+            )
+            .await?
+            .try_get(0)?;
+        if ready >= head {
+            return Ok(Window::Nothing);
+        }
+        // A fold builds on the last version a fold wrote. Versions this server
+        // made ready by merging inline have no files to build on: folds catch
+        // them up in bounded chunks, each giving the version it ends at files.
+        let folded = tx
             .query_opt(
                 "SELECT version,base_fold,delta_fold FROM grad_dataset_versions
-                 WHERE dataset_id=$1 AND state='ready' ORDER BY version DESC LIMIT 1",
+                 WHERE dataset_id=$1 AND state IN ('ready','superseded')
+                   AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL)
+                 ORDER BY version DESC LIMIT 1",
                 &[&dataset],
             )
             .await?;
-        let (mut ready, base, delta) = match ready {
+        let (mut after, base, delta) = match folded {
             Some(r) => (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?),
             None => (0, None, None),
         };
-        if ready >= head {
-            return Ok(None);
-        }
         let mut base = load_fold(tx, base).await?;
         let mut delta = load_fold(tx, delta).await?;
-        // The fold must make a version past the ready one, which is already ready.
-        let floor = ready + 1;
-        // A version made ready without a fold (merged inside the server) has
-        // no files to fold onto: fold every part since the last reset.
-        if base.is_none() && delta.is_none() {
-            ready = 0;
-        }
         // The order the server's own readers merge in (load_parts).
-        let rows = tx
+        let mut parts = tx
             .query(
                 "SELECT version,key,coalesce(rows,0),coalesce(bytes,0),resets,format='parquet' FROM grad_dataset_parts
                  WHERE dataset_id=$1 AND version>$2 AND version<=$3 AND key IS NOT NULL
                  ORDER BY version,batch,id",
-                &[&dataset, &ready, &head],
+                &[&dataset, &after, &head],
             )
-            .await?;
-        if rows.iter().any(|r| !r.get::<_, bool>(5)) {
-            return Ok(None);
-        }
-        let mut parts = rows
+            .await?
             .into_iter()
             .map(|r| {
-                Ok(Part {
-                    version: r.try_get(0)?,
-                    key: r.try_get(1)?,
-                    rows: r.try_get(2)?,
-                    bytes: r.try_get(3)?,
-                    resets: r.try_get(4)?,
-                })
+                Ok((
+                    Part {
+                        version: r.try_get(0)?,
+                        key: r.try_get(1)?,
+                        rows: r.try_get(2)?,
+                        bytes: r.try_get(3)?,
+                        resets: r.try_get(4)?,
+                    },
+                    r.try_get::<_, bool>(5)?,
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         // A full resync since: the fold starts over from its resetting part.
-        if let Some(reset) = parts.iter().rposition(|p| p.resets) {
+        if let Some(reset) = parts.iter().rposition(|(p, _)| p.resets) {
             parts.drain(..reset);
             base = None;
             delta = None;
-            ready = 0;
+            after = 0;
         }
+        // Only a part the fold reads can block it.
+        if parts.iter().any(|(_, parquet)| !parquet) {
+            return Ok(Window::Unsupported);
+        }
+        let mut parts: Vec<Part> = parts.into_iter().map(|(p, _)| p).collect();
         // A chunk is at least the base's size, so a major fold's base at least
         // doubles, and at most max_chunk_rows, so its inputs fit a worker's disk.
         let max_rows = SETTINGS
             .max_rows
             .max(base.as_ref().map_or(0, |b| b.rows))
             .min(SETTINGS.max_chunk_rows);
-        let version = chunk_end(&parts, head, max_rows, SETTINGS.max_parts).max(floor);
+        let version = chunk_end(&parts, head, max_rows, SETTINGS.max_parts);
         parts.retain(|p| p.version <= version);
-        Ok(Some(FoldInput {
+        Ok(Window::Input(Box::new(FoldInput {
             dataset_id: dataset.into(),
             workspace_id: row.try_get(0)?,
             version,
-            ready_version: ready,
+            ready_version: after,
             head,
             base,
             delta,
             parts,
             mode: String::new(),
             bucket_bits: 0,
-        }))
+        })))
     }
 
     /// Queues a fold of the dataset's pending versions unless one is queued or
@@ -469,7 +499,8 @@ impl Store {
         tx.execute(
             "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
                worker_key=NULL,worker_id=NULL,last_error='Dataset worker lease expired'
-             WHERE kind='dataset' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now()",
+             WHERE kind='dataset' AND payload->>'op'='fold' AND status='running' AND attempt>=max_attempts
+               AND lease_expires_at<=now()",
             &[],
         )
         .await?;
@@ -499,10 +530,9 @@ impl Store {
         let attempt: i32 = row.try_get(1)?;
         let deadline: Value = row.try_get(2)?;
         let payload: Value = row.try_get(3)?;
-        // Filters and exports run inside this server.
+        // Filters and exports run inside this server: the recovery loop
+        // retires a legacy one (and its placeholder) once its lease expires.
         if payload["op"] != "fold" {
-            finish(&tx, &id, "failed", Some(RETIRED)).await?;
-            tx.commit().await?;
             return Ok(None);
         }
         let dataset = text(&payload, "dataset_id")?.to_owned();
@@ -747,8 +777,9 @@ fn fold_response(id: &str, status: &str) -> Value {
     json!({"job_id":id,"kind":"dataset","status":status,"run":null,"artifact":null,"import":null})
 }
 
-/// Records a completed fold and makes its version ready. One fold commits per
-/// version: a stale one (another fold, or a version folded since) changes nothing.
+/// Records a completed fold and makes its pending version ready, or gives a
+/// version made ready inline the files later folds build on. One fold writes a
+/// version's files: a stale one (another fold's, since) changes nothing.
 async fn commit_fold(
     tx: &Transaction<'_>,
     input: &FoldInput,
@@ -778,16 +809,35 @@ async fn commit_fold(
         None if kind == "delta" => Vec::new(),
         _ => return Err(StoreError::InvalidRecord),
     };
+    // Every file is in a bucket of the fold, once; a base that keeps buckets
+    // writes files only for the ones it rewrote.
+    let buckets = 1i64 << bits;
+    let keeps = kind == "base" && input.base.as_ref().is_some_and(|b| b.bucket_bits == bits);
+    let mut seen = std::collections::HashSet::new();
+    if rewritten.iter().any(|b| !(0..buckets).contains(b))
+        || written.iter().any(|f| {
+            !(0..buckets).contains(&i64::from(f.bucket))
+                || !seen.insert((f.bucket, f.ordinal))
+                || (keeps && !rewritten.contains(&i64::from(f.bucket)))
+        })
+    {
+        return Err(StoreError::InvalidRecord);
+    }
     let records = integer(result, "records")?;
-    let state = tx
+    let Some(target) = tx
         .query_opt(
-            "SELECT state FROM grad_dataset_versions WHERE dataset_id=$1 AND version=$2 FOR UPDATE",
+            "SELECT state='pending',base_fold IS NULL AND delta_fold IS NULL FROM grad_dataset_versions
+             WHERE dataset_id=$1 AND version=$2 FOR UPDATE",
             &[&input.dataset_id, &input.version],
         )
-        .await?;
-    if state.is_none_or(|s| s.get::<_, &str>(0) != "pending") {
+        .await?
+    else {
+        return Ok(false);
+    };
+    if !target.try_get::<_, bool>(1)? {
         return Ok(false);
     }
+    let pending: bool = target.try_get(0)?;
     // A base keeps the files of the buckets it didn't rewrite.
     let kept: Vec<FoldFile> = match &input.base {
         Some(base) if kind == "base" && base.bucket_bits == bits => base
@@ -849,6 +899,15 @@ async fn commit_fold(
             Some(fold.as_str()),
         )
     };
+    if !pending {
+        // Made ready (or superseded) inline: its state and exact count stay.
+        tx.execute(
+            "UPDATE grad_dataset_versions SET base_fold=$3,delta_fold=$4 WHERE dataset_id=$1 AND version=$2",
+            &[&input.dataset_id, &input.version, &base, &delta],
+        )
+        .await?;
+        return Ok(true);
+    }
     tx.execute(
         "UPDATE grad_dataset_versions SET state='ready',record_count=$3,base_fold=$4,delta_fold=$5,ready_at=now()
          WHERE dataset_id=$1 AND version=$2",
