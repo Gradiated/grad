@@ -93,7 +93,9 @@ async fn migrations_are_serialized_and_repeatable() {
     let mut ran = a.unwrap();
     ran.extend(b.unwrap());
     assert_eq!(ran, pending);
+    let initial = s.local_transfer_key().await.unwrap();
     assert!(s.migrate().await.unwrap().is_empty());
+    assert!(initial == s.local_transfer_key().await.unwrap());
     s.ready().await.unwrap();
     s.client().await.unwrap().batch_execute(
         "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)

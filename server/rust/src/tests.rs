@@ -40,7 +40,7 @@ impl Fixture {
             .unwrap()
             .with_blob_dir(tmp.path());
         config.ui_dir = Some(ui);
-        let (app, _) = router(store, config, origins, Default::default()).unwrap();
+        let (app, _) = router(store, config, origins, Default::default(), Some(&[7; 32])).unwrap();
         Self { app, tmp }
     }
 
@@ -264,7 +264,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
         fixture.send(put(url, contents)).await.status(),
         StatusCode::OK
     );
-    let uploads = uploads::Uploads::new(fixture.tmp.path().to_owned(), true).unwrap();
+    let uploads = uploads::Uploads::new(fixture.tmp.path().to_owned(), Some(&[7; 32]));
     assert_eq!(
         uploads.read("local", &sha, None).await.unwrap(),
         vec![json!({})]
@@ -306,6 +306,7 @@ async fn release_assets_are_served_without_a_ui_directory() {
         config,
         "",
         Default::default(),
+        None,
     )
     .unwrap();
     let dist = std::path::Path::new(dist);
