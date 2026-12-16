@@ -2766,6 +2766,83 @@ async fn a_fold_result_that_isnt_its_plan_fails_the_attempt() {
 }
 
 #[tokio::test]
+async fn a_fold_overtaken_by_an_inline_publish_keeps_its_read_plan() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s
+        .create_dataset("a", "overtaken", &json!({}))
+        .await
+        .unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    for prompt in ["one", "two"] {
+        s.append_records(
+            "a",
+            "overtaken",
+            &[json!({"id":prompt,"prompt":prompt})],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+             UPDATE grad_datasets SET ready_version=1 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(claim["dataset_job"]["version"], 2);
+    // While it runs, an inline writer publishes version 3, so version 2 is
+    // readable (and pinnable) in its inline order.
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_datasets SET version=3,ready_version=3 WHERE id='{id}';
+             INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
+               VALUES('{id}',3,'ready',2,now(),now());"
+        ))
+        .await
+        .unwrap();
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":2,"records":2,"files":[]}});
+    let job = claim["id"].as_str().unwrap();
+    assert_eq!(
+        s.fold_complete(job, &done).await.unwrap()["status"],
+        "completed"
+    );
+    assert!(
+        s.folded_plan("a", &id, 2).await.unwrap().is_none(),
+        "its read plan stays"
+    );
+    let v2 =
+        format!("SELECT state FROM grad_dataset_versions WHERE dataset_id='{id}' AND version=2");
+    assert_eq!(
+        client
+            .query_one(&v2, &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "superseded"
+    );
+    let checkpoint = client
+        .query_one(
+            "SELECT payload#>>'{result,version}' FROM grad_jobs WHERE id=$1",
+            &[&job],
+        )
+        .await
+        .unwrap();
+    assert_eq!(checkpoint.get::<_, Option<String>>(0).as_deref(), Some("2"));
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     let Some(db) = Database::new().await else {
         return;

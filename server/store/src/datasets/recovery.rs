@@ -41,6 +41,10 @@ impl Store {
                          (SELECT max(f.created_at) FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id),
                          'epoch'::timestamptz)) b
                      WHERE b.n>0 AND b.last>now()-make_interval(secs=>least(60*power(2,b.n-1),3600)))
+                   -- A split dataset (a base of 4M rows or more) folds at most every 2 minutes.
+                   AND NOT EXISTS (SELECT 1 FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id
+                     AND f.created_at>now()-interval '120 seconds' AND EXISTS (SELECT 1 FROM grad_dataset_folds b
+                       WHERE b.dataset_id=v.dataset_id AND b.kind='base' AND b.rows>=4000000))
                  GROUP BY v.dataset_id ORDER BY min(v.created_at) LIMIT 100",
                 &[],
             )

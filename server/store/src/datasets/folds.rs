@@ -953,6 +953,16 @@ async fn commit_fold(
         return Err(StoreError::InvalidRecord);
     }
     let records = integer(result, "records")?;
+    // The dataset's row first, as inline writers lock it: a version at or
+    // below the published ready version may already be pinned by a reader in
+    // its inline order, so a fold of it only records a checkpoint.
+    let published: i32 = tx
+        .query_one(
+            "SELECT ready_version FROM grad_datasets WHERE id=$1 FOR UPDATE",
+            &[&input.dataset_id],
+        )
+        .await?
+        .try_get(0)?;
     let Some(target) = tx
         .query_opt(
             "SELECT state='pending',base_fold IS NULL AND delta_fold IS NULL FROM grad_dataset_versions
@@ -974,7 +984,7 @@ async fn commit_fold(
     if !target.try_get::<_, bool>(1)? || caught_up {
         return Ok(false);
     }
-    let pending: bool = target.try_get(0)?;
+    let pending = target.try_get::<_, bool>(0)? && input.version > published;
     // A base keeps the files of the buckets it didn't rewrite.
     let kept: Vec<FoldFile> = match &input.base {
         Some(base) if kind == "base" && base.bucket_bits == bits => base
@@ -1037,8 +1047,8 @@ async fn commit_fold(
         )
     };
     if !pending {
-        // Made ready (or superseded) inline: the version keeps its state, count
-        // and read plan; the next fold finds these files on this job.
+        // Made ready (or superseded, or covered by a ready version) inline: the
+        // version keeps its read plan; the next fold finds these files on this job.
         tx.execute(
             "UPDATE grad_jobs SET payload=payload||jsonb_build_object('result',
                jsonb_build_object('version',$2::int,'base_fold',$3::text,'delta_fold',$4::text)) WHERE id=$1",
