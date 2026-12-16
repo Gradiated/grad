@@ -181,6 +181,11 @@ class LiveWorkerTest(unittest.TestCase):
             _, body, _ = _http(f"{base}/v1/imports/{import_id}")
             self.assertEqual(json.loads(body)["status"], "completed")
 
+            # Import completion commits the parts. A second job publishes the version.
+            fold = worker.run_once()
+            self.assertIsNotNone(fold, "worker found no fold job")
+            self.assertEqual((fold["kind"], fold["status"]), ("dataset", "completed"), fold)
+
             _, pushed_body, _ = _http(f"{base}/v1/datasets/pushed/records")
             _, imported_body, _ = _http(f"{base}/v1/datasets/imported/records")
             pushed_records = json.loads(pushed_body)["data"]
