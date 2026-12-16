@@ -48,6 +48,16 @@ impl CachedSigner {
 pub(super) struct Signers(Arc<Mutex<Option<CachedSigner>>>);
 
 impl Signers {
+    #[cfg(test)]
+    pub(super) async fn simulate_idle(&self) {
+        let mut current = self.0.lock().await;
+        let cache = current.as_mut().expect("test signer must be initialized");
+        cache.verified = Instant::now()
+            .checked_sub(RECHECK * 3)
+            .expect("test clock range");
+        cache.retry_after = None;
+    }
+
     pub(super) async fn prepare_fold(&self, store: &Store) -> Result<()> {
         self.current(store, OffsetDateTime::now_utc().unix_timestamp(), true)
             .await?;
@@ -92,8 +102,10 @@ impl Signers {
                 Ok(Err(_)) | Err(_) => {
                     // A failed lookup is not a revocation. Limit stale use to
                     // one extra check interval, and keep retrying during it.
-                    cache.retry_after = Some(Instant::now() + Duration::from_secs(2));
-                    return cache.during_outage();
+                    let usable = cache.during_outage()?;
+                    let deadline = cache.verified + RECHECK * 2;
+                    cache.retry_after = Some(deadline.min(Instant::now() + Duration::from_secs(2)));
+                    return Ok(usable);
                 }
             }
         }
