@@ -447,13 +447,13 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         };
         let checks = async {
             signers.check_queued_deadline(store).await;
-            if !failover {
-                signers.simulate_idle().await;
+            if failover {
+                signers.prepare_fold(store).await.unwrap();
+            } else {
+                signers.check_ordinary_timeout(store).await;
             }
-            signers.prepare_fold(store).await
         };
-        let (_, check, ()) = tokio::join!(biased; queued, checks, release);
-        check.expect("waiting for a permit must not count as a failed signer check");
+        let (_, (), ()) = tokio::join!(biased; queued, checks, release);
     }
     let (rotated, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
     assert_eq!(
