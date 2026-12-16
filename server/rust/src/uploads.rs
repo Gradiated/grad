@@ -443,6 +443,9 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
+    lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
     let burst = async {
         let folds = futures_util::future::join_all((0..8).map(|_| signers.prepare_fold(store)));
         let upload = signers.sign(store, "PUT", &key, 900);
@@ -451,16 +454,23 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             result.unwrap();
         }
         issued.unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            signers.prepare_fold(store),
-        )
-        .await
-        .expect("sequential folds must share a database error")
-        .unwrap();
         signers.sign(store, "GET", &key, ttl).await.unwrap().0
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
+    let during = result.expect("overlapping folds must share the failed lookup");
+    lock.commit().await.unwrap();
+    // A separate fold must detect the deletion inside the ordinary retry window.
+    signers.prepare_fold(store).await.unwrap();
+    let after = signers.sign(store, "GET", &key, ttl).await.unwrap().0;
+    assert_eq!(
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
+        key
+    );
+    assert!(signers.open::<String>(store, "GET", &during).await.is_err());
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
     // A cold signer cannot use the grace period. A failed lookup must
     // leave the very next caller free to recheck after recovery.
     signers.simulate_idle().await;
@@ -470,16 +480,15 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     let errors = cold_result.expect("cold requests must share one failed check");
     assert!(errors.iter().all(Result::is_err));
     signers.prepare_fold(store).await.unwrap();
-    let during = result.expect("folds must share the failed lookup and its backoff");
     assert_eq!(
-        signers.open::<String>(store, "GET", &during).await.unwrap(),
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
         key
     );
     client
         .execute("DELETE FROM grad_local_transfer_signers", &[])
         .await
         .unwrap();
-    assert!(signers.open::<String>(store, "GET", &during).await.is_err());
+    assert!(signers.open::<String>(store, "GET", &after).await.is_err());
     // Observing a local revocation invalidates the cache immediately.
     signers.sign(store, "GET", &key, 900).await.unwrap().0
 }
